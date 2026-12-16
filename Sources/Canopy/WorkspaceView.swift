@@ -122,7 +122,8 @@ extension Workspace {
             guard outcome == "Complete", previousApp == expected else { exit(1) }
         }
         if AXIsProcessTrusted() {
-            print("Window test skipped on an existing document. Use the dedicated disposable window check.")
+            do { try await Desktop.checkTextEditWindow() }
+            catch { print("Placement failed", error.localizedDescription); exit(1) }
         } else {
             instructions = "Move it left"
             runSteps()

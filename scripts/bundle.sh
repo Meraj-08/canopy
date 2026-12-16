@@ -21,6 +21,8 @@ for name in Canopy FieldNotes; do
 </dict></plist>
 PLIST
     if [[ "$name" == Canopy ]]; then
+        mkdir -p "$bundle/Contents/Resources"
+        cp Resources/hindi.gbnf "$bundle/Contents/Resources/"
         plist="$bundle/Contents/Info.plist"
         plutil -insert NSCameraUsageDescription -string "Play rock paper scissors using hand poses on this Mac." "$plist"
         plutil -insert NSMicrophoneUsageDescription -string "Record a short voice command for review." "$plist"

@@ -41,7 +41,29 @@ public enum Desktop {
         return app.rawValue + " · " + placement.rawValue + " verified"
     }
 
-    private static func adjust(pid: pid_t, bundle: String, goal: CGRect) async throws {
+    /// Only the explicitly created, disposable TextEdit document may be moved by this check.
+    @MainActor
+    public static func checkTextEditWindow() async throws {
+        guard AXIsProcessTrusted() else { throw DesktopError.permission }
+        let document = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Canopy-window-test-" + UUID().uuidString + ".txt")
+        try "Canopy window placement test. You can close this file.".write(to: document, atomically: true, encoding: .utf8)
+        let workspace = NSWorkspace.shared
+        guard let editor = workspace.urlForApplication(withBundleIdentifier: MacApp.textEdit.bundle),
+              let screen = NSScreen.screens.first else { throw DesktopError.missing }
+        let app = try await workspace.open([document], withApplicationAt: editor, configuration: .init())
+        try await Task.sleep(for: .milliseconds(850))
+        let visible = screen.visibleFrame
+        let area = CGRect(x: visible.minX, y: screen.frame.maxY - visible.maxY,
+                          width: visible.width, height: visible.height)
+        for placement in [Placement.left, .right, .center] {
+            try await adjust(pid: app.processIdentifier, bundle: MacApp.textEdit.bundle,
+                             goal: placement.frame(in: area), document: document)
+            print("Verified TextEdit", placement.rawValue)
+        }
+    }
+
+    private static func adjust(pid: pid_t, bundle: String, goal: CGRect, document: URL? = nil) async throws {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.6)
         func read(_ item: AXUIElement, _ key: String) throws -> CFTypeRef {
@@ -60,6 +82,12 @@ public enum Desktop {
         }
         let window = try focused()
         func validate() throws {
+            if let document {
+                guard let path = try read(window, kAXDocumentAttribute) as? String,
+                      let current = URL(string: path), current.isFileURL,
+                      current.resolvingSymlinksInPath().path == document.resolvingSymlinksInPath().path
+                else { throw DesktopError.focus }
+            }
             guard CFEqual(window, try focused()),
                   try read(window, kAXSubroleAttribute) as? String == kAXStandardWindowSubrole,
                   try read(window, kAXModalAttribute) as? Bool == false,

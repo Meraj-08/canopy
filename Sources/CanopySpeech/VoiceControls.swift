@@ -193,6 +193,12 @@ private final class VoiceSession: ObservableObject {
             let output = directory.appendingPathComponent("transcript")
             process.arguments = ["-m", model.path, "-l", language.whisperCode, "-f", audio.path,
                                  "-otxt", "-of", output.path, "-nt", "-np"]
+            if language == .hindi, let grammar = Bundle.main.url(forResource: "hindi", withExtension: "gbnf") {
+                process.arguments = (process.arguments ?? []) + [
+                    "--grammar", grammar.path, "--grammar-rule", "root",
+                    "--prompt", "कैलकुलेटर, सफारी, क्रोम, गेम, पोस्टर, नोट्स, खोलो, बनाओ।"
+                ]
+            }
             process.standardOutput = FileHandle.nullDevice
             process.standardError = FileHandle.nullDevice
             process.terminationHandler = { [weak self] process in
@@ -211,7 +217,7 @@ private final class VoiceSession: ObservableObject {
             return cancel("No transcript available. Retry or type your command.")
         }
         let callback = deliver
-        cancel("Review the command before running.")
+        cancel("Check the suggested app and action before running. Edit any incorrect words.")
         callback?(command)
     }
 }
