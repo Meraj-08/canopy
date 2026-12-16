@@ -63,6 +63,7 @@ public enum Intent: Sendable, Equatable {
     case open(MacApp, Placement?)
     case game, poster, browser
     case minimize(MacApp)
+    case inspect(MacApp)
     case trains, weather(String), route(String), video(String)
     case draft(String), saveResult
     case native(MacApp, ControlOperation, String)
@@ -70,6 +71,7 @@ public enum Intent: Sendable, Equatable {
     public var summary: String {
         switch self {
         case .open(let app, let side): "Open " + app.rawValue + (side.map { " · " + $0.rawValue } ?? "")
+        case .inspect(let app): "Read the front window size and position of " + app.rawValue
         case .minimize(let app): "Minimize focused window of " + app.rawValue
         case .browser: "Open browser workspace"
         case .trains: "Read Bengaluru to Mysore train count on ixigo"
@@ -115,12 +117,15 @@ public enum Commands {
         return try pieces.map { piece in
             let phrase = piece.hasPrefix("please ") ? String(piece.dropFirst(7)) : piece
             if ["open browser workspace","open web workspace","web workspace","ब्राउज़र खोलो"].contains(phrase) {
+                last = nil
                 return .browser
             }
             if ["play rock paper scissors","rock paper scissors","play a game","गेम खेलो","गेम खोलो"].contains(phrase) {
+                last = nil
                 return .game
             }
             if ["create a poster","make a poster","create a superhero poster","open poster studio","पोस्टर बनाओ","पोस्टर बनाइए"].contains(phrase) {
+                last = nil
                 return .poster
             }
             let directions: [(Placement, [String])] = [
@@ -136,6 +141,10 @@ public enum Commands {
             for app in MacApp.allCases {
                 let names = app.aliases + (app == last ? ["it","that","that one","इसे","इसको"] : [])
                 for name in names {
+                    if phrase == "inspect " + name || phrase == name + " की विंडो देखो" {
+                        last = app
+                        return .inspect(app)
+                    }
                     if phrase == "minimize " + name || phrase == "minimise " + name || phrase == name + " छोटा करो" {
                         last = app
                         return .minimize(app)

@@ -39,6 +39,10 @@ final class AutonomousGoal: Goal {
     func observe(previousEvidence: String?) async throws -> CanopyEngine.Observation {
         let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         switch step {
+        case .inspect(let app):
+            let evidence = try await WindowInspection.inspect(app)
+            workspace.previousApp = app
+            return .satisfied(evidence)
         case .open(let app, let placement):
             if front == app.bundle && (placement == nil || result != nil) {
                 workspace.previousApp = app
@@ -53,13 +57,19 @@ final class AutonomousGoal: Goal {
             }
             if !AXIsProcessTrusted() { throw DesktopError.permission }
         case .browser, .poster, .game:
-            if workspace.section == destination && NSApp.isActive { return .satisfied("Opened " + destination.rawValue) }
+            if workspace.section == destination && NSApp.isActive {
+                workspace.previousApp = nil
+                return .satisfied("Opened " + destination.rawValue)
+            }
             if activated { return .waiting("Waiting for Canopy") }
         case .trains, .weather, .video, .route:
             if !activated { return .ready(id: "present", label: "Show Web") }
             guard workspace.section == .browser else { throw WebTaskError.navigationChanged }
             if delivered {
-                if let evidence = try web.poll() { return .satisfied(evidence) }
+                if let evidence = try web.poll() {
+                    workspace.previousApp = nil
+                    return .satisfied(evidence)
+                }
                 return .waiting("Reading matching page values…")
             }
         case .saveResult, .draft:
@@ -102,6 +112,7 @@ final class AutonomousGoal: Goal {
 
     func dispatch(_ id: String) async throws {
         switch step {
+        case .inspect: throw ControlError.blocked
         case .open(let app, let placement):
             result = try await Desktop.perform(app, placement: placement, display: workspace.displayID) { [workspace] frame in
                 guard !Task.isCancelled else { return }

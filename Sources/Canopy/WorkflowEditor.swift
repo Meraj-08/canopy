@@ -1,0 +1,115 @@
+import SwiftUI
+import CanopyDesktop
+import CanopyEngine
+
+struct WorkflowEditor: View {
+    @ObservedObject var model: Workspace
+    @Environment(\.dismiss) private var dismiss
+
+    private var compiled: Result<[Intent], Error> {
+        Result { try WorkflowPlan.parse(model.workflowSource, previous: model.previousApp) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label("Build a workflow", systemImage: "list.number").font(.title2.bold())
+                Spacer()
+                Menu("Examples") {
+                    Button("Inspect Calculator") { model.workflowSource = "Open Calculator\nInspect it" }
+                    Button("Save a train lookup") {
+                        model.workflowSource = "Find trains from Bengaluru to Mysore\nSave result to TextEdit\nInspect TextEdit"
+                    }
+                    Button("हिंदी में ड्राफ़्ट") {
+                        model.workflowSource = "कैलकुलेटर खोलो\nटेक्स्ट एडिट में लिखो नमस्ते\nटेक्स्ट एडिट की विंडो देखो"
+                    }
+                }.fixedSize()
+            }
+            Text("One command per line. Check all steps before running. A line after a draft starts a new command.")
+                .foregroundStyle(.secondary)
+            TextEditor(text: $model.workflowSource)
+                .font(.system(.body, design: .monospaced))
+                .autocorrectionDisabled()
+                .frame(height: 130)
+                .padding(6)
+                .background(.background, in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(.secondary.opacity(0.35)))
+                .accessibilityLabel("Workflow commands")
+            switch compiled {
+            case .failure(let error):
+                Label(error.localizedDescription, systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange).frame(height: 140, alignment: .top)
+            case .success(let steps):
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(Array(steps.enumerated()), id: \.offset) { index, step in
+                            HStack(alignment: .top) {
+                                Text(String(index + 1)).bold().foregroundStyle(.blue)
+                                Text(step.summary).textSelection(.enabled)
+                            }
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }.frame(height: 140)
+            }
+            HStack {
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("Use workflow") {
+                    model.instructions = model.workflowSource
+                    model.outcome = "Review"
+                    dismiss()
+                }.buttonStyle(.borderedProminent).disabled((try? compiled.get()) == nil)
+            }
+        }.padding(22).frame(width: 510)
+    }
+}
+
+struct RunDetails: View {
+    let receipts: [RunReceipt]
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Recent runs").font(.title2.bold())
+            Text("Last 20 runs in this session, newest first. Timings begin after review. No commands or page contents are stored here.")
+                .foregroundStyle(.secondary)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(receipts, id: \.id) { receipt in
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text(receipt.phase.rawValue.capitalized).bold()
+                                Spacer()
+                                Text("\(receipt.actions) actions · \(receipt.observations) observations")
+                            }
+                            Text(receipt.summary).font(.caption)
+                            Grid(alignment: .leading, horizontalSpacing: 16) {
+                                GridRow {
+                                    Text("Step")
+                                    Text("Status")
+                                    Text("Actions")
+                                    Text("Waiting")
+                                    Text("Total")
+                                }.foregroundStyle(.secondary)
+                                ForEach(receipt.goals, id: \.index) { goal in
+                                    GridRow {
+                                        Text("\(goal.index)")
+                                        Text(goal.phase.rawValue)
+                                        Text("\(goal.actions)")
+                                        Text("\(goal.waitingMS) ms")
+                                        Text("\(goal.durationMS) ms")
+                                    }
+                                }
+                            }.monospacedDigit()
+                        }
+                        Divider()
+                    }
+                }.padding(.trailing, 8)
+            }
+            HStack {
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+        }.padding(22).frame(width: 515, height: 475)
+    }
+}

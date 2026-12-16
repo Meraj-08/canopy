@@ -1,3 +1,4 @@
+import CanopyEngine
 import AppKit
 import SwiftUI
 import CanopyCore
@@ -15,6 +16,7 @@ struct CanopyApp: App {
                 .onAppear { NSApp.activate(ignoringOtherApps: true) }
                 .onDisappear { model.stop() }
                 .task {
+                    if CommandLine.arguments.contains("--workflow-test") { await model.workflowSmokeTest() }
                     if CommandLine.arguments.contains("--engine-test") { await model.engineSmokeTest() }
                     if CommandLine.arguments.contains("--self-test") { await model.smokeTest() }
                     if CommandLine.arguments.contains("--desktop-test") { await model.desktopSmokeTest() }
@@ -43,6 +45,10 @@ struct MenuControls: View {
 final class Workspace: ObservableObject {
     @Published var section: SectionName = CommandLine.arguments.contains("--self-test") ? .notes : .desktop
     @Published var instructions = "Open Calculator"
+    @Published var editing = false
+    @Published var history = false
+    @Published var workflowSource = ""
+    @Published var receipts = [RunReceipt]()
     @Published var progress = ""
     @Published var desktopStatus = "Edit a command or record one, then review and run."
     @Published var plannerVisible = false

@@ -57,9 +57,22 @@ private struct DesktopView: View {
                     }
                 }.frame(width: 240).disabled(model.running)
             }
-            TextField("Open Calculator", text: $model.instructions)
-                .textFieldStyle(.roundedBorder).controlSize(.large).disabled(model.running)
-            if !model.running && !model.plannerVisible {
+            HStack {
+                if model.instructions.contains("\n") {
+                    Button("Edit multiline workflow…") { model.workflowSource = model.instructions; model.editing = true }
+                    Spacer()
+                } else {
+                    TextField("Open Calculator", text: $model.instructions)
+                        .textFieldStyle(.roundedBorder).controlSize(.large)
+                    Button("Compose…") { model.workflowSource = model.instructions; model.editing = true }
+                }
+                Button { model.history = true } label: { Image(systemName: "clock.arrow.circlepath") }
+                    .disabled(model.receipts.isEmpty).help("Recent run timings")
+                    .accessibilityLabel("Recent run timings")
+            }.disabled(model.running)
+                .sheet(isPresented: $model.editing) { WorkflowEditor(model: model) }
+                .sheet(isPresented: $model.history) { RunDetails(receipts: model.receipts) }
+            if !model.running && !model.plannerVisible && !model.editing {
                 VoiceControls { command in
                     if !model.running { model.instructions = command }
                 }
@@ -113,7 +126,7 @@ private struct DesktopView: View {
 }
 
 extension Workspace {
-    var plan: [Intent]? { try? Commands.parse(instructions, previous: previousApp) }
+    var plan: [Intent]? { try? WorkflowPlan.parse(instructions, previous: previousApp) }
 
     func runSteps() {
         guard !running, let steps = plan else { return }
@@ -131,8 +144,11 @@ extension Workspace {
                 default: break
                 }
             }
+            let receipt = RunReceipt(run)
+            receipts = [receipt] + receipts.prefix(19)
             outcome = run.complete ? "Complete" : (Task.isCancelled ? "Stopped" : "Incomplete")
             desktopStatus += "Verified \(run.events.filter { $0.phase == .verified }.count)/\(steps.count) · \(run.actions) action\(run.actions == 1 ? "" : "s") · \(run.observations) observations"
+            desktopStatus += "\n" + receipt.summary
         }
     }
 
