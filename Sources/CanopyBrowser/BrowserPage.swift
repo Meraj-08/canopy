@@ -16,16 +16,30 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     @Published private(set) var evidence: String?
     private var observation = UUID()
 
+    private(set) var navigationID: UUID?
+    private var requested: WKNavigation?
+    private(set) var verifiedEvidence: (url: URL, summary: String)?
+    private(set) var reading = false
+
+    func relinquish() {
+        navigationID = nil
+        requested = nil
+        invalidateEvidence()
+    }
+
     func readValues() {
         guard let view = page, let source = view.url, !loading, !needsCheck,
               error == nil, !WebTarget.humanCheck(source, title: view.title) else { return }
         let token = UUID()
         observation = token
+        reading = true
+        verifiedEvidence = nil
         evidence = nil
         view.evaluateJavaScript("document.body?.innerText.slice(0,50000) ?? ''", in: nil,
                                 in: .defaultClient) { [weak self, weak view] result in
             guard let self, let view, self.page === view, view.url == source,
                   token == self.observation, !self.loading, !self.needsCheck else { return }
+            self.reading = false
             guard case .success(let raw) = result, let text = raw as? String else {
                 self.evidence = "Page text unavailable."
                 return
@@ -34,11 +48,16 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
             let time = Date.now.formatted(date: .omitted, time: .standard)
             self.evidence = values.isEmpty ? "No matching values found. Review this page." :
                 time + " · Page mentions " + values.joined(separator: " · ")
+            if !values.isEmpty, let summary = self.evidence {
+                self.verifiedEvidence = (source, summary)
+            }
         }
     }
 
     private func invalidateEvidence() {
         observation = UUID()
+        reading = false
+        verifiedEvidence = nil
         evidence = nil
     }
 
@@ -71,11 +90,12 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         error = nil
         location = url
         needsCheck = false
-        view.load(URLRequest(url: url, timeoutInterval: 35))
+        navigationID = UUID()
+        requested = view.load(URLRequest(url: url, timeoutInterval: 35))
     }
 
     func reset() {
-        invalidateEvidence()
+        relinquish()
         page?.navigationDelegate = nil
         page?.uiDelegate = nil
         page?.stopLoading()
@@ -90,7 +110,7 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     }
 
     func cancel() {
-        invalidateEvidence()
+        relinquish()
         page?.stopLoading()
         page?.pauseAllMediaPlayback(completionHandler: nil)
         loading = false
@@ -124,6 +144,7 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        if navigation !== requested { relinquish() }
         invalidateEvidence()
         loading = true
         error = nil

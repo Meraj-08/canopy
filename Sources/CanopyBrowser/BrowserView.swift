@@ -6,7 +6,11 @@ import WebKit
 private final class Board: NSObject, ObservableObject, NSWindowDelegate {
     static let shared = Board()
     let pages = WebTarget.allCases.map { BrowserPage($0) }
-    @Published var selection: WebTarget?
+    @Published var selection: WebTarget? {
+        didSet {
+            if let oldValue, oldValue != selection { page(oldValue).relinquish() }
+        }
+    }
     @Published var scratch = ""
     @Published private(set) var expanded = false
     private var window: NSWindow?
@@ -194,4 +198,17 @@ private struct Pane: View {
         case .rail: "View trains on ixigo"
         }
     }
+}
+
+@MainActor
+extension BrowserView {
+    static func selectForTask(_ target: WebTarget) throws -> BrowserPage {
+        let board = Board.shared
+        if let selection = board.selection, board.page(selection).needsCheck { throw WebTaskError.humanCheck }
+        board.selection = target
+        if board.expanded { board.expand() }
+        return board.page(target)
+    }
+
+    static func isSelected(_ target: WebTarget) -> Bool { Board.shared.selection == target }
 }
