@@ -23,6 +23,31 @@ Enter a command or record a short phrase, check the proposed steps and choose **
 
 Supported apps include Calculator, TextEdit, Preview, Safari, Finder, Notes, Google Chrome, Calendar, Photos, Maps, Chess, Clock, Music, Freeform, Photo Booth, Photoshop and ChatGPT. Opening an app does not guarantee it has an open document. Placement requires a standard, resizable focused window. A dialog or unsupported size can prevent completion. The app may partially move before verification fails. Stop prevents remaining steps but cannot recall a native action already sent.
 
+## Compose a workflow
+
+In **Desktop → Compose**, enter one command per line. Review the expanded list, choose **Use workflow**, then **Run steps**. The entire workflow must compile before the first action. Up to five goals can run together.
+
+```text
+कैलकुलेटर खोलो
+Find trains from Bengaluru to Mysore
+Save result to TextEdit
+Inspect TextEdit
+```
+
+Each save requires a web lookup immediately before it. Canopy reads matching values from the page and writes them with the URL to a new file under `~/Library/Application Support/Canopy/Drafts`. Sites may require a manual check. Review the page if a lookup stops. A stopped run can leave a created draft behind.
+
+**Inspect** only reads the named foreground app. For example, use `Open Calculator` followed by `Inspect it`. With Accessibility enabled Canopy checks the focused window. Otherwise it reports the first visible normal window for that process after three consistent samples. Window position and size are in points. The clock button shows timings for up to 20 recent runs in memory.
+
+### Reproduce the app benchmark
+
+After building, leave the Mac idle while the test brings apps forward. Each round opens Calculator, checks that a wrong-target inspection stops before a write, and creates a Hindi TextEdit draft. Adding `--include-trains` loads ixigo and creates a second draft per round. One round runs by default. The maximum is ten.
+
+```sh
+dist/Canopy.app/Contents/MacOS/Canopy --workflow-test --rounds 3 --include-trains > /tmp/canopy-report.json
+```
+
+Exit status 0 means all scenarios matched. The JSON report includes per-step timings, attempts and aggregate rows. A failed precondition halts the remaining work. Unattempted checks stay in the denominator with missing receipts. Percentiles use nearest rank over unique passing runs. The wrong-target scenario expects a block with zero actions. Its time measures rejection latency. Run timings exclude speech recognition and review.
+
 ## Web and local planning
 
 In **Web**, open the route, music and weather links individually. The fourth pane holds local scratch notes. Expand the board for more room, or focus a single pane to access zoom, search and URL notes. YouTube starts with the requested finale search. Trains opens the Bengaluru–Mysore listing on ixigo. Sites receive normal web requests when you navigate. This is a separate ephemeral WebKit session with no access to your Chrome profile.

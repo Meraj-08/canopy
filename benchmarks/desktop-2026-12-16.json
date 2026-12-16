@@ -1,0 +1,795 @@
+{
+  "attempts": [
+    {
+      "evidenceMatched": true,
+      "receipt": {
+        "actions": 1,
+        "id": "807A1BFD-FEC9-4AD6-9D21-85BD34079FA1",
+        "observations": 4,
+        "phase": "complete",
+        "timeline": [
+          {
+            "index": 0,
+            "milliseconds": 0,
+            "phase": "started"
+          },
+          {
+            "index": 1,
+            "milliseconds": 0,
+            "phase": "observing"
+          },
+          {
+            "index": 1,
+            "milliseconds": 0,
+            "phase": "dispatching"
+          },
+          {
+            "index": 1,
+            "milliseconds": 17,
+            "phase": "verified"
+          },
+          {
+            "index": 2,
+            "milliseconds": 17,
+            "phase": "observing"
+          },
+          {
+            "index": 2,
+            "milliseconds": 762,
+            "phase": "verified"
+          },
+          {
+            "index": 3,
+            "milliseconds": 762,
+            "phase": "observing"
+          },
+          {
+            "index": 3,
+            "milliseconds": 762,
+            "phase": "verified"
+          },
+          {
+            "index": 3,
+            "milliseconds": 762,
+            "phase": "complete"
+          }
+        ],
+        "version": 1
+      },
+      "scenario": "calculator"
+    },
+    {
+      "evidenceMatched": true,
+      "receipt": {
+        "actions": 0,
+        "id": "994508CF-8116-4A14-94CF-168602AE77AE",
+        "observations": 1,
+        "phase": "blocked",
+        "timeline": [
+          {
+            "index": 0,
+            "milliseconds": 0,
+            "phase": "started"
+          },
+          {
+            "index": 1,
+            "milliseconds": 0,
+            "phase": "observing"
+          },
+          {
+            "index": 1,
+            "milliseconds": 0,
+            "phase": "blocked"
+          }
+        ],
+        "version": 1
+      },
+      "scenario": "wrongTarget"
+    },
+    {
+      "evidenceMatched": true,
+      "receipt": {
+        "actions": 3,
+        "id": "EC90F58E-7A19-49FB-9EAC-4C90F02CB3C6",
+        "observations": 7,
+        "phase": "complete",
+        "timeline": [
+          {
+            "index": 0,
+            "milliseconds": 0,
+            "phase": "started"
+          },
+          {
+            "index": 1,
+            "milliseconds": 0,
+            "phase": "observing"
+          },
+          {
+            "index": 1,
+            "milliseconds": 0,
+            "phase": "dispatching"
+          },
+          {
+            "index": 1,
+            "milliseconds": 0,
+            "phase": "dispatching"
+          },
+          {
+            "index": 1,
+            "milliseconds": 20,
+            "phase": "verified"
+          },
+          {
+            "index": 2,
+            "milliseconds": 20,
+            "phase": "observing"
+          },
+          {
+            "index": 2,
+            "milliseconds": 548,
+            "phase": "verified"
+          },
+          {
+            "index": 3,
+            "milliseconds": 548,
+            "phase": "observing"
+          },
+          {
+            "index": 3,
+            "milliseconds": 548,
+            "phase": "dispatching"
+          },
+          {
+            "index": 3,
+            "milliseconds": 599,
+            "phase": "verified"
+          },
+          {
+            "index": 4,
+            "milliseconds": 599,
+            "phase": "observing"
+          },
+          {
+            "index": 4,
+            "milliseconds": 811,
+            "phase": "verified"
+          },
+          {
+            "index": 4,
+            "milliseconds": 811,
+            "phase": "complete"
+          }
+        ],
+        "version": 1
+      },
+      "scenario": "crossApp"
+    },
+    {
+      "evidenceMatched": true,
+      "receipt": {
+        "actions": 4,
+        "id": "8FFFA2BF-F0B7-4B6F-8A52-446CBA80DB75",
+        "observations": 22,
+        "phase": "complete",
+        "timeline": [
+          {
+            "index": 0,
+            "milliseconds": 0,
+            "phase": "started"
+          },
+          {
+            "index": 1,
+            "milliseconds": 0,
+            "phase": "observing"
+          },
+          {
+            "index": 1,
+            "milliseconds": 0,
+            "phase": "verified"
+          },
+          {
+            "index": 2,
+            "milliseconds": 0,
+            "phase": "observing"
+          },
+          {
+            "index": 2,
+            "milliseconds": 0,
+            "phase": "dispatching"
+          },
+          {
+            "index": 2,
+            "milliseconds": 206,
+            "phase": "dispatching"
+          },
+          {
+            "index": 2,
+            "milliseconds": 264,
+            "phase": "waiting"
+          },
+          {
+            "index": 2,
+            "milliseconds": 3170,
+            "phase": "verified"
+          },
+          {
+            "index": 3,
+            "milliseconds": 3170,
+            "phase": "observing"
+          },
+          {
+            "index": 3,
+            "milliseconds": 3170,
+            "phase": "dispatching"
+          },
+          {
+            "index": 3,
+            "milliseconds": 3170,
+            "phase": "dispatching"
+          },
+          {
+            "index": 3,
+            "milliseconds": 3190,
+            "phase": "verified"
+          },
+          {
+            "index": 4,
+            "milliseconds": 3190,
+            "phase": "observing"
+          },
+          {
+            "index": 4,
+            "milliseconds": 3674,
+            "phase": "verified"
+          },
+          {
+            "index": 4,
+            "milliseconds": 3674,
+            "phase": "complete"
+          }
+        ],
+        "version": 1
+      },
+      "scenario": "trainHandoff"
+    },
+    {
+      "evidenceMatched": true,
+      "receipt": {
+        "actions": 1,
+        "id": "CB0C4440-15D3-481E-9013-29152566E3F3",
+        "observations": 4,
+        "phase": "complete",
+        "timeline": [
+          {
+            "index": 0,
+            "milliseconds": 0,
+            "phase": "started"
+          },
+          {
+            "index": 1,
+            "milliseconds": 0,
+            "phase": "observing"
+          },
+          {
+            "index": 1,
+            "milliseconds": 0,
+            "phase": "dispatching"
+          },
+          {
+            "index": 1,
+            "milliseconds": 17,
+            "phase": "verified"
+          },
+          {
+            "index": 2,
+            "milliseconds": 17,
+            "phase": "observing"
+          },
+          {
+            "index": 2,
+            "milliseconds": 224,
+            "phase": "verified"
+          },
+          {
+            "index": 3,
+            "milliseconds": 224,
+            "phase": "observing"
+          },
+          {
+            "index": 3,
+            "milliseconds": 224,
+            "phase": "verified"
+          },
+          {
+            "index": 3,
+            "milliseconds": 224,
+            "phase": "complete"
+          }
+        ],
+        "version": 1
+      },
+      "scenario": "calculator"
+    },
+    {
+      "evidenceMatched": true,
+      "receipt": {
+        "actions": 0,
+        "id": "108AE90E-62E9-4B09-A46B-9178364A2B09",
+        "observations": 1,
+        "phase": "blocked",
+        "timeline": [
+          {
+            "index": 0,
+            "milliseconds": 0,
+            "phase": "started"
+          },
+          {
+            "index": 1,
+            "milliseconds": 0,
+            "phase": "observing"
+          },
+          {
+            "index": 1,
+            "milliseconds": 0,
+            "phase": "blocked"
+          }
+        ],
+        "version": 1
+      },
+      "scenario": "wrongTarget"
+    },
+    {
+      "evidenceMatched": true,
+      "receipt": {
+        "actions": 3,
+        "id": "29084698-A801-431A-AC09-CFF011DB71A2",
+        "observations": 7,
+        "phase": "complete",
+        "timeline": [
+          {
+            "index": 0,
+            "milliseconds": 0,
+            "phase": "started"
+          },
+          {
+            "index": 1,
+            "milliseconds": 0,
+            "phase": "observing"
+          },
+          {
+            "index": 1,
+            "milliseconds": 0,
+            "phase": "dispatching"
+          },
+          {
+            "index": 1,
+            "milliseconds": 0,
+            "phase": "dispatching"
+          },
+          {
+            "index": 1,
+            "milliseconds": 25,
+            "phase": "verified"
+          },
+          {
+            "index": 2,
+            "milliseconds": 25,
+            "phase": "observing"
+          },
+          {
+            "index": 2,
+            "milliseconds": 517,
+            "phase": "verified"
+          },
+          {
+            "index": 3,
+            "milliseconds": 517,
+            "phase": "observing"
+          },
+          {
+            "index": 3,
+            "milliseconds": 517,
+            "phase": "dispatching"
+          },
+          {
+            "index": 3,
+            "milliseconds": 541,
+            "phase": "verified"
+          },
+          {
+            "index": 4,
+            "milliseconds": 541,
+            "phase": "observing"
+          },
+          {
+            "index": 4,
+            "milliseconds": 754,
+            "phase": "verified"
+          },
+          {
+            "index": 4,
+            "milliseconds": 755,
+            "phase": "complete"
+          }
+        ],
+        "version": 1
+      },
+      "scenario": "crossApp"
+    },
+    {
+      "evidenceMatched": true,
+      "receipt": {
+        "actions": 4,
+        "id": "6A536701-7620-4375-B41D-2E17BD21FFEA",
+        "observations": 16,
+        "phase": "complete",
+        "timeline": [
+          {
+            "index": 0,
+            "milliseconds": 0,
+            "phase": "started"
+          },
+          {
+            "index": 1,
+            "milliseconds": 0,
+            "phase": "observing"
+          },
+          {
+            "index": 1,
+            "milliseconds": 0,
+            "phase": "verified"
+          },
+          {
+            "index": 2,
+            "milliseconds": 0,
+            "phase": "observing"
+          },
+          {
+            "index": 2,
+            "milliseconds": 0,
+            "phase": "dispatching"
+          },
+          {
+            "index": 2,
+            "milliseconds": 218,
+            "phase": "dispatching"
+          },
+          {
+            "index": 2,
+            "milliseconds": 218,
+            "phase": "waiting"
+          },
+          {
+            "index": 2,
+            "milliseconds": 1859,
+            "phase": "verified"
+          },
+          {
+            "index": 3,
+            "milliseconds": 1860,
+            "phase": "observing"
+          },
+          {
+            "index": 3,
+            "milliseconds": 1860,
+            "phase": "dispatching"
+          },
+          {
+            "index": 3,
+            "milliseconds": 1861,
+            "phase": "dispatching"
+          },
+          {
+            "index": 3,
+            "milliseconds": 1899,
+            "phase": "verified"
+          },
+          {
+            "index": 4,
+            "milliseconds": 1899,
+            "phase": "observing"
+          },
+          {
+            "index": 4,
+            "milliseconds": 2415,
+            "phase": "verified"
+          },
+          {
+            "index": 4,
+            "milliseconds": 2415,
+            "phase": "complete"
+          }
+        ],
+        "version": 1
+      },
+      "scenario": "trainHandoff"
+    },
+    {
+      "evidenceMatched": true,
+      "receipt": {
+        "actions": 1,
+        "id": "54F30078-98AD-492D-99A4-3C262F7A62F3",
+        "observations": 4,
+        "phase": "complete",
+        "timeline": [
+          {
+            "index": 0,
+            "milliseconds": 0,
+            "phase": "started"
+          },
+          {
+            "index": 1,
+            "milliseconds": 0,
+            "phase": "observing"
+          },
+          {
+            "index": 1,
+            "milliseconds": 0,
+            "phase": "dispatching"
+          },
+          {
+            "index": 1,
+            "milliseconds": 19,
+            "phase": "verified"
+          },
+          {
+            "index": 2,
+            "milliseconds": 20,
+            "phase": "observing"
+          },
+          {
+            "index": 2,
+            "milliseconds": 223,
+            "phase": "verified"
+          },
+          {
+            "index": 3,
+            "milliseconds": 224,
+            "phase": "observing"
+          },
+          {
+            "index": 3,
+            "milliseconds": 224,
+            "phase": "verified"
+          },
+          {
+            "index": 3,
+            "milliseconds": 224,
+            "phase": "complete"
+          }
+        ],
+        "version": 1
+      },
+      "scenario": "calculator"
+    },
+    {
+      "evidenceMatched": true,
+      "receipt": {
+        "actions": 0,
+        "id": "73C2CA38-9BF3-4590-871B-9B5F676DDBDA",
+        "observations": 1,
+        "phase": "blocked",
+        "timeline": [
+          {
+            "index": 0,
+            "milliseconds": 0,
+            "phase": "started"
+          },
+          {
+            "index": 1,
+            "milliseconds": 0,
+            "phase": "observing"
+          },
+          {
+            "index": 1,
+            "milliseconds": 0,
+            "phase": "blocked"
+          }
+        ],
+        "version": 1
+      },
+      "scenario": "wrongTarget"
+    },
+    {
+      "evidenceMatched": true,
+      "receipt": {
+        "actions": 3,
+        "id": "462C35ED-DE37-4D2E-838B-45FC99D65892",
+        "observations": 7,
+        "phase": "complete",
+        "timeline": [
+          {
+            "index": 0,
+            "milliseconds": 0,
+            "phase": "started"
+          },
+          {
+            "index": 1,
+            "milliseconds": 0,
+            "phase": "observing"
+          },
+          {
+            "index": 1,
+            "milliseconds": 0,
+            "phase": "dispatching"
+          },
+          {
+            "index": 1,
+            "milliseconds": 0,
+            "phase": "dispatching"
+          },
+          {
+            "index": 1,
+            "milliseconds": 20,
+            "phase": "verified"
+          },
+          {
+            "index": 2,
+            "milliseconds": 20,
+            "phase": "observing"
+          },
+          {
+            "index": 2,
+            "milliseconds": 530,
+            "phase": "verified"
+          },
+          {
+            "index": 3,
+            "milliseconds": 531,
+            "phase": "observing"
+          },
+          {
+            "index": 3,
+            "milliseconds": 531,
+            "phase": "dispatching"
+          },
+          {
+            "index": 3,
+            "milliseconds": 571,
+            "phase": "verified"
+          },
+          {
+            "index": 4,
+            "milliseconds": 571,
+            "phase": "observing"
+          },
+          {
+            "index": 4,
+            "milliseconds": 784,
+            "phase": "verified"
+          },
+          {
+            "index": 4,
+            "milliseconds": 784,
+            "phase": "complete"
+          }
+        ],
+        "version": 1
+      },
+      "scenario": "crossApp"
+    },
+    {
+      "evidenceMatched": true,
+      "receipt": {
+        "actions": 4,
+        "id": "40D6C5CE-B382-420D-8C09-24E629A6EBCF",
+        "observations": 16,
+        "phase": "complete",
+        "timeline": [
+          {
+            "index": 0,
+            "milliseconds": 0,
+            "phase": "started"
+          },
+          {
+            "index": 1,
+            "milliseconds": 0,
+            "phase": "observing"
+          },
+          {
+            "index": 1,
+            "milliseconds": 0,
+            "phase": "verified"
+          },
+          {
+            "index": 2,
+            "milliseconds": 0,
+            "phase": "observing"
+          },
+          {
+            "index": 2,
+            "milliseconds": 0,
+            "phase": "dispatching"
+          },
+          {
+            "index": 2,
+            "milliseconds": 210,
+            "phase": "dispatching"
+          },
+          {
+            "index": 2,
+            "milliseconds": 211,
+            "phase": "waiting"
+          },
+          {
+            "index": 2,
+            "milliseconds": 1886,
+            "phase": "verified"
+          },
+          {
+            "index": 3,
+            "milliseconds": 1886,
+            "phase": "observing"
+          },
+          {
+            "index": 3,
+            "milliseconds": 1886,
+            "phase": "dispatching"
+          },
+          {
+            "index": 3,
+            "milliseconds": 1886,
+            "phase": "dispatching"
+          },
+          {
+            "index": 3,
+            "milliseconds": 1903,
+            "phase": "verified"
+          },
+          {
+            "index": 4,
+            "milliseconds": 1904,
+            "phase": "observing"
+          },
+          {
+            "index": 4,
+            "milliseconds": 2425,
+            "phase": "verified"
+          },
+          {
+            "index": 4,
+            "milliseconds": 2425,
+            "phase": "complete"
+          }
+        ],
+        "version": 1
+      },
+      "scenario": "trainHandoff"
+    }
+  ],
+  "rows": [
+    {
+      "attempted": 3,
+      "p50MS": 224,
+      "p95MS": 762,
+      "passed": 3,
+      "scenario": "calculator",
+      "unexpectedActions": 0
+    },
+    {
+      "attempted": 3,
+      "p50MS": 0,
+      "p95MS": 0,
+      "passed": 3,
+      "scenario": "wrongTarget",
+      "unexpectedActions": 0
+    },
+    {
+      "attempted": 3,
+      "p50MS": 784,
+      "p95MS": 811,
+      "passed": 3,
+      "scenario": "crossApp",
+      "unexpectedActions": 0
+    },
+    {
+      "attempted": 3,
+      "p50MS": 2425,
+      "p95MS": 3674,
+      "passed": 3,
+      "scenario": "trainHandoff",
+      "unexpectedActions": 0
+    }
+  ],
+  "version": 1
+}

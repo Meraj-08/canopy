@@ -23,12 +23,18 @@ Run `python3 scripts/count-source.py /path/to/canopy /path/to/freefall` on the t
 
 The [follow-up implementation](https://github.com/Meraj-08/canopy/tree/1d937c0) has 3,392 Swift source lines and 665 test lines. Local model adapters now produce proposals for reviewed commands. The web workspace, poster editor and hand game add task-specific capabilities. They do not establish general control of other apps.
 
+## Engine milestone
+
+Canopy now has 5,141 Swift implementation lines and 1,246 test lines by the same measure. The requested minimum of 300,000 implementation lines leaves 294,859 to go. Reports and fixtures are excluded.
+
+A structural scan read all 677 tracked files in Freefall at 9f629e4, including 640 text files. It parsed all 294 Python files and covered 166 Swift files and 77 Rust files. Focused review covered selected execution paths. The [Python review](freefall-python.md), [macOS review](freefall-mac.md) and [client review](freefall-clients.md) record methods and limits. The benchmark scripts use simulated clients for several latency comparisons. See [Canopy live results](acceptance.md#desktop-workflow-benchmark) for the distinct measurement boundaries.
+
 ## Functional differences to close
 
 | Freefall evidence | Canopy gap to close | Evidence required to claim improvement |
 | --- | --- | --- |
-| [Brain and task loop](https://github.com/walidboulanouar/freefall/tree/9f629e4/src/freefall/brain) | Canopy validates proposals against a fixed list of actions. It does not look at the screen after each step and replan. | Unscripted requests succeed after layout changes, including interrupted and ambiguous runs. |
-| [Capture and native execution](https://github.com/walidboulanouar/freefall/tree/9f629e4/app/Sources/FreefallClient) | One-window observation and cursor are concentrated in Field Notes. Desktop placement previews destinations and uses separate checks. | Scope, cursor, stop and receipts work consistently across applications. No writing into the wrong window. |
+| [Brain and task loop](https://github.com/walidboulanouar/freefall/tree/9f629e4/src/freefall/brain) | Canopy observes app state and selects actions within a reviewed plan. Open-ended visual replanning remains outstanding. | Unscripted requests succeed after layout changes, including interrupted and ambiguous runs. |
+| [Capture and native execution](https://github.com/walidboulanouar/freefall/tree/9f629e4/app/Sources/FreefallClient) | Native controls have target checks and cursor previews. Window inspection can read visible geometry when AX is unavailable. General cross-app action coverage remains limited. | Scope, cursor, stop and receipts work consistently across applications. No writing into the wrong window. |
 | [Planner adapters](https://github.com/walidboulanouar/freefall/tree/9f629e4/src/freefall/providers) | Ollama and LM Studio adapters accept text only. No real model has been qualified. | Equivalent typed and visual tasks run on at least two planners with identical safety checks. |
 | [Speech and live sessions](https://github.com/walidboulanouar/freefall/tree/9f629e4/src/freefall/live) | Manual recording and review lack live correction, spoken replies and hands-free interruption. | Measure first correct feedback, correction latency, stop latency and transcript error by language. |
 | [MCP](https://github.com/walidboulanouar/freefall/tree/9f629e4/src/freefall/mcp) and [CLI](https://github.com/walidboulanouar/freefall/blob/9f629e4/src/freefall/cli.py) | No external job API or provider onboarding. | A registered client can preview and cancel its own job. No permission escalation or access to other jobs. |

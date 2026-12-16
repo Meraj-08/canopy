@@ -2,7 +2,7 @@
 
 Scope follows the supplied walkthrough summary and the [published chapter list](https://gridvids.com/varun-mayya/openai-skydive-live-demo-use-cases) for the [first 12 minutes](https://www.youtube.com/watch?v=nZ7w6HxRoNU). The benchmark substitutes Hindi for Kannada. The video itself was unavailable for frame-by-frame review. See [the gap analysis](benchmark.md) for the remaining work.
 
-With CANOPY_WEB_SMOKE and CANOPY_VISION_TEST enabled, 48 tests passed on the development Mac. The bundled demo and Field Notes smoke tests passed separately. Local mock servers accepted valid plans and verified that both model adapters reject redirects, oversized responses and unsupported instructions. Actual Ollama and LM Studio inference remains untested.
+With CANOPY_WEB_SMOKE, CANOPY_DOCUMENT_TEST and CANOPY_VISION_TEST enabled, 90 tests passed on the development Mac. The bundled demo and Field Notes smoke tests passed separately. Local mock servers accepted valid plans and verified that both model adapters reject redirects, oversized responses and unsupported instructions. Actual Ollama and LM Studio inference remains untested.
 
 | Chapter | Working path | Verified | Remaining |
 | --- | --- | --- | --- |
@@ -24,6 +24,19 @@ The bundled whisper.cpp v1.7.6 base model with the constrained Hindi vocabulary 
 | क्रोम खोलो | नोट्स को बीच मे |
 | गेम खोलो | गेम खोलो |
 | नोट्स खोलो | नोट्स को बी |
+
+## Desktop workflow benchmark
+
+[Raw local receipts](../benchmarks/desktop-2026-12-16.json) from three consecutive rounds in the release build. These measure the engine after review. The scenarios used actual Calculator, TextEdit and WebKit with a live ixigo page. The Hindi command was provided as text. Accessibility was unavailable so window observations used stable visible bounds. TextEdit verification included file identity and bytes, URL delivery and foreground app. The focused document was unconfirmed.
+
+| Scenario | Matched | Median ms | Slowest ms |
+| --- | ---: | ---: | ---: |
+| Activate Calculator, inspect, skip duplicate launch | 3/3 | 224 | 762 |
+| Reject TextEdit inspection while Calculator is active, zero writes | 3/3 | 0 | 0 |
+| Draft Hindi text, inspect TextEdit, activate Calculator and inspect | 3/3 | 784 | 811 |
+| Activate Calculator, look up trains, save evidence and inspect TextEdit | 3/3 | 2,425 | 3,674 |
+
+A zero measures less than one millisecond. Three observations per scenario are useful regression checks with little statistical power. Other web routes and cross-process Accessibility controls still need separate live evaluation.
 
 ## Reproduction
 

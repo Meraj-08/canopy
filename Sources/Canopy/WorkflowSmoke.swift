@@ -1,37 +1,74 @@
 import AppKit
 import CanopyEngine
 
-extension Workspace {
-    // Exercises the same parser, run queue, foreground checks and receipts as the editor.
-    func workflowSmokeTest() async {
-        func run(_ source: String, expected: Phase, verified: Int) async -> RunReceipt {
-            let last = receipts.first?.id
-            instructions = source
-            runSteps()
-            await task?.value
-            print(outcome, desktopStatus)
-            guard let receipt = receipts.first, receipt.id != last,
-                  receipt.phase == expected, receipt.verifiedGoals == verified,
-                  let data = try? JSONEncoder().encode(receipt),
-                  let json = String(data: data, encoding: .utf8),
-                  !json.contains("Canopy workflow") else { exit(1) }
-            print("RECEIPT", json)
-            return receipt
+private extension BenchmarkScenario {
+    var command: String {
+        switch self {
+        case .calculator: "कैलकुलेटर खोलो\nInspect it\nOpen Calculator"
+        case .wrongTarget: "Inspect TextEdit\nDraft in TextEdit: Canopy workflow should not run"
+        case .crossApp: "Draft in TextEdit: Canopy workflow · नमस्ते\nInspect TextEdit\nOpen Calculator\nInspect it"
+        case .trainHandoff: "कैलकुलेटर खोलो\nFind trains from Bengaluru to Mysore\nSave result to TextEdit\nInspect TextEdit"
         }
+    }
 
-        let first = await run("कैलकुलेटर खोलो\nInspect it\nOpen Calculator", expected: .complete, verified: 3)
-        guard first.actions <= 1, desktopStatus.contains(" × "), desktopStatus.contains("already active") else { exit(1) }
+    @MainActor
+    func matches(_ status: String) -> Bool {
+        let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        switch self {
+        case .calculator:
+            return status.contains(" × ") && status.contains("already active") && front == "com.apple.calculator"
+        case .wrongTarget:
+            return status.contains("Open the requested app") && front == "com.apple.calculator"
+        case .crossApp:
+            return status.contains("Draft-") && status.components(separatedBy: " × ").count == 3
+                && front == "com.apple.calculator"
+        case .trainHandoff:
+            return status.contains("Draft-") && status.contains(" × ") && status.contains("www.ixigo.com/")
+                && status.localizedCaseInsensitiveContains(" trains") && front == "com.apple.TextEdit"
+        }
+    }
+}
 
-        let blocked = await run("Inspect TextEdit\nDraft in TextEdit: Canopy workflow should not run",
-                                expected: .blocked, verified: 0)
-        guard blocked.actions == 0, blocked.goals.count == 1,
-              NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.calculator" else { exit(1) }
+extension Workspace {
+    // No command text, file names or URLs are included in the benchmark output.
+    func workflowSmokeTest() async {
+        let args = CommandLine.arguments
+        let online = args.contains("--include-trains")
+        let iterations: Int
+        if let option = args.firstIndex(of: "--rounds") {
+            guard option + 1 < args.count, let n = Int(args[option + 1]), (1...10).contains(n)
+            else { print("Choose between 1 and 10 rounds."); exit(2) }
+            iterations = n
+        } else { iterations = 1 }
 
-        let draft = await run("Draft in TextEdit: Canopy workflow · नमस्ते\nInspect TextEdit\nOpen Calculator\nInspect it",
-                              expected: .complete, verified: 4)
-        guard draft.actions == 3, receipts.count == 3, desktopStatus.contains("Draft-"),
-              desktopStatus.components(separatedBy: " × ").count == 3 else { exit(1) }
-        print("Workflow checks passed")
-        exit(0)
+        var attempts = [BenchmarkAttempt]()
+        var halted = false
+        for _ in 0..<iterations {
+            for scenario in BenchmarkScenario.allCases where online || scenario != .trainHandoff {
+                // Count remaining checks as failures when a safety precondition fails.
+                // In particular, do not test the wrong-app guard with TextEdit active.
+                if halted || (scenario == .wrongTarget &&
+                    NSWorkspace.shared.frontmostApplication?.bundleIdentifier != "com.apple.calculator") {
+                    attempts.append(.init(scenario: scenario, receipt: nil, evidenceMatched: false))
+                    halted = true
+                    continue
+                }
+                let last = receipts.first?.id
+                instructions = scenario.command
+                runSteps()
+                await task?.value
+                let receipt = receipts.first.flatMap { $0.id != last ? $0 : nil }
+                let attempt = BenchmarkAttempt(scenario: scenario, receipt: receipt,
+                                               evidenceMatched: scenario.matches(desktopStatus))
+                attempts.append(attempt)
+                halted = !attempt.passed
+            }
+        }
+        let report = BenchmarkReport(attempts)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(report) else { exit(2) }
+        FileHandle.standardOutput.write(data + Data([10]))
+        exit(report.passed ? 0 : 1)
     }
 }

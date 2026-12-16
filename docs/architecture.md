@@ -1,3 +1,38 @@
+# Reviewed desktop workflows
+
+```mermaid
+flowchart TD
+    E[Desktop editor or reviewed suggestion] --> P[WorkflowPlan.parse]
+    P -->|invalid line or missing evidence source| H[Keep editor open]
+    P -->|up to five expanded goals| R[Review and Run steps]
+    R --> X[ExecutionEngine]
+    X --> O[Observe current goal]
+    O -->|satisfied| V[Record verified evidence]
+    O -->|waiting| T[Wait within deadline]
+    T --> O
+    O -->|ready| G{Fresh action ID and budget?}
+    G -->|yes| A[Dispatch once]
+    A --> O
+    G -->|no| B[Stop and show status]
+    O -->|blocked or cancelled| B
+    V -->|next reviewed goal| O
+    V -->|last goal| D[Complete]
+    B --> M[Redacted RunReceipt]
+    D --> M
+    M --> S[Recent runs in memory]
+    M -->|opt-in benchmark| J[Validate scenario and emit JSON]
+```
+
+Desktop commands use goal-specific observations. A new run gets a fresh engine and goal instances. The workspace prevents simultaneous runs. A verified result is available only to the next goal. A save consumes it as text and cannot turn a page into another command. There is no automatic replay of an uncertain action. The Field Notes coordinator below uses a separate journal.
+
+| Adapter | Evidence | Stop conditions |
+| --- | --- | --- |
+| Desktop | Bundle and foreground process, AX window geometry or minimized state | Focus drift, missing permission, unverified placement |
+| WindowInspection | AX focused frame or repeated matching visible geometry for a single process | Inactive app, changed process or unstable window |
+| AccessibleSession | Rebound element, verified field value, scroll direction or document identity | Ambiguous match, changed control or unexpected value |
+| WebTask | Current pane and navigation, expected URL and matching page evidence | Human challenge, changed page or timeout |
+| DocumentSession | New private file, identity and bytes, TextEdit delivery and foreground, AX document identity when available | Replacement, repeated delivery or missing evidence |
+
 # Field Notes execution path
 
 ```mermaid
