@@ -29,9 +29,9 @@ private final class PointerView: NSView {
     var tip = CGPoint.zero
     var arrival: CGFloat = 1
     private let gradient = NSGradient(colors: [
-        NSColor(srgbRed: 0.36, green: 0.25, blue: 0.68, alpha: 1),
-        NSColor(srgbRed: 0.22, green: 0.14, blue: 0.51, alpha: 1),
-        NSColor(srgbRed: 0.14, green: 0.08, blue: 0.33, alpha: 1)
+        NSColor(srgbRed: 0.06, green: 0.56, blue: 0.97, alpha: 1),
+        NSColor(srgbRed: 0.01, green: 0.38, blue: 0.89, alpha: 1),
+        NSColor(srgbRed: 0.01, green: 0.19, blue: 0.58, alpha: 1)
     ])
 
     private func glow(_ color: NSColor, at center: CGPoint, radius: CGFloat) {
@@ -51,7 +51,7 @@ private final class PointerView: NSView {
         context.scaleBy(x: tip.x > bounds.width - 48 ? -1 : 1, y: tip.y < 48 ? 1 : -1)
         let scale = 1 - 0.20 * pow(1 - arrival, 3) + 0.06 * sin(arrival * .pi * 2) * (1 - arrival)
         context.scaleBy(x: scale, y: scale)
-        glow(NSColor(srgbRed: 0.58, green: 0.46, blue: 1, alpha: 1),
+        glow(NSColor(srgbRed: 0.07, green: 0.47, blue: 1, alpha: 1),
              at: CGPoint(x: 10, y: 18), radius: 21)
         glow(NSColor(srgbRed: 0.32, green: 0.63, blue: 1, alpha: 1),
              at: CGPoint(x: 14, y: 6), radius: 22)
