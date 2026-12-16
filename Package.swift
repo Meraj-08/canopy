@@ -5,6 +5,8 @@ let package = Package(
     name: "Canopy",
     platforms: [.macOS(.v14)],
     targets: [
+        .target(name: "CanopyEngine"),
+        .testTarget(name: "CanopyEngineTests", dependencies: ["CanopyEngine"]),
         .target(name: "CanopyBrowser"),
         .testTarget(name: "CanopyBrowserTests", dependencies: ["CanopyBrowser"]),
         .target(name: "CanopyDesktop"),
