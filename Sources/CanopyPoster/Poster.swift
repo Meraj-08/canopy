@@ -18,6 +18,25 @@ struct Poster {
     static let height = 1800
     let title: String
     let picture: NSImage?
+    var subject: NSImage?
+    var subtitle = ""
+    var face = "HelveticaNeue-Bold"
+    var tracking: CGFloat = 0
+    var scale: CGFloat = 1
+    var horizontal: CGFloat = 0
+    var vertical: CGFloat = 0
+    var lighting = false
+
+    enum Pass: String {
+        case background = "Artwork", subject = "Subject", light = "Lighting"
+    }
+
+    var passes: [Pass] {
+        var result: [Pass] = [.background]
+        if subject != nil { result.append(.subject) }
+        if lighting { result.append(.light) }
+        return result
+    }
 
     init(_ text: String, picture: NSImage? = nil) {
         let name = text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
@@ -26,24 +45,23 @@ struct Poster {
     }
 
     static func read(_ url: URL) throws -> NSImage {
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 2800
-        ]
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
-        else { throw PosterError.image }
+        let image = try Subject.load(url)
         return NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
     }
 
-    private var titleSize: CGFloat {
-        let width = (title as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 100, weight: .black)]).width
-        return min(235, floor(108000 / max(1, width)))
+    private func lettering(_ text: String, _ size: CGFloat, heading: Bool) -> [NSAttributedString.Key: Any] {
+        let name = heading ? face : "HelveticaNeue-Bold"
+        let font = NSFont(name: name, size: size) ?? NSFont.systemFont(ofSize: size, weight: .black)
+        return [.font: font, .foregroundColor: color(0xFFF2CB), .kern: heading ? tracking * size / 1000 : 0]
+    }
+
+    private func titleSize(_ text: String, maximum: CGFloat) -> CGFloat {
+        let width = (text as NSString).size(withAttributes: lettering(text, 100, heading: true)).width
+        return min(maximum, floor(108000 / max(1, width)))
     }
 
     // Drawing uses 72 dpi, bottom-left origin. One canvas unit is one exported pixel.
-    func render(includeType: Bool = true) throws -> NSBitmapImageRep {
+    func render(includeType: Bool = true, pass: Pass? = nil) throws -> NSBitmapImageRep {
         guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Self.width, pixelsHigh: Self.height,
               bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
               bytesPerRow: 0, bitsPerPixel: 0), let context = NSGraphicsContext(bitmapImageRep: bitmap)
@@ -52,6 +70,36 @@ struct Poster {
         defer { NSGraphicsContext.restoreGraphicsState() }
         NSGraphicsContext.current = context
         let canvas = CGRect(x: 0, y: 0, width: 1200, height: 1800)
+        context.cgContext.clear(canvas)
+        if pass == nil || pass == .background { drawBackdrop(canvas) }
+        if (pass == nil || pass == .subject), let subject {
+            let ratio = min(1100 / subject.size.width, 1450 / subject.size.height) * scale
+            let w = ratio * subject.size.width, h = ratio * subject.size.height
+            subject.draw(in: CGRect(x: 600 + horizontal - w / 2, y: 970 + vertical - h / 2, width: w, height: h))
+        }
+        if lighting && (pass == nil || pass == .light) {
+            for (hue, x, y) in [(0x117BFF, 120, 1150), (0xFF671C, 1080, 690)] {
+                let tint = color(hue)
+                NSGradient(colors: [tint.withAlphaComponent(0.65), tint.withAlphaComponent(0.2),
+                                    tint.withAlphaComponent(0)])?
+                    .draw(fromCenter: CGPoint(x: x, y: y), radius: 0,
+                          toCenter: CGPoint(x: x, y: y), radius: 860, options: [])
+            }
+        }
+        if includeType && pass == nil {
+            for (text, baseline, size, heading) in lines {
+                let attributes = lettering(text, size, heading: heading)
+                let font = attributes[.font] as! NSFont
+                let x = (1200 - (text as NSString).size(withAttributes: attributes).width) / 2
+                let y = 1800 - baseline - font.leading + font.descender
+                (text as NSString).draw(at: NSPoint(x: x, y: y), withAttributes: attributes)
+            }
+        }
+        context.flushGraphics()
+        return bitmap
+    }
+
+    private func drawBackdrop(_ canvas: CGRect) {
         if let picture {
             let scale = max(canvas.width / picture.size.width, canvas.height / picture.size.height)
             let frame = CGSize(width: picture.size.width * scale, height: picture.size.height * scale)
@@ -65,23 +113,20 @@ struct Poster {
         let ink = color(0x0C1029)
         NSGradient(starting: ink, ending: ink.withAlphaComponent(0))?
             .draw(in: CGRect(x: 0, y: 0, width: 1200, height: 650), angle: 90)
-        if includeType {
-            for (text, baseline, size, weight) in lines {
-                let font = NSFont.systemFont(ofSize: size, weight: weight)
-                let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color(0xFFF2CB)]
-                let x = (1200 - (text as NSString).size(withAttributes: attributes).width) / 2
-                let y = 1800 - baseline - font.leading + font.descender
-                (text as NSString).draw(at: NSPoint(x: x, y: y), withAttributes: attributes)
-            }
-        }
-        context.flushGraphics()
-        return bitmap
     }
 
-    private var lines: [(String, CGFloat, CGFloat, NSFont.Weight)] {
-        [("C A N O P Y    /    O R I G I N S", 125, 31, .bold),
-         (title, 1570, titleSize, .black),
-         ("T H E   C I T Y   N E V E R   S L E E P S", 1690, 31, .semibold)]
+    private var lines: [(String, CGFloat, CGFloat, Bool)] {
+        let second = subtitle.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        var result: [(String, CGFloat, CGFloat, Bool)] = [("C A N O P Y    /    O R I G I N S", 125, 31, false)]
+        if second.isEmpty {
+            result.append((title, 1570, titleSize(title, maximum: 235), true))
+        } else {
+            let size = min(titleSize(title, maximum: 170), titleSize(second, maximum: 170))
+            result.append((title, 1570 - size * 1.05, size, true))
+            result.append((second, 1570, size, true))
+        }
+        result.append(("T H E   C I T Y   N E V E R   S L E E P S", 1690, 31, false))
+        return result
     }
 
     private func color(_ hex: Int) -> NSColor {
@@ -127,6 +172,7 @@ struct Poster {
                 }
             }
         }
+        guard subject == nil else { return }
         // A windswept cape, armour plates and a split comet insignia.
         shape(color(0x861B37), (560,1150),(375,1050),(116,1010),(0,944),(0,648),(171,775),(355,737),(557,858))
         shape(red, (565,1140),(330,1027),(161,1023),(0,944),(0,845),(154,946),(366,899),(550,1045))
@@ -148,8 +194,8 @@ struct Poster {
 }
 
 extension Poster {
-    func exportPNG(_ url: URL, includeType: Bool = true) throws {
-        guard let bytes = try render(includeType: includeType).representation(using: .png, properties: [:]) else {
+    func exportPNG(_ url: URL, includeType: Bool = true, pass: Pass? = nil) throws {
+        guard let bytes = try render(includeType: includeType, pass: pass).representation(using: .png, properties: [:]) else {
             throw PosterError.render
         }
         try bytes.write(to: url, options: .atomic)
@@ -161,7 +207,9 @@ extension Poster {
     func exportProject(in directory: URL) throws -> URL {
         let folder = directory.appendingPathComponent("Canopy-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
-        try exportPNG(folder.appendingPathComponent("Artwork.png"), includeType: false)
+        for pass in passes {
+            try exportPNG(folder.appendingPathComponent(pass.rawValue + ".png"), includeType: false, pass: pass)
+        }
         let script = folder.appendingPathComponent("Create Poster.jsx")
         let contents = photoshopScript()
         try contents.write(to: script, atomically: true, encoding: .utf8)
@@ -171,22 +219,34 @@ extension Poster {
 
     func photoshopScript() -> String {
         // Escape every UTF-16 unit, including JS delimiters, separators and non-BMP pairs.
-        let layers = lines.map { text, baseline, size, weight in
-            let escaped = text.utf16.map { String(format: "\\u%04X", Int($0)) }.joined()
-            return "caption(\"\(escaped)\", \(baseline), \(size));"
+        func encode(_ text: String) -> String {
+            text.utf16.map { String(format: "\\u%04X", Int($0)) }.joined()
+        }
+        let assets = passes.map { "\"" + $0.rawValue + "\"" }.joined(separator: ", ")
+        let layers = lines.map { text, baseline, size, heading in
+            let name = encode(heading ? face : "HelveticaNeue-Bold")
+            let spacing = heading ? Int(tracking) : 0
+            return "caption(\"\(encode(text))\", \(baseline), \(size), \"\(name)\", \(spacing));"
         }.joined(separator: "\n")
         return """
         #target photoshop
         (function () {
-            var art = new File(new File($.fileName).parent.fsName + "/Artwork.png");
-            if (!art.exists) throw new Error("Keep Artwork.png beside Create Poster.jsx.");
+            var names = [\(assets)];
+            var files = [];
+            for (var n = 0; n < names.length; n++) {
+                var art = new File(new File($.fileName).parent.fsName + "/" + names[n] + ".png");
+                if (!art.exists) throw new Error("Keep all PNG files beside Create Poster.jsx.");
+                files.push(art);
+            }
             var doc = app.documents.add(UnitValue(1200, "px"), UnitValue(1800, "px"), 72,
                 "Canopy Poster", NewDocumentMode.RGB, DocumentFill.TRANSPARENT);
-            var place = new ActionDescriptor();
-            place.putPath(charIDToTypeID("null"), art);
-            executeAction(charIDToTypeID("Plc "), place, DialogModes.NO);
-            doc.activeLayer.name = "Artwork";
-            function caption(label, y, size) {
+            for (var n = 0; n < files.length; n++) {
+                var place = new ActionDescriptor();
+                place.putPath(charIDToTypeID("null"), files[n]);
+                executeAction(charIDToTypeID("Plc "), place, DialogModes.NO);
+                doc.activeLayer.name = names[n];
+            }
+            function caption(label, y, size, face, spacing) {
                 var layer = doc.artLayers.add();
                 layer.kind = LayerKind.TEXT;
                 layer.name = label;
@@ -195,7 +255,8 @@ extension Poster {
                 text.justification = Justification.CENTER;
                 text.position = [UnitValue(600, "px"), UnitValue(y, "px")];
                 text.size = UnitValue(size, "pt");
-                text.fauxBold = true;
+                text.tracking = spacing;
+                try { text.font = face; } catch (e) { text.fauxBold = true; }
                 var ink = new SolidColor();
                 ink.rgb.hexValue = "FFF2CB";
                 text.color = ink;

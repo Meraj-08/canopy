@@ -16,9 +16,42 @@ public enum DesktopError: LocalizedError {
     }
 }
 
+enum WindowStep: Equatable {
+    case resize(CGSize)
+    case move(CGPoint)
+
+    // macOS can clamp growth at the current origin. Shrink before crossing an
+    // edge, move into the destination, then grow inside the available space.
+    static func plan(from current: CGRect, to goal: CGRect) -> [WindowStep] {
+        let transit = CGSize(width: min(current.width, goal.width), height: min(current.height, goal.height))
+        var steps: [WindowStep] = []
+        if current.size != transit { steps.append(.resize(transit)) }
+        if current.origin != goal.origin { steps.append(.move(goal.origin)) }
+        if goal.size != transit { steps.append(.resize(goal.size)) }
+        return steps
+    }
+}
+
 public enum Desktop {
     @MainActor
-    public static func perform(_ app: MacApp, placement: Placement?) async throws -> String {
+    public static func minimize(_ target: MacApp) async throws -> String {
+        guard AXIsProcessTrusted() else { throw DesktopError.permission }
+        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: target.bundle)
+        guard apps.count == 1, let running = apps.first else { throw DesktopError.missing }
+        try Task.checkCancellation()
+        guard running.activate() else { throw DesktopError.activation }
+        for _ in 0..<25 {
+            if running.isActive { break }
+            try await Task.sleep(for: .milliseconds(70))
+        }
+        guard running.isActive else { throw DesktopError.activation }
+        try await adjust(pid: running.processIdentifier, bundle: target.bundle, goal: nil)
+        return target.rawValue + " · minimized"
+    }
+
+    @MainActor
+    public static func perform(_ app: MacApp, placement: Placement?, display: CGDirectDisplayID? = nil,
+                               preview: (@MainActor @Sendable (CGRect) async -> Void)? = nil) async throws -> String {
         try Task.checkCancellation()
         let workspace = NSWorkspace.shared
         guard let url = workspace.urlForApplication(withBundleIdentifier: app.bundle) else { throw DesktopError.missing }
@@ -33,11 +66,13 @@ public enum Desktop {
               workspace.frontmostApplication == launched else { throw DesktopError.activation }
         guard let placement else { return "Activated " + app.rawValue }
         guard let main = NSScreen.screens.first else { throw DesktopError.unsupported }
-        let visible = main.visibleFrame
+        let selected = NSScreen.screens.first { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == display }
+        guard display == nil || selected != nil else { throw DesktopError.focus }
+        let visible = (selected ?? main).visibleFrame
         let area = CGRect(x: visible.minX, y: main.frame.maxY - visible.maxY, width: visible.width, height: visible.height)
         let target = placement.frame(in: area)
         let pid = launched.processIdentifier
-        try await adjust(pid: pid, bundle: app.bundle, goal: target)
+        try await adjust(pid: pid, bundle: app.bundle, goal: target, preview: preview)
         return app.rawValue + " · " + placement.rawValue + " verified"
     }
 
@@ -56,14 +91,15 @@ public enum Desktop {
         let visible = screen.visibleFrame
         let area = CGRect(x: visible.minX, y: screen.frame.maxY - visible.maxY,
                           width: visible.width, height: visible.height)
-        for placement in [Placement.left, .right, .center] {
+        for placement in [Placement.left, .right, .center, .topLeft, .bottomRight, .center] {
             try await adjust(pid: app.processIdentifier, bundle: MacApp.textEdit.bundle,
                              goal: placement.frame(in: area), document: document)
             print("Verified TextEdit", placement.rawValue)
         }
     }
 
-    private static func adjust(pid: pid_t, bundle: String, goal: CGRect, document: URL? = nil) async throws {
+    private static func adjust(pid: pid_t, bundle: String, goal: CGRect?, document: URL? = nil,
+                               preview: (@MainActor @Sendable (CGRect) async -> Void)? = nil) async throws {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.6)
         func read(_ item: AXUIElement, _ key: String) throws -> CFTypeRef {
@@ -104,20 +140,41 @@ public enum Desktop {
             return CGRect(origin: p, size: s)
         }
         try validate()
+        guard let goal else {
+            var movable = DarwinBoolean(false)
+            let key = kAXMinimizedAttribute as CFString
+            guard AXUIElementIsAttributeSettable(window, key, &movable) == .success,
+                  movable.boolValue else { throw DesktopError.unsupported }
+            try validate()
+            guard AXUIElementSetAttributeValue(window, key, kCFBooleanTrue) == .success else { throw DesktopError.partial }
+            for _ in 0..<12 {
+                try await Task.sleep(for: .milliseconds(70))
+                if try read(window, kAXMinimizedAttribute) as? Bool == true { return }
+            }
+            throw DesktopError.partial
+        }
         let original = try frame()
-        let changes = [(kAXSizeAttribute, original.size != goal.size),
-                       (kAXPositionAttribute, original.origin != goal.origin || original.size != goal.size)]
-        for (key, needed) in changes where needed {
+        if let preview {
+            await preview(goal)
+            try validate()
+            guard try frame() == original else { throw DesktopError.focus }
+        }
+        let steps = WindowStep.plan(from: original, to: goal)
+        let changes: [(String, AXValue?)] = steps.map { step in
+            switch step {
+            case .move(var point): return (kAXPositionAttribute, AXValueCreate(.cgPoint, &point))
+            case .resize(var size): return (kAXSizeAttribute, AXValueCreate(.cgSize, &size))
+            }
+        }
+        for (key, _) in changes {
             var settable = DarwinBoolean(false)
             guard AXUIElementIsAttributeSettable(window, key as CFString, &settable) == .success,
                   settable.boolValue else { throw DesktopError.unsupported }
         }
-        var size = goal.size, position = goal.origin
-        let values = [AXValueCreate(.cgSize, &size), AXValueCreate(.cgPoint, &position)]
-        for (index, change) in changes.enumerated() where change.1 {
+        for (key, value) in changes {
             try validate()
-            guard let value = values[index],
-                  AXUIElementSetAttributeValue(window, change.0 as CFString, value) == .success else {
+            guard let value,
+                  AXUIElementSetAttributeValue(window, key as CFString, value) == .success else {
                 throw DesktopError.partial
             }
         }
@@ -128,6 +185,7 @@ public enum Desktop {
             if abs(result.minX - goal.minX) <= 2 && abs(result.minY - goal.minY) <= 2 &&
                abs(result.width - goal.width) <= 2 && abs(result.height - goal.height) <= 2 { return }
         }
+        if document != nil { print("Expected", goal, "observed", try frame()) }
         throw DesktopError.partial
     }
 }

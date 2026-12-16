@@ -55,3 +55,43 @@ struct GameTests {
         #expect(tracker.stable(at: now + .milliseconds(800)) == nil)
     }
 }
+
+extension GameTests {
+    @Test func countAllFiveFingersAndMirror() {
+        let open = Finger(base: CGPoint(x: -12, y: 10), middle: CGPoint(x: -23, y: 13),
+                          tip: CGPoint(x: -35, y: 17))
+        let closed = Finger(base: open.base, middle: CGPoint(x: -16, y: 20),
+                            tip: CGPoint(x: -4, y: 25))
+        func mirror(_ f: Finger) -> Finger {
+            func flip(_ p: CGPoint) -> CGPoint { CGPoint(x: -p.x, y: p.y) }
+            return Finger(base: flip(f.base), middle: flip(f.middle), tip: flip(f.tip))
+        }
+        for n in 0...5 {
+            let pose = fingers((0..<4).map { $0 < n })
+            let thumb = n == 5 ? open : closed
+            #expect(HandReading(pose, thumb: thumb, wrist: .zero).count == n)
+            #expect(HandReading(pose.map(mirror), thumb: mirror(thumb), wrist: .zero).count == n)
+        }
+        #expect(HandReading(fingers([false, false, false, false]), thumb: open, wrist: .zero).count == 1)
+    }
+
+    @Test func ambiguousThumbAndIncompleteHandDoNotInventCounts() {
+        let pose = fingers([true, true, false, false])
+        let unclear = Finger(base: CGPoint(x: -12, y: 10), middle: CGPoint(x: -17, y: 15),
+                             tip: CGPoint(x: -21, y: 20))
+        #expect(HandReading(pose, thumb: nil, wrist: .zero).count == nil)
+        #expect(HandReading(pose, thumb: unclear, wrist: .zero).count == nil)
+        #expect(HandReading(pose, thumb: nil, wrist: .zero).move == .scissors)
+        #expect(HandReading(Array(pose.dropLast()), thumb: unclear, wrist: .zero).count == nil)
+    }
+
+    @Test func unstableCountsDoNotPersist() {
+        var samples = StableWindow<Int>()
+        let start = ContinuousClock.now
+        for index in 0...2 { samples.observe(3, at: start + .milliseconds(index * 80)) }
+        #expect(samples.stable(at: start + .milliseconds(180)) == 3)
+        samples.observe(nil, at: start + .milliseconds(240))
+        #expect(samples.stable(at: start + .milliseconds(240)) == nil)
+        #expect(Set(Throw.allCases.map(\.emoji)).count == 3)
+    }
+}

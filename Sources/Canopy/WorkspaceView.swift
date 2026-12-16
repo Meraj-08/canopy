@@ -2,11 +2,12 @@ import SwiftUI
 import CanopyDesktop
 import CanopySpeech
 import CanopyCamera
+import CanopyBrowser
 import CanopyPoster
 import ApplicationServices
 
 enum SectionName: String, CaseIterable {
-    case desktop = "Desktop", camera = "Hand game", poster = "Poster", notes = "Field Notes"
+    case desktop = "Desktop", browser = "Web", camera = "Hand game", poster = "Poster", notes = "Field Notes"
 }
 
 struct WorkspaceView: View {
@@ -21,6 +22,7 @@ struct WorkspaceView: View {
             Group {
                 switch model.section {
                 case .desktop: DesktopView(model: model)
+                case .browser: BrowserView()
                 case .camera: HandGameView()
                 case .poster: PosterView()
                 case .notes: ControlRoom(model: model)
@@ -38,12 +40,21 @@ private struct DesktopView: View {
             HStack {
                 Label("Canopy", systemImage: "leaf.fill").font(.title.bold()).foregroundStyle(.blue)
                 Spacer()
-                Text("DESKTOP   /   ALPHA").font(.caption.monospaced()).foregroundStyle(.secondary)
+                Picker("Display", selection: $model.displayID) {
+                    Text("Primary").tag(nil as CGDirectDisplayID?)
+                    ForEach(Array(NSScreen.screens.enumerated()), id: \.offset) { index, screen in
+                        if let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+                            Text("\(index+1) · \(screen.localizedName)").tag(Optional(number.uint32Value))
+                        }
+                    }
+                }.frame(width: 240).disabled(model.running)
             }
             TextField("Open Calculator", text: $model.instructions)
                 .textFieldStyle(.roundedBorder).controlSize(.large).disabled(model.running)
-            VoiceControls { command in
-                if !model.running { model.instructions = command }
+            if !model.running && !model.plannerVisible {
+                VoiceControls { command in
+                    if !model.running { model.instructions = command }
+                }
             }
             HStack {
                 ForEach(["कैलकुलेटर खोलो","Open TextEdit left and Safari right","Create a poster"], id: \.self) { sample in
@@ -64,6 +75,11 @@ private struct DesktopView: View {
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }.frame(height: 72)
             HStack {
+                Button("Local planner…") {
+                    model.proposalStatus = ""
+                    model.plannerVisible = true
+                }.disabled(model.running)
+                .sheet(isPresented: $model.plannerVisible) { PlannerSheet(model: model) }
                 Button("Run steps") { model.runSteps() }.buttonStyle(.borderedProminent)
                     .disabled(model.running || model.plan == nil)
                 Button("Stop") { model.stop() }.disabled(!model.running).keyboardShortcut(.cancelAction)
@@ -95,12 +111,21 @@ extension Workspace {
                     try Task.checkCancellation()
                     switch step {
                     case .open(let app, let placement):
-                        let evidence = try await Desktop.perform(app, placement: placement)
+                        let evidence = try await Desktop.perform(app, placement: placement, display: displayID) { [self] frame in
+                            guard !Task.isCancelled else { return }
+                            cursor.show(axFrame: frame, label: app.rawValue)
+                            defer { cursor.hide() }
+                            try? await Task.sleep(for: .milliseconds(420))
+                        }
                         previousApp = app
                         desktopStatus += evidence + "\n"
-                    case .game, .poster:
+                    case .minimize(let app):
+                        let evidence = try await Desktop.minimize(app)
+                        previousApp = app
+                        desktopStatus += evidence + "\n"
+                    case .game, .poster, .browser:
                         NSApp.activate(ignoringOtherApps: true)
-                        section = step == .game ? .camera : .poster
+                        section = step == .game ? .camera : (step == .browser ? .browser : .poster)
                         desktopStatus += "Opened " + step.summary + "\n"
                     }
                 }
@@ -131,7 +156,7 @@ extension Workspace {
             guard outcome == "Incomplete", desktopStatus.contains("Accessibility") else { exit(1) }
             print("Placement correctly blocked without permission")
         }
-        for (phrase, expected) in [("Play rock paper scissors",SectionName.camera), ("पोस्टर बनाओ",.poster)] {
+        for (phrase, expected) in [("Play rock paper scissors",SectionName.camera), ("पोस्टर बनाओ",.poster), ("Open web workspace",.browser)] {
             instructions = phrase
             runSteps()
             await task?.value
@@ -140,5 +165,59 @@ extension Workspace {
             print("Opened", section.rawValue)
         }
         exit(0)
+    }
+}
+
+private struct PlannerSheet: View {
+    @ObservedObject var model: Workspace
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Plan with a local model").font(.title2.bold())
+            Text("Only the typed or transcribed request and supported commands go to the selected server. Check the server’s own privacy settings before sharing sensitive text.")
+                .font(.callout).fixedSize(horizontal: false, vertical: true)
+            Picker("Server", selection: $model.provider) {
+                ForEach(LocalProvider.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }.pickerStyle(.segmented).disabled(model.running)
+            TextField("Installed model name", text: $model.modelName).disabled(model.running)
+            TextField("Your request", text: $model.instructions, axis: .vertical).lineLimit(2...5)
+                .disabled(model.running)
+            Text(model.proposalStatus).font(.caption).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Button("Cancel") {
+                    if model.running { model.stop() }
+                    model.plannerVisible = false
+                }.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("Propose steps") { model.propose() }
+                    .buttonStyle(.borderedProminent).disabled(model.running || model.modelName.isEmpty)
+            }
+        }.padding(24).frame(width: 450).interactiveDismissDisabled(model.running)
+    }
+}
+
+extension Workspace {
+    func propose() {
+        guard !running else { return }
+        let original = instructions
+        running = true
+        proposalStatus = "Waiting for the selected local server…"
+        task = Task {
+            defer { task = nil; running = false }
+            do {
+                let proposal = try await LocalPlanner.propose(original, model: modelName, provider: provider)
+                try Task.checkCancellation()
+                guard plannerVisible, instructions == original else {
+                    proposalStatus = "Request changed. Propose again."
+                    return
+                }
+                instructions = proposal
+                plannerVisible = false
+                outcome = "Review"
+                desktopStatus = "Original request · " + original + "\nReview every step before running."
+            } catch {
+                proposalStatus = Task.isCancelled ? "Cancelled" : error.localizedDescription
+                outcome = "Ready"
+            }
+        }
     }
 }

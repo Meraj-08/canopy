@@ -40,3 +40,46 @@ struct PosterTests {
         #expect(Poster(String(repeating: "X", count: 50)).title.count == 24)
     }
 }
+
+extension PosterTests {
+    @Test func layeredComposite() throws {
+        let subject = NSImage(size: .init(width: 10, height: 20))
+        subject.lockFocus()
+        NSColor.red.setFill()
+        NSRect(x: 0, y: 0, width: 10, height: 20).fill()
+        subject.unlockFocus()
+        var poster = Poster("Sonic")
+        poster.subtitle = "Skyline"
+        poster.subject = subject
+        poster.tracking = 60
+        poster.horizontal = 250
+        poster.vertical = 70
+        poster.scale = 0.25
+        poster.lighting = true
+        let silhouette = try poster.render(includeType: false, pass: .subject)
+        #expect(silhouette.colorAt(x: 600, y: 760)?.alphaComponent == 0)
+        #expect(silhouette.colorAt(x: 850, y: 760)?.alphaComponent == 1)
+        let url = try poster.exportProject(in: FileManager.default.temporaryDirectory)
+        let folder = url.deletingLastPathComponent()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        for name in ["Artwork", "Subject", "Lighting"] {
+            let file = folder.appendingPathComponent(name + ".png")
+            let image = try Subject.load(file)
+            #expect(image.width == 1200 && image.height == 1800)
+        }
+        let js = try String(contentsOf: url, encoding: .utf8)
+        #expect(js.contains("[\"Artwork\", \"Subject\", \"Lighting\"]"))
+        #expect(js.contains("text.tracking = spacing"))
+        #expect(js.components(separatedBy: "caption(\"").count == 5)
+        #expect(js.components(separatedBy: ", 60);").count == 3)
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["CANOPY_VISION_TEST"] == "1"))
+    func localVisionCutout() throws {
+        let rendered = try Poster("Nightfall").render()
+        let original = try #require(rendered.cgImage)
+        let isolated = try Subject.cutout(original)
+        #expect(isolated.width > 0 && isolated.height > 0)
+        #expect(isolated.width < original.width && isolated.height < original.height)
+    }
+}

@@ -3,6 +3,7 @@ import CoreGraphics
 
 public enum Placement: String, Sendable, CaseIterable {
     case left, right, center, maximize
+    case topLeft = "top left", topRight = "top right", bottomLeft = "bottom left", bottomRight = "bottom right"
 
     public func frame(in work: CGRect) -> CGRect {
         let half = floor(work.width / 2)
@@ -11,6 +12,13 @@ public enum Placement: String, Sendable, CaseIterable {
         case .right: return CGRect(x: work.minX + half, y: work.minY, width: work.width - half, height: work.height)
         case .center: return work.insetBy(dx: floor(work.width / 8), dy: floor(work.height / 8))
         case .maximize: return work
+        case .topLeft, .topRight, .bottomLeft, .bottomRight:
+            // Coordinates are in Accessibility space, with the origin at the top left.
+            let top = self == .topLeft || self == .topRight
+            let left = self == .topLeft || self == .bottomLeft
+            let row = floor(work.height / 2)
+            return CGRect(x: work.minX + (left ? 0 : half), y: work.minY + (top ? 0 : row),
+                          width: left ? half : work.width - half, height: top ? row : work.height - row)
         }
     }
 }
@@ -20,9 +28,12 @@ public enum MacApp: String, CaseIterable, Sendable {
     case finder = "Finder", notes = "Notes", chrome = "Google Chrome", calendar = "Calendar"
     case photos = "Photos", maps = "Maps", chess = "Chess", clock = "Clock", music = "Music"
 
+    case freeform = "Freeform", booth = "Photo Booth", photoshop = "Photoshop", chatGPT = "ChatGPT"
+
     var aliases: [String] {
         let other: [MacApp: [String]] = [
-            .calculator: ["कैलकुलेटर","कैलकुलेटर ऐप","कैलक्युलेटर","कैल्कुलेटर","कैलकुलेटर्स"],
+            .freeform: ["फ्रीफॉर्म"], .booth: ["photobooth","फोटो बूथ"], .photoshop: ["adobe photoshop","फोटोशॉप"],
+            .chatGPT: ["chat gpt","चैटजीपीटी"], .calculator: ["कैलकुलेटर","कैलकुलेटर ऐप","कैलक्युलेटर","कैल्कुलेटर","कैलकुलेटर्स"],
             .textEdit: ["text edit","टेक्स्ट एडिट","टेक्स्टएडिट"], .preview: ["प्रीव्यू"],
             .safari: ["सफारी"], .finder: ["फाइंडर"], .notes: ["नोट्स"], .chrome: ["chrome","क्रोम","गूगल क्रोम"],
             .calendar: ["कैलेंडर"], .photos: ["फोटोज","फोटो"], .maps: ["मैप्स"], .chess: ["शतरंज"],
@@ -33,6 +44,10 @@ public enum MacApp: String, CaseIterable, Sendable {
 
     var bundle: String {
         switch self {
+        case .freeform: "com.apple.freeform"
+        case .booth: "com.apple.PhotoBooth"
+        case .chatGPT: "com.openai.codex"
+        case .photoshop: "com.adobe.Photoshop"
         case .calculator: "com.apple.calculator"
         case .chrome: "com.google.Chrome"
         case .calendar: "com.apple.iCal"
@@ -46,11 +61,14 @@ public enum MacApp: String, CaseIterable, Sendable {
 
 public enum Intent: Sendable, Equatable {
     case open(MacApp, Placement?)
-    case game, poster
+    case game, poster, browser
+    case minimize(MacApp)
 
     public var summary: String {
         switch self {
         case .open(let app, let side): "Open " + app.rawValue + (side.map { " · " + $0.rawValue } ?? "")
+        case .minimize(let app): "Minimize focused window of " + app.rawValue
+        case .browser: "Open browser workspace"
         case .game: "Rock paper scissors"
         case .poster: "Poster studio"
         }
@@ -79,6 +97,9 @@ public enum Commands {
         var last = previous
         return try pieces.map { piece in
             let phrase = piece.hasPrefix("please ") ? String(piece.dropFirst(7)) : piece
+            if ["open browser workspace","open web workspace","web workspace","ब्राउज़र खोलो"].contains(phrase) {
+                return .browser
+            }
             if ["play rock paper scissors","rock paper scissors","play a game","गेम खेलो","गेम खोलो"].contains(phrase) {
                 return .game
             }
@@ -86,6 +107,10 @@ public enum Commands {
                 return .poster
             }
             let directions: [(Placement, [String])] = [
+                (.topLeft, ["top left","to the top left","ऊपर बाएं"]),
+                (.topRight, ["top right","to the top right","ऊपर दाएं"]),
+                (.bottomLeft, ["bottom left","to the bottom left","नीचे बाएं"]),
+                (.bottomRight, ["bottom right","to the bottom right","नीचे दाएं"]),
                 (.left, ["left","on the left","to the left","to the left half","बाईं तरफ","बाएँ","बाएं","लेफ्ट","left side"]),
                 (.right, ["right","on the right","to the right","to the right half","दाईं तरफ","दाएँ","दाएं","राइट","right side"]),
                 (.center, ["center","in the center","to the center","बीच में"]),
@@ -94,6 +119,10 @@ public enum Commands {
             for app in MacApp.allCases {
                 let names = app.aliases + (app == last ? ["it","that","that one","इसे","इसको"] : [])
                 for name in names {
+                    if phrase == "minimize " + name || phrase == "minimise " + name || phrase == name + " छोटा करो" {
+                        last = app
+                        return .minimize(app)
+                    }
                     if ["open ","launch ","show ","switch to "].contains(where: { phrase == $0 + name }) ||
                         [" खोलो"," खोलें"," खोलिए"," खोलिये"," खोल दो"," चालू करो"," khol do"," kholo"].contains(where: { phrase == name + $0 }) {
                         last = app

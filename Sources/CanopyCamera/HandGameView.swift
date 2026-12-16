@@ -24,6 +24,17 @@ private final class GameModel: ObservableObject {
     @Published var message = "Show one hand to play. Video stays on this Mac."
     @Published var countdown: Int?
     @Published var hand: Throw?
+    @Published var fingerCount: Int?
+    @Published var reveal: Throw?
+    private var counts = StableWindow<Int>()
+
+    var observation: String {
+        let gesture = hand?.rawValue.capitalized
+        guard let fingerCount else { return gesture ?? "Show one hand" }
+        let number = fingerCount == 1 ? "1 finger" : "\(fingerCount) fingers"
+        return [number, gesture].compactMap { $0 }.joined(separator: " · ")
+    }
+
     @Published var ready = false
     @Published var requesting = false
     private var samples = PoseWindow()
@@ -56,21 +67,28 @@ private final class GameModel: ObservableObject {
                 switch event {
                 case .failed(let reason):
                     self.stop(reason)
-                case .observation(let move, let time):
+                case .observation(let reading, let time):
                     self.lastFrame = time
-                    self.samples.observe(move, at: time)
+                    self.samples.observe(reading?.move, at: time)
+                    self.counts.observe(reading?.count, at: time)
+                    let count = self.counts.stable(at: .now)
+                    if self.fingerCount != count { self.fingerCount = count }
                     let stable = self.samples.stable(at: .now)
                     if self.hand != stable { self.hand = stable }
                     if !self.ready {
                         self.ready = true
-                        self.message = "Choose a move and hold it steady through the countdown."
+                        self.message = "Face your palm toward the camera. Spread raised fingers and hold still."
                     }
                 }
             }
             watchdog = Task { [weak self] in
                 while !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(1))
+                    try? await Task.sleep(for: .milliseconds(200))
                     guard let self, self.runID == id else { return }
+                    if self.lastFrame.duration(to: .now) > .milliseconds(300) {
+                        if self.fingerCount != nil { self.fingerCount = nil }
+                        if self.hand != nil { self.hand = nil }
+                    }
                     if self.lastFrame.duration(to: .now) > .seconds(6) {
                         self.stop("No camera frames. Check the camera and try again.")
                         return
@@ -85,6 +103,8 @@ private final class GameModel: ObservableObject {
         // Commit the random move before the player's final gesture can be observed.
         let opponent = Throw.allCases.randomElement()!
         let id = runID
+        round?.cancel()
+        reveal = nil
         countdown = 3
         message = "Canopy has chosen. Hold your move."
         round = Task { [weak self] in
@@ -95,6 +115,7 @@ private final class GameModel: ObservableObject {
             }
             guard let self, runID == id else { return }
             countdown = nil
+            reveal = opponent
             guard let move = samples.stable(at: .now) else {
                 message = "No clear gesture. Try again with one hand in view."
                 return
@@ -115,6 +136,9 @@ private final class GameModel: ObservableObject {
         countdown = nil
         samples = PoseWindow()
         hand = nil
+        counts = StableWindow<Int>()
+        fingerCount = nil
+        reveal = nil
         message = reason
     }
 }
@@ -144,8 +168,17 @@ public struct HandGameView: View {
                         .frame(width: 56, height: 56).background(.black.opacity(0.65), in: Circle())
                         .padding(10).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                 }
+                if let reveal = model.reveal {
+                    VStack(spacing: 0) {
+                        Text("GO!").font(.headline.bold()).foregroundStyle(.white)
+                        Text(reveal.emoji).font(.system(size: 76))
+                            .accessibilityLabel("Canopy played " + reveal.rawValue)
+                    }
+                    .padding(6).background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 16))
+                    .padding(10).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                }
                 if model.ready {
-                    Text(model.hand?.rawValue.capitalized ?? "Show one hand")
+                    Text(model.observation)
                         .padding(.horizontal, 12).padding(.vertical, 6).foregroundStyle(.white)
                         .background(.black.opacity(0.65), in: Capsule())
                         .padding(10).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
@@ -155,12 +188,12 @@ public struct HandGameView: View {
             HStack {
                 if model.camera != nil || model.requesting {
                     Button("Stop camera") { model.stop() }
-                    Button("Play round") { model.play() }.buttonStyle(.borderedProminent)
+                    Button(model.reveal == nil ? "Play round" : "Play again") { model.play() }.buttonStyle(.borderedProminent)
                         .disabled(!model.ready || model.countdown != nil)
                 } else {
                     Button("Enable camera") { model.enable() }.buttonStyle(.borderedProminent)
                 }
-                Button("Reset score") { model.score = Score() }.disabled(model.countdown != nil)
+                Button("Reset score") { model.score = Score(); model.reveal = nil }.disabled(model.countdown != nil)
             }
         }
         .onDisappear { model.stop() }

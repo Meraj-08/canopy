@@ -43,6 +43,11 @@ final class Workspace: ObservableObject {
     @Published var section: SectionName = CommandLine.arguments.contains("--self-test") ? .notes : .desktop
     @Published var instructions = "Open Calculator"
     @Published var desktopStatus = "Edit a command or record one, then review and run."
+    @Published var plannerVisible = false
+    @Published var provider = LocalProvider.ollama
+    @Published var modelName = ""
+    @Published var proposalStatus = ""
+    @Published var displayID: CGDirectDisplayID?
     var previousApp: MacApp?
     @Published var command = "Open Atlas"
     @Published var mode = Mode.guide
@@ -52,7 +57,7 @@ final class Workspace: ObservableObject {
     @Published var running = false
     @Published var status = "Choose Guide to locate a note without opening it."
     @Published var outcome = "Ready"
-    private let cursor = CursorOverlay()
+    let cursor = CursorOverlay()
     private var permit: DispatchPermit?
     var task: Task<Void, Never>?
     private var monitor: NSObjectProtocol?

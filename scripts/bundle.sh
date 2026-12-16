@@ -24,6 +24,7 @@ PLIST
         mkdir -p "$bundle/Contents/Resources"
         cp Resources/hindi.gbnf "$bundle/Contents/Resources/"
         plist="$bundle/Contents/Info.plist"
+        plutil -insert NSScreenCaptureUsageDescription -string "Capture only the region you select for a local poster." "$plist"
         plutil -insert NSCameraUsageDescription -string "Play rock paper scissors using hand poses on this Mac." "$plist"
         plutil -insert NSMicrophoneUsageDescription -string "Record a short voice command for review." "$plist"
         plutil -insert NSSpeechRecognitionUsageDescription -string "Transcribe recorded commands using Apple Speech." "$plist"

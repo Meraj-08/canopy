@@ -5,7 +5,7 @@ import Vision
 /// is also attached to a main-thread preview layer before starting capture.
 final class HandCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
     enum Event: Sendable {
-        case observation(Throw?, ContinuousClock.Instant)
+        case observation(HandReading?, ContinuousClock.Instant)
         case failed(String)
     }
 
@@ -70,12 +70,12 @@ final class HandCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
         }
     }
 
-    private func classify(_ buffer: CVPixelBuffer) throws -> Throw? {
+    private func classify(_ buffer: CVPixelBuffer) throws -> HandReading? {
         guard let hands = pose.results, hands.count == 1 else { return nil }
         let landmarks = try hands[0].recognizedPoints(.all)
         typealias Joint = VNHumanHandPoseObservation.JointName
         func point(_ name: Joint) -> CGPoint? {
-            guard let p = landmarks[name], p.confidence >= 0.4 else { return nil }
+            guard let p = landmarks[name], p.confidence >= 0.5 else { return nil }
             return VNImagePointForNormalizedPoint(p.location, CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer))
         }
         guard let wrist = point(.wrist) else { return nil }
@@ -87,6 +87,10 @@ final class HandCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
             guard let a = point(base), let b = point(middle), let c = point(tip) else { return nil }
             return Finger(base: a, middle: b, tip: c)
         }
-        return Finger.classify(fingers, wrist: wrist)
+        var thumb: Finger?
+        if let base = point(.thumbMP), let middle = point(.thumbIP), let tip = point(.thumbTip) {
+            thumb = Finger(base: base, middle: middle, tip: tip)
+        }
+        return HandReading(fingers, thumb: thumb, wrist: wrist)
     }
 }
