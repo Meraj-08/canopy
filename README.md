@@ -64,7 +64,7 @@ In **Web**, open the route, music and weather links individually. The fourth pan
 
 **Local planner** submits only your request and the supported command vocabulary to an existing Ollama or LM Studio server on loopback. Enter an installed model name. The app does not install or start a server and does not send screenshots. Confirm how the server handles data. Unsupported model responses fail validation. All proposed steps must be reviewed and run separately.
 
-See the [competitor audit](docs/benchmark.md) and [acceptance results](docs/acceptance.md) for scope and outstanding tests.
+See the [Freefall engineering reference](docs/freefall.md), [competitor audit](docs/benchmark.md) and [acceptance results](docs/acceptance.md) for scope and outstanding tests.
 
 ## Build and test
 

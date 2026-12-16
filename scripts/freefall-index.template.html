@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Freefall source map · Canopy</title>
+<style>
+*{box-sizing:border-box}body{margin:0 auto;padding:32px 5vw;max-width:1180px;background:#f5f8fc;color:#13263d;font:16px/1.5 system-ui}
+header{border-bottom:1px solid #ccd7e8;padding-bottom:18px}small{letter-spacing:.12em;font-weight:650;color:#2753ad}
+h1{font-size:clamp(1.9rem,5vw,3.2rem);letter-spacing:-.04em;line-height:1.05;margin:.35em 0}
+section{position:sticky;top:0;background:#f5f8fc;padding:18px 0 9px;display:flex;flex-wrap:wrap;gap:10px}
+input,select{border:1px solid #9eacc0;border-radius:9px;font:inherit;padding:10px;background:white;color:inherit;max-width:100%}
+input{flex:1 1 300px}output{width:100%;font-size:.9rem;color:#475e77}
+article{padding:16px;border:1px solid #dbe3ee;border-radius:10px;background:white;margin:.5em 0;overflow-wrap:anywhere}
+a{color:#124fa3;text-underline-offset:3px}article>a{font-weight:650}summary{cursor:pointer;color:#394f66}
+nav{display:flex;flex-wrap:wrap;gap:.4em 1.3em;padding:10px 0;font:14px/1.6 ui-monospace,monospace}
+#events{font:14px/1.8 ui-monospace,monospace;overflow-wrap:anywhere}p{max-width:85ch}
+</style>
+<header><small>CANOPY / COMPETITOR RESEARCH / 9F629E4</small>
+<h1>Freefall source map</h1>
+<p>Search 677 tracked files by path or declaration. Try <b>wait_change_after</b>, <b>securefield</b> or <b>test_replan</b>. Links open the pinned GitHub source. Python names come from the syntax tree. Swift, Rust and shell names use line patterns and can miss declarations. A symbol match does not prove runtime support.</p>
+<details><summary>Protocol events</summary><p id="events"></p></details></header>
+<section><input id="query" type="search" aria-label="Path or symbol" placeholder="Search file paths and symbols">
+<select id="group" aria-label="Category"><option>All</option><option>Implementation</option><option>Tests</option><option>Support</option><option>Other</option></select>
+<select id="lang" aria-label="File extension"><option value="">All languages</option><option>.py</option><option>.swift</option><option>.rs</option><option>.sh</option><option>.json</option></select>
+<output id="count" aria-live="polite"></output></section>
+<main></main>
+<script>
+const data=/*INDEX*/;
+const select=id=>document.getElementById(id);
+select('events').textContent=data.events.join(' · ');
+function element(tag,content,parent,url) {
+  const item=document.createElement(tag);
+  item.textContent=content;
+  if(url)item.href=url;
+  parent.append(item);
+  return item;
+}
+function render(){
+  const term=select('query').value.toLowerCase().trim();
+  const category=select('group').value, ext=select('lang').value;
+  const main=document.querySelector('main');
+  main.replaceChildren();
+  let count=0,lines=0;
+  for(const f of data.files){
+    if(category!=='All'&&f.group!==category||!f.path.endsWith(ext))continue;
+    const pathMatch=f.path.toLowerCase().includes(term);
+    const matches=pathMatch?f.symbols:f.symbols.filter(([,name])=>name.toLowerCase().includes(term));
+    if(!pathMatch&&!matches.length)continue;
+    count++;lines+=f.lines||0;
+    const row=element('article','',main);
+    element('a',f.path,row,f.url);
+    const label=f.group+' · '+(f.lines===null?f.size+' bytes':f.lines+' lines');
+    if(!matches.length){element('div',label,row);continue}
+    const details=element('details','',row);
+    element('summary',label+' · '+matches.length+' declarations',details);
+    const expand=()=>{
+      if(!details.open||details.querySelector('nav'))return;
+      const links=element('nav','',details);
+      for(const [n,name] of matches)element('a',name+' · '+n,links,f.url+'#L'+n);
+    };
+    details.addEventListener('toggle',expand);
+    if(!pathMatch){details.open=true;expand()}
+  }
+  select('count').textContent=count+' files · '+lines.toLocaleString()+' physical text lines';
+}
+for(const id of ['query','group','lang'])select(id).addEventListener('input',render);
+render();
+</script>
+</html>
