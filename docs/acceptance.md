@@ -1,12 +1,15 @@
 # Desktop benchmark · December 16, 2026
 
-Scope follows the [published chapter list](https://gridvids.com/varun-mayya/openai-skydive-live-demo-use-cases) for the [first 12 minutes](https://www.youtube.com/watch?v=nZ7w6HxRoNU). The benchmark substitutes Hindi for Kannada. The video itself was unavailable for frame-by-frame review. This is a coverage report, not a claim of Skydive parity.
+Scope follows the supplied walkthrough summary and the [published chapter list](https://gridvids.com/varun-mayya/openai-skydive-live-demo-use-cases) for the [first 12 minutes](https://www.youtube.com/watch?v=nZ7w6HxRoNU). The benchmark substitutes Hindi for Kannada. The video itself was unavailable for frame-by-frame review. See [the gap analysis](benchmark.md) for the remaining work.
+
+With CANOPY_WEB_SMOKE and CANOPY_VISION_TEST enabled, 48 tests passed on the development Mac. The bundled demo and Field Notes smoke tests passed separately. Local mock servers accepted valid plans and verified that both model adapters reject redirects, oversized responses and unsupported instructions. Actual Ollama and LM Studio inference remains untested.
 
 | Chapter | Working path | Verified | Remaining |
 | --- | --- | --- | --- |
-| 0:41 · Computer control | Reviewed commands for 13 apps, follow-ups and bounded sequences | Typed Hindi activated Calculator. English activated TextEdit. Denied Accessibility prevented resizing. | Live microphone input and unrestricted natural-language control |
-| 3:53 · Rock paper scissors | Local camera, Vision landmarks, stability filter, three-second round | Opened the game UI. Test landmarks covered all gestures, ambiguous samples and scoring. | Real hands on webcam |
-| 5:21 · Photoshop poster | Local composition, verified PNG, Photoshop script with artwork and three text layers | Inspected the rendered sample, opened it in Preview, checked exported files and script structure | Photoshop installation and execution of the script in a real document |
+| 0:37 · Computer control | Reviewed commands for 17 named apps, display selection, minimization and quadrants | Hindi text activated Calculator and English text activated TextEdit. A live TextEdit run found a 39-point height discrepancy. Changed the resize order and added a regression test. | Recheck placement after renewing Accessibility for the new signature. Chrome profile selection and Codex targeting remain unsupported. |
+| 0:56–3:51 · Web | WebKit board, search links, local notes, challenge detection, zoom and page-value extraction | Opened the Web tab and verified the live Bengaluru–Mysore ixigo page, its title count and 125% zoom. Tested other extraction rules with sample text. | Verify live route, weather and view count. Browser panes do not arrange actual Chrome and Apple Notes windows. |
+| 3:53 · Rock paper scissors | Local camera, finger count, stability filter, three-second round and emoji reveal | Opened game UI. Synthetic landmarks covered gestures, thumb, ambiguity and scoring. | Real hands on webcam and external Photo Booth interaction |
+| 5:21 · Photoshop poster | Region capture, local cutout, two-line titles, fonts, tracking, split lighting and layered script export | Ran Vision on original artwork, rendered a composite, verified exported assets and tested script logic with a mock. | Interactive Meet capture, external image generation, Bungee availability, actual Photoshop execution and editable gradient masks |
 | 10:18 · Hindi commands | Apple Speech or optional local Whisper, editable suggestion, review before Run | Typed command, speech state tests and six synthesized commands | Real voices across accents, noisy inputs and mixed-language commands |
 
 ## Local Hindi baseline
