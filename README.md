@@ -46,6 +46,23 @@ The library stores up to 40 self-contained workflows, each up to 8 KiB. Names mu
 
 Run `dist/Canopy.app/Contents/MacOS/Canopy --routine-test` to test a separate temporary library. This opens a real TextEdit draft containing a Hindi greeting and command-like text, inspects the window, then activates Calculator.
 
+### Read and export documents
+
+Use **Desktop → Compose** for these examples. Each row is a separate workflow. Enter each step on its own line.
+
+| Workflow | Steps |
+| --- | --- |
+| Bilingual PDF | `Create PDF: नमस्ते · Hello` → `Inspect Preview` |
+| Export a fresh draft | `Draft in TextEdit: Trip notes` → `Save result as PDF` |
+| Export a route lookup | `Find trains from Bengaluru to Mysore` → `Save result as PDF` |
+| Copy visible document text | `Open Preview` → `Read Preview` → `Save result to TextEdit` |
+
+PDF export creates an owner-only file under `~/Library/Application Support/Canopy/Exports`. Canopy checks the page count, reopens the file and requests Preview delivery. An existing file is never overwritten. A draft export requires the original Canopy-created file to match its verified contents. Export accepts up to 64 KiB of source text and 128 pages.
+
+Reading a window requires macOS Accessibility permission, a focused standard document window and a supported visible text range. Preview requires a PDF page ancestor. Scanned images, sidebars and protected fields are excluded. The excerpt is limited to 2,048 UTF-16 units. **Document text** shows the excerpt locally and lets you clear it. The next desktop run clears it automatically. It cannot become a command. Only a reviewed save directly after the read can use the excerpt. The original document is untouched.
+
+Run `dist/Canopy.app/Contents/MacOS/Canopy --document-test` to create a private bilingual TextEdit draft, export it to Preview and check selectable PDF text. Without Accessibility the test also checks that a denied read stops the following save.
+
 ### Reproduce the app benchmark
 
 After building, leave the Mac idle while the test brings apps forward. Each round opens Calculator, checks that a wrong-target inspection stops before a write, and creates a Hindi TextEdit draft. Adding `--include-trains` loads ixigo and creates a second draft per round. One round runs by default. The maximum is ten.

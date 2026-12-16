@@ -30,6 +30,7 @@ public enum RoutineTemplate {
         }
         let expected: [Intent] = original.map { step in
             switch step {
+            case .pdf(let text): .pdf(fill(text))
             case .draft(let text): .draft(fill(text))
             case .weather(let text): .weather(fill(text))
             case .route(let text): .route(fill(text))

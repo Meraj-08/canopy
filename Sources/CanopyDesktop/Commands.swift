@@ -66,6 +66,7 @@ public enum Intent: Sendable, Equatable {
     case inspect(MacApp)
     case trains, weather(String), route(String), video(String)
     case draft(String), saveResult
+    case read(MacApp), pdf(String), savePDF
     case native(MacApp, ControlOperation, String)
 
     public var summary: String {
@@ -79,7 +80,10 @@ public enum Intent: Sendable, Equatable {
         case .route(let origin): "Read Bengaluru airport route on Maps from " + origin
         case .video(let query): "Search YouTube for " + query
         case .draft(let body): "Create a new TextEdit file · " + body
-        case .saveResult: "Save the preceding page evidence and URL to a new TextEdit file"
+        case .saveResult: "Save the preceding result to a new TextEdit file"
+        case .read(let app): "Read a visible excerpt from " + app.rawValue + " locally"
+        case .pdf(let text): "Create a PDF and open Preview · " + text
+        case .savePDF: "Export the preceding result to a new PDF and open Preview"
         case .native(let app, let operation, let label):
             switch operation {
             case .search(let query): "Set " + app.rawValue + " search field to " + query
@@ -188,6 +192,9 @@ extension Commands {
                   value.rangeOfCharacter(from: .controlCharacters) == nil else { throw CommandError.unsupported }
             return value
         }
+        for prefix in ["Create PDF:", "पीडीएफ बनाओ "] {
+            if let body = try argument(prefix, limit: 65536) { return [.pdf(body)] }
+        }
         for prefix in ["Draft in TextEdit:", "टेक्स्ट एडिट में लिखो "] {
             if let body = try argument(prefix, limit: 65536) { return [.draft(body)] }
         }
@@ -195,6 +202,11 @@ extension Commands {
             for name in app.aliases {
                 if let query = try argument("Search " + name + " for ", limit: 512) {
                     return [.native(app, .search(query), "")]
+                }
+                if app == .textEdit || app == .preview {
+                    if phrase.lowercased() == "read " + name || phrase.lowercased() == name + " पढ़ो" {
+                        return [.read(app)]
+                    }
                 }
                 switch phrase.lowercased() {
                 case "scroll down in " + name: return [.native(app, .scrollDown, "")]
@@ -206,10 +218,14 @@ extension Commands {
             }
         }
         var tail = [Intent]()
-        for suffix in [" then save result to TextEdit", " फिर टेक्स्ट एडिट में सेव करो"] {
+        let suffixes: [(String, Intent)] = [
+            (" then save result to TextEdit", .saveResult), (" फिर टेक्स्ट एडिट में सेव करो", .saveResult),
+            (" then save result as PDF", .savePDF), (" फिर पीडीएफ में सेव करो", .savePDF)
+        ]
+        for (suffix, save) in suffixes {
             if let range = phrase.range(of: suffix, options: [.caseInsensitive, .backwards, .anchored]) {
                 phrase.removeSubrange(range)
-                tail = [.saveResult]
+                tail = [save]
                 break
             }
         }

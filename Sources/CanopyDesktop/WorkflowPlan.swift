@@ -23,7 +23,7 @@ public enum WorkflowPlan {
             case .invalidCharacter(let line): "Line \(line) contains an invisible control. Use Return between steps."
             case .unsupported(let line): "Check the command on line \(line). Try Open Calculator."
             case .missingApp(let line): "Name the app on line \(line). Try Move TextEdit left."
-            case .missingLookup(let line): "Place a web lookup directly before the save on line \(line)."
+            case .missingLookup(let line): "Place a compatible result directly before the save on line \(line)."
             }
         }
     }
@@ -50,6 +50,8 @@ public enum WorkflowPlan {
             let additions: [Intent]
             if ["save result to textedit", "टेक्स्ट एडिट में सेव करो"].contains(text.lowercased()) {
                 additions = [.saveResult]
+            } else if ["save result as pdf", "पीडीएफ में सेव करो"].contains(text.lowercased()) {
+                additions = [.savePDF]
             } else {
                 do {
                     additions = try Commands.parse(text, previous: app)
@@ -64,13 +66,22 @@ public enum WorkflowPlan {
             }
             for step in additions {
                 switch step {
-                case .inspect(let target), .open(let target, _), .minimize(let target), .native(let target, _, _):
+                case .read(let target), .inspect(let target), .open(let target, _), .minimize(let target), .native(let target, _, _):
                     app = target
                 case .draft:
                     app = .textEdit
+                case .pdf:
+                    app = .preview
+                case .savePDF:
+                    switch steps.last {
+                    case .trains, .weather, .route, .video, .draft, .saveResult, .read:
+                        app = .preview
+                    default:
+                        throw Failure.missingLookup(line: line)
+                    }
                 case .saveResult:
                     switch steps.last {
-                    case .trains, .weather, .route, .video:
+                    case .trains, .weather, .route, .video, .read:
                         app = .textEdit
                     default:
                         throw Failure.missingLookup(line: line)

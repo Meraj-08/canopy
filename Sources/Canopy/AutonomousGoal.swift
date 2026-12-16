@@ -13,9 +13,13 @@ final class AutonomousGoal: Goal {
     private var activated = false
     private var target: (AccessibleSession, Control)?
     private let document = DocumentSession()
+    private let pdf = PDFSession()
+    private weak var prior: AutonomousGoal?
+    private var excerpt: String?
     private let web = WebTask()
 
-    init(_ step: Intent, workspace: Workspace) {
+    init(_ step: Intent, workspace: Workspace, prior: AutonomousGoal? = nil) {
+        self.prior = prior
         self.step = step
         self.workspace = workspace
     }
@@ -39,6 +43,26 @@ final class AutonomousGoal: Goal {
     func observe(previousEvidence: String?) async throws -> CanopyEngine.Observation {
         let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         switch step {
+        case .read(let app):
+            let text = try await WindowReader.read(app)
+            try Task.checkCancellation()
+            excerpt = text
+            workspace.previousApp = app
+            workspace.localExcerpt = text
+            return .satisfied("Read a local excerpt from " + app.rawValue + ". See Document text.")
+        case .pdf, .savePDF:
+            if pdf.filename == nil {
+                if case .pdf(let body) = step { payload = body }
+                else { payload = try await handoff(previousEvidence) }
+                guard payload != nil else { return .blocked("No verified content to export.") }
+                return .ready(id: "render", label: "Create a private PDF")
+            }
+            if !delivered { return .ready(id: "preview", label: "Open PDF in Preview") }
+            if try await pdf.verified() {
+                workspace.previousApp = .preview
+                return .satisfied(pdf.evidence)
+            }
+            return .waiting(pdf.evidence)
         case .inspect(let app):
             let evidence = try await WindowInspection.inspect(app)
             workspace.previousApp = app
@@ -74,7 +98,7 @@ final class AutonomousGoal: Goal {
             }
         case .saveResult, .draft:
             if document.filename == nil {
-                if case .draft(let text) = step { payload = text } else { payload = previousEvidence }
+                if case .draft(let text) = step { payload = text } else { payload = try await handoff(previousEvidence) }
                 guard payload != nil else { return .blocked("No verified lookup to save.") }
                 return .ready(id: "create", label: "Create a private draft")
             }
@@ -105,6 +129,16 @@ final class AutonomousGoal: Goal {
         return .ready(id: "perform", label: title)
     }
 
+    private func handoff(_ evidence: String?) async throws -> String? {
+        guard let prior, let evidence else { return nil }
+        switch prior.step {
+        case .trains, .route, .weather, .video: return evidence
+        case .read: return prior.excerpt
+        case .draft, .saveResult: return try await prior.document.verifiedText()
+        default: return nil
+        }
+    }
+
     nonisolated private func background<T: Sendable>(_ work: @Sendable () throws -> T) async throws -> T {
         try Task.checkCancellation()
         return try work()
@@ -112,7 +146,11 @@ final class AutonomousGoal: Goal {
 
     func dispatch(_ id: String) async throws {
         switch step {
-        case .inspect: throw ControlError.blocked
+        case .inspect, .read: throw ControlError.blocked
+        case .pdf, .savePDF:
+            if id == "render", let payload { try await pdf.prepare(text: payload) }
+            else if id == "preview" { try await pdf.open(); delivered = true }
+            else { throw ControlError.blocked }
         case .open(let app, let placement):
             result = try await Desktop.perform(app, placement: placement, display: workspace.displayID) { [workspace] frame in
                 guard !Task.isCancelled else { return }

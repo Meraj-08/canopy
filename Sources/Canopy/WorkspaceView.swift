@@ -91,7 +91,15 @@ private struct DesktopView: View {
                 }
             }.disabled(model.running)
             Divider()
-            Text("Review steps").font(.headline)
+            HStack {
+                Text("Review steps").font(.headline)
+                Spacer()
+                if model.localExcerpt != nil {
+                    Button("Document text") { model.showExcerpt = true }
+                        .disabled(model.running)
+                        .sheet(isPresented: $model.showExcerpt) { DocumentExcerpt(model: model) }
+                }
+            }
             ScrollView {
                 VStack(alignment: .leading, spacing: 4) {
                     if let plan = model.plan {
@@ -132,10 +140,14 @@ extension Workspace {
         guard !running, let steps = plan else { return }
         running = true
         desktopStatus = ""
+        localExcerpt = nil
         outcome = "Running"
         task = Task {
             defer { task = nil; running = false }
-            let goals = steps.map { AutonomousGoal($0, workspace: self) }
+            var goals = [AutonomousGoal]()
+            for step in steps {
+                goals.append(AutonomousGoal(step, workspace: self, prior: goals.last))
+            }
             let run = await ExecutionEngine().execute(goals) { [self] event in
                 progress = event.detail
                 switch event.phase {

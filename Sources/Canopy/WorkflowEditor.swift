@@ -23,6 +23,15 @@ struct WorkflowEditor: View {
                 Label("Build a workflow", systemImage: "list.number").font(.title2.bold())
                 Spacer()
                 Menu("Examples") {
+                    Button("Create a bilingual PDF") {
+                        model.workflowSource = "Draft in TextEdit: नमस्ते · Hello\nSave result as PDF\nInspect Preview"
+                    }
+                    Button("Save a train lookup as PDF") {
+                        model.workflowSource = "Find trains from Bengaluru to Mysore\nSave result as PDF\nInspect Preview"
+                    }
+                    Button("Read the front TextEdit document") {
+                        model.workflowSource = "Open TextEdit\nRead TextEdit"
+                    }
                     Button("Reusable draft") { model.workflowSource = "Draft in TextEdit: {{input}}\nInspect TextEdit" }
                     Button("Inspect Calculator") { model.workflowSource = "Open Calculator\nInspect it" }
                     Button("Save a train lookup") {

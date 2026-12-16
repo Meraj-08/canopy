@@ -16,6 +16,7 @@ struct CanopyApp: App {
                 .onAppear { NSApp.activate(ignoringOtherApps: true) }
                 .onDisappear { model.stop() }
                 .task {
+                    if CommandLine.arguments.contains("--document-test") { await model.documentSmokeTest() }
                     if CommandLine.arguments.contains("--routine-test") { await model.routineSmokeTest() }
                     if CommandLine.arguments.contains("--workflow-test") { await model.workflowSmokeTest() }
                     if CommandLine.arguments.contains("--engine-test") { await model.engineSmokeTest() }
@@ -51,6 +52,8 @@ final class Workspace: ObservableObject {
     @Published var workflowSource = ""
     @Published var receipts = [RunReceipt]()
     @Published var progress = ""
+    @Published var localExcerpt: String?
+    @Published var showExcerpt = false
     @Published var desktopStatus = "Edit a command or record one, then review and run."
     @Published var plannerVisible = false
     @Published var provider = LocalProvider.ollama

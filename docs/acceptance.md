@@ -41,3 +41,9 @@ A zero measures less than one millisecond. Three observations per scenario are u
 ## Reproduction
 
 Run the commands in [the README](../README.md). The speech quality script reports exact matches and returns failure on any mismatch. The application smoke test and unit suite exercise different behavior. Successful unit tests alone do not establish recognition quality or native app compatibility.
+
+## December 17 document milestone
+
+The live suite passed 120 tests. A new bilingual TextEdit draft opened in Preview as a one-page PDF and PDFKit verified selectable text. The denial test confirmed a blocked Preview read issued zero downstream actions. The signed build did not have Accessibility permission, so focused-document identity, positive AX reading and cross-process placement remain unverified.
+
+The [two desktop benchmark attempts](../benchmarks/desktop-2026-12-17.json) matched seven of eight scenarios. The first online train lookup stopped after 11.244 seconds with an uncertain outcome and no draft step. The redacted receipt does not identify the underlying site or networking error. A separate cancellation run stopped before writing and then successfully saved fresh ixigo data. The second benchmark matched all four scenarios. This is evidence of an intermittent failure, and the second attempt does not erase it.

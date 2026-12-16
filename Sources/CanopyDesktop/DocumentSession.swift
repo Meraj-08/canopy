@@ -33,6 +33,7 @@ public final class DocumentSession {
             var info = stat()
             guard fstat(fd, &info) == 0, info.st_dev == device, info.st_ino == inode,
                   info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
+                  info.st_uid == geteuid(), info.st_mode & 0o077 == 0,
                   info.st_size == bytes.count else { return false }
             return (try? file.read(upToCount: bytes.count + 1)) == bytes
         }
@@ -153,6 +154,13 @@ public final class DocumentSession {
             evidence = "Verified disk contents, URL delivery and TextEdit foreground · \(draft.url.lastPathComponent). Document focus unconfirmed without Accessibility."
         }
         return true
+    }
+
+    /// Only the exact bytes delivered by this session may be used by a later
+    /// export. An edit or replacement invalidates the handoff.
+    public func verifiedText() async throws -> String {
+        guard try await verified(), let draft, draft.matches() else { throw DraftError.changed }
+        return String(decoding: draft.bytes, as: UTF8.self)
     }
 
     nonisolated private static func focusedDocument(pid: pid_t, matches expected: URL) -> Bool {
