@@ -5,11 +5,19 @@ let package = Package(
     name: "Canopy",
     platforms: [.macOS(.v14)],
     targets: [
+        .target(name: "CanopyDesktop"),
+        .testTarget(name: "CanopyDesktopTests", dependencies: ["CanopyDesktop"]),
+        .target(name: "CanopyCamera"),
+        .testTarget(name: "CanopyCameraTests", dependencies: ["CanopyCamera"]),
+        .target(name: "CanopySpeech"),
+        .testTarget(name: "CanopySpeechTests", dependencies: ["CanopySpeech"]),
+        .target(name: "CanopyPoster"),
+        .testTarget(name: "CanopyPosterTests", dependencies: ["CanopyPoster"]),
         .target(name: "CanopyCore"),
         .target(name: "CanopyCursor"),
         .target(name: "CanopyAX", dependencies: ["CanopyCore"]),
         .executableTarget(name: "FieldNotes"),
-        .executableTarget(name: "Canopy", dependencies: ["CanopyCore", "CanopyCursor", "CanopyAX"]),
+        .executableTarget(name: "Canopy", dependencies: ["CanopyCore", "CanopyCursor", "CanopyAX", "CanopyPoster", "CanopySpeech", "CanopyCamera", "CanopyDesktop"]),
         .testTarget(name: "CanopyCoreTests", dependencies: ["CanopyCore"]),
         .testTarget(name: "CanopyCursorTests", dependencies: ["CanopyCursor"])
     ]

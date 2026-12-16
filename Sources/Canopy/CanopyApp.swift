@@ -3,6 +3,7 @@ import SwiftUI
 import CanopyCore
 import CanopyCursor
 import CanopyAX
+import CanopyDesktop
 
 @main
 struct CanopyApp: App {
@@ -10,11 +11,12 @@ struct CanopyApp: App {
 
     var body: some Scene {
         Window("Canopy", id: "main") {
-            ControlRoom(model: model)
+            WorkspaceView(model: model)
                 .onAppear { NSApp.activate(ignoringOtherApps: true) }
                 .onDisappear { model.stop() }
                 .task {
                     if CommandLine.arguments.contains("--self-test") { await model.smokeTest() }
+                    if CommandLine.arguments.contains("--desktop-test") { await model.desktopSmokeTest() }
                 }
         }.windowResizability(.contentSize)
         MenuBarExtra("Canopy", systemImage: "leaf") {
@@ -38,6 +40,10 @@ struct MenuControls: View {
 
 @MainActor
 final class Workspace: ObservableObject {
+    @Published var section: SectionName = CommandLine.arguments.contains("--self-test") ? .notes : .desktop
+    @Published var instructions = "Open Calculator"
+    @Published var desktopStatus = "Edit a command or record one, then review and run."
+    var previousApp: MacApp?
     @Published var command = "Open Atlas"
     @Published var mode = Mode.guide
     @Published var live = false
@@ -48,13 +54,13 @@ final class Workspace: ObservableObject {
     @Published var outcome = "Ready"
     private let cursor = CursorOverlay()
     private var permit: DispatchPermit?
-    private var task: Task<Void, Never>?
+    var task: Task<Void, Never>?
     private var monitor: NSObjectProtocol?
     private let engine: Coordinator?
     let anchors = ["Atlas": NSView(), "Birch": NSView(), "Harbor": NSView()]
 
     init() {
-        if CommandLine.arguments.contains("--self-test") {
+        if CommandLine.arguments.contains("--self-test") || CommandLine.arguments.contains("--desktop-test") {
             engine = Coordinator(timeout: .milliseconds(150))
             return
         }
