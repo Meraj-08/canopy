@@ -23,7 +23,7 @@ extension Workspace {
             runSteps()
             await task?.value
             guard outcome == "Incomplete", desktopStatus.contains("Accessibility"),
-                  receipts.first?.actions == 0, localExcerpt == nil else { exit(1) }
+                  receipts.first?.actions == 0, receipts.first?.issue == .permission, localExcerpt == nil else { exit(1) }
             print("Denied read blocked downstream writes.")
         } else {
             print("Test positive read access separately with a reviewed document.")

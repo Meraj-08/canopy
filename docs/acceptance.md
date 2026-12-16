@@ -47,3 +47,9 @@ Run the commands in [the README](../README.md). The speech quality script report
 The live suite passed 120 tests. A new bilingual TextEdit draft opened in Preview as a one-page PDF and PDFKit verified selectable text. The denial test confirmed a blocked Preview read issued zero downstream actions. The signed build did not have Accessibility permission, so focused-document identity, positive AX reading and cross-process placement remain unverified.
 
 The [two desktop benchmark attempts](../benchmarks/desktop-2026-12-17.json) matched seven of eight scenarios. The first online train lookup stopped after 11.244 seconds with an uncertain outcome and no draft step. The redacted receipt does not identify the underlying site or networking error. A separate cancellation run stopped before writing and then successfully saved fresh ixigo data. The second benchmark matched all four scenarios. This is evidence of an intermittent failure, and the second attempt does not erase it.
+
+## December 17 preflight and planner milestone
+
+All 132 Swift tests passed with live document, Vision and WebKit checks enabled. The preflight smoke test identified missing Accessibility without a prompt and left the foreground application unchanged. Execution then activated Calculator, inspected it, created a private TextEdit draft and exported it to Preview. The document smoke test checked that a denied read produced a permission diagnostic with zero downstream actions.
+
+Two local HTTP fixtures emulated the configured Ollama and LM Studio endpoints. Each received four requests. The app rejected a truncated completion, an oversized plan and an unsupported action. It presented the valid Hindi and English plan for review, then executed the fixed Calculator test after a separate run request. No installed model was evaluated.

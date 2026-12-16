@@ -4,10 +4,10 @@ import ApplicationServices
 /// A local excerpt is untrusted display data. Never parse it as a plan.
 /// No activation, clipboard, screenshots, raw AXValue strings or file reads.
 public enum WindowReader {
-    enum Failure: LocalizedError, Equatable {
+    public enum Failure: LocalizedError, Equatable {
         case unsupported, permission, inactive, unsafe, changed, unavailable, exhausted
 
-        var errorDescription: String? {
+        public var errorDescription: String? {
             switch self {
             case .unsupported: "Reading is available for TextEdit and Preview only."
             case .permission: "Reading requires Accessibility access for Canopy."

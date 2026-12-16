@@ -94,6 +94,9 @@ private struct DesktopView: View {
             HStack {
                 Text("Review steps").font(.headline)
                 Spacer()
+                Button("Check steps…") { model.checking = true }
+                    .disabled(model.running || model.plan == nil)
+                    .sheet(isPresented: $model.checking) { PreflightView(steps: model.plan ?? []) }
                 if model.localExcerpt != nil {
                     Button("Document text") { model.showExcerpt = true }
                         .disabled(model.running)

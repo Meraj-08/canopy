@@ -24,6 +24,7 @@ public struct RunReceipt: Codable, Equatable, Sendable {
         public let waitingMS: Int
     }
 
+    public let issue: RunIssue?
     public let version: Int
     public let id: UUID
     public let phase: Phase
@@ -32,6 +33,7 @@ public struct RunReceipt: Codable, Equatable, Sendable {
     public let timeline: [Mark]
 
     public init(_ run: Run) {
+        issue = run.issue
         version = 1
         id = run.id
         phase = run.phase

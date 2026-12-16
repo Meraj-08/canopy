@@ -34,9 +34,17 @@ Save result to TextEdit
 Inspect TextEdit
 ```
 
-Each save requires a web lookup immediately before it. Canopy reads matching values from the page and writes them with the URL to a new file under `~/Library/Application Support/Canopy/Drafts`. Sites may require a manual check. Review the page if a lookup stops. A stopped run can leave a created draft behind.
+In the example above the save consumes the immediately preceding web lookup. Canopy reads matching values from the page and writes them with the URL to a new file under `~/Library/Application Support/Canopy/Drafts`. Sites may require a manual check. Review the page if a lookup stops. A stopped run can leave a created draft behind.
 
 **Inspect** only reads the named foreground app. For example, use `Open Calculator` followed by `Inspect it`. With Accessibility enabled Canopy checks the focused window. Otherwise it reports the first visible normal window for that process after three consistent samples. Window position and size are in points. The clock button shows timings for up to 20 recent runs in memory.
+
+### Check a plan before running
+
+**Check steps** opens a read-only review. It checks installed and running apps, expected foreground focus and Accessibility availability, then lists which steps can create files or contact a website. Refresh after changing permissions. The review does not activate apps, request access, write files or fetch pages. Availability can change between review and delivery, so the engine repeats target checks during execution.
+
+The clock button shows elapsed time and a diagnostic category for a failed run, when available. For example, `webHumanCheck` requires attention in Web, `webTargetChanged` indicates a different navigation or pane, and `webNoEvidence` means the expected result did not appear within the lookup budget. These codes do not store page text, queries or URLs.
+
+Run `dist/Canopy.app/Contents/MacOS/Canopy --preflight-test` to verify the dry check followed by a real Calculator, TextEdit and Preview workflow. It creates a draft and a PDF. For local planner integration, `python3 scripts/check-planner.py` uses two temporary loopback servers on ports 11434 and 1234. The test needs both ports free. The test checks proposal review, malformed plans and a fixed Calculator workflow. It does not measure model inference quality.
 
 ### Save and reuse a routine
 

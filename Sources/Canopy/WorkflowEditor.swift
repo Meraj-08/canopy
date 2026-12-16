@@ -102,6 +102,9 @@ struct RunDetails: View {
                                 Text("\(receipt.actions) actions · \(receipt.observations) observations")
                             }
                             Text(receipt.summary).font(.caption)
+                            if let issue = receipt.issue {
+                                Text("Diagnostic · " + issue.rawValue).font(.caption).foregroundStyle(.secondary)
+                            }
                             Grid(alignment: .leading, horizontalSpacing: 16) {
                                 GridRow {
                                     Text("Step")

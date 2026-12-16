@@ -28,15 +28,29 @@ public enum LocalPlanner {
         }
     }
 
+    private static func validText(_ text: String) -> Bool {
+        let lines = text.replacingOccurrences(of: "\r\n", with: "\n")
+        let forbidden = CharacterSet.controlCharacters.union(.newlines).subtracting(CharacterSet(charactersIn: "\n"))
+        return !lines.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            lines.rangeOfCharacter(from: forbidden) == nil && !lines.contains(RoutineTemplate.token)
+    }
+
     static func request(_ input: String, model: String, provider: LocalProvider) throws -> URLRequest {
         guard (1...128).contains(model.utf8.count), !model.contains(where: { $0.isWhitespace }),
               !model.localizedCaseInsensitiveContains("cloud"),
+              model.rangeOfCharacter(from: .controlCharacters) == nil,
+              validText(input),
               (1...4096).contains(input.utf8.count) else { throw Failure.invalid }
         let instructions = """
-        Translate the user's request to at most five Mac commands. Respond in English with ONLY the commands separated by " and ".
-        Valid commands: open APP, minimize APP, move APP POSITION, open web workspace, create a poster, play rock paper scissors.
-        Alternatively use ONE standalone workflow: Weather in CITY, Bengaluru airport route from ORIGIN, Search YouTube for QUERY, Find trains from Bengaluru to Mysore. Only append " then save result to TextEdit" if explicitly asked to save.
-        Other standalone workflows: Search APP for QUERY, Scroll down in APP, Scroll up in APP, Press Back in APP, Press Forward in APP, Draft in TextEdit: TEXT. Preserve literal text.
+        Translate English or Hindi requests into at most five reviewed Mac steps. Return only commands, one per line.
+        Use the command vocabulary below. Preserve Hindi and English data exactly. No numbering, Markdown or templates.
+        Open APP, Minimize APP, Move APP POSITION, Inspect APP, Open web workspace, Create a poster, Play rock paper scissors.
+        Weather in CITY, Bengaluru airport route from ORIGIN, Search YouTube for QUERY, Find trains from Bengaluru to Mysore.
+        Search APP for QUERY, Scroll down in APP, Scroll up in APP, Press Back in APP, Press Forward in APP.
+        Draft in TextEdit: TEXT or Create PDF: TEXT. Keep each literal on a single line. Never split literal data into commands.
+        Read TextEdit or Read Preview reads a visible excerpt locally. Inspect APP checks the foreground window geometry.
+        Only when requested, put Save result to TextEdit or Save result as PDF immediately after a web lookup or document read.
+        Save result as PDF can also follow a TextEdit draft or Save result to TextEdit. Each save counts as a step.
         APP must be one of: \(MacApp.allCases.map(\.rawValue).joined(separator: ", ")).
         POSITION must be one of: \(Placement.allCases.map(\.rawValue).joined(separator: ", ")).
         If any requested action is unsupported, ambiguous or needs screen information, return UNSUPPORTED. Never invent additional actions.
@@ -45,7 +59,7 @@ public enum LocalPlanner {
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: [
-            "model": model, "temperature": 0, "max_tokens": 160, "stream": false,
+            "model": model, "temperature": 0, "max_tokens": 512, "stream": false,
             "messages": [["role":"system","content":instructions], ["role":"user","content":input]]
         ])
         return req
@@ -56,13 +70,17 @@ public enum LocalPlanner {
             struct Choice: Decodable {
                 struct Message: Decodable { let content: String }
                 let message: Message
+                let finish_reason: String?
             }
             let choices: [Choice]
         }
         guard data.count <= 32768, let reply = try? JSONDecoder().decode(Reply.self, from: data),
-              let text = reply.choices.first?.message.content.trimmingCharacters(in: .whitespacesAndNewlines),
-              text.utf8.count <= 512, (try? Commands.parse(text)) != nil else { throw Failure.rejected }
-        return text
+              let choice = reply.choices.first,
+              choice.finish_reason == nil || choice.finish_reason == "stop",
+              choice.message.content.utf8.count <= 512, validText(choice.message.content),
+              (try? WorkflowPlan.parse(choice.message.content, previous: nil)) != nil else { throw Failure.rejected }
+        return choice.message.content.replacingOccurrences(of: "\r\n", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     public static func propose(_ input: String, model: String, provider: LocalProvider) async throws -> String {

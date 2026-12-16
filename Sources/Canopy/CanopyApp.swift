@@ -16,6 +16,8 @@ struct CanopyApp: App {
                 .onAppear { NSApp.activate(ignoringOtherApps: true) }
                 .onDisappear { model.stop() }
                 .task {
+                    if CommandLine.arguments.contains("--planner-test") { await model.plannerSmokeTest() }
+                    if CommandLine.arguments.contains("--preflight-test") { await model.preflightSmokeTest() }
                     if CommandLine.arguments.contains("--document-test") { await model.documentSmokeTest() }
                     if CommandLine.arguments.contains("--routine-test") { await model.routineSmokeTest() }
                     if CommandLine.arguments.contains("--workflow-test") { await model.workflowSmokeTest() }
@@ -49,6 +51,7 @@ final class Workspace: ObservableObject {
     @Published var instructions = "Open Calculator"
     @Published var editing = false
     @Published var history = false
+    @Published var checking = false
     @Published var workflowSource = ""
     @Published var receipts = [RunReceipt]()
     @Published var progress = ""

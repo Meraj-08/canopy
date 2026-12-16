@@ -54,3 +54,9 @@ A structural scan read all 677 tracked files in Freefall at 9f629e4, including 6
 ## Release decision
 
 No parity claim until both products run matched, repeatable workflows. Compare verified completion first, then latency on paired successes. Log every unsafe dispatch separately. Unsupported tasks stay visible in coverage. For Skydive, provisional targets remain 95% of its verified completion rate and at most 1.2 times its median completion time. Freefall must be beaten on matched tasks without increasing wrong-target actions.
+
+## Source accounting for future pull requests
+
+Run `python3 scripts/source-progress.py origin/main --require-minimum` on the candidate branch before opening a PR. The report compares committed Swift implementation lines against the merge base. It reports net growth per module, remaining lines to 20,000 for the change and remaining lines to 300,000 overall. Passing the flag exits with status 1 below the PR target. Without the flag, the command is informational. A direct milestone commit on main is already part of the base and cannot count toward a future PR.
+
+This measure uses physical Swift lines including comments and whitespace. It excludes tests outside Sources, documentation, reports and directories named vendor, generated, fixtures or third_party. Check provenance during review. The counter cannot identify copied files placed in an ordinary source directory. Keep the feature benchmark independent from the size report.
