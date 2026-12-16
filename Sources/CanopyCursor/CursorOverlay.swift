@@ -58,7 +58,7 @@ private final class PointerView: NSView {
 
         // Reference silhouette in a 102 × 106 design grid. Anchor the upper-left
         // tangent to the target, keeping the large rounded nose around the hit point.
-        context.scaleBy(x: 0.27, y: 0.243)
+        context.scaleBy(x: 0.27, y: 0.2335)
         context.translateBy(x: -6, y: -6)
         let path = NSBezierPath()
         path.move(to: CGPoint(x: 1, y: 29))
