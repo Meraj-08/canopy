@@ -29,14 +29,14 @@ private final class PointerView: NSView {
     var tip = CGPoint.zero
     var arrival: CGFloat = 1
     private let gradient = NSGradient(colors: [
-        NSColor(srgbRed: 0.57, green: 0.14, blue: 0.27, alpha: 1),
-        NSColor(srgbRed: 0.34, green: 0.05, blue: 0.24, alpha: 1),
-        NSColor(srgbRed: 0.17, green: 0.025, blue: 0.22, alpha: 1)
+        NSColor(srgbRed: 0.36, green: 0.25, blue: 0.68, alpha: 1),
+        NSColor(srgbRed: 0.22, green: 0.14, blue: 0.51, alpha: 1),
+        NSColor(srgbRed: 0.14, green: 0.08, blue: 0.33, alpha: 1)
     ])
 
     private func glow(_ color: NSColor, at center: CGPoint, radius: CGFloat) {
         let fade = NSGradient(colors: [
-            color.withAlphaComponent(0.95), color.withAlphaComponent(0.55),
+            color.withAlphaComponent(0.48), color.withAlphaComponent(0.20),
             color.withAlphaComponent(0)
         ])
         fade?.draw(fromCenter: center, radius: 0, toCenter: center, radius: radius, options: [])
@@ -51,10 +51,10 @@ private final class PointerView: NSView {
         context.scaleBy(x: tip.x > bounds.width - 48 ? -1 : 1, y: tip.y < 48 ? 1 : -1)
         let scale = 1 - 0.20 * pow(1 - arrival, 3) + 0.06 * sin(arrival * .pi * 2) * (1 - arrival)
         context.scaleBy(x: scale, y: scale)
-        glow(NSColor(srgbRed: 0.71, green: 0.43, blue: 1, alpha: 1),
-             at: CGPoint(x: 10, y: 21), radius: 26)
-        glow(NSColor(srgbRed: 1, green: 0.45, blue: 0.36, alpha: 1),
-             at: CGPoint(x: 14, y: 5), radius: 29)
+        glow(NSColor(srgbRed: 0.58, green: 0.46, blue: 1, alpha: 1),
+             at: CGPoint(x: 10, y: 18), radius: 21)
+        glow(NSColor(srgbRed: 0.32, green: 0.63, blue: 1, alpha: 1),
+             at: CGPoint(x: 14, y: 6), radius: 22)
 
         // Reference silhouette in a 102 × 106 design grid. Anchor the upper-left
         // tangent to the target, keeping the large rounded nose around the hit point.
