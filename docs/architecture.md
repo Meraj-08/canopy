@@ -1,4 +1,4 @@
-# Alpha execution path
+# Field Notes execution path
 
 ```mermaid
 flowchart TD
@@ -45,6 +45,12 @@ flowchart TD
 - Each action gets at most one press. Verification may read again. A different window after dispatch yields an unknown result. A timeout without a matching title and ID is incomplete.
 - Journal recovery is review-only. The prototype displays a count of unresolved records. It does not reconstruct a task or issue input on startup.
 
-## Beyond this slice
+## Desktop workspace
 
-The deterministic command grammar is the only planner. Future milestones include a provider adapter contract, voice, scoped CLI and MCP clients, durable receipt review, duplicate disambiguation, separate approval flows and qualified background profiles. Live cross-process testing, multi-display hardware tests and matched benchmarks against Skydive and Freefall remain outstanding.
+The Desktop tab has a separate, bounded execution path. Apple Speech or the optional Hindi Whisper subprocess produces editable text. A deterministic parser builds a reviewed list of up to five intents. The app performs these in order, checking for cancellation and evidence between steps. No arbitrary shell command is accepted. Activation uses NSWorkspace, and placement reads the focused Accessibility window and verifies a frame within two points of the goal. Switching to a built-in tool opens its workspace. It never starts a recording or exports a file by itself.
+
+The desktop path does not yet share the Field Notes journal, independent cursor or single-use grant implementation. It keeps only the most recent successful app for follow-up requests. Separate app instances have separate execution lanes.
+
+## Remaining qualification
+
+Live camera and microphone trials, Photoshop execution, broad speech recognition and matched video benchmarks are separate from fixture and unit tests. An open-ended planner, duplicate selection, CLI and MCP clients, durable receipt review and qualified background actions remain future work.
