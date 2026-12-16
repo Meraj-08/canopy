@@ -1,0 +1,16 @@
+// swift-tools-version: 6.0
+import PackageDescription
+
+let package = Package(
+    name: "Canopy",
+    platforms: [.macOS(.v14)],
+    targets: [
+        .target(name: "CanopyCore"),
+        .target(name: "CanopyCursor"),
+        .target(name: "CanopyAX", dependencies: ["CanopyCore"]),
+        .executableTarget(name: "FieldNotes"),
+        .executableTarget(name: "Canopy", dependencies: ["CanopyCore", "CanopyCursor", "CanopyAX"]),
+        .testTarget(name: "CanopyCoreTests", dependencies: ["CanopyCore"]),
+        .testTarget(name: "CanopyCursorTests", dependencies: ["CanopyCursor"])
+    ]
+)
