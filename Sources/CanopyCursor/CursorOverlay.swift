@@ -28,12 +28,19 @@ struct CursorPlacement: Equatable {
 private final class PointerView: NSView {
     var tip = CGPoint.zero
     var arrival: CGFloat = 1
-    private let blue = NSColor(srgbRed: 0.07, green: 0.42, blue: 1, alpha: 1)
     private let gradient = NSGradient(colors: [
-        NSColor(srgbRed: 0.27, green: 0.86, blue: 1, alpha: 1),
-        NSColor(srgbRed: 0.03, green: 0.45, blue: 1, alpha: 1),
-        NSColor(srgbRed: 0.32, green: 0.22, blue: 0.96, alpha: 1)
+        NSColor(srgbRed: 0.57, green: 0.14, blue: 0.27, alpha: 1),
+        NSColor(srgbRed: 0.34, green: 0.05, blue: 0.24, alpha: 1),
+        NSColor(srgbRed: 0.17, green: 0.025, blue: 0.22, alpha: 1)
     ])
+
+    private func glow(_ color: NSColor, at center: CGPoint, radius: CGFloat) {
+        let fade = NSGradient(colors: [
+            color.withAlphaComponent(0.95), color.withAlphaComponent(0.55),
+            color.withAlphaComponent(0)
+        ])
+        fade?.draw(fromCenter: center, radius: 0, toCenter: center, radius: radius, options: [])
+    }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
@@ -41,45 +48,33 @@ private final class PointerView: NSView {
         context.saveGState()
         defer { context.restoreGState() }
         context.translateBy(x: tip.x, y: tip.y)
-        // Reflect only when the arrow would otherwise leave the display.
-        context.scaleBy(x: tip.x > bounds.width - 40 ? -1 : 1, y: tip.y < 40 ? 1 : -1)
-        if arrival < 1 {
-            let radius = 5 + 18 * (1 - pow(1 - arrival, 2))
-            let ring = NSBezierPath(ovalIn: CGRect(x: -radius, y: -radius, width: radius * 2, height: radius * 2))
-            blue.withAlphaComponent(0.55 * (1 - arrival)).setStroke()
-            ring.lineWidth = 2 - arrival
-            ring.stroke()
-        }
+        context.scaleBy(x: tip.x > bounds.width - 48 ? -1 : 1, y: tip.y < 48 ? 1 : -1)
         let scale = 1 - 0.20 * pow(1 - arrival, 3) + 0.06 * sin(arrival * .pi * 2) * (1 - arrival)
         context.scaleBy(x: scale, y: scale)
+        glow(NSColor(srgbRed: 0.71, green: 0.43, blue: 1, alpha: 1),
+             at: CGPoint(x: 10, y: 21), radius: 26)
+        glow(NSColor(srgbRed: 1, green: 0.45, blue: 0.36, alpha: 1),
+             at: CGPoint(x: 14, y: 5), radius: 29)
 
-        // Rounded arrowhead. The concave shoulder and tip stay on the same diagonal.
+        // Reference silhouette in a 102 × 106 design grid. Anchor the upper-left
+        // tangent to the target, keeping the large rounded nose around the hit point.
+        context.scaleBy(x: 0.27, y: 0.27)
+        context.translateBy(x: -6, y: -6)
         let path = NSBezierPath()
-        path.move(to: CGPoint(x: 0.3, y: 2.6))
-        path.curve(to: CGPoint(x: 2.6, y: 0.3), controlPoint1: CGPoint(x: -0.3, y: 0.6),
-                   controlPoint2: CGPoint(x: 0.6, y: -0.3))
-        path.line(to: CGPoint(x: 24, y: 8.7))
-        path.curve(to: CGPoint(x: 24, y: 12.5), controlPoint1: CGPoint(x: 26.1, y: 9.5),
-                   controlPoint2: CGPoint(x: 26.1, y: 11.7))
-        path.line(to: CGPoint(x: 16, y: 15.1))
-        path.curve(to: CGPoint(x: 14.5, y: 16.6), controlPoint1: CGPoint(x: 15.1, y: 15.4),
-                   controlPoint2: CGPoint(x: 14.8, y: 15.8))
-        path.line(to: CGPoint(x: 12, y: 24))
-        path.curve(to: CGPoint(x: 8.4, y: 24), controlPoint1: CGPoint(x: 11.3, y: 26.2),
-                   controlPoint2: CGPoint(x: 9.2, y: 26.2))
+        path.move(to: CGPoint(x: 1, y: 29))
+        path.curve(to: CGPoint(x: 30, y: 1), controlPoint1: CGPoint(x: -5, y: 10),
+                   controlPoint2: CGPoint(x: 10, y: -5))
+        path.line(to: CGPoint(x: 86, y: 21))
+        path.curve(to: CGPoint(x: 87, y: 62), controlPoint1: CGPoint(x: 107, y: 28),
+                   controlPoint2: CGPoint(x: 108, y: 56))
+        path.line(to: CGPoint(x: 72, y: 66))
+        path.curve(to: CGPoint(x: 63, y: 76), controlPoint1: CGPoint(x: 66, y: 67),
+                   controlPoint2: CGPoint(x: 64, y: 70))
+        path.line(to: CGPoint(x: 60, y: 91))
+        path.curve(to: CGPoint(x: 21, y: 92), controlPoint1: CGPoint(x: 56, y: 111),
+                   controlPoint2: CGPoint(x: 27, y: 111))
         path.close()
-        context.saveGState()
-        context.setShadow(offset: CGSize(width: 0, height: -1), blur: 5,
-                          color: NSColor.black.withAlphaComponent(0.44).cgColor)
-        NSColor.white.set()
-        path.lineWidth = 3.4
-        path.lineJoinStyle = .round
-        path.stroke()
-        path.fill()
-        context.restoreGState()
-        blue.setFill()
-        path.fill()
-        gradient?.draw(in: path, angle: 50)
+        gradient?.draw(in: path, angle: 105)
     }
 }
 
