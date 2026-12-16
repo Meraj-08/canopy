@@ -6,8 +6,15 @@ struct WorkflowEditor: View {
     @ObservedObject var model: Workspace
     @Environment(\.dismiss) private var dismiss
 
+    @StateObject private var editor = RoutineEditor()
+
+    private func resolved() throws -> String {
+        guard model.workflowSource.contains(RoutineTemplate.token) else { return model.workflowSource }
+        return try RoutineTemplate.expand(model.workflowSource, value: editor.value)
+    }
+
     private var compiled: Result<[Intent], Error> {
-        Result { try WorkflowPlan.parse(model.workflowSource, previous: model.previousApp) }
+        Result { try WorkflowPlan.parse(resolved(), previous: model.previousApp) }
     }
 
     var body: some View {
@@ -16,6 +23,7 @@ struct WorkflowEditor: View {
                 Label("Build a workflow", systemImage: "list.number").font(.title2.bold())
                 Spacer()
                 Menu("Examples") {
+                    Button("Reusable draft") { model.workflowSource = "Draft in TextEdit: {{input}}\nInspect TextEdit" }
                     Button("Inspect Calculator") { model.workflowSource = "Open Calculator\nInspect it" }
                     Button("Save a train lookup") {
                         model.workflowSource = "Find trains from Bengaluru to Mysore\nSave result to TextEdit\nInspect TextEdit"
@@ -30,15 +38,16 @@ struct WorkflowEditor: View {
             TextEditor(text: $model.workflowSource)
                 .font(.system(.body, design: .monospaced))
                 .autocorrectionDisabled()
-                .frame(height: 130)
+                .frame(height: 100)
                 .padding(6)
                 .background(.background, in: RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(.secondary.opacity(0.35)))
                 .accessibilityLabel("Workflow commands")
+            RoutineControls(model: model, editor: editor)
             switch compiled {
             case .failure(let error):
                 Label(error.localizedDescription, systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.orange).frame(height: 140, alignment: .top)
+                    .foregroundStyle(.orange).frame(height: 110, alignment: .top)
             case .success(let steps):
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
@@ -49,13 +58,14 @@ struct WorkflowEditor: View {
                             }
                         }
                     }.frame(maxWidth: .infinity, alignment: .leading)
-                }.frame(height: 140)
+                }.frame(height: 110)
             }
             HStack {
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Spacer()
                 Button("Use workflow") {
-                    model.instructions = model.workflowSource
+                    guard let source = try? resolved() else { return }
+                    model.instructions = source
                     model.outcome = "Review"
                     dismiss()
                 }.buttonStyle(.borderedProminent).disabled((try? compiled.get()) == nil)

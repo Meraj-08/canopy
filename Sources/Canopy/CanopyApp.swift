@@ -16,6 +16,7 @@ struct CanopyApp: App {
                 .onAppear { NSApp.activate(ignoringOtherApps: true) }
                 .onDisappear { model.stop() }
                 .task {
+                    if CommandLine.arguments.contains("--routine-test") { await model.routineSmokeTest() }
                     if CommandLine.arguments.contains("--workflow-test") { await model.workflowSmokeTest() }
                     if CommandLine.arguments.contains("--engine-test") { await model.engineSmokeTest() }
                     if CommandLine.arguments.contains("--self-test") { await model.smokeTest() }

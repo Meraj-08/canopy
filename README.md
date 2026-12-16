@@ -38,6 +38,14 @@ Each save requires a web lookup immediately before it. Canopy reads matching val
 
 **Inspect** only reads the named foreground app. For example, use `Open Calculator` followed by `Inspect it`. With Accessibility enabled Canopy checks the focused window. Otherwise it reports the first visible normal window for that process after three consistent samples. Window position and size are in points. The clock button shows timings for up to 20 recent runs in memory.
 
+### Save and reuse a routine
+
+In **Compose**, choose **Examples → Reusable draft**, give it a name and choose **Save locally**. Load it from **Saved**, enter the value for `{{input}}`, review the expanded steps and choose **Use workflow**. Loading never executes actions. A value can fill multiple draft and search fields. Canopy rejects line breaks and substitutions that introduce extra actions.
+
+The library stores up to 40 self-contained workflows, each up to 8 KiB. Names must be unique. Commands are saved as plain text in `~/Library/Application Support/Canopy/Routines/routines.json` with owner-only file permissions. Avoid storing secrets. The placeholder value stays outside this file. Removing a routine keeps its previous outputs.
+
+Run `dist/Canopy.app/Contents/MacOS/Canopy --routine-test` to test a separate temporary library. This opens a real TextEdit draft containing a Hindi greeting and command-like text, inspects the window, then activates Calculator.
+
 ### Reproduce the app benchmark
 
 After building, leave the Mac idle while the test brings apps forward. Each round opens Calculator, checks that a wrong-target inspection stops before a write, and creates a Hindi TextEdit draft. Adding `--include-trains` loads ixigo and creates a second draft per round. One round runs by default. The maximum is ten.
