@@ -42,7 +42,7 @@ public enum MacApp: String, CaseIterable, Sendable {
         return [rawValue.lowercased()] + (other[self] ?? [])
     }
 
-    var bundle: String {
+    public var bundle: String {
         switch self {
         case .freeform: "com.apple.freeform"
         case .booth: "com.apple.PhotoBooth"
@@ -63,12 +63,28 @@ public enum Intent: Sendable, Equatable {
     case open(MacApp, Placement?)
     case game, poster, browser
     case minimize(MacApp)
+    case trains, weather(String), route(String), video(String)
+    case draft(String), saveResult
+    case native(MacApp, ControlOperation, String)
 
     public var summary: String {
         switch self {
         case .open(let app, let side): "Open " + app.rawValue + (side.map { " · " + $0.rawValue } ?? "")
         case .minimize(let app): "Minimize focused window of " + app.rawValue
         case .browser: "Open browser workspace"
+        case .trains: "Read Bengaluru to Mysore train count on ixigo"
+        case .weather(let city): "Read temperatures on Google · " + city
+        case .route(let origin): "Read Bengaluru airport route on Maps from " + origin
+        case .video(let query): "Search YouTube for " + query
+        case .draft(let body): "Create a new TextEdit file · " + body
+        case .saveResult: "Save the preceding page evidence and URL to a new TextEdit file"
+        case .native(let app, let operation, let label):
+            switch operation {
+            case .search(let query): "Set " + app.rawValue + " search field to " + query
+            case .press: "Press " + label + " in " + app.rawValue
+            case .scrollDown: "Scroll down in " + app.rawValue
+            case .scrollUp: "Scroll up in " + app.rawValue
+            }
         case .game: "Rock paper scissors"
         case .poster: "Poster studio"
         }
@@ -87,6 +103,7 @@ public enum CommandError: LocalizedError {
 
 public enum Commands {
     public static func parse(_ input: String, previous: MacApp? = nil) throws -> [Intent] {
+        if let goals = try workflow(input) { return goals }
         var cleaned = input.lowercased().components(separatedBy: CharacterSet(charactersIn: ",.!?।-"))
             .joined(separator: " ").split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
         for join in [" and then ", " and ", " then ", " और फिर ", " और ", " फिर ", " aur "] {
@@ -148,5 +165,51 @@ public enum Commands {
             if phrase.hasPrefix("move it ") && last == nil { throw CommandError.ambiguous }
             throw CommandError.unsupported
         }
+    }
+}
+
+extension Commands {
+    // Free text stays opaque. Only web lookups support the explicit handoff suffix.
+    private static func workflow(_ input: String) throws -> [Intent]? {
+        var phrase = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        func argument(_ prefix: String, limit: Int) throws -> String? {
+            guard let range = phrase.range(of: prefix, options: [.anchored, .caseInsensitive]) else { return nil }
+            let value = phrase[range.upperBound...].trimmingCharacters(in: .whitespaces)
+            guard !value.isEmpty, value.utf8.count <= limit,
+                  value.rangeOfCharacter(from: .controlCharacters) == nil else { throw CommandError.unsupported }
+            return value
+        }
+        for prefix in ["Draft in TextEdit:", "टेक्स्ट एडिट में लिखो "] {
+            if let body = try argument(prefix, limit: 65536) { return [.draft(body)] }
+        }
+        for app in MacApp.allCases {
+            for name in app.aliases {
+                if let query = try argument("Search " + name + " for ", limit: 512) {
+                    return [.native(app, .search(query), "")]
+                }
+                switch phrase.lowercased() {
+                case "scroll down in " + name: return [.native(app, .scrollDown, "")]
+                case "scroll up in " + name: return [.native(app, .scrollUp, "")]
+                case "press back in " + name: return [.native(app, .press, "Back")]
+                case "press forward in " + name: return [.native(app, .press, "Forward")]
+                default: break
+                }
+            }
+        }
+        var tail = [Intent]()
+        for suffix in [" then save result to TextEdit", " फिर टेक्स्ट एडिट में सेव करो"] {
+            if let range = phrase.range(of: suffix, options: [.caseInsensitive, .backwards, .anchored]) {
+                phrase.removeSubrange(range)
+                tail = [.saveResult]
+                break
+            }
+        }
+        if ["find trains from bengaluru to mysore","find trains from bangalore to mysore",
+            "बेंगलुरु से मैसूर की ट्रेन खोजो"].contains(phrase.lowercased()) { return [.trains] + tail }
+        if let city = try argument("Weather in ", limit: 450) { return [.weather(city)] + tail }
+        if let origin = try argument("Bengaluru airport route from ", limit: 450) { return [.route(origin)] + tail }
+        if let query = try argument("Search YouTube for ", limit: 450) { return [.video(query)] + tail }
+        if !tail.isEmpty { throw CommandError.unsupported }
+        return nil
     }
 }

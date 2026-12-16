@@ -15,6 +15,7 @@ struct CanopyApp: App {
                 .onAppear { NSApp.activate(ignoringOtherApps: true) }
                 .onDisappear { model.stop() }
                 .task {
+                    if CommandLine.arguments.contains("--engine-test") { await model.engineSmokeTest() }
                     if CommandLine.arguments.contains("--self-test") { await model.smokeTest() }
                     if CommandLine.arguments.contains("--desktop-test") { await model.desktopSmokeTest() }
                 }
@@ -42,6 +43,7 @@ struct MenuControls: View {
 final class Workspace: ObservableObject {
     @Published var section: SectionName = CommandLine.arguments.contains("--self-test") ? .notes : .desktop
     @Published var instructions = "Open Calculator"
+    @Published var progress = ""
     @Published var desktopStatus = "Edit a command or record one, then review and run."
     @Published var plannerVisible = false
     @Published var provider = LocalProvider.ollama

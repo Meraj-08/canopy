@@ -1,3 +1,4 @@
+import CanopyEngine
 import SwiftUI
 import CanopyDesktop
 import CanopySpeech
@@ -18,6 +19,13 @@ struct WorkspaceView: View {
             Picker("Workspace", selection: $model.section) {
                 ForEach(SectionName.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }.labelsHidden().pickerStyle(.segmented).disabled(model.running)
+            if model.running && model.section != .desktop && model.section != .notes {
+                HStack {
+                    Text(model.progress).lineLimit(1)
+                    Spacer()
+                    Button("Stop") { model.stop() }.keyboardShortcut(.cancelAction)
+                }
+            }
             Divider()
             Group {
                 switch model.section {
@@ -57,7 +65,15 @@ private struct DesktopView: View {
                 }
             }
             HStack {
-                ForEach(["कैलकुलेटर खोलो","Open TextEdit left and Safari right","Create a poster"], id: \.self) { sample in
+                Menu("Workflows") {
+                    ForEach(["Find trains from Bengaluru to Mysore then save result to TextEdit",
+                             "Weather in Bengaluru", "Bengaluru airport route from Indiranagar",
+                             "Search YouTube for Build What Moves India finale", "Draft in TextEdit: नमस्ते",
+                             "Search Finder for Canopy", "Scroll down in Preview", "Press Back in Safari"], id: \.self) { command in
+                        Button(command) { model.instructions = command }
+                    }
+                }.fixedSize()
+                ForEach(["कैलकुलेटर खोलो","Create a poster"], id: \.self) { sample in
                     Button(sample) { model.instructions = sample }.controlSize(.small)
                 }
             }.disabled(model.running)
@@ -106,35 +122,43 @@ extension Workspace {
         outcome = "Running"
         task = Task {
             defer { task = nil; running = false }
-            do {
-                for step in steps {
-                    try Task.checkCancellation()
-                    switch step {
-                    case .open(let app, let placement):
-                        let evidence = try await Desktop.perform(app, placement: placement, display: displayID) { [self] frame in
-                            guard !Task.isCancelled else { return }
-                            cursor.show(axFrame: frame, label: app.rawValue)
-                            defer { cursor.hide() }
-                            try? await Task.sleep(for: .milliseconds(420))
-                        }
-                        previousApp = app
-                        desktopStatus += evidence + "\n"
-                    case .minimize(let app):
-                        let evidence = try await Desktop.minimize(app)
-                        previousApp = app
-                        desktopStatus += evidence + "\n"
-                    case .game, .poster, .browser:
-                        NSApp.activate(ignoringOtherApps: true)
-                        section = step == .game ? .camera : (step == .browser ? .browser : .poster)
-                        desktopStatus += "Opened " + step.summary + "\n"
-                    }
+            let goals = steps.map { AutonomousGoal($0, workspace: self) }
+            let run = await ExecutionEngine().execute(goals) { [self] event in
+                progress = event.detail
+                switch event.phase {
+                case .verified, .uncertain, .blocked, .stopped:
+                    desktopStatus += event.detail + "\n"
+                default: break
                 }
-                outcome = "Complete"
-            } catch {
-                outcome = Task.isCancelled ? "Stopped" : "Incomplete"
-                desktopStatus += Task.isCancelled ? "Inspect the last window. A pending action may have completed." : error.localizedDescription
             }
+            outcome = run.complete ? "Complete" : (Task.isCancelled ? "Stopped" : "Incomplete")
+            desktopStatus += "Verified \(run.events.filter { $0.phase == .verified }.count)/\(steps.count) · \(run.actions) action\(run.actions == 1 ? "" : "s") · \(run.observations) observations"
         }
+    }
+
+    func engineSmokeTest() async {
+        instructions = "Open Calculator then open Calculator"
+        runSteps()
+        await task?.value
+        print(outcome, desktopStatus)
+        guard outcome == "Complete", desktopStatus.contains("already active") else { exit(1) }
+        instructions = "Find trains from Bengaluru to Mysore then save result to TextEdit"
+        runSteps()
+        for _ in 0..<100 where progress != "Reading matching page values…" && running {
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        guard running, section == .browser else { exit(1) }
+        stop()
+        await task?.value
+        print(outcome, desktopStatus)
+        guard outcome == "Stopped", previousApp == .calculator, desktopStatus.contains("Verified 0/2"),
+              !desktopStatus.contains("Draft-") else { exit(1) }
+        runSteps()
+        await task?.value
+        print(outcome, desktopStatus)
+        guard outcome == "Complete", previousApp == .textEdit, desktopStatus.contains("ixigo.com"),
+              desktopStatus.contains("Draft-"), desktopStatus.contains("Verified 2/2") else { exit(1) }
+        exit(0)
     }
 
     // Opt-in local acceptance check. Opens only named applications and never edits user documents.

@@ -35,6 +35,8 @@ public enum LocalPlanner {
         let instructions = """
         Translate the user's request to at most five Mac commands. Respond in English with ONLY the commands separated by " and ".
         Valid commands: open APP, minimize APP, move APP POSITION, open web workspace, create a poster, play rock paper scissors.
+        Alternatively use ONE standalone workflow: Weather in CITY, Bengaluru airport route from ORIGIN, Search YouTube for QUERY, Find trains from Bengaluru to Mysore. Only append " then save result to TextEdit" if explicitly asked to save.
+        Other standalone workflows: Search APP for QUERY, Scroll down in APP, Scroll up in APP, Press Back in APP, Press Forward in APP, Draft in TextEdit: TEXT. Preserve literal text.
         APP must be one of: \(MacApp.allCases.map(\.rawValue).joined(separator: ", ")).
         POSITION must be one of: \(Placement.allCases.map(\.rawValue).joined(separator: ", ")).
         If any requested action is unsupported, ambiguous or needs screen information, return UNSUPPORTED. Never invent additional actions.
