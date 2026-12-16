@@ -13,6 +13,35 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     @Published private(set) var zoom = 1.0
     @Published private(set) var canGoBack = false
 
+    @Published private(set) var evidence: String?
+    private var observation = UUID()
+
+    func readValues() {
+        guard let view = page, let source = view.url, !loading, !needsCheck,
+              error == nil, !WebTarget.humanCheck(source, title: view.title) else { return }
+        let token = UUID()
+        observation = token
+        evidence = nil
+        view.evaluateJavaScript("document.body?.innerText.slice(0,50000) ?? ''", in: nil,
+                                in: .defaultClient) { [weak self, weak view] result in
+            guard let self, let view, self.page === view, view.url == source,
+                  token == self.observation, !self.loading, !self.needsCheck else { return }
+            guard case .success(let raw) = result, let text = raw as? String else {
+                self.evidence = "Page text unavailable."
+                return
+            }
+            let values = PageEvidence.values(for: self.target, url: source, title: view.title ?? "", text: text)
+            let time = Date.now.formatted(date: .omitted, time: .standard)
+            self.evidence = values.isEmpty ? "No matching values found. Review this page." :
+                time + " · Page mentions " + values.joined(separator: " · ")
+        }
+    }
+
+    private func invalidateEvidence() {
+        observation = UUID()
+        evidence = nil
+    }
+
     init(_ target: WebTarget) {
         self.target = target
         self.search = target.seed
@@ -37,6 +66,7 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
             view.pageZoom = zoom
             page = view
         }
+        invalidateEvidence()
         loading = true
         error = nil
         location = url
@@ -45,6 +75,7 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     }
 
     func reset() {
+        invalidateEvidence()
         page?.navigationDelegate = nil
         page?.uiDelegate = nil
         page?.stopLoading()
@@ -59,6 +90,7 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     }
 
     func cancel() {
+        invalidateEvidence()
         page?.stopLoading()
         page?.pauseAllMediaPlayback(completionHandler: nil)
         loading = false
@@ -92,6 +124,7 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        invalidateEvidence()
         loading = true
         error = nil
     }

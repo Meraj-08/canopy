@@ -49,7 +49,13 @@ flowchart TD
 
 The Desktop tab has a separate, bounded execution path. Apple Speech or the optional Hindi Whisper subprocess produces editable text. A deterministic parser builds a reviewed list of up to five intents. The app performs these in order, checking for cancellation and evidence between steps. No arbitrary shell command is accepted. Activation uses NSWorkspace, and placement reads the focused Accessibility window and verifies a frame within two points of the goal. Switching to a built-in tool opens its workspace. It never starts a recording or exports a file by itself.
 
-The desktop path does not yet share the Field Notes journal, independent cursor or single-use grant implementation. It keeps only the most recent successful app for follow-up requests. Separate app instances have separate execution lanes.
+The desktop path shares the cursor renderer for destination feedback. It does not yet share the Field Notes journal or single-use grant implementation. It keeps only the most recent successful app for follow-up requests. Separate app instances have separate execution lanes.
+
+## Optional services
+
+The planner sends a user-selected request to a fixed loopback endpoint. Redirects are declined and responses are bounded. The returned text must parse into supported intents before review. No inference service is required for built-in commands. Browser text extraction stays inside the web workspace. Page values never become executable commands.
+
+Desktop placement uses the selected display’s visible work area in Accessibility coordinates. It shrinks the window if necessary, moves it to the destination and only then grows it. Each write rechecks focus and the exact window. Success requires an observed frame within two points of the request.
 
 ## Remaining qualification
 

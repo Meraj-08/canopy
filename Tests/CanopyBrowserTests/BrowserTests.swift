@@ -70,7 +70,33 @@ struct BrowserTests {
         #expect(title.contains("bengaluru") && title.contains("mysore"))
         #expect(!page.needsCheck)
         print("ixigo", view.title ?? "", page.error ?? "", "human check", page.needsCheck)
+        page.readValues()
+        for _ in 0..<50 where page.evidence == nil { try await Task.sleep(for: .milliseconds(100)) }
+        print("Observed", page.evidence ?? "none")
+        #expect(page.evidence?.lowercased().contains("trains") == true)
         page.magnify(0.25)
         #expect(view.pageZoom == 1.25)
+    }
+}
+
+extension BrowserTests {
+    @Test func sourceBoundValues() throws {
+        let route = try #require(WebTarget.maps.destination("Bangalore"))
+        #expect(PageEvidence.values(for: .maps, url: route, title: "Maps", text: "1 hr 47 min via NH 48") == ["1 hr 47 min", "NH 48"])
+        let weather = try #require(WebTarget.weather.destination("Bangalore"))
+        #expect(PageEvidence.values(for: .weather, url: weather, title: "Today", text: "28°C and 82 °F") == ["28°C", "82 °F"])
+        let watch = try #require(URL(string: "https://www.youtube.com/watch?v=demo"))
+        #expect(PageEvidence.values(for: .video, url: watch, title: "Demo", text: "1.5M views") == ["1.5M views"])
+        #expect(PageEvidence.values(for: .video, url: watch, title: "Just a moment", text: "1.5M views").isEmpty)
+        #expect(PageEvidence.values(for: .video, url: route, title: "Demo", text: "1.5M views").isEmpty)
+    }
+}
+
+extension BrowserTests {
+    @Test func routeCountExcludesOtherDestinations() throws {
+        let route = try #require(WebTarget.rail.destination(""))
+        #expect(PageEvidence.values(for: .rail, url: route, title: "Bengaluru to Mysore Trains - 20 Trains",
+                                    text: "17 trains to a different city") == ["20 Trains"])
+        #expect(PageEvidence.values(for: .rail, url: route, title: "Other city", text: "17 trains").isEmpty)
     }
 }

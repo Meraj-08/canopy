@@ -142,6 +142,14 @@ private struct Pane: View {
         VStack(spacing: 6) {
             if let view = page.page {
                 toolbar
+                if !small && page.target != .music && !page.needsCheck {
+                    HStack {
+                        Button("Read values") { page.readValues() }.controlSize(.small)
+                            .disabled(page.loading || page.error != nil)
+                        Text(page.evidence ?? "Extract matching values locally. Check their context below.")
+                            .lineLimit(2).font(.caption).textSelection(.enabled)
+                    }
+                }
                 if page.needsCheck {
                     HStack {
                         Text("Complete the check below.").font(.caption)
@@ -162,6 +170,9 @@ private struct Pane: View {
                 } else { Text(page.target.seed).font(.callout) }
                 Button(actionTitle) { page.open(page.target.destination(page.search)) }
                     .disabled(page.target.destination(page.search) == nil)
+                if page.target == .weather {
+                    Button("Open weather.com") { page.open(URL(string: "https://weather.com/")) }
+                }
                 if page.target == .video {
                     Button("Open Varun Mayya’s channel") { page.open(URL(string: "https://www.youtube.com/@varunmayya")) }
                 }

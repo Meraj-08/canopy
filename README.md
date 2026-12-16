@@ -1,6 +1,6 @@
 # Canopy
 
-Canopy is a native Mac prototype for reviewed desktop commands, a webcam hand game, poster creation and a controlled note-opening demo. It uses a built-in command grammar with a maximum of five steps. It cannot interpret arbitrary desktop requests or operate arbitrary controls in other apps.
+Canopy is a native Mac prototype for reviewed desktop commands, a webcam hand game, poster creation and a controlled note-opening demo. It validates up to five steps using a built-in grammar. An optional planner can propose a supported sequence for review. It cannot interpret arbitrary desktop requests or operate arbitrary controls in other apps.
 
 ## Try the desktop
 
@@ -14,10 +14,24 @@ Enter a command or record a short phrase, check the proposed steps and choose **
 | Open TextEdit left and Safari right | Place the two windows on the main display and verify their frames |
 | Move it to the left | Use the previous successfully opened app |
 | सफारी खोलो और इसे बाएं रखो | Open Safari and move its focused window |
+| Open web workspace | Show the four-pane web board |
+| Move Notes bottom right | Snap to a quadrant on the selected display |
+| Minimize Chrome | Minimize the focused window of a running app |
+| Freeform left and Photo Booth right | Arrange two apps. Photo Booth can activate its own camera. |
 | Play rock paper scissors | Open Hand game, then enable the camera explicitly |
 | पोस्टर बनाओ | Open Poster studio |
 
-Supported apps include Calculator, TextEdit, Preview, Safari, Finder, Notes, Google Chrome, Calendar, Photos, Maps, Chess, Clock and Music. Opening an app does not guarantee it has an open document. Placement requires a standard, resizable focused window. A dialog or unsupported size can prevent completion. The app may partially move before verification fails. Stop prevents remaining steps but cannot recall a native action already sent.
+Supported apps include Calculator, TextEdit, Preview, Safari, Finder, Notes, Google Chrome, Calendar, Photos, Maps, Chess, Clock, Music, Freeform, Photo Booth, Photoshop and ChatGPT. Opening an app does not guarantee it has an open document. Placement requires a standard, resizable focused window. A dialog or unsupported size can prevent completion. The app may partially move before verification fails. Stop prevents remaining steps but cannot recall a native action already sent.
+
+## Web and local planning
+
+In **Web**, open the route, music and weather links individually. The fourth pane holds local scratch notes. Expand the board for more room, or focus a single pane to access zoom, search and URL notes. YouTube starts with the requested finale search. Trains opens the Bengaluru–Mysore listing on ixigo. Sites receive normal web requests when you navigate. This is a separate ephemeral WebKit session with no access to your Chrome profile.
+
+**Read values** examines the current page title and up to 50,000 characters of page text locally. It reports matching temperatures, route durations, view counts or a route-specific train count. Values may include alternatives and are not independently verified. Check the source before relying on them. A detected human challenge requires manual completion. A site may render a challenge that cannot be identified by title or URL.
+
+**Local planner** submits only your request and the supported command vocabulary to an existing Ollama or LM Studio server on loopback. Enter an installed model name. The app does not install or start a server and does not send screenshots. Confirm how the server handles data. Unsupported model responses fail validation. All proposed steps must be reviewed and run separately.
+
+See the [competitor audit](docs/benchmark.md) and [acceptance results](docs/acceptance.md) for scope and outstanding tests.
 
 ## Build and test
 
@@ -30,12 +44,14 @@ Use macOS 14 or later, a Swift 6 toolchain and a logged-in desktop session.
 open dist/Canopy.app
 ```
 
-Keep the ad hoc signed Canopy and FieldNotes apps together. A rebuild may require granting Accessibility permission again. The smoke test opens native UI and verifies the Field Notes controls and Canopy demo. To test real apps, run the following separately. It activates Calculator and TextEdit and navigates both creative workspaces. With Accessibility enabled, it creates a temporary TextEdit document and verifies left, right and center placement. Leave the test window in front until the check finishes.
+Keep the ad hoc signed Canopy and FieldNotes apps together. A rebuild may require granting Accessibility permission again. The smoke test opens native UI and verifies the Field Notes controls and Canopy demo. To test real apps, run the following separately. It activates Calculator and TextEdit and navigates both creative workspaces. With Accessibility enabled, it creates a temporary TextEdit document and checks left, right, center and quadrant placement. Leave the test window in front until the check finishes.
 
 ```sh
 open -n -W --stdout "$PWD/dist/desktop.log" --stderr "$PWD/dist/desktop-errors.log" dist/Canopy.app --args --desktop-test
 cat dist/desktop.log
 ```
+
+To also test Apple Vision with generated artwork and load the public ixigo page in WebKit, run `CANOPY_VISION_TEST=1 CANOPY_WEB_SMOKE=1 ./scripts/test.sh`. The latter requires an internet connection and can fail if the site changes or requests verification.
 
 ## Voice and privacy
 
@@ -57,13 +73,13 @@ The last command requires ffmpeg and the macOS Lekha voice. It synthesizes six c
 
 ## Camera and poster
 
-**Hand game** uses Apple Vision locally. Enable the camera, hold one hand in frame and select Play round. Canopy chooses before the countdown. Unstable poses yield no score. Leaving the workspace or switching apps stops the camera. Camera frames are not saved.
+**Hand game** uses Apple Vision locally. Enable the camera, hold one hand facing the camera to count extended fingers and select Play round. The move appears as a large emoji on Go. Canopy chooses before the countdown. Unstable poses yield no score. Leaving the workspace or switching apps stops the camera. Camera frames are not saved.
 
-**Poster** starts with an original illustration and accepts a local image and title. Save PNG produces a verified 1,200 × 1,800 image. Export Photoshop project creates a new folder with Artwork.png and Create Poster.jsx. In Photoshop choose File → Scripts → Browse and select the script. This creates a new document with artwork and three editable text layers. Inspect and save it yourself. Canopy does not drive the Photoshop toolbar or save over an existing document.
+**Poster** starts with an original illustration. Import a subject or explicitly select a permitted screen region for local Vision cutout. Capture requires screen recording access. Retake replaces the subject. Adjust position and scale, add a background, enable split lighting and set two lines of type with an installed font and adjustable spacing. Save PNG produces a verified 1,200 × 1,800 image. Export Photoshop project creates a new folder with Artwork.png and Create Poster.jsx. In Photoshop choose File → Scripts → Browse and select the script. This creates a new document with artwork, optional transparent subject and lighting layers, and editable text. Keep all PNG files next to the script. Inspect and save it yourself. Canopy does not drive the Photoshop toolbar or save over an existing document.
 
 ## Field Notes
 
-Select the Field Notes tab. The independent cursor currently belongs to this workflow. No model or permission is needed for Local demo.
+Select the Field Notes tab. The independent cursor highlights supported note controls and previews desktop placement destinations. No model or permission is needed for Local demo.
 
 1. Leave **Local demo** selected. Run **Open Atlas** in Guide. The cursor points to Atlas and Birch remains selected.
 2. Switch to Preview to see the proposed control and verification check.
