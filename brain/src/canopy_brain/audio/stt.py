@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import io
 import os
+import struct
 import tempfile
 import time
 import wave
@@ -51,9 +52,9 @@ class FakeStreamingSTT:
         self.canned_text = canned_text
         self.language = language
 
-    async def transcribe(self, pcm16: bytes, *, language_hint: str = "auto") -> STTResult:
+    async def transcribe(self, pcm16: bytes, *, sample_rate: int = 24_000, language_hint: str = "auto") -> STTResult:
         t0 = time.perf_counter()
-        _ = pcm16_to_wav_bytes(pcm16)
+        _ = pcm16_to_wav_bytes(pcm16, sample_rate)
         lang = self.language if language_hint == "auto" else language_hint
         return STTResult(
             text=self.canned_text,
@@ -61,6 +62,21 @@ class FakeStreamingSTT:
             latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
             backend="fake",
         )
+
+
+def _whisper_pcm(pcm16: bytes, sample_rate: int) -> bytes:
+    """Convert 24 kHz mono wire audio to whisper.cpp's 16 kHz mono input."""
+    if sample_rate == 16_000:
+        return pcm16
+    if sample_rate != 24_000:
+        raise ValueError("Expected 16 or 24 kHz PCM")
+    # Integrate each output sample over 1.5 input samples. The center sample
+    # contributes equally to both halves of each three-sample block.
+    size = min(len(pcm16) // 6, int(MAX_CLIP_SECONDS * 8_000))
+    out = bytearray(size * 4)
+    for i, (a, b, c) in enumerate(struct.iter_unpack("<hhh", pcm16[:size * 6])):
+        struct.pack_into("<hh", out, i * 4, (2 * a + b) // 3, (b + 2 * c) // 3)
+    return bytes(out)
 
 
 class LocalWhisperSTT:
@@ -73,7 +89,8 @@ class LocalWhisperSTT:
 
     async def transcribe(self, pcm16: bytes, *, sample_rate: int = 16_000, language_hint: str = "auto") -> STTResult:
         t0 = time.perf_counter()
-        wav_bytes = pcm16_to_wav_bytes(pcm16, sample_rate=sample_rate)
+        mono16 = await asyncio.to_thread(_whisper_pcm, pcm16, sample_rate)
+        wav_bytes = pcm16_to_wav_bytes(mono16, sample_rate=16_000)
         tmp_path: Path | None = None
         try:
             with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
@@ -95,12 +112,25 @@ class LocalWhisperSTT:
 
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
+                # The microphone worker needs no planner credentials or desktop token.
+                env={name: os.environ[name] for name in
+                     ("PATH", "HOME", "TMPDIR", "TEMP", "SYSTEMROOT", "LANG", "LC_ALL")
+                     if name in os.environ},
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
             )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=25.0)
+            try:
+                stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=25.0)
+            except (asyncio.CancelledError, TimeoutError):
+                if proc.returncode is None:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                    await proc.communicate()
+                raise
             if proc.returncode != 0:
-                raise RuntimeError(f"whisper-cli failed ({proc.returncode}): {stderr.decode('utf-8', 'ignore')[:200]}")
+                raise RuntimeError(f"whisper-cli failed ({proc.returncode})")
             text = " ".join(stdout.decode("utf-8", "ignore").strip().split())
             return STTResult(
                 text=text,
@@ -138,8 +168,10 @@ class OpenAIWhisperSTT:
             )
             resp.raise_for_status()
             body = resp.json()
+        if not isinstance(body.get("text"), str):
+            raise ValueError("Invalid transcription response")
         return STTResult(
-            text=str(body.get("text", "")).strip(),
+            text=body["text"].strip(),
             language=language_hint,
             latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
             backend=f"openai:{self.model}",

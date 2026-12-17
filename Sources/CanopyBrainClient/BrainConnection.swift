@@ -18,6 +18,8 @@ public enum BrainServerEvent: Sendable, Equatable {
     case taskUpdated(status: String, summary: String)
     case budgetUpdate(BudgetReport)
     case privacyRedacted(count: Int)
+    case liveState(String)
+    case voiceUnavailable(String)
     case voiceOut(pcm16: Data, seq: UInt32)
     case error(String)
     case disconnected
@@ -74,7 +76,13 @@ public enum BrainServerEvent: Sendable, Equatable {
             let count = (data["count"] as? Int) ?? 1
             return .privacyRedacted(count: count)
 
+        case "live.state":
+            guard let state = data["state"] as? String else { return nil }
+            return .liveState(state)
         case "error":
+            if data["code"] as? String == "voice_unavailable" {
+                return .voiceUnavailable(data["message"] as? String ?? "Voice input unavailable")
+            }
             let msg = (data["message"] as? String) ?? "Unknown brain error"
             return .error(msg)
 
@@ -235,9 +243,9 @@ public actor BrainConnection {
         ])
     }
 
-    public func setLive(_ enabled: Bool) async throws {
+    public func setLive(_ enabled: Bool, languageHint: String = "auto") async throws {
         try await sendEnvelope(type: enabled ? "live.start" : "live.stop",
-                               data: enabled ? ["language_hint": "auto"] : [:])
+                               data: enabled ? ["language_hint": languageHint] : [:])
     }
 
     public func sendUndoRequest() async throws {

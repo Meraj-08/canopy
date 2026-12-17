@@ -78,6 +78,19 @@ public actor BrainProcessManager {
         )
     }
 
+    /// scripts/bundle.sh opts in via CANOPY_WHISPER_DIR. A user-configured
+    /// recognizer always takes precedence over the bundled local pair.
+    static func configureBundledSpeech(in env: inout [String: String], bundle: URL) {
+        guard env["CANOPY_STT"]?.lowercased() ?? "local" == "local",
+              env["CANOPY_WHISPER_MODEL"] == nil, env["CANOPY_WHISPER_BIN"] == nil else { return }
+        let binary = bundle.appendingPathComponent("Contents/MacOS/whisper-cli").path
+        let model = bundle.appendingPathComponent("Contents/Resources/ggml-base.bin").path
+        guard FileManager.default.isExecutableFile(atPath: binary),
+              FileManager.default.isReadableFile(atPath: model) else { return }
+        env["CANOPY_WHISPER_BIN"] = binary
+        env["CANOPY_WHISPER_MODEL"] = model
+    }
+
     public func start(plan: BrainLaunchPlan, secrets: any SecretStoring) throws {
         stop()
         let token = UUID().uuidString.replacingOccurrences(of: "-", with: "")
@@ -94,6 +107,7 @@ public actor BrainProcessManager {
         let brainSrc = URL(fileURLWithPath: plan.workingDirectory).appendingPathComponent("brain/src").path
         env["PYTHONPATH"] = brainSrc
         env["CANOPY_OWNER_TOKEN"] = token
+        Self.configureBundledSpeech(in: &env, bundle: Bundle.main.bundleURL)
         for keyName in Self.knownKeyEnvVars {
             if let value = try? secrets.getSecret(for: keyName), !value.isEmpty {
                 env[keyName] = value

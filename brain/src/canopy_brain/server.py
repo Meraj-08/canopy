@@ -17,6 +17,7 @@ from typing import Any
 
 import websockets
 
+from .audio.stream import VoiceInput
 from .dispatch import DesktopDispatch
 from .commands import Command, CommandKind, CommandStreamGuard, CommandParseError, parse_command
 from .decider import DecisionEngine, DecisionKind
@@ -143,9 +144,10 @@ class BrainSession:
     def ingest_binary_frame(self, raw: bytes) -> dict[str, Any]:
         frame = decode_media_frame(raw)
         if frame.kind == MediaKind.SCREEN_FRAME:
+            if not self.live.accept_frame(frame.seq, changed=frame.payload != self.latest_frame_jpeg):
+                return {"kind": "frame_dropped"}
             self.latest_frame_seq = frame.seq
             self.latest_frame_jpeg = frame.payload
-            self.live.accept_frame(frame.seq, changed=True)
             return {"kind": "screen_frame", "seq": frame.seq, "bytes": len(frame.payload)}
         return {"kind": frame.kind.name.lower(), "seq": frame.seq, "bytes": len(frame.payload)}
 
@@ -391,7 +393,7 @@ class CanopyBrainServer:
             key = self.owner_token.encode()
             session.permits = PermitIssuer(secret=key)
             session.desktop = DesktopDispatch(session.session_id, websocket.send, self.action_timeout)
-            reply["capabilities"].extend(["permits.hmac", "action.execute"])
+            reply["capabilities"].extend(["permits.hmac", "action.execute", "live"])
             reply["server_proof"] = hmac.digest(
                 key, f"canopy brain\n{nonce}\n{session.session_id}".encode(), "sha256"
             ).hex()
@@ -400,6 +402,7 @@ class CanopyBrainServer:
     async def handle_connection(self, websocket: Any) -> None:
         session = None
         worker: asyncio.Task | None = None
+        voice: VoiceInput | None = None
 
         async def emit(kind: str, data: dict[str, Any]) -> None:
             sid = session.session_id if session else None
@@ -429,11 +432,38 @@ class CanopyBrainServer:
                 worker.cancel()
                 await asyncio.gather(worker, return_exceptions=True)
 
+        async def interrupt() -> None:
+            if worker and not worker.done():
+                await cancel()
+                for task in session.tasks.values():
+                    if task.status == "running":
+                        task.status = "stopped"
+                await emit("task.updated", {"task": {"status": "stopped", "summary": "Interrupted"}})
+
+        async def voice_error(message: str) -> None:
+            await emit("error", {"code": "voice_error", "message": message})
+
+        async def end_voice() -> None:
+            nonlocal voice
+            if voice:
+                await voice.stop()
+                voice = None
+            session.latest_frame_jpeg = None
+            session.latest_frame_seq = 0
+
         try:
             async for message in websocket:
                 if isinstance(message, bytes):
-                    if session and not session.stopped:
-                        session.ingest_binary_frame(message)
+                    if session and voice and not session.stopped:
+                        try:
+                            frame = decode_media_frame(message)
+                        except ValueError:
+                            await emit("error", {"code": "bad_frame", "message": "Bad media packet"})
+                            continue
+                        if frame.kind == MediaKind.AUDIO_IN:
+                            voice.feed(frame.seq, frame.payload)
+                        elif frame.kind == MediaKind.SCREEN_FRAME:
+                            session.ingest_binary_frame(message)
                     continue
                 try:
                     env = Envelope.from_json(message)
@@ -470,12 +500,27 @@ class CanopyBrainServer:
                 elif env.type == "input.text.append":
                     await start(str(env.data.get("text", "")))
                 elif env.type == "live.start":
-                    await emit("live.state", session.live.start().data)
+                    if not self.owner_token or session.stopped or voice:
+                        await emit("error", {"code": "inactive", "message": "Requires an idle authenticated session"})
+                        continue
+                    voice = VoiceInput(session.live, on_command=start, on_interrupt=interrupt, on_error=voice_error)
+                    session.live.config.live_provider = voice.provider
+                    state = session.live.start()
+                    if not voice.start(str(env.data.get("language_hint", "auto"))):
+                        await end_voice()
+                        session.live.stop("unavailable")
+                        await emit("error", {"code": "voice_unavailable",
+                                             "message": "Configure a local Whisper model and whisper-cli to enable voice."})
+                        continue
+                    await emit("live.state", state.data)
                 elif env.type == "live.stop":
+                    await end_voice()
+                    await interrupt()
                     await emit("live.state", session.live.stop("client_stop").data)
                 elif env.type == "undo.request":
                     await emit("undo.result", {"ok": False, "status": "undo_empty"})
                 elif env.type == "task.dismiss":
+                    await end_voice()
                     session.stop_all()
                     await cancel()
                     await emit("task.updated", {"task": {"status": "stopped", "summary": "Stopped"}})
@@ -483,6 +528,7 @@ class CanopyBrainServer:
             pass
         finally:
             if session:
+                await end_voice()
                 session.stop_all()
                 self.sessions.pop(session.session_id, None)
             await cancel()

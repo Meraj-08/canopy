@@ -75,8 +75,13 @@ public final class AudioCaptureStreamer {
         }
 
         engine.prepare()
-        try engine.start()
-        isCapturing = true
+        do {
+            try engine.start()
+            isCapturing = true
+        } catch {
+            input.removeTap(onBus: 0)
+            throw error
+        }
     }
 
     public func playVoiceOut(pcm16: Data) {

@@ -95,13 +95,13 @@ private enum LiveBrainSmoke {
                   let token = ProcessInfo.processInfo.environment["CANOPY_OWNER_TOKEN"], !token.isEmpty
             else { throw Failure("Start via scripts/smoke-live.py") }
             let scenario = CommandLine.arguments[2]
-            let launch = scenario == "launch"
+            let launch = scenario == "launch" || scenario == "voice"
             let client = BrainConnection(url: url, ownerToken: token)
             try await client.connect(mode: launch ? .drive : .background,
                                      targetApp: launch ? nil : bundle, driveConsent: launch)
             let draft = scenario == "textedit" ? try await Draft.open() : nil
             do {
-                try await exercise(client, token: token, draft: draft, launch: launch)
+                try await exercise(client, token: token, draft: draft, launch: launch, voice: scenario == "voice")
                 await client.stopAndDisconnect()
                 await draft?.close(expected: "Canopyनमस्ते")
             } catch {
@@ -115,7 +115,7 @@ private enum LiveBrainSmoke {
         }
     }
 
-    static func exercise(_ client: BrainConnection, token: String, draft: Draft?, launch: Bool) async throws {
+    static func exercise(_ client: BrainConnection, token: String, draft: Draft?, launch: Bool, voice: Bool) async throws {
         let executor = DesktopActionExecutor(ownerToken: token,
             requiredPID: draft?.editor.processIdentifier, requiredDocument: draft?.file)
         let stream = await client.eventStream()
@@ -124,7 +124,7 @@ private enum LiveBrainSmoke {
             throw Failure("Missing authenticated handshake")
         }
         var expected = ""
-        let steps = launch
+        let steps = voice ? [("offline voice", "Calculator")] : launch
             ? [("open Calculator", "Calculator"), ("TextEdit खोलो", "TextEdit")]
             : [("type Canopy", "Canopy"), ("लिखो नमस्ते", "नमस्ते")]
         for (request, payload) in steps {
@@ -143,7 +143,21 @@ private enum LiveBrainSmoke {
                 let field = AXElementSnapshot(ref: 1, role: "AXTextArea", label: "Test", frame: [0, 0, 100, 100], focused: true)
                 try await client.sendAXElements([field], activeApp: bundle)
             }
-            try await client.sendTextRequest(request)
+            if voice {
+                let env = ProcessInfo.processInfo.environment
+                guard let path = env["CANOPY_SMOKE_PCM"] else { throw Failure("Missing audio") }
+                try await client.setLive(true, languageHint: env["CANOPY_SMOKE_LANG"] ?? "auto")
+                guard case .liveState("listening") = await events.next() else {
+                    throw Failure("Local transcription unavailable")
+                }
+                let samples = try Data(contentsOf: URL(fileURLWithPath: path)) + Data(count: 32000)
+                for offset in stride(from: 0, to: samples.count, by: 2048) {
+                    let bytes = samples.subdata(in: offset..<min(offset + 2048, samples.count))
+                    try await client.sendAudioPCM16(bytes, seq: UInt32(offset / 2048))
+                }
+            } else {
+                try await client.sendTextRequest(request)
+            }
             var dispatched = false
             var finished = false
             while !finished {

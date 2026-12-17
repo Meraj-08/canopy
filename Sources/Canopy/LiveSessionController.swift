@@ -32,6 +32,8 @@ final class LiveSessionController: ObservableObject {
     private var connectedMode: BrainExecutionMode?
     private var connectionAttempt: Task<Void, Error>?
     private var generation = 0
+    private var liveRequested = false
+    private var mediaGeneration = 0
     private var eventLoopTask: Task<Void, Never>?
     private var activeMode: BrainExecutionMode = .dryRun
 
@@ -48,6 +50,7 @@ final class LiveSessionController: ObservableObject {
         statusLine = "Connecting to Canopy Brain…"
 
         let requestedGeneration = generation
+        let requestedMedia = mediaGeneration
         Task { @MainActor in
             do {
                 try await ensureConnected(mode: mode)
@@ -56,7 +59,7 @@ final class LiveSessionController: ObservableObject {
                 overlayController.show()
                 overlayController.update(annotations: annotationStore.items, companion: companion)
 
-                if liveEnabled {
+                if liveEnabled && requestedMedia == mediaGeneration {
                     try await startLiveMedia()
                 }
                 guard requestedGeneration == generation else { return }
@@ -78,12 +81,23 @@ final class LiveSessionController: ObservableObject {
 
     func setLiveVoiceAndScreen(_ enabled: Bool, mode: BrainExecutionMode) {
         selectMode(mode)
+        if !enabled {
+            liveRequested = false
+            mediaGeneration += 1
+            isLiveStreaming = false
+            audio.stop()
+        }
+        let current = generation
+        let currentMedia = mediaGeneration
         Task { @MainActor in
+            guard current == generation, currentMedia == mediaGeneration else { return }
             if enabled {
                 do {
                     try await ensureConnected(mode: mode)
+                    guard current == generation, currentMedia == mediaGeneration else { return }
                     try await startLiveMedia()
                 } catch {
+                    guard current == generation, currentMedia == mediaGeneration else { return }
                     isLiveStreaming = false
                     statusLine = "Live stream error: \(error.localizedDescription)"
                 }
@@ -102,6 +116,8 @@ final class LiveSessionController: ObservableObject {
 
     func emergencyStop(reason: String = "Stopped (Esc×2)") {
         generation += 1
+        liveRequested = false
+        mediaGeneration += 1
         connectionAttempt?.cancel()
         connectionAttempt = nil
         connectedMode = nil
@@ -223,10 +239,23 @@ final class LiveSessionController: ObservableObject {
     }
 
     private func startLiveMedia() async throws {
-        guard !isLiveStreaming, let conn = connection else { return }
+        guard !liveRequested, let conn = connection else { return }
+        let current = mediaGeneration
         try await observeTarget(on: conn)
-        try await conn.setLive(true)
-        guard connection === conn else { throw CancellationError() }
+        guard connection === conn, current == mediaGeneration else { throw CancellationError() }
+        liveRequested = true
+        do {
+            try await conn.setLive(true)
+        } catch {
+            liveRequested = false
+            throw error
+        }
+    }
+
+    // A missing speech provider must never leave the microphone running.
+    private func beginCapture() async throws {
+        guard liveRequested, !isLiveStreaming, let conn = connection else { return }
+        let current = mediaGeneration
         isLiveStreaming = true
         companion.transition(to: .listening, text: "Live voice + screen")
         overlayController.show()
@@ -236,10 +265,12 @@ final class LiveSessionController: ObservableObject {
             try? await conn.sendScreenFrame(jpeg: jpeg, seq: seq)
         }
 
+        guard connection === conn, current == mediaGeneration else { return }
         do {
             try audio.startMicrophone { [weak self] pcm, seq, rms in
                 Task { @MainActor [weak self] in
-                    guard let self, self.connection === conn, self.isLiveStreaming else { return }
+                    guard let self, self.connection === conn, self.isLiveStreaming,
+                          current == self.mediaGeneration else { return }
                     self.companion.updateAudioLevel(rms)
                     self.overlayController.update(annotations: self.annotationStore.items, companion: self.companion)
                     try? await conn.sendAudioPCM16(pcm, seq: seq)
@@ -251,11 +282,14 @@ final class LiveSessionController: ObservableObject {
         }
     }
 
-    private func stopLiveMedia() async {
-        try? await connection?.setLive(false)
+    private func stopLiveMedia(notifyBrain: Bool = true) async {
+        let conn = connection
+        liveRequested = false
+        mediaGeneration += 1
         isLiveStreaming = false
         audio.stop()
         await capturer.stop()
+        if notifyBrain { try? await conn?.setLive(false) }
         companion.transition(to: .idle, text: "Canopy ready")
         overlayController.update(annotations: annotationStore.items, companion: companion)
     }
@@ -311,6 +345,23 @@ final class LiveSessionController: ObservableObject {
         case .privacyRedacted(let count):
             redactionCount += count
 
+        case .liveState("listening"):
+            do {
+                try await beginCapture()
+            } catch {
+                statusLine = "Live stream error: \(error.localizedDescription)"
+            }
+
+        case .liveState("stopped"):
+            await stopLiveMedia(notifyBrain: false)
+
+        case .liveState:
+            break
+
+        case .voiceUnavailable(let message):
+            await stopLiveMedia(notifyBrain: false)
+            statusLine = message
+
         case .voiceOut(let pcm16, _):
             companion.transition(to: .speaking, text: "Speaking")
             overlayController.update(annotations: annotationStore.items, companion: companion)
@@ -331,12 +382,11 @@ final class LiveSessionController: ObservableObject {
               connection === conn, !Task.isCancelled else { return }
         companion.transition(to: .acting, text: action.kind)
         overlayController.update(annotations: annotationStore.items, companion: companion)
-        let result: DesktopResult
         if activeMode == .drive && !UserDefaults.standard.bool(forKey: "canopy.driveConsent") {
             emergencyStop(reason: "Drive consent withdrawn")
             return
         }
-        result = await executor.execute(action, sessionID: sid, mode: activeMode)
+        let result = await executor.execute(action, sessionID: sid, mode: activeMode)
         guard connection === conn, !Task.isCancelled else { return }
         do {
             try await observeTarget(on: conn, refresh: !(action.kind == "open" && result.verified))

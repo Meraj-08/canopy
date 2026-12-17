@@ -5,6 +5,7 @@ Run with Python 3.11+ and the brain's runtime dependencies on a Mac.
 Default mode opens an isolated TextEdit document and checks AX readback.
 --protocol-only deliberately withholds execution evidence without opening apps.
 --launch-only checks Calculator and TextEdit foreground identity in Drive mode.
+--voice-only en|hi synthesizes speech locally and verifies Calculator activation.
 --delivery-only runs the existing TextEdit delivery test without requiring AX.
 These modes are separate so inability to exercise AX never counts as success.
 """
@@ -57,11 +58,25 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--protocol-only", dest="scenario", action="store_const", const="protocol")
     mode.add_argument("--launch-only", dest="scenario", action="store_const", const="launch")
+    mode.add_argument("--voice-only", choices=("en", "hi"))
     mode.add_argument("--delivery-only", action="store_true")
     args = parser.parse_args()
     if args.delivery_only:
         return delivery_only()
     with tempfile.TemporaryDirectory(prefix="canopy-live-") as work:
+        if args.voice_only:
+            args.scenario = "voice"
+            voice, phrase = ("Samantha", "Open Calculator.") if args.voice_only == "en" else ("Lekha", "कैलकुलेटर खोलो।")
+            aiff, pcm = Path(work)/"speech.aiff", Path(work)/"speech.pcm"
+            subprocess.run(["say", "-v", voice, "-r", "155", "-o", aiff, phrase], check=True)
+            subprocess.run(["ffmpeg", "-v", "error", "-i", aiff, "-ar", "24000", "-ac", "1",
+                            "-f", "s16le", pcm], check=True)
+            bundle = ROOT/"dist/Canopy.app/Contents"
+            os.environ["CANOPY_STT"] = "local"
+            os.environ["CANOPY_SMOKE_PCM"] = str(pcm)
+            os.environ["CANOPY_SMOKE_LANG"] = args.voice_only
+            os.environ.setdefault("CANOPY_WHISPER_BIN", str(bundle/"MacOS/whisper-cli"))
+            os.environ.setdefault("CANOPY_WHISPER_MODEL", str(bundle/"Resources/ggml-base.bin"))
         runner = Path(work) / "CanopyLiveSmoke"
         sources = sorted((ROOT / "Sources" / "CanopyBrainClient").glob("*.swift"))
         subprocess.run([

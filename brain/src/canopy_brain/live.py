@@ -8,6 +8,7 @@ while respecting Esc x2 instant stop and human-input takeover priority.
 from __future__ import annotations
 
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -51,7 +52,7 @@ class LiveSession:
         self._last_frame_ts = 0.0
         self._last_partial = ""
         self._speaking_interrupted = False
-        self.events: list[LiveEvent] = []
+        self.events: deque[LiveEvent] = deque(maxlen=256)
 
     def _emit(self, kind: str, data: dict[str, Any]) -> LiveEvent:
         ev = LiveEvent(kind=kind, data=data)
@@ -59,17 +60,23 @@ class LiveSession:
         return ev
 
     def start(self) -> LiveEvent:
+        self._last_frame_ts = 0.0
+        self._last_partial = ""
         self.state = LiveState.LISTENING
         self._speaking_interrupted = False
         return self._emit("state", {"state": self.state.value, "provider": self.config.live_provider})
 
     def stop(self, reason: str = "user_stop") -> LiveEvent:
         self.state = LiveState.STOPPED
+        self._last_partial = ""
+        self.events.clear()
         self._speaking_interrupted = True
         return self._emit("state", {"state": self.state.value, "reason": reason})
 
     def on_user_barge_in(self) -> LiveEvent:
         """Immediately halt TTS voice output when the user speaks or touches mouse/keyboard."""
+        if self.state in {LiveState.IDLE, LiveState.STOPPED}:
+            return self._emit("state", {"state": self.state.value})
         self._speaking_interrupted = True
         self.state = LiveState.LISTENING
         return self._emit("barge_in", {"state": self.state.value})
@@ -93,6 +100,8 @@ class LiveSession:
 
     async def on_partial_transcript(self, text: str, *, is_final: bool = False) -> LiveEvent:
         """Check if a partial or final utterance is directed at Canopy and eligible for early-start."""
+        if self.state in {LiveState.IDLE, LiveState.STOPPED}:
+            return self._emit("state", {"state": self.state.value})
         if self.state == LiveState.SPEAKING and text.strip():
             self.on_user_barge_in()
 
@@ -104,6 +113,8 @@ class LiveSession:
             return self.events[-1]
 
         decision = await self.decider.decide(DecisionKind.IS_FOR_ME, {"transcript": self._last_partial})
+        if self.state in {LiveState.IDLE, LiveState.STOPPED}:
+            return self._emit("state", {"state": self.state.value})
         if not decision.answer:
             return self._emit("state", {"state": self.state.value, "ignored_reason": decision.reason})
 
