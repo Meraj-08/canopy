@@ -5,10 +5,20 @@ import CanopyCore
 import CanopyCursor
 import CanopyAX
 import CanopyDesktop
+import CanopyBrainClient
+import CanopyOverlay
+
+@MainActor
+final class MenuBarPopoverModel: ObservableObject {
+    @Published var commandText = ""
+    @Published var executionMode: BrainExecutionMode = .dryRun
+    @Published var liveVoiceEnabled = false
+}
 
 @main
 struct CanopyApp: App {
     @StateObject private var model = Workspace()
+    @StateObject private var popover = MenuBarPopoverModel()
 
     var body: some Scene {
         Window("Canopy", id: "main") {
@@ -29,24 +39,67 @@ struct CanopyApp: App {
                     if CommandLine.arguments.contains("--desktop-test") { await model.desktopSmokeTest() }
                 }
         }.windowResizability(.contentSize)
-        MenuBarExtra("Canopy", systemImage: "leaf") {
-            MenuControls(model: model)
+
+        Window("Canopy Setup", id: "onboarding") {
+            OnboardingView {
+                NSApp.keyWindow?.close()
+            }
+        }.windowResizability(.contentSize)
+
+        Settings {
+            CanopySettingsView()
         }
+
+        MenuBarExtra("Canopy", systemImage: "leaf.fill") {
+            MenuBarHost(model: model, popover: popover)
+        }
+        .menuBarExtraStyle(.window)
     }
 }
 
-struct MenuControls: View {
+private struct MenuBarHost: View {
     @ObservedObject var model: Workspace
+    @ObservedObject var popover: MenuBarPopoverModel
     @Environment(\.openWindow) private var openWindow
+
     var body: some View {
-        Button("Stop") { model.stop() }.disabled(!model.running)
-        Button("Guide to " + (model.guideApp?.rawValue ?? "reviewed app")) { model.showGuide() }
-            .disabled(model.running || model.guideApp == nil)
-        Button("Show Canopy") {
-            openWindow(id: "main")
-            NSApp.activate(ignoringOtherApps: true)
+        VStack(spacing: 0) {
+            MenuBarPopoverView(
+                commandText: $popover.commandText,
+                executionMode: $popover.executionMode,
+                liveEnabled: $popover.liveVoiceEnabled,
+                isRunning: model.running,
+                onRun: {
+                    let trimmed = popover.commandText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { return }
+                    model.instructions = trimmed
+                    model.section = .desktop
+                    openWindow(id: "main")
+                    NSApp.activate(ignoringOtherApps: true)
+                },
+                onUndo: {},
+                onStop: { model.stop() },
+                onOpenMain: {
+                    openWindow(id: "main")
+                    NSApp.activate(ignoringOtherApps: true)
+                },
+                onOpenOnboarding: {
+                    openWindow(id: "onboarding")
+                    NSApp.activate(ignoringOtherApps: true)
+                }
+            )
+            Divider()
+            HStack {
+                Button("Guide to " + (model.guideApp?.rawValue ?? "reviewed app")) { model.showGuide() }
+                    .disabled(model.running || model.guideApp == nil)
+                    .controlSize(.small)
+                Spacer()
+                Button("Quit Canopy") { model.stop(); NSApp.terminate(nil) }
+                    .controlSize(.small)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
         }
-        Button("Quit Canopy") { model.stop(); NSApp.terminate(nil) }
     }
 }
 

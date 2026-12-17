@@ -1,0 +1,108 @@
+import CanopyBrainClient
+import SwiftUI
+
+/// Native menu-bar popover for fast voice/text commands, mode switching, live spend metering, and instant stop.
+public struct MenuBarPopoverView: View {
+    @Binding public var commandText: String
+    @Binding public var executionMode: BrainExecutionMode
+    @Binding public var liveEnabled: Bool
+    public let isRunning: Bool
+    public let spentUSD: Double
+    public let maxUSD: Double
+    public let redactionCount: Int
+    public let onRun: () -> Void
+    public let onUndo: () -> Void
+    public let onStop: () -> Void
+    public let onOpenMain: () -> Void
+    public let onOpenOnboarding: () -> Void
+
+    public init(
+        commandText: Binding<String>,
+        executionMode: Binding<BrainExecutionMode>,
+        liveEnabled: Binding<Bool>,
+        isRunning: Bool,
+        spentUSD: Double = 0.0,
+        maxUSD: Double = 2.0,
+        redactionCount: Int = 0,
+        onRun: @escaping () -> Void,
+        onUndo: @escaping () -> Void,
+        onStop: @escaping () -> Void,
+        onOpenMain: @escaping () -> Void,
+        onOpenOnboarding: @escaping () -> Void
+    ) {
+        self._commandText = commandText
+        self._executionMode = executionMode
+        self._liveEnabled = liveEnabled
+        self.isRunning = isRunning
+        self.spentUSD = spentUSD
+        self.maxUSD = maxUSD
+        self.redactionCount = redactionCount
+        self.onRun = onRun
+        self.onUndo = onUndo
+        self.onStop = onStop
+        self.onOpenMain = onOpenMain
+        self.onOpenOnboarding = onOpenOnboarding
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Canopy v2", systemImage: "leaf.fill")
+                    .font(.headline)
+                    .foregroundStyle(.green)
+                Spacer()
+                Text(String(format: "$%.3f / $%.2f", spentUSD, maxUSD))
+                    .font(.caption2.monospacedDigit())
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.secondary.opacity(0.15), in: Capsule())
+            }
+
+            Picker("Mode", selection: $executionMode) {
+                Text("Dry-Run").tag(BrainExecutionMode.dryRun)
+                Text("Guide").tag(BrainExecutionMode.guide)
+                Text("Background").tag(BrainExecutionMode.background)
+                Text("Drive").tag(BrainExecutionMode.drive)
+            }
+            .pickerStyle(.segmented)
+
+            HStack(spacing: 6) {
+                TextField("Ask in English, Hindi, or Hinglish…", text: $commandText)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit(onRun)
+                Button("Run", action: onRun)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(commandText.trimmingCharacters(in: .whitespaces).isEmpty || isRunning)
+            }
+
+            HStack {
+                Toggle("Live Voice + Screen", isOn: $liveEnabled)
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                Spacer()
+                if redactionCount > 0 {
+                    Label("\(redactionCount) scrubbed", systemImage: "eye.slash.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.teal)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Button("Undo", action: onUndo)
+                    .controlSize(.small)
+                Button("Setup", action: onOpenOnboarding)
+                    .controlSize(.small)
+                Button("Workspace", action: onOpenMain)
+                    .controlSize(.small)
+                Spacer()
+                Button("Stop (Esc×2)", role: .destructive, action: onStop)
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .controlSize(.small)
+                    .disabled(!isRunning)
+            }
+        }
+        .padding(14)
+        .frame(width: 340)
+    }
+}
