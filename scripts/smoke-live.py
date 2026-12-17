@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""Exercise the Swift client against a private, local Python brain.
+
+Run with Python 3.11+ and the brain's runtime dependencies on a Mac.
+Default mode opens an isolated TextEdit document and checks AX readback.
+--protocol-only deliberately withholds execution evidence without opening apps.
+--launch-only checks Calculator and TextEdit foreground identity in Drive mode.
+--delivery-only runs the existing TextEdit delivery test without requiring AX.
+These modes are separate so inability to exercise AX never counts as success.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def delivery_only() -> int:
+    plugins = Path(subprocess.check_output(["xcode-select", "-p"], text=True).strip())
+    plugins /= "usr/lib/swift/host/plugins/testing"
+    command = ["swift", "test", "--filter", "realTextEdit"]
+    if plugins.is_dir():
+        command.extend(["-Xswiftc", "-plugin-path", "-Xswiftc", str(plugins)])
+    return subprocess.call(command, cwd=ROOT, env={**os.environ, "CANOPY_DOCUMENT_TEST": "1"})
+
+
+async def exercise(runner: Path, scenario: str) -> int:
+    sys.path.insert(0, str(ROOT / "brain" / "src"))
+    import websockets
+    from canopy_brain.server import CanopyBrainServer
+
+    token = secrets.token_hex(32)
+    brain = CanopyBrainServer(owner_token=token)
+    async with websockets.serve(brain.handle_connection, "127.0.0.1", 0) as listener:
+        port = listener.sockets[0].getsockname()[1]
+        child = await asyncio.create_subprocess_exec(
+            runner, str(port), scenario,
+            env={**os.environ, "CANOPY_OWNER_TOKEN": token},
+        )
+        try:
+            return await asyncio.wait_for(child.wait(), timeout=45)
+        finally:
+            if child.returncode is None:
+                child.kill()
+                await child.wait()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--protocol-only", dest="scenario", action="store_const", const="protocol")
+    mode.add_argument("--launch-only", dest="scenario", action="store_const", const="launch")
+    mode.add_argument("--delivery-only", action="store_true")
+    args = parser.parse_args()
+    if args.delivery_only:
+        return delivery_only()
+    with tempfile.TemporaryDirectory(prefix="canopy-live-") as work:
+        runner = Path(work) / "CanopyLiveSmoke"
+        sources = sorted((ROOT / "Sources" / "CanopyBrainClient").glob("*.swift"))
+        subprocess.run([
+            "swiftc", "-swift-version", "6", "-parse-as-library",
+            *sources, ROOT / "scripts" / "LiveBrainSmoke.swift", "-o", runner,
+        ], check=True)
+        return asyncio.run(exercise(runner, args.scenario or "textedit"))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

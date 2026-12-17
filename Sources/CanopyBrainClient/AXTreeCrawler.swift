@@ -298,7 +298,7 @@ public final class AXTreeCrawler: Sendable {
         return array
     }
 
-    private static func frameAttribute(_ element: AXUIElement) -> CGRect? {
+    static func frameAttribute(_ element: AXUIElement) -> CGRect? {
         var posRef: CFTypeRef?
         var sizeRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &posRef) == .success,

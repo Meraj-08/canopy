@@ -104,7 +104,8 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(_cmd_run(args))
     if args.cmd == "serve":
         specs = [parse_provider_spec(p) for p in args.provider.split(",")]
-        server = CanopyBrainServer(host=args.host, port=args.port, providers=specs)
+        server = CanopyBrainServer(host=args.host, port=args.port, providers=specs,
+                                   owner_token=os.getenv("CANOPY_OWNER_TOKEN"))
         print(f"Canopy Brain listening on ws://{args.host}:{args.port}/v1/session", file=sys.stderr)
         asyncio.run(server.serve_forever())
         return 0

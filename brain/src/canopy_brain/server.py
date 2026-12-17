@@ -9,6 +9,7 @@ Orchestrates the full agent loop:
 from __future__ import annotations
 
 import asyncio
+import hmac
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -16,6 +17,7 @@ from typing import Any
 
 import websockets
 
+from .dispatch import DesktopDispatch
 from .commands import Command, CommandKind, CommandStreamGuard, CommandParseError, parse_command
 from .decider import DecisionEngine, DecisionKind
 from .instant import match_instant_command
@@ -43,6 +45,7 @@ class TaskRecord:
     mode: str = "dry-run"
     commands_dispatched: int = 0
     commands_blocked: int = 0
+    commands_verified: int = 0
     summary: str = ""
     created_at: float = field(default_factory=time.time)
 
@@ -54,6 +57,7 @@ class TaskRecord:
             "mode": self.mode,
             "commands_dispatched": self.commands_dispatched,
             "commands_blocked": self.commands_blocked,
+            "commands_verified": self.commands_verified,
             "summary": self.summary,
         }
 
@@ -104,6 +108,7 @@ class BrainSession:
         )
         self.privacy = PrivacyShield()
         self.permits = PermitIssuer()
+        self.desktop: DesktopDispatch | None = None
         self.routines = RoutineEngine()
         self.telemetry = TelemetryRecorder()
         self.live = LiveSession(LiveConfig(), decider=self.decider)
@@ -154,17 +159,9 @@ class BrainSession:
         if not allowed_stream:
             return {"ok": False, "status": "suppressed", "reason": stream_reason}
 
-        # Undo command pops the rollback stack
         if cmd.kind == CommandKind.UNDO:
-            if not self.undo_stack:
-                return {"ok": False, "status": "undo_empty", "reason": "No reversible actions in undo stack"}
-            entry = self.undo_stack.pop()
-            return {
-                "ok": True,
-                "status": "undo_dispatched",
-                "restoring": entry.description,
-                "inverse_command": entry.inverse_command,
-            }
+            # A guessed inverse (e.g. centering a window) is not a reversible snapshot.
+            return {"ok": False, "status": "undo_empty", "reason": "No verified inverse available"}
 
         # Tier-1 deterministic safety gate
         assessment = self.safety.evaluate(
@@ -197,63 +194,69 @@ class BrainSession:
                     countdown_s=15,
                 )
 
-        cmd_id = self.next_cmd_id()
-        permit = self.permits.issue(
-            session_id=self.session_id,
-            cmd_id=cmd_id,
-            target_app=self.target_app or self.active_app or "*",
-            frame_seq=self.latest_frame_seq,
-        )
-
         if assessment.decision == SafetyDecision.CONFIRM:
-            self.pending_confirmations[cmd_id] = (cmd, permit)
-            return {
-                "ok": True,
-                "status": "confirm_required",
-                "cmd_id": cmd_id,
-                "reason": assessment.reason,
-                "countdown_s": assessment.countdown_s,
-                "command": cmd.to_wire(cmd_id),
-            }
+            return {"ok": False, "status": "confirm_required", "reason": assessment.reason}
 
-        # Record reversible undo hints for window moves / opens
-        if cmd.kind == CommandKind.MOVE_WINDOW:
-            app_name = cmd.args.get("app", "")
-            self.undo_stack.append(
-                UndoEntry(
-                    cmd_id=cmd_id,
-                    description=f"Move {app_name} to {cmd.args.get('position')}",
-                    inverse_command=f'move_window "{app_name}" center',
-                )
-            )
-            if app_name:
-                self.last_app = app_name
-        elif cmd.kind == CommandKind.OPEN:
-            self.last_app = str(cmd.args.get("target") or self.last_app or "")
+        cmd_id = self.next_cmd_id()
+        command = cmd.to_wire(cmd_id)
+        if self.mode in (ExecutionMode.DRY_RUN, ExecutionMode.GUIDE):
+            return {"ok": True, "status": "preview", "command": command}
+        if cmd.kind in (CommandKind.SAY, CommandKind.DONE, CommandKind.NOTE, CommandKind.ANSWER):
+            return {"ok": True, "status": "message", "command": command}
+        if not self.desktop:
+            return {"ok": False, "status": "unavailable", "reason": "No authenticated desktop"}
+        target = self.target_app or self.active_app
+        if not target or target == "*":
+            return {"ok": False, "status": "blocked", "reason": "No application target"}
+        if cmd.element_ref is not None and cmd.element_ref not in self.elements:
+            return {"ok": False, "status": "blocked", "reason": "Unknown accessibility target"}
+        if self.stopped:
+            return {"ok": False, "status": "stopped"}
+        permit = self.permits.issue(session_id=self.session_id, cmd_id=cmd_id,
+                                    target_app=target, frame_seq=self.latest_frame_seq)
+        start = time.perf_counter()
+        result = await self.desktop.execute(command, permit.to_dict())
+        elapsed = (time.perf_counter() - start) * 1000
+        self.telemetry.record(ClockSample(
+            cmd_id=cmd_id, command=cmd.kind.value, mode=self.mode.value, provider=provider_name,
+            ok=result["ok"], dispatch_ms=(start - t_start) * 1000, feedback_ms=elapsed,
+        ))
+        if result["ok"] and cmd.kind == CommandKind.OPEN:
+            self.last_app = str(cmd.args.get("target", ""))
+        return {**result, "cmd_id": cmd_id, "dispatched": True}
 
-        dispatch_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
-        self.telemetry.record(
-            ClockSample(
-                cmd_id=cmd_id,
-                command=cmd.raw,
-                mode=self.mode.value,
-                provider=provider_name,
-                ok=True,
-                dispatch_ms=dispatch_ms,
-                verification_ms=0.5 if cmd.kind == CommandKind.VERIFY else 0.0,
-            )
-        )
-        return {
-            "ok": True,
-            "status": "dispatched" if self.mode != ExecutionMode.DRY_RUN else "dry_run",
-            "cmd_id": cmd_id,
-            "command": cmd.to_wire(cmd_id),
-            "permit": permit.to_dict(),
-        }
+    async def _execute_plan(self, task: TaskRecord, commands: list[Command], provider: str,
+                            summary: str = "") -> list[dict[str, Any]]:
+        results = []
+        if not commands or len(commands) > 24:
+            task.status = "blocked"
+            task.summary = "Plan is empty or exceeds the 24 action limit"
+            return results
+        for cmd in commands:
+            result = await self.process_command(cmd, provider_name=provider)
+            results.append(result)
+            task.commands_dispatched += int(result.get("dispatched", False))
+            task.commands_verified += int(result["status"] == "verified")
+            if not result["ok"]:
+                task.commands_blocked += 1
+                task.status = result["status"]
+                task.summary = result.get("reason") or task.status
+                return results
+            if cmd.kind == CommandKind.DONE:
+                break
+        if task.commands_verified:
+            task.status = "completed"
+            task.summary = summary or f"Verified {task.commands_verified} desktop action(s)"
+        elif self.mode in (ExecutionMode.DRY_RUN, ExecutionMode.GUIDE):
+            task.status = "preview"
+            task.summary = f"Preview only: {len(results)} command(s)"
+        else:
+            task.status = "response"
+            task.summary = "No desktop action executed"
+        return results
 
     async def run_task(self, text: str, *, routine_param: str = "") -> dict[str, Any]:
         """Run an end-to-end user request through instant -> routine -> multi-model planner."""
-        self.stopped = False
         self.stream_guard.begin_turn()
         task_id = f"task_{uuid.uuid4().hex[:8]}"
         task = TaskRecord(task_id=task_id, text=text, mode=self.mode.value)
@@ -265,11 +268,7 @@ class BrainSession:
         # 2. Try 0ms multilingual instant fast-path
         instant = match_instant_command(scrubbed_text, last_app=self.last_app)
         if instant is not None:
-            results = [await self.process_command(c, provider_name="instant:local") for c in instant.commands]
-            task.commands_dispatched = sum(1 for r in results if r.get("ok"))
-            task.commands_blocked = sum(1 for r in results if not r.get("ok"))
-            task.status = "completed"
-            task.summary = instant.spoken_reply
+            results = await self._execute_plan(task, instant.commands, "instant:local", instant.spoken_reply)
             return {
                 "task": task.to_dict(),
                 "route": "instant",
@@ -285,11 +284,8 @@ class BrainSession:
                 elements=list(self.elements.values()),
                 param=routine_param,
             )
-            results = [await self.process_command(c, provider_name="routine:local") for c in resolution.commands]
             if not resolution.needs_planner_handoff:
-                task.commands_dispatched = sum(1 for r in results if r.get("ok"))
-                task.status = "completed"
-                task.summary = f"Routine '{routine.name}' completed."
+                results = await self._execute_plan(task, resolution.commands, "routine:local")
                 return {
                     "task": task.to_dict(),
                     "route": "routine",
@@ -325,25 +321,19 @@ class BrainSession:
             char_count=len(full_prompt),
         )
 
-        results = []
-        for raw_line in lines:
-            try:
-                cmd = parse_command(raw_line)
-            except CommandParseError as exc:
-                results.append({"ok": False, "status": "parse_error", "line": raw_line, "reason": str(exc)})
-                task.commands_blocked += 1
-                continue
-            if cmd is None:
-                continue
-            res = await self.process_command(cmd, provider_name=provider_used)
-            results.append(res)
-            if res.get("ok"):
-                task.commands_dispatched += 1
+        try:
+            commands = [cmd for line in lines if (cmd := parse_command(line)) is not None]
+        except CommandParseError:
+            task.status = "parse_error"
+            task.summary = "Invalid plan. No commands dispatched."
+            results = []
+        else:
+            if provider_used.startswith("fake:") and self.mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND):
+                task.status = "blocked"
+                task.summary = "Configure a planner for non-local commands"
+                results = []
             else:
-                task.commands_blocked += 1
-
-        task.status = "completed"
-        task.summary = f"Executed {task.commands_dispatched} command(s) via {provider_used} ({inference_ms:.1f}ms)."
+                results = await self._execute_plan(task, commands, provider_used)
         return {
             "task": task.to_dict(),
             "route": "planner",
@@ -365,119 +355,134 @@ class CanopyBrainServer:
         port: int = 8765,
         providers: list[ProviderSpec] | None = None,
         owner_token: str | None = None,
+        action_timeout: float = 12.0,
     ) -> None:
         self.host = host
         self.port = port
         self.providers = providers or [parse_provider_spec("fake:demo")]
         self.owner_token = owner_token
+        self.action_timeout = action_timeout
+        self.nonces: set[str] = set()
         self.sessions: dict[str, BrainSession] = {}
-
-    async def handle_connection(self, websocket: Any) -> None:
-        session: BrainSession | None = None
-        async for message in websocket:
-            if isinstance(message, bytes):
-                if session is not None:
-                    session.ingest_binary_frame(message)
-                continue
-
-            try:
-                env = Envelope.from_json(message)
-            except Exception as exc:  # noqa: BLE001
-                err = Envelope("error", {"code": "bad_envelope", "message": str(exc)})
-                await websocket.send(err.to_json())
-                continue
-
-            if env.type == "session.create":
-                if self.owner_token:
-                    nonce = str(env.data.get("owner_nonce", ""))
-                    proof = str(env.data.get("owner_proof", ""))
-                    if not verify_owner_proof(self.owner_token, nonce, proof):
-                        await websocket.send(
-                            Envelope("error", {"code": "unauthorized", "message": "Invalid owner_proof"}).to_json()
-                        )
-                        return
-                mode = ExecutionMode(env.data.get("mode", "dry-run"))
-                session = BrainSession(
-                    providers=self.providers,
-                    mode=mode,
-                    target_app=env.data.get("target_app"),
-                    drive_consent=bool(env.data.get("drive_consent", False)),
-                    confirmations=bool(env.data.get("confirmations", True)),
-                )
-                self.sessions[session.session_id] = session
-                reply = Envelope(
-                    "session.created",
-                    {
-                        "session_id": session.session_id,
-                        "mode": session.mode.value,
-                        "capabilities": [
-                            "ax.query",
-                            "ax.elements",
-                            "ax.verify",
-                            "live",
-                            "draw",
-                            "routines",
-                            "permits.hmac",
-                            "undo.window",
-                            "privacy.shield",
-                            "budget.guard",
-                        ],
-                    },
-                    session=session.session_id,
-                )
-                await websocket.send(reply.to_json())
-                continue
-
-            if session is None:
-                await websocket.send(
-                    Envelope("error", {"code": "no_session", "message": "Send session.create first"}).to_json()
-                )
-                continue
-
-            if env.type == "ax.elements":
-                raw_els = env.data.get("elements", [])
-                els = [
-                    AXElement(
-                        ref=int(e["ref"]),
-                        role=str(e.get("role", "")),
-                        label=str(e.get("label", "")),
-                        frame=tuple(e.get("frame", [0, 0, 0, 0])),
-                        enabled=bool(e.get("enabled", True)),
-                        focused=bool(e.get("focused", False)),
-                        secure=bool(e.get("secure", False)),
-                        value_preview=None if e.get("secure") else e.get("value"),
-                    )
-                    for e in raw_els
-                ]
-                session.update_elements(els)
-            elif env.type == "memory.set":
-                session.memory_text = str(env.data.get("text", ""))[:2000]
-            elif env.type == "input.text.append":
-                text = str(env.data.get("text", ""))
-                outcome = await session.run_task(text)
-                await websocket.send(
-                    Envelope("task.updated", outcome, session=session.session_id).to_json()
-                )
-                await websocket.send(
-                    Envelope("budget.report", session.budget.report(), session=session.session_id).to_json()
-                )
-            elif env.type == "live.start":
-                ev = session.live.start()
-                await websocket.send(Envelope("live.state", ev.data, session=session.session_id).to_json())
-            elif env.type == "live.stop":
-                ev = session.live.stop("client_stop")
-                await websocket.send(Envelope("live.state", ev.data, session=session.session_id).to_json())
-            elif env.type == "undo.request":
-                cmd = parse_command("undo 1")
-                if cmd:
-                    res = await session.process_command(cmd)
-                    await websocket.send(Envelope("undo.result", res, session=session.session_id).to_json())
-            elif env.type == "task.dismiss":
-                session.stop_all()
-                await websocket.send(
-                    Envelope("task.updated", {"status": "stopped"}, session=session.session_id).to_json()
-                )
 
     async def serve_forever(self) -> None:
         async with websockets.serve(self.handle_connection, self.host, self.port):
             await asyncio.Future()
+
+    def _create(self, data: dict[str, Any], websocket: Any) -> tuple[BrainSession, dict[str, Any]]:
+        nonce = str(data.get("owner_nonce", ""))
+        if self.owner_token:
+            if nonce in self.nonces or not verify_owner_proof(
+                self.owner_token, nonce, str(data.get("owner_proof", ""))
+            ):
+                raise PermissionError("Invalid or reused owner proof")
+            self.nonces.add(nonce)
+        mode = ExecutionMode(data.get("mode", "dry-run"))
+        if mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND) and not self.owner_token:
+            raise PermissionError("Live actions require an authenticated desktop")
+        session = BrainSession(
+            providers=self.providers, mode=mode, target_app=data.get("target_app"),
+            drive_consent=data.get("drive_consent") is True,
+            confirmations=data.get("confirmations") is not False,
+        )
+        reply = {"session_id": session.session_id, "mode": mode.value,
+                 "capabilities": ["ax.elements", "ax.verify", "routines", "privacy.shield", "budget.guard"]}
+        if self.owner_token:
+            key = self.owner_token.encode()
+            session.permits = PermitIssuer(secret=key)
+            session.desktop = DesktopDispatch(session.session_id, websocket.send, self.action_timeout)
+            reply["capabilities"].extend(["permits.hmac", "action.execute"])
+            reply["server_proof"] = hmac.digest(
+                key, f"canopy brain\n{nonce}\n{session.session_id}".encode(), "sha256"
+            ).hex()
+        return session, reply
+
+    async def handle_connection(self, websocket: Any) -> None:
+        session = None
+        worker: asyncio.Task | None = None
+
+        async def emit(kind: str, data: dict[str, Any]) -> None:
+            sid = session.session_id if session else None
+            await websocket.send(Envelope(kind, data, session=sid).to_json())
+
+        async def run(text: str) -> None:
+            try:
+                outcome = await session.run_task(text)
+            except Exception:
+                # Avoid leaking provider error bodies, credentials or raw desktop text.
+                await emit("error", {"code": "task_failed", "message": "Planning or dispatch failed"})
+                return
+            await emit("task.updated", outcome)
+            await emit("budget.update", session.budget.report())
+
+        async def start(text: str) -> None:
+            nonlocal worker
+            if worker and not worker.done():
+                await emit("error", {"code": "busy", "message": "A task is already running"})
+            elif session.stopped or not text.strip():
+                await emit("error", {"code": "inactive", "message": "Empty command or stopped session"})
+            else:
+                worker = asyncio.create_task(run(text))
+
+        async def cancel() -> None:
+            if worker:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+
+        try:
+            async for message in websocket:
+                if isinstance(message, bytes):
+                    if session and not session.stopped:
+                        session.ingest_binary_frame(message)
+                    continue
+                try:
+                    env = Envelope.from_json(message)
+                except ValueError:
+                    await emit("error", {"code": "bad_envelope", "message": "Invalid envelope"})
+                    continue
+                if env.type == "session.create" and session is None:
+                    try:
+                        session, reply = self._create(env.data, websocket)
+                    except (PermissionError, ValueError) as exc:
+                        await emit("error", {"code": "unauthorized", "message": str(exc)})
+                        return
+                    self.sessions[session.session_id] = session
+                    await emit("session.created", reply)
+                    continue
+                if session is None or env.session not in (None, session.session_id):
+                    await emit("error", {"code": "no_session", "message": "Session mismatch"})
+                    continue
+                if env.type == "action.result":
+                    if not session.desktop or not session.desktop.receive(env):
+                        await emit("error", {"code": "unexpected_result", "message": "No matching action"})
+                elif env.type == "ax.elements":
+                    session.active_app = env.data.get("active_app") or session.target_app
+                    session.update_elements([
+                        AXElement(
+                            ref=int(e["ref"]), role=str(e.get("role", "")), label=str(e.get("label", "")),
+                            frame=tuple(e.get("frame", [0, 0, 0, 0])), enabled=bool(e.get("enabled", True)),
+                            focused=bool(e.get("focused")), secure=bool(e.get("secure")),
+                            value_preview=None if e.get("secure") else e.get("value"),
+                        ) for e in env.data.get("elements", [])
+                    ])
+                elif env.type == "memory.set":
+                    session.memory_text = str(env.data.get("text", ""))[:2000]
+                elif env.type == "input.text.append":
+                    await start(str(env.data.get("text", "")))
+                elif env.type == "live.start":
+                    await emit("live.state", session.live.start().data)
+                elif env.type == "live.stop":
+                    await emit("live.state", session.live.stop("client_stop").data)
+                elif env.type == "undo.request":
+                    await emit("undo.result", {"ok": False, "status": "undo_empty"})
+                elif env.type == "task.dismiss":
+                    session.stop_all()
+                    await cancel()
+                    await emit("task.updated", {"task": {"status": "stopped", "summary": "Stopped"}})
+        except websockets.exceptions.ConnectionClosed:
+            pass
+        finally:
+            if session:
+                session.stop_all()
+                self.sessions.pop(session.session_id, None)
+            await cancel()

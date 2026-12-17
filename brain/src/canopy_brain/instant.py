@@ -7,6 +7,7 @@ beating both OpenAI Skydive (cloud roundtrip) and Freefall (English-only shortcu
 from __future__ import annotations
 
 import re
+import shlex
 from dataclasses import dataclass
 
 from .commands import Command, parse_commands
@@ -86,6 +87,10 @@ def match_instant_command(text: str, last_app: str | None = None) -> InstantMatc
         return None
     low = raw.lower().strip(".!?,।")
     lang = _detect_lang(raw)
+
+    # Quote the entire payload, including embedded quotes and command-looking text.
+    if m := re.fullmatch(r"(?:type|लिखो|likho)\s+(.+)", raw, re.IGNORECASE):
+        return InstantMatch("type", lang, parse_commands("type " + shlex.quote(m[1])), "Text entered.")
 
     # Clear drawings
     if low in {"clear", "clear drawings", "clear screen", "ड्राइंग हटाओ", "साफ करो"}:

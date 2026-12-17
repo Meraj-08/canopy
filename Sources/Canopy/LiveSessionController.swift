@@ -27,7 +27,11 @@ final class LiveSessionController: ObservableObject {
 
     private var annotationStore = AnnotationStore()
     private var companion = CompanionModel()
-    private var permitGuard = LocalPermitGuard()
+    private var executor: DesktopActionExecutor?
+    private var observedBundle: String?
+    private var connectedMode: BrainExecutionMode?
+    private var connectionAttempt: Task<Void, Error>?
+    private var generation = 0
     private var eventLoopTask: Task<Void, Never>?
     private var activeMode: BrainExecutionMode = .dryRun
 
@@ -38,14 +42,16 @@ final class LiveSessionController: ObservableObject {
 
     func sendCommand(_ text: String, mode: BrainExecutionMode, liveEnabled: Bool) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        activeMode = mode
+        guard !trimmed.isEmpty, !isRunning else { return }
+        selectMode(mode)
         isRunning = true
         statusLine = "Connecting to Canopy Brain…"
 
+        let requestedGeneration = generation
         Task { @MainActor in
             do {
                 try await ensureConnected(mode: mode)
+                guard requestedGeneration == generation, let conn = connection else { return }
                 companion.transition(to: .thinking, text: trimmed)
                 overlayController.show()
                 overlayController.update(annotations: annotationStore.items, companion: companion)
@@ -53,9 +59,15 @@ final class LiveSessionController: ObservableObject {
                 if liveEnabled {
                     try await startLiveMedia()
                 }
-                try await connection?.sendTextRequest(trimmed)
-                statusLine = "Sent (\(mode.rawValue)): \(trimmed)"
+                guard requestedGeneration == generation else { return }
+                if !isLiveStreaming {
+                    try await observeTarget(on: conn)
+                }
+                guard requestedGeneration == generation else { return }
+                statusLine = "Sent (\(mode.rawValue))"
+                try await conn.sendTextRequest(trimmed)
             } catch {
+                guard requestedGeneration == generation else { return }
                 statusLine = "Brain error: \(error.localizedDescription)"
                 companion.transition(to: .stopped, text: statusLine)
                 overlayController.update(annotations: annotationStore.items, companion: companion)
@@ -65,7 +77,7 @@ final class LiveSessionController: ObservableObject {
     }
 
     func setLiveVoiceAndScreen(_ enabled: Bool, mode: BrainExecutionMode) {
-        activeMode = mode
+        selectMode(mode)
         Task { @MainActor in
             if enabled {
                 do {
@@ -89,6 +101,12 @@ final class LiveSessionController: ObservableObject {
     }
 
     func emergencyStop(reason: String = "Stopped (Esc×2)") {
+        generation += 1
+        connectionAttempt?.cancel()
+        connectionAttempt = nil
+        connectedMode = nil
+        executor = nil
+        observedBundle = nil
         eventLoopTask?.cancel()
         eventLoopTask = nil
         audio.stop()
@@ -120,11 +138,37 @@ final class LiveSessionController: ObservableObject {
 
     // MARK: - Private
 
-    private func ensureConnected(mode: BrainExecutionMode) async throws {
-        if let conn = connection, await conn.state == .connected {
+    private func selectMode(_ mode: BrainExecutionMode) {
+        if activeMode != mode { emergencyStop(reason: "Changing mode") }
+        activeMode = mode
+    }
+
+    private func observeTarget(on conn: BrainConnection, refresh: Bool = false) async throws {
+        guard let executor else { return }
+        let target = refresh ? observedBundle : nil
+        guard let observation = executor.observe(bundleID: target) else {
+            observedBundle = nil
+            try await conn.sendAXElements([])
+            if !refresh && (activeMode == .drive || activeMode == .background) {
+                throw BrainProtocolError.invalidEnvelope("Focus a supported application and enable Accessibility")
+            }
             return
         }
+        observedBundle = observation.bundleID
+        try await conn.sendAXElements(observation.elements, activeApp: observation.bundleID)
+    }
 
+    private func ensureConnected(mode: BrainExecutionMode) async throws {
+        if let conn = connection, connectedMode == mode, await conn.state == .connected { return }
+        if let pending = connectionAttempt { return try await pending.value }
+        let current = generation
+        let pending = Task { try await self.connect(mode: mode) }
+        connectionAttempt = pending
+        defer { if generation == current { connectionAttempt = nil } }
+        try await pending.value
+    }
+
+    private func connect(mode: BrainExecutionMode) async throws {
         let autoStart = UserDefaults.standard.object(forKey: "canopy.autoStartBrain") as? Bool ?? true
         let providerChain = UserDefaults.standard.string(forKey: "canopy.providerChain") ?? "fake:demo"
         let driveConsent = UserDefaults.standard.bool(forKey: "canopy.driveConsent")
@@ -146,16 +190,21 @@ final class LiveSessionController: ObservableObject {
             }
         }
 
-        let conn = BrainConnection(
-            url: URL(string: "ws://127.0.0.1:8765/v1/session")!,
-            ownerToken: ownerToken
-        )
-        try await conn.connect(
-            mode: mode,
-            targetApp: nil,
-            driveConsent: driveConsent,
-            confirmations: confirmations
-        )
+        try Task.checkCancellation()
+        guard let ownerToken, !ownerToken.isEmpty else {
+            throw BrainProtocolError.invalidEnvelope("Start Canopy's authenticated local brain")
+        }
+        if mode == .drive && !driveConsent {
+            throw BrainProtocolError.invalidEnvelope("Drive consent is required")
+        }
+        let conn = BrainConnection(ownerToken: ownerToken)
+        try await conn.connect(mode: mode, driveConsent: driveConsent, confirmations: confirmations)
+        guard !Task.isCancelled else {
+            await conn.stopAndDisconnect()
+            throw CancellationError()
+        }
+        executor = DesktopActionExecutor(ownerToken: ownerToken)
+        connectedMode = mode
         self.connection = conn
         self.connectionState = .connected
 
@@ -167,37 +216,43 @@ final class LiveSessionController: ObservableObject {
         eventLoopTask?.cancel()
         eventLoopTask = Task { @MainActor [weak self] in
             for await event in stream {
-                guard let self else { break }
+                guard let self, self.connection === conn, !Task.isCancelled else { break }
                 await self.handleServerEvent(event)
             }
         }
     }
 
     private func startLiveMedia() async throws {
-        guard !isLiveStreaming else { return }
+        guard !isLiveStreaming, let conn = connection else { return }
+        try await observeTarget(on: conn)
+        try await conn.setLive(true)
+        guard connection === conn else { throw CancellationError() }
         isLiveStreaming = true
         companion.transition(to: .listening, text: "Live voice + screen")
         overlayController.show()
         overlayController.update(annotations: annotationStore.items, companion: companion)
 
-        let conn = self.connection
         await capturer.start(intervalSeconds: 0.5) { seq, jpeg in
-            try? await conn?.sendScreenFrame(jpeg: jpeg, seq: seq)
+            try? await conn.sendScreenFrame(jpeg: jpeg, seq: seq)
         }
 
-        try? audio.startMicrophone { [weak self] pcm, seq, rms in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.companion.updateAudioLevel(rms)
-                self.overlayController.update(annotations: self.annotationStore.items, companion: self.companion)
+        do {
+            try audio.startMicrophone { [weak self] pcm, seq, rms in
+                Task { @MainActor [weak self] in
+                    guard let self, self.connection === conn, self.isLiveStreaming else { return }
+                    self.companion.updateAudioLevel(rms)
+                    self.overlayController.update(annotations: self.annotationStore.items, companion: self.companion)
+                    try? await conn.sendAudioPCM16(pcm, seq: seq)
+                }
             }
-            Task {
-                try? await conn?.sendAudioPCM16(pcm, seq: seq)
-            }
+        } catch {
+            await stopLiveMedia()
+            throw error
         }
     }
 
     private func stopLiveMedia() async {
+        try? await connection?.setLive(false)
         isLiveStreaming = false
         audio.stop()
         await capturer.stop()
@@ -237,8 +292,14 @@ final class LiveSessionController: ObservableObject {
             annotationStore.clearAll()
             overlayController.update(annotations: [], companion: companion)
 
-        case .actionCommand(let id, let kind, _, let text, let x, let y, let permit):
-            await executeServerAction(id: id, kind: kind, text: text, x: x, y: y, permit: permit)
+        case .execute(let action):
+            await executeServerAction(action)
+
+        case .taskUpdated(let status, let summary):
+            statusLine = summary.isEmpty ? status : summary
+            isRunning = false
+            companion.transition(to: isLiveStreaming ? .listening : .idle, text: statusLine)
+            overlayController.update(annotations: annotationStore.items, companion: companion)
 
         case .budgetUpdate(let report):
             spentUSD = report.spentUSD
@@ -260,66 +321,28 @@ final class LiveSessionController: ObservableObject {
             isRunning = false
 
         case .disconnected:
+            emergencyStop(reason: "Disconnected from Canopy Brain")
             connectionState = .disconnected
-            isRunning = false
-            isLiveStreaming = false
         }
     }
 
-    private func executeServerAction(
-        id: String,
-        kind: String,
-        text: String?,
-        x: Double?,
-        y: Double?,
-        permit: DispatchPermitToken?
-    ) async {
-        // Mode & permit verification before any mutation
-        if activeMode == .dryRun || activeMode == .guide {
-            try? await connection?.sendActionResult(id: id, ok: true, message: "[\(activeMode.rawValue)] previewed \(kind)")
+    private func executeServerAction(_ action: DesktopAction) async {
+        guard let executor, let conn = connection, let sid = await conn.sessionID,
+              connection === conn, !Task.isCancelled else { return }
+        companion.transition(to: .acting, text: action.kind)
+        overlayController.update(annotations: annotationStore.items, companion: companion)
+        let result: DesktopResult
+        if activeMode == .drive && !UserDefaults.standard.bool(forKey: "canopy.driveConsent") {
+            emergencyStop(reason: "Drive consent withdrawn")
             return
         }
-        if let permit {
-            let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "*"
-            if case .failure(let err) = permitGuard.verifyAndConsume(permit, expectedTarget: frontBundle, now: Date().timeIntervalSince1970) {
-                try? await connection?.sendActionResult(id: id, ok: false, message: "Permit rejected: \(err)")
-                return
-            }
-        }
-
-        let speedRaw = UserDefaults.standard.string(forKey: "canopy.cursorSpeed") ?? CursorSpeedPreset.normal.rawValue
-        let speed = CursorSpeedPreset(rawValue: speedRaw) ?? .normal
-
-        companion.transition(to: .acting, text: kind)
-        overlayController.update(annotations: annotationStore.items, companion: companion)
-
-        switch kind.lowercased() {
-        case "click", "double_click":
-            guard activeMode == .drive, let x, let y else {
-                try? await connection?.sendActionResult(id: id, ok: false, message: "Click requires Drive mode and coordinates")
-                return
-            }
-            await inputDriver.clickNormalized(nx: x, ny: y, doubleClick: kind.lowercased() == "double_click", speed: speed)
-            try? await connection?.sendActionResult(id: id, ok: true, message: "Dispatched \(kind)")
-
-        case "key", "chord":
-            guard activeMode == .drive, let text else {
-                try? await connection?.sendActionResult(id: id, ok: false, message: "Key chord requires Drive mode")
-                return
-            }
-            let ok = inputDriver.sendChord(text)
-            try? await connection?.sendActionResult(id: id, ok: ok, message: ok ? "Sent \(text)" : "Unmapped chord \(text)")
-
-        case "type":
-            guard activeMode == .drive, let text else {
-                try? await connection?.sendActionResult(id: id, ok: false, message: "Type requires Drive mode")
-                return
-            }
-            inputDriver.typeUnicode(text)
-            try? await connection?.sendActionResult(id: id, ok: true, message: "Typed \(text.count) chars")
-
-        default:
-            try? await connection?.sendActionResult(id: id, ok: true, message: "Handled \(kind)")
+        result = await executor.execute(action, sessionID: sid, mode: activeMode)
+        guard connection === conn, !Task.isCancelled else { return }
+        do {
+            try await observeTarget(on: conn, refresh: !(action.kind == "open" && result.verified))
+            try await conn.sendActionResult(id: action.id, result: result)
+        } catch {
+            emergencyStop(reason: "Could not deliver verification")
         }
     }
 
@@ -328,9 +351,11 @@ final class LiveSessionController: ObservableObject {
         if FileManager.default.fileExists(atPath: cwd.appendingPathComponent("brain/src/canopy_brain").path) {
             return cwd
         }
-        let bundleParent = Bundle.main.bundleURL.deletingLastPathComponent()
-        if FileManager.default.fileExists(atPath: bundleParent.appendingPathComponent("brain/src/canopy_brain").path) {
-            return bundleParent
+        let parent = Bundle.main.bundleURL.deletingLastPathComponent()
+        for root in [parent, parent.deletingLastPathComponent()] {
+            if FileManager.default.fileExists(atPath: root.appendingPathComponent("brain/src/canopy_brain").path) {
+                return root
+            }
         }
         return nil
     }

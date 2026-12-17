@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 public enum BrainConnectionState: String, Sendable, Equatable {
@@ -13,7 +14,8 @@ public enum BrainServerEvent: Sendable, Equatable {
     case statusUpdate(String)
     case drawAnnotation(id: String, kind: String, x: Double, y: Double, width: Double, height: Double, label: String?)
     case clearOverlay
-    case actionCommand(id: String, kind: String, target: String?, text: String?, x: Double?, y: Double?, permit: DispatchPermitToken?)
+    case execute(DesktopAction)
+    case taskUpdated(status: String, summary: String)
     case budgetUpdate(BudgetReport)
     case privacyRedacted(count: Int)
     case voiceOut(pcm16: Data, seq: UInt32)
@@ -51,21 +53,17 @@ public enum BrainServerEvent: Sendable, Equatable {
         case "overlay.clear", "draw.clear":
             return .clearOverlay
 
-        case "action.execute", "command":
-            let id = (data["cmd_id"] as? String) ?? (obj["id"] as? String) ?? UUID().uuidString
-            let kind = (data["kind"] as? String) ?? (data["action"] as? String) ?? "noop"
-            let target = data["target"] as? String
-            let text = data["text"] as? String
-            let x = data["x"] as? Double
-            let y = data["y"] as? Double
-            var permit: DispatchPermitToken?
-            if let permitObj = data["permit"],
-               let permitData = try? JSONSerialization.data(withJSONObject: permitObj) {
-                permit = try? JSONDecoder().decode(DispatchPermitToken.self, from: permitData)
-            }
-            return .actionCommand(id: id, kind: kind, target: target, text: text, x: x, y: y, permit: permit)
+        case "action.execute":
+            guard let bytes = try? JSONSerialization.data(withJSONObject: data),
+                  let action = try? JSONDecoder().decode(DesktopAction.self, from: bytes),
+                  !action.id.isEmpty else { return .error("Malformed desktop command") }
+            return .execute(action)
+        case "task.updated":
+            let task = (data["task"] as? [String: Any]) ?? data
+            guard let status = task["status"] as? String else { return nil }
+            return .taskUpdated(status: status, summary: (task["summary"] as? String) ?? status)
 
-        case "budget.update":
+        case "budget.update", "budget.report":
             if let budgetData = try? JSONSerialization.data(withJSONObject: data),
                let report = try? JSONDecoder().decode(BudgetReport.self, from: budgetData) {
                 return .budgetUpdate(report)
@@ -137,7 +135,33 @@ public actor BrainConnection {
         }
 
         try await sendEnvelope(type: "session.create", data: payload)
-        state = .connected
+        do {
+            guard case .string(let response) = try await ws.receive(),
+                  let object = try JSONSerialization.jsonObject(with: Data(response.utf8)) as? [String: Any],
+                  let data = object["data"] as? [String: Any],
+                  case .sessionCreated(let id) = BrainServerEvent.parse(jsonString: response),
+                  !id.isEmpty, id != "unknown"
+            else { throw BrainProtocolError.invalidEnvelope("Brain rejected session") }
+            if let ownerToken {
+                guard let nonce = payload["owner_nonce"] as? String,
+                      let proof = data["server_proof"] as? String,
+                      Self.verifyServer(token: ownerToken, nonce: nonce, sessionID: id, proof: proof)
+                else { throw BrainProtocolError.invalidEnvelope("Brain authentication failed") }
+            }
+            self.sessionID = id
+            state = .connected
+        } catch {
+            ws.cancel(with: .policyViolation, reason: nil)
+            state = .disconnected
+            throw error
+        }
+    }
+
+    static func verifyServer(token: String, nonce: String, sessionID: String, proof: String) -> Bool {
+        let payload = Data("canopy brain\n\(nonce)\n\(sessionID)".utf8)
+        let key = SymmetricKey(data: Data(token.utf8))
+        let expected = HMAC<SHA256>.authenticationCode(for: payload, using: key)
+        return !token.isEmpty && expected.map { String(format: "%02x", $0) }.joined() == proof
     }
 
     /// Streams decoded text & binary server events until the WebSocket disconnects.
@@ -149,6 +173,7 @@ public actor BrainConnection {
                 continuation.finish()
                 return
             }
+            if let id = self.sessionID { continuation.yield(.sessionCreated(sessionID: id)) }
             self.receiveLoopTask = Task {
                 while !Task.isCancelled {
                     do {
@@ -156,9 +181,7 @@ public actor BrainConnection {
                         switch message {
                         case .string(let text):
                             if let event = BrainServerEvent.parse(jsonString: text) {
-                                if case .sessionCreated(let sid) = event {
-                                    self.setSessionID(sid)
-                                }
+                                if case .sessionCreated = event { continue }
                                 continuation.yield(event)
                             }
                         case .data(let raw):
@@ -169,6 +192,7 @@ public actor BrainConnection {
                             break
                         }
                     } catch {
+                        if self.task === ws { self.state = .disconnected }
                         continuation.yield(.disconnected)
                         continuation.finish()
                         return
@@ -179,18 +203,16 @@ public actor BrainConnection {
         }
     }
 
-    private func setSessionID(_ sid: String) {
-        self.sessionID = sid
-    }
-
     public func sendTextRequest(_ text: String) async throws {
         try await sendEnvelope(type: "input.text.append", data: ["text": text])
     }
 
-    public func sendAXElements(_ elements: [AXElementSnapshot]) async throws {
+    public func sendAXElements(_ elements: [AXElementSnapshot], activeApp: String? = nil) async throws {
         let encoded = try JSONEncoder().encode(elements)
         let jsonArray = try JSONSerialization.jsonObject(with: encoded)
-        try await sendEnvelope(type: "ax.elements", data: ["elements": jsonArray])
+        var data = ["elements": jsonArray]
+        if let activeApp { data["active_app"] = activeApp }
+        try await sendEnvelope(type: "ax.elements", data: data)
     }
 
     public func sendScreenFrame(jpeg: Data, seq: UInt32, timestamp: Double = Date().timeIntervalSince1970) async throws {
@@ -205,12 +227,17 @@ public actor BrainConnection {
         try await task.send(.data(frame.encode()))
     }
 
-    public func sendActionResult(id: String, ok: Bool, message: String) async throws {
+    public func sendActionResult(id: String, result: DesktopResult) async throws {
         try await sendEnvelope(type: "action.result", data: [
             "cmd_id": id,
-            "ok": ok,
-            "message": message
+            "ok": result.ok, "verified": result.verified,
+            "message": result.message, "evidence": result.evidence, "retryable": result.retryable
         ])
+    }
+
+    public func setLive(_ enabled: Bool) async throws {
+        try await sendEnvelope(type: enabled ? "live.start" : "live.stop",
+                               data: enabled ? ["language_hint": "auto"] : [:])
     }
 
     public func sendUndoRequest() async throws {

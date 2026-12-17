@@ -107,6 +107,9 @@
         "undo.request",
         "undo.result",
         "privacy.audit",
+        "action.execute",
+        "action.result",
+        "budget.update",
         "budget.report",
         "clock.report",
         "error"
