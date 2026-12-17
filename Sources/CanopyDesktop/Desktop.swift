@@ -96,10 +96,20 @@ public enum Desktop {
                              goal: placement.frame(in: area), document: document)
             print("Verified TextEdit", placement.rawValue)
         }
+        // Leave other documents untouched. Move the exact disposable document
+        // during preview, then verify the original placement still succeeds.
+        let pid = app.processIdentifier
+        let bundle = MacApp.textEdit.bundle
+        let movedDuringPreview = Placement.right.frame(in: area)
+        try await adjust(pid: pid, bundle: bundle, goal: Placement.left.frame(in: area),
+                         document: document, preview: { _ in
+            try await adjust(pid: pid, bundle: bundle, goal: movedDuringPreview, document: document)
+        })
+        print("Verified TextEdit placement recovery after preview")
     }
 
     private static func adjust(pid: pid_t, bundle: String, goal: CGRect?, document: URL? = nil,
-                               preview: (@MainActor @Sendable (CGRect) async -> Void)? = nil) async throws {
+                               preview: (@MainActor @Sendable (CGRect) async throws -> Void)? = nil) async throws {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.6)
         func read(_ item: AXUIElement, _ key: String) throws -> CFTypeRef {
@@ -117,12 +127,25 @@ public enum Desktop {
             return result as! AXUIElement
         }
         let window = try focused()
+        let canRecover = bundle == MacApp.textEdit.bundle && preview != nil
+        func documentIdentity(_ candidate: AXUIElement) throws -> String? {
+            var value: CFTypeRef?
+            switch AXUIElementCopyAttributeValue(candidate, kAXDocumentAttribute as CFString, &value) {
+            case .success: return WindowPreviewRecovery.documentPath(value as? String)
+            case .noValue, .attributeUnsupported: return nil
+            default: throw DesktopError.focus
+            }
+        }
+        let reviewedDocument = if let document {
+            WindowPreviewRecovery.documentPath(document.absoluteString)
+        } else if canRecover {
+            try documentIdentity(window)
+        } else {
+            nil as String?
+        }
         func validate() throws {
-            if let document {
-                guard let path = try read(window, kAXDocumentAttribute) as? String,
-                      let current = URL(string: path), current.isFileURL,
-                      current.resolvingSymlinksInPath().path == document.resolvingSymlinksInPath().path
-                else { throw DesktopError.focus }
+            if let reviewedDocument, try documentIdentity(window) != reviewedDocument {
+                throw DesktopError.focus
             }
             guard CFEqual(window, try focused()),
                   try read(window, kAXSubroleAttribute) as? String == kAXStandardWindowSubrole,
@@ -154,12 +177,36 @@ public enum Desktop {
             throw DesktopError.partial
         }
         let original = try frame()
+        var start = original
         if let preview {
-            await preview(goal)
+            try await preview(goal)
             try validate()
-            guard try frame() == original else { throw DesktopError.focus }
+            let current = try frame()
+            if canRecover, let reviewedDocument {
+                guard let windows = try read(app, kAXWindowsAttribute) as? [AXUIElement],
+                      windows.count <= 64 else { throw DesktopError.focus }
+                var matches = 0
+                var includesReviewedWindow = false
+                for candidate in windows {
+                    try Task.checkCancellation()
+                    if try documentIdentity(candidate) == reviewedDocument {
+                        matches += 1
+                        includesReviewedWindow = includesReviewedWindow || CFEqual(candidate, window)
+                        if matches > 1 { throw DesktopError.focus }
+                    }
+                }
+                try validate()
+                start = try WindowPreviewRecovery.startFrame(
+                    live: current, secondRead: frame(),
+                    matchingDocuments: matches, includesReviewedWindow: includesReviewedWindow
+                )
+            } else if current != original {
+                // Unsaved TextEdit documents and all other apps have no
+                // recovery identity. Keep their existing fail-closed behavior.
+                throw DesktopError.focus
+            }
         }
-        let steps = WindowStep.plan(from: original, to: goal)
+        let steps = WindowStep.plan(from: start, to: goal)
         let changes: [(String, AXValue?)] = steps.map { step in
             switch step {
             case .move(var point): return (kAXPositionAttribute, AXValueCreate(.cgPoint, &point))
@@ -170,6 +217,10 @@ public enum Desktop {
             var settable = DarwinBoolean(false)
             guard AXUIElementIsAttributeSettable(window, key as CFString, &settable) == .success,
                   settable.boolValue else { throw DesktopError.unsupported }
+        }
+        if preview != nil {
+            try validate()
+            guard try frame() == start else { throw DesktopError.focus }
         }
         for (key, value) in changes {
             try validate()
