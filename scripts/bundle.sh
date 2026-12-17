@@ -1,6 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# Ad hoc remains the default; reuse a developer identity for upgrade testing.
+signing_identity="${CANOPY_CODESIGN_IDENTITY:--}"
 swift build -c release
 bin=$(swift build -c release --show-bin-path)
 for name in Canopy FieldNotes; do
@@ -35,9 +37,9 @@ PLIST
             cp "$model" "$bundle/Contents/Resources/"
             cp "$CANOPY_WHISPER_DIR/LICENSE" "$bundle/Contents/Resources/whisper-license.txt"
             cp "$CANOPY_WHISPER_DIR/build/bin/whisper-cli" "$bundle/Contents/MacOS/"
-            codesign --force --sign - "$bundle/Contents/MacOS/whisper-cli"
+            codesign --force --sign "$signing_identity" "$bundle/Contents/MacOS/whisper-cli"
         fi
     fi
-    codesign --force --sign - "$bundle"
+    codesign --force --sign "$signing_identity" "$bundle"
     codesign --verify --strict "$bundle"
 done
