@@ -68,6 +68,20 @@ struct VoiceState {
     }
 }
 
+/// Reports what the existing recording flow is doing; no audio or transcript is exposed.
+public enum VoiceControlActivity: Equatable, Sendable {
+    case idle, preparing, listening, transcribing, readyForReview, blocked, cancelled
+
+    init(phase: VoiceState.Phase, stopped: Self) {
+        switch phase {
+        case .idle: self = stopped
+        case .authorizing: self = .preparing
+        case .recording: self = .listening
+        case .transcribing: self = .transcribing
+        }
+    }
+}
+
 @MainActor
 private final class VoiceSession: ObservableObject {
     @Published var language = VoiceLanguage.english
@@ -76,6 +90,11 @@ private final class VoiceSession: ObservableObject {
     @Published var model = Bundle.main.url(forResource: "ggml-base", withExtension: "bin")
     @Published var choosingModel = false
     @Published private(set) var state = VoiceState()
+    @Published private var stoppedActivity: VoiceControlActivity = .idle
+
+    var activity: VoiceControlActivity {
+        VoiceControlActivity(phase: state.phase, stopped: stoppedActivity)
+    }
     private var recorder: AVAudioRecorder?
     private var directory: URL?
     private var recognition: SFSpeechRecognitionTask?
@@ -97,7 +116,8 @@ private final class VoiceSession: ObservableObject {
                          allowNetwork: allowNetwork)
     }
 
-    func cancel(_ message: String = "") {
+    func cancel(_ message: String = "", activity: VoiceControlActivity = .idle) {
+        stoppedActivity = activity
         state.cancel()
         timeout?.cancel()
         recorder?.stop()
@@ -113,16 +133,18 @@ private final class VoiceSession: ObservableObject {
         status = message
     }
 
+    private func fail(_ message: String) { cancel(message, activity: .blocked) }
+
     func start(_ deliver: @escaping @MainActor (String) -> Void) async {
         guard let token = state.begin() else { return }
         status = "Checking permissions…"
         self.deliver = deliver
         guard Bundle.main.object(forInfoDictionaryKey: "NSMicrophoneUsageDescription") != nil else {
-            return cancel("Use the bundled Canopy app for voice commands.")
+            return fail("Use the bundled Canopy app for voice commands.")
         }
         if backend == .apple {
             guard Bundle.main.object(forInfoDictionaryKey: "NSSpeechRecognitionUsageDescription") != nil else {
-                return cancel("Missing speech usage description.")
+                return fail("Missing speech usage description.")
             }
             let authorized = await withCheckedContinuation { continuation in
                 SFSpeechRecognizer.requestAuthorization { @Sendable result in
@@ -130,20 +152,20 @@ private final class VoiceSession: ObservableObject {
                 }
             }
             guard state.id == token else { return }
-            guard authorized else { return cancel("Enable Speech Recognition in Privacy & Security.") }
+            guard authorized else { return fail("Enable Speech Recognition in Privacy & Security.") }
             guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: language.rawValue)),
-                  recognizer.isAvailable else { return cancel("Apple speech recognition is unavailable.") }
+                  recognizer.isAvailable else { return fail("Apple speech recognition is unavailable.") }
             guard recognizer.supportsOnDeviceRecognition || allowNetwork else {
-                return cancel("This language requires Apple online recognition or a local language pack.")
+                return fail("This language requires Apple online recognition or a local language pack.")
             }
             self.recognizer = recognizer
         } else if whisper == nil || model == nil {
-            return cancel("Install whisper-cli and select a multilingual model or type your command.")
+            return fail("Install whisper-cli and select a multilingual model or type your command.")
         }
 
         let authorized = await AVCaptureDevice.requestAccess(for: .audio)
         guard state.id == token else { return }
-        guard authorized else { return cancel("Enable Microphone in Privacy & Security.") }
+        guard authorized else { return fail("Enable Microphone in Privacy & Security.") }
         do {
             let dir = FileManager.default.temporaryDirectory.appendingPathComponent(token.uuidString)
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false,
@@ -156,14 +178,14 @@ private final class VoiceSession: ObservableObject {
             ])
             self.recorder = recorder
             guard recorder.record(forDuration: 30), state.advance(token) else {
-                return cancel("Could not start the microphone.")
+                return fail("Could not start the microphone.")
             }
             status = "Recording up to 30 seconds. Stop to review the transcript."
             timeout = Task { [weak self] in
                 do { try await Task.sleep(for: .seconds(30)) } catch { return }
                 if self?.state.id == token { self?.stop() }
             }
-        } catch { cancel("Unable to record. Check the input device.") }
+        } catch { fail("Unable to record. Check the input device.") }
     }
 
     func stop() {
@@ -174,9 +196,9 @@ private final class VoiceSession: ObservableObject {
         status = "Transcribing…"
         timeout = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(45)) } catch { return }
-            if self?.state.id == token { self?.cancel("Speech recognition timed out.") }
+            if self?.state.id == token { self?.fail("Speech recognition timed out.") }
         }
-        guard let audio else { return cancel("Recording unavailable.") }
+        guard let audio else { return fail("Recording unavailable.") }
         if let recognizer {
             let request = SFSpeechURLRecognitionRequest(url: audio)
             request.requiresOnDeviceRecognition = !allowNetwork
@@ -207,17 +229,17 @@ private final class VoiceSession: ObservableObject {
                 Task { @MainActor in self?.complete(token, text) }
             }
             worker = process
-            do { try process.run() } catch { cancel("Could not launch whisper-cli.") }
-        } else { cancel("Local transcription is unavailable.") }
+            do { try process.run() } catch { fail("Could not launch whisper-cli.") }
+        } else { fail("Local transcription is unavailable.") }
     }
 
     private func complete(_ token: UUID, _ text: String?) {
         guard state.id == token else { return }
         guard let text, let command = state.finish(token, final: text) else {
-            return cancel("No transcript available. Retry or type your command.")
+            return fail("No transcript available. Retry or type your command.")
         }
         let callback = deliver
-        cancel("Check the suggested app and action before running. Edit any incorrect words.")
+        cancel("Check the suggested app and action before running. Edit any incorrect words.", activity: .readyForReview)
         callback?(command)
     }
 }
@@ -226,7 +248,11 @@ public struct VoiceControls: View {
     @StateObject private var voice = VoiceSession()
     private let onCommand: @MainActor (String) -> Void
 
-    public init(onCommand: @escaping @MainActor (String) -> Void) {
+    private let onActivityChange: @MainActor (VoiceControlActivity) -> Void
+
+    public init(onActivityChange: @escaping @MainActor (VoiceControlActivity) -> Void = { _ in },
+                onCommand: @escaping @MainActor (String) -> Void) {
+        self.onActivityChange = onActivityChange
         self.onCommand = onCommand
     }
 
@@ -242,7 +268,7 @@ public struct VoiceControls: View {
                     }.disabled(voice.backend == .unavailable)
                 } else {
                     if voice.state.phase == .recording { Button("Stop") { voice.stop() } }
-                    Button("Cancel") { voice.cancel() }
+                    Button("Cancel") { voice.cancel(activity: .cancelled) }
                 }
             }
             if voice.language.supported {
@@ -264,6 +290,10 @@ public struct VoiceControls: View {
             if let url = try? result.get() { voice.model = url }
         }
         .onChange(of: voice.language) { _, _ in voice.cancel(); voice.allowNetwork = false }
-        .onDisappear { voice.cancel() }
+        .onChange(of: voice.activity) { _, activity in onActivityChange(activity) }
+        .onDisappear {
+            voice.cancel()
+            onActivityChange(.idle)
+        }
     }
 }

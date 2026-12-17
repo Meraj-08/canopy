@@ -3,6 +3,23 @@ import Testing
 @testable import CanopySpeech
 
 struct VoiceTests {
+    @Test func activityFollowsActualCaptureAndTranscriptionPhases() throws {
+        var state = VoiceState()
+        #expect(VoiceControlActivity(phase: state.phase, stopped: .idle) == .idle)
+        let request = state.begin()
+        let token = try #require(request)
+        #expect(VoiceControlActivity(phase: state.phase, stopped: .idle) == .preparing)
+        let recorded = state.advance(token)
+        #expect(recorded)
+        #expect(VoiceControlActivity(phase: state.phase, stopped: .idle) == .listening)
+        let transcribing = state.advance(token)
+        #expect(transcribing)
+        #expect(VoiceControlActivity(phase: state.phase, stopped: .idle) == .transcribing)
+        state.cancel()
+        #expect(VoiceControlActivity(phase: state.phase, stopped: .cancelled) == .cancelled)
+        #expect(VoiceControlActivity(phase: state.phase, stopped: .blocked) == .blocked)
+    }
+
     @Test func cancelledRecordingRejectsLateResult() throws {
         var state = VoiceState()
         let firstRequest = state.begin()

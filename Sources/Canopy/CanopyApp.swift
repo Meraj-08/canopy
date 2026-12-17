@@ -20,6 +20,12 @@ struct CanopyApp: App {
     @StateObject private var model = Workspace()
     @StateObject private var popover = MenuBarPopoverModel()
 
+    init() {
+        if CommandLine.arguments.contains("--mascot-render-test") {
+            exit(CanopyMascot.renderSmokeTest() ? 0 : 1)
+        }
+    }
+
     var body: some Scene {
         Window("Canopy", id: "main") {
             WorkspaceView(model: model)
@@ -135,6 +141,8 @@ final class Workspace: ObservableObject {
     @Published var running = false
     @Published var status = "Choose Guide to locate a note without opening it."
     @Published var outcome = "Ready"
+    @Published var mascotInspecting = false
+    @Published var mascotVoice = MascotExpression.VoiceActivity.idle
     let cursor = CursorOverlay()
     let speech = GuidanceSpeech()
     @Published var spokenGuide = false
