@@ -67,11 +67,11 @@ private struct DesktopView: View {
                     Button("Compose…") { model.workflowSource = model.instructions; model.editing = true }
                 }
                 Button { model.history = true } label: { Image(systemName: "clock.arrow.circlepath") }
-                    .disabled(model.receipts.isEmpty).help("Recent run timings")
+                    .help("Recent run timings")
                     .accessibilityLabel("Recent run timings")
             }.disabled(model.running)
                 .sheet(isPresented: $model.editing) { WorkflowEditor(model: model) }
-                .sheet(isPresented: $model.history) { RunDetails(receipts: model.receipts) }
+                .sheet(isPresented: $model.history) { RunDetails(model: model) }
             if !model.running && !model.plannerVisible && !model.editing {
                 VoiceControls { command in
                     if !model.running { model.instructions = command }
@@ -94,9 +94,15 @@ private struct DesktopView: View {
             HStack {
                 Text("Review steps").font(.headline)
                 Spacer()
+                Menu("Guide") {
+                    Text("Bring the reviewed app forward and choose Guide from the leaf menu.")
+                    Toggle("Speak guidance", isOn: $model.spokenGuide)
+                    Toggle("Use Hindi voice", isOn: $model.hindiGuide)
+                        .disabled(!model.spokenGuide)
+                }.fixedSize().disabled(model.running)
                 Button("Check steps…") { model.checking = true }
                     .disabled(model.running || model.plan == nil)
-                    .sheet(isPresented: $model.checking) { PreflightView(steps: model.plan ?? []) }
+                    .sheet(isPresented: $model.checking) { PreflightView(steps: model.plan ?? [], display: model.displayID) }
                 if model.localExcerpt != nil {
                     Button("Document text") { model.showExcerpt = true }
                         .disabled(model.running)
@@ -160,7 +166,7 @@ extension Workspace {
                 }
             }
             let receipt = RunReceipt(run)
-            receipts = [receipt] + receipts.prefix(19)
+            record(receipt)
             outcome = run.complete ? "Complete" : (Task.isCancelled ? "Stopped" : "Incomplete")
             desktopStatus += "Verified \(run.events.filter { $0.phase == .verified }.count)/\(steps.count) · \(run.actions) action\(run.actions == 1 ? "" : "s") · \(run.observations) observations"
             desktopStatus += "\n" + receipt.summary

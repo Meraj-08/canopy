@@ -53,3 +53,12 @@ extension WindowReader.Failure: ClassifiedIssue {
         }
     }
 }
+
+extension WindowInspection.Failure: ClassifiedIssue {
+    public var runIssue: RunIssue {
+        switch self {
+        case .inactive, .changed: .focusChanged
+        case .unavailable: .missingEvidence
+        }
+    }
+}

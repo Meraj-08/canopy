@@ -13,13 +13,24 @@ final class PreflightReview: ObservableObject {
 
 struct PreflightView: View {
     let steps: [Intent]
+    let display: CGDirectDisplayID?
+
+    private var previewArea: CGRect? {
+        let screen = if let display {
+            NSScreen.screens.first {
+                ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == display
+            }
+        } else { NSScreen.screens.first }
+        guard let size = screen?.visibleFrame.size, size.width > 0, size.height > 0 else { return nil }
+        return CGRect(origin: .zero, size: size)
+    }
     @StateObject private var review = PreflightReview()
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("Check workflow", systemImage: "checklist").font(.title2.bold())
+                Label("Preview workflow", systemImage: "checklist").font(.title2.bold())
                 Spacer()
                 Button("Refresh") { review.refresh(steps) }
             }
@@ -31,6 +42,9 @@ struct PreflightView: View {
                         let items = review.findings.filter { $0.index == index + 1 }
                         VStack(alignment: .leading, spacing: 6) {
                             Text("\(index + 1).  " + intent.summary).bold().textSelection(.enabled)
+                            if case .open(let app, let placement?) = intent, let work = previewArea {
+                                PlacementPreview(app: app, placement: placement, work: work)
+                            }
                             if items.isEmpty {
                                 Label("No known blocker", systemImage: "checkmark.circle")
                                     .foregroundStyle(.secondary)

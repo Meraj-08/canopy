@@ -84,17 +84,18 @@ struct WorkflowEditor: View {
 }
 
 struct RunDetails: View {
-    let receipts: [RunReceipt]
+    @ObservedObject var model: Workspace
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Recent runs").font(.title2.bold())
-            Text("Last 20 runs in this session, newest first. Timings begin after review. No commands or page contents are stored here.")
+            Text("Up to 20 recent runs. Receipts contain timings, outcomes and action counts without the command or page text.")
                 .foregroundStyle(.secondary)
+            RunHistoryControls(model: model)
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    ForEach(receipts, id: \.id) { receipt in
+                    ForEach(model.displayedReceipts, id: \.id) { receipt in
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {
                                 Text(receipt.phase.rawValue.capitalized).bold()

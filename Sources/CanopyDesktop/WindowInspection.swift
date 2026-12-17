@@ -4,10 +4,10 @@ import ApplicationServices
 /// Read-only metadata for the reviewed foreground application. No activation,
 /// document names, window titles, field values or screen pixels are requested.
 public enum WindowInspection {
-    enum Failure: LocalizedError {
+    public enum Failure: LocalizedError {
         case inactive, unavailable, changed
 
-        var errorDescription: String? {
+        public var errorDescription: String? {
             switch self {
             case .inactive: "Open the requested app before inspecting its window."
             case .unavailable: "No visible window geometry could be verified for this app."
@@ -21,8 +21,32 @@ public enum WindowInspection {
         let bounds: CGRect
     }
 
+    public struct Target: Equatable, Sendable {
+        public let app: MacApp
+        public let pid: pid_t
+        public let bounds: CGRect
+        public let focused: Bool
+        fileprivate let windowID: CGWindowID?
+
+        public var description: String {
+            WindowInspection.summary(app, bounds: bounds, focused: focused)
+        }
+    }
+
     @MainActor
     public static func inspect(_ app: MacApp) async throws -> String {
+        if !AXIsProcessTrusted() { return try await target(app).description }
+        let workspace = NSWorkspace.shared
+        guard let process = workspace.frontmostApplication,
+              process.bundleIdentifier == app.bundle, !process.isTerminated else { throw Failure.inactive }
+        let bounds = try await sampleFocused(pid: process.processIdentifier)
+        try Task.checkCancellation()
+        guard workspace.frontmostApplication == process, !process.isTerminated else { throw Failure.changed }
+        return summary(app, bounds: bounds, focused: true)
+    }
+
+    @MainActor
+    public static func target(_ app: MacApp) async throws -> Target {
         try Task.checkCancellation()
         let workspace = NSWorkspace.shared
         guard let process = workspace.frontmostApplication,
@@ -32,11 +56,25 @@ public enum WindowInspection {
         let pid = process.processIdentifier
         guard pid > 0 else { throw Failure.unavailable }
         let focused = AXIsProcessTrusted()
-        let bounds = try await sample(pid: pid, focused: focused)
+        let visible = try await sampleVisible(pid: pid)
+        let bounds = if focused { try await sampleFocused(pid: pid) } else { visible.bounds }
         try Task.checkCancellation()
         guard !process.isTerminated, workspace.frontmostApplication == process,
-              process.bundleIdentifier == app.bundle else { throw Failure.changed }
-        return summary(app, bounds: bounds, focused: focused)
+              process.bundleIdentifier == app.bundle,
+              try visibleWindow(pid: pid) == visible else { throw Failure.changed }
+        return Target(app: app, pid: pid, bounds: bounds, focused: focused, windowID: visible.number)
+    }
+
+    @MainActor
+    public static func remainsVisible(_ target: Target) -> Bool {
+        let process = NSWorkspace.shared.frontmostApplication
+        guard process?.processIdentifier == target.pid, process?.bundleIdentifier == target.app.bundle,
+              let window = try? visibleWindow(pid: target.pid) else { return false }
+        return window.number == target.windowID && window.bounds == target.bounds
+    }
+
+    private static func sampleFocused(pid: pid_t) async throws -> CGRect {
+        try focusedBounds(pid: pid)
     }
 
     static func summary(_ app: MacApp, bounds: CGRect, focused: Bool) -> String {
@@ -46,9 +84,8 @@ public enum WindowInspection {
         return "\(app.rawValue) · \(scope) · \(geometry)"
     }
 
-    private static func sample(pid: pid_t, focused: Bool) async throws -> CGRect {
+    private static func sampleVisible(pid: pid_t) async throws -> VisibleWindow {
         try Task.checkCancellation()
-        if focused { return try focusedBounds(pid: pid) }
         // A newly delivered TextEdit document can replace an existing front
         // window during its entrance animation. Only re-read geometry here.
         var samples = StableGeometry()
@@ -57,7 +94,8 @@ public enum WindowInspection {
             guard await MainActor.run(body: {
                 NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
             }) else { throw Failure.changed }
-            if let bounds = samples.record(try? visibleWindow(pid: pid)) { return bounds }
+            let window = try? visibleWindow(pid: pid)
+            if samples.record(window) != nil, let window { return window }
             try await Task.sleep(for: .milliseconds(90))
         }
         throw Failure.unavailable

@@ -83,6 +83,7 @@ public final class CursorOverlay {
     private let panel: NSPanel
     private let pointer = PointerView()
     private var motion: Task<Void, Never>?
+    public var isVisible: Bool { panel.isVisible }
     public var motionEnabled = true
 
     public init() {

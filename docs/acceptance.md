@@ -53,3 +53,9 @@ The [two desktop benchmark attempts](../benchmarks/desktop-2026-12-17.json) matc
 All 132 Swift tests passed with live document, Vision and WebKit checks enabled. The preflight smoke test identified missing Accessibility without a prompt and left the foreground application unchanged. Execution then activated Calculator, inspected it, created a private TextEdit draft and exported it to Preview. The document smoke test checked that a denied read produced a permission diagnostic with zero downstream actions.
 
 Two local HTTP fixtures emulated the configured Ollama and LM Studio endpoints. Each received four requests. The app rejected a truncated completion, an oversized plan and an unsupported action. It presented the valid Hindi and English plan for review, then executed the fixed Calculator test after a separate run request. No installed model was evaluated.
+
+## December 17 Guide and run history milestone
+
+All 136 Swift tests passed with live document, Vision and WebKit checks enabled. Guide displayed the independent cursor on Calculator while the foreground process remained unchanged. Switching to Finder cleared the cursor. A second Guide attempt for the now-inactive Calculator left the cursor hidden. Both Guide attempts left action receipts unchanged.
+
+The archive smoke test ran Calculator, reopened the receipt through a new archive instance and cleared the test archive. Preflight again led to a real Calculator, TextEdit and Preview run. All four desktop benchmark scenarios matched in one round including live ixigo. Accessibility-dependent placement and controls remain unverified. Guide used the visible-window fallback. System speech has not been checked by listening.

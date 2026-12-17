@@ -46,6 +46,14 @@ The clock button shows elapsed time and a diagnostic category for a failed run, 
 
 Run `dist/Canopy.app/Contents/MacOS/Canopy --preflight-test` to verify the dry check followed by a real Calculator, TextEdit and Preview workflow. It creates a draft and a PDF. For local planner integration, `python3 scripts/check-planner.py` uses two temporary loopback servers on ports 11434 and 1234. The test needs both ports free. The test checks proposal review, malformed plans and a fixed Calculator workflow. It does not measure model inference quality.
 
+### Guide, placement preview and history
+
+Review a single **Open Calculator** or **Inspect Calculator** command, bring Calculator forward, then choose **Guide to Calculator** from the leaf menu. Canopy points at the visible window for up to six seconds and clears the cursor if the window moves or another app takes focus. **Guide** in the Desktop review lets you enable system speech and choose Hindi. Stop is available in the leaf menu.
+
+**Check steps** shows a placement diagram when the plan moves or resizes a window. It uses the usable area of the selected display. The diagram describes the requested frame. macOS and the target app may clamp the final window size.
+
+Open **Recent run timings** and enable **Keep run timings on this Mac** to retain up to 20 receipts across launches. The archive records timing, outcome, diagnostic category and counts in an owner-only file. Existing session receipts stay visible when you clear the disk archive. Turning off recording stops future saves.
+
 ### Save and reuse a routine
 
 In **Compose**, choose **Examples → Reusable draft**, give it a name and choose **Save locally**. Load it from **Saved**, enter the value for `{{input}}`, review the expanded steps and choose **Use workflow**. Loading never executes actions. A value can fill multiple draft and search fields. Canopy rejects line breaks and substitutions that introduce extra actions.

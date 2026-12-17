@@ -16,6 +16,9 @@ struct CanopyApp: App {
                 .onAppear { NSApp.activate(ignoringOtherApps: true) }
                 .onDisappear { model.stop() }
                 .task {
+                    model.loadRunHistory()
+                    if CommandLine.arguments.contains("--history-test") { await model.historySmokeTest() }
+                    if CommandLine.arguments.contains("--guide-test") { await model.guideSmokeTest() }
                     if CommandLine.arguments.contains("--planner-test") { await model.plannerSmokeTest() }
                     if CommandLine.arguments.contains("--preflight-test") { await model.preflightSmokeTest() }
                     if CommandLine.arguments.contains("--document-test") { await model.documentSmokeTest() }
@@ -37,6 +40,8 @@ struct MenuControls: View {
     @Environment(\.openWindow) private var openWindow
     var body: some View {
         Button("Stop") { model.stop() }.disabled(!model.running)
+        Button("Guide to " + (model.guideApp?.rawValue ?? "reviewed app")) { model.showGuide() }
+            .disabled(model.running || model.guideApp == nil)
         Button("Show Canopy") {
             openWindow(id: "main")
             NSApp.activate(ignoringOtherApps: true)
@@ -54,6 +59,11 @@ final class Workspace: ObservableObject {
     @Published var checking = false
     @Published var workflowSource = ""
     @Published var receipts = [RunReceipt]()
+    @Published var archivedReceipts = [RunReceipt]()
+    @Published var archiveNotice = ""
+    @Published var recordingHistory = false
+    @Published var confirmClearHistory = false
+    var receiptArchive = ReceiptArchive()
     @Published var progress = ""
     @Published var localExcerpt: String?
     @Published var showExcerpt = false
@@ -73,6 +83,9 @@ final class Workspace: ObservableObject {
     @Published var status = "Choose Guide to locate a note without opening it."
     @Published var outcome = "Ready"
     let cursor = CursorOverlay()
+    let speech = GuidanceSpeech()
+    @Published var spokenGuide = false
+    @Published var hindiGuide = false
     private var permit: DispatchPermit?
     var task: Task<Void, Never>?
     private var monitor: NSObjectProtocol?
@@ -126,6 +139,7 @@ final class Workspace: ObservableObject {
     }
 
     func stop() {
+        speech.stop()
         guard running else { return }
         permit?.cancel()
         task?.cancel()
