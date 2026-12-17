@@ -19,6 +19,7 @@ final class MenuBarPopoverModel: ObservableObject {
 struct CanopyApp: App {
     @StateObject private var model = Workspace()
     @StateObject private var popover = MenuBarPopoverModel()
+    @StateObject private var liveSession = LiveSessionController()
 
     var body: some Scene {
         Window("Canopy", id: "main") {
@@ -51,7 +52,7 @@ struct CanopyApp: App {
         }
 
         MenuBarExtra("Canopy", systemImage: "leaf.fill") {
-            MenuBarHost(model: model, popover: popover)
+            MenuBarHost(model: model, popover: popover, liveSession: liveSession)
         }
         .menuBarExtraStyle(.window)
     }
@@ -60,6 +61,7 @@ struct CanopyApp: App {
 private struct MenuBarHost: View {
     @ObservedObject var model: Workspace
     @ObservedObject var popover: MenuBarPopoverModel
+    @ObservedObject var liveSession: LiveSessionController
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
@@ -67,18 +69,28 @@ private struct MenuBarHost: View {
             MenuBarPopoverView(
                 commandText: $popover.commandText,
                 executionMode: $popover.executionMode,
-                liveEnabled: $popover.liveVoiceEnabled,
-                isRunning: model.running,
+                liveEnabled: Binding(
+                    get: { popover.liveVoiceEnabled },
+                    set: { newValue in
+                        popover.liveVoiceEnabled = newValue
+                        liveSession.setLiveVoiceAndScreen(newValue, mode: popover.executionMode)
+                    }
+                ),
+                isRunning: model.running || liveSession.isRunning,
+                spentUSD: liveSession.spentUSD,
+                maxUSD: liveSession.maxUSD,
+                redactionCount: liveSession.redactionCount,
                 onRun: {
                     let trimmed = popover.commandText.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !trimmed.isEmpty else { return }
-                    model.instructions = trimmed
-                    model.section = .desktop
-                    openWindow(id: "main")
-                    NSApp.activate(ignoringOtherApps: true)
+                    liveSession.sendCommand(trimmed, mode: popover.executionMode, liveEnabled: popover.liveVoiceEnabled)
+                    popover.commandText = ""
                 },
-                onUndo: {},
-                onStop: { model.stop() },
+                onUndo: { liveSession.requestUndo() },
+                onStop: {
+                    model.stop()
+                    liveSession.emergencyStop()
+                },
                 onOpenMain: {
                     openWindow(id: "main")
                     NSApp.activate(ignoringOtherApps: true)
@@ -88,14 +100,27 @@ private struct MenuBarHost: View {
                     NSApp.activate(ignoringOtherApps: true)
                 }
             )
+            if !liveSession.statusLine.isEmpty {
+                Text(liveSession.statusLine)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 6)
+            }
             Divider()
             HStack {
                 Button("Guide to " + (model.guideApp?.rawValue ?? "reviewed app")) { model.showGuide() }
                     .disabled(model.running || model.guideApp == nil)
                     .controlSize(.small)
                 Spacer()
-                Button("Quit Canopy") { model.stop(); NSApp.terminate(nil) }
-                    .controlSize(.small)
+                Button("Quit Canopy") {
+                    model.stop()
+                    liveSession.shutdownOnQuit()
+                    NSApp.terminate(nil)
+                }
+                .controlSize(.small)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
