@@ -33,6 +33,7 @@ from .protocol import (
     verify_owner_proof,
 )
 from .providers import BudgetGuard, ModelRouter, ProviderSpec, parse_provider_spec
+from .recovery import run_live_plan, challenge_visible
 from .routines import RoutineEngine
 from .safety import DispatchPermit, PermitIssuer, PrivacyShield, SafetyDecision, SafetyGate
 from .telemetry import ClockSample, TelemetryRecorder
@@ -92,6 +93,8 @@ class BrainSession:
         self.last_app: str | None = target_app
         self.displays: list[DisplayInfo] = []
         self.elements: dict[int, AXElement] = {}
+        self.observation_id = 0
+        self.frame_observation = -1
         self.latest_frame_seq: int = 0
         self.latest_frame_jpeg: bytes | None = None
         self.memory_text: str = ""
@@ -139,6 +142,7 @@ class BrainSession:
             self.safety.drive_consent = drive_consent
 
     def update_elements(self, elements: list[AXElement]) -> None:
+        self.observation_id += 1
         self.elements = {el.ref: el for el in elements}
 
     def ingest_binary_frame(self, raw: bytes) -> dict[str, Any]:
@@ -146,6 +150,7 @@ class BrainSession:
         if frame.kind == MediaKind.SCREEN_FRAME:
             if not self.live.accept_frame(frame.seq, changed=frame.payload != self.latest_frame_jpeg):
                 return {"kind": "frame_dropped"}
+            self.frame_observation = self.observation_id
             self.latest_frame_seq = frame.seq
             self.latest_frame_jpeg = frame.payload
             return {"kind": "screen_frame", "seq": frame.seq, "bytes": len(frame.payload)}
@@ -156,6 +161,8 @@ class BrainSession:
         if self.stopped:
             return {"ok": False, "status": "stopped", "reason": "session_stopped"}
 
+        if not cmd.is_read_only and challenge_visible(self.elements):
+            return {"ok": False, "status": "handoff", "reason": "Complete human verification first"}
         t_start = time.perf_counter()
         allowed_stream, stream_reason = self.stream_guard.check(cmd)
         if not allowed_stream:
@@ -234,7 +241,9 @@ class BrainSession:
             task.status = "blocked"
             task.summary = "Plan is empty or exceeds the 24 action limit"
             return results
-        for cmd in commands:
+        for index, cmd in enumerate(commands):
+            revision = self.observation_id
+            before = self.active_app
             result = await self.process_command(cmd, provider_name=provider)
             results.append(result)
             task.commands_dispatched += int(result.get("dispatched", False))
@@ -246,6 +255,14 @@ class BrainSession:
                 return results
             if cmd.kind == CommandKind.DONE:
                 break
+            if result["status"] == "verified" and any(
+                not c.is_read_only for c in commands[index + 1:]
+            ):
+                if (self.observation_id <= revision or not self.active_app or
+                        (cmd.kind != CommandKind.OPEN and before != self.active_app)):
+                    task.status = "stale"
+                    task.summary = "Cannot continue without a fresh observation of the expected application"
+                    return results
         if task.commands_verified:
             task.status = "completed"
             task.summary = summary or f"Verified {task.commands_verified} desktop action(s)"
@@ -261,11 +278,12 @@ class BrainSession:
         """Run an end-to-end user request through instant -> routine -> multi-model planner."""
         self.stream_guard.begin_turn()
         task_id = f"task_{uuid.uuid4().hex[:8]}"
-        task = TaskRecord(task_id=task_id, text=text, mode=self.mode.value)
+        scrubbed_text, redactions = self.privacy.scrub_text(text)
+        task = TaskRecord(task_id=task_id, text=scrubbed_text, mode=self.mode.value)
+        if len(self.tasks) >= 128:
+            self.tasks.pop(next(iter(self.tasks)))
         self.tasks[task_id] = task
 
-        # 1. PrivacyShield scrubs any secrets before planning or logging
-        scrubbed_text, redactions = self.privacy.scrub_text(text)
 
         # 2. Try 0ms multilingual instant fast-path
         instant = match_instant_command(scrubbed_text, last_app=self.last_app)
@@ -295,6 +313,14 @@ class BrainSession:
                     "results": results,
                     "budget": self.budget.report(),
                 }
+
+        # Only the preview path may use a complete batch from the model.
+        if self.mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND):
+            if self.desktop is None:
+                task.status = "unavailable"
+                task.summary = "No authenticated desktop"
+                return {"task": task.to_dict(), "results": [], "route": "planner"}
+            return await run_live_plan(self, task, scrubbed_text, redactions)
 
         # 4. General multi-model streaming planner with PrivacyShield audit
         el_context = "\n".join(
@@ -330,12 +356,7 @@ class BrainSession:
             task.summary = "Invalid plan. No commands dispatched."
             results = []
         else:
-            if provider_used.startswith("fake:") and self.mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND):
-                task.status = "blocked"
-                task.summary = "Configure a planner for non-local commands"
-                results = []
-            else:
-                results = await self._execute_plan(task, commands, provider_used)
+            results = await self._execute_plan(task, commands, provider_used)
         return {
             "task": task.to_dict(),
             "route": "planner",

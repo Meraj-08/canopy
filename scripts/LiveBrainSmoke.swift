@@ -95,13 +95,17 @@ private enum LiveBrainSmoke {
                   let token = ProcessInfo.processInfo.environment["CANOPY_OWNER_TOKEN"], !token.isEmpty
             else { throw Failure("Start via scripts/smoke-live.py") }
             let scenario = CommandLine.arguments[2]
-            let launch = scenario == "launch" || scenario == "voice"
+            let launch = ["launch", "voice", "loop"].contains(scenario)
             let client = BrainConnection(url: url, ownerToken: token)
             try await client.connect(mode: launch ? .drive : .background,
                                      targetApp: launch ? nil : bundle, driveConsent: launch)
             let draft = scenario == "textedit" ? try await Draft.open() : nil
             do {
-                try await exercise(client, token: token, draft: draft, launch: launch, voice: scenario == "voice")
+                if scenario == "loop" {
+                    try await checkLoop(client, token: token)
+                } else {
+                    try await exercise(client, token: token, draft: draft, launch: launch, voice: scenario == "voice")
+                }
                 await client.stopAndDisconnect()
                 await draft?.close(expected: "Canopyनमस्ते")
             } catch {
@@ -113,6 +117,32 @@ private enum LiveBrainSmoke {
             print("Live smoke failed: \(error)")
             exit(1)
         }
+    }
+
+    static func checkLoop(_ client: BrainConnection, token: String) async throws {
+        let executor = DesktopActionExecutor(ownerToken: token)
+        let stream = await client.eventStream()
+        var events = stream.makeAsyncIterator()
+        guard case .sessionCreated(let sid) = await events.next(), let first = executor.observe()
+        else { throw Failure("Missing session or foreground app") }
+        try await client.sendAXElements([], activeApp: first.bundleID)
+        try await client.sendTextRequest("Check Calculator and then verify TextEdit")
+        for (name, id) in [("Calculator", "com.apple.calculator"), ("TextEdit", bundle)] {
+            for kind in ["open", "verify"] {
+                guard case .execute(let action) = await events.next(), action.kind == kind,
+                      kind == "open" ? action.args.target == name : action.args.expect == id
+                else { throw Failure("Unexpected step before \(kind) \(name)") }
+                let result = await executor.execute(action, sessionID: sid, mode: .drive)
+                guard result.verified, let observed = executor.observe(), observed.bundleID == id
+                else { throw Failure("Failed \(kind) \(name): \(result.message)") }
+                try await client.sendAXElements([], activeApp: observed.bundleID)
+                try await client.sendActionResult(id: action.id, result: result)
+                print("PASS: \(kind) \(id)")
+            }
+        }
+        guard case .taskUpdated("completed", _) = await events.next()
+        else { throw Failure("Task did not complete after four results") }
+        print("PASS: verified multi-step task (fixture planner, real desktop)")
     }
 
     static func exercise(_ client: BrainConnection, token: String, draft: Draft?, launch: Bool, voice: Bool) async throws {

@@ -4,6 +4,7 @@
 Run with Python 3.11+ and the brain's runtime dependencies on a Mac.
 Default mode opens an isolated TextEdit document and checks AX readback.
 --protocol-only deliberately withholds execution evidence without opening apps.
+--loop verifies a scripted planner over four real desktop actions in one task.
 --launch-only checks Calculator and TextEdit foreground identity in Drive mode.
 --voice-only en|hi synthesizes speech locally and verifies Calculator activation.
 --delivery-only runs the existing TextEdit delivery test without requiring AX.
@@ -13,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
 from pathlib import Path
 import secrets
@@ -38,7 +40,32 @@ async def exercise(runner: Path, scenario: str) -> int:
     from canopy_brain.server import CanopyBrainServer
 
     token = secrets.token_hex(32)
-    brain = CanopyBrainServer(owner_token=token)
+    class FixtureServer(CanopyBrainServer):
+        def _create(self, data, websocket):
+            session, reply = super()._create(data, websocket)
+
+            async def plan(*, prompt, **_):
+                # Test the planner boundary without a model key or sharing any screen data.
+                observation = json.loads(prompt)
+                history = observation["feedback"]
+                if history and (history[-1]["status"] != "verified" or not history[-1]["evidence"]):
+                    raise RuntimeError("missing verification")
+                steps = [
+                    (None, "open Calculator"),
+                    ("com.apple.calculator", "verify com.apple.calculator"),
+                    ("com.apple.calculator", "open TextEdit"),
+                    ("com.apple.TextEdit", "verify com.apple.TextEdit"),
+                    ("com.apple.TextEdit", "done verified"),
+                ]
+                expected, line = steps[len(history)]
+                if expected and observation["app"] != expected:
+                    raise RuntimeError("unexpected application")
+                return "fixture:local", [line], 0
+
+            session.router.stream_plan = plan
+            return session, reply
+
+    brain = (FixtureServer if scenario == "loop" else CanopyBrainServer)(owner_token=token)
     async with websockets.serve(brain.handle_connection, "127.0.0.1", 0) as listener:
         port = listener.sockets[0].getsockname()[1]
         child = await asyncio.create_subprocess_exec(
@@ -58,6 +85,7 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--protocol-only", dest="scenario", action="store_const", const="protocol")
     mode.add_argument("--launch-only", dest="scenario", action="store_const", const="launch")
+    mode.add_argument("--loop", dest="scenario", action="store_const", const="loop")
     mode.add_argument("--voice-only", choices=("en", "hi"))
     mode.add_argument("--delivery-only", action="store_true")
     args = parser.parse_args()

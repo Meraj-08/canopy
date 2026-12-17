@@ -20,6 +20,7 @@ public final class DesktopActionExecutor {
     private var window: AXUIElement?
     private var focused: AXUIElement?
     private var handles: [Int: AXUIElement] = [:]
+    private var states: [Int: Int] = [:]
     private var snapshots: [Int: AXElementSnapshot] = [:]
 
     public init(ownerToken: String, requiredPID: pid_t? = nil, requiredDocument: URL? = nil) {
@@ -32,6 +33,7 @@ public final class DesktopActionExecutor {
         let previousHandles = handles
         let previousSnapshots = snapshots
         handles.removeAll()
+        states.removeAll()
         snapshots.removeAll()
         app = nil
         window = nil
@@ -83,6 +85,9 @@ public final class DesktopActionExecutor {
                 )
                 handles[ref] = element
                 snapshots[ref] = snapshot
+                if role == kAXCheckBoxRole || role == kAXRadioButtonRole {
+                    states[ref] = element.binaryState
+                }
                 elements.append(snapshot)
             }
             if queue.count < 160 {
@@ -117,6 +122,12 @@ public final class DesktopActionExecutor {
         if action.kind == "open", mode == .drive, requiredDocument == nil, requiredPID == nil {
             return await DesktopAppLauncher.open(action)
         }
+        if action.kind == "verify", action.args.expect == bundle {
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier else {
+                return .failure("Expected application is not frontmost")
+            }
+            return .success("Foreground application identity matched")
+        }
         guard let window else { return .failure("Window or Accessibility unavailable") }
         let root = AXUIElementCreateApplication(target.processIdentifier)
         guard window == (root.element(kAXFocusedWindowAttribute) ?? root.element(kAXMainWindowAttribute)),
@@ -130,6 +141,48 @@ public final class DesktopActionExecutor {
             referenced = el
         }
         switch action.kind {
+        case "verify", "inspect":
+            guard let fresh = observe(bundleID: bundle), self.window == window,
+                  app?.processIdentifier == target.processIdentifier, !fresh.elements.isEmpty else {
+                return .failure("No fresh accessibility targets in the observed window")
+            }
+            if action.kind == "inspect" {
+                guard let name = action.args.app, !name.isEmpty,
+                      name == bundle || name == target.localizedName ||
+                      DesktopAppLauncher.applications[name.lowercased()] == bundle else {
+                    return .failure("Inspection requires the exact targeted application")
+                }
+                return .success("Refreshed \(fresh.elements.count) AX elements")
+            }
+            guard let expected = action.args.expect,
+                  let id = AXControlPolicy.uniqueRef(matching: expected, in: fresh.elements),
+                  let el = handles[id], el.rawLabel == expected, el.element(kAXWindowAttribute) == window else {
+                return .failure("Expected accessible label was missing or ambiguous")
+            }
+            return .success("Unique AX label matched")
+        case "ax_press", "click":
+            guard let id = action.element, let el = referenced, let old = snapshots[id],
+                  let observed = states[id], let current = el.binaryState,
+                  let expected = AXControlPolicy.expectedState(for: action, snapshot: old,
+                      elements: Array(snapshots.values), observed: observed, current: current),
+                  el.rawLabel == old.label, el.bool(kAXEnabledAttribute) == true,
+                  window.bool(kAXModalAttribute) != true, !Task.isCancelled else {
+                return .failure("Only unambiguous binary presentation controls can be pressed")
+            }
+            guard AXUIElementPerformAction(el, kAXPressAction as CFString) == .success else {
+                return .failure("AX press rejected")
+            }
+            return await verify("AX control changed from \(current) to \(expected)") {
+                el.element(kAXWindowAttribute) == window && el.rawLabel == old.label &&
+                el.string(kAXRoleAttribute) == old.role && el.binaryState == expected
+            }
+        case "move_window", "minimize", "maximize":
+            guard requiredPID == nil, requiredDocument == nil,
+                  window.string(kAXRoleAttribute) == kAXWindowRole,
+                  window.bool(kAXModalAttribute) != true else {
+                return .failure("Cannot change this window")
+            }
+            return await WindowPlacement.apply(action, to: window, bundle: bundle)
         case "type":
             guard let text = action.args.text, !text.isEmpty, text.utf16.count <= 8192,
                   let field = focused, field == root.element(kAXFocusedUIElementAttribute),
@@ -206,6 +259,16 @@ private extension AXUIElement {
 
     func string(_ key: String) -> String { read(key) as? String ?? "" }
     func bool(_ key: String) -> Bool? { (read(key) as? NSNumber)?.boolValue }
+
+    var binaryState: Int? {
+        guard let n = read(kAXValueAttribute) as? NSNumber, n.doubleValue == 0 || n.doubleValue == 1 else { return nil }
+        return n.intValue
+    }
+
+    var rawLabel: String {
+        let title = string(kAXTitleAttribute)
+        return title.isEmpty ? string(kAXDescriptionAttribute) : title
+    }
 
     var editable: Bool {
         [kAXTextAreaRole, kAXTextFieldRole, kAXComboBoxRole].contains(string(kAXRoleAttribute))
