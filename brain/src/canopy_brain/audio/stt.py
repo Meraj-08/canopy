@@ -1,0 +1,146 @@
+"""Multilingual Speech-to-Text (STT) adapters with strict 30s privacy clip caps.
+
+Supports:
+- LocalWhisperSTT: offline whisper.cpp CLI (including Canopy's Hindi GBNF grammar support)
+- OpenAIWhisperSTT: remote Whisper / gpt-4o-transcribe HTTP API (opt-in)
+- FakeStreamingSTT: deterministic offline transcripts for tests and demos
+"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import os
+import tempfile
+import time
+import wave
+from dataclasses import dataclass
+from pathlib import Path
+
+import httpx
+
+MAX_CLIP_SECONDS = 30.0
+
+
+@dataclass(slots=True, frozen=True)
+class STTResult:
+    text: str
+    language: str
+    latency_ms: float
+    backend: str
+    partial: bool = False
+
+
+def pcm16_to_wav_bytes(pcm16: bytes, sample_rate: int = 24_000, channels: int = 1) -> bytes:
+    """Wrap raw PCM16 little-endian audio in a valid RIFF/WAVE container."""
+    max_bytes = int(MAX_CLIP_SECONDS * sample_rate * channels * 2)
+    clipped = pcm16[:max_bytes]
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(channels)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(clipped)
+    return buf.getvalue()
+
+
+class FakeStreamingSTT:
+    """Deterministic offline STT adapter for CI and demos."""
+
+    def __init__(self, canned_text: str = "Open Calculator", language: str = "en") -> None:
+        self.canned_text = canned_text
+        self.language = language
+
+    async def transcribe(self, pcm16: bytes, *, language_hint: str = "auto") -> STTResult:
+        t0 = time.perf_counter()
+        _ = pcm16_to_wav_bytes(pcm16)
+        lang = self.language if language_hint == "auto" else language_hint
+        return STTResult(
+            text=self.canned_text,
+            language=lang,
+            latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+            backend="fake",
+        )
+
+
+class LocalWhisperSTT:
+    """Offline whisper.cpp subprocess STT with automatic temp-file deletion."""
+
+    def __init__(self, binary_path: Path, model_path: Path, grammar_path: Path | None = None) -> None:
+        self.binary_path = binary_path
+        self.model_path = model_path
+        self.grammar_path = grammar_path
+
+    async def transcribe(self, pcm16: bytes, *, sample_rate: int = 16_000, language_hint: str = "auto") -> STTResult:
+        t0 = time.perf_counter()
+        wav_bytes = pcm16_to_wav_bytes(pcm16, sample_rate=sample_rate)
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+                tmp.write(wav_bytes)
+                tmp_path = Path(tmp.name)
+
+            cmd = [
+                str(self.binary_path),
+                "-m",
+                str(self.model_path),
+                "-f",
+                str(tmp_path),
+                "--no-timestamps",
+                "-l",
+                language_hint,
+            ]
+            if self.grammar_path and self.grammar_path.exists():
+                cmd.extend(["--grammar", str(self.grammar_path)])
+
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=25.0)
+            if proc.returncode != 0:
+                raise RuntimeError(f"whisper-cli failed ({proc.returncode}): {stderr.decode('utf-8', 'ignore')[:200]}")
+            text = " ".join(stdout.decode("utf-8", "ignore").strip().split())
+            return STTResult(
+                text=text,
+                language=language_hint,
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                backend="whisper.cpp",
+            )
+        finally:
+            if tmp_path and tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+
+
+class OpenAIWhisperSTT:
+    """Thin HTTP client for OpenAI Audio Transcriptions API (requires explicit key)."""
+
+    def __init__(self, model: str = "gpt-4o-mini-transcribe", key_env: str = "OPENAI_API_KEY") -> None:
+        self.model = model
+        self.key_env = key_env
+
+    async def transcribe(self, pcm16: bytes, *, sample_rate: int = 24_000, language_hint: str = "auto") -> STTResult:
+        api_key = os.environ.get(self.key_env)
+        if not api_key:
+            raise RuntimeError(f"Missing {self.key_env}")
+        t0 = time.perf_counter()
+        wav_bytes = pcm16_to_wav_bytes(pcm16, sample_rate=sample_rate)
+        data = {"model": self.model}
+        if language_hint and language_hint != "auto":
+            data["language"] = language_hint
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.post(
+                "https://api.openai.com/v1/audio/transcriptions",
+                headers={"Authorization": f"Bearer {api_key}"},
+                data=data,
+                files={"file": ("clip.wav", wav_bytes, "audio/wav")},
+            )
+            resp.raise_for_status()
+            body = resp.json()
+        return STTResult(
+            text=str(body.get("text", "")).strip(),
+            language=language_hint,
+            latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+            backend=f"openai:{self.model}",
+        )

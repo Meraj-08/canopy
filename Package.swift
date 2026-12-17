@@ -20,8 +20,19 @@ let package = Package(
         .target(name: "CanopyCore"),
         .target(name: "CanopyCursor"),
         .target(name: "CanopyAX", dependencies: ["CanopyCore"]),
+        .target(name: "CanopyBrainClient"),
+        .testTarget(name: "CanopyBrainClientTests", dependencies: ["CanopyBrainClient"]),
+        .target(name: "CanopyOverlay"),
+        .testTarget(name: "CanopyOverlayTests", dependencies: ["CanopyOverlay"]),
         .executableTarget(name: "FieldNotes"),
-        .executableTarget(name: "Canopy", dependencies: ["CanopyEngine", "CanopyCore", "CanopyCursor", "CanopyAX", "CanopyPoster", "CanopySpeech", "CanopyCamera", "CanopyDesktop", "CanopyBrowser"]),
+        .executableTarget(
+            name: "Canopy",
+            dependencies: [
+                "CanopyEngine", "CanopyCore", "CanopyCursor", "CanopyAX",
+                "CanopyPoster", "CanopySpeech", "CanopyCamera", "CanopyDesktop",
+                "CanopyBrowser", "CanopyBrainClient", "CanopyOverlay"
+            ]
+        ),
         .testTarget(name: "CanopyCoreTests", dependencies: ["CanopyCore"]),
         .testTarget(name: "CanopyCursorTests", dependencies: ["CanopyCursor"])
     ]
