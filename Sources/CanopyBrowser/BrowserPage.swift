@@ -12,6 +12,13 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     @Published private(set) var needsCheck = false
     @Published private(set) var zoom = 1.0
     @Published private(set) var canGoBack = false
+    @Published var videoTitle = "" { didSet { clearVideo() } }
+    @Published private(set) var videoMatch: VideoResult?
+    @Published private(set) var videoStatus: String?
+    @Published private(set) var checkingVideo = false
+    private var expectedWatch: URL?
+    private var videoToken = UUID()
+    private let loadRequest: (WKWebView, URLRequest) -> WKNavigation?
 
     @Published private(set) var evidence: String?
     private var observation = UUID()
@@ -22,6 +29,7 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     private(set) var reading = false
 
     func relinquish() {
+        clearVideo()
         navigationID = nil
         requested = nil
         invalidateEvidence()
@@ -61,12 +69,14 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         evidence = nil
     }
 
-    init(_ target: WebTarget) {
+    init(_ target: WebTarget, loadRequest: @escaping (WKWebView, URLRequest) -> WKNavigation? = { $0.load($1) }) {
         self.target = target
         self.search = target.seed
+        self.loadRequest = loadRequest
     }
 
     func open(_ url: URL?) {
+        clearVideo()
         guard let url, WebTarget.permitted(url) else {
             error = "Use a valid search or HTTPS link."
             return
@@ -91,7 +101,68 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         location = url
         needsCheck = false
         navigationID = UUID()
-        requested = view.load(URLRequest(url: url, timeoutInterval: 35))
+        requested = loadRequest(view, URLRequest(url: url, timeoutInterval: 35))
+    }
+
+    private func clearVideo() {
+        videoToken = UUID()
+        videoMatch = nil
+        videoStatus = nil
+        expectedWatch = nil
+        checkingVideo = false
+    }
+
+    /// First activation previews the exact link. A separate activation repeats
+    /// discovery, then navigates only if the source, title and ID still match.
+    func checkVideo() async {
+        guard target == .video, let view = page, !checkingVideo,
+              !needsCheck, !loading, error == nil else { return }
+        let previous = videoMatch
+        let query = search
+        var token = videoToken
+        checkingVideo = true
+        defer {
+            if token == videoToken {
+                checkingVideo = false
+                expectedWatch = nil
+            }
+        }
+        do {
+            let match = try await VideoResult.find(in: view, query: query, title: videoTitle)
+            try Task.checkCancellation()
+            guard token == videoToken, search == query, view === page, !loading,
+                  !needsCheck, error == nil, view.url == match.source else { throw VideoError.stale }
+            guard let previous else {
+                videoMatch = match
+                videoStatus = match.destination.absoluteString
+                return
+            }
+            guard previous == match else { throw VideoError.stale }
+            open(match.destination)
+            token = videoToken
+            expectedWatch = match.destination
+            checkingVideo = true
+            videoStatus = "Verifying video…"
+            let deadline = ContinuousClock.now.advanced(by: .seconds(20))
+            while loading || view.isLoading {
+                guard videoToken == token else { return }
+                guard ContinuousClock.now < deadline else {
+                    view.stopLoading()
+                    loading = false
+                    throw VideoError.mismatch
+                }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            guard videoToken == token, view === page, error == nil else { throw VideoError.stale }
+            try await match.verify(in: view)
+            guard videoToken == token, !needsCheck, view.url == match.destination else { return }
+            videoStatus = "Verified video ID and title · " + videoTitle
+        } catch {
+            guard token == videoToken else { return }
+            videoMatch = nil
+            if error as? VideoError == .challenge { needsCheck = true }
+            videoStatus = error.localizedDescription
+        }
     }
 
     func reset() {
@@ -127,6 +198,10 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
                  decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {
         if action.targetFrame?.isMainFrame == false {
             decisionHandler(.allow)
+        } else if let expectedWatch, action.request.url != expectedWatch || action.targetFrame == nil {
+            decisionHandler(.cancel)
+            loading = false
+            error = VideoError.mismatch.localizedDescription
         } else if !WebTarget.permitted(action.request.url) {
             decisionHandler(.cancel)
         } else if action.targetFrame == nil {

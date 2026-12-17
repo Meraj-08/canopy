@@ -146,6 +146,23 @@ private struct Pane: View {
         VStack(spacing: 6) {
             if let view = page.page {
                 toolbar
+                if !small && page.target == .video && !page.needsCheck {
+                    if let url = page.location, WebJob.video(page.search).accepts(url) {
+                        HStack {
+                            TextField("Exact video title", text: $page.videoTitle)
+                                .textFieldStyle(.roundedBorder)
+                            Button(page.videoMatch == nil ? "Find match" : "Open match") {
+                                Task { await page.checkVideo() }
+                            }
+                            .disabled(page.videoTitle.isEmpty)
+                        }
+                        .controlSize(.small)
+                        .disabled(page.loading || page.checkingVideo || page.error != nil)
+                    }
+                    if let message = page.videoStatus {
+                        Text(message).font(.caption).lineLimit(2).textSelection(.enabled)
+                    }
+                }
                 if !small && page.target != .music && !page.needsCheck {
                     HStack {
                         Button("Read values") { page.readValues() }.controlSize(.small)
