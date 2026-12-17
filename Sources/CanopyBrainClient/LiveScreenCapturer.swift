@@ -17,10 +17,17 @@ public actor LiveScreenCapturer {
 
     /// Captures a single privacy-filtered screenshot of the main display via ScreenCaptureKit.
     public func captureOnce(force: Bool = false) async throws -> (seq: UInt32, jpeg: Data)? {
+        try await Self.capture(using: pipeline, force: force)
+    }
+
+    // Older SDKs do not declare SCShareableContent Sendable. Keep all
+    // ScreenCaptureKit objects in this nonisolated operation. Only the
+    // encoded frame and sequence number cross back to the capture actor.
+    private static func capture(using pipeline: ScreenFramePipeline, force: Bool) async throws -> (seq: UInt32, jpeg: Data)? {
+        let privacy = await pipeline.privacyFilter
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard let display = content.displays.first else { return nil }
 
-        let privacy = await pipeline.privacyFilter
         let excludedApps = content.applications.filter { app in
             !privacy.allowsWindow(bundleID: app.bundleIdentifier)
         }

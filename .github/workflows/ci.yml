@@ -48,6 +48,13 @@ jobs:
       - uses: actions/checkout@v4
       - name: Run Swift 6 test suite
         run: |
-          swift test --filter "BrainClientTests|Sprint3ClientTests|MilestoneATests|DeepRuntimeTests|AnnotationModelTests|CompanionTests"
+          swift test --filter "BrainClientTests|Sprint3ClientTests|MilestoneATests|DeepRuntimeTests|AnnotationModelTests|CompanionTests|DesktopActionTests|VoiceHandshakeTests|WindowPlacementTests|AXControlPolicyTests|VideoResultTests"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify Swift and Python action signatures and missing-evidence handling
+        run: |
+          python3 -m pip install httpx websockets
+          python3 scripts/smoke-live.py --protocol-only
       - name: Build Canopy macOS product
         run: swift build --product Canopy
