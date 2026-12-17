@@ -1,0 +1,11 @@
+[package]
+name = "canopy-windows"
+version = "2.0.0"
+edition = "2021"
+license = "MIT"
+description = "Canopy Windows desktop client with UIA background execution, Win32 click-through draw overlay, and SendInput safety guard"
+
+[dependencies]
+canopy-protocol = { path = "../protocol" }
+canopy-overlay = { path = "../overlay" }
+canopy-client-core = { path = "../core" }

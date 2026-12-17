@@ -1,0 +1,10 @@
+[package]
+name = "canopy-client-core"
+version = "2.0.0"
+edition = "2021"
+license = "MIT"
+description = "Shared cross-platform desktop runtime, safety kernel, luma frame gate, and loopback WebSocket client for Canopy"
+
+[dependencies]
+canopy-protocol = { path = "../protocol" }
+canopy-overlay = { path = "../overlay" }

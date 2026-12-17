@@ -1,0 +1,8 @@
+[package]
+name = "canopy-protocol"
+version = "2.0.0"
+edition = "2021"
+license = "MIT"
+description = "Canopy Protocol v2 wire framing, HMAC-SHA256 dispatch permits, and JSON envelopes"
+
+[dependencies]

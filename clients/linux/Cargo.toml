@@ -1,0 +1,11 @@
+[package]
+name = "canopy-linux"
+version = "2.0.0"
+edition = "2021"
+license = "MIT"
+description = "Canopy Linux X11 + Wayland desktop client with AT-SPI2 background execution, click-through draw overlay, and evdev/XTest safety guard"
+
+[dependencies]
+canopy-protocol = { path = "../protocol" }
+canopy-overlay = { path = "../overlay" }
+canopy-client-core = { path = "../core" }

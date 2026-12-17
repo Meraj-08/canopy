@@ -1,4 +1,4 @@
-.PHONY: app brain test test-brain test-swift demo serve mcp doctor bench
+.PHONY: app brain test test-brain test-swift test-clients demo serve mcp doctor bench
 
 brain:
 	python3 -m venv .venv
@@ -10,7 +10,10 @@ test-brain:
 test-swift:
 	./scripts/test.sh
 
-test: test-brain test-swift
+test-clients:
+	cd clients && cargo test --workspace
+
+test: test-brain test-swift test-clients
 
 app: brain
 	./scripts/bundle.sh

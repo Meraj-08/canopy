@@ -1,0 +1,109 @@
+//! `canopy-windows` CLI entry point supporting `--brain`, `--mode`, `--speed`, and `--self-test`.
+
+use canopy_client_core::backend::{CursorSpeedPreset, DesktopAction, PlatformBackend};
+use canopy_client_core::runner::SessionRunner;
+use canopy_client_core::ws_client::parse_loopback_ws_url;
+use canopy_overlay::raster::PixelFormat;
+use canopy_overlay::{AnnotationItem, AnnotationShape, RgbaColor};
+use canopy_protocol::crypto::sign_permit;
+use canopy_protocol::{DispatchPermit, ExecutionMode, DEFAULT_BRAIN_HOST, DEFAULT_BRAIN_PORT};
+use canopy_windows::backend::WindowsBackend;
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut brain_url = format!("ws://{}:{}/ws", DEFAULT_BRAIN_HOST, DEFAULT_BRAIN_PORT);
+    let mut mode = ExecutionMode::DryRun;
+    let mut speed = CursorSpeedPreset::Normal;
+    let mut self_test = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--brain" if i + 1 < args.len() => {
+                brain_url = args[i + 1].clone();
+                i += 2;
+            }
+            "--mode" if i + 1 < args.len() => {
+                mode = ExecutionMode::parse(&args[i + 1]).unwrap_or(ExecutionMode::DryRun);
+                i += 2;
+            }
+            "--speed" if i + 1 < args.len() => {
+                speed = CursorSpeedPreset::parse(&args[i + 1]).unwrap_or(CursorSpeedPreset::Normal);
+                i += 2;
+            }
+            "--self-test" => {
+                self_test = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    if let Err(err) = parse_loopback_ws_url(&brain_url) {
+        eprintln!("canopy-windows error: {}", err);
+        std::process::exit(2);
+    }
+
+    let backend = WindowsBackend::default();
+    let caps = backend.capabilities();
+    let mut runner = SessionRunner::new(backend, mode, b"canopy-win-selftest".to_vec(), 2.0);
+    runner.speed = speed;
+
+    if self_test {
+        let mut permit = DispatchPermit {
+            permit_id: "win-selftest-1".into(),
+            action_id: "act-1".into(),
+            nonce: "nonce-win-1".into(),
+            issued_at_ms: 0,
+            expires_at_ms: 10_000,
+            signature_hex: String::new(),
+        };
+        permit.signature_hex = sign_permit(b"canopy-win-selftest", &permit);
+
+        runner
+            .draw_annotation(
+                AnnotationItem {
+                    id: "win-ann-1".into(),
+                    shape: AnnotationShape::Circle {
+                        cx: 0.5,
+                        cy: 0.5,
+                        radius: 0.08,
+                    },
+                    color: RgbaColor::CANOPY_GREEN,
+                    stroke_px: 3.0,
+                    label: Some("Windows Draw Verified".into()),
+                    created_at_ms: 100,
+                    ttl_ms: 5000,
+                },
+                200,
+                PixelFormat::Bgra8888Premul,
+            )
+            .expect("win32 draw");
+
+        let res = runner
+            .dispatch_action(
+                &DesktopAction::KeyChord {
+                    keys: vec!["Ctrl".into(), "S".into()],
+                },
+                &permit,
+                300,
+            )
+            .expect("dispatch");
+        println!(
+            "canopy-windows self-test OK | mode={} | caps={:?} | overlay_frames={} | {}",
+            mode.as_str(),
+            caps,
+            runner.backend.overlay.frames_presented,
+            res.message
+        );
+        return;
+    }
+
+    println!(
+        "canopy-windows ready | brain={} | mode={} | speed={:?} | caps={:?}",
+        brain_url,
+        mode.as_str(),
+        speed,
+        caps
+    );
+}

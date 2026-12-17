@@ -1,0 +1,9 @@
+[package]
+name = "canopy-overlay"
+version = "2.0.0"
+edition = "2021"
+license = "MIT"
+description = "Cross-platform click-through visual annotation engine & RGBA/BGRA software rasterizer for Windows and Linux"
+
+[dependencies]
+canopy-protocol = { path = "../protocol" }
