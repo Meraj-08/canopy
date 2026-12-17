@@ -1,0 +1,149 @@
+"""English / Hindi (Devanagari) / Hinglish intent router and natural bilingual responder.
+Gives Canopy native instant-command understanding in English, Hindi, and Hinglish without waiting on a cloud LLM.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
+
+HINGLISH_MARKERS = frozenset(
+    {
+        "kholo", "khol", "band", "karo", "kar", "ruko", "rok", "dikhao", "dikha",
+        "batao", "bata", "likho", "likh", "jao", "pichla", "wapas", "mera", "meri",
+        "isme", "pe", "mein", "aur", "se", "ko", "nahi", "haan", "theek",
+    }
+)
+
+
+def detect_language(text: str) -> str:
+    """Returns 'hi' (Devanagari), 'hinglish' (Romanized Hindi mix), or 'en'."""
+    if DEVANAGARI_RE.search(text):
+        return "hi"
+    tokens = set(re.findall(r"[a-z]+", text.lower()))
+    if tokens & HINGLISH_MARKERS:
+        return "hinglish"
+    return "en"
+
+
+@dataclass(frozen=True)
+class MultilingualIntent:
+    action: str  # "stop" | "undo" | "open_app" | "save" | "guide" | "clear_overlay" | "plan"
+    target: str | None
+    language: str
+    confirmation_reply: str
+
+
+STOP_PATTERNS = (
+    re.compile(r"^(?:stop|cancel|abort|halt|ruko|ruk jao|band karo|रोको|रुको|बंद करो)(?:$|\s|[.,!?।])", re.I),
+)
+UNDO_PATTERNS = (
+    re.compile(r"(?:^|\s)(?:undo|pichla undo|wapas karo|revert|अनडू|वापस करो)(?:$|\s|[.,!?।])", re.I),
+)
+SAVE_PATTERNS = (
+    re.compile(r"(?:^|\s)(?:save|save karo|isme save|सेव करो|सहेजो)(?:$|\s|[.,!?।])", re.I),
+)
+CLEAR_OVERLAY_PATTERNS = (
+    re.compile(r"(?:^|\s)(?:clear overlay|clear drawing|screen saaf karo|हटाओ)(?:$|\s|[.,!?।])", re.I),
+)
+GUIDE_PATTERNS = (
+    re.compile(r"(?:^|\s)(?:show me|guide me|dikhao|screen pe dikhao|कहाँ है|दिखाओ)(?:$|\s|[.,!?।])", re.I),
+)
+OPEN_APP_PATTERNS = (
+    re.compile(r"^(?:open|launch|start)\s+(.+?)(?:\s+app)?$", re.I),
+    re.compile(r"^(.+?)\s+(?:kholo|khol do|chalu karo|खोलो)$", re.I),
+)
+
+
+def _reply(lang: str, en: str, hi: str, hinglish: str) -> str:
+    if lang == "hi":
+        return hi
+    if lang == "hinglish":
+        return hinglish
+    return en
+
+
+def route_multilingual_command(text: str) -> MultilingualIntent:
+    """Routes English, Hindi, or Hinglish desktop commands into deterministic Canopy intents."""
+    cleaned = " ".join(text.strip().split())
+    lang = detect_language(cleaned)
+
+    for pat in STOP_PATTERNS:
+        if pat.search(cleaned):
+            return MultilingualIntent(
+                action="stop",
+                target=None,
+                language=lang,
+                confirmation_reply=_reply(lang, "Stopped immediately.", "तुरंत रोक दिया गया है।", "Turant rok diya gaya hai."),
+            )
+
+    for pat in UNDO_PATTERNS:
+        if pat.search(cleaned):
+            return MultilingualIntent(
+                action="undo",
+                target=None,
+                language=lang,
+                confirmation_reply=_reply(lang, "Undoing the last action.", "पिछला कदम वापस किया जा रहा है।", "Pichla step undo kar raha hoon."),
+            )
+
+    for pat in CLEAR_OVERLAY_PATTERNS:
+        if pat.search(cleaned):
+            return MultilingualIntent(
+                action="clear_overlay",
+                target=None,
+                language=lang,
+                confirmation_reply=_reply(lang, "Cleared on-screen annotations.", "स्क्रीन के निशान हटा दिए गए हैं।", "Screen se saare annotations hata diye hain."),
+            )
+
+    for pat in SAVE_PATTERNS:
+        if pat.search(cleaned):
+            return MultilingualIntent(
+                action="save",
+                target=None,
+                language=lang,
+                confirmation_reply=_reply(lang, "Saving the current document.", "फ़ाइल सेव की जा रही है।", "Current file save kar raha hoon."),
+            )
+
+    for pat in OPEN_APP_PATTERNS:
+        m = pat.match(cleaned)
+        if m:
+            app = m.group(1).strip(" \"'")
+            return MultilingualIntent(
+                action="open_app",
+                target=app,
+                language=lang,
+                confirmation_reply=_reply(
+                    lang,
+                    f"Opening {app}.",
+                    f"{app} खोला जा रहा है।",
+                    f"{app} khol raha hoon.",
+                ),
+            )
+
+    for pat in GUIDE_PATTERNS:
+        if pat.search(cleaned):
+            return MultilingualIntent(
+                action="guide",
+                target=cleaned,
+                language=lang,
+                confirmation_reply=_reply(
+                    lang,
+                    "Highlighting it on your screen.",
+                    "स्क्रीन पर निशान लगाकर दिखा रहा हूँ।",
+                    "Screen pe highlight karke dikha raha hoon.",
+                ),
+            )
+
+    return MultilingualIntent(
+        action="plan",
+        target=cleaned,
+        language=lang,
+        confirmation_reply=_reply(
+            lang,
+            "Planning the next steps.",
+            "अगले कदम तैयार किए जा रहे हैं।",
+            "Agle steps plan kar raha hoon.",
+        ),
+    )

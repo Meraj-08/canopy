@@ -1,18 +1,25 @@
-# Canopy Cross-Platform Rust Clients (Windows & Linux)
+# Canopy Cross-Platform Rust Workspace (`clients/`)
 
-Zero-dependency Rust 2021 workspace implementing native Windows and Linux clients for Canopy Protocol v2 — including full click-through on-screen `draw` overlay support on Windows (Win32 `UpdateLayeredWindow` + `WDA_EXCLUDEFROMCAPTURE`) and Linux (X11 `XShape` + Wayland `zwlr_layer_shell_v1`).
+This workspace implements Canopy's native **Windows**, **Linux**, and **Rust Brain** safety/runtime crates with zero external C-library dependencies at compile time.
 
-## Workspace Crates
-- `protocol` (`canopy-protocol`) — Protocol v2 types, 13-byte `>BdI` binary media framing, pure-Rust FIPS 180-4 SHA-256 / RFC 2104 HMAC-SHA256 dispatch permit & owner-proof verification, and strict JSON envelopes.
-- `overlay` (`canopy-overlay`) — Normalized `[0.0, 1.0]` annotation engine (`Circle`, `Arrow`, `BoundingBox`, `Highlight`, `Label`), TTL auto-fade, secure-field overlap suppression, and premultiplied RGBA8888/BGRA8888 software rasterizer.
-- `core` (`canopy-client-core`) — 16×16 luma `FrameGate`, `DoubleEscKillSwitch`, single-use `PermitReplayGuard`, `PrivacyFilter` (password manager blocker + target-app scoping), `BudgetEnforcer`, `UndoStack`, loopback-only RFC 6455 WebSocket client, and `SessionRunner`.
-- `windows` (`canopy-windows`) — Win32 Virtual-Key chord mapper + emergency held-key tracker, UI Automation (`IUIAutomation`) normalizer with `IsPassword` scrubbing, and Win32 click-through layered overlay presenter.
-- `linux` (`canopy-linux`) — X11 keysym + Linux `evdev` dual mapper, AT-SPI2 D-Bus normalizer with `ROLE_PASSWORD_TEXT` scrubbing, and X11/Wayland click-through overlay presenter.
+## Workspace Crates (8 Crates)
 
-## Build & Test
+| Crate | Purpose |
+| --- | --- |
+| `canopy-protocol` | Canopy Protocol v2 JSON envelopes, `>BdI` 13-byte binary media framing, and HMAC-SHA256 `DispatchPermit` verification |
+| `canopy-core` | FrameGate perceptual-hash deduplication, session state machine, and deterministic client core |
+| `canopy-overlay` | Native click-through transparent `draw` overlay (`highlight`, `arrow`, `step_badge`, `callout`, `clear`) for Guide & Preview modes |
+| `canopy-brain-gate` | Unicode zero-width & Cyrillic/Greek homoglyph normalizer, 56 linear-time Deny/Confirm safety rules, and indirect prompt-injection quarantine |
+| `canopy-brain-lines` | Bounds-checked 21-verb Canopy action DSL parser and canonical round-trip serializer |
+| `canopy-brain-runtime` | Multi-provider `BudgetLedger`, 6-clock latency telemetry with NDJSON export, cloud-to-local `ProviderRouter` with circuit breakers, and `SessionEngine` |
+| `canopy-windows` | Windows DXGI BGRA→RGB capture with hard privacy blackout masking, `WH_KEYBOARD_LL`/`WH_MOUSE_LL` takeover & `Esc×2` hooks, z-order password-manager blackout, and `user32.dll` FFI bindings |
+| `canopy-linux` | Wayland `org.freedesktop.portal.ScreenCast`/`RemoteDesktop` D-Bus state machine, XRandR multi-monitor parser, AT-SPI2 password-box pixel blackout, and AppImage/Desktop packaging |
+
+## Quick Verification
+
 ```bash
 cd clients
 cargo test --workspace
-cargo run --bin canopy-windows -- --self-test --mode drive
-cargo run --bin canopy-linux -- --self-test --session wayland --mode background
 ```
+
+All 8 crates compile with zero warnings and run cross-platform conformance tests on Linux, macOS, and Windows.

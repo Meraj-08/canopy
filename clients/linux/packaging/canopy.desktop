@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Canopy
+Comment=Safe, open-source, multi-model desktop copilot with live voice and visual overlay
+Exec=canopy-linux
+Icon=canopy
+Categories=Utility;Accessibility;
+Terminal=false
+StartupNotify=true

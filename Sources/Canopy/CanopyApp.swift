@@ -20,6 +20,8 @@ struct CanopyApp: App {
     @StateObject private var model = Workspace()
     @StateObject private var popover = MenuBarPopoverModel()
     @StateObject private var liveSession = LiveSessionController()
+    @StateObject private var telemetryModel = TelemetryDashboardModel()
+    @StateObject private var routineModel = RoutineLibraryModel()
 
     var body: some Scene {
         Window("Canopy", id: "main") {
@@ -44,6 +46,26 @@ struct CanopyApp: App {
         Window("Canopy Setup", id: "onboarding") {
             OnboardingView {
                 NSApp.keyWindow?.close()
+            }
+        }.windowResizability(.contentSize)
+
+        Window("Canopy Telemetry & Safety", id: "telemetry") {
+            TelemetryDashboardView(model: telemetryModel) {
+                model.stop()
+                liveSession.emergencyStop()
+            }
+            .onAppear {
+                telemetryModel.syncFromLiveSession(
+                    spentUSD: liveSession.spentUSD,
+                    maxUSD: liveSession.maxUSD,
+                    redactionCount: liveSession.redactionCount
+                )
+            }
+        }.windowResizability(.contentSize)
+
+        Window("Canopy Routine Library", id: "routines") {
+            RoutineLibraryView(model: routineModel) { item, mode in
+                liveSession.sendCommand(item.commandPrompt, mode: mode, liveEnabled: popover.liveVoiceEnabled)
             }
         }.windowResizability(.contentSize)
 

@@ -1,0 +1,53 @@
+name: Canopy Cross-Platform CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  python-brain:
+    name: Python Brain & E2E Benchmarks (Ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install Python Brain dependencies
+        run: python3 -m pip install --upgrade pip && pip install httpx websockets
+      - name: Run Python Brain test suite
+        run: |
+          PYTHONPATH=brain/src python3 -m unittest discover -s brain/tests -v
+      - name: Run 6-clock latency benchmark suite
+        run: |
+          PYTHONPATH=brain/src python3 -m canopy_brain.benchmark_suite
+
+  rust-clients:
+    name: Rust 8-Crate Workspace (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, windows-latest ]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run cargo test across all 8 workspace crates
+        working-directory: clients
+        run: cargo test --workspace
+      - name: Verify release build for platform binaries
+        working-directory: clients
+        run: cargo check --workspace --all-targets
+
+  macos-swift6:
+    name: macOS Swift 6 App & Runtime Tests
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Swift 6 test suite
+        run: |
+          swift test --filter "BrainClientTests|Sprint3ClientTests|MilestoneATests|DeepRuntimeTests|AnnotationModelTests|CompanionTests"
+      - name: Build Canopy macOS product
+        run: swift build --product Canopy

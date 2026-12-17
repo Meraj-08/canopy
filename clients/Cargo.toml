@@ -3,6 +3,9 @@ members = [
     "protocol",
     "overlay",
     "core",
+    "brain-gate",
+    "brain-lines",
+    "brain-runtime",
     "windows",
     "linux",
 ]

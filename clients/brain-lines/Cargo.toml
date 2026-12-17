@@ -1,0 +1,9 @@
+[package]
+name = "canopy-brain-lines"
+version = "2.0.0"
+edition = "2021"
+license = "MIT"
+description = "Canopy action-line DSL parser, validator, and serializer for compact LLM-to-desktop streaming commands"
+
+[dependencies]
+canopy-protocol = { path = "../protocol" }

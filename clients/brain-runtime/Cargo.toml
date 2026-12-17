@@ -1,0 +1,11 @@
+[package]
+name = "canopy-brain-runtime"
+version = "2.0.0"
+edition = "2021"
+license = "MIT"
+description = "Native Rust Canopy Brain runtime: multi-model failover router, BudgetGuard ledger, 6-clock telemetry, and gated session engine"
+
+[dependencies]
+canopy-protocol = { path = "../protocol" }
+canopy-brain-gate = { path = "../brain-gate" }
+canopy-brain-lines = { path = "../brain-lines" }
