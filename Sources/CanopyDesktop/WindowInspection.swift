@@ -11,7 +11,7 @@ public enum WindowInspection {
             switch self {
             case .inactive: "Open the requested app before inspecting its window."
             case .unavailable: "No visible window geometry could be verified for this app."
-            case .changed: "The active app or its window changed during inspection."
+            case .changed: "The active app, window, or display layout changed. Inspect again."
             }
         }
     }
@@ -26,7 +26,7 @@ public enum WindowInspection {
         public let pid: pid_t
         public let bounds: CGRect
         public let focused: Bool
-        fileprivate let windowID: CGWindowID?
+        fileprivate let freshness: NativeObservationFreshness
 
         public var description: String {
             WindowInspection.summary(app, bounds: bounds, focused: focused)
@@ -35,14 +35,7 @@ public enum WindowInspection {
 
     @MainActor
     public static func inspect(_ app: MacApp) async throws -> String {
-        if !AXIsProcessTrusted() { return try await target(app).description }
-        let workspace = NSWorkspace.shared
-        guard let process = workspace.frontmostApplication,
-              process.bundleIdentifier == app.bundle, !process.isTerminated else { throw Failure.inactive }
-        let bounds = try await sampleFocused(pid: process.processIdentifier)
-        try Task.checkCancellation()
-        guard workspace.frontmostApplication == process, !process.isTerminated else { throw Failure.changed }
-        return summary(app, bounds: bounds, focused: true)
+        try await target(app).description
     }
 
     @MainActor
@@ -54,23 +47,47 @@ public enum WindowInspection {
             throw Failure.inactive
         }
         let pid = process.processIdentifier
-        guard pid > 0 else { throw Failure.unavailable }
+        guard pid > 0, let displays = NativeObservationFreshness.currentDisplays() else {
+            throw Failure.unavailable
+        }
         let focused = AXIsProcessTrusted()
         let visible = try await sampleVisible(pid: pid)
         let bounds = if focused { try await sampleFocused(pid: pid) } else { visible.bounds }
         try Task.checkCancellation()
         guard !process.isTerminated, workspace.frontmostApplication == process,
-              process.bundleIdentifier == app.bundle,
-              try visibleWindow(pid: pid) == visible else { throw Failure.changed }
-        return Target(app: app, pid: pid, bounds: bounds, focused: focused, windowID: visible.number)
+              !focused || NativeObservationFreshness.sameWindowGeometry(bounds, visible.bounds),
+              let initial = stamp(process: process, window: visible, focused: focused, displays: displays),
+              initial.matches(currentStamp(app: app, pid: pid)) else { throw Failure.changed }
+        return Target(app: app, pid: pid, bounds: bounds, focused: focused, freshness: initial)
     }
 
     @MainActor
-    public static func remainsVisible(_ target: Target) -> Bool {
-        let process = NSWorkspace.shared.frontmostApplication
-        guard process?.processIdentifier == target.pid, process?.bundleIdentifier == target.app.bundle,
-              let window = try? visibleWindow(pid: target.pid) else { return false }
-        return window.number == target.windowID && window.bounds == target.bounds
+    public static func remainsVisible(_ target: Target) async -> Bool {
+        guard !Task.isCancelled,
+              target.freshness.matches(currentStamp(app: target.app, pid: target.pid)) else { return false }
+        if target.focused {
+            guard let bounds = try? await sampleFocused(pid: target.pid),
+                  bounds == target.bounds else { return false }
+        }
+        return !Task.isCancelled && target.freshness.matches(currentStamp(app: target.app, pid: target.pid))
+    }
+
+    @MainActor
+    private static func currentStamp(app: MacApp, pid: pid_t) -> NativeObservationFreshness? {
+        guard let process = NSWorkspace.shared.frontmostApplication, !process.isTerminated,
+              process.bundleIdentifier == app.bundle, process.processIdentifier == pid,
+              let window = try? visibleWindow(pid: pid),
+              let displays = NativeObservationFreshness.currentDisplays(),
+              NSWorkspace.shared.frontmostApplication == process else { return nil }
+        return stamp(process: process, window: window, focused: AXIsProcessTrusted(), displays: displays)
+    }
+
+    private static func stamp(process: NSRunningApplication, window: VisibleWindow, focused: Bool,
+                              displays: [NativeObservationFreshness.Display]) -> NativeObservationFreshness? {
+        guard let bundle = process.bundleIdentifier else { return nil }
+        return NativeObservationFreshness(
+            process: .init(pid: process.processIdentifier, bundle: bundle, launchDate: process.launchDate),
+            windowID: window.number, bounds: window.bounds, focusVerified: focused, displays: displays)
     }
 
     private static func sampleFocused(pid: pid_t) async throws -> CGRect {

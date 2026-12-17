@@ -44,7 +44,7 @@ extension Workspace {
             do {
                 let target = try await WindowInspection.target(app)
                 try Task.checkCancellation()
-                guard WindowInspection.remainsVisible(target) else { throw WindowInspection.Failure.changed }
+                guard await WindowInspection.remainsVisible(target) else { throw WindowInspection.Failure.changed }
                 desktopStatus = target.description
                 progress = "Guide · " + app.rawValue
                 cursor.show(axFrame: target.bounds, label: "Guide · " + app.rawValue)
@@ -59,7 +59,7 @@ extension Workspace {
                 let deadline = ContinuousClock.now.advanced(by: .seconds(6))
                 while cursor.isVisible && ContinuousClock.now < deadline {
                     try await Task.sleep(for: .milliseconds(90))
-                    guard WindowInspection.remainsVisible(target) else { throw WindowInspection.Failure.changed }
+                    guard await WindowInspection.remainsVisible(target) else { throw WindowInspection.Failure.changed }
                 }
                 outcome = "Guided"
             } catch {
