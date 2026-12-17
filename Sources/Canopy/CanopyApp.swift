@@ -10,6 +10,16 @@ import CanopyDesktop
 struct CanopyApp: App {
     @StateObject private var model = Workspace()
 
+    init() {
+        if CommandLine.arguments.contains("--permissions") {
+            let permissions = PermissionDiagnostics.current()
+            for capability in PermissionDiagnostics.Capability.allCases {
+                print(capability.rawValue + ": " + permissions[capability].rawValue)
+            }
+            exit(0)
+        }
+    }
+
     var body: some Scene {
         Window("Canopy", id: "main") {
             WorkspaceView(model: model)

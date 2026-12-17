@@ -171,3 +171,7 @@ The Field Notes adapter supports three fixture notes. Foreground Assist requests
 The Field Notes coordinator records action UUIDs, creation times and outcome codes in `~/Library/Application Support/Canopy/actions.sqlite`. Unresolved writes are counted on launch and never replayed. No transcript, note contents or screenshots are stored in the journal. Quit Canopy before deleting its local data.
 
 See [implementation notes](docs/architecture.md) for boundaries and remaining qualification work.
+
+For read-only Accessibility, Screen Recording and Microphone status, use Preview
+or run the bundled executable with `--permissions`. See the
+[signed-upgrade check](docs/permission-preflight.md) for the optional signing identity.

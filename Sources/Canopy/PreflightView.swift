@@ -5,8 +5,10 @@ import SwiftUI
 @MainActor
 final class PreflightReview: ObservableObject {
     @Published var findings: [PreflightFinding] = []
+    @Published private(set) var permissions: PermissionDiagnostics?
 
     func refresh(_ steps: [Intent]) {
+        permissions = PermissionDiagnostics.current()
         findings = Preflight.check(steps)
     }
 }
@@ -38,6 +40,17 @@ struct PreflightView: View {
                 .foregroundStyle(.secondary)
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
+                    if let permissions = review.permissions {
+                        GroupBox("Permissions for this build") {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(PermissionDiagnostics.Capability.allCases) { capability in
+                                    LabeledContent(capability.rawValue, value: permissions[capability].rawValue)
+                                }
+                                Text("Preview does not request access. A missing grant only matters for a step that needs it.")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }.frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
                     ForEach(Array(steps.enumerated()), id: \.offset) { index, intent in
                         let items = review.findings.filter { $0.index == index + 1 }
                         VStack(alignment: .leading, spacing: 6) {
