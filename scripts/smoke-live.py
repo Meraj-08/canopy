@@ -4,6 +4,7 @@
 Run with Python 3.11+ and the brain's runtime dependencies on a Mac.
 Default mode opens an isolated TextEdit document and checks AX readback.
 --protocol-only deliberately withholds execution evidence without opening apps.
+--local-loop checks a single bilingual request across Calculator and TextEdit.
 --loop verifies a scripted planner over four real desktop actions in one task.
 --launch-only checks Calculator and TextEdit foreground identity in Drive mode.
 --voice-only en|hi synthesizes speech locally and verifies Calculator activation.
@@ -85,6 +86,7 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--protocol-only", dest="scenario", action="store_const", const="protocol")
     mode.add_argument("--launch-only", dest="scenario", action="store_const", const="launch")
+    mode.add_argument("--local-loop", dest="scenario", action="store_const", const="local")
     mode.add_argument("--loop", dest="scenario", action="store_const", const="loop")
     mode.add_argument("--voice-only", choices=("en", "hi"))
     mode.add_argument("--delivery-only", action="store_true")

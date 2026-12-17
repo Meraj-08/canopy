@@ -63,7 +63,7 @@ def directed_command(text: str) -> str | None:
     # Avoid treating "type two ..." or an incidental "undo" in conversation
     # as an instruction to mutate a document in the frontmost app.
     shortcut = match_instant_command(command)
-    if shortcut and shortcut.intent not in {"type", "undo"}:
+    if shortcut and shortcut.intent not in {"type", "undo", "open_sequence"}:
         return command
     return None
 

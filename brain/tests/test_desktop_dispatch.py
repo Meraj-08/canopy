@@ -107,3 +107,19 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
         action = await self.request("Open TextEdit left and Safari right")
         await self.send("action.result", cmd_id=action["cmd_id"], ok=False, message="Application changed")
         self.assertEqual((await self.receive("task.updated")).data["task"]["status"], "failed")
+
+    async def test_bilingual_launch_sequence_requires_fresh_target(self):
+        action = await self.request("open Calculator फिर टेक्स्ट एडिट खोलो")
+        self.assertEqual(action["args"]["target"], "Calculator")
+        await self.verified(action)
+        task = (await self.receive("task.updated")).data["task"]
+        self.assertEqual(task["status"], "stale")
+        self.assertEqual(task["commands_dispatched"], 1)
+
+    async def test_typing_is_literal_and_never_a_command_chain(self):
+        text = "hello then open Calculator फिर नोट्स खोलो"
+        action = await self.request("type " + text)
+        self.assertEqual(action["args"]["text"], text)
+        await self.verified(action)
+        task = (await self.receive("task.updated")).data["task"]
+        self.assertEqual(task["commands_verified"], 1)

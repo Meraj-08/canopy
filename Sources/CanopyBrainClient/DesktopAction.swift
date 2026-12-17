@@ -12,9 +12,32 @@ public struct DesktopAction: Decodable, Sendable, Equatable {
     public let args: Arguments
     public let element: Int?
     public let permit: DispatchPermitToken?
+    public let actionProof: String?
+
+    // Match PermitIssuer.action_proof. Byte lengths distinguish nil, empty,
+    // embedded separators and multi-byte Hindi text without JSON normalization.
+    func signedContent(signature: String) -> Data {
+        var data = Data("canopy action\n".utf8)
+        var values: [String?] = [signature, kind, element.map(String.init), args.text,
+                                args.value, args.keys, args.target, args.app, args.position,
+                                args.button, args.expect]
+        for number in [args.x, args.y, args.dx, args.dy, args.count, args.ms] {
+            values.append(number.map(String.init))
+        }
+        for value in values {
+            if let value {
+                data.append(contentsOf: "\(value.utf8.count):".utf8)
+                data.append(contentsOf: value.utf8)
+            } else {
+                data.append(contentsOf: "-:".utf8)
+            }
+        }
+        return data
+    }
 
     enum CodingKeys: String, CodingKey {
         case id = "cmd_id"
+        case actionProof = "action_proof"
         case kind, args, element, permit
     }
 }
@@ -49,7 +72,9 @@ extension LocalPermitGuard {
         let payload = [permit.permitID, sessionID, action.id, bundleID, String(permit.frameSeq), expiry].joined(separator: "|")
         let key = SymmetricKey(data: Data(ownerToken.utf8))
         let expected = HMAC<SHA256>.authenticationCode(for: Data(payload.utf8), using: key)
-        guard expected.map({ String(format: "%02x", $0) }).joined() == permit.signature,
+        let proof = HMAC<SHA256>.authenticationCode(for: action.signedContent(signature: permit.signature), using: key)
+        guard proof.map({ String(format: "%02x", $0) }).joined() == action.actionProof,
+              expected.map({ String(format: "%02x", $0) }).joined() == permit.signature,
               case .success = verifyAndConsume(permit, expectedTarget: bundleID, now: now)
         else { return false }
         return true

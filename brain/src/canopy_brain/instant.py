@@ -26,6 +26,8 @@ APP_ALIASES: dict[str, str] = {
     "calc": "Calculator",
     "कैलकुलेटर": "Calculator",
     "textedit": "TextEdit",
+    "टेक्स्ट एडिट": "TextEdit",
+    "टेक्स्टएडिट": "TextEdit",
     "text edit": "TextEdit",
     "safari": "Safari",
     "सफारी": "Safari",
@@ -91,6 +93,18 @@ def match_instant_command(text: str, last_app: str | None = None) -> InstantMatc
     # Quote the entire payload, including embedded quotes and command-looking text.
     if m := re.fullmatch(r"(?:type|लिखो|likho)\s+(.+)", raw, re.IGNORECASE):
         return InstantMatch("type", lang, parse_commands("type " + shlex.quote(m[1])), "Text entered.")
+
+    # Only compose explicit, independently recognized app launches. Never
+    # interpret a separator in dictated text as the start of another action.
+    parts = re.split(r"\s+(?:then|फिर|phir)\s+", raw, flags=re.IGNORECASE)
+    if 1 < len(parts) <= 4:
+        chain = []
+        for part in parts:
+            match = match_instant_command(part)
+            if not match or match.intent != "open_app":
+                return None
+            chain.append(match.commands[0])
+        return InstantMatch("open_sequence", lang, chain, f"Verified {len(chain)} app launches.")
 
     # Clear drawings
     if low in {"clear", "clear drawings", "clear screen", "ड्राइंग हटाओ", "साफ करो"}:

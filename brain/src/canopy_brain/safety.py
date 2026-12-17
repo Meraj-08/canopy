@@ -374,6 +374,21 @@ class PermitIssuer:
             signature=sig,
         )
 
+    def action_proof(self, command: dict[str, Any], permit: DispatchPermit) -> str:
+        """Bind the permit to every executable argument, independent of JSON ordering."""
+        fields = ("text", "value", "keys", "target", "app", "position", "button", "expect",
+                  "x", "y", "dx", "dy", "count", "ms")
+        values = [permit.signature, command["kind"], command.get("element")]
+        values.extend(command["args"].get(field) for field in fields)
+        payload = bytearray(b"canopy action\n")
+        for value in values:
+            if value is None:
+                payload.extend(b"-:")
+            else:
+                raw = str(value).encode()
+                payload.extend(str(len(raw)).encode() + b":" + raw)
+        return hmac.digest(self._secret, payload, "sha256").hex()
+
     def revoke_session(self, session_id: str) -> None:
         """Instantly invalidates all outstanding permits for a session (e.g. Esc x2 kill-switch)."""
         self._revoked_sessions.add(session_id)

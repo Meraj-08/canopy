@@ -224,6 +224,7 @@ class BrainSession:
         permit = self.permits.issue(session_id=self.session_id, cmd_id=cmd_id,
                                     target_app=target, frame_seq=self.latest_frame_seq)
         start = time.perf_counter()
+        command["action_proof"] = self.permits.action_proof(command, permit)
         result = await self.desktop.execute(command, permit.to_dict())
         elapsed = (time.perf_counter() - start) * 1000
         self.telemetry.record(ClockSample(
