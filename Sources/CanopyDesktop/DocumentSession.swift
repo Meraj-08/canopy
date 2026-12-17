@@ -3,13 +3,14 @@ import ApplicationServices
 import Darwin
 
 enum DraftError: LocalizedError {
-    case invalid, repeated, changed, storage, delivery
+    case invalid, repeated, changed, storage, delivery, editorContentChanged
 
     var errorDescription: String? {
         switch self {
         case .invalid: "Enter a nonempty plain-text draft of at most 64 KiB."
         case .repeated: "This draft session has already advanced. Inspect the existing draft."
         case .changed: "The original draft changed or is missing. No further action taken."
+        case .editorContentChanged: "TextEdit does not show the exact saved draft. Inspect the document before continuing."
         case .storage: "Cannot create a private file in Canopy’s Drafts folder."
         case .delivery: "The draft was saved, but TextEdit did not confirm delivery."
         }
@@ -44,6 +45,7 @@ public final class DocumentSession {
     private var attempted = false
     private var editor: NSRunningApplication?
     private var requireWindow = false
+    private var readbackMismatch = false
     public var filename: String? { draft?.url.lastPathComponent }
     public private(set) var evidence = "No draft prepared."
 
@@ -128,6 +130,7 @@ public final class DocumentSession {
     public func verified() async throws -> Bool {
         try Task.checkCancellation()
         guard let draft else { return false }
+        guard !readbackMismatch else { throw DraftError.editorContentChanged }
         guard draft.matches() else {
             evidence = "Original draft unavailable or changed."
             throw DraftError.changed
@@ -140,18 +143,24 @@ public final class DocumentSession {
             requireWindow = true
             let pid = editor.processIdentifier
             let expected = draft.url
-            let focused = await Task.detached {
-                Self.focusedDocument(pid: pid, matches: expected)
-            }.value
+            let bytes = draft.bytes
+            let read = Task.detached {
+                DraftEditorReadback.read(pid: pid, document: expected, bytes: bytes)
+            }
+            let inspection = await withTaskCancellationHandler(operation: { await read.value }, onCancel: { read.cancel() })
             try Task.checkCancellation()
-            guard focused, !editor.isTerminated, NSWorkspace.shared.frontmostApplication == editor,
-                  draft.matches() else {
+            guard !editor.isTerminated, NSWorkspace.shared.frontmostApplication == editor else {
                 evidence = "Could not verify the focused TextEdit draft."
                 return false
             }
-            evidence = "Verified disk contents and focused TextEdit document · \(draft.url.lastPathComponent)"
+            guard draft.matches() else {
+                evidence = "Original draft unavailable or changed."
+                throw DraftError.changed
+            }
+            guard try acceptReadback(inspection) else { return false }
+            evidence = "Verified exact draft contents on disk and in TextEdit · \(draft.url.lastPathComponent)"
         } else {
-            evidence = "Verified disk contents, URL delivery and TextEdit foreground · \(draft.url.lastPathComponent). Document focus unconfirmed without Accessibility."
+            evidence = "Verified disk contents, URL delivery and TextEdit foreground · \(draft.url.lastPathComponent). Editor focus and contents unconfirmed without Accessibility."
         }
         return true
     }
@@ -163,16 +172,19 @@ public final class DocumentSession {
         return String(decoding: draft.bytes, as: UTF8.self)
     }
 
-    nonisolated private static func focusedDocument(pid: pid_t, matches expected: URL) -> Bool {
-        guard AXIsProcessTrusted() else { return false }
-        let application = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(application, 0.35)
-        var focused: CFTypeRef?
-        var document: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(application, kAXFocusedWindowAttribute as CFString, &focused) == .success,
-              let focused, CFGetTypeID(focused) == AXUIElementGetTypeID(),
-              AXUIElementCopyAttributeValue(focused as! AXUIElement, kAXDocumentAttribute as CFString, &document) == .success,
-              let value = document as? String, let actual = URL(string: value), actual.isFileURL else { return false }
-        return actual.resolvingSymlinksInPath().path == expected.resolvingSymlinksInPath().path
+    /// A definite mismatch is terminal; app delivery is not permission to
+    /// retry a write or to export text from a now-different editor buffer.
+    func acceptReadback(_ result: DraftEditorReadback) throws -> Bool {
+        guard !readbackMismatch else { throw DraftError.editorContentChanged }
+        switch result {
+        case .matches: return true
+        case .unavailable:
+            evidence = "Could not verify the focused TextEdit draft."
+            return false
+        case .mismatch:
+            readbackMismatch = true
+            evidence = "TextEdit does not show the exact saved draft."
+            throw DraftError.editorContentChanged
+        }
     }
 }
