@@ -1,35 +1,31 @@
 # Canopy v2.0
 
-**The open-source, safety-verified, multilingual voice & screen agent for macOS (with a model-agnostic Python Brain + MCP server).**
+Canopy is a macOS desktop agent with a Swift client, a Python decision service and an MCP interface. It supports local English and Hindi text shortcuts, optional speech recognition and a bounded execution loop.
 
-Canopy combines a **native Swift 6 macOS client** (Accessibility-first Background mode, visual teaching overlay, double-Esc kill-switch, offline Hindi + English speech, single-use dispatch permits, window undo stack) with **`canopy-brain`** — a streaming, multi-model Python brain that works with **OpenAI, Anthropic, Google Gemini, OpenRouter, Ollama, LM Studio, vLLM, or offline `fake:demo`** with hard USD spend caps and live PII redaction.
+[Live execution and test results](docs/live-execution.md) · [Freefall engineering review](docs/freefall.md) · [Skydive benchmark plan](docs/benchmark.md)
 
-## Why Canopy v2.0 Beats OpenAI Skydive & Freefall
+## Current status
 
-| Capability | Canopy v2.0 | Freefall | OpenAI Skydive |
-| --- | --- | --- | --- |
-| **Open Source & Price** | MIT · Free (BYO key or 100% local) | MIT · Free | Closed · ChatGPT Pro ($100–$500/mo) |
-| **Models & Auto-Failover** | Any model + circuit-breaker fallback chain | Any single model | OpenAI only |
-| **Live Spend Cap (`BudgetGuard`)** | Hard per-session USD & token caps | No | Quota burn only |
-| **0ms Multilingual Instant Path** | English, Hindi (Devanagari) & Hinglish (<0.5ms) | English shortcuts | Cloud roundtrip |
-| **Cryptographic Single-Use Permits** | HMAC-SHA256 permits + instant Esc×2 revocation | No | No |
-| **Privacy & PII Redaction Shield** | Scrubs API keys, Luhn cards, OTPs, PAN/SSN + live audit | Password field mask | Cloud-side |
-| **Self-Healing Routines** | `{{input}}` routines + fuzzy AX binding + planner handoff | Exact AX binding + handoff | No |
-| **Window Undo Stack** | Instant reversible `undo` for window placement | No | No |
-| **Screen Annotations & Guide Mode** | `box`, `circle`, `arrow`, `step`, `card`, `answer` + secure-field block | Yes (macOS) | Yes |
-| **Telemetry & MCP Server** | 7-clock telemetry (incl. `verification_ms`) + 10 MCP tools | 6-clock + MCP | Closed |
+The local Mac client can open and verify named applications, issue signed Accessibility actions and report missing evidence. A general planner can choose a fresh action after each verified result. The default demo provider cannot mutate the desktop through model-generated plans.
 
-## Quick Start (60 Seconds)
+The bilingual launch workflow and synthesized English speech were tested against native apps. Hindi speech recognition, live Accessibility editing, and a matched Freefall comparison remain open. Review the [test matrix](docs/live-execution.md#development-mac-evidence--17-december-2026) before using the live modes.
+
+## Quick Start
 
 ```sh
-# 1. Run the zero-key offline demo + 7-clock telemetry table
+# From the repository root with Python 3.11 or newer
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install httpx websockets
+
+# 1. Run the offline demo
 make demo
 
 # 2. Run all Canopy Brain unit & WebSocket integration tests
 make test-brain
 
 # 3. Build & test the native Swift 6 macOS app (macOS 14+, Swift 6)
-make app
+./scripts/bundle.sh
 make test-swift
 open dist/Canopy.app
 ```
