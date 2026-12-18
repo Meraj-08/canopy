@@ -190,7 +190,9 @@ class TestTaskLifecycle(VoiceSessionFixture):
         self.assertEqual((await self.read("error")).data["code"], "inactive")
         self.assertIsNone(self.session.active_app)
         self.submit("task.dismiss")
-        self.assertEqual((await self.read("task.updated")).data["task"]["status"], "stopped")
+        self.submit("input.text.append", text="scroll down")
+        # Dismissal after the interrupted outcome must not replay it.
+        self.assertEqual((await self.read("error")).data["code"], "inactive")
 
     async def test_stop_during_voice_dispatch_terminates_and_rejects_late_observation(self):
         cmd = await self.begin_speech()

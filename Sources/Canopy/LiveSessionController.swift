@@ -36,6 +36,7 @@ final class LiveSessionController: ObservableObject {
     private var connectionAttempt: Task<Void, Error>?
     private var generation = 0
     private var taskStarted = false
+    private var settlementTimeout: Task<Void, Never>?
     @Published private var interruption = ActionInterruption()
     var permitsLocalWorkflow: Bool {
         interruption.permitsLocalWorkflow(agentRunning: isRunning, liveEnabled: liveEnabled)
@@ -53,11 +54,12 @@ final class LiveSessionController: ObservableObject {
     func sendCommand(_ text: String, mode: BrainExecutionMode) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isRunning else { return }
-        selectMode(mode)
         guard !interruption.draining else {
             statusLine = "Waiting for the interrupted desktop action to return. Check the app."
             return
         }
+        guard interruption.permitsRequest else { return }
+        selectMode(mode)
         if interruption.needsObservation && mode != .drive && mode != .background {
             statusLine = interruptedMessage
             return
@@ -74,7 +76,7 @@ final class LiveSessionController: ObservableObject {
                 overlayController.show()
                 overlayController.update(annotations: annotationStore.items, companion: companion)
 
-                guard !taskStarted else { return }
+                guard !taskStarted, interruption.permitsRequest else { return }
                 if interruption.needsObservation {
                     guard let target = interruption.recoveryTarget,
                           let observation = executor?.observeForRecovery(target, mode: mode) else {
@@ -95,7 +97,8 @@ final class LiveSessionController: ObservableObject {
                     return
                 }
                 try await observeTarget(on: conn, refresh: liveEnabled && activeMode == .background)
-                guard requestedGeneration == generation, connection === conn, !taskStarted else { return }
+                guard requestedGeneration == generation, connection === conn, !taskStarted,
+                      interruption.permitsRequest else { return }
                 statusLine = "Sent (\(mode.rawValue))"
                 try await conn.sendTextRequest(trimmed)
             } catch {
@@ -103,7 +106,7 @@ final class LiveSessionController: ObservableObject {
                 statusLine = "Brain error: \(error.localizedDescription)"
                 companion.transition(to: .stopped, text: statusLine)
                 overlayController.update(annotations: annotationStore.items, companion: companion)
-                isRunning = taskStarted
+                isRunning = taskStarted || !interruption.permitsRequest
             }
         }
     }
@@ -122,7 +125,7 @@ final class LiveSessionController: ObservableObject {
             emergencyStop(reason: "Live voice and screen stopped")
             return
         }
-        guard !isRunning else { return }
+        guard !isRunning, interruption.permitsRequest else { return }
         guard !interruption.needsObservation else { statusLine = interruptedMessage; return }
         liveEnabled = true
         let current = generation
@@ -143,7 +146,7 @@ final class LiveSessionController: ObservableObject {
     }
 
     func requestUndo() {
-        guard !isRunning, !interruption.needsObservation, let conn = connection else { return }
+        guard !isRunning, interruption.permitsUndo, let conn = connection else { return }
         isRunning = true
         statusLine = "Undo requested"
         Task { @MainActor in
@@ -156,6 +159,8 @@ final class LiveSessionController: ObservableObject {
     }
 
     func emergencyStop(reason: String = "Stopped (Esc×2)") {
+        settlementTimeout?.cancel()
+        settlementTimeout = nil
         interruption.stop()
         let reason = interruption.needsObservation ? interruptedMessage : reason
         generation += 1
@@ -184,10 +189,9 @@ final class LiveSessionController: ObservableObject {
 
         let activeConn = connection
         connection = nil
-        Task {
-            await capturer.stop()
-            await activeConn?.stopAndDisconnect()
-        }
+        // A stalled capture shutdown must not delay retirement of socket sends.
+        Task { await activeConn?.stopAndDisconnect() }
+        Task { await capturer.stop() }
     }
 
     func shutdownOnQuit() {
@@ -387,7 +391,7 @@ final class LiveSessionController: ObservableObject {
         case .voiceObservation(let requestID):
             guard let conn = connection, liveEnabled, isLiveStreaming, !taskStarted else { return }
             do {
-                guard !isRunning else {
+                guard !isRunning, interruption.acceptLifecycle(event) else {
                     try await conn.replyToVoiceQuery(requestID, observation: nil)
                     return
                 }
@@ -407,7 +411,11 @@ final class LiveSessionController: ObservableObject {
             reviewPanel.dismiss()
             await executeServerAction(action)
 
-        case .taskStarted(let mode, let target):
+        case .taskStarted(let mode, let target, _):
+            guard interruption.acceptLifecycle(event) else {
+                emergencyStop(reason: "Uncorrelated task start")
+                return
+            }
             guard !taskStarted, mode == activeMode, mode != .background || (target != nil && target == observedBundle) else {
                 emergencyStop(reason: "Execution mode or background target changed")
                 return
@@ -421,18 +429,29 @@ final class LiveSessionController: ObservableObject {
             interruption.stop(serverReportedChange: true)
             emergencyStop(reason: interruptedMessage)
 
-        case .taskUpdated(let status, let summary):
-            interruption.receivedTaskOutcome()
+        case .taskUpdated(let status, let summary, let turn):
+            guard let turn, interruption.acceptLifecycle(event) else { return }
+            let current = generation
+            settlementTimeout = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: .seconds(7)) } catch { return }
+                guard let self, self.generation == current, self.interruption.settlingTurn == turn else { return }
+                self.emergencyStop(reason: "Task confirmation lost")
+            }
             taskStarted = false
             reviewPanel.dismiss()
             executor?.clearReview()
             statusLine = summary.isEmpty ? status : summary
+            isRunning = true
+
+        case .taskSettled:
+            guard interruption.acceptLifecycle(event) else { return }
+            settlementTimeout?.cancel()
+            settlementTimeout = nil
             isRunning = false
             companion.transition(to: isLiveStreaming ? .listening : .idle, text: statusLine)
             overlayController.update(annotations: annotationStore.items, companion: companion)
 
         case .budgetUpdate(let report):
-            interruption.confirmTaskOutcome()
             spentUSD = report.spentUSD
             maxUSD = report.maxUSD
             if report.remainingUSD <= 0 {
@@ -467,7 +486,7 @@ final class LiveSessionController: ObservableObject {
         case .error(let msg):
             statusLine = "Error: \(msg)"
             // A rejected second command or bad packet does not finish the worker.
-            isRunning = taskStarted
+            isRunning = taskStarted || !interruption.permitsRequest
 
         case .disconnected:
             emergencyStop(reason: "Disconnected from Canopy Brain")

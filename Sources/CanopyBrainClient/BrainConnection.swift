@@ -17,8 +17,9 @@ public enum BrainServerEvent: Sendable, Equatable {
     case voiceObservation(requestID: String)
     case execute(DesktopAction)
     case review(EditReview)
-    case taskStarted(mode: BrainExecutionMode, target: String?)
-    case taskUpdated(status: String, summary: String)
+    case taskStarted(mode: BrainExecutionMode, target: String?, turn: String? = nil)
+    case taskUpdated(status: String, summary: String, turn: String? = nil)
+    case taskSettled(turn: String)
     case interruptedMutation(command: String)
     case budgetUpdate(BudgetReport)
     case privacyRedacted(count: Int)
@@ -88,14 +89,18 @@ public enum BrainServerEvent: Sendable, Equatable {
         case "task.started":
             guard let raw = data["mode"] as? String, let mode = BrainExecutionMode(rawValue: raw)
             else { return .error("Invalid task mode") }
-            return .taskStarted(mode: mode, target: data["target_app"] as? String)
+            return .taskStarted(mode: mode, target: data["target_app"] as? String, turn: data["turn_id"] as? String)
         case "task.updated":
             let task = (data["task"] as? [String: Any]) ?? data
             if let id = task["interrupted_cmd_id"] as? String {
                 return .interruptedMutation(command: id)
             }
             guard let status = task["status"] as? String else { return nil }
-            return .taskUpdated(status: status, summary: (task["summary"] as? String) ?? status)
+            return .taskUpdated(status: status, summary: (task["summary"] as? String) ?? status,
+                                turn: data["turn_id"] as? String)
+        case "task.settled":
+            guard let turn = data["turn_id"] as? String, !turn.isEmpty else { return nil }
+            return .taskSettled(turn: turn)
 
         case "budget.update", "budget.report":
             if let budgetData = try? JSONSerialization.data(withJSONObject: data),
@@ -170,6 +175,7 @@ public actor BrainConnection {
         refreshVoice: Bool = false
     ) async throws {
         guard !native.busy else { throw BrainProtocolError.invalidEnvelope("Native action still draining") }
+        native.retire()
         native = NativeActionSlot()
         state = .connecting
         let ws = session.webSocketTask(with: url)
@@ -187,7 +193,7 @@ public actor BrainConnection {
                 "ax.query", "ax.elements", "ax.verify", "live",
                 "draw", "routines", "permits.hmac", "undo.window",
                 "privacy.shield", "budget.guard"
-            ] + (reportTaskStarts ? ["task.started"] : []) + (refreshVoice ? ["voice.observe"] : [])
+            ] + (reportTaskStarts ? ["task.started", "task.settled"] : []) + (refreshVoice ? ["voice.observe"] : [])
         ]
         if let targetApp { payload["target_app"] = targetApp }
         if let ownerToken {
@@ -205,7 +211,8 @@ public actor BrainConnection {
                   !id.isEmpty, id != "unknown"
             else { throw BrainProtocolError.invalidEnvelope("Brain rejected session") }
             if reportTaskStarts, (object["session"] as? String != id || data["mode"] as? String != mode.rawValue ||
-                (data["capabilities"] as? [String])?.contains("task.started") != true) {
+                (data["capabilities"] as? [String])?.contains("task.started") != true ||
+                (data["capabilities"] as? [String])?.contains("task.settled") != true) {
                 throw BrainProtocolError.invalidEnvelope("Restart Canopy Brain to enable task tracking")
             }
             if let ownerToken {
@@ -314,14 +321,14 @@ public actor BrainConnection {
         guard let task else { throw BrainProtocolError.invalidEnvelope("Not connected") }
         try native.requireDelivery()
         let frame = BinaryMediaFrame(kind: .screenFrame, timestamp: timestamp, seq: seq, payload: jpeg)
-        try await task.send(.data(frame.encode()))
+        try await deliver { try await task.send(.data(frame.encode())) }
     }
 
     public func sendAudioPCM16(_ pcm: Data, seq: UInt32, timestamp: Double = Date().timeIntervalSince1970) async throws {
         guard let task else { throw BrainProtocolError.invalidEnvelope("Not connected") }
         try native.requireDelivery()
         let frame = BinaryMediaFrame(kind: .audioIn, timestamp: timestamp, seq: seq, payload: pcm)
-        try await task.send(.data(frame.encode()))
+        try await deliver { try await task.send(.data(frame.encode())) }
     }
 
     public func replyToReview(_ review: EditReview, approval: DesktopObservation?) async throws {
@@ -355,15 +362,22 @@ public actor BrainConnection {
         native.retire()
         receiveLoopTask?.cancel()
         receiveLoopTask = nil
-        try? await sendEnvelope(type: "task.dismiss", data: [:])
-        task?.cancel(with: .normalClosure, reason: nil)
-        task = nil
+        // Detach before suspending. A repeated stop cannot send another
+        // dismissal, and a late completion cannot tear down a new socket.
         state = .stopped
+        guard let closing = task else { return }
+        task = nil
+        try? await closing.send(.string(envelope(type: "task.dismiss", data: [:])))
+        closing.cancel(with: .normalClosure, reason: nil)
     }
 
     private func sendEnvelope(type: String, data: [String: Any]) async throws {
         guard let task else { throw BrainProtocolError.invalidEnvelope("Not connected") }
-        if type != "task.dismiss" { try native.requireDelivery() }
+        let text = try envelope(type: type, data: data)
+        try await deliver { try await task.send(.string(text)) }
+    }
+
+    private func envelope(type: String, data: [String: Any]) throws -> String {
         let env: [String: Any] = [
             "type": type,
             "id": UUID().uuidString.prefix(16).lowercased(),
@@ -375,6 +389,28 @@ public actor BrainConnection {
         guard let text = String(data: bytes, encoding: .utf8) else {
             throw BrainProtocolError.invalidEnvelope("UTF-8 encoding failed")
         }
-        try await task.send(.string(text))
+        return text
+    }
+
+    // Cancellation cannot recall a packet already handed to the transport.
+    // Retire its child and reject a late success even if send ignores cancellation.
+    func deliver(_ send: @escaping @Sendable () async throws -> Void) async throws {
+        try native.requireDelivery()
+        let socket = task
+        let id = UUID()
+        let child = Task {
+            try Task.checkCancellation()
+            try await send()
+            try Task.checkCancellation()
+        }
+        native.track(id, child)
+        defer { native.removeDelivery(id) }
+        try await withTaskCancellationHandler {
+            try await child.value
+        } onCancel: {
+            child.cancel()
+        }
+        guard task === socket else { throw CancellationError() }
+        try native.requireDelivery()
     }
 }

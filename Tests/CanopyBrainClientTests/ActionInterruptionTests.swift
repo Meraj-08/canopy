@@ -13,7 +13,7 @@ struct ActionInterruptionTests {
         let beforeRefresh = fence.begin(session: "new", command: "0001")
         #expect(beforeRefresh == nil)
         fence.returned(old)
-        fence.receivedTaskOutcome() // even a late completion cannot clear the stop
+        _ = fence.acceptLifecycle(.taskUpdated(status: "completed", summary: "", turn: "t")) // even a late completion cannot clear the stop
         #expect(!fence.draining)
         #expect(fence.needsObservation)
         let blockedBeforeObservation = fence.begin(session: "new", command: "0001")
@@ -31,6 +31,7 @@ struct ActionInterruptionTests {
 
     @Test func stopBetweenResultAndReceiptIsUncertain() throws {
         var fence = ActionInterruption()
+        _ = fence.acceptLifecycle(.taskStarted(mode: .drive, target: nil, turn: "t"))
         let pending = fence.begin(session: "s", command: "review-1")
         let ticket = try #require(pending)
         fence.returned(ticket)
@@ -43,10 +44,11 @@ struct ActionInterruptionTests {
 
     @Test func disconnectAfterDeliveredOutcomeStillRequiresRecovery() throws {
         var fence = ActionInterruption()
+        _ = fence.acceptLifecycle(.taskStarted(mode: .drive, target: nil, turn: "t"))
         let pending = fence.begin(session: "s", command: "0001")
         let ticket = try #require(pending)
         fence.returned(ticket)
-        fence.receivedTaskOutcome()
+        _ = fence.acceptLifecycle(.taskUpdated(status: "completed", summary: "", turn: "t"))
         fence.stop()
         #expect(fence.needsObservation)
     }
@@ -55,11 +57,12 @@ struct ActionInterruptionTests {
         var fence = ActionInterruption()
         fence.stop()
         #expect(!fence.needsObservation)
+        _ = fence.acceptLifecycle(.taskStarted(mode: .drive, target: nil, turn: "t"))
         let pending = fence.begin(session: "s", command: "1")
         let ticket = try #require(pending)
         fence.returned(ticket)
-        fence.receivedTaskOutcome()
-        fence.confirmTaskOutcome()
+        _ = fence.acceptLifecycle(.taskUpdated(status: "completed", summary: "", turn: "t"))
+        _ = fence.acceptLifecycle(.taskSettled(turn: "t"))
         fence.stop()
         #expect(!fence.needsObservation)
     }

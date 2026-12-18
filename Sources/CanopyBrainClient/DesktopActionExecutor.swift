@@ -32,9 +32,21 @@ public struct DesktopObservation: Sendable {
         return (value as? NSNumber)?.boolValue != false
     }
 
-    func accepts(_ observation: DesktopObservation, pid: pid_t, window: AXUIElement?) -> Bool {
-        guard observation.bundleID == bundleID, pid > 0, self.pid == nil || self.pid == pid,
+    func matches(bundle: String, pid: pid_t, window: AXUIElement?) -> Bool {
+        guard bundle == bundleID, pid > 0, self.pid == nil || self.pid == pid,
               let window, self.window == nil || self.window == window else { return false }
+        return true
+    }
+
+    func inspect(bundle: String, pid: pid_t, window: AXUIElement, mode: BrainExecutionMode,
+                 active: Bool, controls: () -> DesktopObservation?) -> DesktopObservation? {
+        guard matches(bundle: bundle, pid: pid, window: window),
+              mode == .background || (mode == .drive && active) else { return nil }
+        return controls()
+    }
+
+    func accepts(_ observation: DesktopObservation, pid: pid_t, window: AXUIElement?) -> Bool {
+        guard matches(bundle: observation.bundleID, pid: pid, window: window) else { return false }
         return observation.elements.contains { control in
             control.enabled && !control.secure && !control.role.isEmpty &&
                 control.frame.count == 4 && control.frame.allSatisfy(\.isFinite) &&
@@ -82,7 +94,7 @@ public final class DesktopActionExecutor {
     }
 
     public func observeForRecovery(_ target: RecoveryTarget, mode: BrainExecutionMode) -> DesktopObservation? {
-        guard let observation = observe(bundleID: target.bundleID, forRecovery: true), let app, !app.isTerminated,
+        guard let observation = observe(bundleID: target.bundleID, recovery: target, mode: mode), let app, !app.isTerminated,
               mode == .background || (mode == .drive && app.isActive),
               let window, target.accepts(observation, pid: app.processIdentifier, window: window),
               window.string(kAXRoleAttribute) == kAXWindowRole,
@@ -101,10 +113,10 @@ public final class DesktopActionExecutor {
     }
 
     public func observe(bundleID: String? = nil) -> DesktopObservation? {
-        observe(bundleID: bundleID, forRecovery: false)
+        observe(bundleID: bundleID, recovery: nil, mode: nil)
     }
 
-    private func observe(bundleID: String?, forRecovery: Bool) -> DesktopObservation? {
+    private func observe(bundleID: String?, recovery: RecoveryTarget?, mode: BrainExecutionMode?) -> DesktopObservation? {
         let previousHandles = handles
         let previousSnapshots = snapshots
         handles.removeAll()
@@ -125,6 +137,10 @@ public final class DesktopActionExecutor {
         guard let target, let bundle = target.bundleIdentifier,
               CapturePrivacyFilter().allowsWindow(bundleID: bundle),
               requiredPID == nil || target.processIdentifier == requiredPID else { return nil }
+        if let recovery {
+            guard recovery.bundleID == bundle,
+                  recovery.pid == nil || recovery.pid == target.processIdentifier else { return nil }
+        }
         let identity = DesktopObservation(bundleID: bundle, elements: [])
         app = target
         guard target.processIdentifier != ProcessInfo.processInfo.processIdentifier,
@@ -134,6 +150,22 @@ public final class DesktopActionExecutor {
         guard let win = root.element(kAXFocusedWindowAttribute) ?? root.element(kAXMainWindowAttribute) else {
             return requiredDocument == nil ? identity : nil
         }
+        let crawl = { self.crawl(bundle: bundle, root: root, win: win, forRecovery: recovery != nil,
+                                 previousHandles: previousHandles, previousSnapshots: previousSnapshots) }
+        if let recovery {
+            guard let mode, !target.isTerminated else { return nil }
+            return recovery.inspect(bundle: bundle, pid: target.processIdentifier, window: win,
+                                    mode: mode, active: target.isActive) {
+                guard win.string(kAXRoleAttribute) == kAXWindowRole,
+                      let frame = AXTreeCrawler.frameAttribute(win), RecoveryTarget.validFrame(frame) else { return nil }
+                return crawl()
+            }
+        }
+        return crawl()
+    }
+
+    private func crawl(bundle: String, root: AXUIElement, win: AXUIElement, forRecovery: Bool,
+                       previousHandles: [Int: AXUIElement], previousSnapshots: [Int: AXElementSnapshot]) -> DesktopObservation? {
         guard documentMatches(win) else { return nil }
         window = win
         focused = root.element(kAXFocusedUIElementAttribute)

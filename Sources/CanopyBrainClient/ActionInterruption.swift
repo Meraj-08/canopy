@@ -1,3 +1,5 @@
+import Foundation
+
 /// Main-actor state owned by LiveSessionController across connection generations.
 /// Cancelling a Task cannot retract an AX call or a posted input event.
 public struct ActionInterruption: Sendable {
@@ -7,12 +9,42 @@ public struct ActionInterruption: Sendable {
     }
 
     private var executing: Ticket?
-    private enum Receipt { case idle, awaitingOutcome, awaitingConfirmation }
-    private var receipt = Receipt.idle
+    private var awaitingReceipt = false
+    private var activeTurn: String?
+    public private(set) var settlingTurn: String?
+    public var permitsRequest: Bool { activeTurn == nil && !awaitingReceipt && executing == nil }
+    public var permitsUndo: Bool { permitsRequest && !needsObservation }
+
+    // Apply this filter before changing UI, review state, or local evidence.
+    // A voice query can end before task.started and owns its own outcome.
+    public mutating func acceptLifecycle(_ event: BrainServerEvent) -> Bool {
+        switch event {
+        case .voiceObservation(let turn):
+            guard permitsUndo else { return false }
+            activeTurn = turn
+        case .taskStarted(_, _, let turn):
+            guard let turn, !turn.isEmpty, !needsObservation, settlingTurn == nil,
+                  activeTurn == nil || activeTurn == turn else { return false }
+            activeTurn = turn
+        case .taskUpdated(_, _, let turn):
+            guard let turn, turn == activeTurn, executing == nil, settlingTurn == nil else { return false }
+            settlingTurn = turn
+        case .taskSettled(let turn):
+            guard turn == settlingTurn, turn == activeTurn, !needsObservation else { return false }
+            activeTurn = nil
+            settlingTurn = nil
+            awaitingReceipt = false
+            recoveryTarget = nil
+        default:
+            break
+        }
+        return true
+    }
+
     public private(set) var recoveryTarget: RecoveryTarget?
 
     public mutating func rememberTarget(_ target: RecoveryTarget?) {
-        guard !needsObservation else { return }
+        guard !needsObservation, settlingTurn == nil else { return }
         recoveryTarget = target
     }
 
@@ -22,15 +54,15 @@ public struct ActionInterruption: Sendable {
     public init() {}
 
     public func permitsLocalWorkflow(agentRunning: Bool, liveEnabled: Bool) -> Bool {
-        !agentRunning && !liveEnabled && executing == nil
+        !agentRunning && !liveEnabled && permitsRequest
     }
 
     /// Hold the local execution slot until the native await actually returns.
     public mutating func begin(session: String, command: String) -> Ticket? {
-        guard executing == nil, !needsObservation else { return nil }
+        guard executing == nil, !needsObservation, settlingTurn == nil else { return nil }
         let ticket = Ticket(session: session, command: command)
         executing = ticket
-        receipt = .awaitingOutcome
+        awaitingReceipt = true
         return ticket
     }
 
@@ -38,28 +70,17 @@ public struct ActionInterruption: Sendable {
         if executing == ticket { executing = nil }
     }
 
-    // Result delivery is not a task receipt. A local stop between them is ambiguous.
-    public mutating func receivedTaskOutcome() {
-        if receipt == .awaitingOutcome { receipt = .awaitingConfirmation }
-    }
-
-    // The server emits the ordered budget update only after task.updated
-    // returns successfully. Disconnect in the gap retains the local target.
-    public mutating func confirmTaskOutcome() {
-        guard receipt == .awaitingConfirmation, executing == nil, !needsObservation else { return }
-        receipt = .idle
-        recoveryTarget = nil
-    }
-
     public mutating func stop(serverReportedChange: Bool = false) {
-        if serverReportedChange || receipt != .idle || executing != nil { needsObservation = true }
-        receipt = .idle
+        if serverReportedChange || awaitingReceipt || executing != nil { needsObservation = true }
+        activeTurn = nil
+        settlingTurn = nil
+        awaitingReceipt = false
         if !needsObservation { recoveryTarget = nil }
     }
 
     /// Called only after sending a fresh observation of the interrupted target.
     public mutating func observedRecoveryTarget() {
-        guard executing == nil else { return }
+        guard needsObservation, permitsRequest else { return }
         needsObservation = false
         recoveryTarget = nil
     }
@@ -70,6 +91,10 @@ public struct ActionInterruption: Sendable {
 struct NativeActionSlot {
     private var current: Task<DesktopResult, Never>?
     private var retired = false
+    private var deliveries: [UUID: Task<Void, Error>] = [:]
+
+    mutating func track(_ id: UUID, _ child: Task<Void, Error>) { deliveries[id] = child }
+    mutating func removeDelivery(_ id: UUID) { deliveries[id] = nil }
 
     mutating func begin(_ operation: @escaping @MainActor @Sendable () async -> DesktopResult)
         -> Task<DesktopResult, Never>? {
@@ -94,6 +119,7 @@ struct NativeActionSlot {
     mutating func retire() {
         retired = true
         current?.cancel()
+        for child in deliveries.values { child.cancel() }
     }
 
     // The controller can still be suspended in capture after the child returns.
