@@ -371,7 +371,11 @@ class BrainSession:
         # 2. Try 0ms multilingual instant fast-path
         instant = match_instant_command(scrubbed_text, last_app=self.last_app)
         if instant is not None:
-            results = await self._execute_plan(task, instant.commands, "instant:local", instant.spoken_reply)
+            if not instant.commands:
+                task.status, task.summary = "handoff", instant.spoken_reply
+                results = []
+            else:
+                results = await self._execute_plan(task, instant.commands, "instant:local", instant.spoken_reply)
             return {
                 "task": task.to_dict(),
                 "route": "instant",

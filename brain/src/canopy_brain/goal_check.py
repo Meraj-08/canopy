@@ -211,7 +211,7 @@ def _clauses(goal: str) -> list[str]:
 
 
 def requests_document(goal: str) -> bool:
-    return any(_NEW_DOCUMENT.match(part) for part in _clauses(goal))
+    return any(_NEW_DOCUMENT.match(_review_clause(part)) for part in _clauses(goal))
 
 
 def _unsaved_editor(part: str, match: re.Match) -> bool:
@@ -224,16 +224,19 @@ def _unsaved_editor(part: str, match: re.Match) -> bool:
 def allows_textedit_creation(goal: str) -> bool:
     """Only create in the requested app. A quoted document name grants no scope."""
     scope = None
+    requested = False
     for clause in _clauses(goal):
-        part = clause.lower()
-        named = _NAMED.search(part)
+        part = _review_clause(clause)
+        target = _clause_target(part)
         if match := _NEW_DOCUMENT.match(part):
-            if not _unsaved_editor(part, match):
+            if requested or not _unsaved_editor(part, match):
                 return False
-            return (_APPS[named[0]] if named else scope) in (None, "com.apple.TextEdit")
-        if named and re.match(r"^(?:bring|open|activate|launch|switch (?:back )?to|focus) ", part):
-            scope = _APPS[named[0]]
-    return False
+            if (target or scope) not in (None, "com.apple.TextEdit"):
+                return False
+            requested = True
+        elif target:
+            scope = target
+    return requested
 
 
 _POLITE = re.compile(r"^(?:(?:can|could|would|will) you (?:please )?|please |kindly )", re.I)
@@ -247,6 +250,14 @@ def _review_clause(clause: str) -> str:
     if match := re.fullmatch(rf"(?:make|bring) ({_NAMED.pattern}) (?:active|frontmost|the active app)", part):
         return "activate " + match[1]
     return part
+
+
+def _clause_target(part: str) -> str | None:
+    # An app name inside dictated text does not select that application.
+    if dictated := _DICTATION.fullmatch(part):
+        return _APPS.get(dictated[2])
+    named = _NAMED.search(part)
+    return _APPS[named[0]] if named else None
 
 
 def _matches_parameters(index: int, part: str, row: dict) -> bool:
@@ -383,7 +394,18 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
         return (len(set(card_order)) == len(card_order) == _QUANTITIES[visual[1]]
                 and opened == card_order and all(r["action"] in ("open", "verify", "inspect") for r in receipts))
 
-    remaining = iter(receipts)
+    # Every mutation must belong to a requested clause. A subsequence
+    # alone would accept a later overwrite, slider reset or collapsed selection.
+    remaining = iter(enumerate(receipts))
+    matched = set()
+
+    def consume(actions: set[str], app: str | None) -> dict | None:
+        for ordinal, candidate in remaining:
+            if candidate["action"] in actions and (app is None or candidate["after"] == app):
+                matched.add(ordinal)
+                return candidate
+        return None
+
     scope = None
     placements = {}
     activated_windows = {}
@@ -397,8 +419,7 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
                 return False
             continue
 
-        named = _NAMED.search(part)
-        target = _APPS[named[0]] if named else None
+        target = _clause_target(part)
         if document := _NEW_DOCUMENT.match(part):
             if not _unsaved_editor(part, document):
                 return False
@@ -408,16 +429,14 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
             actions = {"new_document"}
         elif activation := _OPEN.fullmatch(part):
             scope = target
-            opened = next((r for r in remaining if r["action"] == "open" and r["after"] == target), None)
+            opened = consume({"open"}, target)
             if opened is None:
                 return False
             activated_windows[target] = opened.get("_windows", {}).get(target, [])
             if not activation["placement"]:
                 continue
             actions = {"move_window"}
-        elif dictated := _DICTATION.fullmatch(part):
-            # An unquoted app name can itself be the dictated text.
-            target = _APPS.get(dictated[2])
+        elif _DICTATION.fullmatch(part):
             actions = {"type"}
         elif _LITERAL_WRITE.fullmatch(part) or re.fullmatch(
                 rf"fill (?:the )?(?:search box|search field|field){_DESTINATION}", part):
@@ -451,8 +470,7 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
 
         if target:
             scope = target
-        row = next((r for r in remaining if r["action"] in actions and
-                    (scope is None or r["after"] == scope)), None)
+        row = consume(actions, scope)
         if row is None or not _matches_parameters(index, part, row):
             return False
         if row["action"] == "new_document":
@@ -470,6 +488,20 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
             if app in placements and placements[app][0] != facts[0]:
                 return False
             placements[app] = (facts[0], wanted, row)
+
+    # Opening an app or focusing an editor can prepare a requested effect.
+    # After a mutation, only explicit steps and read-only checks may follow.
+    preparing = True
+    for ordinal, row in enumerate(receipts):
+        action = row["action"]
+        if action in ("inspect", "verify"):
+            continue
+        if ordinal not in matched:
+            if preparing and action in ("open", "focus"):
+                continue
+            return False
+        if action != "open":
+            preparing = False
 
     if document_row:
         # Creation proves a blank unsaved editor only at that instant. The

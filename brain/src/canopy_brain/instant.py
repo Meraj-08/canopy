@@ -81,17 +81,37 @@ def _detect_lang(text: str) -> str:
     return "en"
 
 
+_QUOTES = {'"': '"', "'": "'", "“": "”", "‘": "’"}
+_AMBIGUOUS = re.compile(
+    r"""[,;।!?]|\.(?:\s|[A-Za-z])|["“”‘]|(?<!\w)['’]|['’](?!\w)"""
+    r"|(?:^|\s)(?:and|then|aur|phir|और|फिर|in|into|to|on|में|mein)(?=\s|$)", re.I)
+
+
+def _dictation(payload: str, lang: str) -> InstantMatch:
+    # Never promote a suffix of possible dictation to an executable command.
+    # An empty plan is a local handoff, including for long or multiline input.
+    end = _QUOTES.get(payload[0])
+    if end and payload.endswith(end) and end not in payload[1:-1]:
+        literal = payload[1:-1]
+    elif not end and not _AMBIGUOUS.search(payload):
+        literal = payload
+    else:
+        literal = ""
+    if not literal.strip() or len(payload) > 200 or len(payload.splitlines()) != 1:
+        return InstantMatch("type", lang, [],
+                            'Focus the intended editor and quote just the text to type. Request other actions separately.')
+    return InstantMatch("type", lang, parse_commands("type " + shlex.quote(literal)), "Text entered.")
+
+
 def match_instant_command(text: str, last_app: str | None = None) -> InstantMatch | None:
     """Attempt a 0ms local parse. Returns None if the request needs an LLM planner."""
     raw = text.strip()
+    if m := re.fullmatch(r"(?:type|लिखो|likho)\s+(.+)", raw, re.I | re.S):
+        return _dictation(m[1], _detect_lang(raw))
     if not raw or len(raw) > 200 or len(raw.splitlines()) != 1:
         return None
     low = raw.lower().strip(".!?,।")
     lang = _detect_lang(raw)
-
-    # Quote the entire payload, including embedded quotes and command-looking text.
-    if m := re.fullmatch(r"(?:type|लिखो|likho)\s+(.+)", raw, re.IGNORECASE):
-        return InstantMatch("type", lang, parse_commands("type " + shlex.quote(m[1])), "Text entered.")
 
     if low in {"select all", "select all text", "सब चुनो", "सभी चुनें", "sab chuno"}:
         return InstantMatch("press", lang, parse_commands("press cmd+a"), "Text selected.")
