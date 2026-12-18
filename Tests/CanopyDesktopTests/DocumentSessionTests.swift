@@ -69,6 +69,41 @@ struct DocumentSessionTests {
         #expect(session.filename == nil)
     }
 
+    @Test func editorReadbackComparesExactUTF8Bytes() {
+        let text = "नमस्ते 👋\r\na\u{301}\u{327} "
+        let reordered = "नमस्ते 👋\r\na\u{327}\u{301} "
+        let expected = Data(text.utf8)
+        #expect(text == reordered)
+        #expect(text.utf16.count == reordered.utf16.count)
+        #expect(DraftEditorReadback.compare(text, expected: expected) == .exact)
+        #expect(DraftEditorReadback.compare(reordered, expected: expected) == .different)
+        #expect(DraftEditorReadback.compare(String(text.dropLast()), expected: expected) == .different)
+        #expect(DraftEditorReadback.compare(text.replacingOccurrences(of: "\r\n", with: "\n"),
+                                            expected: expected) == .different)
+    }
+
+    @Test func unavailableEditorCanRetryButMismatchBlocksVerificationAndHandoff() async throws {
+        let root = try temporarySupport()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = DocumentSession(support: root)
+        let text = "Original draft"
+        try session.prepare(text: text)
+        let filename = try #require(session.filename)
+        let url = root.appendingPathComponent("Canopy/Drafts").appendingPathComponent(filename)
+
+        #expect(try session.acceptEditorReadback(.unavailable) == false)
+        #expect(try session.acceptEditorReadback(.exact))
+        let edited = "Modified draft"
+        #expect(throws: DraftError.editorChanged) {
+            try session.acceptEditorReadback(DraftEditorReadback.compare(edited, expected: Data(text.utf8)))
+        }
+        #expect(throws: DraftError.editorChanged) { try session.acceptEditorReadback(.exact) }
+        await #expect(throws: DraftError.editorChanged) { try await session.verified() }
+        await #expect(throws: DraftError.editorChanged) { try await session.verifiedText() }
+        #expect(try Data(contentsOf: url) == Data(text.utf8))
+        #expect(!session.evidence.contains(edited))
+    }
+
     @Test(.enabled(if: ProcessInfo.processInfo.environment["CANOPY_DOCUMENT_TEST"] == "1"))
     func realTextEdit() async throws {
         let session = DocumentSession()
