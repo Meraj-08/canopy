@@ -186,10 +186,11 @@ class BrainSession:
             if (not self.undo_stack or cmd.args.get("steps") != 1 or
                     self.undo_stack[-1].bundle != self.active_app or self.active_app not in APP_NAMES):
                 return {"ok": False, "status": "undo_empty", "reason": "No verified window change for this app"}
-            # Geometry and the AX window handle stay in the native executor.
+            # Position is covered by the action proof. Old clients cannot interpret
+            # a bound Undo as the legacy "undo" that consumed any top entry.
             cmd = Command(CommandKind.MOVE_WINDOW, "undo",
-                          {"app": APP_NAMES[self.active_app], "position": "undo"})
-        elif cmd.kind == CommandKind.MOVE_WINDOW and cmd.args.get("position", "").strip().lower() == "undo":
+                          {"app": APP_NAMES[self.active_app], "position": f"undo:{self.undo_stack[-1].cmd_id}"})
+        elif cmd.kind == CommandKind.MOVE_WINDOW and cmd.args.get("position", "").strip().lower().startswith("undo"):
             return {"ok": False, "status": "blocked", "reason": "Request undo explicitly"}
 
         # Tier-1 deterministic safety gate

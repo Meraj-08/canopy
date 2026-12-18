@@ -21,7 +21,8 @@ class PartialUndoTests(VoiceSessionFixture):
         self.assertEqual(command["permit"]["target_app"], self.app)
         if not text:
             self.assertEqual(command["kind"], "move_window")
-            self.assertEqual(command["args"], {"app": "TextEdit", "position": "undo"})
+            origin = self.session.undo_stack[-1].cmd_id
+            self.assertEqual(command["args"], {"app": "TextEdit", "position": "undo:" + origin})
         return command["cmd_id"]
 
     async def finish(self, cmd, status="failed", *, observe=True, app=None, **overrides):

@@ -25,15 +25,16 @@ class DesktopStateTests(unittest.IsolatedAsyncioTestCase):
         move = "move_window TextEdit right on display 2"
         await self.run_command(move, "AX placement already matched")
         self.assertEqual((await self.run_command("undo", ""))["status"], "undo_empty")
-        await self.run_command(move, "AX position and size matched")
-        self.assertEqual((await self.run_command("move_window TextEdit undo", ""))["status"], "blocked")
+        first = await self.run_command(move, "AX position and size matched")
+        for position in ("undo", "undo:" + first["cmd_id"], "Undo:9999", "undo:"):
+            self.assertEqual((await self.run_command("move_window TextEdit " + position, ""))["status"], "blocked")
         self.session.active_app = "com.apple.Notes"
         self.assertEqual((await self.run_command("undo", ""))["status"], "undo_empty")
         self.session.active_app = "com.apple.TextEdit"
         self.assertEqual((await self.run_command("undo", "AX original window position and size restored"))["status"],
                          "verified")
         command, permit = self.session.desktop.execute.await_args.args
-        self.assertEqual(command["args"], dict(app="TextEdit", position="undo"))
+        self.assertEqual(command["args"], dict(app="TextEdit", position="undo:" + first["cmd_id"]))
         self.assertEqual(command["kind"], "move_window")
         self.assertEqual(permit["target_app"], "com.apple.TextEdit")
         self.assertEqual((await self.run_command("undo", ""))["status"], "undo_empty")

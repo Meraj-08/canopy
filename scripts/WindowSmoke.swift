@@ -57,7 +57,7 @@ enum WindowSmoke {
         let moved = try await apply("frame \(x) \(y) \(width) \(height)")
         guard moved.verified else { throw Failure("Placement failed: \(moved.message)") }
         let movedFrame = frame(window)
-        let undo = try await apply("undo")
+        let undo = try await apply("undo:smoke")
         guard undo.verified, let restored = frame(window), close(restored, original) else {
             throw Failure("Original TextEdit geometry was not restored. \(undo.message)")
         }
