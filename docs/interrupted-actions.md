@@ -16,25 +16,31 @@ write already handed to an app may still take effect.
 
 ## Turn settlement
 
-The live controller requires the negotiated `task.started` and `task.settled`
-capabilities. Run the updated Brain before connecting that client. Clients
-without the new capability keep the earlier message sequence.
+Update the live client and Brain together. They negotiate `task.started`,
+`task.settled` and `task.ready`. The Brain rejects the intermediate client
+that requests settlement without readiness. Legacy clients that never
+requested settlement keep their earlier message sequence.
 
-The Brain allocates a fresh `turn_id` for every worker, including Undo. For
-speech this is also the AX query's `request_id`, because capture can be
-interrupted before a task starts. The controller checks session and turn
-before an ordinary outcome may change UI or dismiss a review. An interrupted
-mutation still retires the entire session immediately.
+Every worker has a fresh `turn_id`, including Undo. Speech uses its AX query
+ID because capture may end before a task starts. If cancellation beats a
+queued typed or Undo worker, the reader publishes its start before the stopped
+outcome. An ambiguous start send closes the session. The client checks session
+and turn before changing UI or dismissing a review.
 
-A normal turn emits `task.started`, then `task.updated`, then a budget update
-and finally `task.settled` for that turn. An interrupted query without a
-mutation can finish without a start or budget. Budget reports only account for
-spend. The server holds admission through terminal delivery, including sends
-from a separate voice callback. It reports a turn at most once. The client
-keeps the target and blocks new requests, Undo and local workflows until the
-matching settlement. Terminal sends have a five-second deadline. A client
-waiting seven seconds after an outcome stops the session. These conservative
-deadlines are independent of the time allowed for native execution.
+1. The Brain emits `task.updated`, then a budget update for a normal task.
+   Budget messages only account for spend. An interrupted mutation retires
+   the session immediately.
+2. The client treats `task.settled` as provisional. The send may still fail
+   after delivery. Both sides retain the mutation evidence and block admission.
+3. After that send returns, the Brain clears the matching marker and releases
+   the worker before publishing `task.ready`. The client unlocks only after
+   both events arrive in order for the same turn. Failure of the final
+   notification closes the connection and can retire a newer pending mutation.
+   It cannot retroactively interrupt the committed turn.
+
+Terminal delivery and readiness publication each have a five-second send
+deadline. The client stops after seven seconds from the outcome without
+matching readiness. A missing notification therefore errs toward recovery.
 
 ## Recovery contract
 
@@ -56,13 +62,16 @@ deadlines are independent of the time allowed for native execution.
   retirement event. It rejects buffered actions and new outbound application
   messages after retirement. It cancels suspended sends and rejects late
   success. Packets already handed to the transport can still arrive.
-  Disconnect before settlement requires observation if a desktop action
+  Disconnect before readiness requires observation if a desktop action
   was pending. Later AX presses and
   attribute writes check cancellation. A local stop conservatively treats any
   outstanding desktop action as uncertain. The session and command ticket
   blocks local workflows and guidance until native work returns.
 * Check the app. After native work returns, submit a typed Drive or Background
   request to refresh AX in a new session. Canopy discards that instruction.
+  The local send must return and the Brain must accept the observation via
+  `ax.recovered` for the current session, recovery ID and bundle. Either can
+  arrive first. Errors, disconnect or a seven-second timeout retain the target.
   Recovery needs a focused or main AX window with finite positive geometry and
   a nonsecure control with finite positive geometry and explicit AXEnabled
   true. Unknown enabled state cannot establish recovery. Identity and mode
@@ -93,18 +102,23 @@ receipt delivery and hold voice interruption reports across a newer signed
 dispatch. These tests do not operate real applications.
 
 
-For the signed cross-language regression, use the installed Brain Python
-environment. The first command emits two in-memory turns for placement and
-Undo with a synthetic owner. The Swift test verifies both signatures at
-issuance time and injects the prior outcome and settlement into the second turn.
+For the cross-language regressions, use the installed Brain Python
+environment. The first trace covers signed placement and Undo. The second
+delivers settlement, blocks the send, checks admission and fails the send.
+Swift replays both traces, including stale events and a disconnect.
 
 ```sh
-trace=$(mktemp)
-PYTHONPATH=brain/src:brain/tests python -B brain/tests/test_turn_settlement.py > "$trace" &&
-CANOPY_TEST_TURNS="$trace" swift test --disable-automatic-resolution --filter TurnSettlementTests
+export CANOPY_TEST_TURNS=$(mktemp)
+export CANOPY_TEST_FAILURE=$(mktemp)
+PYTHONPATH=brain/src:brain/tests python -B brain/tests/test_turn_settlement.py > "$CANOPY_TEST_TURNS" &&
+PYTHONPATH=brain/src:brain/tests python -B brain/tests/test_turn_settlement.py --failed > "$CANOPY_TEST_FAILURE" &&
+swift test --disable-automatic-resolution --filter 'TurnSettlementTests|DeliveryFailureTests'
 ```
 
-Without the trace the cross-language test is skipped. The other Swift tests
-use local synthetic events. The Python suite exercises the authenticated
-reader, cancellation, voice callbacks, duplicate dismissals, failed settlement
-and late replies without binding a socket.
+Each trace test is skipped when its environment variable is absent.
+The Python tests use an in-memory socket. To check smoke signatures without
+running a smoke scenario, type-check the same source set.
+
+```sh
+swiftc -swift-version 6 -parse-as-library -typecheck -whole-module-optimization Sources/CanopyBrainClient/*.swift Sources/Canopy/EditReviewPanel.swift scripts/*Smoke.swift
+```

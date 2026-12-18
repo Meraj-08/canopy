@@ -1,5 +1,6 @@
 """Exercise the real reader, worker, voice callback and terminal sends in memory."""
 import asyncio
+import sys
 
 if __package__:
     from .test_interrupted_actions import SuspendedReceipt
@@ -11,7 +12,7 @@ else:
 
 class TurnSettlement(VoiceSessionFixture):
     options = {"mode": "drive", "drive_consent": True,
-               "capabilities": ["task.started", "voice.observe", "task.settled"]}
+               "capabilities": ["task.started", "voice.observe", "task.settled", "task.ready"]}
     app = "com.apple.TextEdit"
 
     async def scroll(self):
@@ -23,6 +24,114 @@ class TurnSettlement(VoiceSessionFixture):
         self.submit("ax.elements", active_app=self.app, elements=[], cmd_id=cmd)
         self.submit("action.result", cmd_id=cmd, ok=True, verified=True, evidence="AX moved")
         return start, await self.read("task.updated"), cmd
+
+    async def test_delivered_settlement_then_failure(self):
+        gate = SuspendedReceipt(self.socket, "task.settled", True)
+        closed = asyncio.Event()
+        self.socket.close.side_effect = closed.set
+        start, _, cmd = await self.scroll()
+        await self.read("budget.update")
+        settled = await self.read("task.settled")
+        self.assertEqual(start.data["turn_id"], settled.data["turn_id"])
+        await asyncio.wait_for(gate.entered.wait(), 1)
+        self.assertEqual(self.session.turn_mutation[0], cmd)
+        self.submit("undo.request")
+        self.assertEqual((await self.read("undo.result")).data["status"], "busy")
+        self.submit("input.text.append", text="scroll down")
+        self.assertEqual((await self.read("error")).data["code"], "busy")
+        gate.fail = True
+        gate.resume.set()
+        await asyncio.wait_for(closed.wait(), 1)
+        self.assertEqual(self.session.interrupted_cmd_id, cmd)
+        self.assertTrue(self.session.stopped)
+        self.assertFalse(self.session.undo_stack)
+        self.assertTrue(self.socket.sent.empty())
+
+    async def test_stop_before_worker_runs_has_correlated_start(self):
+        self.submit("input.text.append", text="scroll down")
+        self.submit("live.stop")
+        start = await self.read("task.started")
+        outcome = await self.read("task.updated")
+        self.assertEqual(outcome.data["turn_id"], start.data["turn_id"])
+        self.assertEqual(outcome.data["task"]["status"], "stopped")
+        await self.read("task.settled")
+        await self.read("task.ready")
+        await self.read("live.state")
+        self.assertIsNone(self.session.turn_mutation)
+
+    async def test_undo_cancelled_before_start_is_correlated(self):
+        self.submit("undo.request")
+        self.submit("live.stop")
+        turn = (await self.read("task.started")).data["turn_id"]
+        for kind in ("task.updated", "task.settled", "task.ready"):
+            self.assertEqual((await self.read(kind)).data["turn_id"], turn)
+        await self.read("live.state")
+        self.assertFalse(self.session.tasks)
+
+    async def test_cancel_during_delivered_start_does_not_replay_it(self):
+        gate = SuspendedReceipt(self.socket, "task.started", True)
+        self.submit("input.text.append", text="scroll down")
+        await self.read("task.started")
+        await asyncio.wait_for(gate.entered.wait(), 1)
+        self.submit("live.stop")
+        await self.disconnect()
+        self.socket.close.assert_awaited_once()
+        self.assertTrue(self.socket.sent.empty())
+        self.assertFalse(self.session.tasks)
+
+    async def test_failed_ready_alone_cannot_reclassify_committed_action(self):
+        gate = SuspendedReceipt(self.socket, "task.ready", True)
+        closed = asyncio.Event()
+        self.socket.close.side_effect = closed.set
+        await self.scroll()
+        await self.read("budget.update")
+        await self.read("task.settled")
+        await self.read("task.ready")
+        gate.fail = True
+        gate.resume.set()
+        await asyncio.wait_for(closed.wait(), 1)
+        self.assertTrue(self.session.stopped)
+        self.assertIsNone(self.session.interrupted_cmd_id)
+        self.assertIsNone(self.session.turn_mutation)
+        self.assertIsNone(self.session.active_app)
+        self.assertFalse(self.session.elements)
+        self.assertFalse(self.session.undo_stack)
+        self.assertTrue(self.socket.sent.empty())
+
+    async def test_recovery_needs_accepted_observation(self):
+        request = "a" * 32
+        control = {"ref": 1, "role": "AXButton", "label": "", "frame": [0, 0, 50, 30],
+                   "enabled": True, "secure": False}
+        for invalid in [[], [dict(control, enabled=False)], [dict(control, secure=True)],
+                        [dict(control, frame=[0, 0, 0, 0])]]:
+            self.submit("ax.elements", recovery_id=request, active_app=self.app, elements=invalid)
+            self.submit("action.result", cmd_id="barrier")
+            self.assertEqual((await self.read("error")).data["code"], "unexpected_observation")
+            await self.read("error")
+        self.submit("ax.elements", recovery_id=request, active_app=self.app, elements=[control])
+        accepted = await self.read("ax.recovered")
+        self.assertEqual(accepted.data, {"recovery_id": request, "active_app": self.app})
+        self.assertEqual(self.session.active_app, self.app)
+        self.assertFalse(self.session.tasks)
+
+    async def test_ready_is_post_commit_even_if_its_send_then_fails(self):
+        gate = SuspendedReceipt(self.socket, "task.ready", True)
+        closed = asyncio.Event()
+        self.socket.close.side_effect = closed.set
+        start, _, first = await self.scroll()
+        await self.read("budget.update")
+        await self.read("task.settled")
+        self.assertEqual((await self.read("task.ready")).data["turn_id"], start.data["turn_id"])
+        self.assertIsNone(self.session.turn_mutation)
+        self.submit("input.text.append", text="scroll down")
+        await self.read("task.started")
+        second = (await self.read("action.execute")).data["cmd_id"]
+        self.assertNotEqual(first, second)
+        gate.fail = True
+        gate.resume.set()
+        await asyncio.wait_for(closed.wait(), 1)
+        self.assertEqual(self.session.interrupted_cmd_id, second)
+        self.assertTrue(self.session.stopped)
 
     async def test_signed_undo_after_settlement(self):
         self.submit("ax.elements", active_app=self.app, elements=[])
@@ -47,6 +156,7 @@ class TurnSettlement(VoiceSessionFixture):
             self.assertEqual(outcome.data["task"]["status"], status)
             await self.read("budget.update")
             self.assertEqual((await self.read("task.settled")).data["turn_id"], turn)
+            self.assertEqual((await self.read("task.ready")).data["turn_id"], turn)
         self.assertFalse(self.session.undo_stack)
 
     async def test_undo_between_outcome_and_settlement(self):
@@ -64,6 +174,7 @@ class TurnSettlement(VoiceSessionFixture):
         self.assertTrue(turn)
         self.assertEqual(outcome.data["turn_id"], turn)
         self.assertEqual(settled.data, {"turn_id": turn})
+        self.assertEqual((await self.read("task.ready")).data, settled.data)
         self.assertIsNone(self.session.turn_mutation)
         self.submit("undo.request")
         undo = (await self.read("task.started")).data["turn_id"]
@@ -71,6 +182,7 @@ class TurnSettlement(VoiceSessionFixture):
         self.assertEqual((await self.read("task.updated")).data["turn_id"], undo)
         await self.read("budget.update")
         self.assertEqual((await self.read("task.settled")).data["turn_id"], undo)
+        self.assertEqual((await self.read("task.ready")).data["turn_id"], undo)
 
     async def test_lost_confirmation_retires_and_rejects_late_packets(self):
         gate = SuspendedReceipt(self.socket, "task.settled", False)
@@ -104,11 +216,13 @@ class TurnSettlement(VoiceSessionFixture):
         gate.resume.set()
         self.assertEqual((await self.read("task.updated")).data["turn_id"], query)
         self.assertEqual((await self.read("task.settled")).data["turn_id"], query)
+        self.assertEqual((await self.read("task.ready")).data["turn_id"], query)
         start, outcome, _ = await self.scroll()
         self.assertNotEqual(start.data["turn_id"], query)
         self.assertEqual(start.data["turn_id"], outcome.data["turn_id"])
         await self.read("budget.update")
         self.assertEqual((await self.read("task.settled")).data["turn_id"], start.data["turn_id"])
+        self.assertEqual((await self.read("task.ready")).data["turn_id"], start.data["turn_id"])
 
     async def test_repeated_dismissal_after_completion_has_no_second_outcome(self):
         await self.scroll()
@@ -165,10 +279,11 @@ if __name__ == "__main__":
     class Trace(TurnSettlement):
         async def read(self, expected):
             event = await super().read(expected)
-            if expected != "session.created":
+            if expected not in ("session.created", "undo.result", "error"):
                 print(event.to_json())
             return event
 
-    result = Trace("test_signed_undo_after_settlement").run()
+    result = Trace("test_delivered_settlement_then_failure" if "--failed" in sys.argv
+                   else "test_signed_undo_after_settlement").run()
     if not result.wasSuccessful():
         raise RuntimeError(result.errors + result.failures)

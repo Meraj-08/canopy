@@ -201,7 +201,7 @@ private enum LiveBrainSmoke {
         try await client.sendTextRequest(visual
             ? "Use the two app names in the test card image. Open each once from left to right, including the first even if already active. Finish after both activations."
             : "Bring Calculator to the foreground first, then switch back to TextEdit. Finish with TextEdit frontmost.")
-        guard case .taskStarted(.drive, let app) = await events.next(), app == bundle else {
+        guard case .taskStarted(.drive, let app, let turn?) = await events.next(), app == bundle else {
             throw Failure("Missing scoped task start")
         }
         var opened: [String] = []
@@ -223,8 +223,11 @@ private enum LiveBrainSmoke {
                 if let card { try await client.sendScreenFrame(jpeg: card.jpeg, seq: UInt32(opened.count + 1)) }
                 try await client.sendActionResult(id: action.id, result: result)
                 print("Verified \(action.kind) \(current)")
-            case .taskUpdated(let status, let summary):
-                guard status == "completed", opened == allowed,
+            case .taskUpdated(let status, let summary, let outcomeTurn):
+                guard outcomeTurn == turn, status == "completed", opened == allowed,
+                      case .budgetUpdate = await events.next(),
+                      case .taskSettled(turn) = await events.next(),
+                      case .taskReady(turn) = await events.next(),
                       NSWorkspace.shared.frontmostApplication?.bundleIdentifier == allowed.last
                 else { throw Failure("Incomplete model task: \(status) \(summary)") }
                 print("PASS: live planner, \(allowed), visual=\(visual), goal review (\(Int(Date().timeIntervalSince(start)*1000)) ms)")
@@ -271,7 +274,7 @@ private enum LiveBrainSmoke {
             while true {
                 guard let event = await events.next() else { throw Failure("Closed during background test") }
                 if case .budgetUpdate = event { continue }
-                if case .taskUpdated("completed", _) = event, dispatched { break }
+                if case .taskUpdated("completed", _, _) = event, dispatched { break }
                 guard case .execute(let action) = event, !dispatched, action.kind == kind,
                       action.permit?.targetApp == bundle, draft.text == prior, other.isActive,
                       kind == "press" ? action.args.keys == String(request.dropFirst(6)) :
@@ -314,7 +317,7 @@ private enum LiveBrainSmoke {
                 print("PASS: \(kind) \(id)")
             }
         }
-        guard case .taskUpdated("completed", _) = await events.next()
+        guard case .taskUpdated("completed", _, _) = await events.next()
         else { throw Failure("Task did not complete after verified results") }
         print(local ? "PASS: bilingual multi-app task" : "PASS: verified multi-step task (fixture planner, real desktop)")
     }
@@ -395,7 +398,7 @@ private enum LiveBrainSmoke {
                         result = DesktopResult(ok: true, verified: false, message: "No evidence", evidence: "", retryable: false)
                     }
                     try await client.sendActionResult(id: action.id, result: result)
-                case .taskUpdated(let status, let summary):
+                case .taskUpdated(let status, let summary, _):
                     guard dispatched, status == (draft == nil && !launch ? "unverified" : "completed") else {
                         throw Failure("Unexpected task outcome: \(status) \(summary)")
                     }

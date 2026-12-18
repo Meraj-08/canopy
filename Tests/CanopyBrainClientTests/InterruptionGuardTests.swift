@@ -93,7 +93,10 @@ struct InterruptionGuardTests {
         state.rememberTarget(nil)
         #expect(state.needsObservation)
         #expect(state.recoveryTarget?.window == window)
-        state.observedRecoveryTarget()
+        let request = state.beginRecovery()
+        let id = try #require(request)
+        _ = state.recoveryProgress(id: id)
+        _ = state.recoveryProgress(id: id, acceptedBundle: "fixture")
         #expect(state.recoveryTarget == nil)
     }
 

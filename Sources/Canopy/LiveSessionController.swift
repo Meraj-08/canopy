@@ -85,15 +85,17 @@ final class LiveSessionController: ObservableObject {
                         isRunning = false
                         return
                     }
-                    try await conn.sendAXElements(observation.elements, activeApp: observation.bundleID)
+                    guard let id = interruption.beginRecovery() else { return }
+                    statusLine = "Confirming recovery observation…"
+                    settlementTimeout = Task { @MainActor [weak self] in
+                        do { try await Task.sleep(for: .seconds(7)) } catch { return }
+                        guard let self, self.generation == requestedGeneration, self.interruption.recoveryID == id else { return }
+                        self.emergencyStop(reason: "Recovery observation not accepted")
+                    }
+                    try await conn.sendAXElements(observation.elements, activeApp: observation.bundleID, recoveryID: id)
                     guard await conn.executionSessionID != nil, requestedGeneration == generation,
                           connection === conn, !taskStarted, !Task.isCancelled else { return }
-                    observedBundle = observation.bundleID
-                    interruption.observedRecoveryTarget()
-                    statusLine = "App observed. No command sent. Check the result and issue a new instruction if needed."
-                    companion.transition(to: .idle, text: statusLine)
-                    overlayController.update(annotations: annotationStore.items, companion: companion)
-                    isRunning = false
+                    if interruption.recoveryProgress(id: id) { finishRecovery(observation.bundleID) }
                     return
                 }
                 try await observeTarget(on: conn, refresh: liveEnabled && activeMode == .background)
@@ -103,12 +105,26 @@ final class LiveSessionController: ObservableObject {
                 try await conn.sendTextRequest(trimmed)
             } catch {
                 guard requestedGeneration == generation else { return }
+                if interruption.recoveryID != nil {
+                    emergencyStop(reason: "Could not deliver recovery observation")
+                    return
+                }
                 statusLine = "Brain error: \(error.localizedDescription)"
                 companion.transition(to: .stopped, text: statusLine)
                 overlayController.update(annotations: annotationStore.items, companion: companion)
                 isRunning = taskStarted || !interruption.permitsRequest
             }
         }
+    }
+
+    private func finishRecovery(_ bundle: String) {
+        settlementTimeout?.cancel()
+        settlementTimeout = nil
+        observedBundle = bundle
+        statusLine = "App observed. No command sent. Check the result and issue a new instruction if needed."
+        companion.transition(to: .idle, text: statusLine)
+        overlayController.update(annotations: annotationStore.items, companion: companion)
+        isRunning = false
     }
 
     func selectMode(_ mode: BrainExecutionMode) {
@@ -443,7 +459,13 @@ final class LiveSessionController: ObservableObject {
             statusLine = summary.isEmpty ? status : summary
             isRunning = true
 
+        case .recoveryAccepted(let id, let bundle):
+            if interruption.recoveryProgress(id: id, acceptedBundle: bundle) { finishRecovery(bundle) }
+
         case .taskSettled:
+            _ = interruption.acceptLifecycle(event)
+
+        case .taskReady:
             guard interruption.acceptLifecycle(event) else { return }
             settlementTimeout?.cancel()
             settlementTimeout = nil
@@ -484,6 +506,10 @@ final class LiveSessionController: ObservableObject {
             audio.playVoiceOut(pcm16: pcm16)
 
         case .error(let msg):
+            if interruption.recoveryID != nil {
+                emergencyStop(reason: "Recovery observation rejected")
+                return
+            }
             statusLine = "Error: \(msg)"
             // A rejected second command or bad packet does not finish the worker.
             isRunning = taskStarted || !interruption.permitsRequest

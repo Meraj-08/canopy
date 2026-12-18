@@ -12,7 +12,11 @@ public struct ActionInterruption: Sendable {
     private var awaitingReceipt = false
     private var activeTurn: String?
     public private(set) var settlingTurn: String?
-    public var permitsRequest: Bool { activeTurn == nil && !awaitingReceipt && executing == nil }
+    private var settlementReceived = false
+    public private(set) var recoveryID: String?
+    private var recoverySent = false
+    private var recoveryAccepted = false
+    public var permitsRequest: Bool { recoveryID == nil && activeTurn == nil && !awaitingReceipt && executing == nil }
     public var permitsUndo: Bool { permitsRequest && !needsObservation }
 
     // Apply this filter before changing UI, review state, or local evidence.
@@ -30,7 +34,11 @@ public struct ActionInterruption: Sendable {
             guard let turn, turn == activeTurn, executing == nil, settlingTurn == nil else { return false }
             settlingTurn = turn
         case .taskSettled(let turn):
-            guard turn == settlingTurn, turn == activeTurn, !needsObservation else { return false }
+            guard turn == settlingTurn, turn == activeTurn, !settlementReceived else { return false }
+            settlementReceived = true
+        case .taskReady(let turn):
+            guard settlementReceived, turn == settlingTurn, turn == activeTurn, !needsObservation else { return false }
+            settlementReceived = false
             activeTurn = nil
             settlingTurn = nil
             awaitingReceipt = false
@@ -72,17 +80,37 @@ public struct ActionInterruption: Sendable {
 
     public mutating func stop(serverReportedChange: Bool = false) {
         if serverReportedChange || awaitingReceipt || executing != nil { needsObservation = true }
+        settlementReceived = false
+        recoveryID = nil
         activeTurn = nil
         settlingTurn = nil
         awaitingReceipt = false
         if !needsObservation { recoveryTarget = nil }
     }
 
-    /// Called only after sending a fresh observation of the interrupted target.
-    public mutating func observedRecoveryTarget() {
-        guard needsObservation, permitsRequest else { return }
+    public mutating func beginRecovery() -> String? {
+        guard needsObservation, permitsRequest, recoveryTarget != nil else { return nil }
+        recoveryID = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        recoverySent = false
+        recoveryAccepted = false
+        return recoveryID
+    }
+
+    // Either the incoming acknowledgment or the local send can finish first.
+    // A failed send, stale acknowledgment or disconnect cannot release recovery.
+    public mutating func recoveryProgress(id: String, acceptedBundle: String? = nil) -> Bool {
+        guard needsObservation, recoveryID == id else { return false }
+        if let acceptedBundle {
+            guard recoveryTarget?.bundleID == acceptedBundle else { return false }
+            recoveryAccepted = true
+        } else {
+            recoverySent = true
+        }
+        guard recoverySent && recoveryAccepted else { return false }
+        recoveryID = nil
         needsObservation = false
         recoveryTarget = nil
+        return true
     }
 }
 

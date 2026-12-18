@@ -20,6 +20,8 @@ public enum BrainServerEvent: Sendable, Equatable {
     case taskStarted(mode: BrainExecutionMode, target: String?, turn: String? = nil)
     case taskUpdated(status: String, summary: String, turn: String? = nil)
     case taskSettled(turn: String)
+    case taskReady(turn: String)
+    case recoveryAccepted(id: String, bundle: String)
     case interruptedMutation(command: String)
     case budgetUpdate(BudgetReport)
     case privacyRedacted(count: Int)
@@ -98,9 +100,12 @@ public enum BrainServerEvent: Sendable, Equatable {
             guard let status = task["status"] as? String else { return nil }
             return .taskUpdated(status: status, summary: (task["summary"] as? String) ?? status,
                                 turn: data["turn_id"] as? String)
-        case "task.settled":
+        case "ax.recovered":
+            guard let id = data["recovery_id"] as? String, let bundle = data["active_app"] as? String else { return nil }
+            return .recoveryAccepted(id: id, bundle: bundle)
+        case "task.ready", "task.settled":
             guard let turn = data["turn_id"] as? String, !turn.isEmpty else { return nil }
-            return .taskSettled(turn: turn)
+            return type == "task.ready" ? .taskReady(turn: turn) : .taskSettled(turn: turn)
 
         case "budget.update", "budget.report":
             if let budgetData = try? JSONSerialization.data(withJSONObject: data),
@@ -193,7 +198,7 @@ public actor BrainConnection {
                 "ax.query", "ax.elements", "ax.verify", "live",
                 "draw", "routines", "permits.hmac", "undo.window",
                 "privacy.shield", "budget.guard"
-            ] + (reportTaskStarts ? ["task.started", "task.settled"] : []) + (refreshVoice ? ["voice.observe"] : [])
+            ] + (reportTaskStarts ? ["task.started", "task.settled", "task.ready"] : []) + (refreshVoice ? ["voice.observe"] : [])
         ]
         if let targetApp { payload["target_app"] = targetApp }
         if let ownerToken {
@@ -212,7 +217,8 @@ public actor BrainConnection {
             else { throw BrainProtocolError.invalidEnvelope("Brain rejected session") }
             if reportTaskStarts, (object["session"] as? String != id || data["mode"] as? String != mode.rawValue ||
                 (data["capabilities"] as? [String])?.contains("task.started") != true ||
-                (data["capabilities"] as? [String])?.contains("task.settled") != true) {
+                (data["capabilities"] as? [String])?.contains("task.settled") != true ||
+                (data["capabilities"] as? [String])?.contains("task.ready") != true) {
                 throw BrainProtocolError.invalidEnvelope("Restart Canopy Brain to enable task tracking")
             }
             if let ownerToken {
@@ -292,12 +298,13 @@ public actor BrainConnection {
     }
 
     public func sendAXElements(_ elements: [AXElementSnapshot], activeApp: String? = nil,
-                               after actionID: String? = nil) async throws {
+                               after actionID: String? = nil, recoveryID: String? = nil) async throws {
         let encoded = try JSONEncoder().encode(elements)
         let jsonArray = try JSONSerialization.jsonObject(with: encoded)
         var data = ["elements": jsonArray]
         if let activeApp { data["active_app"] = activeApp }
         if let actionID { data["cmd_id"] = actionID }
+        if let recoveryID { data["recovery_id"] = recoveryID }
         try await sendEnvelope(type: "ax.elements", data: data)
     }
 

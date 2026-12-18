@@ -18,7 +18,8 @@ struct TurnSettlementTests {
         #expect(!voice)
         #expect(!state.permitsRequest)
         #expect(!state.permitsUndo)
-        state.observedRecoveryTarget()
+        let recovery = state.beginRecovery()
+        #expect(recovery == nil)
         state.rememberTarget(.init(bundleID: "wrong", pid: 43, window: nil))
         #expect(state.recoveryTarget?.bundleID == "original")
         #expect(!state.permitsLocalWorkflow(agentRunning: false, liveEnabled: false))
@@ -55,7 +56,7 @@ struct TurnSettlementTests {
             let event = slot.receive(wire, sessionID: "s")
             return state.acceptLifecycle(try #require(event))
         }
-        for wire in [query, old, settled, next] {
+        for wire in [query, old, settled, settled.replacingOccurrences(of: "task.settled", with: "task.ready"), next] {
             let accepted = try receive(wire)
             #expect(accepted)
         }
@@ -78,7 +79,7 @@ struct TurnSettlementTests {
     func replaySignedServerTurnsAcrossSettlement() throws {
         let path = try #require(ProcessInfo.processInfo.environment["CANOPY_TEST_TURNS"])
         let lines = try String(contentsOfFile: path, encoding: .utf8).split(separator: "\n").map(String.init)
-        try #require(lines.count == 10)
+        try #require(lines.count == 12)
         let first = try JSONSerialization.jsonObject(with: Data(lines[0].utf8)) as? [String: Any]
         let session = try #require(first?["session"] as? String)
         var slot = NativeActionSlot()
@@ -88,7 +89,7 @@ struct TurnSettlementTests {
             let frame = slot.receive(lines[index], sessionID: session)
             return try #require(frame)
         }
-        for offset in [0, 5] {
+        for offset in [0, 6] {
             let started = state.acceptLifecycle(try event(offset))
             #expect(started)
             guard case .execute(let action) = try event(offset + 1) else {
@@ -102,20 +103,27 @@ struct TurnSettlementTests {
             #expect(verified)
             let pending = state.begin(session: session, command: action.id)
             state.returned(try #require(pending))
-            if offset == 5 {
+            if offset == 6 {
                 let stale = state.acceptLifecycle(try event(2))
                 #expect(!stale)
             }
             let outcome = state.acceptLifecycle(try event(offset + 2))
             #expect(outcome)
             _ = state.acceptLifecycle(try event(offset + 3))
-            if offset == 5 {
+            if offset == 6 {
                 let stale = state.acceptLifecycle(try event(4))
                 #expect(!stale)
             }
             #expect(!state.permitsUndo)
             let settled = state.acceptLifecycle(try event(offset + 4))
             #expect(settled)
+            #expect(!state.permitsUndo)
+            if offset == 6 {
+                let stale = state.acceptLifecycle(try event(5))
+                #expect(!stale)
+            }
+            let committed = state.acceptLifecycle(try event(offset + 5))
+            #expect(committed)
             #expect(state.permitsUndo)
         }
     }
