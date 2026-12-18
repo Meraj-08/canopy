@@ -125,8 +125,8 @@ struct AXPresentationControls {
 
     // A cached tree can omit a new duplicate or retain a detached handle. Require
     // one complete, bounded traversal of the current window before trusting either.
-    static func uniqueTarget<Node: Equatable>(_ target: Node, in root: Node,
-        inspect: (Node) -> (matches: Bool, children: [Node])?) -> Bool {
+    static func uniqueTarget<Node: Equatable>(_ target: Node, in root: Node, label: String,
+        inspect: (Node) -> (name: String?, children: [Node])?) -> Bool {
         var queue = [root]
         var index = 0
         var found = false
@@ -135,8 +135,10 @@ struct AXPresentationControls {
             let node = queue[index]
             guard !Task.isCancelled, let entry = inspect(node), ContinuousClock.now < deadline,
                   entry.children.count <= 160 - queue.count else { return false }
-            if entry.matches {
-                guard !found, node == target else { return false }
+            // Reject case variants anywhere in the scan, but never accept a
+            // renamed target as the exact slider authorized by the observation.
+            if let name = entry.name, name.caseInsensitiveCompare(label) == .orderedSame {
+                guard !found, node == target, name == label else { return false }
                 found = true
             }
             queue.append(contentsOf: entry.children)
@@ -146,7 +148,7 @@ struct AXPresentationControls {
     }
 
     private func uniqueSlider(_ target: AXUIElement, label: String) -> Bool {
-        Self.uniqueTarget(target, in: window) { node in
+        Self.uniqueTarget(target, in: window, label: label) { node in
             let role = node.string(kAXRoleAttribute)
             guard !role.isEmpty else { return nil }
             // Missing optional labels are normal. A messaging error could hide a duplicate.
@@ -158,18 +160,18 @@ struct AXPresentationControls {
                 default: return nil
                 }
             }
-            var matches = false
+            var candidate: String?
             if AXTreeCrawler.interactiveRoles.contains(role) || ["AXScrollArea", "AXScrollBar"].contains(role) {
                 guard let title = text(kAXTitleAttribute),
                       let name = title.isEmpty ? text(kAXDescriptionAttribute) : title else { return nil }
-                matches = name == label
+                candidate = name
             }
             var children: CFTypeRef?
             switch AXUIElementCopyAttributeValue(node, kAXChildrenAttribute as CFString, &children) {
-            case .attributeUnsupported, .noValue: return (matches, [])
+            case .attributeUnsupported, .noValue: return (candidate, [])
             case .success:
                 guard let items = children as? [AXUIElement] else { return nil }
-                return (matches, items)
+                return (candidate, items)
             default: return nil
             }
         }

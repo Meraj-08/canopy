@@ -181,7 +181,11 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                 if cmd.kind == K.NEW_DOCUMENT and (not needs_document or not allows_textedit_creation(goal)):
                     return finish("blocked", "Creating a blank document requires an explicit request")
                 # Compare model instructions before adding internal execution constraints.
-                key = (app, cmd.fingerprint)
+                # Each observation may run once per slider state. Keep mutation
+                # fingerprints task-wide, even when inspection assigns a new ref.
+                after_drag = (requested_slider is not None and cmd.kind in (K.INSPECT, K.VERIFY)
+                              and bool(slider_mutations(receipts)))
+                key = (app, cmd.fingerprint, after_drag)
                 if needs_document and cmd.kind in (K.TYPE, K.AX_SET):
                     if new_editor is None:
                         if rejected >= 2:

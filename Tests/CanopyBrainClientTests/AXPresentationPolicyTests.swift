@@ -282,9 +282,9 @@ struct SliderDragTests {
 extension SliderDragTests {
     @Test func freshTraversalRequiresOneReachableTargetAndCompleteTree() {
         func unique(_ children: [Int], broken: Bool = false) -> Bool {
-            AXPresentationControls.uniqueTarget(1, in: 0) { node in
+            AXPresentationControls.uniqueTarget(1, in: 0, label: "Zoom") { node in
                 if node == 3 && broken { return nil }
-                return (node == 1 || node == 2, node == 0 ? children : [])
+                return (node == 1 || node == 2 ? "Zoom" : nil, node == 0 ? children : [])
             }
         }
         #expect(unique([1, 3]))
@@ -293,6 +293,36 @@ extension SliderDragTests {
         #expect(!unique([3]))
         #expect(!unique([1, 3], broken: true))
         #expect(!unique([1] + Array(repeating: 3, count: 159)))
+    }
+
+    @Test func lateCaseVariantRejectsWriteOrVerification() async {
+        for lateScan in [2, 3] {
+            var scans = 0
+            var writes: [Double] = []
+            let result = await AXPresentationControls.adjustSlider(
+                observed, label: "Zoom", percent: "50", stillCurrent: { true },
+                unique: {
+                    scans += 1
+                    // Scan 2 runs after yielding, scan 3 after the value matches.
+                    let children = scans >= lateScan ? [1, 2] : [1]
+                    return AXPresentationControls.uniqueTarget(1, in: 0, label: "Zoom") { node in
+                        if node == 0 { return (nil, children) }
+                        return (node == 1 ? "Zoom" : "zoom", [])
+                    }
+                }, read: {
+                    Slider(minimum: 0, maximum: 100, value: writes.last ?? observed.value)
+                }, write: { writes.append($0); return true })
+            #expect(writes == (lateScan == 2 ? [] : [50.0]))
+            #expect(!result.verified && !result.retryable && !result.partialChange)
+            #expect(result.message.contains("may have changed") == (lateScan == 3))
+        }
+    }
+
+    @Test func selectedLabelMustRemainExact() {
+        let renamed = AXPresentationControls.uniqueTarget(1, in: 0, label: "Zoom") { node in
+            node == 0 ? (nil, [1]) : ("zoom", [])
+        }
+        #expect(!renamed)
     }
 
     @Test func duplicateAppearingAtResumePreventsSliderWrite() async {

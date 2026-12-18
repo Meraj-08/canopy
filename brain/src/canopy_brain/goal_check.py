@@ -27,22 +27,42 @@ search field does not prove that a search ran. Do not infer success from intent.
 
 
 _SLIDER_NAME = re.compile(r"\b(?:" + "|".join(map(re.escape, SLIDER_LABELS)) + r")\b", re.I)
-_ADJUST = re.compile(r"\b(?:set|drag|adjust|move|change|raise|lower|increase|decrease|reduce|reset)\b", re.I)
+_ADJUST = re.compile(
+    r"\b(?:set|adjust|move|change|raise|lower|increase|decrease|reduce|reset|make|put|turn|bump|slide|dial|nudge)\b",
+    re.I,
+)
+_LEVEL = re.compile(
+    r"%|\b(?:percent(?:age)?|half(?:way)?|midpoint|minimum|maximum|quarter|full(?![ -]screen))\b"
+    r"|\b(?:to|by|at) [+-]?\d", re.I,
+)
+_OTHER_LEVEL = re.compile(r"\b(?:volume|brightness|opacity|contrast|saturation)\b", re.I)
 
 
 def slider_intent(goal: str) -> bool:
-    """Broader than authorization. Never guess an AX position from displayed zoom."""
-    # Quoted dictation is data, but an adjustment can name a quoted control.
+    """Detect unsupported adjustments without granting permission to move a control."""
+    # Keep quoted examples out of the intent scan. A quoted control name can
+    # still be the object of an unquoted adjustment (Set "Zoom" to 50%).
     text = " ".join(_QUOTED.sub(" ", goal).split())
-    adjustment = _ADJUST.search(text)
-    if adjustment:
-        text = " ".join(goal.split())
-    if re.search(r"\bsliders?\b", text, re.I):
+    # Exact local drag commands have already taken the instant path. A prefix
+    # or suffix must never turn rejected pointer syntax into a planner prompt.
+    if re.search(r"\b(?:drag|sliders?)\b", text, re.I):
         return True
-    amount = re.search(r"%|\bpercent\b", text, re.I)
-    return bool((_SLIDER_NAME.search(text) and (adjustment or amount))
-                or (adjustment and amount and re.search(r"\bsize\b", text, re.I))
-                or re.search(r"\bzoom (?:in|out|to)\b", text, re.I))
+    if re.search(r"\bzoom (?:in|out|to)\b", text, re.I):
+        return True
+    if _ADJUST.search(text):
+        if _SLIDER_NAME.search(text) or _OTHER_LEVEL.search(text) or _LEVEL.search(text):
+            return True
+        for match in _QUOTED.finditer(goal):
+            name = match[0][1:-1].strip()
+            if (_SLIDER_NAME.fullmatch(name) or _OTHER_LEVEL.fullmatch(name)
+                    or re.fullmatch(r"(?:.* )?sliders?", name, re.I)):
+                return True
+        # Bare numeric settings and directional changes need no known label.
+        if re.search(r"\b(?:set|adjust|dial|turn)\b", text, re.I) and re.search(r"\b\d+", text):
+            return True
+        if re.search(r"\b(?:adjust|dial|turn)\b", text, re.I) and re.search(r"\b(?:up|down)\b", text, re.I):
+            return True
+    return bool(_SLIDER_NAME.search(text) and (_LEVEL.search(text) or re.search(r"\d", text)))
 
 
 def slider_label(ref: int, controls: dict[int, AXElement]) -> str | None:
