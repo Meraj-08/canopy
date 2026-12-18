@@ -41,6 +41,17 @@ class DesktopDispatch:
             self.pending = None
 
         evidence = data.get("evidence")
+        partial = data.get("partial_change", False)
+        if partial is not False:
+            # Any reported side effect rules out automatic retry. Only a
+            # failed placement may advertise a native inverse for explicit Undo.
+            if (partial is True and data.get("ok") is False and data.get("verified") is False
+                    and command["kind"] in ("move_window", "maximize")):
+                return {"ok": False, "status": "failed", "partial_change": True,
+                        "reason": str(data.get("message", "Window placement incomplete"))[:300],
+                        "retryable": False}
+            return {"ok": False, "status": "unverified", "reason": "Inconsistent partial change result",
+                    "retryable": False}
         if data.get("ok") is False:
             return {"ok": False, "status": "failed",
                     "reason": str(data.get("message", "Desktop rejected the action"))[:300],

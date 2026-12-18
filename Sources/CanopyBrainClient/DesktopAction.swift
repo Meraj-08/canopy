@@ -48,13 +48,34 @@ public struct DesktopResult: Sendable, Equatable {
     public let message: String
     public let evidence: String
     public let retryable: Bool
+    public let partialChange: Bool
+
+    init(ok: Bool, verified: Bool, message: String, evidence: String, retryable: Bool,
+         partialChange: Bool = false) {
+        self.ok = ok
+        self.verified = verified
+        self.message = message
+        self.evidence = evidence
+        self.retryable = retryable
+        self.partialChange = partialChange
+    }
 
     static func failure(_ message: String, retryable: Bool = false) -> Self {
-        .init(ok: false, verified: false, message: message, evidence: "", retryable: retryable)
+        .init(ok: false, verified: false, message: message, evidence: "", retryable: retryable, partialChange: false)
     }
 
     static func success(_ evidence: String) -> Self {
-        .init(ok: true, verified: true, message: "Verified", evidence: evidence, retryable: false)
+        .init(ok: true, verified: true, message: "Verified", evidence: evidence, retryable: false, partialChange: false)
+    }
+
+    /// Only after the native history retains a verified inverse of a partial placement.
+    static func partialPlacement(_ message: String) -> Self {
+        .init(ok: false, verified: false, message: message, evidence: "", retryable: false, partialChange: true)
+    }
+
+    func wire(id: String) -> [String: Any] {
+        ["cmd_id": id, "ok": ok, "verified": verified, "message": message,
+         "evidence": evidence, "retryable": retryable, "partial_change": partialChange]
     }
 }
 

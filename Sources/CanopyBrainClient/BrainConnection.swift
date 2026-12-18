@@ -298,11 +298,7 @@ public actor BrainConnection {
     }
 
     public func sendActionResult(id: String, result: DesktopResult) async throws {
-        try await sendEnvelope(type: "action.result", data: [
-            "cmd_id": id,
-            "ok": result.ok, "verified": result.verified,
-            "message": result.message, "evidence": result.evidence, "retryable": result.retryable
-        ])
+        try await sendEnvelope(type: "action.result", data: result.wire(id: id))
     }
 
     public func setLive(_ enabled: Bool, languageHint: String = "auto") async throws {

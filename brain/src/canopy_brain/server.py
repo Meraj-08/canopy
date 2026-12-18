@@ -268,6 +268,13 @@ class BrainSession:
         command["action_proof"] = self.permits.action_proof(command, permit)
         revision = self.observation_id
         result = await self.desktop.execute(command, permit.to_dict())
+        # In tracked sessions the connection accepts exactly one AX snapshot
+        # tagged with this pending action's ID. A partial change is never a
+        # success, even when native readback supports an explicit Undo.
+        partial = result.get("partial_change") is True
+        if partial and (self.stopped or self.active_app != target or self.observation_id != revision + 1):
+            result = dict(ok=False, status="stale", reason="Cannot verify the partially changed window")
+            partial = False
         # A delivery acknowledgement cannot establish which app now owns focus.
         # Check even the last launch, before updating follow-up context or undo.
         if result["ok"] and self.stopped:
@@ -282,11 +289,13 @@ class BrainSession:
             cmd_id=cmd_id, command=cmd.kind.value, mode=self.mode.value, provider=provider_name,
             ok=result["ok"], dispatch_ms=(start - t_start) * 1000, feedback_ms=elapsed,
         ))
-        if result["status"] == "verified":
+        if partial or result["status"] == "verified":
             if undoing:
-                self.undo_stack.pop()
+                # A partial restoration updates the native entry in place.
+                if not partial:
+                    self.undo_stack.pop()
             elif cmd.kind in (CommandKind.MOVE_WINDOW, CommandKind.MAXIMIZE):
-                if result.get("evidence") == "AX position and size matched":
+                if partial or result.get("evidence") == "AX position and size matched":
                     self.undo_stack.append(UndoEntry(cmd_id, target))
                     self.undo_stack = self.undo_stack[-32:]
             elif not cmd.is_read_only:
@@ -636,6 +645,13 @@ class CanopyBrainServer:
                             or not session.review.resolve(env)):
                         await emit("error", {"code": "unexpected_review", "message": "No matching review"})
                 elif env.type == "action.result":
+                    if env.data.get("partial_change") is True and (
+                        not task_events or env.data.get("cmd_id") != last_observed_command
+                    ):
+                        # Force failure with no undo entry. Legacy observations
+                        # carry no proof they belong to this command.
+                        env.data.update(partial_change=False, retryable=False, verified=False,
+                                        ok=False, message="No correlated window observation")
                     if task_events and env.data.get("ok") is True and (
                         env.data.get("cmd_id") != last_observed_command or not session.active_app
                     ):
