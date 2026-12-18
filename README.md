@@ -8,7 +8,7 @@ Canopy is a macOS desktop agent with a Swift client, a Python decision service a
 
 The local Mac client can open and verify named applications, issue signed Accessibility actions and report missing evidence. A general planner can choose a fresh action after each verified result. The default demo provider cannot mutate the desktop through model-generated plans.
 
-The bilingual launch workflow and synthesized English speech were tested against native apps. TextEdit verified English and Hindi insertion through Accessibility. Hindi speech recognition, window placement and a matched Freefall comparison remain open. Review the [test matrix](docs/live-execution.md#development-mac-evidence--17-december-2026) before using the live modes.
+GPT-4.1 mini completed two-app activation from text and from a randomized image on the development Mac. A separate native test verified TextEdit window placement, undo, English and Hindi insertion and selection while Calculator was frontmost. A later helper rebuild could not revalidate the draft in the interactive approval test. [P0 results and reproduction steps](docs/live-execution.md#p0-test-results) distinguish the passing runs from the remaining gaps. A matched Freefall comparison is still pending.
 
 ## Quick Start
 

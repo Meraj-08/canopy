@@ -27,7 +27,7 @@ private final class SettingsKeyEditorModel: ObservableObject {
 
 /// Native macOS Settings view for models, Keychain API keys, cursor speed, Drive-mode consent, and spend cap.
 public struct CanopySettingsView: View {
-    @AppStorage("canopy.providerChain") private var providerChain = "gemini:gemini-2.5-flash,ollama:qwen2.5-vl"
+    @AppStorage("canopy.providerChain") private var providerChain = "fake:demo"
     @AppStorage("canopy.maxSpendUSD") private var maxSpendUSD = 2.0
     @AppStorage("canopy.driveConsent") private var driveConsent = false
     @AppStorage("canopy.confirmations") private var confirmations = true

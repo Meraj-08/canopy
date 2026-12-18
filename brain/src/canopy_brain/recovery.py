@@ -7,7 +7,7 @@ import re
 from typing import TYPE_CHECKING
 
 from .commands import CommandKind as K, CommandParseError, parse_command
-from .goal_check import normalize_app, receipt, verify_goal
+from .goal_check import activation_targets, activation_verdict, normalize_app, receipt, verify_goal
 from .guardrails import PromptInjectionGuard
 from .protocol import AXElement
 
@@ -71,6 +71,7 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
     inference = 0.0
     rejected = 0
     completed = set()
+    activation = activation_targets(goal)
 
     def finish(status, message):
         task.status, task.summary = status, message
@@ -123,7 +124,7 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                 repeated_open = cmd.kind == K.OPEN and any(
                     r["action"] == "open" and r["after"] == destination for r in receipts
                 )
-                if cmd.kind == K.DONE or repeated_open:
+                if cmd.kind == K.DONE or (repeated_open and not activation):
                     if not receipts or history[-1]["status"] != "verified":
                         return finish("unverified", "No verified actions")
                     passed, latency = await verify_goal(session, goal, receipts, redactions)
@@ -143,8 +144,18 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                     return finish("blocked", "Use an observed control")
                 if cmd.kind == K.OPEN and not destination:
                     return finish("blocked", "Unsupported application")
+                if activation:
+                    expected, final = activation
+                    if final != expected[-1]:
+                        return finish("blocked", "Requested final application conflicts with sequence")
+                    opened = sum(r["action"] == "open" for r in receipts)
+                    if cmd.kind == K.OPEN:
+                        if opened >= len(expected) or cmd.args["target"].lower() != expected[opened]:
+                            return finish("blocked", "Activation is outside the requested order")
+                    elif cmd.kind not in {K.INSPECT, K.VERIFY}:
+                        return finish("blocked", "Only application switching was requested")
                 key = (app, cmd.fingerprint)
-                if key in completed:
+                if key in completed and not (activation and cmd.kind == K.OPEN):
                     return finish("blocked", "Repeated action after verification")
                 if cmd.element_ref is not None and cmd.element_ref not in session.elements:
                     if rejected >= 2:
@@ -176,6 +187,9 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                 safe = GUARD.quarantine(session.privacy.scrub_text(evidence)[0])[0][:200]
                 if result["ok"]:
                     receipts.append(receipt(cmd, app, session.active_app, safe, goal))
+                    if (activation and activation_verdict(goal, receipts, session.active_app)
+                            and not challenge_visible(session.elements)):
+                        return finish("completed", f"Verified requested order of {len(activation[0])} applications")
                 history.append(dict(action=cmd.kind.value, ref=cmd.element_ref, status=result["status"],
                                     app_before=app, after=session.active_app, target=cmd.args.get("target") if cmd.kind == K.OPEN else None, evidence=safe))
     except CommandParseError:

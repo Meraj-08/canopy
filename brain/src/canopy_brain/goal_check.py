@@ -84,7 +84,7 @@ _ACTIVATE = re.compile(
 _FINAL = re.compile(rf"(?:finish|end) with ({_APP}) (?:frontmost|in front|active)", re.I)
 
 
-def activation_verdict(goal: str, receipts: list[dict], final_app: str | None) -> bool | None:
+def activation_targets(goal: str) -> tuple[list[str], str] | None:
     """Only recognize entire sequences of explicit activation clauses.
 
     Compare identities and order, never substrings of the user's request. Unknown
@@ -102,6 +102,14 @@ def activation_verdict(goal: str, receipts: list[dict], final_app: str | None) -
             return None
     if not expected:
         return None
+    return expected, final or expected[-1]
+
+
+def activation_verdict(goal: str, receipts: list[dict], final_app: str | None) -> bool | None:
+    targets = activation_targets(goal)
+    if targets is None:
+        return None
+    expected, final = targets
     opened = [APP_NAMES.get(r["after"], "").lower() for r in receipts if r["action"] == "open"]
     return (all(r["action"] in ("open", "verify", "inspect") for r in receipts)
-            and opened == expected and APP_NAMES.get(final_app, "").lower() == (final or expected[-1]))
+            and opened == expected and APP_NAMES.get(final_app, "").lower() == final)

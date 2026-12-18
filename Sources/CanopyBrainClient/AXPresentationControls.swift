@@ -11,10 +11,19 @@ struct AXPresentationControls {
     enum State: Equatable {
         case slider(AXPresentationPolicy.Slider)
         case choice(String)
+        case section(AXPresentationPolicy.Section, Bool)
     }
 
     static func state(_ control: AXUIElement, role: String) -> State? {
         switch role {
+        case kAXDisclosureTriangleRole, "AXTab", kAXRadioButtonRole:
+            guard let section = AXPresentationPolicy.Section(
+                role: role, subrole: control.string(kAXSubroleAttribute)
+            ) else { return nil }
+            let attribute = section == .tab ? kAXSelectedAttribute : kAXExpandedAttribute
+            guard let value = control.read(attribute) as? NSNumber,
+                  value.doubleValue == 0 || value.doubleValue == 1 else { return nil }
+            return .section(section, value.boolValue)
         case kAXSliderRole:
             guard let minimum = control.read(kAXMinValueAttribute) as? NSNumber,
                   let maximum = control.read(kAXMaxValueAttribute) as? NSNumber,
@@ -67,6 +76,26 @@ struct AXPresentationControls {
         return await verify("AX button title changed to its inverse") {
             control.element(kAXWindowAttribute) == window && control.string(kAXRoleAttribute) == snapshot.role &&
             control.rawLabel == inverse
+        }
+    }
+
+    func section(_ action: DesktopAction, control: AXUIElement, observed: State?,
+                 snapshot: AXElementSnapshot, elements: [AXElementSnapshot]) async -> DesktopResult {
+        func matches() -> Bool {
+            control.element(kAXWindowAttribute) == window && control.rawLabel == snapshot.label &&
+            control.string(kAXRoleAttribute) == snapshot.role && control.bool(kAXEnabledAttribute) == true &&
+            !control.sensitive
+        }
+        guard case .section(let section, let before) = observed,
+              stillCurrent(), matches(),
+              case .section(let now, let current) = Self.state(control, role: snapshot.role), now == section,
+              let expected = section.target(for: action, snapshot: snapshot, elements: elements,
+                                            observed: before, current: current),
+              !Task.isCancelled, Self.perform(kAXPressAction, on: control)
+        else { return .failure("Section must be a unique, unchanged, readable presentation control") }
+        let evidence = section == .tab ? "AX tab selected" : (expected ? "AX section expanded" : "AX section collapsed")
+        return await verify(evidence) {
+            matches() && Self.state(control, role: snapshot.role) == .section(section, expected)
         }
     }
 

@@ -98,7 +98,7 @@ public final class DesktopActionExecutor {
                 if !name.isEmpty {
                     presentationStates[ref] = AXPresentationControls.state(element, role: role)
                 }
-                if role == kAXCheckBoxRole || role == kAXRadioButtonRole {
+                if role == kAXCheckBoxRole || (role == kAXRadioButtonRole && element.string(kAXSubroleAttribute) != "AXTabButton") {
                     states[ref] = element.binaryState
                 }
                 elements.append(snapshot)
@@ -263,6 +263,12 @@ public final class DesktopActionExecutor {
             }
             return .success("Unique AX label matched")
         case "ax_press", "click":
+            if let id = action.element, let el = referenced, let old = snapshots[id],
+               old.role == kAXDisclosureTriangleRole || old.role == "AXTab" ||
+               (old.role == kAXRadioButtonRole && el.string(kAXSubroleAttribute) == "AXTabButton") {
+                return await controls.section(action, control: el, observed: presentationStates[id],
+                                              snapshot: old, elements: Array(snapshots.values))
+            }
             if let id = action.element, let el = referenced, let old = snapshots[id],
                old.role == kAXButtonRole || old.role == kAXMenuButtonRole {
                 return await controls.button(action, control: el, snapshot: old, elements: Array(snapshots.values))

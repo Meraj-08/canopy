@@ -21,11 +21,42 @@ For general planning, configure a provider in Settings before starting a session
 
 1. The client and brain authenticate using a per-launch owner token. Only one task runs per connection. A second request receives a busy error.
 2. The Mac sends the observed bundle and accessibility references. The planner receives sanitized labels without field values. The server drops speculative commands after the next step and requests a new observation through the client's post-action refresh.
-3. The native executor checks the application, session, command ID, action arguments, expiry and single-use permit. Supported actions include named launches, placement, accessible text updates, vertical scrolling, focus and a small set of presentation controls. Arbitrary coordinate clicks are disabled.
+3. The native executor checks the application, session, command ID, action arguments, expiry and single-use permit. Supported actions include named launches, placement, accessible text updates, vertical scrolling, focus and allowlisted presentation controls, slider changes, and text navigation shortcuts. Arbitrary coordinate clicks are disabled.
 4. The client returns `action.result` with the same session and command ID. A positive acknowledgement needs both `verified` and evidence. A detached client, preview, denial, unsupported action or unverified mutation cannot establish success.
 5. The planner can reassess at most two stale reference failures explicitly rejected before input. A timeout, ambiguous effect or unexpected application switch ends the attempt. The general planner has a ten-turn, 90-second limit and a 12-second action timeout.
 
-A completed planner task means the client verified individual actions and the planner declared the goal complete. This does not independently establish every possible natural-language goal. Confirmation-required actions stop for review. Live window undo requires a verified inverse and is currently unavailable.
+The macOS app negotiates `task.started` and tags each updated Accessibility snapshot with the pending command ID. A mismatched success cannot count as a verified action. Changing modes invalidates the active session. Background actions stay on the observed bundle. With Live enabled, the client requests one matching window by process, bundle and bounds. It skips ambiguous or sensitive captures. A fresh Accessibility update discards the old image. Accessibility checks cannot identify secrets visible only as pixels. Keep Live off around sensitive material.
+
+For explicit app-switch sequences, Canopy checks the requested order before dispatch and compares the observed bundle IDs after each activation. For other goals, a separate model request assesses the verified receipts. Only a single `complete` verdict is accepted. The reviewer cannot issue actions. The same provider can handle both calls, so this verdict can still be wrong.
+
+Proposed text mutations pause for a single review. The client checks the same editor, selection, prior contents, window and process again before applying an approved edit. Approval expires after 30 seconds. Decline, expiry or target changes stop the task. Payments, sends and deletions still require manual handling.
+
+### Supported actions
+
+| Request or planner command | Scope |
+| --- | --- |
+| `move TextEdit to left on display 2` | Displays follow AppKit order, starting at 1. Halves and quadrants use the visible work area. |
+| `move TextEdit to frame 40 80 720 500` | Absolute Accessibility points. The requested rectangle must fit a single display. |
+| `undo` | Restore verified move, resize or maximize geometry for the same unchanged window. No inverse for minimization or content edits. |
+| `press cmd+a`, `press right`, `press shift+left` | Change the selected UTF-16 range without posting global keys or modifying the text. |
+| `menu "View" "Show Toolbar"` | Requires a unique enabled item and a readable inverse title. |
+| `select #4 "Large"`, `drag #7 75` | Known dropdown choices or a size/zoom slider percentage. Element IDs must come from the current observation. |
+| `ax_press #8` | Verified view toggles, approved tabs, disclosure triangles and binary appearance settings. |
+
+## P0 test results
+
+Development Mac, 18 December 2026. The timings below are individual runs from request submission to final task result. They exclude boot and setup time.
+
+| Scenario | Result and scope |
+| --- | --- |
+| Live text planner | GPT-4.1 mini via OpenRouter activated Calculator then TextEdit in 7.923 s. The runner checked both foreground identities. |
+| Live vision planner | A randomized synthetic AppKit card showed TextEdit then Calculator. The model read the JPEG and activated the two real apps in order in 14.031 s. No private desktop image was sent. Real ScreenCaptureKit capture remains unqualified. |
+| Background input | The first approved native runner inserted English and Hindi into a temporary TextEdit document, checked selection shortcuts, and compared pointer position before and after each action with Calculator frontmost. It did not simulate concurrent human typing. |
+| Placement and undo | The earlier helper changed a disposable TextEdit window’s position and size, then verified restoration with an independent AX read. This used the native placement API directly. The socket path and additional displays have automated test coverage. |
+| Interactive review | The initial panel exited early. Its replacement passed a standalone display check. The rebuilt helper passed the permission check but could not validate the blank TextEdit target on retry, so the write did not run. A later native retest stopped on the same precondition. Approval, denial, expiry, target changes and replay passed automated tests. |
+| Other checks | 121 Python tests and 210 Swift tests passed with all optional flags enabled, including live ixigo navigation, Vision and TextEdit delivery. The new menu, dropdown, disclosure, tab and slider policies have automated tests only. |
+
+Early model runs proposed a missing control, used bundle IDs, repeated an activation or lost foreground focus. These attempts did not establish success. The runner rejects actions outside the test's expected scope. The final successful runs do not establish a completion rate or a lead over Freefall. General drag-and-drop, unrestricted keyboard workflows, real multi-display validation and the full Skydive walkthrough remain open.
 
 ## Reproduce the checks
 
@@ -33,13 +64,26 @@ Run from the repository root. The live scenarios change the foreground applicati
 
 ```sh
 .venv/bin/python -m unittest discover -s brain/tests
-./scripts/test.sh
+CANOPY_WEB_SMOKE=1 CANOPY_DOCUMENT_TEST=1 CANOPY_VISION_TEST=1 ./scripts/test.sh
 .venv/bin/python scripts/smoke-live.py --protocol-only
 .venv/bin/python scripts/smoke-live.py --local-loop
 .venv/bin/python scripts/smoke-live.py --loop
 .venv/bin/python scripts/smoke-live.py --delivery-only
 .venv/bin/python scripts/smoke-live.py --voice-only en
 ```
+
+Live model tests use the configured provider key and can incur charges. The visual scenario also requires the local Whisper runtime to start a Live session. It sends no microphone audio.
+
+```sh
+.venv/bin/python scripts/smoke-live.py --model openrouter:openai/gpt-4.1-mini
+.venv/bin/python scripts/smoke-live.py --visual-model openrouter:openai/gpt-4.1-mini
+./scripts/build-smoke.sh
+# Approve dist/CanopyLiveSmoke.app in macOS Accessibility after building.
+.venv/bin/python scripts/smoke-live.py --native-app
+.venv/bin/python scripts/smoke-live.py --review-app
+```
+
+The ad-hoc helper signature can change on rebuild. If macOS still associates the enabled row with the old build, remove that helper row and add the new app again. The review test only proposes inserting the literal words “send email” in a disposable file.
 
 The speech scenario requires macOS speech synthesis, FFmpeg and a local Whisper binary and multilingual model. Without flags the smoke script tests English and Hindi insertion into a disposable TextEdit document. It checks Accessibility, process, document URL and actual text before proceeding. A blocked check counts as a failure.
 
@@ -53,9 +97,9 @@ When the test executable is packaged as `dist/CanopyLiveSmoke.app` and enabled i
 | Scripted planner with native applications | Open, verify, open, verify passed in one task. This used a deterministic planner fixture. |
 | Missing evidence | Swift and Python returned unverified for both English and Hindi text actions. |
 | Local speech | Synthesized English opened Calculator through Whisper. The base model missed Hindi samples. No microphone was used. |
-| TextEdit draft | Disk contents, URL delivery and foreground application passed. On 18 December the approved test app verified English and Hindi insertion by AX readback. The first draft changed after readback and was retained. A second run passed both checks and cleaned up its draft. Window placement remains unverified. |
+| TextEdit draft | Disk contents, URL delivery and foreground application passed. On 18 December the approved test app verified English and Hindi insertion by AX readback. The first draft changed after readback and was retained. A second run passed both checks and cleaned up its draft. See the later P0 placement check above. |
 | Browser | Live ixigo navigation passed. YouTube exact-title selection and destination verification used local WebKit fixtures. |
 | Canopy app | Cursor visibility, preview, success, no-effect and cancellation checks passed. |
-| Recovery | Controlled observations covered stale references, replay, ambiguity, human checks and timeout. No live cloud planner was used. |
+| Recovery | Controlled observations covered stale references, replay, ambiguity, human checks and timeout. This earlier check used no live cloud planner. |
 
 [Benchmark plan](benchmark.md) covers the remaining matched-task comparison against Freefall and the Skydive walkthrough.

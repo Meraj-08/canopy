@@ -28,11 +28,16 @@ private struct Draft {
             [url], withApplicationAt: URL(fileURLWithPath: "/System/Applications/TextEdit.app"),
             configuration: configuration)
         let draft = Draft(file: url, editor: app)
-        for _ in 0..<50 {
+        for _ in 0..<100 {
             if draft.text == "" { return draft }
             try await Task.sleep(for: .milliseconds(100))
         }
-        throw Failure("Could not confirm the temporary TextEdit editor. No input attempted. \(url.path)")
+        let detail: String
+        if app.isTerminated || app.bundleIdentifier != bundle { detail = "TextEdit process changed" }
+        else if draft.window == nil { detail = "focused window or document URL did not match" }
+        else if draft.text == nil { detail = "focused text area or readable value unavailable" }
+        else { detail = "draft is no longer blank" }
+        throw Failure("Could not confirm the temporary editor (\(detail)). No input attempted. \(url.path)")
     }
 
     private func attribute(_ ui: AXUIElement, _ key: String) -> CFTypeRef? {

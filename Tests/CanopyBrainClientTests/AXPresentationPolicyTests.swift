@@ -6,6 +6,48 @@ import Testing
 struct AXPresentationPolicyTests {
     typealias Policy = AXPresentationPolicy
 
+    private func sectionTarget(_ label: String, role: String = "AXDisclosureTriangle", subrole: String = "",
+                               observed: Bool = false, current: Bool = false, secure: Bool = false,
+                               enabled: Bool = true, duplicate: Bool = false, args: String = "{}",
+                               kind: String = "ax_press") throws -> Bool? {
+        let wire = #"{"kind":"\#(kind)","cmd_id":"test","element":7,"args":\#(args)}"#
+        let action = try JSONDecoder().decode(DesktopAction.self, from: Data(wire.utf8))
+        let control = AXElementSnapshot(ref: 7, role: role, label: label, frame: [0,0,28,20],
+                                        enabled: enabled, secure: secure)
+        return Policy.Section(role: role, subrole: subrole)?.target(
+            for: action, snapshot: control, elements: duplicate ? [control, control] : [control],
+            observed: observed, current: current
+        )
+    }
+
+    @Test func disclosureReadsBothDirections() throws {
+        #expect(try sectionTarget("Details") == true)
+        #expect(try sectionTarget("Options", observed: true, current: true, kind: "click") == false)
+        #expect(try sectionTarget("Details", current: true) == nil)
+        #expect(try sectionTarget("Details", observed: true) == nil)
+    }
+
+    @Test func tabSelectionRequiresAChangeAndExactRole() throws {
+        #expect(try sectionTarget("Editor", role: "AXTab", kind: "click") == true)
+        #expect(try sectionTarget("General", role: "AXRadioButton", subrole: "AXTabButton") == true)
+        #expect(try sectionTarget("Editor", role: "AXTab", observed: true, current: true) == nil)
+        #expect(try sectionTarget("Editor", role: "AXRadioButton") == nil)
+        #expect(try sectionTarget("Editor", role: "AXButton") == nil)
+    }
+
+    @Test func sectionsRejectSensitiveAmbiguousAndNonsemanticTargets() throws {
+        for role in ["AXDisclosureTriangle", "AXTab"] {
+            #expect(try sectionTarget("General", role: role, secure: true) == nil)
+            #expect(try sectionTarget("General", role: role, enabled: false) == nil)
+            #expect(try sectionTarget("General", role: role, duplicate: true) == nil)
+            #expect(try sectionTarget("General", role: role, args: #"{"x": 1, "y": 2}"#) == nil)
+            #expect(try sectionTarget("General", role: role, args: #"{"count": 2}"#) == nil)
+            for label in ["Reveal Password", "Delete", "Billing", "General\nSend", ""] {
+                #expect(try sectionTarget(label, role: role) == nil)
+            }
+        }
+    }
+
     @Test func reversibleMenuPathsOnly() {
         for name in ["Sidebar", "Line Numbers", "Ruler", "Toolbar", "Grid", "Status Bar"] {
             #expect(Policy.inverseMenu(section: "View", item: "Show " + name) == "Hide " + name)

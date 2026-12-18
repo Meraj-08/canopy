@@ -24,14 +24,51 @@ enum AXPresentationPolicy {
 
     static func acceptsPress(_ action: DesktopAction, snapshot: AXElementSnapshot,
                              elements: [AXElementSnapshot]) -> Bool {
+        isSinglePress(action, snapshot: snapshot, elements: elements)
+            && (snapshot.role == "AXButton" || snapshot.role == "AXMenuButton")
+            && inverseTitle(snapshot.label) != nil
+    }
+
+    private static func isSinglePress(_ action: DesktopAction, snapshot: AXElementSnapshot,
+                                      elements: [AXElementSnapshot]) -> Bool {
         guard action.kind == "click" || action.kind == "ax_press",
-              snapshot.role == "AXButton" || snapshot.role == "AXMenuButton",
               action.args.x == nil, action.args.y == nil, action.args.button ?? "left" == "left",
               action.args.count ?? 1 == 1, snapshot.enabled, !snapshot.secure,
-              action.element == snapshot.ref, inverseTitle(snapshot.label) != nil,
+              action.element == snapshot.ref,
               AXControlPolicy.uniqueRef(matching: snapshot.label, in: elements) == snapshot.ref
         else { return false }
         return true
+    }
+
+    enum Section: Equatable {
+        case disclosure, tab
+
+        init?(role: String, subrole: String) {
+            switch (role, subrole) {
+            case ("AXDisclosureTriangle", _): self = .disclosure
+            case ("AXTab", _), ("AXRadioButton", "AXTabButton"): self = .tab
+            default: return nil
+            }
+        }
+
+        func target(for action: DesktopAction, snapshot: AXElementSnapshot, elements: [AXElementSnapshot],
+                    observed: Bool, current: Bool) -> Bool? {
+            guard observed == current, isSinglePress(action, snapshot: snapshot, elements: elements) else { return nil }
+            switch self {
+            case .disclosure:
+                guard snapshot.role == "AXDisclosureTriangle",
+                      ["Details", "More Details", "Options", "More Options", "Appearance", "Layout",
+                       "Formatting", "Preview", "Inspector", "General", "Display", "View Options"]
+                        .contains(snapshot.label) else { return nil }
+                return !current
+            case .tab:
+                guard !current, ["AXTab", "AXRadioButton"].contains(snapshot.role),
+                      ["General", "Appearance", "View", "Layout", "Display", "Preview", "Editor",
+                       "Text", "Formatting", "Fonts", "Colors", "Style", "Inspector", "Sidebar",
+                       "Advanced", "New Document", "Open and Save"].contains(snapshot.label) else { return nil }
+                return true
+            }
+        }
     }
 
     private static let choices: [String: Set<String>] = [

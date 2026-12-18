@@ -74,3 +74,12 @@ class GoalCheckTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(activation_verdict(request, [a, b], b["after"]))
         self.assertFalse(activation_verdict(request, [a, b], a["after"]))
         self.assertIsNone(activation_verdict(request + " Write hello", [a, b], b["after"]))
+
+    async def test_explicit_switch_guard_precedes_any_desktop_effect(self):
+        for line in ("open Safari", "press cmd+a", "move_window TextEdit left"):
+            status = await self.run_case([[line]], goal="Bring Calculator to the foreground")
+            self.assertEqual(status, "blocked")
+            self.assertFalse(self.issued)
+        status = await self.run_case([["open Calculator"]], goal="Bring Calculator to the foreground")
+        self.assertEqual(status, "completed")
+        self.assertEqual(len(self.prompts), 1)

@@ -53,9 +53,9 @@ PLIST
         make_dock_icon Resources/CanopyIcon.png "$bundle/Contents/Resources/Canopy.icns"
         plist="$bundle/Contents/Info.plist"
         plutil -insert CFBundleIconFile -string Canopy.icns "$plist"
-        plutil -insert NSScreenCaptureUsageDescription -string "Capture only the region you select for a local poster." "$plist"
+        plutil -insert NSScreenCaptureUsageDescription -string "Capture a selected poster region or share a checked app window with your configured planner during Live mode." "$plist"
         plutil -insert NSCameraUsageDescription -string "Play rock paper scissors using hand poses on this Mac." "$plist"
-        plutil -insert NSMicrophoneUsageDescription -string "Record a short voice command for review." "$plist"
+        plutil -insert NSMicrophoneUsageDescription -string "Record a voice command or listen for commands while Live mode is on." "$plist"
         plutil -insert NSSpeechRecognitionUsageDescription -string "Transcribe recorded commands using Apple Speech." "$plist"
         if [[ -n "${CANOPY_WHISPER_DIR:-}" ]]; then
             model="$CANOPY_WHISPER_DIR/ggml-base.bin"
