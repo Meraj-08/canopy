@@ -3,13 +3,15 @@ import AppKit
 /// All positions below are global accessibility points, not backing pixels.
 /// Keep NSScreen.screens order intact so "display 1" always means the menu-bar display.
 struct WindowDisplay: Equatable, Sendable {
+    let id: CGDirectDisplayID
     let bounds: CGRect
     let workArea: CGRect
 
-    init(cocoaBounds: CGRect, visible: CGRect, primaryTop: CGFloat) {
+    init(id: CGDirectDisplayID, cocoaBounds: CGRect, visible: CGRect, primaryTop: CGFloat) {
         func convert(_ rect: CGRect) -> CGRect {
             CGRect(x: rect.minX, y: primaryTop - rect.maxY, width: rect.width, height: rect.height)
         }
+        self.id = id
         bounds = convert(cocoaBounds)
         workArea = convert(visible)
     }
@@ -17,9 +19,15 @@ struct WindowDisplay: Equatable, Sendable {
     @MainActor static func current() -> [WindowDisplay] {
         let screens = NSScreen.screens
         guard let primary = screens.first else { return [] }
-        return screens.map {
-            WindowDisplay(cocoaBounds: $0.frame, visible: $0.visibleFrame, primaryTop: primary.frame.maxY)
+        var displays: [Self] = []
+        for screen in screens {
+            // Never skip a screen and silently renumber subsequent destinations.
+            guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+                  number.uint32Value != kCGNullDirectDisplay else { return [] }
+            displays.append(Self(id: number.uint32Value, cocoaBounds: screen.frame,
+                                 visible: screen.visibleFrame, primaryTop: primary.frame.maxY))
         }
+        return displays
     }
 
     static func destination(_ request: String, window: CGRect, displays: [Self]) -> CGRect? {
@@ -49,13 +57,15 @@ struct WindowDisplay: Equatable, Sendable {
                                            workArea: destination.workArea)
     }
 
-    /// Requiring the old display and work area to remain present avoids restoring
-    /// onto a disconnected monitor or under a relocated menu bar.
-    static func canRestore(_ frame: CGRect, displays: [Self]) -> Bool {
-        let center = CGPoint(x: frame.midX, y: frame.midY)
-        return displays.contains {
-            $0.bounds.contains(center) && frame.minY >= $0.workArea.minY - 2 &&
-            frame.minY + 24 <= $0.workArea.maxY
-        }
+    static func containing(_ frame: CGRect, displays: [Self]) -> Self? {
+        guard frame.size.width > 0, frame.size.height > 0, !frame.isInfinite,
+              frame.minX.isFinite, frame.minY.isFinite, frame.maxX.isFinite, frame.maxY.isFinite
+        else { return nil }
+        let candidates = displays.filter { $0.workArea.contains(frame) }
+        return candidates.count == 1 ? candidates.first : nil
+    }
+
+    static func canRestore(_ frame: CGRect, on id: CGDirectDisplayID, displays: [Self]) -> Bool {
+        containing(frame, displays: displays)?.id == id
     }
 }

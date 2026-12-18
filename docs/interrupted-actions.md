@@ -58,3 +58,18 @@ identity, observation-only recovery and stale completions. `InterruptionGuardTes
 suspends a synthetic write across retirement and tests workflow admission and
 target matching. The Python fixtures also inject failures before and after
 receipt delivery. These tests do not operate real applications.
+
+## Signed window Undo
+
+A completed or explicitly reported partial placement can be undone only on
+the same session and native window. The Brain signs `undo:<placement ID>`
+for the top entry. A correlated partial restoration preserves that ID and
+the original frame for another explicit Undo. Losing the receipt during
+placement or restoration retires the session, including older entries.
+
+Run `python scripts/test-window-undo.py -v` with the installed Brain environment
+and Swift compiler. The harness passes signed actions and retirement events
+from the in-memory Brain to a synthetic Swift window. Reconnecting preserves
+the synthetic frame while replacing the session, permit cache and history.
+The first new placement can restore only the frame observed after interruption.
+The test uses no desktop input or real display changes.

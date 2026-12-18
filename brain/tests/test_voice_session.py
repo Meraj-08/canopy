@@ -221,7 +221,7 @@ class TestTaskLifecycle(VoiceSessionFixture):
         self.submit("undo.request")
         await self.read("task.started")
         undo = (await self.read("action.execute")).data
-        self.assertEqual(undo["args"]["position"], "undo")
+        self.assertEqual(undo["args"]["position"], "undo:" + move)
         self.submit("ax.elements", cmd_id=undo["cmd_id"], active_app=self.editor, elements=[])
         self.submit("action.result", cmd_id=undo["cmd_id"], ok=True, verified=True, evidence="Restored")
         self.assertEqual((await self.read("task.updated")).data["task"]["status"], "verified")
