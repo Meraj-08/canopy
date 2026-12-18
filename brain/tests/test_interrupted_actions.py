@@ -1,5 +1,6 @@
 """Delayed synthetic native writes over the authenticated in-memory bridge."""
 import asyncio
+from unittest.mock import AsyncMock
 
 if __package__:
     from .test_voice_session import VoiceSessionFixture, SPEECH
@@ -120,6 +121,31 @@ class InterruptedActions(VoiceSessionFixture):
         self.submit("task.dismiss")
         self.assert_retired((await self.read("task.updated")).data["task"])
         await self.reject_late_result(first)
+
+    async def test_terminal_receipt_failure_retires_before_next_request(self):
+        failed = asyncio.Event()
+        send = self.socket.send
+
+        async def fail_receipt(wire):
+            if Envelope.from_json(wire).type == "task.updated":
+                failed.set()
+                raise OSError("terminal receipt lost")
+            await send(wire)
+
+        self.socket.close = AsyncMock()
+        self.socket.send = fail_receipt
+        first = await self.begin()
+        self.release.set()
+        await first
+        await asyncio.wait_for(failed.wait(), 1)
+        self.socket.send = send
+        self.submit("input.text.append", text="scroll down")
+        self.assertEqual((await self.read("error")).data["code"], "inactive")
+        self.socket.close.assert_awaited_once()
+        self.assertEqual(self.session.interrupted_cmd_id, "0001")
+        self.assertTrue(self.session.stopped)
+        self.assertIsNone(self.session.active_app)
+        self.assertEqual(self.effects, ["0001"])
 
     async def test_transport_failure_after_delivery(self):
         async def sent_then_failed(wire):
@@ -248,3 +274,34 @@ class InterruptedActions(VoiceSessionFixture):
         task = (await self.read("task.updated")).data["task"]
         self.assertEqual((task["status"], task["commands_verified"]), ("completed", 1))
         await self.read("budget.update")
+
+
+class InterruptedLegacyUndo(VoiceSessionFixture):
+    async def test_lost_undo_receipt_never_reopens_history(self):
+        for position in ("left", "right"):
+            self.submit("input.text.append", text="move TextEdit " + position)
+            move = (await self.read("action.execute")).data
+            self.submit("action.result", cmd_id=move["cmd_id"], ok=True, verified=True,
+                        evidence="AX position and size matched")
+            await self.read("task.updated")
+            await self.read("budget.update")
+        self.assertEqual(len(self.session.undo_stack), 2)
+        self.submit("undo.request")
+        undo = (await self.read("action.execute")).data
+        send = self.socket.send
+
+        async def delivered_then_failed(wire):
+            await send(wire)
+            if Envelope.from_json(wire).type == "undo.result":
+                raise OSError("delivery uncertain")
+
+        self.socket.send = delivered_then_failed
+        self.socket.close = AsyncMock(side_effect=OSError("already closed"))
+        self.submit("action.result", cmd_id=undo["cmd_id"], ok=True, verified=True, evidence="Restored")
+        await self.read("undo.result")
+        self.submit("undo.request")
+        self.assertEqual((await self.read("error")).data["code"], "inactive")
+        self.socket.close.assert_awaited_once()
+        self.assertEqual(self.session.interrupted_cmd_id, undo["cmd_id"])
+        self.assertFalse(self.session.undo_stack)
+        self.assertTrue(self.socket.sent.empty())

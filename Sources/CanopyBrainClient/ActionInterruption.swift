@@ -13,6 +13,10 @@ public struct ActionInterruption: Sendable {
 
     public init() {}
 
+    public func permitsLocalWorkflow(agentRunning: Bool, liveEnabled: Bool) -> Bool {
+        !agentRunning && !liveEnabled && executing == nil
+    }
+
     /// Hold the local execution slot until the native await actually returns.
     public mutating func begin(session: String, command: String) -> Ticket? {
         guard executing == nil, !needsObservation else { return nil }
@@ -36,14 +40,44 @@ public struct ActionInterruption: Sendable {
         awaitingReceipt = false
     }
 
-    /// Consume the first user request after interruption as observation only.
-    /// The caller checks generation, connection identity and AX target first.
-    public mutating func allowRequestAfterObservation() -> Bool {
-        guard executing == nil else { return false }
-        if needsObservation {
-            needsObservation = false
-            return false
-        }
-        return true
+    /// Called only after sending a fresh observation of the interrupted target.
+    public mutating func observedRecoveryTarget() {
+        guard executing == nil else { return }
+        needsObservation = false
     }
+}
+
+/// Owned by the WebSocket actor. The receiver can cancel the child even while
+/// the main-actor event consumer is suspended waiting for that child to finish.
+struct NativeActionSlot {
+    private var current: Task<DesktopResult, Never>?
+    private var retired = false
+
+    mutating func begin(_ operation: @escaping @MainActor @Sendable () async -> DesktopResult)
+        -> Task<DesktopResult, Never>? {
+        guard !retired, current == nil, !Task.isCancelled else { return nil }
+        let task = Task { @MainActor in
+            guard !Task.isCancelled else { return DesktopResult.interrupted }
+            return await operation()
+        }
+        current = task
+        return task
+    }
+
+    // Parse and invalidate on the receiver actor, before the event is queued
+    // behind the active action on the main actor.
+    mutating func receive(_ text: String, sessionID: String) -> BrainServerEvent? {
+        guard !retired, let event = BrainServerEvent.parse(jsonString: text, expectedSession: sessionID)
+        else { return nil }
+        if case .interruptedMutation = event { retire() }
+        return event
+    }
+
+    mutating func retire() {
+        retired = true
+        current?.cancel()
+    }
+
+    var busy: Bool { current != nil }
+    mutating func returned() { current = nil }
 }

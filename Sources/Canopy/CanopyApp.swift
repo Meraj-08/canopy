@@ -15,9 +15,9 @@ final class MenuBarPopoverModel: ObservableObject {
 
 @main
 struct CanopyApp: App {
-    @StateObject private var model = Workspace()
+    @StateObject private var model: Workspace
     @StateObject private var popover = MenuBarPopoverModel()
-    @StateObject private var liveSession = LiveSessionController()
+    @StateObject private var liveSession: LiveSessionController
     @StateObject private var telemetryModel = TelemetryDashboardModel()
     @StateObject private var routineModel = RoutineLibraryModel()
 
@@ -25,6 +25,9 @@ struct CanopyApp: App {
         if CommandLine.arguments.contains("--mascot-render-test") {
             exit(CanopyMascot.renderSmokeTest() ? 0 : 1)
         }
+        let session = LiveSessionController()
+        _liveSession = StateObject(wrappedValue: session)
+        _model = StateObject(wrappedValue: Workspace(liveSession: session))
     }
 
     var body: some Scene {
@@ -140,7 +143,7 @@ private struct MenuBarHost: View {
             Divider()
             HStack {
                 Button("Guide to " + (model.guideApp?.rawValue ?? "reviewed app")) { model.showGuide() }
-                    .disabled(model.running || liveSession.isRunning || liveSession.liveEnabled || model.guideApp == nil)
+                    .disabled(model.running || !liveSession.permitsLocalWorkflow || model.guideApp == nil)
                     .controlSize(.small)
                 Spacer()
                 Button("Quit Canopy") {
@@ -201,7 +204,10 @@ final class Workspace: ObservableObject {
     private let engine: Coordinator?
     let anchors = ["Atlas": NSView(), "Birch": NSView(), "Harbor": NSView()]
 
-    init() {
+    let liveSession: LiveSessionController
+
+    init(liveSession: LiveSessionController) {
+        self.liveSession = liveSession
         if CommandLine.arguments.contains("--self-test") || CommandLine.arguments.contains("--desktop-test") {
             engine = Coordinator(timeout: .milliseconds(150))
             return
@@ -257,7 +263,7 @@ final class Workspace: ObservableObject {
     }
 
     func run() {
-        guard !running, let engine else { return }
+        guard liveSession.permitsLocalWorkflow, !running, let engine else { return }
         running = true
         outcome = "Observing"
         status = live ? "Opening the bundled Field Notes fixture…" : "Checking the local note list…"

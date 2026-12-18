@@ -14,6 +14,23 @@ public struct DesktopObservation: Sendable {
     }
 }
 
+/// Local identity retained across executor replacement. Never sent over the socket.
+@MainActor public struct RecoveryTarget {
+    public let bundleID: String
+    let pid: pid_t?
+    let window: AXUIElement?
+
+    func accepts(_ observation: DesktopObservation, pid: pid_t, window: AXUIElement?) -> Bool {
+        guard observation.bundleID == bundleID, pid > 0, self.pid == nil || self.pid == pid,
+              let window, self.window == nil || self.window == window else { return false }
+        return observation.elements.contains { control in
+            control.enabled && !control.secure && !control.role.isEmpty &&
+                control.frame.count == 4 && control.frame.allSatisfy(\.isFinite) &&
+                control.frame[2] > 0 && control.frame[3] > 0
+        }
+    }
+}
+
 /// AX handles stay on the Mac. Each wire reference binds to one observed process, window
 /// and element. An ordinal in a fresh accessibility tree is never a substitute.
 @MainActor
@@ -38,6 +55,31 @@ public final class DesktopActionExecutor {
         self.ownerToken = ownerToken
         self.requiredPID = requiredPID
         self.requiredDocument = requiredDocument
+    }
+
+    public func recoveryTarget(for action: DesktopAction? = nil) -> RecoveryTarget? {
+        // Launch can create a process. New Document and Minimize can change focus
+        // within a process. Other writes must be checked on the same AX window.
+        if let action, action.kind == "open", let name = action.args.target,
+           let destination = DesktopAppLauncher.applications[name.lowercased()] {
+            return RecoveryTarget(bundleID: destination, pid: nil, window: nil)
+        }
+        guard let app, let bundle = app.bundleIdentifier else { return nil }
+        let changesWindow = action?.kind == "new_document" || action?.kind == "minimize"
+        return RecoveryTarget(bundleID: bundle, pid: app.processIdentifier, window: changesWindow ? nil : window)
+    }
+
+    public func observeForRecovery(_ target: RecoveryTarget, mode: BrainExecutionMode) -> DesktopObservation? {
+        guard let observation = observe(bundleID: target.bundleID), let app, !app.isTerminated,
+              mode == .background || (mode == .drive && app.isActive),
+              let window, target.accepts(observation, pid: app.processIdentifier, window: window),
+              window.string(kAXRoleAttribute) == kAXWindowRole,
+              let frame = AXTreeCrawler.frameAttribute(window), !frame.isEmpty else { return nil }
+        let root = AXUIElementCreateApplication(app.processIdentifier)
+        guard window == (root.element(kAXFocusedWindowAttribute) ?? root.element(kAXMainWindowAttribute)) else {
+            return nil
+        }
+        return observation
     }
 
     public func captureScope() -> WindowCaptureScope? {
@@ -433,6 +475,6 @@ extension AXUIElement {
     }
 
     func set(_ key: String, _ value: CFTypeRef) -> Bool {
-        AXUIElementSetAttributeValue(self, key as CFString, value) == .success
+        !Task.isCancelled && AXUIElementSetAttributeValue(self, key as CFString, value) == .success
     }
 }

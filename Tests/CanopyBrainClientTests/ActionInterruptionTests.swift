@@ -8,8 +8,8 @@ struct ActionInterruptionTests {
         let old = try #require(oldTicket)
         fence.stop()
         #expect(fence.draining)
-        let duringDrain = fence.allowRequestAfterObservation()
-        #expect(!duringDrain)
+        fence.observedRecoveryTarget()
+        #expect(fence.needsObservation)
         let beforeRefresh = fence.begin(session: "new", command: "0001")
         #expect(beforeRefresh == nil)
         fence.returned(old)
@@ -18,10 +18,8 @@ struct ActionInterruptionTests {
         #expect(fence.needsObservation)
         let blockedBeforeObservation = fence.begin(session: "new", command: "0001")
         #expect(blockedBeforeObservation == nil)
-        let refreshOnly = fence.allowRequestAfterObservation()
-        #expect(!refreshOnly)
-        let explicitRequest = fence.allowRequestAfterObservation()
-        #expect(explicitRequest)
+        fence.observedRecoveryTarget()
+        #expect(!fence.needsObservation)
         let newTicket = fence.begin(session: "new", command: "0001")
         let new = try #require(newTicket)
         fence.returned(old)
@@ -39,8 +37,8 @@ struct ActionInterruptionTests {
         fence.stop()
         fence.stop()
         #expect(fence.needsObservation)
-        let afterDoubleStop = fence.allowRequestAfterObservation()
-        #expect(!afterDoubleStop)
+        fence.observedRecoveryTarget()
+        #expect(!fence.needsObservation)
     }
 
     @Test func idleStopAndSettledTaskDoNotBlock() throws {
@@ -52,8 +50,7 @@ struct ActionInterruptionTests {
         fence.returned(ticket)
         fence.receivedTaskOutcome()
         fence.stop()
-        let settled = fence.allowRequestAfterObservation()
-        #expect(settled)
+        #expect(!fence.needsObservation)
     }
 
     @Test func serverRetirementRequiresMatchingSession() {
@@ -62,7 +59,8 @@ struct ActionInterruptionTests {
         #expect(BrainServerEvent.parse(jsonString: wire, expectedSession: "s") == .interruptedMutation(command: "0001"))
         var fence = ActionInterruption()
         fence.stop(serverReportedChange: true)
-        let afterTimeout = fence.allowRequestAfterObservation()
-        #expect(!afterTimeout)
+        #expect(fence.needsObservation)
+        fence.observedRecoveryTarget()
+        #expect(!fence.needsObservation)
     }
 }

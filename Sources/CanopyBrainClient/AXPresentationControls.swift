@@ -174,7 +174,7 @@ struct AXPresentationControls {
     }
 
     private static func perform(_ operation: String, on element: AXUIElement) -> Bool {
-        AXUIElementPerformAction(element, operation as CFString) == .success
+        !Task.isCancelled && AXUIElementPerformAction(element, operation as CFString) == .success
     }
 
     private static func child(_ parent: AXUIElement, role: String, title: String? = nil) -> AXUIElement? {

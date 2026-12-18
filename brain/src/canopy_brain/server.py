@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import websockets
+from websockets.exceptions import ConnectionClosed
 
 from .audio.stream import VoiceInput
 from .dispatch import DesktopDispatch
@@ -548,7 +549,7 @@ class CanopyBrainServer:
         last_observed_command = None
         accept_screen = False
 
-        async def report(outcome: dict[str, Any]) -> None:
+        async def report(outcome: dict[str, Any]) -> bool:
             task = outcome["task"]
             if task["status"] in ("timeout", "stopped") or (session.desktop and session.desktop.unacknowledged):
                 session.interrupt_mutation()
@@ -558,8 +559,24 @@ class CanopyBrainServer:
                                    "a new session with a fresh observation before continuing.")
                 if task["status"] not in ("timeout", "failed"):
                     task["status"] = "stopped"
-            await emit("task.updated", outcome)
+            return await deliver_receipt("task.updated", outcome)
+
+        async def deliver_receipt(kind: str, data: dict[str, Any]) -> bool:
+            try:
+                await emit(kind, data)
+            except Exception:
+                # A terminal send may have reached the client. Never replay it or
+                # admit a replacement mutation while the transport is closing.
+                session.interrupt_mutation()
+                if not session.stopped:
+                    session.stop_all()
+                try:
+                    await websocket.close()
+                except (OSError, ConnectionClosed):
+                    pass  # Transport already lost. The session stays retired.
+                return False
             session.turn_mutation = None
+            return True
 
         async def emit(kind: str, data: dict[str, Any]) -> None:
             sid = session.session_id if session else None
@@ -576,8 +593,7 @@ class CanopyBrainServer:
                             session.interrupt_mutation()
                             result.update(interrupted_cmd_id=session.interrupted_cmd_id,
                                           reason="Undo may have changed the app. Check it and reconnect.")
-                        await emit("undo.result", result)
-                        session.turn_mutation = None
+                        await deliver_receipt("undo.result", result)
                         return
                     summary = ("Original window placement restored" if result["status"] == "verified"
                                else result.get("reason") or "Window undo unavailable")
@@ -591,8 +607,8 @@ class CanopyBrainServer:
                     await emit("error", {"code": "task_failed", "message": "Planning or dispatch failed"})
                     return
                 outcome = {"task": {"status": "failed", "summary": "Planning or dispatch failed"}}
-            await report(outcome)
-            await emit("budget.update", session.budget.report())
+            if await report(outcome):
+                await emit("budget.update", session.budget.report())
 
         async def run_speech(text: str) -> None:
             # Reserve the worker during capture without blocking the socket reader.
@@ -798,7 +814,7 @@ class CanopyBrainServer:
                     await cancel()
                     await end_voice()
                     await report({"task": {"status": "stopped", "summary": "Stopped"}})
-        except websockets.exceptions.ConnectionClosed:
+        except ConnectionClosed:
             pass
         finally:
             if session:

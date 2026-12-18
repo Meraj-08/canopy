@@ -32,11 +32,15 @@ final class LiveSessionController: ObservableObject {
     private var companion = CompanionModel()
     private var executor: DesktopActionExecutor?
     private var observedBundle: String?
+    private var recoveryTarget: RecoveryTarget?
     private var connectedMode: BrainExecutionMode?
     private var connectionAttempt: Task<Void, Error>?
     private var generation = 0
     private var taskStarted = false
-    private var interruption = ActionInterruption()
+    @Published private var interruption = ActionInterruption()
+    var permitsLocalWorkflow: Bool {
+        interruption.permitsLocalWorkflow(agentRunning: isRunning, liveEnabled: liveEnabled)
+    }
     private let interruptedMessage = "An action may have changed the app. Check it, then submit a typed request to refresh only."
     private var mediaGeneration = 0
     private var observationGeneration = 0
@@ -72,16 +76,27 @@ final class LiveSessionController: ObservableObject {
                 overlayController.update(annotations: annotationStore.items, companion: companion)
 
                 guard !taskStarted else { return }
-                try await observeTarget(on: conn, refresh: liveEnabled && activeMode == .background)
-                guard requestedGeneration == generation else { return }
-                guard connection === conn, !taskStarted else { return }
-                guard interruption.allowRequestAfterObservation() else {
+                if interruption.needsObservation {
+                    guard let target = recoveryTarget,
+                          let observation = executor?.observeForRecovery(target, mode: mode) else {
+                        statusLine = "Focus the interrupted window in " + (recoveryTarget?.bundleID ?? "the original app")
+                            + " and retry the observation. No command sent."
+                        isRunning = false
+                        return
+                    }
+                    try await conn.sendAXElements(observation.elements, activeApp: observation.bundleID)
+                    guard requestedGeneration == generation, connection === conn, !taskStarted else { return }
+                    observedBundle = observation.bundleID
+                    interruption.observedRecoveryTarget()
+                    recoveryTarget = nil
                     statusLine = "App observed. No command sent. Check the result and issue a new instruction if needed."
                     companion.transition(to: .idle, text: statusLine)
                     overlayController.update(annotations: annotationStore.items, companion: companion)
                     isRunning = false
                     return
                 }
+                try await observeTarget(on: conn, refresh: liveEnabled && activeMode == .background)
+                guard requestedGeneration == generation, connection === conn, !taskStarted else { return }
                 statusLine = "Sent (\(mode.rawValue))"
                 try await conn.sendTextRequest(trimmed)
             } catch {
@@ -398,6 +413,7 @@ final class LiveSessionController: ObservableObject {
                 emergencyStop(reason: "Execution mode or background target changed")
                 return
             }
+            recoveryTarget = executor?.recoveryTarget()
             taskStarted = true
             isRunning = true
             statusLine = "Working…"
@@ -408,6 +424,7 @@ final class LiveSessionController: ObservableObject {
 
         case .taskUpdated(let status, let summary):
             interruption.receivedTaskOutcome()
+            recoveryTarget = nil
             taskStarted = false
             reviewPanel.dismiss()
             executor?.clearReview()
@@ -493,7 +510,14 @@ final class LiveSessionController: ObservableObject {
             emergencyStop(reason: interruptedMessage)
             return
         }
-        let result = await executor.execute(action, sessionID: sid, mode: activeMode)
+        if !["inspect", "verify", "wait"].contains(action.kind) {
+            recoveryTarget = executor.recoveryTarget(for: action)
+        }
+        let mode = activeMode
+        let result = await conn.executeNative(sessionID: sid) {
+            guard self.connection === conn, !Task.isCancelled else { return DesktopResult.interrupted }
+            return await executor.execute(action, sessionID: sid, mode: mode)
+        }
         interruption.returned(ticket)
         guard await conn.executionSessionID == sid, connection === conn, !Task.isCancelled else { return }
         do {
