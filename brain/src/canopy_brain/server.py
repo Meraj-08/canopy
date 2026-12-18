@@ -21,7 +21,7 @@ from .audio.stream import VoiceInput
 from .dispatch import DesktopDispatch
 from .commands import Command, CommandKind, CommandStreamGuard, CommandParseError, parse_command
 from .decider import DecisionEngine, DecisionKind
-from .goal_check import APP_NAMES
+from .goal_check import APP_NAMES, normalize_app
 from .instant import match_instant_command
 from .live import LiveConfig, LiveSession
 from .protocol import (
@@ -258,12 +258,25 @@ class BrainSession:
             cmd_id = detail
         else:
             cmd_id = self.next_cmd_id()
+        destination = normalize_app(cmd) if cmd.kind == CommandKind.OPEN else None
+        if cmd.kind == CommandKind.OPEN and destination is None:
+            return {"ok": False, "status": "blocked", "reason": "Unsupported application"}
         command = cmd.to_wire(cmd_id)
         permit = self.permits.issue(session_id=self.session_id, cmd_id=cmd_id,
                                     target_app=target, frame_seq=self.latest_frame_seq)
         start = time.perf_counter()
         command["action_proof"] = self.permits.action_proof(command, permit)
+        revision = self.observation_id
         result = await self.desktop.execute(command, permit.to_dict())
+        # A delivery acknowledgement cannot establish which app now owns focus.
+        # Check even the last launch, before updating follow-up context or undo.
+        if result["ok"] and self.stopped:
+            result = dict(ok=False, status="stopped", reason="Stopped")
+        elif result["ok"] and (
+            (destination and self.observation_id <= revision)
+            or self.active_app != (destination or target)
+        ):
+            result = dict(ok=False, status="stale", reason="Expected application was not observed")
         elapsed = (time.perf_counter() - start) * 1000
         self.telemetry.record(ClockSample(
             cmd_id=cmd_id, command=cmd.kind.value, mode=self.mode.value, provider=provider_name,
@@ -280,8 +293,8 @@ class BrainSession:
                 self.undo_stack.clear()
         elif not cmd.is_read_only and not result.get("retryable"):
             self.undo_stack.clear()
-        if result["ok"] and cmd.kind == CommandKind.OPEN:
-            self.last_app = str(cmd.args.get("target", ""))
+        if destination and result["ok"] and result["status"] == "verified":
+            self.last_app = APP_NAMES[destination]
         return {**result, "cmd_id": cmd_id, "dispatched": True}
 
     async def _execute_plan(self, task: TaskRecord, commands: list[Command], provider: str,
