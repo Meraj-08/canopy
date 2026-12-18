@@ -31,6 +31,10 @@ For explicit app-switch sequences, Canopy checks the requested order before disp
 
 Proposed text mutations pause for a single review. The client checks the same editor, selection, prior contents, window and process again before applying an approved edit. Approval expires after 30 seconds. Decline, expiry or target changes stop the task. Payments, sends and deletions still require manual handling.
 
+Approving a live edit continues the same task. Emergency stop ends the session and invalidates pending reviews. Submitting the same request in a new session starts a new task and can repeat earlier work. Check the desktop before restarting.
+
+The separate Python `WorkflowRunner` holds one paused run in memory. Pass the returned report and pending step ID to `runner.approve_and_resume(report, step_id)` for one attempt, or call `runner.cancel(report)` to abandon it. Keep the new report if another step needs approval. Cancellation leaves completed steps in place. A new runner has no record of them.
+
 ### Supported actions
 
 | Request or planner command | Scope |
@@ -83,7 +87,7 @@ Live model tests use the configured provider key and can incur charges. The visu
 .venv/bin/python scripts/smoke-live.py --review-app
 ```
 
-The ad-hoc helper signature can change on rebuild. If macOS still associates the enabled row with the old build, remove that helper row and add the new app again. The review test only proposes inserting the literal words “send email” in a disposable file.
+The ad-hoc helper signature can change on rebuild. If macOS still associates the enabled row with the old build, remove that helper row and add the new app again. The review test only proposes inserting the literal words “send email” in a disposable file. It waits for two matching observations of the focused blank editor with an empty selection, then checks task start and command-specific readback. Only the initial observation is retried.
 
 The speech scenario requires macOS speech synthesis, FFmpeg and a local Whisper binary and multilingual model. Without flags the smoke script tests English and Hindi insertion into a disposable TextEdit document. It checks Accessibility, process, document URL and actual text before proceeding. A blocked check counts as a failure.
 

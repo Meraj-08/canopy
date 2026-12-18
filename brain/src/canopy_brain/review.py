@@ -66,7 +66,7 @@ def matches_snapshot(reply: dict, editor: AXElement) -> bool:
             return False
         refreshed[ref] = AXElement(ref, raw["role"], raw["label"], tuple(raw["frame"]),
                                    raw["enabled"], raw["focused"], raw["secure"])
-    if challenge_visible(refreshed):
+    if challenge_visible(refreshed) or sum(el.focused for el in refreshed.values()) > 1:
         return False
     snapshot = refreshed.get(editor.ref)
     return snapshot == AXElement(editor.ref, editor.role, editor.label, editor.frame,

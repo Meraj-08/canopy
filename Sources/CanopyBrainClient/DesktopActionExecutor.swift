@@ -5,6 +5,13 @@ import ApplicationServices
 public struct DesktopObservation: Sendable {
     public let bundleID: String
     public let elements: [AXElementSnapshot]
+
+    var focusedEditor: AXElementSnapshot? {
+        let focused = elements.filter(\.focused)
+        guard focused.count == 1, let editor = focused.first, editor.enabled, !editor.secure,
+              ["AXTextField", "AXTextArea", "AXComboBox"].contains(editor.role) else { return nil }
+        return editor
+    }
 }
 
 /// AX handles stay on the Mac. Each wire reference binds to one observed process, window
@@ -173,6 +180,7 @@ public final class DesktopActionExecutor {
     public func approveReview(_ request: EditReview, mode: BrainExecutionMode) -> DesktopObservation? {
         guard var lease = editLease, !lease.approved, request.mode == mode,
               request == lease.review, let fresh = observe(bundleID: request.targetApp),
+              request.command.kind != "type" || fresh.focusedEditor?.ref == request.editorRef,
               leaseMatches(lease) else { clearReview(); return nil }
         lease.approved = true
         editLease = lease

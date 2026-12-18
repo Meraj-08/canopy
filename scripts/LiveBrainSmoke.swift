@@ -10,7 +10,7 @@ private struct Failure: Error, CustomStringConvertible {
 private let bundle = "com.apple.TextEdit"
 
 @MainActor
-private struct Draft {
+struct Draft {
     let file: URL
     let editor: NSRunningApplication
 
@@ -137,13 +137,13 @@ private enum LiveBrainSmoke {
             let client = BrainConnection(url: url, ownerToken: token)
             try await client.connect(mode: launch ? .drive : .background,
                                      targetApp: launch ? nil : bundle, driveConsent: launch,
-                                     reportTaskStarts: ["visual", "model"].contains(scenario))
+                                     reportTaskStarts: ["visual", "model", "review"].contains(scenario))
             let draft = ["textedit", "native", "review"].contains(scenario) ? try await Draft.open() : nil
             do {
                 if scenario == "model" || scenario == "visual" {
                     try await checkModel(client, token: token, visual: scenario == "visual")
                 } else if scenario == "review", let draft {
-                    try await ReviewSmoke.run(client: client, token: token, editor: draft.editor, file: draft.file)
+                    try await ReviewSmoke.run(client: client, token: token, draft: draft)
                 } else if scenario == "native", let draft {
                     try await WindowSmoke.run(editor: draft.editor, file: draft.file)
                     try await background(client, token: token, draft: draft)

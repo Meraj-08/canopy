@@ -76,6 +76,48 @@ class TestWorkflowRunner(unittest.TestCase):
         self.assertFalse(report.succeeded)
         self.assertEqual(report.records[-1].status, "awaiting_confirm")
 
+    def test_resume_consumes_only_the_current_gate_without_replaying_steps(self):
+        calls = []
+        spec = WorkflowSpec("test", "test", "", (), (
+            WorkflowStep("prepare", "Prepare", "a"),
+            WorkflowStep("edit", "Edit", "b", {"text": "original"}, requires_confirm=True),
+            WorkflowStep("finish", "Finish", "c", requires_confirm=True),
+        ))
+        runner = WorkflowRunner(lambda step: (calls.append((step.step_id, step.params.get("text"))) or True, "ok"))
+        first = runner.run(spec, dry_run=False)
+        spec.steps[1].params["text"] = "changed"
+        with self.assertRaises(RuntimeError):
+            runner.run(spec, dry_run=False)
+        with self.assertRaises(ValueError):
+            runner.approve_and_resume(first, "finish")
+        second = runner.approve_and_resume(first, "edit")
+        self.assertEqual(calls, [("prepare", None), ("edit", "original")])
+        self.assertEqual(second.records[-1].status, "awaiting_confirm")
+        with self.assertRaises(ValueError):
+            runner.approve_and_resume(first, "edit")
+        final = runner.approve_and_resume(second, "finish")
+        self.assertTrue(final.succeeded)
+        self.assertEqual([r.status for r in final.records], ["ok"] * 3)
+        with self.assertRaises(ValueError):
+            runner.approve_and_resume(second, "finish")
+        self.assertEqual([key for key, _ in calls], ["prepare", "edit", "finish"])
+
+    def test_cancel_invalidates_approval_and_resume_preserves_rollback(self):
+        spec = WorkflowSpec("test", "test", "", (), (
+            WorkflowStep("prepare", "Prepare", "a", rollback_action="undo"),
+            WorkflowStep("edit", "Edit", "b", requires_confirm=True, max_retries=3),
+        ))
+        runner = WorkflowRunner(lambda step: (step.step_id == "prepare", "result"), rollback=lambda _: True)
+        first = runner.run(spec, dry_run=False)
+        runner.cancel(first)
+        second = runner.run(spec, dry_run=False)
+        with self.assertRaises(ValueError):
+            runner.approve_and_resume(first, "edit")
+        failed = runner.approve_and_resume(second, "edit")
+        self.assertFalse(failed.succeeded)
+        self.assertEqual(failed.records[-1].attempts, 1)
+        self.assertEqual(failed.rolled_back_steps, ["prepare"])
+
     def test_failed_step_triggers_rollback_in_reverse_order(self) -> None:
         rolled: list[str] = []
         spec = WorkflowSpec(

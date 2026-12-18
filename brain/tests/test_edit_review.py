@@ -13,7 +13,7 @@ from canopy_brain.server import CanopyBrainServer
 APP = "com.apple.TextEdit"
 
 
-class TestEditReview(unittest.IsolatedAsyncioTestCase):
+class ReviewFixture(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.incoming = asyncio.Queue()
         self.outgoing = asyncio.Queue()
@@ -23,7 +23,7 @@ class TestEditReview(unittest.IsolatedAsyncioTestCase):
         self.sid = None
         self.post("session.create", owner_nonce="nonce",
                   owner_proof=make_owner_proof("test-token", "nonce"),
-                  mode="drive", drive_consent=True)
+                  **self.options)
         self.sid = (await self.read("session.created")).session
         self.session = self.server.sessions[self.sid]
         self.field = AXElement(1, "AXTextArea", "Draft", (0, 0, 800, 500), focused=True).safe_summary()
@@ -64,6 +64,65 @@ class TestEditReview(unittest.IsolatedAsyncioTestCase):
         task = (await self.read("task.updated")).data["task"]
         self.assertEqual(task["status"], expected, task)
         self.assertIsNone(self.session.review)
+
+
+class TestTrackedBackgroundReview(ReviewFixture):
+    options = dict(mode="background", target_app=APP, capabilities=["task.started"])
+
+    async def test_stop_at_second_gate_cannot_replay_verified_edit(self):
+        self.session.router.stream_plan = AsyncMock(side_effect=[
+            ("local:fixture", ["ax_set #1 hello"], 1),
+            ("local:fixture", ["ax_set #1 goodbye"], 1),
+        ])
+        self.post("input.text.append", text="Fill and change the draft")
+        await self.read("task.started")
+        first = (await self.read("confirm.request")).data
+        self.approve(first["review_id"])
+        action = (await self.read("action.execute")).data
+        self.post("ax.elements", active_app=APP, elements=[self.field], cmd_id=action["cmd_id"])
+        self.post("action.result", cmd_id=action["cmd_id"], ok=True, verified=True, evidence="AX value matched")
+        second = (await self.read("confirm.request")).data
+        self.assertEqual(second["task_id"], first["task_id"])
+        self.post("task.dismiss")
+        await self.status("stopped")
+        for request in (first, second):
+            self.approve(request["review_id"])
+            self.assertEqual((await self.read("error")).data["code"], "unexpected_review")
+        self.post("input.text.append", text="Fill and change the draft")
+        self.assertEqual((await self.read("error")).data["code"], "inactive")
+        task = self.session.tasks[first["task_id"]]
+        self.assertEqual((task.status, task.commands_dispatched, task.commands_verified), ("stopped", 1, 1))
+
+    async def test_pause_approve_resume_requires_correlated_readback(self):
+        for fresh in (False, True):
+            self.post("input.text.append", text="type send email")
+            started = await self.read("task.started")
+            self.assertEqual(started.data, {"mode": "background", "target_app": APP})
+            request = (await self.read("confirm.request")).data
+            task = self.session.tasks[request["task_id"]]
+            self.assertEqual(task.status, "waiting_confirm")
+            self.assertIsNone(self.session.desktop.pending)
+            self.post("input.text.append", text="type another draft")
+            self.assertEqual((await self.read("error")).data["code"], "busy")
+            self.approve(request["review_id"])
+            action = (await self.read("action.execute")).data
+            self.assertEqual(task.status, "running")
+            self.assertIsNone(self.session.review)
+            self.assertEqual(action["permit"]["target_app"], APP)
+            for key, value in request["command"].items():
+                self.assertEqual(action[key], value)
+            if fresh:
+                self.post("ax.elements", active_app=APP, elements=[self.field], cmd_id=action["cmd_id"])
+            self.post("action.result", cmd_id=action["cmd_id"], ok=True, verified=True,
+                      evidence="AX selection replacement matched")
+            await self.status("completed" if fresh else "unverified")
+            self.assertEqual(task.commands_dispatched, 1)
+            self.assertEqual(task.commands_verified, int(fresh))
+            await self.read("budget.update")
+
+
+class TestEditReview(ReviewFixture):
+    options = dict(mode="drive", drive_consent=True)
 
     async def test_approval_is_one_shot_and_requires_independent_evidence(self):
         key = await self.request()
@@ -109,6 +168,7 @@ class TestEditReview(unittest.IsolatedAsyncioTestCase):
     async def test_stale_or_missing_snapshot_cannot_authorize(self):
         for changed in [dict(target_app="com.apple.Safari"), dict(elements=[]),
                         dict(elements=[dict(self.field, focused=False)]),
+                        dict(elements=[self.field, dict(self.field, ref=2)]),
                         dict(elements=[dict(self.field, secure=True)]),
                         dict(elements=[dict(self.field, label="Another document")]),
                         dict(elements=[self.field, dict(self.field, ref=2, label="CAPTCHA")])]:

@@ -5,6 +5,7 @@ postcondition verification, checkpoints, and rollback hooks.
 from __future__ import annotations
 
 import time
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -64,14 +65,38 @@ class WorkflowRunner:
         self._executor = executor
         self._rollback = rollback
         self._auto_approve_confirm = auto_approve_confirm
+        self._pending: tuple[WorkflowRunReport, WorkflowSpec, int] | None = None
 
     def run(self, spec: WorkflowSpec, dry_run: bool = True) -> WorkflowRunReport:
+        if not dry_run and self._pending is not None:
+            raise RuntimeError("Approve or cancel the pending workflow before starting another")
         report = WorkflowRunReport(workflow_id=spec.workflow_id, dry_run=dry_run, succeeded=True)
-        completed_steps: list[WorkflowStep] = []
+        # Freeze nested parameters too. The caller may edit the spec while paused.
+        return self._execute(spec if dry_run else deepcopy(spec), report)
 
-        for step in spec.steps:
+    def approve_and_resume(self, paused: WorkflowRunReport, step_id: str) -> WorkflowRunReport:
+        """Consume this runner's current gate once, before invoking any executor."""
+        if self._pending is None or self._pending[0] is not paused:
+            raise ValueError("No matching pending workflow")
+        _, spec, index = self._pending
+        if spec.steps[index].step_id != step_id:
+            raise ValueError("Wrong confirmation step")
+        self._pending = None
+        report = WorkflowRunReport(spec.workflow_id, False, True, records=paused.records[:index])
+        return self._execute(spec, report, approved_index=index)
+
+    def cancel(self, paused: WorkflowRunReport) -> None:
+        if self._pending is None or self._pending[0] is not paused:
+            raise ValueError("No matching pending workflow")
+        self._pending = None
+
+    def _execute(self, spec: WorkflowSpec, report: WorkflowRunReport,
+                 approved_index: int | None = None) -> WorkflowRunReport:
+        start = approved_index if approved_index is not None else 0
+        completed_steps = list(spec.steps[:start])
+        for index, step in enumerate(spec.steps[start:], start):
             t0 = time.monotonic()
-            if dry_run:
+            if report.dry_run:
                 report.records.append(
                     StepExecutionRecord(
                         step_id=step.step_id,
@@ -83,7 +108,7 @@ class WorkflowRunner:
                 )
                 continue
 
-            if step.requires_confirm and not self._auto_approve_confirm:
+            if step.requires_confirm and not self._auto_approve_confirm and index != approved_index:
                 report.succeeded = False
                 report.records.append(
                     StepExecutionRecord(
@@ -94,12 +119,15 @@ class WorkflowRunner:
                         elapsed_ms=(time.monotonic() - t0) * 1000.0,
                     )
                 )
+                self._pending = (report, spec, index)
                 return report
 
             ok = False
             msg = ""
             attempts = 0
-            for attempt in range(1, max(1, step.max_retries) + 1):
+            # A manual decision authorizes a single attempt, even on ambiguous failure.
+            limit = 1 if index == approved_index else max(1, step.max_retries)
+            for attempt in range(1, limit + 1):
                 attempts = attempt
                 ok, msg = self._executor(step)
                 if ok:

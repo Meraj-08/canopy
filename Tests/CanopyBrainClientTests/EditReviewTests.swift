@@ -15,6 +15,21 @@ struct EditReviewTests {
     }}
     """#
 
+    @Test func insertionRequiresOneUsableFocusedEditor() {
+        func field(_ ref: Int, role: String = "AXTextArea", enabled: Bool = true,
+                   focused: Bool = true, secure: Bool = false) -> AXElementSnapshot {
+            .init(ref: ref, role: role, label: "", frame: [0, 0, 800, 500],
+                  enabled: enabled, focused: focused, secure: secure)
+        }
+        let editor = field(1)
+        let ready = DesktopObservation(bundleID: bundle, elements: [field(2, focused: false), editor])
+        #expect(ready.focusedEditor == editor)
+        for elements in [[], [editor, field(2)], [field(1, focused: false)], [field(1, enabled: false)],
+                         [field(1, secure: true)], [field(1, role: "AXButton")]] {
+            #expect(DesktopObservation(bundleID: bundle, elements: elements).focusedEditor == nil)
+        }
+    }
+
     @Test func onlyAnExactCommandMatches() {
         guard case .review(let request) = BrainServerEvent.parse(jsonString: wire) else {
             Issue.record("Review did not decode")
