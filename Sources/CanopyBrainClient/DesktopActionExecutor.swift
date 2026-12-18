@@ -28,6 +28,7 @@ public final class DesktopActionExecutor {
     private var app: NSRunningApplication?
     private var window: AXUIElement?
     private var focused: AXUIElement?
+    private var createdDocument: (window: AXUIElement, field: AXUIElement)?
     private var handles: [Int: AXUIElement] = [:]
     private var states: [Int: Int] = [:]
     private var presentationStates: [Int: AXPresentationControls.State] = [:]
@@ -202,7 +203,18 @@ public final class DesktopActionExecutor {
                   leaseMatches(lease) else { return .failure("Edit approval expired or target changed") }
         }
         if action.kind == "open", mode == .drive, requiredDocument == nil, requiredPID == nil {
+            createdDocument = nil
             return await DesktopAppLauncher.open(action)
+        }
+        if action.kind == "new_document" {
+            guard mode == .drive, requiredDocument == nil, requiredPID == nil,
+                  action.element == nil, bundle == "com.apple.TextEdit" else {
+                return .failure("New documents require foreground TextEdit in Drive")
+            }
+            createdDocument = nil
+            return await NewDocumentAction.create(target: target, observedWindow: window) { win, field in
+                self.createdDocument = (win, field)
+            }
         }
         if action.kind == "verify", action.args.expect == bundle {
             guard NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier else {
@@ -221,6 +233,20 @@ public final class DesktopActionExecutor {
                   old.label == label(el), old.enabled, el.bool(kAXEnabledAttribute) != false, !el.sensitive
             else { return .failure("Stale AX reference", retryable: true) }
             referenced = el
+        }
+        if action.kind == "type" || action.kind == "ax_set" {
+            let created = createdDocument
+            createdDocument = nil
+            if action.args.expect == "new_document" {
+                guard mode == .drive, bundle == "com.apple.TextEdit", let created,
+                      created.window == window, created.field == focused,
+                      action.kind == "type" || referenced == created.field,
+                      NewDocumentAction.blankDocument(window, field: created.field, root: root,
+                                                      pid: target.processIdentifier),
+                      !Task.isCancelled, target.isActive else {
+                    return .failure("New blank document changed before editing")
+                }
+            }
         }
         let controls = AXPresentationControls(window: window) { [self] in
             !Task.isCancelled && !target.isTerminated && (mode == .background || target.isActive)

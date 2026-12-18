@@ -40,6 +40,7 @@ class CommandKind(str, Enum):
 
     # Window, app & control
     OPEN = "open"
+    NEW_DOCUMENT = "new_document"
     MINIMIZE = "minimize"
     MAXIMIZE = "maximize"
     MOVE_WINDOW = "move_window"
@@ -385,6 +386,11 @@ def parse_command(line: str) -> Command | None:
         return Command(CommandKind.AX_READ, stripped, {}, element_ref=ref)
 
     # Window, app & verification
+    if verb == "new_document":
+        if rest:
+            raise CommandParseError("new_document takes no path, text or arguments")
+        return Command(CommandKind.NEW_DOCUMENT, stripped)
+
     if verb in {"open", "minimize", "maximize"}:
         if not rest:
             raise CommandParseError(f"{verb} expects a target app or URL")

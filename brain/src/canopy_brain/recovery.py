@@ -8,7 +8,8 @@ from itertools import islice
 from typing import TYPE_CHECKING
 
 from .commands import Command, CommandKind as K, CommandParseError, parse_command
-from .goal_check import activation_targets, activation_verdict, normalize_app, receipt, verify_goal
+from .goal_check import (activation_targets, activation_verdict, allows_textedit_creation, normalize_app, receipt,
+                         requests_document, verify_goal)
 from .guardrails import PromptInjectionGuard
 from .protocol import AXElement
 
@@ -24,6 +25,10 @@ Switch applications with open "App" using a display name even if already running
 The app field is a bundle identifier, not a control. When controls is empty,
 no #N is valid. Never use focus to activate an app. An open receipt verifies
 the foreground app, so move to the next requested step after activation.
+If explicitly asked to create a new blank document, first open TextEdit in Drive,
+then issue new_document (no arguments). Opening an app never proves creation.
+Wait for the verified new_document feedback before typing into its focused editor.
+Use type for insertion. Preserve exact requested capitalization and punctuation.
 Supported: open "App", move_window "App" left|right|center, maximize "App",
 minimize "App", focus #N, ax_set #N "text", type "text", scroll 640 400 0 -420,
 ax_press #N (presentation checkbox, radio or Show/Hide button), inspect "App",
@@ -42,7 +47,7 @@ hand back control if the goal cannot be safely accomplished. No markdown."""
 
 CHALLENGE = re.compile(r"\b(captcha|recaptcha|verify (?:that )?you(?:'re| are) human|"
                        r"checking your browser|human verification|security challenge)\b", re.I)
-ALLOWED = {K.OPEN, K.MOVE_WINDOW, K.MAXIMIZE, K.MINIMIZE, K.FOCUS, K.AX_SET,
+ALLOWED = {K.OPEN, K.NEW_DOCUMENT, K.MOVE_WINDOW, K.MAXIMIZE, K.MINIMIZE, K.FOCUS, K.AX_SET,
            K.TYPE, K.SCROLL, K.AX_PRESS, K.CLICK, K.INSPECT, K.VERIFY,
            K.MENU, K.SELECT, K.PRESS, K.DRAG, K.WAIT}
 GUARD = PromptInjectionGuard()
@@ -54,6 +59,15 @@ def challenge_visible(elements: dict[int, AXElement]) -> bool:
 
 def _visible_controls(session: BrainSession) -> list[AXElement]:
     return list(islice((e for e in session.elements.values() if not e.secure), 160))
+
+
+def _document_editor(session: BrainSession) -> int | None:
+    focused = [e for e in session.elements.values() if e.focused]
+    if len(focused) == 1 and session.active_app == "com.apple.TextEdit":
+        editor = focused[0]
+        if editor.role == "AXTextArea" and editor.enabled and not editor.secure:
+            return editor.ref
+    return None
 
 
 def describe(session: BrainSession, feedback: list[dict], goal: str) -> str:
@@ -80,6 +94,8 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
     rejected = waits = turns = 0
     completed = set()
     activation = activation_targets(goal)
+    needs_document = requests_document(goal)
+    new_editor = None
 
     def finish(status, message):
         task.status, task.summary = status, message
@@ -154,6 +170,22 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                     return finish("blocked", "Use an observed control")
                 if cmd.kind == K.OPEN and not destination:
                     return finish("blocked", "Unsupported application")
+                if cmd.kind == K.NEW_DOCUMENT and (not needs_document or not allows_textedit_creation(goal)):
+                    return finish("blocked", "Creating a blank document requires an explicit request")
+                # Compare model instructions before adding internal execution constraints.
+                key = (app, cmd.fingerprint)
+                if needs_document and cmd.kind in (K.TYPE, K.AX_SET):
+                    if new_editor is None:
+                        if rejected >= 2:
+                            return finish("blocked", "No verified new document for this edit")
+                        rejected += 1
+                        history.append(dict(action=cmd.kind.value, status="blocked",
+                                            evidence="No input sent. First use new_document in TextEdit."))
+                        continue
+                    if (_document_editor(session) != new_editor
+                            or (cmd.kind == K.AX_SET and cmd.element_ref != new_editor)):
+                        return finish("stale", "New document is no longer the focused editor")
+                    cmd.args["expect"] = "new_document"
                 if activation:
                     expected, final = activation
                     if final != expected[-1]:
@@ -183,7 +215,6 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                     # Let the normal authenticated inspection path validate the observed
                     # window. Never send a delayed input or sign a speculative suffix.
                     cmd = Command(K.INSPECT, "inspect", {"app": app})
-                key = (app, cmd.fingerprint)
                 if not waiting and key in completed and not (activation and cmd.kind == K.OPEN):
                     return finish("blocked", "Repeated action after verification")
                 if cmd.element_ref is not None and cmd.element_ref not in refs:
@@ -193,6 +224,7 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                     history.append(dict(action=cmd.kind.value, ref=cmd.element_ref, status="stale",
                                         app=app, evidence="No input sent. Use only listed, enabled controls."))
                     continue
+                previous_refs = set(session.elements)
                 result = await session.process_command(cmd, provider_name=used, task=task)
                 results.append(result)
                 task.commands_dispatched += int(result.get("dispatched", False))
@@ -215,6 +247,14 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                     if waiting:
                         history.append(dict(action="wait", status="refreshed", app=app, ms=delay))
                         continue
+                    if cmd.kind == K.NEW_DOCUMENT:
+                        new_editor = _document_editor(session)
+                        if new_editor is None or new_editor in previous_refs:
+                            return finish("unverified", "Expected a newly focused document editor")
+                    if cmd.args.get("expect") == "new_document" and cmd.kind in (K.TYPE, K.AX_SET):
+                        if _document_editor(session) != new_editor:
+                            return finish("stale", "Document changed after editing")
+                        needs_document = False
                     task.commands_verified += 1
                     completed.add(key)
                     evidence = result["evidence"]

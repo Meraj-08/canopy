@@ -182,6 +182,11 @@ class SafetyGate:
                 return RiskAssessment(SafetyDecision.DENY, "off_target_window: application scope changed")
             if mode == ExecutionMode.BACKGROUND and cmd.kind == CommandKind.OPEN:
                 return RiskAssessment(SafetyDecision.DENY, "background_activation_forbidden")
+            if cmd.kind == CommandKind.NEW_DOCUMENT and (
+                mode != ExecutionMode.DRIVE or active_app != "com.apple.TextEdit"
+                or cmd.args or cmd.element_ref is not None
+            ):
+                return RiskAssessment(SafetyDecision.DENY, "requires_foreground_textedit")
             if cmd.element_ref is not None and cmd.element_ref not in (elements or {}):
                 return RiskAssessment(SafetyDecision.DENY, "unknown_element")
             if cmd.kind in (CommandKind.CLICK, CommandKind.DOUBLE, CommandKind.DRAG, CommandKind.SELECT):
