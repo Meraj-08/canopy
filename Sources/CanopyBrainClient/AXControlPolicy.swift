@@ -3,6 +3,16 @@ import Foundation
 /// A semantic press is allowed only for familiar presentation settings.
 /// State must be readable before dispatch and support exact, binary readback.
 enum AXControlPolicy {
+    /// Inspect static copy locally. Only a fixed, disabled marker may cross the wire.
+    static func humanCheck(in text: String) -> Bool {
+        let normalized = text.prefix(1024).lowercased().split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ").replacingOccurrences(of: "’", with: "'")
+        return normalized.range(
+            of: #"\b(?:re|h)?captcha\b|\b(?:verify|confirm)(?: that)? you(?:'re| are) (?:a )?human\b|\b(?:checking your browser|human verification|security challenge|i'm not a robot)\b"#,
+            options: .regularExpression
+        ) != nil || normalized.contains("आप इंसान हैं") || normalized.contains("मैं रोबोट नहीं")
+    }
+
     private static let appearanceOptions: Set<String> = [
         "show toolbar", "show sidebar", "show ruler", "show line numbers", "show invisibles",
         "show grid", "wrap lines", "bold", "italic", "underline", "light mode", "dark mode",

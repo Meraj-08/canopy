@@ -4,6 +4,16 @@ import Testing
 
 @Suite("AX control verification")
 struct AXControlPolicyTests {
+    @Test func detectHumanChecksWithoutTreatingNormalLabelsAsChallenges() {
+        for label in ["Verify you're human", "Confirm  that you are a human", "Checking your browser…",
+                      "hCaptcha", "reCAPTCHA", "I’m not a robot", "सत्यापित करें कि आप इंसान हैं"] {
+            #expect(AXControlPolicy.humanCheck(in: label))
+        }
+        for label in ["Human resources", "Verify email", "Robot settings", "Draft"] {
+            #expect(!AXControlPolicy.humanCheck(in: label))
+        }
+    }
+
     private func element(_ label: String = "Show Grid", role: String = "AXCheckBox", enabled: Bool = true,
                          secure: Bool = false, ref: Int = 7) -> AXElementSnapshot {
         .init(ref: ref, role: role, label: label, frame: [0, 0, 20, 20], enabled: enabled, secure: secure)
