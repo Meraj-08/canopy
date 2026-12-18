@@ -112,11 +112,26 @@ REPEAT_RE = re.compile(r"^x([1-9]\d?)$")
 
 # Matches AXPresentationPolicy.selection. These are semantic caret/selection
 # changes, never synthetic global shortcuts.
-SELECTION_KEYS = frozenset({
-    "cmd+a", "command+a", "left", "right", "shift+left", "shift+right",
-    *(prefix + direction for prefix in ("cmd+", "cmd+shift+", "shift+cmd+")
-      for direction in ("left", "right", "up", "down")),
-})
+def _arrows(*modifiers: str) -> frozenset[str]:
+    prefixes = set()
+    for modifier in modifiers:
+        prefixes.update({modifier, modifier + "shift+", "shift+" + modifier})
+    return frozenset(prefix + direction for prefix in prefixes
+                     for direction in ("left", "right", "up", "down"))
+
+
+_REPEATABLE_KEYS = _arrows("", "option+", "opt+", "alt+")
+SELECTION_KEYS = _REPEATABLE_KEYS | _arrows("cmd+", "command+") | {"cmd+a", "command+a"}
+
+
+def is_selection_shortcut(keys: str) -> bool:
+    """A repeat is part of the signed chord, never an extra raw input event."""
+    chord, space, repeat = keys.partition(" ")
+    if not space:
+        return chord in SELECTION_KEYS
+    return chord in _REPEATABLE_KEYS and bool(re.fullmatch(r"x(?:[2-9]|1[0-9]|20)", repeat))
+
+
 SLIDER_PERCENT = re.compile(r"0|[1-9][0-9]?|100")
 
 
@@ -332,9 +347,12 @@ def parse_command(line: str) -> Command | None:
         return Command(CommandKind.TYPE, stripped, {"text": " ".join(rest)})
 
     if verb == "press":
+        keys = " ".join(rest).lower()
+        if len(rest) == 2 and is_selection_shortcut(keys):
+            return Command(CommandKind.PRESS, stripped, {"keys": keys})
         if len(rest) != 1 or not re.fullmatch(r"[^\s+]+(?:\+[^\s+]+)*", rest[0]):
-            raise CommandParseError("press expects: press KEY[+KEY]")
-        return Command(CommandKind.PRESS, stripped, {"keys": rest[0].lower()})
+            raise CommandParseError("press expects: press KEY[+KEY] [x2..x20 for selection arrows]")
+        return Command(CommandKind.PRESS, stripped, {"keys": keys})
 
     if verb in {"menu", "select"}:
         if len(rest) != 2 or any(not arg.strip() or len(arg) > 96 or not arg.isprintable() for arg in rest):

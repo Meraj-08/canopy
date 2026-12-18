@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
-from .commands import Command, CommandKind, SELECTION_KEYS, SLIDER_PERCENT
+from .commands import Command, CommandKind, SLIDER_PERCENT, is_selection_shortcut
 from .goal_check import APP_NAMES
 from .protocol import AXElement, ExecutionMode
 
@@ -232,7 +232,7 @@ class SafetyGate:
 
         # Key combo confirmation
         if cmd.kind == CommandKind.PRESS:
-            combo = str(cmd.args.get("keys", "")).lower().replace(" ", "")
+            combo = str(cmd.args.get("keys", "")).lower()
             if combo in CONFIRM_KEY_COMBOS:
                 if self.confirmations_enabled and mode != ExecutionMode.DRY_RUN:
                     return RiskAssessment(
@@ -242,7 +242,7 @@ class SafetyGate:
                         risk_score=0.8,
                         countdown_s=15,
                     )
-            if live and combo not in SELECTION_KEYS:
+            if live and (not is_selection_shortcut(combo) or cmd.element_ref is not None or set(cmd.args) != {"keys"}):
                 return RiskAssessment(SafetyDecision.DENY, "unsupported_shortcut")
 
         # Label-based confirmation for sends/deletes/payments

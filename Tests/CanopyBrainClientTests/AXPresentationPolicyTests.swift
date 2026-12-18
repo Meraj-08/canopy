@@ -144,6 +144,67 @@ struct AXPresentationPolicyTests {
         #expect(Policy.selection(keys: "cmd+shift+up", value: value, current: caret) == NSRange(location: 0, length: 4))
     }
 
+    @Test func wordsAcrossPunctuationAndScripts() {
+        let value = "नमस्ते,  duniya! Café"
+        let start = NSRange(location: 0, length: 0)
+        let end = NSRange(location: value.utf16.count, length: 0)
+        let first = ("नमस्ते" as NSString).length
+        #expect(Policy.selection(keys: "option+right", value: value, current: start) ==
+                NSRange(location: first, length: 0))
+        #expect(Policy.selection(keys: "shift+opt+right x2", value: value, current: start) ==
+                NSRange(location: 0, length: "नमस्ते,  duniya".utf16.count))
+        #expect(Policy.selection(keys: "alt+shift+left x2", value: value, current: end) ==
+                (value as NSString).range(of: "duniya! Café"))
+        #expect(Policy.selection(keys: "option+left x4", value: value, current: end) == nil)
+    }
+
+    @Test func repeatedArrowsPreserveGraphemesAndCollapseOnce() {
+        let value = "A👩🏽‍💻स्तेB"
+        let caret = NSRange(location: 0, length: 0)
+        let prefix = NSRange(location: 0, length: value.prefix(3).utf16.count)
+        #expect(Policy.selection(keys: "shift+right x3", value: value, current: caret) == prefix)
+        #expect(Policy.selection(keys: "right x2", value: value, current: prefix) ==
+                NSRange(location: value.utf16.count, length: 0))
+        #expect(Policy.selection(keys: "shift+left x2", value: value, current: caret) == nil)
+    }
+
+    @Test func repeatedVerticalMovementPreservesPreferredColumnThroughShortRows() {
+        let value = "ab👩🏽‍💻cd\r\nx\n12345"
+        let first = NSRange(location: "ab👩🏽‍💻".utf16.count, length: 0)
+        let last = NSRange(location: value.utf16.count - 2, length: 0)
+        #expect(Policy.selection(keys: "down x2", value: value, current: first) == last)
+        #expect(Policy.selection(keys: "up x2", value: value, current: last) == first)
+        #expect(Policy.selection(keys: "shift+up x2", value: value, current: last) ==
+                NSRange(location: first.location, length: last.location - first.location))
+        #expect(Policy.selection(keys: "down x3", value: value, current: first) == nil)
+    }
+
+    @Test func paragraphAndLogicalLineBoundariesDiffer() {
+        let value = "abc\u{2028}de\r\nfg\u{2029}hi"
+        let first = NSRange(location: 1, length: 0)
+        #expect(Policy.selection(keys: "command+right", value: value, current: first) ==
+                NSRange(location: 3, length: 0))
+        #expect(Policy.selection(keys: "option+down", value: value, current: first) ==
+                NSRange(location: 6, length: 0))
+        #expect(Policy.selection(keys: "option+shift+down x2", value: value, current: first) ==
+                NSRange(location: 1, length: 9))
+        #expect(Policy.selection(keys: "option+up x2", value: value,
+                                 current: NSRange(location: 10, length: 0)) ==
+                NSRange(location: 0, length: 0))
+    }
+
+    @Test func rejectMalformedOrOutOfBoundsRepeats() {
+        let value = String(repeating: "a", count: 20)
+        let start = NSRange(location: 0, length: 0)
+        #expect(Policy.selection(keys: "right x20", value: value, current: start) ==
+                NSRange(location: 20, length: 0))
+        for keys in ["cmd+a x2", "right x0", "left x1", "right x01", "right x21", "right x+2",
+                     "option+cmd+up", "shift+right x2 x3", "return x2", "shift+shift+up",
+                     "down x2\ncmd+w", "shift+right  x2", "right x999999999999999999999"] {
+            #expect(Policy.selection(keys: keys, value: value, current: start) == nil)
+        }
+    }
+
     @Test func noGlobalInputOrInvalidRanges() {
         let caret = NSRange(location: 0, length: 0)
         for keys in ["cmd+q", "cmd+v", "cmd+c", "cmd+w", "cmd+tab", "cmd+a+return", "cmd+z", "return", "left"] {

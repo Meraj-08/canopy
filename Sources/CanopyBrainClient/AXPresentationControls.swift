@@ -56,13 +56,15 @@ struct AXPresentationControls {
         var range = CFRange(location: selection.location, length: selection.length)
         guard let encoded = AXValueCreate(.cfRange, &range),
               stillCurrent(), field.selectedRange == current, field.editable,
+              field.element(kAXWindowAttribute) == window,
+              (field.read(kAXValueAttribute) as? String)?.utf16.elementsEqual(value.utf16) == true,
               root.element(kAXFocusedUIElementAttribute) == field,
               field.set(kAXSelectedTextRangeAttribute, encoded)
         else { return .failure("Editor rejected range or selection changed") }
         return await verify("AX selection range matched without changing text") {
             field.editable && root.element(kAXFocusedUIElementAttribute) == field &&
             field.element(kAXWindowAttribute) == window && field.selectedRange == selection &&
-            field.read(kAXValueAttribute) as? String == value
+            (field.read(kAXValueAttribute) as? String)?.utf16.elementsEqual(value.utf16) == true
         }
     }
 

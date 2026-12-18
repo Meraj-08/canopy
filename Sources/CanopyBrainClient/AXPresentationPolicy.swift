@@ -120,41 +120,133 @@ enum AXPresentationPolicy {
         return lo..<hi
     }
 
-    static func selection(keys: String, value: String, current: NSRange) -> NSRange? {
-        guard let valid = editorRange(current, in: value) else { return nil }
-        let lo = valid.lowerBound, hi = valid.upperBound
-        var start = lo, end = hi
-        let chord = keys.lowercased()
-        switch chord {
-        case "cmd+a", "command+a":
-            start = value.startIndex
-            end = value.endIndex
-        case "left", "shift+left":
-            if lo == hi || chord.hasPrefix("shift") {
-                guard lo > value.startIndex else { return nil }
-                start = value.index(before: lo)
+    private enum Direction: String {
+        case left, right, up, down
+
+        var backward: Bool { self == .left || self == .up }
+        var vertical: Bool { self == .up || self == .down }
+    }
+
+    private struct Navigation {
+        enum Modifier { case none, option, command }
+        let arrow: Direction
+        let modifier: Modifier
+        let extend: Bool
+        let count: Int
+
+        init?(_ keys: String) {
+            let parts = keys.components(separatedBy: " ")
+            guard let chord = parts.first, parts.count <= 2 else { return nil }
+            var keys = chord.components(separatedBy: "+")
+            guard let direction = keys.popLast(), let arrow = Direction(rawValue: direction) else { return nil }
+            self.arrow = arrow
+            extend = keys.contains("shift")
+            if let index = keys.firstIndex(of: "shift") { keys.remove(at: index) }
+            switch keys {
+            case []: modifier = .none
+            case ["option"], ["alt"], ["opt"]: modifier = .option
+            case ["cmd"], ["command"]: modifier = .command
+            default: return nil
             }
-            if chord == "left" { end = start }
-        case "right", "shift+right":
-            if lo == hi || chord.hasPrefix("shift") {
-                guard hi < value.endIndex else { return nil }
-                end = value.index(after: hi)
-            }
-            if chord == "right" { start = end }
-        case "cmd+up", "cmd+shift+up", "shift+cmd+up":
-            start = value.startIndex
-            if chord == "cmd+up" { end = start }
-        case "cmd+down", "cmd+shift+down", "shift+cmd+down":
-            end = value.endIndex
-            if chord == "cmd+down" { start = end }
-        case "cmd+left", "cmd+shift+left", "shift+cmd+left":
-            start = value[..<lo].lastIndex(where: { $0.isNewline }).map { value.index(after: $0) } ?? value.startIndex
-            if chord == "cmd+left" { end = start }
-        case "cmd+right", "cmd+shift+right", "shift+cmd+right":
-            end = value[hi...].firstIndex(where: { $0.isNewline }) ?? value.endIndex
-            if chord == "cmd+right" { start = end }
-        default: return nil
+            if parts.count == 2 {
+                guard modifier != .command, let n = Int(parts[1].dropFirst()),
+                      (2...20).contains(n), parts[1] == "x" + String(n) else { return nil }
+                count = n
+            } else { count = 1 }
         }
+    }
+
+    /// Use Foundation's Unicode word segmentation rather than splitting on
+    /// spaces. Do not move into a partial grapheme, even for unusual scripts.
+    private static func wordBoundary(in value: String, from position: String.Index,
+                                     backward: Bool, count: Int) -> String.Index? {
+        let range = backward ? value.startIndex..<position : position..<value.endIndex
+        var options: String.EnumerationOptions = [.byWords, .substringNotRequired]
+        if backward { options.insert(.reverse) }
+        var remaining = count
+        var destination: String.Index?
+        value.enumerateSubstrings(in: range, options: options) { _, word, _, stop in
+            remaining -= 1
+            if remaining == 0 {
+                destination = backward ? word.lowerBound : word.upperBound
+                stop = true
+            }
+        }
+        return destination
+    }
+
+    /// AX text provides logical lines rather than displayed, wrapped rows.
+    /// CRLF is a single Character. U+2028 is a line break within a paragraph.
+    private static func boundary(in value: String, from position: String.Index,
+                                 backward: Bool, paragraph: Bool = false) -> String.Index {
+        func separator(_ char: Character) -> Bool {
+            char.isNewline && (!paragraph || char != "\u{2028}")
+        }
+        if backward {
+            return value[..<position].lastIndex(where: separator).map { value.index(after: $0) } ?? value.startIndex
+        }
+        return value[position...].firstIndex(where: separator) ?? value.endIndex
+    }
+
+    private static func vertical(in value: String, from position: String.Index,
+                                 navigation: Navigation) -> String.Index? {
+        let backward = navigation.arrow.backward
+        if navigation.modifier == .command { return backward ? value.startIndex : value.endIndex }
+        let paragraph = navigation.modifier == .option
+        let column = paragraph ? 0 : value.distance(from: boundary(in: value, from: position, backward: true),
+                                                   to: position)
+        var cursor = position
+        for _ in 0..<navigation.count {
+            let edge = boundary(in: value, from: cursor, backward: backward, paragraph: paragraph)
+            if paragraph && edge != cursor {
+                cursor = edge
+                continue
+            }
+            guard edge != (backward ? value.startIndex : value.endIndex) else { return nil }
+            let adjacent = value.index(edge, offsetBy: backward ? -1 : 1)
+            if paragraph {
+                cursor = boundary(in: value, from: adjacent, backward: backward, paragraph: true)
+            } else {
+                let start = backward ? boundary(in: value, from: adjacent, backward: true) : adjacent
+                let end = backward ? adjacent : boundary(in: value, from: adjacent, backward: false)
+                cursor = value.index(start, offsetBy: column, limitedBy: end) ?? end
+            }
+        }
+        return cursor
+    }
+
+    /// Resolve all repetitions against one immutable input. A request past the
+    /// boundary fails as a whole. The client makes at most one AX range write.
+    static func selection(keys: String, value: String, current: NSRange) -> NSRange? {
+        guard keys.utf8.count <= 48, let valid = editorRange(current, in: value) else { return nil }
+        let keys = keys.lowercased()
+        if keys == "cmd+a" || keys == "command+a" {
+            let all = NSRange(value.startIndex..<value.endIndex, in: value)
+            return current == all ? nil : all
+        }
+        guard let navigation = Navigation(keys) else { return nil }
+        let backward = navigation.arrow.backward
+        let origin = backward ? valid.lowerBound : valid.upperBound
+        let destination: String.Index?
+        if navigation.arrow.vertical {
+            destination = vertical(in: value, from: origin, navigation: navigation)
+        } else {
+            switch navigation.modifier {
+            case .command:
+                destination = boundary(in: value, from: origin, backward: backward)
+            case .option:
+                destination = wordBoundary(in: value, from: origin, backward: backward, count: navigation.count)
+            case .none:
+                let collapse = !valid.isEmpty && !navigation.extend
+                let steps = navigation.count - (collapse ? 1 : 0)
+                destination = value.index(origin, offsetBy: backward ? -steps : steps,
+                                          limitedBy: backward ? value.startIndex : value.endIndex)
+            }
+        }
+        guard let destination, destination.samePosition(in: value) != nil else { return nil }
+        let start = navigation.extend && !backward ? valid.lowerBound : destination
+        let end = navigation.extend && backward ? valid.upperBound : destination
+        guard start <= end else { return nil }
         let result = NSRange(start..<end, in: value)
         return result != current ? result : nil
     }

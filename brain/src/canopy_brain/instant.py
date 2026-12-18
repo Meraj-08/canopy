@@ -10,7 +10,7 @@ import re
 import shlex
 from dataclasses import dataclass
 
-from .commands import Command, CommandParseError, SELECTION_KEYS, parse_command, parse_commands
+from .commands import Command, CommandParseError, is_selection_shortcut, parse_command, parse_commands
 
 
 @dataclass(slots=True, frozen=True)
@@ -98,9 +98,26 @@ def match_instant_command(text: str, last_app: str | None = None) -> InstantMatc
         return InstantMatch("press", lang, parse_commands("press cmd+a"), "Text selected.")
     if m := re.fullmatch(r"(?:press\s+(.+)|(.+?)\s+(?:दबाओ|dabao))", low):
         keys = m[1] or m[2]
-        if keys in SELECTION_KEYS:
+        if is_selection_shortcut(keys):
             return InstantMatch("press", lang, parse_commands("press " + keys), "Selection changed.")
         return None
+    # Phrase forms use the same finite, authenticated selection grammar as
+    # explicit shortcuts. A word ends at its final grapheme, before whitespace.
+    selection = re.fullmatch(
+        r"select (?:the )?(previous|next) (?:([1-9]|1[0-9]|20) )?(words?|characters?|paragraphs?)", low
+    ) or re.fullmatch(
+        r"(पिछला|पिछले|अगला|अगले) (?:([1-9]|1[0-9]|20) )?(शब्द|अक्षर|अनुच्छेद) (?:चुनो|चुनें)", low
+    )
+    if selection:
+        direction, count, unit = selection.groups()
+        forward = direction in {"next", "अगला", "अगले"}
+        paragraph = unit in {"paragraph", "paragraphs", "अनुच्छेद"}
+        prefix = "shift+" if unit in {"character", "characters", "अक्षर"} else "option+shift+"
+        arrows = ("up", "down") if paragraph else ("left", "right")
+        keys = prefix + arrows[int(forward)]
+        if count and count != "1":
+            keys += " x" + count
+        return InstantMatch("press", lang, parse_commands("press " + keys), "Selection changed.")
     # Keep explicit control references tied to this observation. Never turn a
     # coordinate drag into an implicit slider action or vice versa.
     if re.match(r"^(?:menu|select|drag)\s", low):

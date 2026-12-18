@@ -53,6 +53,35 @@ class PresentationGrammarTests(unittest.TestCase):
             self.assertIsNone(match_instant_command(line))
         self.assertEqual(match_instant_command("type press cmd+a").commands[0].args["text"], "press cmd+a")
 
+    def test_repeated_selection_is_one_signed_chord(self):
+        for phrase, expected in [
+            ("press option+shift+right x3", "option+shift+right x3"),
+            ("press shift+ALT+left X20", "shift+alt+left x20"),
+            ("press down x2", "down x2"),
+            ("option+up x2 दबाओ", "option+up x2"),
+            ("select the previous word", "option+shift+left"),
+            ("select next 3 paragraphs", "option+shift+down x3"),
+            ("पिछले 2 अक्षर चुनो", "shift+left x2"),
+            ("अगले 4 शब्द चुनें", "option+shift+right x4"),
+            ("पिछला अनुच्छेद चुनो", "option+shift+up"),
+        ]:
+            with self.subTest(phrase=phrase):
+                match = match_instant_command(phrase)
+                self.assertEqual(len(match.commands), 1)
+                self.assertEqual(match.commands[0].kind, CommandKind.PRESS)
+                self.assertEqual(match.commands[0].to_wire("c")["args"], {"keys": expected})
+
+    def test_repeats_cannot_escape_selection_grammar(self):
+        for invalid in ["right x0", "up x1", "up x01", "down x21", "cmd+a x2",
+                        "cmd+right x2", "return x2", "cmd+v x2", "left x2 x3",
+                        "shift+shift+right x2", "option+cmd+left x5", "option+left x2;"]:
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(CommandParseError):
+                    parse_command("press " + invalid)
+                self.assertIsNone(match_instant_command("press " + invalid))
+        self.assertIsNone(match_instant_command("select previous 500 words"))
+        self.assertIsNone(match_instant_command("press shift+left x2\nopen Safari"))
+
     def test_display_and_frame_placement(self):
         for position in ["left on display 2", "top right on display 1", "frame -1250 45 950 620"]:
             first = match_instant_command("move TextEdit to " + position).commands[0]
@@ -75,6 +104,16 @@ class PresentationScopeTests(unittest.TestCase):
         for command in ['menu View "Show Grid"', "press cmd+a", "select #2 Light", "drag #1 50",
                         "move_window TextEdit left", "ax_press #3"]:
             self.assertEqual(self.evaluate(command), SafetyDecision.ALLOW, command)
+
+    def test_only_single_safe_selection_sequences_can_reach_the_driver(self):
+        for keys in ["option+left x2", "shift+alt+down x20", "command+shift+left", "up"]:
+            self.assertEqual(self.evaluate("press " + keys), SafetyDecision.ALLOW)
+        for args in [{"keys": "option+left x21"}, {"keys": "right x2", "count": 2},
+                     {"keys": "cmd+ v"}, {"keys": "shift+right x2\npress return"}]:
+            cmd = parse_command("press right")
+            cmd.args = args
+            result = self.gate.evaluate(cmd, mode=ExecutionMode.DRIVE, elements=ELEMENTS, active_app=APP)
+            self.assertEqual(result.decision, SafetyDecision.DENY)
 
     def test_cross_app_references_and_mutations_are_blocked(self):
         for mode in [ExecutionMode.DRIVE, ExecutionMode.BACKGROUND]:
