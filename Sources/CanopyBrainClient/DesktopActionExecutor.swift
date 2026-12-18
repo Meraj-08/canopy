@@ -28,6 +28,7 @@ public final class DesktopActionExecutor {
     private var app: NSRunningApplication?
     private var window: AXUIElement?
     private var focused: AXUIElement?
+    private var selection: (window: AXUIElement, field: AXUIElement, change: AXPresentationPolicy.Selection)?
     private var createdDocument: (window: AXUIElement, field: AXUIElement)?
     private var handles: [Int: AXUIElement] = [:]
     private var states: [Int: Int] = [:]
@@ -47,6 +48,12 @@ public final class DesktopActionExecutor {
     }
 
     public func observe(bundleID: String? = nil) -> DesktopObservation? {
+        defer {
+            if let prior = selection, prior.window != window || prior.field != focused ||
+                prior.field.selectedRange != prior.change.range {
+                selection = nil
+            }
+        }
         let previousHandles = handles
         let previousSnapshots = snapshots
         handles.removeAll()
@@ -189,6 +196,8 @@ public final class DesktopActionExecutor {
     }
 
     public func execute(_ action: DesktopAction, sessionID: String, mode: BrainExecutionMode) async -> DesktopResult {
+        let previousSelection = selection
+        selection = nil
         let lease = editLease
         clearReview()
         guard !Task.isCancelled, mode == .drive || mode == .background else {
@@ -259,7 +268,11 @@ public final class DesktopActionExecutor {
             guard action.element == nil, let keys = action.args.keys, let field = focused else {
                 return .failure("A selection shortcut requires a focused editor")
             }
-            return await controls.shortcut(keys, field: field, root: root)
+            let sameEditor = previousSelection?.window == window && previousSelection?.field == field
+            return await controls.shortcut(keys, field: field, root: root,
+                                           previous: sameEditor ? previousSelection?.change : nil) { change in
+                selection = (window, field, change)
+            }
         case "menu":
             guard action.element == nil, let section = action.args.target, let item = action.args.value else {
                 return .failure("A named View menu item is required")

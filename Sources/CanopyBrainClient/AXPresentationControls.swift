@@ -46,13 +46,17 @@ struct AXPresentationControls {
         return .failure("Presentation change unverified")
     }
 
-    func shortcut(_ keys: String, field: AXUIElement, root: AXUIElement) async -> DesktopResult {
+    func shortcut(_ keys: String, field: AXUIElement, root: AXUIElement,
+                  previous: AXPresentationPolicy.Selection?,
+                  onVerified: (AXPresentationPolicy.Selection) -> Void) async -> DesktopResult {
         guard field.editable, field.element(kAXWindowAttribute) == window,
               root.element(kAXFocusedUIElementAttribute) == field,
               let value = field.read(kAXValueAttribute) as? String,
               let current = field.selectedRange,
-              let selection = AXPresentationPolicy.selection(keys: keys, value: value, current: current)
+              let change = AXPresentationPolicy.selectionChange(keys: keys, value: value, current: current,
+                                                               previous: previous)
         else { return .failure("No supported editor selection change") }
+        let selection = change.range
         var range = CFRange(location: selection.location, length: selection.length)
         guard let encoded = AXValueCreate(.cfRange, &range),
               stillCurrent(), field.selectedRange == current, field.editable,
@@ -61,11 +65,13 @@ struct AXPresentationControls {
               root.element(kAXFocusedUIElementAttribute) == field,
               field.set(kAXSelectedTextRangeAttribute, encoded)
         else { return .failure("Editor rejected range or selection changed") }
-        return await verify("AX selection range matched without changing text") {
+        let result = await verify("AX selection range matched without changing text") {
             field.editable && root.element(kAXFocusedUIElementAttribute) == field &&
             field.element(kAXWindowAttribute) == window && field.selectedRange == selection &&
             (field.read(kAXValueAttribute) as? String)?.utf16.elementsEqual(value.utf16) == true
         }
+        if result.verified && change.anchor != nil { onVerified(change) }
+        return result
     }
 
     func button(_ action: DesktopAction, control: AXUIElement, snapshot: AXElementSnapshot,
