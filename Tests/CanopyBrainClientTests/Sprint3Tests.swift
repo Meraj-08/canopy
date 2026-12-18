@@ -27,16 +27,26 @@ struct Sprint3ClientTests {
     }
 
     @Test func permissionSnapshotCoreReadinessAndURLs() {
-        let partial = PermissionSnapshot(screenRecording: true, accessibility: false, microphone: false, inputMonitoring: false)
-        #expect(!partial.coreReady)
-        #expect(partial.missingRequired == [.accessibility])
-
-        let ready = PermissionSnapshot(screenRecording: true, accessibility: true, microphone: true, inputMonitoring: false)
+        let ready = PermissionSnapshot(screenRecording: true, accessibility: true, microphone: false, inputMonitoring: false)
         #expect(ready.coreReady)
         #expect(ready.missingRequired.isEmpty)
         for perm in CanopyPermission.allCases {
             #expect(perm.systemSettingsURL.scheme == "x-apple.systempreferences")
         }
+    }
+
+    @Test(arguments: CanopyPermission.allCases)
+    func permissionSnapshotReportsEachGrantIndependently(_ granted: CanopyPermission) {
+        let snapshot = PermissionSnapshot(
+            screenRecording: granted == .screenRecording,
+            accessibility: granted == .accessibility,
+            microphone: granted == .microphone,
+            inputMonitoring: granted == .inputMonitoring
+        )
+        let required: [CanopyPermission] = [.screenRecording, .accessibility]
+        #expect(CanopyPermission.allCases.filter(snapshot.isGranted) == [granted])
+        #expect(!snapshot.coreReady)
+        #expect(snapshot.missingRequired == required.filter { $0 != granted })
     }
 
     @Test func capturePrivacyFilterBlocksPasswordManagersAndEnforcesTargetApp() {
