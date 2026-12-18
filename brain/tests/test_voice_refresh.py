@@ -59,7 +59,13 @@ class TestVoiceRefresh(VoiceSessionFixture):
         self.assertEqual((await self.read("error")).data["code"], "unexpected_observation")
 
     async def test_worker_waits_for_exact_visual_frame_before_planning(self):
-        self.stt.canned_text = "Canopy find the weather widget"
+        await self.check_frame("locate the weather widget", shared=True)
+
+    async def test_possible_editor_goal_keeps_fresh_frame_and_labels_local(self):
+        await self.check_frame("find the weather widget", shared=False)
+
+    async def check_frame(self, goal, *, shared):
+        self.stt.canned_text = "Canopy " + goal
         prompts = []
 
         async def plan(**kwargs):
@@ -79,9 +85,9 @@ class TestVoiceRefresh(VoiceSessionFixture):
         await self.read("task.started")
         await self.read("task.updated")
         self.assertEqual(len(prompts), 1)
-        self.assertEqual(prompts[0]["frame_jpeg"], b"fresh")
-        self.assertIn("Synthetic control", prompts[0]["prompt"])
-        self.assertIn("find the weather widget", prompts[0]["prompt"])
+        self.assertEqual(prompts[0]["frame_jpeg"], b"fresh" if shared else None)
+        self.assertEqual("Synthetic control" in prompts[0]["prompt"], shared)
+        self.assertIn(goal, prompts[0]["prompt"])
         self.assertEqual(self.session.latest_frame_jpeg, b"fresh")
         self.assertEqual(self.session.frame_observation, self.session.observation_id)
 

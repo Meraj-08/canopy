@@ -114,11 +114,44 @@ class TestTrackedBackgroundReview(ReviewFixture):
             if fresh:
                 self.post("ax.elements", active_app=APP, elements=[self.field], cmd_id=action["cmd_id"])
             self.post("action.result", cmd_id=action["cmd_id"], ok=True, verified=True,
-                      evidence="AX selection replacement matched")
+                      evidence="AX selection replacement matched", editors={APP: "local"})
+            if fresh:
+                check = (await self.read("action.execute")).data
+                self.assertEqual(check["kind"], "inspect")
+                self.assertTrue(check["action_proof"])
+                self.post("ax.elements", active_app=APP, elements=[self.field], cmd_id=check["cmd_id"])
+                self.post("action.result", cmd_id=check["cmd_id"], ok=True, verified=True,
+                          evidence="Matched", editors={APP: "local"})
             await self.status("completed" if fresh else "unverified")
-            self.assertEqual(task.commands_dispatched, 1)
-            self.assertEqual(task.commands_verified, int(fresh))
+            self.assertEqual(task.commands_dispatched, 1 + int(fresh))
+            self.assertEqual(task.commands_verified, 2 * int(fresh))
             await self.read("budget.update")
+
+
+class TestTrackedDriveReview(ReviewFixture):
+    options = dict(mode="drive", drive_consent=True, capabilities=["task.started"])
+
+    async def test_approval_session_and_each_subsequent_edit_are_independent(self):
+        self.session.router.stream_plan = AsyncMock(side_effect=[
+            ("local:fixture", ["ax_set #1 hello"], 1),
+            ("local:fixture", ["ax_set #1 goodbye"], 1),
+        ])
+        self.post("input.text.append", text='Fill the field with "hello" then fill the field with "goodbye"')
+        await self.read("task.started")
+        key = (await self.read("confirm.request")).data["review_id"]
+        self.incoming.put_nowait(Envelope("confirm.reply", dict(
+            review_id=key, approved=True, target_app=APP, elements=[self.field])).to_json())
+        await self.read("error")
+        self.approve(key)
+        action = (await self.read("action.execute")).data
+        self.post("ax.elements", active_app=APP, elements=[self.field], cmd_id=action["cmd_id"])
+        self.post("action.result", cmd_id=action["cmd_id"], ok=True, verified=True, evidence="AX value matched", editors={APP: "local"})
+        second = (await self.read("confirm.request")).data
+        self.assertNotEqual(second["review_id"], key)
+        self.approve(key)
+        await self.read("error")
+        self.approve(second["review_id"], approved=False)
+        await self.status("declined")
 
 
 class TestEditReview(ReviewFixture):
@@ -143,27 +176,6 @@ class TestEditReview(ReviewFixture):
             self.approve(await self.request(), approved=approved)
             await self.status("declined")
             await self.read("budget.update")
-
-    async def test_approval_session_and_each_subsequent_edit_are_independent(self):
-        self.session.router.stream_plan = AsyncMock(side_effect=[
-            ("local:fixture", ["ax_set #1 hello"], 1),
-            ("local:fixture", ["ax_set #1 goodbye"], 1),
-        ])
-        self.post("input.text.append", text='Fill the field with "hello" then fill the field with "goodbye"')
-        key = (await self.read("confirm.request")).data["review_id"]
-        self.incoming.put_nowait(Envelope("confirm.reply", dict(
-            review_id=key, approved=True, target_app=APP, elements=[self.field])).to_json())
-        await self.read("error")
-        self.approve(key)
-        action = (await self.read("action.execute")).data
-        self.post("ax.elements", active_app=APP, elements=[self.field])
-        self.post("action.result", cmd_id=action["cmd_id"], ok=True, verified=True, evidence="AX value matched", editors={APP: "local"})
-        second = (await self.read("confirm.request")).data
-        self.assertNotEqual(second["review_id"], key)
-        self.approve(key)
-        await self.read("error")
-        self.approve(second["review_id"], approved=False)
-        await self.status("declined")
 
     async def test_stale_or_missing_snapshot_cannot_authorize(self):
         for changed in [dict(target_app="com.apple.Safari"), dict(elements=[]),

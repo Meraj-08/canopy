@@ -26,8 +26,14 @@ Require the correct app, direction, value and sequence for each effect. Filling 
 search field does not prove that a search ran. Do not infer success from intent."""
 
 
+SEARCH_LABELS = {"search", "search field", "search box"}
 _EDITORS = {"AXTextField", "AXTextArea", "AXComboBox"}
 _SLIDERS = {"zoom", "magnification", "text size", "font size", "icon size", "thumbnail size"}
+
+
+def unique_search(controls: dict[int, AXElement], ref: int) -> bool:
+    return [e.ref for e in controls.values() if e.enabled and not e.secure and e.role in _EDITORS
+            and e.label.strip().casefold() in SEARCH_LABELS] == [ref]
 
 
 def _control(cmd: Command, controls: dict[int, AXElement]) -> str | None:
@@ -41,11 +47,8 @@ def _control(cmd: Command, controls: dict[int, AXElement]) -> str | None:
         if el in candidates and label in _SLIDERS and sum(e.label.casefold() == label for e in candidates) == 1:
             return label
     elif el.role in _EDITORS:
-        search = {"search", "search field", "search box"}
-        if el.label.casefold() in search:
-            count = sum(e.enabled and not e.secure and e.role in _EDITORS and e.label.casefold() in search
-                        for e in controls.values())
-            return "search" if count == 1 else None
+        if el.label.strip().casefold() in SEARCH_LABELS:
+            return "search" if unique_search(controls, el.ref) else None
         return "editor"
     return None
 
@@ -449,6 +452,15 @@ def editor_goal(goal: str) -> bool:
                or _NEW_DOCUMENT.match(_review_clause(part)) for part in _clauses(goal))
 
 
+def routine_collision(goal: str) -> bool:
+    """A routine name cannot substitute for a recognized goal or one of its clauses."""
+    clauses = _clauses(goal)
+    return bool(requests_document(goal) or activation_targets(goal) or _steps(goal)
+                or _VISUAL_APPS.fullmatch(" ".join(clauses).lower())
+                or any(_steps(part) or re.match(r"^(?:fill|append|replace|insert|type|लिखो|likho) ",
+                                                 _review_clause(part)) for part in clauses))
+
+
 def editors_intact(rows: list[dict]) -> bool:
     expected = {}
     for row in rows:
@@ -481,6 +493,8 @@ def _match(goal, rows, *, proposal=None, final_app=None):
                 prepared.add(index)
                 continue
             if action in actions and (not scope or scope == row["after"]):
+                if proposal is not None and row is rows[-1] and action == "ax_set" and "search" not in part:
+                    proposal.args.setdefault("expect", "current_editor")
                 if proposal is not None and row is rows[-1] and action == "move_window":
                     wanted = _placement(part)
                     if not wanted or row["position"] != " on ".join(filter(None, wanted)):

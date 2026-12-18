@@ -1,7 +1,8 @@
+import ApplicationServices
 import CryptoKit
 import Foundation
 
-/// A local commitment to exact text and, for Select All, the selected range.
+/// A local commitment to exact text and, for selection shortcuts, the selected range.
 struct EditorEffect {
     private let digest: SHA256.Digest
     private let documentDigest: SHA256.Digest
@@ -13,8 +14,9 @@ struct EditorEffect {
         self.selection = selection
     }
 
-    func matches(_ value: String, selection current: NSRange?, document: String = "") -> Bool {
-        documentDigest == SHA256.hash(data: Data(document.utf8)) &&
+    func matches(_ value: String, selection current: NSRange?, document: String? = "") -> Bool {
+        guard let document else { return false }
+        return documentDigest == SHA256.hash(data: Data(document.utf8)) &&
         (selection == nil || current == selection) && digest == SHA256.hash(data: Data(value.utf8))
     }
 
@@ -30,5 +32,25 @@ struct EditorEffect {
         case "append", "replace_selection": operation == requested
         default: false
         }
+    }
+}
+
+enum EditorTarget {
+    // Empty means AX confirmed there is no document path. nil means unknown.
+    static func document(status: AXError, path: String?) -> String? {
+        if status == .noValue && path == nil { return "" }
+        return status == .success ? path : nil
+    }
+
+    static func search(_ label: String) -> Bool {
+        ["search", "search field", "search box"].contains(
+            label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+    static func uniqueSearch(ref: Int, elements: [AXElementSnapshot], complete: Bool) -> Bool {
+        complete && elements.filter {
+            $0.enabled && !$0.secure && ["AXTextArea", "AXTextField", "AXComboBox"].contains($0.role)
+                && search($0.label)
+        }.map(\.ref) == [ref]
     }
 }

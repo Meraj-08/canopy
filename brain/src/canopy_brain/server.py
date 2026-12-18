@@ -20,9 +20,9 @@ import websockets
 
 from .audio.stream import VoiceInput
 from .dispatch import DesktopDispatch
-from .commands import Command, CommandKind, CommandStreamGuard, CommandParseError, parse_command
+from .commands import Command, CommandKind, CommandStreamGuard, CommandParseError, is_selection_shortcut, parse_command
 from .decider import DecisionEngine, DecisionKind
-from .goal_check import APP_NAMES, editor_goal, instant_placements_verified, normalize_app
+from .goal_check import APP_NAMES, editor_goal, instant_placements_verified, normalize_app, routine_collision
 from .instant import match_instant_command
 from .live import LiveConfig, LiveSession
 from .protocol import (
@@ -326,7 +326,16 @@ class BrainSession:
             before = self.active_app
             result = await self.process_command(cmd, provider_name=provider, task=task,
                                                 literal_input=direct)
-            result.pop("_editors", None)
+            editors = result.pop("_editors", {})
+            instant_edit = provider == "instant:local" and (
+                cmd.kind == CommandKind.TYPE or
+                (cmd.kind == CommandKind.PRESS and is_selection_shortcut(cmd.args["keys"])))
+            if instant_edit and result["status"] == "verified":
+                token = editors.get(before)
+                if (not token or self.active_app != before or self.observation_id != revision + 1
+                        or challenge_visible(self.elements)):
+                    result = dict(ok=False, status="unverified", reason="Missing editor evidence",
+                                  dispatched=result.get("dispatched", False))
             windows = result.pop("_windows", {})
             if compound_layout and cmd.kind in (CommandKind.OPEN, CommandKind.MOVE_WINDOW):
                 steps.append((self.active_app, cmd.args.get("position", ""), windows))
@@ -338,6 +347,22 @@ class BrainSession:
                 task.status = result["status"]
                 task.summary = result.get("reason") or task.status
                 return results
+            if instant_edit and result["status"] == "verified":
+                # A direct literal may skip approval, never the fresh final readback.
+                revision = self.observation_id
+                proof = await self.process_command(Command(CommandKind.INSPECT, "inspect", {"app": before}),
+                                                   provider_name=provider, task=task)
+                task.commands_dispatched += int(proof.get("dispatched", False))
+                if self.stopped:
+                    task.status, task.summary = "stopped", "Stopped"
+                    return results
+                if (not proof.get("ok") or proof.get("status") != "verified" or not proof.get("evidence")
+                        or self.active_app != before or self.mode.value != task.mode
+                        or self.observation_id != revision + 1 or challenge_visible(self.elements)
+                        or proof.get("_editors", {}).get(before) != token):
+                    task.status, task.summary = "unverified", "Final editor effect unavailable"
+                    return results
+                task.commands_verified += 1
             if cmd.kind == CommandKind.DONE:
                 break
             if result["status"] == "verified" and any(
@@ -391,6 +416,10 @@ class BrainSession:
 
         # 3. Try self-healing saved routine
         if routine := self.routines.get(scrubbed_text):
+            if self.mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND) and routine_collision(scrubbed_text):
+                task.status, task.summary = "blocked", "A saved routine shares this goal. Rephrase the request."
+                task.commands_blocked += 1
+                return {"task": task.to_dict(), "route": "routine", "results": [], "budget": self.budget.report()}
             resolution = self.routines.resolve(
                 routine,
                 elements=list(self.elements.values()),
@@ -665,6 +694,8 @@ class CanopyBrainServer:
                             or not session.review.resolve(env)):
                         await emit("error", {"code": "unexpected_review", "message": "No matching review"})
                 elif env.type == "action.result":
+                    if not task_events or env.data.get("cmd_id") != last_observed_command:
+                        env.data.pop("editors", None)
                     if env.data.get("partial_change") is True and (
                         not task_events or env.data.get("cmd_id") != last_observed_command
                     ):

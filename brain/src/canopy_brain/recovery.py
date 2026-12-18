@@ -11,7 +11,7 @@ from .commands import Command, CommandKind as K, CommandParseError, parse_comman
 from .goal_check import (activation_targets, activation_verdict, allows_textedit_creation, normalize_app, receipt,
                          allows_next, editor_goal, editors_intact, final_effects_intact, requests_document, verify_goal)
 from .guardrails import PromptInjectionGuard
-from .protocol import AXElement
+from .protocol import AXElement, ExecutionMode
 
 if TYPE_CHECKING:
     from .server import BrainSession, TaskRecord
@@ -58,6 +58,11 @@ def challenge_visible(elements: dict[int, AXElement]) -> bool:
 
 def _visible_controls(session: BrainSession) -> list[AXElement]:
     return list(islice((e for e in session.elements.values() if not e.secure), 160))
+
+
+def _focused_ref(session: BrainSession) -> int | None:
+    focused = [e.ref for e in session.elements.values() if e.focused]
+    return focused[0] if len(focused) == 1 else None
 
 
 def _document_editor(session: BrainSession) -> int | None:
@@ -108,6 +113,7 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
     activation = activation_targets(goal)
     needs_document = requests_document(goal)
     new_editor = None
+    implicit_editor = (session.active_app, _focused_ref(session))
     private = editor_goal(goal)
 
     def finish(status, message):
@@ -178,8 +184,9 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                     if private or any(r["action"] in ("move_window", "minimize", "maximize") for r in receipts):
                         if session.mode != mode or challenge_visible(session.elements):
                             return finish("stale", "Review context changed")
+                        expected = "scoped_window" if mode == ExecutionMode.BACKGROUND else app
                         check = (Command(K.INSPECT, "inspect", {"app": app}) if private
-                                 else Command(K.VERIFY, "verify", {"expect": app}))
+                                 else Command(K.VERIFY, "verify", {"expect": expected}))
                         proof = await session.process_command(check, provider_name=used, task=task)
                         task.commands_dispatched += int(proof.get("dispatched", False))
                         if session.stopped:
@@ -255,6 +262,11 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                     continue
                 if not activation and not allows_next(goal, receipts, cmd, app, session.elements, card_order):
                     return finish("blocked", "Action outside the next requested effect")
+                implicit_set = cmd.kind == K.AX_SET and cmd.args.get("expect") == "current_editor"
+                if (cmd.kind in (K.TYPE, K.PRESS) or implicit_set) and (
+                        implicit_editor[1] is None or implicit_editor != (app, _focused_ref(session))
+                        or (implicit_set and cmd.element_ref != implicit_editor[1])):
+                    return finish("stale", "The initially focused editor changed")
                 # Bind to the verified action's original control, never to a
                 # potentially reused reference in the post-action snapshot.
                 previous_controls = session.elements.copy()
@@ -282,6 +294,10 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                     if waiting:
                         history.append(dict(action="wait", status="refreshed", app=app, ms=delay))
                         continue
+                    if cmd.kind in (K.OPEN, K.NEW_DOCUMENT):
+                        implicit_editor = (session.active_app, _focused_ref(session))
+                    elif cmd.kind == K.FOCUS:
+                        implicit_editor = (session.active_app, cmd.element_ref)
                     if cmd.kind == K.NEW_DOCUMENT:
                         new_editor = _document_editor(session)
                         if new_editor is None or new_editor in previous_refs:

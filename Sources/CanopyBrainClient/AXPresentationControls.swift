@@ -46,7 +46,8 @@ struct AXPresentationControls {
         return .failure("Presentation change unverified")
     }
 
-    func shortcut(_ keys: String, field: AXUIElement, root: AXUIElement) async -> DesktopResult {
+    func shortcut(_ keys: String, field: AXUIElement, root: AXUIElement,
+                  record: (DesktopResult, String, NSRange) -> DesktopResult) async -> DesktopResult {
         guard field.editable, field.element(kAXWindowAttribute) == window,
               root.element(kAXFocusedUIElementAttribute) == field,
               let value = field.read(kAXValueAttribute) as? String,
@@ -61,11 +62,12 @@ struct AXPresentationControls {
               root.element(kAXFocusedUIElementAttribute) == field,
               field.set(kAXSelectedTextRangeAttribute, encoded)
         else { return .failure("Editor rejected range or selection changed") }
-        return await verify("AX selection range matched without changing text") {
+        let result = await verify("AX selection range matched without changing text") {
             field.editable && root.element(kAXFocusedUIElementAttribute) == field &&
             field.element(kAXWindowAttribute) == window && field.selectedRange == selection &&
             (field.read(kAXValueAttribute) as? String)?.utf16.elementsEqual(value.utf16) == true
         }
+        return record(result, value, selection)
     }
 
     func button(_ action: DesktopAction, control: AXUIElement, snapshot: AXElementSnapshot,

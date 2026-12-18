@@ -1,3 +1,4 @@
+import ApplicationServices
 import Foundation
 import Testing
 @testable import CanopyBrainClient
@@ -19,6 +20,30 @@ struct EditorEffectTests {
         #expect(proof.matches("same", selection: nil, document: "first"))
         #expect(!proof.matches("same", selection: nil, document: "second"))
         #expect(!proof.matches("same", selection: nil))
+    }
+
+    @Test func unknownDocumentIsNotAnUnsavedDocument() {
+        #expect(EditorTarget.document(status: .noValue, path: nil) == "")
+        #expect(EditorTarget.document(status: .success, path: "") == "")
+        #expect(EditorTarget.document(status: .success, path: "file:///a") == "file:///a")
+        #expect(EditorTarget.document(status: .success, path: nil) == nil)
+        let unsaved = EditorEffect("draft", document: "")
+        #expect(unsaved.matches("draft", selection: nil, document: EditorTarget.document(status: .noValue, path: nil)))
+        for status: AXError in [.cannotComplete, .attributeUnsupported, .invalidUIElement, .failure] {
+            let unknown = EditorTarget.document(status: status, path: nil)
+            #expect(unknown == nil)
+            #expect(!unsaved.matches("draft", selection: nil, document: unknown))
+            #expect(EditorTarget.document(status: status, path: "") == nil)
+        }
+    }
+
+    @Test func searchUniquenessMustSurviveBothSnapshots() {
+        let first = AXElementSnapshot(ref: 1, role: "AXTextField", label: "Search", frame: [])
+        let other = AXElementSnapshot(ref: 2, role: "AXComboBox", label: "SEARCH Box ", frame: [])
+        #expect(EditorTarget.uniqueSearch(ref: 1, elements: [first], complete: true))
+        #expect(!EditorTarget.uniqueSearch(ref: 1, elements: [first], complete: false))
+        #expect(!EditorTarget.uniqueSearch(ref: 1, elements: [other], complete: true))
+        #expect(!EditorTarget.uniqueSearch(ref: 1, elements: [first, other], complete: true))
     }
 
     @Test func signedIntentRestrictsWrite() {

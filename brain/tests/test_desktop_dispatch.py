@@ -122,4 +122,6 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(action["args"]["text"], text)
         await self.verified(action)
         task = (await self.receive("task.updated")).data["task"]
-        self.assertEqual(task["commands_verified"], 1)
+        # This legacy socket provided neither correlated AX nor editor proof.
+        self.assertEqual((task["status"], task["commands_verified"]), ("unverified", 0))
+        self.assertEqual(task["commands_dispatched"], 1)
