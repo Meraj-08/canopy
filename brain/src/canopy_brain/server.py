@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import websockets
+from websockets.exceptions import ConnectionClosed
 
 from .audio.stream import VoiceInput
 from .dispatch import DesktopDispatch
@@ -126,6 +127,28 @@ class BrainSession:
         self.review: PendingReview | None = None
         self.review_timeout = 30.0
         self._cmd_counter = 0
+        self.require_initial_observation = False
+        # One worker per connection. Keep the last mutation until the terminal
+        # receipt is sent, including gaps between actions in an autonomous task.
+        self.turn_mutation: tuple[str, TaskRecord | None, int] | None = None
+        self.interrupted_cmd_id: str | None = None
+
+    def interrupt_mutation(self) -> None:
+        """Delivery may have happened. No late packet can reopen this session."""
+        if self.turn_mutation is None or self.interrupted_cmd_id is not None:
+            return
+        self.interrupted_cmd_id, task, attempt = self.turn_mutation
+        if task is not None:
+            # Cancellation may skip the caller's normal post-dispatch accounting.
+            task.commands_dispatched = max(task.commands_dispatched, attempt)
+            task.summary = "An action may have changed the app. Check it before continuing."
+        self.stop_all()
+        self.active_app = None
+        self.elements.clear()
+        self.latest_frame_jpeg = None
+        self.latest_frame_seq = 0
+        self.frame_observation = -1
+        self.undo_stack.clear()
 
     def next_cmd_id(self) -> str:
         self._cmd_counter += 1
@@ -233,6 +256,8 @@ class BrainSession:
         if not self.desktop:
             return {"ok": False, "status": "unavailable", "reason": "No authenticated desktop"}
         target = self.target_app or self.active_app
+        if self.require_initial_observation and (not self.observation_id or self.active_app != target):
+            return {"ok": False, "status": "stale", "reason": "Observe the intended application first"}
         if not target or target == "*":
             return {"ok": False, "status": "blocked", "reason": "No application target"}
         if cmd.element_ref is not None and cmd.element_ref not in self.elements:
@@ -275,6 +300,9 @@ class BrainSession:
                                     target_app=target, frame_seq=self.latest_frame_seq)
         start = time.perf_counter()
         command["action_proof"] = self.permits.action_proof(command, permit)
+        if not cmd.is_read_only:
+            # Mark before awaiting send. A cancelled send may already be on the wire.
+            self.turn_mutation = (cmd_id, task, task.commands_dispatched + 1 if task else 1)
         revision = self.observation_id
         result = await self.desktop.execute(command, permit.to_dict())
         if slider_evidence and result["ok"] and (
@@ -534,6 +562,7 @@ class CanopyBrainServer:
         requested = data.get("capabilities")
         if isinstance(requested, list) and "task.started" in requested:
             reply["capabilities"].append("task.started")
+            session.require_initial_observation = True
             if self.owner_token and "voice.observe" in requested:
                 reply["capabilities"].append("voice.observe")
         if self.owner_token:
@@ -558,6 +587,35 @@ class CanopyBrainServer:
         last_observed_command = None
         accept_screen = False
 
+        async def report(outcome: dict[str, Any]) -> bool:
+            task = outcome["task"]
+            if task["status"] in ("timeout", "stopped") or (session.desktop and session.desktop.unacknowledged):
+                session.interrupt_mutation()
+            if session.interrupted_cmd_id:
+                task["interrupted_cmd_id"] = session.interrupted_cmd_id
+                task["summary"] = ("An action may have changed the app. Check it and start "
+                                   "a new session with a fresh observation before continuing.")
+                if task["status"] not in ("timeout", "failed"):
+                    task["status"] = "stopped"
+            return await deliver_receipt("task.updated", outcome)
+
+        async def deliver_receipt(kind: str, data: dict[str, Any]) -> bool:
+            try:
+                await emit(kind, data)
+            except Exception:
+                # A terminal send may have reached the client. Never replay it or
+                # admit a replacement mutation while the transport is closing.
+                session.interrupt_mutation()
+                if not session.stopped:
+                    session.stop_all()
+                try:
+                    await websocket.close()
+                except (OSError, ConnectionClosed):
+                    pass  # Transport already lost. The session stays retired.
+                return False
+            session.turn_mutation = None
+            return True
+
         async def emit(kind: str, data: dict[str, Any]) -> None:
             sid = session.session_id if session else None
             await websocket.send(Envelope(kind, data, session=sid).to_json())
@@ -569,7 +627,11 @@ class CanopyBrainServer:
                 if text is None:
                     result = await session.process_command(Command(CommandKind.UNDO, "undo", {"steps": 1}))
                     if not task_events:
-                        await emit("undo.result", result)
+                        if result["status"] == "timeout":
+                            session.interrupt_mutation()
+                            result.update(interrupted_cmd_id=session.interrupted_cmd_id,
+                                          reason="Undo may have changed the app. Check it and reconnect.")
+                        await deliver_receipt("undo.result", result)
                         return
                     summary = ("Original window placement restored" if result["status"] == "verified"
                                else result.get("reason") or "Window undo unavailable")
@@ -578,12 +640,13 @@ class CanopyBrainServer:
                     outcome = await session.run_task(text, card_order=card_order)
             except Exception:
                 # Avoid leaking provider error bodies, credentials or raw desktop text.
-                if not task_events:
+                session.interrupt_mutation()
+                if not task_events and not session.interrupted_cmd_id:
                     await emit("error", {"code": "task_failed", "message": "Planning or dispatch failed"})
                     return
                 outcome = {"task": {"status": "failed", "summary": "Planning or dispatch failed"}}
-            await emit("task.updated", outcome)
-            await emit("budget.update", session.budget.report())
+            if await report(outcome):
+                await emit("budget.update", session.budget.report())
 
         async def run_speech(text: str) -> None:
             # Reserve the worker during capture without blocking the socket reader.
@@ -618,6 +681,7 @@ class CanopyBrainServer:
 
         async def cancel() -> None:
             if worker:
+                session.interrupt_mutation()
                 worker.cancel()
                 await asyncio.gather(worker, return_exceptions=True)
 
@@ -627,7 +691,7 @@ class CanopyBrainServer:
                 for task in session.tasks.values():
                     if task.status in ("running", "waiting_confirm"):
                         task.status = "stopped"
-                await emit("task.updated", {"task": {"status": "stopped", "summary": "Interrupted"}})
+                await report({"task": {"status": "stopped", "summary": "Interrupted"}})
 
         async def voice_error(message: str) -> None:
             await emit("error", {"code": "voice_error", "message": message})
@@ -678,6 +742,10 @@ class CanopyBrainServer:
                         or (task_events and env.session is None)):
                     await emit("error", {"code": "no_session", "message": "Session mismatch"})
                     continue
+                if session.interrupted_cmd_id and env.type in ("ax.elements", "ax.result", "undo.request"):
+                    code = "inactive" if env.type == "undo.request" else "unexpected_observation"
+                    await emit("error", {"code": code, "message": "Interrupted session. Check the app and reconnect."})
+                    continue
                 if env.type == "confirm.reply":
                     if (env.session != session.session_id or not session.review
                             or not session.review.resolve(env)):
@@ -696,7 +764,7 @@ class CanopyBrainServer:
                         # A success acknowledgement cannot substitute for the
                         # post-action AX snapshot, including on single-step tasks.
                         env.data["verified"] = False
-                    if not session.desktop or not session.desktop.receive(env):
+                    if session.interrupted_cmd_id or not session.desktop or not session.desktop.receive(env):
                         await emit("error", {"code": "unexpected_result", "message": "No matching action"})
                 elif env.type in ("ax.elements", "ax.result"):
                     # Typed requests and speech share a socket. A second request
@@ -782,8 +850,8 @@ class CanopyBrainServer:
                         continue
                     await emit("live.state", state.data)
                 elif env.type == "live.stop":
-                    await end_voice()
                     await interrupt()
+                    await end_voice()
                     await emit("live.state", session.live.stop("client_stop").data)
                 elif env.type == "undo.request":
                     if worker and not worker.done():
@@ -791,15 +859,15 @@ class CanopyBrainServer:
                     else:
                         worker = asyncio.create_task(run(None))
                 elif env.type == "task.dismiss":
-                    await end_voice()
                     session.stop_all()
                     await cancel()
-                    await emit("task.updated", {"task": {"status": "stopped", "summary": "Stopped"}})
-        except websockets.exceptions.ConnectionClosed:
+                    await end_voice()
+                    await report({"task": {"status": "stopped", "summary": "Stopped"}})
+        except ConnectionClosed:
             pass
         finally:
             if session:
-                await end_voice()
                 session.stop_all()
+                await cancel()
+                await end_voice()
                 self.sessions.pop(session.session_id, None)
-            await cancel()

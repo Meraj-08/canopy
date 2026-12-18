@@ -111,6 +111,8 @@ public struct DesktopResult: Sendable, Equatable {
         self.partialChange = partialChange
     }
 
+    public static let interrupted = failure("Execution interrupted")
+
     static func failure(_ message: String, retryable: Bool = false) -> Self {
         .init(ok: false, verified: false, message: message, evidence: "", retryable: retryable, partialChange: false)
     }

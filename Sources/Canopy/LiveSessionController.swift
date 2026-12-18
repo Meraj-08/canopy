@@ -32,10 +32,16 @@ final class LiveSessionController: ObservableObject {
     private var companion = CompanionModel()
     private var executor: DesktopActionExecutor?
     private var observedBundle: String?
+    private var recoveryTarget: RecoveryTarget?
     private var connectedMode: BrainExecutionMode?
     private var connectionAttempt: Task<Void, Error>?
     private var generation = 0
     private var taskStarted = false
+    @Published private var interruption = ActionInterruption()
+    var permitsLocalWorkflow: Bool {
+        interruption.permitsLocalWorkflow(agentRunning: isRunning, liveEnabled: liveEnabled)
+    }
+    private let interruptedMessage = "An action may have changed the app. Check it, then submit a typed request to refresh only."
     private var mediaGeneration = 0
     private var observationGeneration = 0
     private var eventLoopTask: Task<Void, Never>?
@@ -49,6 +55,14 @@ final class LiveSessionController: ObservableObject {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isRunning else { return }
         selectMode(mode)
+        guard !interruption.draining else {
+            statusLine = "Waiting for the interrupted desktop action to return. Check the app."
+            return
+        }
+        if interruption.needsObservation && mode != .drive && mode != .background {
+            statusLine = interruptedMessage
+            return
+        }
         isRunning = true
         statusLine = "Connecting to Canopy Brain…"
 
@@ -62,9 +76,27 @@ final class LiveSessionController: ObservableObject {
                 overlayController.update(annotations: annotationStore.items, companion: companion)
 
                 guard !taskStarted else { return }
+                if interruption.needsObservation {
+                    guard let target = recoveryTarget,
+                          let observation = executor?.observeForRecovery(target, mode: mode) else {
+                        statusLine = "Focus the interrupted window in " + (recoveryTarget?.bundleID ?? "the original app")
+                            + " and retry the observation. No command sent."
+                        isRunning = false
+                        return
+                    }
+                    try await conn.sendAXElements(observation.elements, activeApp: observation.bundleID)
+                    guard requestedGeneration == generation, connection === conn, !taskStarted else { return }
+                    observedBundle = observation.bundleID
+                    interruption.observedRecoveryTarget()
+                    recoveryTarget = nil
+                    statusLine = "App observed. No command sent. Check the result and issue a new instruction if needed."
+                    companion.transition(to: .idle, text: statusLine)
+                    overlayController.update(annotations: annotationStore.items, companion: companion)
+                    isRunning = false
+                    return
+                }
                 try await observeTarget(on: conn, refresh: liveEnabled && activeMode == .background)
-                guard requestedGeneration == generation else { return }
-                guard !taskStarted else { return }
+                guard requestedGeneration == generation, connection === conn, !taskStarted else { return }
                 statusLine = "Sent (\(mode.rawValue))"
                 try await conn.sendTextRequest(trimmed)
             } catch {
@@ -92,6 +124,7 @@ final class LiveSessionController: ObservableObject {
             return
         }
         guard !isRunning else { return }
+        guard !interruption.needsObservation else { statusLine = interruptedMessage; return }
         liveEnabled = true
         let current = generation
         let currentMedia = mediaGeneration
@@ -111,7 +144,7 @@ final class LiveSessionController: ObservableObject {
     }
 
     func requestUndo() {
-        guard !isRunning, let conn = connection else { return }
+        guard !isRunning, !interruption.needsObservation, let conn = connection else { return }
         isRunning = true
         statusLine = "Undo requested"
         Task { @MainActor in
@@ -124,6 +157,8 @@ final class LiveSessionController: ObservableObject {
     }
 
     func emergencyStop(reason: String = "Stopped (Esc×2)") {
+        interruption.stop()
+        let reason = interruption.needsObservation ? interruptedMessage : reason
         generation += 1
         liveEnabled = false
         taskStarted = false
@@ -167,7 +202,7 @@ final class LiveSessionController: ObservableObject {
 
     private func observeTarget(on conn: BrainConnection, refresh: Bool = false,
                                after actionID: String? = nil, voiceQuery: String? = nil) async throws {
-        guard let executor else { return }
+        guard let executor else { throw CancellationError() }
         observationGeneration &+= 1
         let observationID = observationGeneration
         let mediaID = mediaGeneration
@@ -379,11 +414,18 @@ final class LiveSessionController: ObservableObject {
                 return
             }
             executor?.clearGoalWindows()
+            recoveryTarget = executor?.recoveryTarget()
             taskStarted = true
             isRunning = true
             statusLine = "Working…"
 
+        case .interruptedMutation:
+            interruption.stop(serverReportedChange: true)
+            emergencyStop(reason: interruptedMessage)
+
         case .taskUpdated(let status, let summary):
+            interruption.receivedTaskOutcome()
+            recoveryTarget = nil
             taskStarted = false
             reviewPanel.dismiss()
             executor?.clearReview()
@@ -458,7 +500,7 @@ final class LiveSessionController: ObservableObject {
     }
 
     private func executeServerAction(_ action: DesktopAction) async {
-        guard let executor, let conn = connection, let sid = await conn.sessionID,
+        guard let executor, let conn = connection, let sid = await conn.executionSessionID,
               connection === conn, !Task.isCancelled else { return }
         companion.transition(to: .acting, text: action.kind)
         overlayController.update(annotations: annotationStore.items, companion: companion)
@@ -466,8 +508,20 @@ final class LiveSessionController: ObservableObject {
             emergencyStop(reason: "Drive consent withdrawn")
             return
         }
-        let result = await executor.execute(action, sessionID: sid, mode: activeMode)
-        guard connection === conn, !Task.isCancelled else { return }
+        guard let ticket = interruption.begin(session: sid, command: action.id) else {
+            emergencyStop(reason: interruptedMessage)
+            return
+        }
+        if !["inspect", "verify", "wait"].contains(action.kind) {
+            recoveryTarget = executor.recoveryTarget(for: action)
+        }
+        let mode = activeMode
+        let result = await conn.executeNative(sessionID: sid) {
+            guard self.connection === conn, !Task.isCancelled else { return DesktopResult.interrupted }
+            return await executor.execute(action, sessionID: sid, mode: mode)
+        }
+        interruption.returned(ticket)
+        guard await conn.executionSessionID == sid, connection === conn, !Task.isCancelled else { return }
         do {
             try await observeTarget(on: conn, refresh: !(action.kind == "open" && result.verified),
                                     after: action.id)

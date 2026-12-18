@@ -67,7 +67,7 @@ extension Workspace {
     }
 
     func showGuide() {
-        guard !running, let app = guideApp else { return }
+        guard liveSession.permitsLocalWorkflow, !running, let app = guideApp else { return }
         speech.stop()
         running = true
         outcome = "Guiding"

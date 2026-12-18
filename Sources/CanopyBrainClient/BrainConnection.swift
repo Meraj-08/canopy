@@ -19,6 +19,7 @@ public enum BrainServerEvent: Sendable, Equatable {
     case review(EditReview)
     case taskStarted(mode: BrainExecutionMode, target: String?)
     case taskUpdated(status: String, summary: String)
+    case interruptedMutation(command: String)
     case budgetUpdate(BudgetReport)
     case privacyRedacted(count: Int)
     case liveState(String)
@@ -79,6 +80,9 @@ public enum BrainServerEvent: Sendable, Equatable {
             else { return .error("Malformed desktop command") }
             return .execute(action)
         case "undo.result":
+            if let id = data["interrupted_cmd_id"] as? String {
+                return .interruptedMutation(command: id)
+            }
             if data["status"] as? String == "verified" {
                 return .statusUpdate("Original window placement restored")
             }
@@ -89,6 +93,9 @@ public enum BrainServerEvent: Sendable, Equatable {
             return .taskStarted(mode: mode, target: data["target_app"] as? String)
         case "task.updated":
             let task = (data["task"] as? [String: Any]) ?? data
+            if let id = task["interrupted_cmd_id"] as? String {
+                return .interruptedMutation(command: id)
+            }
             guard let status = task["status"] as? String else { return nil }
             return .taskUpdated(status: status, summary: (task["summary"] as? String) ?? status)
 
@@ -127,6 +134,23 @@ public actor BrainConnection {
     private let session: URLSession
     public private(set) var state: BrainConnectionState = .disconnected
     public private(set) var sessionID: String?
+    // Stop admitting buffered actions even if the controller is still awaiting AX.
+    public var executionSessionID: String? { state == .connected ? sessionID : nil }
+    private var native = NativeActionSlot()
+
+    public func executeNative(sessionID: String,
+                              _ operation: @escaping @MainActor @Sendable () async -> DesktopResult) async -> DesktopResult {
+        guard executionSessionID == sessionID, let child = native.begin(operation) else {
+            return .failure("Native execution unavailable")
+        }
+        defer { native.returned() }
+        return await withTaskCancellationHandler {
+            await child.value
+        } onCancel: {
+            child.cancel()
+        }
+    }
+
     private var receiveLoopTask: Task<Void, Never>?
     private var voiceRefreshUnavailable = false
 
@@ -147,6 +171,8 @@ public actor BrainConnection {
         reportTaskStarts: Bool = false,
         refreshVoice: Bool = false
     ) async throws {
+        guard !native.busy else { throw BrainProtocolError.invalidEnvelope("Native action still draining") }
+        native = NativeActionSlot()
         state = .connecting
         let ws = session.webSocketTask(with: url)
         self.task = ws
@@ -223,8 +249,15 @@ public actor BrainConnection {
                         let message = try await ws.receive()
                         switch message {
                         case .string(let text):
-                            if let event = BrainServerEvent.parse(jsonString: text, expectedSession: self.sessionID) {
+                            guard self.task === ws, let sid = self.sessionID else { return }
+                            if let event = self.native.receive(text, sessionID: sid) {
                                 if case .sessionCreated = event { continue }
+                                if case .interruptedMutation = event {
+                                    self.state = .stopped
+                                    continuation.yield(event)
+                                    continuation.finish()
+                                    return
+                                }
                                 continuation.yield(event)
                             }
                         case .data(let raw):
@@ -235,7 +268,10 @@ public actor BrainConnection {
                             break
                         }
                     } catch {
-                        if self.task === ws { self.state = .disconnected }
+                        if self.task === ws {
+                            self.native.retire()
+                            self.state = .disconnected
+                        }
                         continuation.yield(.disconnected)
                         continuation.finish()
                         return
@@ -323,6 +359,7 @@ public actor BrainConnection {
     }
 
     public func stopAndDisconnect() async {
+        native.retire()
         receiveLoopTask?.cancel()
         receiveLoopTask = nil
         try? await sendEnvelope(type: "task.dismiss", data: [:])

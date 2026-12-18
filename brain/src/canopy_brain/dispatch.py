@@ -14,6 +14,9 @@ class DesktopDispatch:
         self.send = send
         self.timeout = timeout
         self.pending: tuple[str, asyncio.Future] | None = None
+        # Unlike pending, this survives cleanup if send or the result wait fails.
+        # A negative acknowledgement (including a partial change) is still a reply.
+        self.unacknowledged: str | None = None
 
     def receive(self, event: Envelope) -> bool:
         if event.session != self.session_id or not self.pending:
@@ -29,11 +32,13 @@ class DesktopDispatch:
             raise RuntimeError("dispatch already in flight")
         result = asyncio.get_running_loop().create_future()
         self.pending = command["cmd_id"], result
+        self.unacknowledged = command["cmd_id"]
         event = Envelope("action.execute", {**command, "permit": permit}, session=self.session_id)
         try:
             async with asyncio.timeout(self.timeout):
                 await self.send(event.to_json())
                 data = await result
+                self.unacknowledged = None
         except TimeoutError:
             # Ambiguous delivery is never retried. The desktop may already have mutated.
             return {"ok": False, "status": "timeout", "reason": "No action result. Check the desktop."}

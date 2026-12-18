@@ -42,7 +42,7 @@ struct WorkspaceView: View {
                 case .camera: HandGameView()
                 case .poster: PosterView()
                 case .notes: ControlRoom(model: model)
-                    .disabled(liveSession.isRunning || liveSession.liveEnabled)
+                    .disabled(!liveSession.permitsLocalWorkflow)
                 }
             }.frame(width: 540, height: 480)
         }.padding(16)
@@ -54,7 +54,7 @@ private struct DesktopView: View {
     @ObservedObject var liveSession: LiveSessionController
 
     private var busy: Bool { model.running || liveSession.isRunning }
-    private var scriptsUnavailable: Bool { busy || liveSession.liveEnabled }
+    private var scriptsUnavailable: Bool { model.running || !liveSession.permitsLocalWorkflow }
     private var showingAgent: Bool { liveSession.isRunning || liveSession.liveEnabled || model.lastRunWasAgent }
 
     private func submitGoal() {
@@ -161,7 +161,7 @@ private struct DesktopView: View {
                     model.plannerVisible = true
                 }.disabled(scriptsUnavailable)
                 .sheet(isPresented: $model.plannerVisible) {
-                    PlannerSheet(model: model).disabled(liveSession.isRunning || liveSession.liveEnabled)
+                    PlannerSheet(model: model).disabled(!liveSession.permitsLocalWorkflow)
                 }
                 Button("Run workflow") {
                     guard !scriptsUnavailable else { return }
@@ -196,7 +196,7 @@ extension Workspace {
     var plan: [Intent]? { try? WorkflowPlan.parse(instructions, previous: previousApp) }
 
     func runSteps() {
-        guard !running, let steps = plan else { return }
+        guard liveSession.permitsLocalWorkflow, !running, let steps = plan else { return }
         running = true
         desktopStatus = ""
         localExcerpt = nil
