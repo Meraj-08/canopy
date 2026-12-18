@@ -10,6 +10,7 @@ from .commands import Command, CommandKind as K, SLIDER_LABELS, SLIDER_PERCENT
 from .instant import APP_ALIASES
 
 if TYPE_CHECKING:
+    from .protocol import AXElement
     from .server import BrainSession
 
 REVIEW = """You are a read-only desktop outcome reviewer. You cannot act.
@@ -23,6 +24,42 @@ A verified text mutation with literal_in_goal=true used a substring of the reque
 Only matching_literal_ids identify exact quoted values, numbered from zero in order.
 Require the correct app, direction, value and sequence for each effect. Filling a
 search field does not prove that a search ran. Do not infer success from intent."""
+
+
+_SLIDER_NAME = re.compile(r"\b(?:" + "|".join(map(re.escape, SLIDER_LABELS)) + r")\b", re.I)
+_ADJUST = re.compile(r"\b(?:set|drag|adjust|move|change|raise|lower|increase|decrease|reduce|reset)\b", re.I)
+
+
+def slider_intent(goal: str) -> bool:
+    """Broader than authorization. Never guess an AX position from displayed zoom."""
+    # Quoted dictation is data, but an adjustment can name a quoted control.
+    text = " ".join(_QUOTED.sub(" ", goal).split())
+    adjustment = _ADJUST.search(text)
+    if adjustment:
+        text = " ".join(goal.split())
+    if re.search(r"\bsliders?\b", text, re.I):
+        return True
+    amount = re.search(r"%|\bpercent\b", text, re.I)
+    return bool((_SLIDER_NAME.search(text) and (adjustment or amount))
+                or (adjustment and amount and re.search(r"\bsize\b", text, re.I))
+                or re.search(r"\bzoom (?:in|out|to)\b", text, re.I))
+
+
+def slider_label(ref: int, controls: dict[int, AXElement]) -> str | None:
+    """Require the same unique control for live authorization and receipt binding."""
+    el = controls.get(ref)
+    if (not el or el.ref != ref or el.role != "AXSlider" or not el.enabled or el.secure
+            or el.label not in SLIDER_LABELS):
+        return None
+    # Receipt control names are case-folded. Reject collisions before dispatch.
+    name = el.label.casefold()
+    return el.label if sum(other.label.casefold() == name for other in controls.values()) == 1 else None
+
+
+def slider_mutations(receipts: list[dict]) -> list[dict]:
+    # WAIT refreshes do not generate receipts. Only these two observations
+    # may accompany the one authorized mutation.
+    return [row for row in receipts if row["action"] not in ("inspect", "verify")]
 
 
 def slider_request(goal: str) -> tuple[str, int] | None:
@@ -39,7 +76,8 @@ def slider_request(goal: str) -> tuple[str, int] | None:
     return None
 
 
-def receipt(cmd: Command, app: str, after: str, evidence: str, goal: str) -> dict:
+def receipt(cmd: Command, app: str, after: str, evidence: str, goal: str, *,
+            controls: dict[int, AXElement] | None = None) -> dict:
     """Preserve operation scope and readback. Do not copy text values or screenshots."""
     row = dict(action=cmd.kind.value, before=app, after=after, evidence=evidence)
     if cmd.kind == K.OPEN:
@@ -63,10 +101,10 @@ def receipt(cmd: Command, app: str, after: str, evidence: str, goal: str) -> dic
         row["dy"] = cmd.args["dy"]
     elif cmd.kind == K.DRAG and cmd.element_ref is not None:
         percent = int(cmd.args["value"])
-        for label in SLIDER_LABELS:
-            if evidence == f"AX slider {label} at {percent}% of range":
-                row.update(slider=label, range_percent=percent, ref=cmd.element_ref)
-                break
+        # A refresh may reassign the same ref. Use the pre-dispatch observation.
+        label = slider_label(cmd.element_ref, controls or {})
+        if label and evidence == f"AX slider {label} at {percent}% of range":
+            row.update(control=label.casefold(), slider=label, range_percent=percent, ref=cmd.element_ref)
     return row
 
 
@@ -227,7 +265,17 @@ def _matches_parameters(index: int, part: str, row: dict) -> bool:
     elif action == "press":
         return row.get("keys") in {"cmd+a", "command+a"}
     elif action == "drag":
-        return slider_request(part) == (row.get("slider"), row.get("range_percent"))
+        requested = slider_request(part)
+        if not requested:
+            return False
+        label, percent = requested
+        # A generic percent field from goal-check may corroborate, never replace, range proof.
+        legacy_percent = row.get("percent", percent)
+        return (row.get("slider") == label and row.get("control") == label.casefold()
+                and type(row.get("ref")) is int and 1 <= row["ref"] <= 99999
+                and type(row.get("range_percent")) is int and row["range_percent"] == percent
+                and type(legacy_percent) is int and legacy_percent == percent
+                and row["evidence"] == f"AX slider {label} at {percent}% of range")
     return True
 
 
@@ -252,8 +300,9 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
 
     requested = slider_request(goal)
     if requested or any(row["action"] == "drag" for row in receipts):
-        return bool(requested and len(receipts) == 1 and receipts[0]["action"] == "drag"
-                    and _matches_parameters(0, goal, receipts[0]))
+        changes = slider_mutations(receipts)
+        return bool(requested and len(changes) == 1 and changes[0]["action"] == "drag"
+                    and _matches_parameters(0, goal, changes[0]))
     clauses = _clauses(goal)
     # Visual requests can specify how many apps must be activated without
     # naming them in the prompt. The reviewer still checks their identities.

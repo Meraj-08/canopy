@@ -20,8 +20,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
-from .commands import Command, CommandKind, SLIDER_LABELS, is_selection_shortcut, valid_slider_wire
-from .goal_check import APP_NAMES
+from .commands import Command, CommandKind, is_selection_shortcut, valid_slider_wire
+from .goal_check import APP_NAMES, slider_label
 from .protocol import AXElement, ExecutionMode
 
 
@@ -219,10 +219,7 @@ class SafetyGate:
                     )
                 if live and cmd.kind == CommandKind.DRAG:
                     # Match AXPresentationPolicy.Slider. Never sign a mixed pointer/slider payload.
-                    if (el.role != "AXSlider" or el.ref != cmd.element_ref
-                            or el.label not in SLIDER_LABELS
-                            or sum(other.label == el.label for other in elements.values()) != 1
-                            or not valid_slider_wire(cmd.to_wire(""))):
+                    if slider_label(cmd.element_ref, elements) is None or not valid_slider_wire(cmd.to_wire("")):
                         return RiskAssessment(SafetyDecision.DENY, "slider_required")
                 if live and cmd.kind == CommandKind.SELECT and el.role != "AXPopUpButton":
                     return RiskAssessment(SafetyDecision.DENY, "dropdown_required")

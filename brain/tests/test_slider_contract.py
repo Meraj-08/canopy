@@ -47,7 +47,7 @@ class SliderContract(unittest.IsolatedAsyncioTestCase):
     def test_goal_requires_named_range_readback(self):
         for goal, evidence, expected in [(GOAL, PROOF, True), (GOAL + " and open Safari", PROOF, False), (GOAL, "AX slider Icon Size at 50% of range", False),
                                          (GOAL, "AX readback matched", False), ("Set zoom to 50%", PROOF, False)]:
-            row = receipt(parse_command("drag #7 50"), APP, APP, evidence, goal)
+            row = receipt(parse_command("drag #7 50"), APP, APP, evidence, goal, controls={7: ZOOM})
             self.assertEqual(_evidence_covers_goal(goal, [row], APP), expected, (goal, evidence))
 
     async def test_no_reinterpretation(self):
@@ -185,3 +185,118 @@ class SliderContract(unittest.IsolatedAsyncioTestCase):
             result = await session.run_task("drag #7 50%")
             self.assertEqual(result["task"]["status"], "completed" if refresh and evidence == PROOF else "unverified")
             session.desktop.execute.assert_awaited_once()
+
+
+class SliderIntentTests(unittest.IsolatedAsyncioTestCase):
+    def session(self, mode=ExecutionMode.DRIVE):
+        session = BrainSession(mode=mode, target_app=APP, drive_consent=True)
+        session.update_elements([ZOOM, AXElement(8, "AXButton", "Show Grid", ZOOM.frame)])
+        session.desktop = AsyncMock()
+        session.desktop.execute.return_value = dict(ok=False, status="failed")
+        session.router.stream_plan = AsyncMock(return_value=("test:fixture", ["move_window TextEdit left"], 0))
+        return session
+
+    async def test_ambiguous_request_stops_before_planning_or_routine_resolution(self):
+        for goal in ("Set the Zoom slider to 50%", GOAL + " please", "Set zoom to 50%",
+                     "Set the Font Size to 80%", "Drag the Volume slider to 25% of its range",
+                     GOAL + " and open Safari", "Please adjust magnification", "Zoom to 50%",
+                     'Set "Zoom" to 50%', "Can you zoom in?", "Set size to 50%"):
+            for mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND):
+                for collision in (False, True):
+                    with self.subTest(goal=goal, mode=mode, collision=collision):
+                        session = self.session(mode)
+                        if collision:
+                            session.routines.register(Routine(goal, APP, goal, [
+                                RoutineStep("press", "AXButton", "Show Grid")]))
+                        with patch.object(session.routines, "resolve", wraps=session.routines.resolve) as resolve:
+                            task = (await session.run_task(goal))["task"]
+                        session.desktop.execute.assert_not_awaited()
+                        session.router.stream_plan.assert_not_awaited()
+                        resolve.assert_not_called()
+                        self.assertEqual(task["status"], "blocked")
+
+    async def test_unrelated_goals_and_literal_text_keep_their_routes(self):
+        for goal in ('Find the phrase "Set zoom to 50%"', "Inspect TextEdit", "Find a zoom meeting"):
+            session = self.session()
+            session.router.stream_plan.return_value = ("test:fixture", ["say ok"], 0)
+            await session.run_task(goal)
+            session.router.stream_plan.assert_awaited_once()
+        session = self.session()
+        result = await session.run_task("type Set the Zoom slider to 50%")
+        self.assertEqual(result["route"], "instant")
+        self.assertEqual(session.desktop.execute.await_args.args[0]["kind"], "type")
+
+    async def observed_plan(self, observation, *, stop_after=None, suffix=None,
+                            mode=ExecutionMode.DRIVE, duplicate=False):
+        session = self.session(mode)
+        lines = [observation, "drag #9 50", *(suffix or []), "done ok", "complete"]
+        session.router.stream_plan.side_effect = [("test:fixture", [line], 0) for line in lines]
+        sent = []
+
+        async def execute(command, permit):
+            kind = command["kind"]
+            sent.append(kind)
+            # Refresh the ref after inspection and reuse it for another label after input.
+            label = "Icon Size" if kind == "drag" else "Zoom"
+            ref = 10 if len(sent) > 2 else 9
+            elements = [AXElement(ref, "AXSlider", label, ZOOM.frame)]
+            if duplicate:
+                elements.append(ZOOM)
+            session.update_elements(elements)
+            if stop_after == kind:
+                session.stop_all()
+            return dict(ok=True, status="verified", evidence=PROOF if kind == "drag" else "Observed Zoom")
+
+        session.desktop.execute.side_effect = execute
+        task = (await session.run_task(GOAL))["task"]
+        return task, sent, session.router.stream_plan
+
+    async def test_observation_then_one_drag_uses_pre_write_control(self):
+        for mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND):
+            for observation in ("inspect TextEdit", "verify Zoom"):
+                with self.subTest(mode=mode, observation=observation):
+                    task, sent, planner = await self.observed_plan(observation, mode=mode)
+                    self.assertEqual(sent, [observation.split()[0], "drag"])
+                    self.assertEqual(task["status"], "completed")
+                    before, change = json.loads(planner.call_args.kwargs["prompt"])["receipts"]
+                    self.assertEqual(before["action"], sent[0])
+                    self.assertEqual((change["control"], change["ref"], change["range_percent"]), ("zoom", 9, 50))
+
+    async def test_interruption_never_continues_or_reviews(self):
+        for stop, expected in (("inspect", ["inspect"]), ("drag", ["inspect", "drag"])):
+            task, sent, planner = await self.observed_plan("inspect TextEdit", stop_after=stop)
+            self.assertEqual(sent, expected)
+            self.assertEqual(task["status"], "stopped")
+            self.assertEqual(planner.await_count, len(expected))
+
+    async def test_duplicate_after_inspection_prevents_write(self):
+        task, sent, _ = await self.observed_plan("inspect TextEdit", duplicate=True)
+        self.assertEqual(sent, ["inspect"])
+        self.assertEqual(task["status"], "denied")
+
+    async def test_observation_does_not_reset_mutation_budget(self):
+        task, sent, _ = await self.observed_plan("inspect TextEdit", suffix=["verify Zoom", "drag #10 50"])
+        self.assertEqual(sent, ["inspect", "drag", "verify"])
+        self.assertEqual(task["status"], "blocked")
+
+    def test_casefold_collision_cannot_authorize_or_prove_drag(self):
+        controls = {7: ZOOM, 8: AXElement(8, "AXSlider", "zoom", ZOOM.frame)}
+        cmd = parse_command("drag #7 50")
+        decision = SafetyGate(drive_consent=True).evaluate(
+            cmd, mode=ExecutionMode.DRIVE, elements=controls, active_app=APP)
+        self.assertEqual(decision.decision, SafetyDecision.DENY)
+        row = receipt(cmd, APP, APP, PROOF, GOAL, controls=controls)
+        self.assertFalse(_evidence_covers_goal(GOAL, [row], APP))
+
+    def test_goal_check_control_percent_contract_cannot_replace_range_proof(self):
+        # 34cca30 classifies the pre-action control and reports percent.
+        row = dict(action="drag", before=APP, after=APP, evidence=PROOF, control="zoom", percent=50)
+        observe = dict(action="inspect", before=APP, after=APP, evidence="Observed Zoom")
+        self.assertFalse(_evidence_covers_goal(GOAL, [row], APP))
+        bound = dict(row, slider="Zoom", range_percent=50, ref=7)
+        self.assertTrue(_evidence_covers_goal(GOAL, [observe, bound, observe], APP))
+        for bad in (dict(control="font size"), dict(percent=25), dict(evidence="AX readback matched")):
+            self.assertFalse(_evidence_covers_goal(GOAL, [{**bound, **bad}], APP))
+        for extra in (bound, dict(observe, action="focus"), dict(observe, after="com.apple.Safari")):
+            self.assertFalse(_evidence_covers_goal(GOAL, [extra, bound], APP))
+        self.assertFalse(_evidence_covers_goal("Set the zoom to 50%", [bound], APP))

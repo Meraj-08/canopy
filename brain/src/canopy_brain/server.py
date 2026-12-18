@@ -22,7 +22,7 @@ from .audio.stream import VoiceInput
 from .dispatch import DesktopDispatch
 from .commands import Command, CommandKind, CommandStreamGuard, CommandParseError, parse_command
 from .decider import DecisionEngine, DecisionKind
-from .goal_check import APP_NAMES, normalize_app, slider_request
+from .goal_check import APP_NAMES, normalize_app, slider_intent, slider_request
 from .instant import match_instant_command
 from .live import LiveConfig, LiveSession
 from .protocol import (
@@ -382,17 +382,22 @@ class BrainSession:
                 "budget": self.budget.report(),
             }
 
+        live = self.mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND)
         # Never allow a planner to reinterpret rejected drag syntax as a valid slider.
-        if (self.mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND)
-                and re.match(r"^\s*drag\s+(?:#|[+-]?\d|nan\b|inf\b)", scrubbed_text, re.I)):
+        if live and re.match(r"^\s*drag\s+(?:#|[+-]?\d|nan\b|inf\b)", scrubbed_text, re.I):
             task.status = "blocked"
             task.summary = "Use drag #N PERCENT for an observed slider"
             return {"task": task.to_dict(), "results": [], "route": "instant"}
 
+        if live and slider_intent(scrubbed_text) and not slider_request(scrubbed_text):
+            task.status = "blocked"
+            task.summary = "Specify one named slider and its range position, e.g. Set the Zoom slider to 50% of its range."
+            return {"task": task.to_dict(), "results": [], "route": "instant", "budget": self.budget.report()}
+
         # 3. Try self-healing saved routine
         if routine := self.routines.get(scrubbed_text):
             # Routines cannot express slider travel. A matching name is ambiguous.
-            if self.mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND) and slider_request(scrubbed_text):
+            if live and slider_request(scrubbed_text):
                 task.status = "blocked"
                 task.summary = "Slider request matches a saved routine. Rephrase the request."
                 return {"task": task.to_dict(), "results": [], "route": "routine", "budget": self.budget.report()}
@@ -412,7 +417,7 @@ class BrainSession:
                 }
 
         # Only the preview path may use a complete batch from the model.
-        if self.mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND):
+        if live:
             if self.desktop is None:
                 task.status = "unavailable"
                 task.summary = "No authenticated desktop"

@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 from .commands import Command, CommandKind as K, CommandParseError, SLIDER_GUIDANCE, parse_command
 from .goal_check import (activation_targets, activation_verdict, allows_textedit_creation, normalize_app, receipt,
-                         requests_document, slider_request, verify_goal)
+                         requests_document, slider_intent, slider_mutations, slider_request, verify_goal)
 from .guardrails import PromptInjectionGuard
 from .protocol import AXElement
 
@@ -106,6 +106,9 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
         return dict(task=task.to_dict(), route="planner", provider=used,
                     inference_ms=round(inference, 2), results=results,
                     turns=turns, budget=session.budget.report())
+
+    if not requested_slider and slider_intent(goal):
+        return finish("blocked", "Specify one named slider position as a percentage of its range")
 
     try:
         async with asyncio.timeout(deadline):
@@ -231,9 +234,10 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                     continue
                 if cmd.kind == K.DRAG:
                     slider = session.elements[cmd.element_ref]
-                    if receipts or requested_slider != (slider.label, int(cmd.args["value"])):
+                    if slider_mutations(receipts) or requested_slider != (slider.label, int(cmd.args["value"])):
                         return finish("blocked", "Specify a named slider position as a percentage of its range")
-                previous_refs = set(session.elements)
+                previous_controls = session.elements.copy()
+                previous_refs = set(previous_controls)
                 result = await session.process_command(cmd, provider_name=used, task=task)
                 results.append(result)
                 task.commands_dispatched += int(result.get("dispatched", False))
@@ -269,7 +273,7 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                     evidence = result["evidence"]
                 safe = GUARD.quarantine(session.privacy.scrub_text(evidence)[0])[0][:200]
                 if result["ok"]:
-                    receipts.append(receipt(cmd, app, session.active_app, safe, goal))
+                    receipts.append(receipt(cmd, app, session.active_app, safe, goal, controls=previous_controls))
                     if (activation and activation_verdict(goal, receipts, session.active_app)
                             and not challenge_visible(session.elements)):
                         return finish("completed", f"Verified requested order of {len(activation[0])} applications")
