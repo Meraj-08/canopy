@@ -45,7 +45,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_reobserve_discard_suffix_recover_stale_control(self):
         task = await self.exercise(
-            [['focus #1', 'type "discard"'], ['ax_set #2 "abc"'], ['ax_set #3 "abc"'], ['done "ok"']],
+            [['focus #1', 'type "discard"'], ['ax_set #2 "abc"'], ['ax_set #3 "abc"'], ['done "ok"'], ['complete']],
             [("focus verified", [field(2)]),
              (dict(ok=False, status="failed", retryable=True), [field(3)]),
              ("value verified", [field(4)])])

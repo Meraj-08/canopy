@@ -95,13 +95,15 @@ private enum LiveBrainSmoke {
                   let token = ProcessInfo.processInfo.environment["CANOPY_OWNER_TOKEN"], !token.isEmpty
             else { throw Failure("Start via scripts/smoke-live.py") }
             let scenario = CommandLine.arguments[2]
-            let launch = ["launch", "voice", "loop", "local"].contains(scenario)
+            let launch = ["launch", "voice", "loop", "local", "model"].contains(scenario)
             let client = BrainConnection(url: url, ownerToken: token)
             try await client.connect(mode: launch ? .drive : .background,
                                      targetApp: launch ? nil : bundle, driveConsent: launch)
             let draft = scenario == "textedit" ? try await Draft.open() : nil
             do {
-                if scenario == "loop" || scenario == "local" {
+                if scenario == "model" {
+                    try await checkModel(client, token: token)
+                } else if scenario == "loop" || scenario == "local" {
                     try await checkLoop(client, token: token, local: scenario == "local")
                 } else {
                     try await exercise(client, token: token, draft: draft, launch: launch, voice: scenario == "voice")
@@ -117,6 +119,58 @@ private enum LiveBrainSmoke {
             print("Live smoke failed: \(error)")
             exit(1)
         }
+    }
+
+    // The model chooses the actions. This independent oracle limits their effects
+    // and checks real foreground processes, even if a provider claims completion.
+    static func checkModel(_ client: BrainConnection, token: String) async throws {
+        let previous = NSWorkspace.shared.frontmostApplication
+        let allowed = ["com.apple.calculator", bundle]
+        defer {
+            if let active = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+               allowed.contains(active) { previous?.activate() }
+        }
+        let config = NSWorkspace.OpenConfiguration()
+        config.addsToRecentItems = false
+        let initial = try await NSWorkspace.shared.openApplication(
+            at: URL(fileURLWithPath: "/System/Applications/TextEdit.app"), configuration: config)
+        let executor = DesktopActionExecutor(ownerToken: token)
+        let stream = await client.eventStream()
+        var events = stream.makeAsyncIterator()
+        guard case .sessionCreated(let sid) = await events.next(), initial.isActive,
+              executor.observe()?.bundleID == bundle else { throw Failure("Cannot prepare TextEdit") }
+        try await client.sendAXElements([], activeApp: bundle)
+        let start = Date()
+        try await client.sendTextRequest("Bring Calculator to the foreground first, then switch back to TextEdit. Finish with TextEdit frontmost.")
+        var opened: [String] = []
+        var current = bundle
+        while let event = await events.next() {
+            switch event {
+            case .execute(let action):
+                let next = action.args.target.flatMap { DesktopAppLauncher.applications[$0.lowercased()] }
+                let activation = action.kind == "open" && opened.count < allowed.count && next == allowed[opened.count]
+                guard action.permit?.targetApp == current,
+                      activation || (action.kind == "verify" && action.args.expect == current)
+                else { throw Failure("Unexpected model action or wrong target") }
+                let result = await executor.execute(action, sessionID: sid, mode: .drive)
+                if activation { current = allowed[opened.count]; opened.append(current) }
+                guard result.verified, let observed = executor.observe(), observed.bundleID == current,
+                      NSWorkspace.shared.frontmostApplication?.bundleIdentifier == current
+                else { throw Failure("Foreground check failed: \(result.message)") }
+                try await client.sendAXElements([], activeApp: current)
+                try await client.sendActionResult(id: action.id, result: result)
+                print("Verified \(action.kind) \(current)")
+            case .taskUpdated(let status, let summary):
+                guard status == "completed", opened == allowed,
+                      NSWorkspace.shared.frontmostApplication?.processIdentifier == initial.processIdentifier
+                else { throw Failure("Incomplete model task: \(status) \(summary)") }
+                print("PASS: live planner, Calculator → TextEdit, goal review (\(Int(Date().timeIntervalSince(start)*1000)) ms)")
+                return
+            case .error(let message): throw Failure(message)
+            default: continue
+            }
+        }
+        throw Failure("Connection ended before model completion")
     }
 
     static func checkLoop(_ client: BrainConnection, token: String, local: Bool) async throws {

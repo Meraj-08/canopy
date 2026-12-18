@@ -240,8 +240,8 @@ class OpenAICompatibleAdapter(BaseAdapter):
                     if data == "[DONE]":
                         break
                     chunk = json.loads(data)
-                    delta = chunk.get("choices", [{}])[0].get("delta", {}).get("content", "")
-                    if not delta:
+                    delta = (chunk.get("choices") or [{}])[0].get("delta", {}).get("content", "")
+                    if not isinstance(delta, str) or not delta:
                         continue
                     buf += delta
                     while "\n" in buf:
@@ -326,7 +326,7 @@ class GeminiAdapter(BaseAdapter):
         if not key:
             raise RuntimeError("Missing GEMINI_API_KEY")
         base = (self.spec.base_url or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
-        url = f"{base}/models/{self.spec.model}:streamGenerateContent?alt=sse&key={key}"
+        url = f"{base}/models/{self.spec.model}:streamGenerateContent?alt=sse"
         parts: list[dict[str, Any]] = [{"text": prompt}]
         if frame_jpeg:
             parts.append(
@@ -344,7 +344,7 @@ class GeminiAdapter(BaseAdapter):
         }
         buf = ""
         async with httpx.AsyncClient(timeout=45.0) as client:
-            async with client.stream("POST", url, json=payload) as resp:
+            async with client.stream("POST", url, headers={"x-goog-api-key": key}, json=payload) as resp:
                 resp.raise_for_status()
                 async for raw_line in resp.aiter_lines():
                     if not raw_line.startswith("data:"):
@@ -426,6 +426,8 @@ class ModelRouter:
             try:
                 async for line in adapter.stream_lines(prompt=prompt, system=system, frame_jpeg=frame_jpeg):
                     lines.append(line)
+                if not lines:
+                    raise RuntimeError("Provider returned no command")
                 latency_ms = (time.perf_counter() - t0) * 1000.0
                 self._circuits[name] = _CircuitState()  # reset on success
                 est_in = max(1, (len(prompt) + len(system)) // 4) + (256 if frame_jpeg else 0)
@@ -439,4 +441,4 @@ class ModelRouter:
                 if st.failures >= self.failure_threshold:
                     st.open_until = time.monotonic() + self.cooldown_s
 
-        raise RuntimeError(f"All providers failed or circuit-opened. Last error: {last_err}")
+        raise RuntimeError(f"No available planner ({type(last_err).__name__})") from None

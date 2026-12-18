@@ -6,6 +6,7 @@ Default mode opens an isolated TextEdit document and checks AX readback.
 --textedit-app uses the Accessibility-approved dist/CanopyLiveSmoke.app.
 --protocol-only deliberately withholds execution evidence without opening apps.
 --local-loop checks a single bilingual request across Calculator and TextEdit.
+--model VENDOR:MODEL uses a real planner on app identities only, without screenshots.
 --loop verifies a scripted planner over four real desktop actions in one task.
 --launch-only checks Calculator and TextEdit foreground identity in Drive mode.
 --voice-only en|hi synthesizes speech locally and verifies Calculator activation.
@@ -36,7 +37,7 @@ def delivery_only() -> int:
     return subprocess.call(command, cwd=ROOT, env={**os.environ, "CANOPY_DOCUMENT_TEST": "1"})
 
 
-async def exercise(runner: Path, scenario: str) -> int:
+async def exercise(runner: Path, scenario: str, model: str | None = None) -> int:
     sys.path.insert(0, str(ROOT / "brain" / "src"))
     import websockets
     from canopy_brain.server import CanopyBrainServer
@@ -49,6 +50,10 @@ async def exercise(runner: Path, scenario: str) -> int:
             async def plan(*, prompt, **_):
                 # Test the planner boundary without a model key or sharing any screen data.
                 observation = json.loads(prompt)
+                if "receipts" in observation:
+                    if len(observation["receipts"]) != 4:
+                        raise RuntimeError("missing receipts")
+                    return "fixture:local", ["complete"], 0
                 history = observation["feedback"]
                 if history and (history[-1]["status"] != "verified" or not history[-1]["evidence"]):
                     raise RuntimeError("missing verification")
@@ -67,7 +72,10 @@ async def exercise(runner: Path, scenario: str) -> int:
             session.router.stream_plan = plan
             return session, reply
 
-    brain = (FixtureServer if scenario == "loop" else CanopyBrainServer)(owner_token=token)
+    from canopy_brain.providers import parse_provider_spec
+    providers = [parse_provider_spec(model)] if model else None
+    brain = (FixtureServer if scenario == "loop" else CanopyBrainServer)(
+        owner_token=token, providers=providers)
     async with websockets.serve(brain.handle_connection, "127.0.0.1", 0) as listener:
         port = listener.sockets[0].getsockname()[1]
         if scenario == "textedit-app":
@@ -98,7 +106,7 @@ async def exercise(runner: Path, scenario: str) -> int:
             env={**os.environ, "CANOPY_OWNER_TOKEN": token},
         )
         try:
-            return await asyncio.wait_for(child.wait(), timeout=45)
+            return await asyncio.wait_for(child.wait(), timeout=105 if model else 45)
         finally:
             if child.returncode is None:
                 child.kill()
@@ -112,6 +120,7 @@ def main() -> int:
     mode.add_argument("--protocol-only", dest="scenario", action="store_const", const="protocol")
     mode.add_argument("--launch-only", dest="scenario", action="store_const", const="launch")
     mode.add_argument("--local-loop", dest="scenario", action="store_const", const="local")
+    mode.add_argument("--model", metavar="VENDOR:MODEL")
     mode.add_argument("--loop", dest="scenario", action="store_const", const="loop")
     mode.add_argument("--voice-only", choices=("en", "hi"))
     mode.add_argument("--delivery-only", action="store_true")
@@ -143,7 +152,7 @@ def main() -> int:
             "swiftc", "-swift-version", "6", "-parse-as-library",
             *sources, ROOT / "scripts" / "LiveBrainSmoke.swift", "-o", runner,
         ], check=True)
-        return asyncio.run(exercise(runner, args.scenario or "textedit"))
+        return asyncio.run(exercise(runner, "model" if args.model else args.scenario or "textedit", args.model))
 
 
 if __name__ == "__main__":
