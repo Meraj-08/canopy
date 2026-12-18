@@ -807,7 +807,7 @@ class CanopyBrainServer:
                     await emit("live.state", session.live.stop("client_stop").data)
                 elif env.type == "undo.request":
                     if worker and not worker.done():
-                        await emit("undo.result", {"ok": False, "status": "busy"})
+                        await emit("undo.result", {"ok": False, "status": "busy", "request_id": env.id})
                     else:
                         worker = asyncio.create_task(run(None))
                 elif env.type == "task.dismiss":

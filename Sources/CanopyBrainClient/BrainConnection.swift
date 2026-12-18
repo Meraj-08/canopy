@@ -20,6 +20,7 @@ public enum BrainServerEvent: Sendable, Equatable {
     case taskStarted(mode: BrainExecutionMode, target: String?)
     case taskUpdated(status: String, summary: String)
     case interruptedMutation(command: String)
+    case undoBusy(requestID: String)
     case budgetUpdate(BudgetReport)
     case privacyRedacted(count: Int)
     case liveState(String)
@@ -80,6 +81,10 @@ public enum BrainServerEvent: Sendable, Equatable {
         case "undo.result":
             if let id = data["interrupted_cmd_id"] as? String {
                 return .interruptedMutation(command: id)
+            }
+            if data["status"] as? String == "busy" {
+                guard let id = data["request_id"] as? String, !id.isEmpty else { return nil }
+                return .undoBusy(requestID: id)
             }
             if data["status"] as? String == "verified" {
                 return .statusUpdate("Original window placement restored")
@@ -345,8 +350,8 @@ public actor BrainConnection {
                                data: enabled ? ["language_hint": languageHint] : [:])
     }
 
-    public func sendUndoRequest() async throws {
-        try await sendEnvelope(type: "undo.request", data: [:])
+    public func sendUndoRequest(requestID: String = UUID().uuidString) async throws {
+        try await sendEnvelope(type: "undo.request", data: [:], id: requestID)
     }
 
     public func stopAndDisconnect() async {
@@ -359,11 +364,12 @@ public actor BrainConnection {
         state = .stopped
     }
 
-    private func sendEnvelope(type: String, data: [String: Any]) async throws {
+    private func sendEnvelope(type: String, data: [String: Any],
+                              id: String = UUID().uuidString.prefix(16).lowercased()) async throws {
         guard let task else { throw BrainProtocolError.invalidEnvelope("Not connected") }
         let env: [String: Any] = [
             "type": type,
-            "id": UUID().uuidString.prefix(16).lowercased(),
+            "id": id,
             "session": sessionID as Any,
             "ts": Date().timeIntervalSince1970,
             "data": data

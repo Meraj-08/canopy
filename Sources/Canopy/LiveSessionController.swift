@@ -37,6 +37,7 @@ final class LiveSessionController: ObservableObject {
     private var connectionAttempt: Task<Void, Error>?
     private var generation = 0
     private var taskStarted = false
+    private var undoAdmission = UndoAdmission()
     @Published private var interruption = ActionInterruption()
     var permitsLocalWorkflow: Bool {
         interruption.permitsLocalWorkflow(agentRunning: isRunning, liveEnabled: liveEnabled)
@@ -145,11 +146,12 @@ final class LiveSessionController: ObservableObject {
 
     func requestUndo() {
         guard !isRunning, !interruption.needsObservation, let conn = connection else { return }
+        let requestID = undoAdmission.begin()
         isRunning = true
         statusLine = "Undo requested"
         Task { @MainActor in
             guard connection === conn else { return }
-            do { try await conn.sendUndoRequest() }
+            do { try await conn.sendUndoRequest(requestID: requestID) }
             catch {
                 if connection === conn { emergencyStop(reason: "Could not request undo") }
             }
@@ -159,6 +161,7 @@ final class LiveSessionController: ObservableObject {
     func emergencyStop(reason: String = "Stopped (Esc×2)") {
         interruption.stop()
         let reason = interruption.needsObservation ? interruptedMessage : reason
+        undoAdmission.clear()
         generation += 1
         liveEnabled = false
         taskStarted = false
@@ -414,6 +417,7 @@ final class LiveSessionController: ObservableObject {
                 return
             }
             recoveryTarget = executor?.recoveryTarget()
+            undoAdmission.clear()
             taskStarted = true
             isRunning = true
             statusLine = "Working…"
@@ -422,7 +426,13 @@ final class LiveSessionController: ObservableObject {
             interruption.stop(serverReportedChange: true)
             emergencyStop(reason: interruptedMessage)
 
+        case .undoBusy(let requestID):
+            guard undoAdmission.release(requestID, taskStarted: taskStarted) else { return }
+            isRunning = false
+            statusLine = "Undo was busy. Try again."
+
         case .taskUpdated(let status, let summary):
+            undoAdmission.clear()
             interruption.receivedTaskOutcome()
             recoveryTarget = nil
             taskStarted = false
@@ -468,6 +478,7 @@ final class LiveSessionController: ObservableObject {
         case .error(let msg):
             statusLine = "Error: \(msg)"
             // A rejected second command or bad packet does not finish the worker.
+            undoAdmission.clear()
             isRunning = taskStarted
 
         case .disconnected:
