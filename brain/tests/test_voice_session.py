@@ -184,8 +184,11 @@ class TestTaskLifecycle(VoiceSessionFixture):
         self.assertEqual((await self.read("error")).data["code"], "unexpected_result")
         self.submit("ax.elements", active_app="com.apple.Notes", elements=[])
         self.submit("input.text.append", text="scroll up")
-        self.assertEqual((await self.read("task.started")).data["target_app"], "com.apple.Notes")
-        self.assertEqual((await self.read("action.execute")).data["permit"]["target_app"], "com.apple.Notes")
+        # A target change during a mutation retires this connection. Even a
+        # late success and a new target cannot establish what the old app did.
+        self.assertEqual((await self.read("error")).data["code"], "unexpected_observation")
+        self.assertEqual((await self.read("error")).data["code"], "inactive")
+        self.assertIsNone(self.session.active_app)
         self.submit("task.dismiss")
         self.assertEqual((await self.read("task.updated")).data["task"]["status"], "stopped")
 

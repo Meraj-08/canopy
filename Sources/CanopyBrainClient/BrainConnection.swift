@@ -19,6 +19,7 @@ public enum BrainServerEvent: Sendable, Equatable {
     case review(EditReview)
     case taskStarted(mode: BrainExecutionMode, target: String?)
     case taskUpdated(status: String, summary: String)
+    case interruptedMutation(command: String)
     case budgetUpdate(BudgetReport)
     case privacyRedacted(count: Int)
     case liveState(String)
@@ -87,6 +88,9 @@ public enum BrainServerEvent: Sendable, Equatable {
             return .taskStarted(mode: mode, target: data["target_app"] as? String)
         case "task.updated":
             let task = (data["task"] as? [String: Any]) ?? data
+            if let id = task["interrupted_cmd_id"] as? String {
+                return .interruptedMutation(command: id)
+            }
             guard let status = task["status"] as? String else { return nil }
             return .taskUpdated(status: status, summary: (task["summary"] as? String) ?? status)
 
@@ -125,6 +129,8 @@ public actor BrainConnection {
     private let session: URLSession
     public private(set) var state: BrainConnectionState = .disconnected
     public private(set) var sessionID: String?
+    // Stop admitting buffered actions even if the controller is still awaiting AX.
+    public var executionSessionID: String? { state == .connected ? sessionID : nil }
     private var receiveLoopTask: Task<Void, Never>?
     private var voiceRefreshUnavailable = false
 
@@ -223,6 +229,13 @@ public actor BrainConnection {
                         case .string(let text):
                             if let event = BrainServerEvent.parse(jsonString: text, expectedSession: self.sessionID) {
                                 if case .sessionCreated = event { continue }
+                                guard self.task === ws else { return }
+                                if case .interruptedMutation = event {
+                                    self.state = .stopped
+                                    continuation.yield(event)
+                                    continuation.finish()
+                                    return
+                                }
                                 continuation.yield(event)
                             }
                         case .data(let raw):
