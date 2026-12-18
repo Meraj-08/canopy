@@ -7,6 +7,7 @@ from __future__ import annotations
 import time
 from copy import deepcopy
 from dataclasses import dataclass, field
+from threading import Lock
 from typing import Any, Callable
 
 
@@ -47,6 +48,15 @@ class WorkflowRunReport:
     succeeded: bool
     records: list[StepExecutionRecord] = field(default_factory=list)
     rolled_back_steps: list[str] = field(default_factory=list)
+    rollback_failed_steps: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class _Pending:
+    ticket: WorkflowRunReport
+    spec: WorkflowSpec
+    index: int
+    history: list[StepExecutionRecord]
 
 
 ExecutorFn = Callable[[WorkflowStep], tuple[bool, str]]
@@ -65,30 +75,49 @@ class WorkflowRunner:
         self._executor = executor
         self._rollback = rollback
         self._auto_approve_confirm = auto_approve_confirm
-        self._pending: tuple[WorkflowRunReport, WorkflowSpec, int] | None = None
+        # A synchronous executor may call back into this runner, or start a
+        # thread and join it. Never block another live operation on that call.
+        self._busy = Lock()
+        self._pending: _Pending | None = None
 
     def run(self, spec: WorkflowSpec, dry_run: bool = True) -> WorkflowRunReport:
-        if not dry_run and self._pending is not None:
-            raise RuntimeError("Approve or cancel the pending workflow before starting another")
         report = WorkflowRunReport(workflow_id=spec.workflow_id, dry_run=dry_run, succeeded=True)
-        # Freeze nested parameters too. The caller may edit the spec while paused.
-        return self._execute(spec if dry_run else deepcopy(spec), report)
+        if dry_run:
+            return self._execute(spec, report)
+        if not self._busy.acquire(blocking=False):
+            raise RuntimeError("Workflow already executing")
+        try:
+            if self._pending is not None:
+                raise RuntimeError("Approve or cancel the pending workflow before starting another")
+            return self._execute(deepcopy(spec), report)
+        finally:
+            self._busy.release()
 
     def approve_and_resume(self, paused: WorkflowRunReport, step_id: str) -> WorkflowRunReport:
         """Consume this runner's current gate once, before invoking any executor."""
-        if self._pending is None or self._pending[0] is not paused:
-            raise ValueError("No matching pending workflow")
-        _, spec, index = self._pending
-        if spec.steps[index].step_id != step_id:
-            raise ValueError("Wrong confirmation step")
-        self._pending = None
-        report = WorkflowRunReport(spec.workflow_id, False, True, records=paused.records[:index])
-        return self._execute(spec, report, approved_index=index)
+        if not self._busy.acquire(blocking=False):
+            raise ValueError("Workflow already executing")
+        try:
+            gate = self._pending
+            if gate is None or gate.ticket is not paused:
+                raise ValueError("No matching pending workflow")
+            if gate.spec.steps[gate.index].step_id != step_id:
+                raise ValueError("Wrong confirmation step")
+            self._pending = None
+            report = WorkflowRunReport(gate.spec.workflow_id, False, True, records=gate.history)
+            return self._execute(gate.spec, report, approved_index=gate.index)
+        finally:
+            self._busy.release()
 
     def cancel(self, paused: WorkflowRunReport) -> None:
-        if self._pending is None or self._pending[0] is not paused:
-            raise ValueError("No matching pending workflow")
-        self._pending = None
+        if not self._busy.acquire(blocking=False):
+            raise ValueError("Workflow already executing")
+        try:
+            if self._pending is None or self._pending.ticket is not paused:
+                raise ValueError("No matching pending workflow")
+            self._pending = None
+        finally:
+            self._busy.release()
 
     def _execute(self, spec: WorkflowSpec, report: WorkflowRunReport,
                  approved_index: int | None = None) -> WorkflowRunReport:
@@ -119,7 +148,9 @@ class WorkflowRunner:
                         elapsed_ms=(time.monotonic() - t0) * 1000.0,
                     )
                 )
-                self._pending = (report, spec, index)
+                # The public report serves as an identity token only. Callers
+                # may mutate it while paused, including nested history records.
+                self._pending = _Pending(report, spec, index, deepcopy(report.records[:index]))
                 return report
 
             ok = False
@@ -129,7 +160,15 @@ class WorkflowRunner:
             limit = 1 if index == approved_index else max(1, step.max_retries)
             for attempt in range(1, limit + 1):
                 attempts = attempt
-                ok, msg = self._executor(step)
+                try:
+                    ok, msg = self._executor(deepcopy(step))
+                    if type(ok) is not bool or not isinstance(msg, str):
+                        raise ValueError("Invalid executor reply")
+                except Exception:
+                    # Delivery may already have occurred. Retrying could repeat
+                    # the effect. Keep exception details out of user receipts.
+                    ok, msg = False, "Executor failed. Check the outcome before trying again."
+                    break
                 if ok:
                     break
 
@@ -160,8 +199,14 @@ class WorkflowRunner:
                 if self._rollback is not None:
                     for prev in reversed(completed_steps):
                         if prev.rollback_action:
-                            if self._rollback(prev):
+                            try:
+                                restored = self._rollback(deepcopy(prev)) is True
+                            except Exception:
+                                restored = False
+                            if restored:
                                 report.rolled_back_steps.append(prev.step_id)
+                            else:
+                                report.rollback_failed_steps.append(prev.step_id)
                 return report
 
         return report
