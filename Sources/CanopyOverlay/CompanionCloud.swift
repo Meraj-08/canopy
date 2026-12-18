@@ -2,6 +2,8 @@ import SwiftUI
 
 /// The three lobes and paired eyes of Resources/CanopyIcon.png, without the Dock tile.
 struct CompanionCloud: View {
+    let expression: PipExpression
+
     var body: some View {
         GeometryReader { geometry in
             let size = geometry.size
@@ -25,15 +27,7 @@ struct CompanionCloud: View {
                 silhouette.stroke(LinearGradient(colors: [.white.opacity(0.85), .clear],
                                                   startPoint: .top, endPoint: .bottom), lineWidth: 0.8)
 
-                HStack(spacing: size.width * 0.11) {
-                    ForEach(0..<2) { _ in
-                        Capsule()
-                            .fill(LinearGradient(colors: [.init(white: 0.23), .init(white: 0.07)],
-                                                 startPoint: .top, endPoint: .bottom))
-                            .frame(width: size.width * 0.06, height: size.height * 0.15)
-                    }
-                }
-                .offset(y: size.height * 0.07)
+                PipFace(expression: expression)
             }
             .compositingGroup()
             .shadow(color: .black.opacity(0.16), radius: 1, y: 1)

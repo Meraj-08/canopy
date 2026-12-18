@@ -41,6 +41,10 @@ public enum CompanionState: String, CaseIterable, Codable, Sendable {
     }
 }
 
+enum PipExpression {
+    case neutral, listening, micActivity, working, reply
+}
+
 public struct CompanionModel: Sendable, Equatable {
     public var state: CompanionState = .idle
     /// Optional guidance metadata. The companion itself always stays top-center.
@@ -54,19 +58,55 @@ public struct CompanionModel: Sendable, Equatable {
     public var audioLevel: Double = 0.0 // 0.0 ... 1.0
     public var reduceMotion: Bool = false
 
-    public init() {}
+    private var micActive = false
+    private var showingReply = false
 
-    public mutating func transition(to newState: CompanionState, text: String? = nil, target: CGPoint? = nil) {
-        self.state = newState
-        if let text { self.statusText = text }
-        if let target { guidanceTarget = target }
-        if newState != .listening && newState != .speaking {
-            self.audioLevel = 0.0
+    var expression: PipExpression {
+        if showingReply { return .reply }
+        switch state {
+        case .listening: return micActive && !reduceMotion ? .micActivity : .listening
+        case .thinking, .acting: return .working
+        default: return .neutral
         }
     }
 
+    // Keep microphone disclosure visible even while presenting a written reply.
+    var badge: String {
+        guard showingReply else { return state.badgeLabel }
+        return state == .listening ? "Listening… · Reply" : "Reply"
+    }
+
+    var symbol: String {
+        showingReply && state != .listening ? "text.bubble.fill" : state.symbolName
+    }
+
+    public init() {}
+
+    /// The protocol supplies text, not composition start/end events.
+    public mutating func displayReply(_ text: String, listening: Bool) {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        transition(to: listening ? .listening : .idle, text: text)
+        showingReply = !micActive
+    }
+
+    public mutating func transition(to newState: CompanionState, text: String? = nil, target: CGPoint? = nil) {
+        showingReply = false
+        if state != .listening || newState != .listening {
+            micActive = false
+            audioLevel = 0
+        }
+        self.state = newState
+        if let text { self.statusText = text }
+        if let target { guidanceTarget = target }
+    }
+
     public mutating func updateAudioLevel(_ level: Double) {
-        self.audioLevel = min(1.0, max(0.0, level))
+        guard state == .listening || state == .speaking else { return }
+        audioLevel = level.isFinite ? min(1, max(0, level)) : 0
+        guard state == .listening else { return }
+        // Hysteresis on the streamer's scaled RMS. This detects sound, not speech.
+        micActive = audioLevel >= (micActive ? 0.05 : 0.10)
+        if micActive { showingReply = false }
     }
 }
 
@@ -80,10 +120,11 @@ public struct CompanionBuddyView: View {
 
     public var body: some View {
         VStack(spacing: 6) {
-            CompanionCloud()
-                .frame(width: 56, height: 42)
+            CompanionCloud(expression: model.expression)
+                .frame(width: 60, height: 45)
                 .accessibilityHidden(true)
             statusPill
+            statusCaption
         }
         .padding(.top, 10)
         .padding(.horizontal, 16)
@@ -91,40 +132,43 @@ public struct CompanionBuddyView: View {
     }
 
     private var statusPill: some View {
-        HStack(spacing: 8) {
-            ZStack {
-                if model.state == .listening || model.state == .speaking {
-                    Circle()
-                        .stroke(accentColor.opacity(0.45), lineWidth: 2)
-                        .frame(
-                            width: 28 + (model.reduceMotion ? 0 : CGFloat(model.audioLevel) * 14),
-                            height: 28 + (model.reduceMotion ? 0 : CGFloat(model.audioLevel) * 14)
-                        )
-                }
+        ZStack {
+            if model.state == .listening || model.state == .speaking {
+                let diameter = 25 + (model.reduceMotion ? 0 : CGFloat(model.audioLevel) * 3)
                 Circle()
-                    .fill(accentColor)
-                    .frame(width: 26, height: 26)
-                Image(systemName: model.state.symbolName)
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundStyle(.white)
+                    .strokeBorder(accentColor.opacity(0.55), lineWidth: 1.5)
+                    .frame(width: diameter, height: diameter)
             }
-            VStack(alignment: .leading, spacing: 1) {
-                Text(model.state.badgeLabel)
-                    .font(.caption2.bold())
-                    .foregroundStyle(accentColor)
-                if !model.statusText.isEmpty {
-                    Text(model.statusText)
-                        .font(.caption)
-                        .lineLimit(1)
-                        .foregroundStyle(.primary)
-                }
+            Circle()
+                .fill(accentColor)
+                .frame(width: 22, height: 22)
+            Image(systemName: model.symbol)
+                .font(.system(size: 12, weight: .bold))
+                .foregroundStyle(.white)
+        }
+        .frame(width: 50, height: 32)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(accentColor.opacity(0.5), lineWidth: 1))
+        .shadow(radius: 6)
+    }
+
+    // Let the text use the available width without stretching the capsule
+    // or shrinking the type as the status and audio level change.
+    private var statusCaption: some View {
+        VStack(spacing: 1) {
+            Text(model.badge)
+                .font(.caption.bold())
+            if !model.statusText.isEmpty && model.statusText != model.badge {
+                Text(model.statusText)
+                    .font(.caption.weight(.medium))
+                    .lineLimit(2)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().stroke(accentColor.opacity(0.5), lineWidth: 1))
-        .shadow(radius: 8)
+        .multilineTextAlignment(.center)
+        .foregroundStyle(.white)
+        .compositingGroup()
+        .shadow(color: .black, radius: 1)
+        .shadow(color: .black.opacity(0.9), radius: 2, y: 1)
     }
 
     private var accentColor: Color {

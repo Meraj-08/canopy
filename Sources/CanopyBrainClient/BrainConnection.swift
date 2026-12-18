@@ -12,13 +12,14 @@ public enum BrainConnectionState: String, Sendable, Equatable {
 public enum BrainServerEvent: Sendable, Equatable {
     case sessionCreated(sessionID: String)
     case statusUpdate(String)
+    case assistantText(String)
     case drawAnnotation(revision: UUID, id: String, kind: String, x: Double, y: Double, width: Double, height: Double, label: String?)
     case clearOverlay(revision: UUID?)
     case voiceObservation(requestID: String)
     case execute(DesktopAction)
     case review(EditReview)
     case taskStarted(mode: BrainExecutionMode, target: String?)
-    case taskUpdated(status: String, summary: String)
+    case taskUpdated(status: String, summary: String, isReply: Bool = false)
     case budgetUpdate(BudgetReport)
     case privacyRedacted(count: Int)
     case liveState(String)
@@ -44,7 +45,7 @@ public enum BrainServerEvent: Sendable, Equatable {
 
         case "status", "task.status", "assistant.text":
             let msg = (data["text"] as? String) ?? (data["message"] as? String) ?? ""
-            return .statusUpdate(msg)
+            return type == "assistant.text" ? .assistantText(msg) : .statusUpdate(msg)
 
         case "overlay.draw", "draw":
             // A screenshot may be window-relative. Never guess its coordinate space.
@@ -94,7 +95,11 @@ public enum BrainServerEvent: Sendable, Equatable {
         case "task.updated":
             let task = (data["task"] as? [String: Any]) ?? data
             guard let status = task["status"] as? String else { return nil }
-            return .taskUpdated(status: status, summary: (task["summary"] as? String) ?? status)
+            let summary = task["summary"] as? String
+            // Only a verified instant command uses the localized reply as its summary.
+            let isReply = data["route"] as? String == "instant" && status == "completed"
+                && summary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            return .taskUpdated(status: status, summary: summary ?? status, isReply: isReply)
 
         case "budget.update", "budget.report":
             if let budgetData = try? JSONSerialization.data(withJSONObject: data),

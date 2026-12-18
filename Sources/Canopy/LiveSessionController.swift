@@ -354,6 +354,12 @@ final class LiveSessionController: ObservableObject {
         case .sessionCreated(let sid):
             statusLine = "Connected (\(sid.prefix(8)))"
 
+        case .assistantText(let text):
+            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            statusLine = text
+            companion.displayReply(text, listening: isLiveStreaming)
+            overlayController.update(annotations: annotationStore.items, companion: companion)
+
         case .statusUpdate(let msg):
             if !msg.isEmpty {
                 statusLine = msg
@@ -407,14 +413,23 @@ final class LiveSessionController: ObservableObject {
             isRunning = true
             statusLine = "Working…"
 
-        case .taskUpdated(let status, let summary):
+            if companion.state != .thinking {
+                companion.transition(to: .thinking, text: statusLine)
+                overlayController.update(annotations: annotationStore.items, companion: companion)
+            }
+
+        case .taskUpdated(let status, let summary, let isReply):
             taskStarted = false
             reviewPanel.dismiss()
             executor?.clearReview()
             overlayController.clearGuidance()
             statusLine = summary.isEmpty ? status : summary
             isRunning = false
-            companion.transition(to: isLiveStreaming ? .listening : .idle, text: statusLine)
+            if isReply {
+                companion.displayReply(summary, listening: isLiveStreaming)
+            } else {
+                companion.transition(to: isLiveStreaming ? .listening : .idle, text: statusLine)
+            }
             overlayController.update(annotations: annotationStore.items, companion: companion)
 
         case .budgetUpdate(let report):
@@ -444,10 +459,9 @@ final class LiveSessionController: ObservableObject {
             await stopLiveMedia(notifyBrain: false)
             statusLine = message
 
-        case .voiceOut(let pcm16, _):
-            companion.transition(to: .speaking, text: "Speaking")
-            overlayController.update(annotations: annotationStore.items, companion: companion)
-            audio.playVoiceOut(pcm16: pcm16)
+        case .voiceOut:
+            // Live replies are text only. PCM neither plays nor drives the face.
+            break
 
         case .error(let msg):
             overlayController.clearGuidance()
