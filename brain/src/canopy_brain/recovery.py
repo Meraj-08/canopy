@@ -8,8 +8,9 @@ from itertools import islice
 from typing import TYPE_CHECKING
 
 from .commands import Command, CommandKind as K, CommandParseError, SLIDER_GUIDANCE, parse_command
-from .goal_check import (activation_targets, activation_verdict, allows_textedit_creation, normalize_app, receipt,
-                         requests_document, slider_intent, slider_mutations, slider_request, verify_goal)
+from .goal_check import (SLIDER_SUMMARY, activation_targets, activation_verdict, allows_textedit_creation,
+                         normalize_app, receipt, requests_document, slider_intent, slider_label,
+                         slider_mutations, slider_request, verify_goal)
 from .guardrails import PromptInjectionGuard
 from .protocol import AXElement
 
@@ -96,6 +97,7 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
     completed = set()
     activation = activation_targets(goal)
     requested_slider = slider_request(goal)
+    slider_revision = None
     needs_document = requests_document(goal)
     new_editor = None
 
@@ -118,6 +120,13 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                 if challenge_visible(session.elements):
                     return finish("handoff", "Complete human verification before continuing")
                 revision = session.observation_id
+                if requested_slider and slider_revision is not None and revision != slider_revision:
+                    # Slider refs rotate on refresh. A later snapshot can contradict
+                    # the receipt, but cannot attest the same handle or AX range.
+                    label = requested_slider[0]
+                    ref = next((ref for ref, el in session.elements.items() if el.label == label), None)
+                    if ref is None or slider_label(ref, session.elements) != label:
+                        return finish("unverified", "Slider was written but is no longer uniquely observable")
                 app = session.active_app
                 mode = session.mode
                 refs = {e.ref for e in _visible_controls(session) if e.enabled}
@@ -166,6 +175,8 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                         return finish("stale", "Observation changed during goal verification")
                     if not passed:
                         return finish("unverified", "Verified steps do not establish the full goal")
+                    if requested_slider:
+                        return finish("completed", SLIDER_SUMMARY)
                     return finish("completed", f"Goal checked against {len(receipts)} verified actions")
                 if cmd.kind in (K.SAY, K.ANSWER):
                     return finish("handoff", session.privacy.scrub_text(cmd.args.get("text", ""))[0][:240])
@@ -183,8 +194,7 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                 # Compare model instructions before adding internal execution constraints.
                 # Each observation may run once per slider state. Keep mutation
                 # fingerprints task-wide, even when inspection assigns a new ref.
-                after_drag = (requested_slider is not None and cmd.kind in (K.INSPECT, K.VERIFY)
-                              and bool(slider_mutations(receipts)))
+                after_drag = slider_revision is not None and cmd.kind in (K.INSPECT, K.VERIFY)
                 key = (app, cmd.fingerprint, after_drag)
                 if needs_document and cmd.kind in (K.TYPE, K.AX_SET):
                     if new_editor is None:
@@ -272,6 +282,8 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                         if _document_editor(session) != new_editor:
                             return finish("stale", "Document changed after editing")
                         needs_document = False
+                    if cmd.kind == K.DRAG:
+                        slider_revision = session.observation_id
                     task.commands_verified += 1
                     completed.add(key)
                     evidence = result["evidence"]

@@ -184,6 +184,8 @@ class SliderContract(unittest.IsolatedAsyncioTestCase):
             session.desktop.execute.side_effect = execute
             result = await session.run_task("drag #7 50%")
             self.assertEqual(result["task"]["status"], "completed" if refresh and evidence == PROOF else "unverified")
+            if refresh and evidence == PROOF:
+                self.assertIn("at write time", result["task"]["summary"])
             session.desktop.execute.assert_awaited_once()
 
 
@@ -205,7 +207,16 @@ class SliderIntentTests(unittest.IsolatedAsyncioTestCase):
                      "Set volume to 50%", "Please drag 10 20 30 40", "Could you drag -1 2 3 4?",
                      "Please drag #7 75 on display 2", "Adjust brightness to 30 percent",
                      "Put opacity halfway", "Bump the Zoom to 80", "Turn the volume down",
-                     "Set contrast 75", "Turn the contrast up", "Nudge saturation by 15%"):
+                     "Set contrast 75", "Turn the contrast up", "Nudge saturation by 15%",
+                     "Volume 50%", "Brightness halfway", "Opacity 0.5", "Contrast down",
+                     "Crank volume to 80", "Boost brightness", "Dim the brightness",
+                     "Amplify the font size", "Peg magnification at maximum", "Dial exposure to 70%",
+                     "Crank exposure to 35%", "Ramp the Zoom up", "Please max out saturation",
+                     '"drag" 10 20 30 40', "'drag #7 50'", 'Please run "drag 1 2 3 4"',
+                     'dr"ag" 1 2 3 4', "drag_10_20_30_40", "please drag_to 1 2 3 4",
+                     "drag_and_drop 1 2 3 4", "d_r_a_g #7 50", '"Set the Zoom slider to 50% of its range"',
+                     "Explain Zoom and then set volume to 50%", 'Find "Zoom" then drag_1_2_3_4',
+                     "Move TextEdit to the left half and crank brightness halfway"):
             for mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND):
                 for collision in (False, True):
                     with self.subTest(goal=goal, mode=mode, collision=collision):
@@ -236,8 +247,58 @@ class SliderIntentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["route"], "instant")
         self.assertEqual(session.desktop.execute.await_args.args[0]["kind"], "type")
 
+    async def test_non_adjustment_context_preserves_planner_and_routine_routes(self):
+        for goal in ("Explain how to drag a slider", "How do I set the Zoom slider to 50%?",
+                     "What does brightness halfway mean?", "Search for Zoom slider settings",
+                     "Find instructions for drag and drop", "Look up volume 50%",
+                     "Show me how to change magnification", "In Notes write brightness halfway",
+                     'Make a note saying "drag_1_2_3_4"', 'Find "Zoom and drag #7 50"',
+                     "Write Volume 50% in TextEdit", "Please type drag #7 50",
+                     'Create a document and type "Brightness halfway"',
+                     'Search for "drag 1 2 3 4"', 'Explain "Set the Zoom slider to 50% of its range"'):
+            for mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND):
+                for collision in (False, True):
+                    with self.subTest(goal=goal, mode=mode, collision=collision):
+                        session = self.session(mode)
+                        session.router.stream_plan.return_value = ("test:fixture", ["say ok"], 0)
+                        if collision:
+                            session.routines.register(Routine(goal, APP, goal, [RoutineStep("plan")]))
+                        with patch.object(session.routines, "resolve", wraps=session.routines.resolve) as resolve:
+                            await session.run_task(goal)
+                        self.assertEqual(resolve.call_count, int(collision))
+                        session.router.stream_plan.assert_awaited_once()
+                        session.desktop.execute.assert_not_awaited()
+
+    async def test_window_fractions_still_dispatch_and_verify(self):
+        for goal, position in (("Move TextEdit to the left half of the screen", "left"),
+                               ("Move TextEdit to the top right quarter", "top right"),
+                               ("Put TextEdit on the right half", "right"),
+                               ("Move TextEdit to the bottom left quarter on display 2", "bottom left on display 2")):
+            for mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND):
+                with self.subTest(goal=goal, mode=mode):
+                    session = self.session(mode)
+                    session.router.stream_plan.side_effect = [
+                        ("test:fixture", [line], 0) for line in
+                        [f'move_window TextEdit {position}', "done ok", "complete"]]
+
+                    async def execute(command, permit):
+                        session.update_elements([ZOOM])
+                        return dict(ok=True, status="verified", evidence="AX position and size matched")
+
+                    session.desktop.execute.side_effect = execute
+                    task = (await session.run_task(goal))["task"]
+                    session.desktop.execute.assert_awaited_once()
+                    self.assertEqual(session.desktop.execute.await_args.args[0]["args"]["position"], position)
+                    self.assertEqual(task["status"], "completed")
+
+    def test_quarter_screen_receipt_must_match_display(self):
+        goal = "Move TextEdit to the bottom left quarter on display 2"
+        wrong = receipt(parse_command("move_window TextEdit bottom left on display 1"),
+                        APP, APP, "AX position and size matched", goal)
+        self.assertFalse(_evidence_covers_goal(goal, [wrong], APP))
+
     async def observed_plan(self, observation, *, stop_after=None, suffix=None,
-                            mode=ExecutionMode.DRIVE, duplicate=False):
+                            mode=ExecutionMode.DRIVE, duplicate=False, later=None):
         session = self.session(mode)
         lines = [observation, "drag #9 50", *(suffix or []), "done ok", "complete"]
         session.router.stream_plan.side_effect = [("test:fixture", [line], 0) for line in lines]
@@ -252,7 +313,7 @@ class SliderIntentTests(unittest.IsolatedAsyncioTestCase):
             elements = [AXElement(ref, "AXSlider", label, ZOOM.frame)]
             if duplicate:
                 elements.append(ZOOM)
-            session.update_elements(elements)
+            session.update_elements(later if later is not None and len(sent) > 2 else elements)
             if stop_after == kind:
                 session.stop_all()
             return dict(ok=True, status="verified", evidence=PROOF if kind == "drag" else "Observed Zoom")
@@ -283,6 +344,27 @@ class SliderIntentTests(unittest.IsolatedAsyncioTestCase):
                     rows = json.loads(planner.call_args.kwargs["prompt"])["receipts"]
                     self.assertEqual([r["action"] for r in rows], sent)
                     self.assertEqual(rows[1]["range_percent"], 50)
+
+    async def test_post_drag_observation_cannot_prove_final_state(self):
+        changed = AXElement(12, "AXSlider", "Zoom", ZOOM.frame, value_preview="25")
+        other = AXElement(13, "AXSlider", "Icon Size", ZOOM.frame)
+        disabled = AXElement(14, "AXSlider", "Zoom", ZOOM.frame, enabled=False)
+        secure = AXElement(15, "AXSlider", "Zoom", ZOOM.frame, secure=True)
+        duplicate = AXElement(16, "AXSlider", "zoom", ZOOM.frame)
+        for mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND):
+            for later in ([], [other], [changed, ZOOM], [changed, duplicate], [disabled], [secure], [changed]):
+                with self.subTest(mode=mode, later=later):
+                    task, sent, planner = await self.observed_plan(
+                        "inspect TextEdit", suffix=["inspect TextEdit"], mode=mode, later=later)
+                    self.assertEqual(sent, ["inspect", "drag", "inspect"])
+                    if later == [changed]:
+                        # A display value is not an AX range position.
+                        self.assertEqual(task["status"], "completed")
+                        self.assertIn("at write time", task["summary"])
+                        self.assertIn("at write time", planner.call_args.kwargs["system"])
+                    else:
+                        self.assertEqual(task["status"], "unverified")
+                        self.assertEqual(planner.await_count, 3)
 
     async def test_refresh_does_not_allow_loops_or_mutation_replay(self):
         for repeated in ("inspect TextEdit", "drag #9 50", "drag #10 50", "move_window TextEdit left"):

@@ -22,47 +22,67 @@ Only new_document proves a new blank document. dictation_clauses lists zero-base
 clause indices whose full dictated text matched exactly.
 A verified text mutation with literal_in_goal=true used a substring of the request.
 Only matching_literal_ids identify exact quoted values, numbered from zero in order.
+A slider receipt proves the range position at write time only. Subsequent inspection
+or label verification cannot confirm a persistent value, range, control or window.
 Require the correct app, direction, value and sequence for each effect. Filling a
 search field does not prove that a search ran. Do not infer success from intent."""
 
 
+SLIDER_SUMMARY = "Slider position verified at write time only. Current state unknown."
+
 _SLIDER_NAME = re.compile(r"\b(?:" + "|".join(map(re.escape, SLIDER_LABELS)) + r")\b", re.I)
-_ADJUST = re.compile(
-    r"\b(?:set|adjust|move|change|raise|lower|increase|decrease|reduce|reset|make|put|turn|bump|slide|dial|nudge)\b",
-    re.I,
+_OTHER_LEVEL = re.compile(r"\b(?:volume|brightness|opacity|contrast|saturation)\b", re.I)
+_MENTION = re.compile(
+    r"^(?:(?:can|could|would) you (?:please )?)?"
+    r"(?:explain|describe|define|(?:tell|show|teach) me (?:about|how|what|why)|how (?:do|can|would|does|to)|"
+    r"what (?:is|does|are)|why (?:is|does)|search|find|look up|google|"
+    r"(?:in (?:textedit|notes) )?(?:type|write|insert|enter|append|dictate|लिखो|likho)|"
+    r"(?:make|create) (?:a )?(?:new )?(?:note|document) (?:saying|containing|that says))\b", re.I,
 )
 _LEVEL = re.compile(
     r"%|\b(?:percent(?:age)?|half(?:way)?|midpoint|minimum|maximum|quarter|full(?![ -]screen))\b"
     r"|\b(?:to|by|at) [+-]?\d", re.I,
 )
-_OTHER_LEVEL = re.compile(r"\b(?:volume|brightness|opacity|contrast|saturation)\b", re.I)
+_ADJUST = re.compile(
+    r"\b(?:set|adjust|move|change|raise|lower|increase|decrease|reduce|reset|make|put|turn|bump|slide|dial|nudge)\b",
+    re.I,
+)
+_UNQUOTE = str.maketrans("", "", "\"'‘’“”`\\")
+
+
+def _slider_clause(part: str) -> bool:
+    # A mention is data only within its clause. A subsequent instruction
+    # still needs independent screening, including after a quoted search.
+    if _MENTION.match(part):
+        return False
+    text = part.translate(_UNQUOTE).replace("_", " ")
+    # Never normalize a rejected command into an authorized one. These forms
+    # only classify the request for refusal after the exact instant parser.
+    if re.search(r"\b(?:d *r *a *g|sliders?)\b", text, re.I):
+        return True
+    # A level name suffices even without a familiar verb or percentage.
+    text = re.sub(r"\bzoom meetings?\b", "meeting", text, flags=re.I)
+    if _OTHER_LEVEL.search(text) or _SLIDER_NAME.search(text):
+        return True
+    # Fractions describe window geometry too. Never exempt a named control
+    # or drag just because the same clause mentions a screen.
+    if (re.search(r"\b(?:half|quarter)\b", text, re.I)
+            and (_POSITION.search(text.lower()) or re.search(r"\b(?:screen|display|window|monitor)\b", text, re.I))):
+        return False
+    if re.search(r"%|\bpercent(?:age)?\b", text, re.I):
+        return True
+    if _ADJUST.search(text) and _LEVEL.search(text):
+        return True
+    if re.search(r"\b(?:set|adjust|dial|turn)\b", text, re.I) and re.search(r"\b\d+", text):
+        return True
+    return bool(re.search(r"\b(?:adjust|dial|turn)\b", text, re.I) and re.search(r"\b(?:up|down)\b", text, re.I))
 
 
 def slider_intent(goal: str) -> bool:
-    """Detect unsupported adjustments without granting permission to move a control."""
-    # Keep quoted examples out of the intent scan. A quoted control name can
-    # still be the object of an unquoted adjustment (Set "Zoom" to 50%).
-    text = " ".join(_QUOTED.sub(" ", goal).split())
-    # Exact local drag commands have already taken the instant path. A prefix
-    # or suffix must never turn rejected pointer syntax into a planner prompt.
-    if re.search(r"\b(?:drag|sliders?)\b", text, re.I):
-        return True
-    if re.search(r"\bzoom (?:in|out|to)\b", text, re.I):
-        return True
-    if _ADJUST.search(text):
-        if _SLIDER_NAME.search(text) or _OTHER_LEVEL.search(text) or _LEVEL.search(text):
-            return True
-        for match in _QUOTED.finditer(goal):
-            name = match[0][1:-1].strip()
-            if (_SLIDER_NAME.fullmatch(name) or _OTHER_LEVEL.fullmatch(name)
-                    or re.fullmatch(r"(?:.* )?sliders?", name, re.I)):
-                return True
-        # Bare numeric settings and directional changes need no known label.
-        if re.search(r"\b(?:set|adjust|dial|turn)\b", text, re.I) and re.search(r"\b\d+", text):
-            return True
-        if re.search(r"\b(?:adjust|dial|turn)\b", text, re.I) and re.search(r"\b(?:up|down)\b", text, re.I):
-            return True
-    return bool(_SLIDER_NAME.search(text) and (_LEVEL.search(text) or re.search(r"\d", text)))
+    """Screen ambiguous adjustments separately from exact slider authorization."""
+    # Keep separators inside quoted literals from starting another instruction.
+    text = _QUOTED.sub(lambda m: _SPLIT.sub(" ", m[0]), " ".join(goal.split()))
+    return any(_slider_clause(_PREFIX.sub("", part)) for part in _SPLIT.split(text))
 
 
 def slider_label(ref: int, controls: dict[int, AXElement]) -> str | None:
@@ -215,7 +235,7 @@ _SPLIT = re.compile(r"[,;.!?।] | (?:and then|then|and|फिर|और|phir|au
 _APPS = {alias: bundle for bundle, name in APP_NAMES.items()
          for alias, canonical in APP_ALIASES.items() if name == canonical}
 _NAMED = re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, sorted(_APPS, key=len, reverse=True))) + r")(?!\w)")
-_POSITION = re.compile(r"\b((?:(?:top|bottom)[ -])?(?:left|right)|center)(?: half| side| corner)?"
+_POSITION = re.compile(r"\b((?:(?:top|bottom)[ -])?(?:left|right)|center)(?: half| quarter| side| corner)?"
                        r"(?: on (?:display|monitor) ([1-9]\d?))?\b")
 _WRITES = {"type", "ax_set"}
 _NEW_DOCUMENT = re.compile(

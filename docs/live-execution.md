@@ -51,6 +51,10 @@ Live `drag #7 75` sets a unique, writable Accessibility slider to 75% of its ran
 
 Each observation assigns fresh slider references. Before input and after readback, Canopy checks that the same control is uniquely reachable within the window scan budget of 160 nodes and 450 ms. A verified planner receipt records the reference, label and `range_percent`. A failed or interrupted write may leave the slider changed. Check its value before continuing. Canopy never retries an uncertain write or offers window Undo for it.
 
+**Slider completion describes the write.** The native executor checks the exact slider, window, range and value at write time. A later inspection or label verification gets a fresh reference. It cannot prove the same slider or window persisted, and a display value cannot establish an AX range position. The planner withholds completion if an observation after the write acknowledgement loses the unique, enabled target label. A matching label still gives no guarantee about the current value, range or window. Recheck the control before relying on its present state.
+
+Drive and Background stop ambiguous level requests and malformed drag commands before saved routine lookup or planning. An explicit request to explain, search for or write those words follows normal routing. A separate adjustment clause is checked independently.
+
 Coordinate drag remains parseable for offline compatibility. Drive and Background reject mixed slider and pointer or display payloads. Slider commands never press or release a mouse button.
 
 ## P0 test results

@@ -257,6 +257,28 @@ struct SliderDragTests {
         }
     }
 
+    @Test func finalSliderReadbackMustStillMatch() async {
+        for drift in ["control", "window", "value", "range"] {
+            var scans = 0
+            var writes = 0
+            let result = await AXPresentationControls.adjustSlider(
+                observed, label: "Zoom", percent: "50",
+                stillCurrent: { drift != "window" || scans < 3 },
+                unique: {
+                    scans += 1
+                    return drift != "control" || scans < 3
+                }, read: {
+                    if writes == 0 { return observed }
+                    // The first poll succeeds. Only the final scan/readback changes.
+                    return Slider(minimum: 0, maximum: scans == 3 && drift == "range" ? 200 : 100,
+                                  value: scans == 3 && drift == "value" ? 49 : 50)
+                }, write: { _ in writes += 1; return true })
+            #expect(scans == 3 && writes == 1)
+            #expect(!result.verified && !result.retryable && !result.partialChange)
+            #expect(result.message.contains("may have changed"))
+        }
+    }
+
     @Test func cancellationBeforeAndAfterWrite() async {
         for before in [true, false] {
             let task = Task { @MainActor in

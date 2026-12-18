@@ -22,7 +22,7 @@ from .audio.stream import VoiceInput
 from .dispatch import DesktopDispatch
 from .commands import Command, CommandKind, CommandStreamGuard, CommandParseError, parse_command
 from .decider import DecisionEngine, DecisionKind
-from .goal_check import APP_NAMES, normalize_app, slider_intent, slider_request
+from .goal_check import APP_NAMES, SLIDER_SUMMARY, normalize_app, slider_intent, slider_request
 from .instant import match_instant_command
 from .live import LiveConfig, LiveSession
 from .protocol import (
@@ -373,7 +373,8 @@ class BrainSession:
         # 2. Try 0ms multilingual instant fast-path
         instant = match_instant_command(scrubbed_text, last_app=self.last_app)
         if instant is not None:
-            results = await self._execute_plan(task, instant.commands, "instant:local", instant.spoken_reply)
+            summary = SLIDER_SUMMARY if instant.intent == "drag" else instant.spoken_reply
+            results = await self._execute_plan(task, instant.commands, "instant:local", summary)
             return {
                 "task": task.to_dict(),
                 "route": "instant",
