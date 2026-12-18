@@ -95,3 +95,65 @@ extension GameTests {
         #expect(Set(Throw.allCases.map(\.emoji)).count == 3)
     }
 }
+
+extension GameTests {
+    @Test func scoringPoseExpiresAfterTheFreshnessLimit() {
+        var samples = PoseWindow()
+        let start = ContinuousClock.now
+        for offset in [0, 280, 560] {
+            samples.observe(.rock, at: start + .milliseconds(offset))
+        }
+
+        #expect(samples.stable(at: start + .milliseconds(559)) == nil)
+        #expect(samples.stable(at: start + .milliseconds(860)) == .rock)
+        #expect(samples.stable(at: start + .milliseconds(861)) == nil)
+
+        samples.observe(.rock, at: start + .milliseconds(841))
+        #expect(samples.stable(at: start + .milliseconds(841)) == nil)
+    }
+
+    @Test @MainActor func stoppingCountdownPreservesScoreAndAllowsRestart() {
+        let model = GameModel()
+        _ = model.score.play(.rock, against: .scissors)
+        model.ready = true
+        model.play()
+        #expect(model.countdown == 3)
+
+        model.resetScore()
+        #expect(model.score.player == 1)
+        model.stop()
+        #expect(model.countdown == nil)
+        #expect(model.reveal == nil)
+        #expect(model.score.player == 1)
+
+        model.play()
+        #expect(model.countdown == nil)
+        model.ready = true
+        model.play()
+        #expect(model.countdown == 3)
+        #expect(model.score.player == 1)
+        model.stop()
+    }
+
+    @Test @MainActor func resettingScoreClearsThePreviousResult() {
+        let model = GameModel()
+        _ = model.score.play(.rock, against: .scissors)
+        _ = model.score.play(.scissors, against: .rock)
+        _ = model.score.play(.rock, against: .rock)
+        model.ready = true
+        model.reveal = .rock
+        model.message = "Draw · You played rock · Canopy played rock"
+
+        model.resetScore()
+
+        #expect(model.score.player == 0)
+        #expect(model.score.computer == 0)
+        #expect(model.score.draws == 0)
+        #expect(model.reveal == nil)
+        #expect(model.message == "Face your palm toward the camera. Spread raised fingers and hold still.")
+
+        model.stop("Camera off")
+        model.resetScore()
+        #expect(model.message == "Camera off")
+    }
+}

@@ -18,7 +18,9 @@ private struct Preview: NSViewRepresentable {
 }
 
 @MainActor
-private final class GameModel: ObservableObject {
+final class GameModel: ObservableObject {
+    private static let readyMessage = "Face your palm toward the camera. Spread raised fingers and hold still."
+
     @Published var camera: HandCamera?
     @Published var score = Score()
     @Published var message = "Show one hand to play. Video stays on this Mac."
@@ -77,7 +79,7 @@ private final class GameModel: ObservableObject {
                     if self.hand != stable { self.hand = stable }
                     if !self.ready {
                         self.ready = true
-                        self.message = "Face your palm toward the camera. Spread raised fingers and hold still."
+                        self.message = Self.readyMessage
                     }
                 }
             }
@@ -123,6 +125,14 @@ private final class GameModel: ObservableObject {
             let result = score.play(move, against: opponent)
             message = "\(result) · You played \(move.rawValue) · Canopy played \(opponent.rawValue)"
         }
+    }
+
+    func resetScore() {
+        guard countdown == nil else { return }
+        score = Score()
+        guard reveal != nil else { return }
+        reveal = nil
+        message = Self.readyMessage
     }
 
     func stop(_ reason: String = "Camera off. Video stays on this Mac.") {
@@ -193,7 +203,7 @@ public struct HandGameView: View {
                 } else {
                     Button("Enable camera") { model.enable() }.buttonStyle(.borderedProminent)
                 }
-                Button("Reset score") { model.score = Score(); model.reveal = nil }.disabled(model.countdown != nil)
+                Button("Reset score") { model.resetScore() }.disabled(model.countdown != nil)
             }
         }
         .onDisappear { model.stop() }
