@@ -4,9 +4,10 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from itertools import islice
 from typing import TYPE_CHECKING
 
-from .commands import CommandKind as K, CommandParseError, parse_command
+from .commands import Command, CommandKind as K, CommandParseError, parse_command
 from .goal_check import activation_targets, activation_verdict, normalize_app, receipt, verify_goal
 from .guardrails import PromptInjectionGuard
 from .protocol import AXElement
@@ -28,7 +29,10 @@ minimize "App", focus #N, ax_set #N "text", type "text", scroll 640 400 0 -420,
 ax_press #N (presentation checkbox, radio or Show/Hide button), inspect "App",
 verify "exact label", menu "View" "Show Toolbar", select #N "Large" (appearance
 popup), drag #N 75 (zoom/size slider percentage), press cmd+a or press shift+left
-(editor selection and navigation only). For window placement use a half, quadrant,
+(editor navigation or selection only, e.g. press option+shift+right x2).
+If a control is still loading, use wait 500 to refresh this app without input
+(50 to 1500 ms, twice per task). Use the new refs. Waiting never proves success.
+For window placement use a half, quadrant,
 center, or maximize optionally followed by on display N (1-based), or frame X Y W H
 on a visible display. Never use global shortcuts or raw coordinate drag.
 Only use open in drive mode. Text edits will require user approval.
@@ -40,12 +44,16 @@ CHALLENGE = re.compile(r"\b(captcha|recaptcha|verify (?:that )?you(?:'re| are) h
                        r"checking your browser|human verification|security challenge)\b", re.I)
 ALLOWED = {K.OPEN, K.MOVE_WINDOW, K.MAXIMIZE, K.MINIMIZE, K.FOCUS, K.AX_SET,
            K.TYPE, K.SCROLL, K.AX_PRESS, K.CLICK, K.INSPECT, K.VERIFY,
-           K.MENU, K.SELECT, K.PRESS, K.DRAG}
+           K.MENU, K.SELECT, K.PRESS, K.DRAG, K.WAIT}
 GUARD = PromptInjectionGuard()
 
 
 def challenge_visible(elements: dict[int, AXElement]) -> bool:
     return any(CHALLENGE.search(e.label) for e in elements.values() if not e.secure)
+
+
+def _visible_controls(session: BrainSession) -> list[AXElement]:
+    return list(islice((e for e in session.elements.values() if not e.secure), 160))
 
 
 def describe(session: BrainSession, feedback: list[dict], goal: str) -> str:
@@ -59,8 +67,8 @@ def describe(session: BrainSession, feedback: list[dict], goal: str) -> str:
         "controls": [
             dict(ref=e.ref, role=clean(e.role), label=clean(e.label), focused=e.focused,
                  enabled=e.enabled, frame=e.frame)
-            for e in session.elements.values() if not e.secure
-        ][:160]
+            for e in _visible_controls(session)
+        ]
     }, ensure_ascii=False)
 
 
@@ -69,7 +77,7 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
     history, results, receipts = [], [], []
     used = None
     inference = 0.0
-    rejected = 0
+    rejected = waits = turns = 0
     completed = set()
     activation = activation_targets(goal)
 
@@ -79,17 +87,19 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
             task.commands_blocked += 1
         return dict(task=task.to_dict(), route="planner", provider=used,
                     inference_ms=round(inference, 2), results=results,
-                    turns=len(history), budget=session.budget.report())
+                    turns=turns, budget=session.budget.report())
 
     try:
         async with asyncio.timeout(deadline):
-            for _ in range(max_turns):
+            for turns in range(1, max_turns + 1):
                 if session.stopped:
                     return finish("stopped", "Stopped")
                 if challenge_visible(session.elements):
                     return finish("handoff", "Complete human verification before continuing")
                 revision = session.observation_id
                 app = session.active_app
+                mode = session.mode
+                refs = {e.ref for e in _visible_controls(session) if e.enabled}
                 prompt = describe(session, history, goal)
                 # A pre-action image is stale after desktop input, even when AX is fresh.
                 frame = session.latest_frame_jpeg if session.frame_observation == revision else None
@@ -103,8 +113,8 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                     return finish("blocked", "Configure a planner for non-local commands")
                 if session.stopped:
                     return finish("stopped", "Stopped")
-                if not app or session.active_app != app:
-                    return finish("stale", "Application changed during planning")
+                if not app or session.active_app != app or session.mode != mode:
+                    return finish("stale", "Application or mode changed during planning")
                 if revision != session.observation_id:
                     # No action was issued. Re-plan against a new layout in the same app.
                     if rejected >= 2:
@@ -152,22 +162,42 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                     if cmd.kind == K.OPEN:
                         if opened >= len(expected) or cmd.args["target"].lower() != expected[opened]:
                             return finish("blocked", "Activation is outside the requested order")
-                    elif cmd.kind not in {K.INSPECT, K.VERIFY}:
+                    elif cmd.kind not in {K.INSPECT, K.VERIFY, K.WAIT}:
                         return finish("blocked", "Only application switching was requested")
+                waiting = cmd.kind == K.WAIT
+                if waiting:
+                    delay = cmd.args["ms"]
+                    if not 50 <= delay <= 1500 or waits >= 2:
+                        return finish("blocked", "Wait limit exceeded")
+                    waits += 1
+                    await asyncio.sleep(delay / 1000)
+                    if session.stopped:
+                        return finish("stopped", "Stopped")
+                    if session.active_app != app or session.mode != mode:
+                        return finish("stale", "Application or mode changed during wait")
+                    if challenge_visible(session.elements):
+                        return finish("handoff", "Complete human verification before continuing")
+                    if session.observation_id != revision:
+                        history.append(dict(action="wait", status="refreshed", app=app, ms=delay))
+                        continue
+                    # Let the normal authenticated inspection path validate the observed
+                    # window. Never send a delayed input or sign a speculative suffix.
+                    cmd = Command(K.INSPECT, "inspect", {"app": app})
                 key = (app, cmd.fingerprint)
-                if key in completed and not (activation and cmd.kind == K.OPEN):
+                if not waiting and key in completed and not (activation and cmd.kind == K.OPEN):
                     return finish("blocked", "Repeated action after verification")
-                if cmd.element_ref is not None and cmd.element_ref not in session.elements:
+                if cmd.element_ref is not None and cmd.element_ref not in refs:
                     if rejected >= 2:
                         return finish("stale", "Planner referenced an unknown control")
                     rejected += 1
                     history.append(dict(action=cmd.kind.value, ref=cmd.element_ref, status="stale",
-                                        app=app, evidence="No input sent. Unknown reference. Use only listed controls."))
+                                        app=app, evidence="No input sent. Use only listed, enabled controls."))
                     continue
                 result = await session.process_command(cmd, provider_name=used, task=task)
                 results.append(result)
                 task.commands_dispatched += int(result.get("dispatched", False))
-                task.commands_verified += int(result["status"] == "verified")
+                if session.stopped:
+                    return finish("stopped", "Stopped")
                 fresh = session.observation_id > revision and bool(session.active_app)
                 if not result["ok"]:
                     if not (fresh and result.get("retryable") and rejected < 2 and
@@ -180,8 +210,12 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                         return finish("unverified", "Missing action evidence")
                     if not fresh:
                         return finish("unverified", "Missing post-action observation")
-                    if (destination if cmd.kind == K.OPEN else app) != session.active_app:
-                        return finish("stale", "Application changed unexpectedly")
+                    if (destination if cmd.kind == K.OPEN else app) != session.active_app or session.mode != mode:
+                        return finish("stale", "Application or mode changed unexpectedly")
+                    if waiting:
+                        history.append(dict(action="wait", status="refreshed", app=app, ms=delay))
+                        continue
+                    task.commands_verified += 1
                     completed.add(key)
                     evidence = result["evidence"]
                 safe = GUARD.quarantine(session.privacy.scrub_text(evidence)[0])[0][:200]

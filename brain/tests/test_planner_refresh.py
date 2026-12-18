@@ -1,0 +1,104 @@
+"""No app, capture, model provider or input device is used here."""
+import json
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from canopy_brain.protocol import AXElement, ExecutionMode
+from canopy_brain.recovery import run_live_plan
+from canopy_brain.server import BrainSession, TaskRecord
+
+
+def control(ref, name="Search", **options):
+    return AXElement(ref, "AXTextField", name, (1, 2, 3, 4), **options)
+
+
+class RefreshTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        s = self.session = BrainSession(mode=ExecutionMode.DRIVE, drive_consent=True)
+        s.active_app = "com.apple.TextEdit"
+        s.update_elements([control(1)])
+        s.desktop = AsyncMock()
+        self.actions = []
+        self.prompts = []
+
+        async def inspect(command, permit):
+            self.assertEqual(permit["target_app"], "com.apple.TextEdit")
+            self.assertTrue(command["action_proof"])
+            self.actions.append(command)
+            s.update_elements([control(8)])
+            return dict(ok=True, status="verified", evidence="AX refreshed")
+        s.desktop.execute.side_effect = inspect
+
+    async def exercise(self, *plans, **kwargs):
+        async def plan(**params):
+            self.prompts.append(json.loads(params["prompt"]))
+            return "test:planner", plans[len(self.prompts) - 1].splitlines(), 1
+        self.session.router.stream_plan = plan
+        return await run_live_plan(self.session, TaskRecord("task", "test"), "Find a field", {}, **kwargs)
+
+    async def test_loading_refresh_discards_suffix_and_replans(self):
+        result = await self.exercise("wait 50\nfocus #1", "focus #8", "done ok", "complete")
+        self.assertEqual([a["kind"] for a in self.actions], ["inspect", "focus"])
+        self.assertEqual(self.actions[0]["args"], {"app": "com.apple.TextEdit"})
+        self.assertEqual(self.prompts[1]["controls"][0]["ref"], 8)
+        self.assertEqual([r["action"] for r in self.prompts[-1]["receipts"]], ["focus"])
+        self.assertEqual(result["task"]["status"], "completed")
+        self.assertEqual(result["task"]["commands_verified"], 1)
+        self.assertEqual(result["turns"], 3)
+
+    async def test_limits_and_budget(self):
+        for ms in [0, 49, 1501, 30000]:
+            self.prompts.clear()
+            result = await self.exercise(f"wait {ms}")
+            self.assertEqual(result["task"]["status"], "blocked")
+        self.assertFalse(self.actions)
+        self.prompts.clear()
+        with patch("canopy_brain.recovery.asyncio.sleep", new=AsyncMock()) as sleep:
+            result = await self.exercise("wait 1500", "wait 1500", "wait 50")
+        self.assertEqual([a.args for a in sleep.await_args_list], [(1.5,), (1.5,)])
+        self.assertEqual(len(self.actions), 2)
+        self.assertEqual(result["task"]["status"], "blocked")
+
+    async def test_wait_is_never_a_receipt(self):
+        result = await self.exercise("wait 50", "done success")
+        self.assertEqual(result["task"]["status"], "unverified")
+        self.assertEqual(result["task"]["commands_verified"], 0)
+
+    async def test_no_observation_no_success(self):
+        self.session.desktop.execute.side_effect = None
+        self.session.desktop.execute.return_value = dict(ok=True, status="verified", evidence="AX refreshed")
+        result = await self.exercise("wait 50")
+        self.assertEqual(result["task"]["status"], "unverified")
+        self.assertEqual(result["task"]["commands_verified"], 0)
+
+    async def test_stop_target_or_challenge_preempts_refresh(self):
+        for status, change in [
+            ("stale", lambda: setattr(self.session, "active_app", "com.apple.Notes")),
+            ("stale", lambda: self.session.set_mode(ExecutionMode.GUIDE)),
+            ("handoff", lambda: self.session.update_elements([control(9, "Verify you are human")])),
+            ("stopped", lambda: setattr(self.session, "stopped", True)),
+        ]:
+            with self.subTest(status=status):
+                self.session.active_app = "com.apple.TextEdit"
+                self.session.set_mode(ExecutionMode.DRIVE)
+                self.session.update_elements([control(1)])
+                self.prompts.clear()
+                with patch("canopy_brain.recovery.asyncio.sleep", side_effect=lambda _: change()):
+                    result = await self.exercise("wait 500")
+                self.assertEqual(result["task"]["status"], status)
+                self.assertFalse(self.actions)
+
+    async def test_deadline_interrupts_delay(self):
+        result = await self.exercise("wait 500", deadline=.02)
+        self.assertEqual(result["task"]["status"], "timeout")
+        self.assertFalse(self.actions)
+
+    async def test_no_guessed_hidden_disabled_or_truncated_controls(self):
+        self.session.update_elements([control(1, secure=True), control(2, enabled=False)]
+                                     + [control(i) for i in range(3, 163)])
+        result = await self.exercise("focus #1", "focus #2", "focus #162")
+        self.assertEqual(result["task"]["status"], "stale")
+        self.assertFalse(self.actions)
