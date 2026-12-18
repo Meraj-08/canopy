@@ -19,10 +19,12 @@ public enum RoutineTemplate {
     public static func expand(_ source: String, value: String) throws -> String {
         let original = try WorkflowPlan.parse(source)
         guard source.contains(token) else { return source }
+        guard value.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil else {
+            throw Failure.invalid
+        }
         let input = value.trimmingCharacters(in: .whitespaces)
         guard !input.isEmpty else { throw Failure.missing }
-        guard input.utf8.count <= 4096, !input.contains(token),
-              input.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil else {
+        guard input.utf8.count <= 4096, !input.contains(token) else {
             throw Failure.invalid
         }
         func fill(_ field: String) -> String {
