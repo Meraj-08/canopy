@@ -82,7 +82,7 @@ public final class DesktopActionExecutor {
     /// Called after the correlated post-action observation. Recheck earlier
     /// placements too, including when a different application is now active.
     public func withWindowEvidence(_ result: DesktopResult, action: DesktopAction) -> DesktopResult {
-        guard result.verified else { return result }
+        guard result.verified, !requiresHuman, !Task.isCancelled else { return result }
         if action.kind == "open", let app, let window { rememberWindow(app, window, placement: nil) }
         guard !goalWindows.isEmpty else { return result }
         var enriched = result
@@ -192,7 +192,15 @@ public final class DesktopActionExecutor {
             if element.sensitive { continue }
             if role == kAXStaticTextRole && (AXControlPolicy.humanCheck(in: element.string(kAXValueAttribute))
                     || AXControlPolicy.humanCheck(in: label(element))) {
+                // Earlier nodes in this traversal must not remain usable by
+                // an editor review or a native operation resuming after a yield.
                 requiresHuman = true
+                clearReview()
+                handles.removeAll()
+                snapshots.removeAll()
+                states.removeAll()
+                presentationStates.removeAll()
+                focused = nil
                 let marker = AXElementSnapshot(ref: nextReference, role: role, label: "Human verification",
                                                frame: [0, 0, 0, 0], enabled: false)
                 nextReference += 1
@@ -260,7 +268,7 @@ public final class DesktopActionExecutor {
 
     public func beginReview(_ request: EditReview, mode: BrainExecutionMode) -> Bool {
         editLease = nil
-        guard request.valid, request.mode == mode, let app, let window,
+        guard !requiresHuman, request.valid, request.mode == mode, let app, let window,
               let field = handles[request.editorRef], field.editable,
               let value = field.read(kAXValueAttribute) as? String else { return false }
         let lease = EditLease(review: request, pid: app.processIdentifier, window: window,
@@ -273,7 +281,7 @@ public final class DesktopActionExecutor {
 
     private func leaseMatches(_ lease: EditLease) -> Bool {
         let request = lease.review
-        guard let app, app.processIdentifier == lease.pid, !app.isTerminated,
+        guard !requiresHuman, let app, app.processIdentifier == lease.pid, !app.isTerminated,
               app.bundleIdentifier == request.targetApp, request.mode == .background || app.isActive,
               lease.window == window, lease.window.bool(kAXModalAttribute) != true,
               let el = handles[request.editorRef], el == lease.field, el.editable,
@@ -360,7 +368,7 @@ public final class DesktopActionExecutor {
             }
         }
         let controls = AXPresentationControls(window: window) { [self] in
-            !Task.isCancelled && !target.isTerminated && (mode == .background || target.isActive)
+            !requiresHuman && !Task.isCancelled && !target.isTerminated && (mode == .background || target.isActive)
                 && app == target && self.window == window && documentMatches(window)
                 && window.bool(kAXModalAttribute) != true
                 && (root.element(kAXFocusedWindowAttribute) ?? root.element(kAXMainWindowAttribute)) == window
@@ -403,7 +411,7 @@ public final class DesktopActionExecutor {
             }
             return await controls.select(el, snapshot: old, state: state, choice: value, mode: mode)
         case "verify", "inspect":
-            guard let fresh = observe(bundleID: bundle), self.window == window,
+            guard let fresh = observe(bundleID: bundle), !requiresHuman, self.window == window,
                   app?.processIdentifier == target.processIdentifier, !fresh.elements.isEmpty else {
                 return .failure("No fresh accessibility targets in the observed window")
             }

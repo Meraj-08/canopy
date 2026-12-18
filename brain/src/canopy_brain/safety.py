@@ -221,7 +221,7 @@ class SafetyGate:
                     # Match AXPresentationPolicy.Slider. Never sign a mixed pointer/slider payload.
                     if (el.role != "AXSlider" or el.ref != cmd.element_ref
                             or el.label not in SLIDER_LABELS
-                            or sum(other.label == el.label for other in elements.values()) != 1
+                            or sum(other.label.casefold() == el.label.casefold() for other in elements.values()) != 1
                             or not valid_slider_wire(cmd.to_wire(""))):
                         return RiskAssessment(SafetyDecision.DENY, "slider_required")
                 if live and cmd.kind == CommandKind.SELECT and el.role != "AXPopUpButton":

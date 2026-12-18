@@ -40,19 +40,34 @@ def slider_request(goal: str) -> tuple[str, int] | None:
     return None
 
 
+def ambiguous_slider_request(goal: str) -> bool:
+    """A rejected range instruction cannot grant a different mutation via a plan or routine."""
+    if slider_request(goal):
+        return False
+    for clause in _clauses(goal):
+        part = _POLITE.sub("", clause).casefold()
+        if re.match(r"drag\b", part):
+            return True
+        if re.match(r"set (?:the )?", part) and (
+            re.search(r"\bslider\b", part)
+            or ("%" in part and re.match(r"set (?:the )?(?:zoom|magnification|(?:(?:font|icon|text|thumbnail) )?size)\b", part))
+        ):
+            return True
+    return False
+
+
 _EDITORS = {"AXTextField", "AXTextArea", "AXComboBox"}
-_SLIDERS = {label.casefold() for label in SLIDER_LABELS}
 
 
 def _control(cmd: Command, controls: dict[int, AXElement]) -> str | None:
     """Classify the original AX target without forwarding arbitrary labels."""
     el = controls.get(cmd.element_ref)
-    if not el or el.secure or not el.enabled:
+    if not el or el.ref != cmd.element_ref or el.secure or not el.enabled:
         return None
     if cmd.kind == K.DRAG:
-        candidates = [e for e in controls.values() if e.role == "AXSlider" and not e.secure and e.enabled]
         label = el.label.casefold()
-        if el in candidates and label in _SLIDERS and sum(e.label.casefold() == label for e in candidates) == 1:
+        if (el.role == "AXSlider" and el.label in SLIDER_LABELS
+                and sum(e.label.casefold() == label for e in controls.values()) == 1):
             return label
     elif el.role in _EDITORS:
         search = {"search", "search field", "search box"}

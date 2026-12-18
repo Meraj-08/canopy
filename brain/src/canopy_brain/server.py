@@ -24,7 +24,8 @@ from .audio.stream import VoiceInput
 from .dispatch import DesktopDispatch
 from .commands import Command, CommandKind, CommandStreamGuard, CommandParseError, parse_command
 from .decider import DecisionEngine, DecisionKind
-from .goal_check import APP_NAMES, instant_placements_verified, normalize_app, slider_request
+from .goal_check import (APP_NAMES, ambiguous_slider_request, instant_placements_verified,
+                         normalize_app, slider_request)
 from .instant import match_instant_command
 from .live import LiveConfig, LiveSession
 from .protocol import (
@@ -249,6 +250,10 @@ class BrainSession:
                     countdown_s=15,
                 )
 
+        # A challenge can replace the observed editor while the risk check yields.
+        # Do not request approval or issue a permit against that new observation.
+        if not cmd.is_read_only and challenge_visible(self.elements):
+            return {"ok": False, "status": "handoff", "reason": "Complete human verification first"}
         if self.mode in (ExecutionMode.DRY_RUN, ExecutionMode.GUIDE):
             return {"ok": True, "status": "preview", "command": cmd.to_wire(self.next_cmd_id())}
         if cmd.kind in (CommandKind.SAY, CommandKind.DONE, CommandKind.NOTE, CommandKind.ANSWER):
@@ -373,6 +378,12 @@ class BrainSession:
                 task.status = result["status"]
                 task.summary = result.get("reason") or task.status
                 return results
+            if result["status"] == "verified" and challenge_visible(self.elements):
+                # Retain the action receipt, but do not claim the task is complete
+                # or continue a saved sequence through a human-only step.
+                task.status = "handoff"
+                task.summary = "Complete human verification before continuing"
+                return results
             if cmd.kind == CommandKind.DONE:
                 break
             if result["status"] == "verified" and any(
@@ -430,6 +441,12 @@ class BrainSession:
             task.status = "blocked"
             task.summary = "Use drag #N PERCENT for an observed slider"
             return {"task": task.to_dict(), "results": [], "route": "instant"}
+
+        if (self.mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND)
+                and ambiguous_slider_request(scrubbed_text)):
+            task.status = "blocked"
+            task.summary = "Request one named slider position as a percentage of its range."
+            return {"task": task.to_dict(), "results": [], "route": "instant", "budget": self.budget.report()}
 
         # 3. Try self-healing saved routine
         if routine := self.routines.get(scrubbed_text):

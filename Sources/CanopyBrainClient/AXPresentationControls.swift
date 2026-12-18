@@ -136,11 +136,15 @@ struct AXPresentationControls {
                 default: return nil
                 }
             }
+            // A challenge or case-variant duplicate can appear while yielding.
+            if role == kAXStaticTextRole && !node.sensitive &&
+                (AXControlPolicy.humanCheck(in: node.string(kAXValueAttribute))
+                 || AXControlPolicy.humanCheck(in: node.rawLabel)) { return nil }
             var matches = false
             if AXTreeCrawler.interactiveRoles.contains(role) || ["AXScrollArea", "AXScrollBar"].contains(role) {
                 guard let title = text(kAXTitleAttribute),
                       let name = title.isEmpty ? text(kAXDescriptionAttribute) : title else { return nil }
-                matches = name == label
+                matches = name.caseInsensitiveCompare(label) == .orderedSame
             }
             var children: CFTypeRef?
             switch AXUIElementCopyAttributeValue(node, kAXChildrenAttribute as CFString, &children) {
