@@ -200,7 +200,7 @@ private enum LiveBrainSmoke {
         let start = Date()
         try await client.sendTextRequest(visual
             ? "Use the two app names in the test card image. Open each once from left to right, including the first even if already active. Finish after both activations."
-            : "Bring Calculator to the foreground first, then switch back to TextEdit. Finish with TextEdit frontmost.")
+            : "Bring Calculator to the foreground first, then switch back to TextEdit. Finish with TextEdit frontmost.", card: card)
         guard case .taskStarted(.drive, let app) = await events.next(), app == bundle else {
             throw Failure("Missing scoped task start")
         }

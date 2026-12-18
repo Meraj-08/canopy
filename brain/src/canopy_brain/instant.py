@@ -65,7 +65,6 @@ POSITIONS: dict[str, str] = {
     "bottom left": "bottom left",
     "bottom right": "bottom right",
     "full": "maximize",
-    "fullscreen": "maximize",
 }
 
 
@@ -265,7 +264,7 @@ def match_instant_command(text: str, last_app: str | None = None) -> InstantMatc
                 spoken_reply=f"Minimized {app}.",
             )
 
-    m_max = re.match(r"^(?:maximize|fullscreen)\s+(.+)$", low)
+    m_max = re.match(r"^maximize\s+(.+)$", low)
     if m_max:
         app = _resolve_app(m_max.group(1)) or (last_app if m_max.group(1) == "it" else None)
         if app:

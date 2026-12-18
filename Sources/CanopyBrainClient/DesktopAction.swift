@@ -49,6 +49,9 @@ public struct DesktopResult: Sendable, Equatable {
     public let evidence: String
     public let retryable: Bool
     public let partialChange: Bool
+    var editEffect: String?
+    // Opaque window identity and locally verified placement facts only.
+    var windows: [String: [String]] = [:]
 
     init(ok: Bool, verified: Bool, message: String, evidence: String, retryable: Bool,
          partialChange: Bool = false) {
@@ -74,8 +77,11 @@ public struct DesktopResult: Sendable, Equatable {
     }
 
     func wire(id: String) -> [String: Any] {
-        ["cmd_id": id, "ok": ok, "verified": verified, "message": message,
+        var data: [String: Any] = ["cmd_id": id, "ok": ok, "verified": verified, "message": message,
          "evidence": evidence, "retryable": retryable, "partial_change": partialChange]
+        if let editEffect { data["edit_effect"] = editEffect }
+        if !windows.isEmpty { data["windows"] = windows }
+        return data
     }
 }
 

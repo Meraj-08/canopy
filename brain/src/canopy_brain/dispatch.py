@@ -59,4 +59,15 @@ class DesktopDispatch:
         if (data.get("ok") is not True or data.get("verified") is not True
                 or not isinstance(evidence, str) or not evidence.strip()):
             return {"ok": False, "status": "unverified", "reason": "Missing desktop evidence"}
-        return {"ok": True, "status": "verified", "evidence": evidence[:500]}
+        verified = {"ok": True, "status": "verified", "evidence": evidence[:500]}
+        # Only structured facts from this command's authenticated result.
+        if command["kind"] == "type" and data.get("edit_effect") in ("append", "insert", "replace_selection"):
+            verified["edit_effect"] = data["edit_effect"]
+        windows = data.get("windows")
+        if isinstance(windows, dict) and len(windows) <= 10:
+            verified["_windows"] = {
+                app: facts for app, facts in windows.items()
+                if isinstance(facts, list) and 2 <= len(facts) <= 12
+                and all(isinstance(f, str) and 0 < len(f) <= 100 for f in facts)
+            }
+        return verified

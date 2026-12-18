@@ -40,6 +40,64 @@ public final class DesktopActionExecutor {
         self.requiredDocument = requiredDocument
     }
 
+    // Task-local references. Never infer window identity from a bundle or title.
+    private struct GoalWindow {
+        let app: NSRunningApplication
+        let handle: AXUIElement
+        let id: String
+        let placement: String?
+    }
+    private var goalWindows: [String: GoalWindow] = [:]
+
+    public func clearGoalWindows() { goalWindows.removeAll() }
+
+    private func rememberWindow(_ app: NSRunningApplication, _ handle: AXUIElement, placement: String?) {
+        guard let bundle = app.bundleIdentifier else { return }
+        if let old = goalWindows[bundle], old.app == app, old.handle == handle {
+            goalWindows[bundle] = GoalWindow(app: app, handle: handle, id: old.id,
+                                             placement: placement ?? old.placement)
+        } else {
+            goalWindows[bundle] = GoalWindow(app: app, handle: handle, id: UUID().uuidString, placement: placement)
+        }
+    }
+
+    /// Called after the correlated post-action observation. Recheck earlier
+    /// placements too, including when a different application is now active.
+    public func withWindowEvidence(_ result: DesktopResult, action: DesktopAction) -> DesktopResult {
+        guard result.verified else { return result }
+        if action.kind == "open", let app, let window { rememberWindow(app, window, placement: nil) }
+        guard !goalWindows.isEmpty else { return result }
+        var enriched = result
+        let displays = WindowDisplay.current()
+        for (bundle, entry) in goalWindows {
+            guard entry.placement != nil || (action.kind == "open" && entry.app == app) else { continue }
+            let win = entry.handle
+            guard !entry.app.isTerminated, !entry.app.isHidden else { continue }
+            if win.bool(kAXMinimizedAttribute) == true {
+                enriched.windows[bundle] = [entry.id, "minimized"]
+                continue
+            }
+            let root = AXUIElementCreateApplication(entry.app.processIdentifier)
+            AXUIElementSetMessagingTimeout(root, 0.25)
+            guard (root.element(kAXFocusedWindowAttribute) ?? root.element(kAXMainWindowAttribute)) == win,
+                  win.bool(kAXMinimizedAttribute) == false, win.bool("AXFullScreen") == false,
+                  let frame = AXTreeCrawler.frameAttribute(win), !frame.isEmpty,
+                  let index = displays.firstIndex(where: { $0.bounds.contains(CGPoint(x: frame.midX, y: frame.midY)) })
+            else { continue }
+            let area = displays[index].workArea
+            var facts = [entry.id, "visible", "display \(index + 1)"]
+            for name in ["left", "right", "top left", "top right", "bottom left", "bottom right", "center", "maximize"] {
+                if let wanted = WindowPlacement.destination(position: name, window: frame, workArea: area),
+                   WindowPlacement.matches(frame, wanted) { facts.append(name) }
+            }
+            if let request = entry.placement, request.hasPrefix("frame "),
+               let wanted = WindowDisplay.destination(request, window: frame, displays: displays),
+               WindowPlacement.matches(frame, wanted) { facts.append(request) }
+            enriched.windows[bundle] = facts
+        }
+        return enriched
+    }
+
     public func captureScope() -> WindowCaptureScope? {
         guard let app, let window, let bundle = app.bundleIdentifier, !app.isTerminated,
               documentMatches(window) else { return nil }
@@ -327,7 +385,12 @@ public final class DesktopActionExecutor {
                   window.bool(kAXModalAttribute) != true else {
                 return .failure("Cannot change this window")
             }
-            return await WindowPlacement.apply(action, to: window, bundle: bundle, history: windowHistory)
+            let result = await WindowPlacement.apply(action, to: window, bundle: bundle, history: windowHistory)
+            if result.verified {
+                rememberWindow(target, window, placement: action.kind == "move_window"
+                               ? action.args.position : action.kind)
+            }
+            return result
         case "type":
             guard let text = action.args.text, !text.isEmpty, text.utf16.count <= 8192,
                   let field = focused, field == root.element(kAXFocusedUIElementAttribute),
@@ -339,9 +402,14 @@ public final class DesktopActionExecutor {
             guard field.set(kAXSelectedTextAttribute, text as CFString) else {
                 return .failure("The editor rejected insertion")
             }
-            return await verify("AX selection replacement matched") {
+            var result = await verify("AX selection replacement matched") {
                 (field.read(kAXValueAttribute) as? String) == expected
             }
+            if result.verified {
+                result.editEffect = selection.length > 0 ? "replace_selection"
+                    : (selection.location == value.utf16.count ? "append" : "insert")
+            }
+            return result
         case "ax_set":
             guard let field = referenced, field.editable, let value = action.args.value,
                   value.utf16.count <= 8192, field.set(kAXValueAttribute, value as CFString)

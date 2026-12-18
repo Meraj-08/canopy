@@ -244,8 +244,15 @@ public actor BrainConnection {
         }
     }
 
-    public func sendTextRequest(_ text: String) async throws {
-        try await sendEnvelope(type: "input.text.append", data: ["text": text])
+    public func sendTextRequest(_ text: String, card: (jpeg: Data, expected: [String])? = nil) async throws {
+        var data: [String: Any] = ["text": text]
+        // Only the producer of a synthetic card knows its order. Never infer
+        // ground truth from a planner response or a subsequent screen frame.
+        if let card {
+            data["card_sha256"] = SHA256.hash(data: card.jpeg).map { String(format: "%02x", $0) }.joined()
+            data["card_order"] = card.expected
+        }
+        try await sendEnvelope(type: "input.text.append", data: data)
     }
 
     public func sendAXElements(_ elements: [AXElementSnapshot], activeApp: String? = nil,

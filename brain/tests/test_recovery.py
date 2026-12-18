@@ -52,6 +52,14 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.s.router.stream_plan = plan
         return (await self.s.run_task("Fill the search box"))["task"]
 
+    async def test_search_uses_pre_edit_target_even_when_ref_is_reused(self):
+        self.s.update_elements([field(label="Title")])
+        task = await self.exercise(
+            [["ax_set #1 abc"], ["done ok"], ["complete"]],
+            [("Search matched", [field(label="Search")])])
+        self.assertEqual(task["status"], "unverified")
+        self.assertEqual(len(self.prompts), 2)
+
     async def test_reobserve_discard_suffix_recover_stale_control(self):
         task = await self.exercise(
             [['focus #1', 'type "discard"'], ['ax_set #2 "abc"'], ['ax_set #3 "abc"'], ['done "ok"'], ['complete']],

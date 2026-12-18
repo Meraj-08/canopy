@@ -378,6 +378,7 @@ final class LiveSessionController: ObservableObject {
                 emergencyStop(reason: "Execution mode or background target changed")
                 return
             }
+            executor?.clearGoalWindows()
             taskStarted = true
             isRunning = true
             statusLine = "Working…"
@@ -386,6 +387,7 @@ final class LiveSessionController: ObservableObject {
             taskStarted = false
             reviewPanel.dismiss()
             executor?.clearReview()
+            executor?.clearGoalWindows()
             statusLine = summary.isEmpty ? status : summary
             isRunning = false
             companion.transition(to: isLiveStreaming ? .listening : .idle, text: statusLine)
@@ -470,7 +472,7 @@ final class LiveSessionController: ObservableObject {
             try await observeTarget(on: conn, refresh: !(action.kind == "open" && result.verified),
                                     after: action.id)
             guard connection === conn, !Task.isCancelled else { return }
-            try await conn.sendActionResult(id: action.id, result: result)
+            try await conn.sendActionResult(id: action.id, result: executor.withWindowEvidence(result, action: action))
         } catch {
             if connection === conn { emergencyStop(reason: "Could not deliver verification") }
         }

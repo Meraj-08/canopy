@@ -11,6 +11,7 @@ from .instant import APP_ALIASES
 
 if TYPE_CHECKING:
     from .server import BrainSession
+    from .protocol import AXElement
 
 REVIEW = """You are a read-only desktop outcome reviewer. You cannot act.
 Compare the user's goal against the ordered, verified desktop receipts and final app.
@@ -25,12 +26,48 @@ Require the correct app, direction, value and sequence for each effect. Filling 
 search field does not prove that a search ran. Do not infer success from intent."""
 
 
-def receipt(cmd: Command, app: str, after: str, evidence: str, goal: str) -> dict:
+_EDITORS = {"AXTextField", "AXTextArea", "AXComboBox"}
+_SLIDERS = {"zoom", "magnification", "text size", "font size", "icon size", "thumbnail size"}
+
+
+def _control(cmd: Command, controls: dict[int, AXElement]) -> str | None:
+    """Classify the original AX target without forwarding arbitrary labels."""
+    el = controls.get(cmd.element_ref)
+    if not el or el.secure or not el.enabled:
+        return None
+    if cmd.kind == K.DRAG:
+        candidates = [e for e in controls.values() if e.role == "AXSlider" and not e.secure and e.enabled]
+        label = el.label.casefold()
+        if el in candidates and label in _SLIDERS and sum(e.label.casefold() == label for e in candidates) == 1:
+            return label
+    elif el.role in _EDITORS:
+        search = {"search", "search field", "search box"}
+        if el.label.casefold() in search:
+            count = sum(e.enabled and not e.secure and e.role in _EDITORS and e.label.casefold() in search
+                        for e in controls.values())
+            return "search" if count == 1 else None
+        return "editor"
+    return None
+
+
+def receipt(cmd: Command, app: str, after: str, evidence: str, goal: str, *,
+            controls: dict[int, AXElement] | None = None, effect: str | None = None,
+            windows: dict | None = None) -> dict:
     """Preserve operation scope and readback. Do not copy text values or screenshots."""
     row = dict(action=cmd.kind.value, before=app, after=after, evidence=evidence)
+    if windows:
+        row["_windows"] = windows
+    if cmd.kind in (K.AX_SET, K.DRAG, K.FOCUS):
+        row["control"] = _control(cmd, controls or {})
+    if cmd.kind == K.TYPE and effect in ("append", "insert", "replace_selection"):
+        row["effect"] = effect
+    if cmd.kind == K.VERIFY:
+        row["identity"] = cmd.args.get("expect") == app
     if cmd.kind == K.OPEN:
         row["activated"] = APP_NAMES.get(after, after)
     if cmd.kind in (K.AX_SET, K.TYPE):
+        if cmd.args.get("expect") == "new_document":
+            row["first_write"] = True
         literal = cmd.args.get("value") or cmd.args.get("text")
         row["literal_in_goal"] = bool(literal and literal in goal)
         row["matching_literal_ids"] = [
@@ -39,7 +76,7 @@ def receipt(cmd: Command, app: str, after: str, evidence: str, goal: str) -> dic
         if literal:
             row["dictation_clauses"] = [
                 i for i, part in enumerate(_clauses(goal))
-                if (m := _DICTATION.fullmatch(part)) and m[1] == literal
+                if (m := _DICTATION.fullmatch(_POLITE.sub("", part))) and m[1] == literal
             ]
     elif cmd.kind == K.MOVE_WINDOW:
         row["position"] = cmd.args["position"][:80]
@@ -53,17 +90,23 @@ def receipt(cmd: Command, app: str, after: str, evidence: str, goal: str) -> dic
 
 
 async def verify_goal(session: BrainSession, goal: str, receipts: list[dict],
-                      redactions: dict) -> tuple[bool, float]:
+                      redactions: dict, *, card_order: tuple[str, ...] = ()) -> tuple[bool, float]:
     """Require a fresh, separate assessment. Its output is never parsed as an action."""
-    if not _evidence_covers_goal(goal, receipts, session.active_app):
+    if not _evidence_covers_goal(goal, receipts, session.active_app, card_order=card_order):
         return False, 0
     activation = activation_verdict(goal, receipts, session.active_app)
     if activation is not None:
         return activation, 0
-    prompt = json.dumps(dict(goal=goal, receipts=receipts, final_app=session.active_app),
-                        ensure_ascii=False)
+    public = [{k: v for k, v in row.items() if not k.startswith("_")} for row in receipts]
+    review = dict(goal=goal, receipts=public, final_app=session.active_app)
+    if card_order and _VISUAL_APPS.fullmatch(" ".join(_clauses(goal)).lower()):
+        review["original_card_sequence_matched"] = True
+    prompt = json.dumps(review, ensure_ascii=False)
     # Only the current, explicitly shared observation can support visual verification.
     frame = session.latest_frame_jpeg if session.frame_observation == session.observation_id else None
+    if review.get("original_card_sequence_matched"):
+        # The original order was checked locally. A later frame is not the card.
+        frame = None
     provider, verdict, latency = await session.router.stream_plan(
         system=REVIEW, prompt=prompt, frame_jpeg=frame)
     session.privacy.record_egress(provider=provider, redactions=redactions, frame_included=frame is not None,
@@ -171,6 +214,13 @@ def requests_document(goal: str) -> bool:
     return any(_NEW_DOCUMENT.match(part) for part in _clauses(goal))
 
 
+def _unsaved_editor(part: str, match: re.Match) -> bool:
+    # A blank editor has no verified filesystem identity.
+    suffix = part[match.end():].strip()
+    return (not match[0].endswith("file") and "फ़ाइल" not in match[0]
+            and (not suffix or _DOCUMENT_APP.fullmatch(suffix) is not None))
+
+
 def allows_textedit_creation(goal: str) -> bool:
     """Only create in the requested app. A quoted document name grants no scope."""
     scope = None
@@ -178,9 +228,7 @@ def allows_textedit_creation(goal: str) -> bool:
         part = clause.lower()
         named = _NAMED.search(part)
         if match := _NEW_DOCUMENT.match(part):
-            # An unfamiliar application or destination is a handoff.
-            suffix = part[match.end():].strip()
-            if suffix and not _DOCUMENT_APP.fullmatch(suffix):
+            if not _unsaved_editor(part, match):
                 return False
             return (_APPS[named[0]] if named else scope) in (None, "com.apple.TextEdit")
         if named and re.match(r"^(?:bring|open|activate|launch|switch (?:back )?to|focus) ", part):
@@ -188,23 +236,44 @@ def allows_textedit_creation(goal: str) -> bool:
     return False
 
 
+_POLITE = re.compile(r"^(?:(?:can|could|would|will) you (?:please )?|please |kindly )", re.I)
+
+
+def _review_clause(clause: str) -> str:
+    """Bounded paraphrases of known effects, with no change to dispatch authority."""
+    part = _POLITE.sub("", clause).lower()
+    part = re.sub(r"^(?:take a look at|look at|examine|show me the controls of) ", "inspect ", part)
+    part = re.sub(r"^(?:bring up|switch over to|go to|pull up) ", "open ", part)
+    if match := re.fullmatch(rf"(?:make|bring) ({_NAMED.pattern}) (?:active|frontmost|the active app)", part):
+        return "activate " + match[1]
+    return part
+
+
 def _matches_parameters(index: int, part: str, row: dict) -> bool:
     action = row["action"]
     if action in _WRITES:
+        if part.startswith("append "):
+            if row.get("effect") != "append":
+                return False
+        elif part.startswith("replace "):
+            if "selection with " not in part or row.get("effect") != "replace_selection":
+                return False
+        elif part.startswith("insert ") and row.get("effect") not in ("insert", "append"):
+            return False
+        elif part.startswith("fill "):
+            if "search" in part and row.get("control") != "search":
+                return False
+            if row.get("control") not in ("search", "editor"):
+                return False
         literals = re.findall(r"\ufffc(\d{1,8})", part)
         if literals:
             return int(literals[-1]) in row.get("matching_literal_ids", [])
         if _DICTATION.fullmatch(part):
             return index in row.get("dictation_clauses", [])
-    elif action == "move_window":
-        position = row.get("position", "").lower()
-        if re.match(r"^(?:maximize|maximise|full screen|fullscreen)\b", part):
-            return position == "maximize"
-        if match := _POSITION.search(part):
-            wanted = match[1].replace("-", " ")
-            if match[2]:
-                return position == f"{wanted} on display {match[2]}"
-            return position.split(" on display ")[0] == wanted
+    elif action == "verify":
+        return row.get("identity") is True
+    elif action == "focus":
+        return row.get("control") in ("search", "editor")
     elif action == "scroll":
         down = re.search(r"\b(?:down|neeche)\b|नीचे", part)
         up = re.search(r"\b(?:up|oopar)\b|ऊपर", part)
@@ -214,7 +283,12 @@ def _matches_parameters(index: int, part: str, row: dict) -> bool:
         return row.get("keys") in {"cmd+a", "command+a"}
     elif action == "drag":
         percent = re.search(r"(?<!\d)(\d{1,3})%", part)
-        return percent is not None and row.get("percent") == int(percent[1])
+        label = row.get("control")
+        if label not in _SLIDERS or not percent or row.get("percent") != int(percent[1]):
+            return False
+        wanted = re.sub(r"^(?:drag|set) (?:the )?", "", part[:percent.start()]).removesuffix("to ").strip()
+        return (wanted == label or (wanted == "zoom" and label == "magnification")
+                or (wanted == "size" and label.endswith(" size")) or wanted == "slider")
     return True
 
 
@@ -222,23 +296,66 @@ def _matches_parameters(index: int, part: str, row: dict) -> bool:
 # insufficient, e.g. "open poster.png in Photoshop" or "edit the poster".
 _APP_REF = _NAMED.pattern
 _WINDOW = rf"(?:(?:the )?(?:{_APP_REF}(?: window)?|it|(?:active |current )?window))"
-_PLACEMENT = rf"(?:(?:to|on|at) )?(?:the )?{_POSITION.pattern}"
+_PLACEMENT = rf"(?:(?:to|on|at) )?(?:the )?{_POSITION.pattern}(?: of (?:the )?(?:screen|display))?"
 _OPEN = re.compile(
     rf"(?:bring|open|activate|launch|switch (?:back )?to|focus) {_APP_REF}"
     rf"(?: to the (?:foreground|front))?(?: first)?(?: (?P<placement>{_PLACEMENT}))?"
     rf"|{_APP_REF} (?:खोलो|kholo)")
 _MOVE = re.compile(
-    rf"(?:(?:move|place|snap|position|arrange|tile|resize) (?:{_WINDOW} )?|{_APP_REF} ){_PLACEMENT}")
+    rf"(?:(?:move|put|place|snap|position|arrange|tile|resize) (?:{_WINDOW} )?|{_APP_REF} ){_PLACEMENT}")
 _LITERAL_WRITE = re.compile(
-    rf"(?:type|insert|enter|write|append|replace|fill|edit|लिखो|likho) "
-    rf"(?:(?:the )?(?:text|selection|search box|field) with )?\ufffc\d+{_DESTINATION}")
+    rf"(?:(?:type|insert|enter|write|append|लिखो|likho) |replace (?:the )?selection with |"
+    rf"fill (?:the )?(?:search box|search field|field) with )\ufffc\d+{_DESTINATION}")
 _VISUAL_APPS = re.compile(
     r"(?:read|use) (?:the )?(both|two|three|four|[234]) (?:app|application) names in the (?:test card )?image "
     r"(?:open|launch|activate) (?:each|both|all)( once)?(?: from left to right)?"
     r"(?: including the first even if already active)?(?: finish after both activations)?")
 
 
-def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None) -> bool:
+_FRAME = re.compile(rf"(?:move|put|place|position|resize) {_WINDOW} (?:to |at )?(frame -?\d+ -?\d+ \d+ \d+)")
+
+
+def _placement(part: str) -> tuple[str, str | None] | None:
+    if part.startswith(("maximize", "maximise")):
+        return "maximize", None
+    if part.startswith(("minimize", "minimise")):
+        return "minimized", None
+    if frame := _FRAME.fullmatch(part):
+        return frame[1], None
+    if match := _POSITION.search(part):
+        return match[1].replace("-", " "), f"display {match[2]}" if match[2] else None
+    return None
+
+
+def _window_matches(facts: list[str], expected: tuple[str, str | None]) -> bool:
+    position, display = expected
+    if position == "minimized":
+        return facts[1:] == ["minimized"]
+    return (len(facts) >= 4 and facts[1] == "visible" and position in facts[3:]
+            and re.fullmatch(r"display [1-9]\d*", facts[2]) is not None
+            and (not display or facts[2] == display))
+
+
+def instant_placements_verified(steps: list[tuple[str, str, dict]]) -> bool:
+    """Check the local parser's open + place sequences against every later snapshot."""
+    opened = {}
+    placed = {}
+    for app, position, windows in steps:
+        if not position:
+            opened[app] = windows.get(app, [])[:1]
+        else:
+            if not opened.get(app) or app in placed:
+                return False
+            placed[app] = position
+        for target, wanted in placed.items():
+            facts = windows.get(target, [])
+            if facts[:1] != opened[target] or not _window_matches(facts, (wanted, None)):
+                return False
+    return bool(placed) and placed.keys() == opened.keys()
+
+
+def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None, *,
+                          card_order: tuple[str, ...] = ()) -> bool:
     """Veto missing or contradictory evidence before asking the reviewer.
 
     Match explicit effects once, in order and in the requested application.
@@ -260,19 +377,19 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
     clauses = _clauses(goal)
     if not any(clauses):
         return False
-    # Visual requests can specify how many apps must be activated without
-    # naming them in the prompt. The reviewer still checks their identities.
-    masked = " ".join(clauses).lower()
-    if visual := _VISUAL_APPS.fullmatch(masked):
-        opened = [r["after"] for r in receipts if r["action"] == "open"]
-        return (len(set(opened)) == _QUANTITIES[visual[1]]
-                and (not visual[2] or len(opened) == len(set(opened))))
+    # Counts alone cannot establish identities, order, or the original card.
+    if visual := _VISUAL_APPS.fullmatch(" ".join(clauses).lower()):
+        opened = tuple(r["after"] for r in receipts if r["action"] == "open")
+        return (len(set(card_order)) == len(card_order) == _QUANTITIES[visual[1]]
+                and opened == card_order and all(r["action"] in ("open", "verify", "inspect") for r in receipts))
 
     remaining = iter(receipts)
     scope = None
     placements = {}
+    activated_windows = {}
+    document_row = first_write = None
     for index, clause in enumerate(clauses):
-        part = clause.lower()
+        part = _review_clause(clause)
         if not part:
             continue
         if match := _FINAL.fullmatch(part):
@@ -283,11 +400,7 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
         named = _NAMED.search(part)
         target = _APPS[named[0]] if named else None
         if document := _NEW_DOCUMENT.match(part):
-            # A blank editor has no verified filesystem identity.
-            if document[0].endswith("file") or "फ़ाइल" in document[0]:
-                return False
-            suffix = part[document.end():].strip()
-            if suffix and not _DOCUMENT_APP.fullmatch(suffix):
+            if not _unsaved_editor(part, document):
                 return False
             scope = target or scope or "com.apple.TextEdit"
             if scope != "com.apple.TextEdit":
@@ -295,19 +408,21 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
             actions = {"new_document"}
         elif activation := _OPEN.fullmatch(part):
             scope = target
-            if not any(r["action"] == "open" and r["after"] == target for r in remaining):
+            opened = next((r for r in remaining if r["action"] == "open" and r["after"] == target), None)
+            if opened is None:
                 return False
+            activated_windows[target] = opened.get("_windows", {}).get(target, [])
             if not activation["placement"]:
                 continue
             actions = {"move_window"}
         elif dictated := _DICTATION.fullmatch(part):
             # An unquoted app name can itself be the dictated text.
             target = _APPS.get(dictated[2])
-            actions = _WRITES
+            actions = {"type"}
         elif _LITERAL_WRITE.fullmatch(part) or re.fullmatch(
-                rf"fill (?:the )?(?:search box|search field|field|draft){_DESTINATION}", part):
-            actions = _WRITES
-        elif re.fullmatch(rf"(?:maximize|maximise|full screen|fullscreen)(?: {_WINDOW})?", part):
+                rf"fill (?:the )?(?:search box|search field|field){_DESTINATION}", part):
+            actions = {"ax_set"} if part.startswith("fill ") else {"type"}
+        elif re.fullmatch(rf"(?:maximize|maximise)(?: {_WINDOW})?", part):
             actions = _LAYOUT
         elif re.fullmatch(rf"(?:minimize|minimise)(?: {_WINDOW})?", part):
             actions = {"minimize"}
@@ -316,19 +431,20 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
             actions = {"scroll"}
         elif re.fullmatch(rf"(?:select all|सब चुनो|सभी चुनें|sab chuno)(?: text)?{_DESTINATION}", part):
             actions = {"press"}
-        elif re.fullmatch(rf"(?:drag|set) (?:the )?(?:zoom|slider|size)(?: to)? \d{{1,3}}%{_DESTINATION}", part):
+        elif re.fullmatch(r"(?:drag|set) (?:the )?(?:zoom|magnification|slider|(?:(?:font|text|icon|thumbnail) )?size)"
+                          rf"(?: to)? \d{{1,3}}%{_DESTINATION}", part):
             actions = {"drag"}
-        elif _MOVE.fullmatch(part):
+        elif _MOVE.fullmatch(part) or _FRAME.fullmatch(part):
             actions = {"move_window"}
-        elif re.fullmatch(rf"(?:check|verify|inspect) {_APP_REF}(?: controls)?", part):
+        elif re.fullmatch(rf"(?:check|verify) {_APP_REF}", part):
             actions = {"inspect", "verify"}
-        elif part == "look at the active window":
+        elif (re.fullmatch(rf"(?:inspect|check|verify) (?:{_APP_REF}(?: controls)?|"
+                           r"(?:the )?(?:active|current|focused) window)", part)
+              or re.fullmatch(rf"inspect (?:the )?controls (?:of|in) {_APP_REF}", part)
+              or (scope and part == "inspect its controls")):
             actions = {"inspect"}
-        elif part == "find a field":
+        elif re.fullmatch(r"(?:find|focus) (?:a|the) (?:text )?field", part):
             actions = {"focus"}
-        elif part == "inspect its controls" and index and _OPEN.fullmatch(clauses[index - 1].lower()):
-            # The reviewer can inspect the fresh observation after activation.
-            continue
         else:
             # No action proves a saved/exported artifact or an unknown outcome.
             return False
@@ -339,11 +455,43 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
                     (scope is None or r["after"] == scope)), None)
         if row is None or not _matches_parameters(index, part, row):
             return False
-        if row["action"] in _LAYOUT:
-            placements[row["after"]] = (row["action"], row.get("position"))
-    # A later move can undo a verified placement. Check the last one per app.
-    for app, expected in placements.items():
-        last = next(r for r in reversed(receipts) if r["after"] == app and r["action"] in _LAYOUT)
-        if (last["action"], last.get("position")) != expected:
+        if row["action"] == "new_document":
+            document_row = row
+        elif document_row and row["action"] in _WRITES and first_write is None:
+            first_write = row
+        if row["action"] in _LAYOUT | {"minimize"}:
+            app = row["after"]
+            facts = row.get("_windows", {}).get(app, [])
+            wanted = _placement(part)
+            if not wanted or not _window_matches(facts, wanted):
+                return False
+            if app in activated_windows and activated_windows[app][:1] != facts[:1]:
+                return False
+            if app in placements and placements[app][0] != facts[0]:
+                return False
+            placements[app] = (facts[0], wanted, row)
+
+    if document_row:
+        # Creation proves a blank unsaved editor only at that instant. The
+        # native first-write lease is the only bridge to a requested edit.
+        tail = receipts[next(i for i, r in enumerate(receipts) if r is document_row) + 1:]
+        writes = [r for r in tail if r["action"] in _WRITES]
+        if first_write is None:
+            if tail:
+                return False
+        elif writes[0] is not first_write or first_write.get("first_write") is not True:
             return False
+
+    for app, (identity, wanted, placement) in placements.items():
+        # Every later action must retain this exact native window. Never
+        # substitute another window in the same app or a stale placement.
+        seen = False
+        for r in receipts:
+            seen |= r is placement
+            if seen:
+                facts = r.get("_windows", {}).get(app, [])
+                if not facts or facts[0] != identity or not _window_matches(facts, wanted):
+                    return False
+                if r["after"] == app and r["action"] == "minimize" and wanted[0] != "minimized":
+                    return False
     return True
