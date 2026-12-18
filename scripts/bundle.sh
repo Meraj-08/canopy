@@ -1,6 +1,33 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+make_dock_icon() (
+    local source="$1" output="$2" metadata property scratch size
+    metadata="$(LC_ALL=C /usr/bin/sips -g format -g pixelWidth -g pixelHeight -g hasAlpha "$source")"
+    property() { awk -v key="$1:" '$1 == key { print $2 }' <<< "$metadata"; }
+    local width height
+    width="$(property pixelWidth)"
+    height="$(property pixelHeight)"
+    if [[ "$(property format)" != png || "$(property hasAlpha)" != yes ||
+          ! "$width" =~ ^[1-9][0-9]*$ || "$width" != "$height" || "$width" -lt 1024 ]]; then
+        echo "Canopy Dock icon must be a square PNG with alpha, at least 1024 px: $source" >&2
+        return 1
+    fi
+
+    scratch="$(mktemp -d "${TMPDIR:-/tmp}/canopy-icon.XXXXXX")"
+    trap 'rm -rf "$scratch"' EXIT
+    mkdir "$scratch/Canopy.iconset"
+    for size in 16 32 128 256 512; do
+        /usr/bin/sips -z "$size" "$size" "$source" \
+            --out "$scratch/Canopy.iconset/icon_${size}x${size}.png" > /dev/null
+        /usr/bin/sips -z "$((2 * size))" "$((2 * size))" "$source" \
+            --out "$scratch/Canopy.iconset/icon_${size}x${size}@2x.png" > /dev/null
+    done
+    /usr/bin/iconutil -c icns "$scratch/Canopy.iconset" -o "$scratch/Canopy.icns"
+    mv -f "$scratch/Canopy.icns" "$output"
+)
+
 swift build -c release
 bin=$(swift build -c release --show-bin-path)
 for name in Canopy FieldNotes; do
@@ -23,7 +50,9 @@ PLIST
     if [[ "$name" == Canopy ]]; then
         mkdir -p "$bundle/Contents/Resources"
         cp Resources/hindi.gbnf "$bundle/Contents/Resources/"
+        make_dock_icon Resources/CanopyIcon.png "$bundle/Contents/Resources/Canopy.icns"
         plist="$bundle/Contents/Info.plist"
+        plutil -insert CFBundleIconFile -string Canopy.icns "$plist"
         plutil -insert NSScreenCaptureUsageDescription -string "Capture only the region you select for a local poster." "$plist"
         plutil -insert NSCameraUsageDescription -string "Play rock paper scissors using hand poses on this Mac." "$plist"
         plutil -insert NSMicrophoneUsageDescription -string "Record a short voice command for review." "$plist"

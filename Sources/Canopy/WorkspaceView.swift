@@ -1,4 +1,5 @@
 import CanopyEngine
+import CanopyCore
 import SwiftUI
 import CanopyDesktop
 import CanopySpeech
@@ -16,9 +17,14 @@ struct WorkspaceView: View {
 
     var body: some View {
         VStack(spacing: 12) {
-            Picker("Workspace", selection: $model.section) {
-                ForEach(SectionName.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-            }.labelsHidden().pickerStyle(.segmented).disabled(model.running)
+            HStack(spacing: 10) {
+                WorkspaceMascot(voice: model.mascotVoice, speech: model.speech,
+                                isRunning: model.running, taskOutcome: model.outcome,
+                                isInspecting: model.mascotInspecting)
+                Picker("Workspace", selection: $model.section) {
+                    ForEach(SectionName.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }.labelsHidden().pickerStyle(.segmented).disabled(model.running)
+            }
             if model.running && model.section != .desktop && model.section != .notes {
                 HStack {
                     Text(model.progress).lineLimit(1)
@@ -46,7 +52,7 @@ private struct DesktopView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("Canopy", systemImage: "leaf.fill").font(.title.bold()).foregroundStyle(.blue)
+                Text("Canopy").font(.title.bold())
                 Spacer()
                 Picker("Display", selection: $model.displayID) {
                     Text("Primary").tag(nil as CGDirectDisplayID?)
@@ -73,7 +79,17 @@ private struct DesktopView: View {
                 .sheet(isPresented: $model.editing) { WorkflowEditor(model: model) }
                 .sheet(isPresented: $model.history) { RunDetails(model: model) }
             if !model.running && !model.plannerVisible && !model.editing {
-                VoiceControls { command in
+                VoiceControls(onActivityChange: { activity in
+                    model.mascotVoice = switch activity {
+                    case .idle: .idle
+                    case .preparing: .preparing
+                    case .listening: .listening
+                    case .transcribing: .transcribing
+                    case .readyForReview: .readyForReview
+                    case .blocked: .blocked
+                    case .cancelled: .cancelled
+                    }
+                }) { command in
                     if !model.running { model.instructions = command }
                 }
             }
@@ -152,13 +168,22 @@ extension Workspace {
         localExcerpt = nil
         outcome = "Running"
         task = Task {
-            defer { task = nil; running = false }
+            defer { task = nil; running = false; mascotInspecting = false }
             var goals = [AutonomousGoal]()
             for step in steps {
                 goals.append(AutonomousGoal(step, workspace: self, prior: goals.last))
             }
             let run = await ExecutionEngine().execute(goals) { [self] event in
                 progress = event.detail
+                let index = event.index - 1
+                if steps.indices.contains(index) {
+                    // Use the reviewed action kind for this engine event, not
+                    // the request, status message or contents being inspected.
+                    switch steps[index] {
+                    case .inspect, .read: mascotInspecting = true
+                    default: mascotInspecting = false
+                    }
+                }
                 switch event.phase {
                 case .verified, .uncertain, .blocked, .stopped:
                     desktopStatus += event.detail + "\n"
