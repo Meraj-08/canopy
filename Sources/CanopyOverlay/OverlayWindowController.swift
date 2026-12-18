@@ -164,6 +164,11 @@ public final class OverlayWindowController {
         return state.annotationRect(unit, revision: revision, now: .now)
     }
 
+    public func elementRect(_ frame: CGRect, revision: UUID) -> CGRect? {
+        refreshTarget()
+        return state.elementRect(frame, revision: revision, now: .now)
+    }
+
     @objc private func screensChanged(_ notification: Notification) {
         guard state.placement != .hidden else { return }
         refreshGeometry(screensChanged: true)
@@ -252,6 +257,7 @@ private final class StatusPanel: OverlayPanel {
 @MainActor
 final class OverlayRenderState: ObservableObject {
     var placement = OverlayPlacement.hidden
+    private var primaryTop: CGFloat?
     private var windowFrame: CGRect?
     private var windowIdentity: UUID?
     private var verified = false
@@ -277,6 +283,15 @@ final class OverlayRenderState: ObservableObject {
         return revision
     }
 
+    func elementRect(_ frame: CGRect, revision: UUID, now: ContinuousClock.Instant) -> CGRect? {
+        guard verified, let guidance, guidance.revision == revision, now < guidance.expires,
+              let screen = placement.display?.frame, let windowFrame, windowFrame.contains(frame),
+              let cocoa = OverlayPlacement.cocoaFrame(frame, primaryTop: primaryTop),
+              screen.contains(cocoa) else { return nil }
+        return CGRect(x: cocoa.minX - screen.minX, y: screen.maxY - cocoa.maxY,
+                      width: frame.width, height: frame.height)
+    }
+
     func annotationRect(_ unit: CGRect, revision: UUID, now: ContinuousClock.Instant) -> CGRect? {
         guard verified, let guidance, guidance.revision == revision, now < guidance.expires,
               unit.size.width > 0, unit.size.height > 0,
@@ -296,11 +311,12 @@ final class OverlayRenderState: ObservableObject {
         placement = placement.refreshed(on: screens, axWindow: axWindow, primaryTop: primaryTop)
         // Clear both the published copy and the producer's store. Otherwise
         // the next audio-level or status update would replay old screen points.
-        if screensChanged || prior != placement || windowFrame != axWindow || windowIdentity != identity
+        if screensChanged || self.primaryTop != primaryTop || prior != placement || windowFrame != axWindow || windowIdentity != identity
             || guidance.map({ now >= $0.expires }) == true {
             revoke()
             invalidateGuidance()
         }
+        self.primaryTop = primaryTop
         windowFrame = axWindow
         windowIdentity = identity
         verified = false

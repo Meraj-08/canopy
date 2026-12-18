@@ -207,7 +207,7 @@ private enum LiveBrainSmoke {
         var opened: [String] = []
         var current = bundle
         while let event = await events.next() {
-            switch event {
+            switch event.lifecycleEvent {
             case .execute(let action):
                 let next = action.args.target.flatMap { DesktopAppLauncher.applications[$0.lowercased()] }
                 let activation = action.kind == "open" && opened.count < allowed.count && next == allowed[opened.count]
@@ -271,7 +271,7 @@ private enum LiveBrainSmoke {
             while true {
                 guard let event = await events.next() else { throw Failure("Closed during background test") }
                 if case .budgetUpdate = event { continue }
-                if case .taskUpdated("completed", _) = event, dispatched { break }
+                if case .taskUpdated("completed", _) = event.lifecycleEvent, dispatched { break }
                 guard case .execute(let action) = event, !dispatched, action.kind == kind,
                       action.permit?.targetApp == bundle, draft.text == prior, other.isActive,
                       kind == "press" ? action.args.keys == String(request.dropFirst(6)) :
@@ -314,7 +314,7 @@ private enum LiveBrainSmoke {
                 print("PASS: \(kind) \(id)")
             }
         }
-        guard case .taskUpdated("completed", _) = await events.next()
+        guard case .taskUpdated("completed", _) = await events.next()?.lifecycleEvent
         else { throw Failure("Task did not complete after verified results") }
         print(local ? "PASS: bilingual multi-app task" : "PASS: verified multi-step task (fixture planner, real desktop)")
     }
@@ -366,7 +366,7 @@ private enum LiveBrainSmoke {
             var finished = false
             while !finished {
                 guard let event = await events.next() else { throw Failure("Stream ended early") }
-                switch event {
+                switch event.lifecycleEvent {
                 case .execute(let action):
                     guard !dispatched, action.permit?.targetApp == target,
                           action.kind == (launch ? "open" : "type"),

@@ -95,6 +95,7 @@ class BrainSession:
         self.displays: list[DisplayInfo] = []
         self.elements: dict[int, AXElement] = {}
         self.observation_id = 0
+        self.guidance_revision: str | None = None
         self.frame_observation = -1
         self.latest_frame_seq: int = 0
         self.latest_frame_jpeg: bytes | None = None
@@ -147,7 +148,13 @@ class BrainSession:
         if drive_consent is not None:
             self.safety.drive_consent = drive_consent
 
-    def update_elements(self, elements: list[AXElement]) -> None:
+    def update_elements(self, elements: list[AXElement], *, guidance_revision: Any = None) -> None:
+        self.guidance_revision = None
+        if self.mode == ExecutionMode.GUIDE and isinstance(guidance_revision, str):
+            try:
+                self.guidance_revision = str(uuid.UUID(guidance_revision))
+            except ValueError:
+                pass
         if self.review:
             self.review.invalidate()
         self.latest_frame_jpeg = None
@@ -155,6 +162,27 @@ class BrainSession:
         self.frame_observation = -1
         self.observation_id += 1
         self.elements = {el.ref: el for el in elements}
+
+    def guide_markers(self, outcome: dict[str, Any], observation: int, revision: str | None):
+        """Return only approved Guide previews anchored to the original AX snapshot."""
+        if (self.mode != ExecutionMode.GUIDE or self.stopped or not revision
+                or self.observation_id != observation or outcome["task"]["status"] != "preview"):
+            return []
+        markers = {}
+        for result in outcome.get("results", []):
+            if not result.get("ok") or result.get("status") != "preview":
+                continue
+            command = result.get("command", {})
+            kind = command.get("kind")
+            if kind == "clear":
+                markers.clear()
+                continue
+            ref = command.get("element")
+            element = self.elements.get(ref)
+            if kind in ("box", "circle", "ellipse") and element and not element.secure:
+                markers[ref] = {"coordinate_space": "ax_element", "guidance_revision": revision,
+                                "element": ref, "kind": kind}
+        return list(markers.values())
 
     def ingest_binary_frame(self, raw: bytes) -> dict[str, Any]:
         frame = decode_media_frame(raw)
@@ -537,7 +565,12 @@ class CanopyBrainServer:
                                else result.get("reason") or "Window undo unavailable")
                     outcome = {"task": {"status": result["status"], "summary": summary}}
                 else:
+                    observation, revision = session.observation_id, session.guidance_revision
+                    session.guidance_revision = None
                     outcome = await session.run_task(text)
+                    if task_events:
+                        for marker in session.guide_markers(outcome, observation, revision):
+                            await emit("overlay.draw", marker)
             except Exception:
                 # Avoid leaking provider error bodies, credentials or raw desktop text.
                 if not task_events:
@@ -706,7 +739,7 @@ class CanopyBrainServer:
                             focused=bool(e.get("focused")), secure=bool(e.get("secure")),
                             value_preview=None if e.get("secure") else e.get("value"),
                         ) for e in env.data.get("elements", [])
-                    ])
+                    ], guidance_revision=env.data.get("guidance_revision"))
                     if speech:
                         # Never attach a late JPEG to an AX-only utterance.
                         if voice_frame is None:

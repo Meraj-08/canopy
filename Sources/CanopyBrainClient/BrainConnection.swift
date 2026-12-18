@@ -13,13 +13,15 @@ public enum BrainServerEvent: Sendable, Equatable {
     case sessionCreated(sessionID: String)
     case statusUpdate(String)
     case assistantText(String)
+    case instantReply(String)
+    case drawElement(revision: UUID, ref: Int, kind: String)
     case drawAnnotation(revision: UUID, id: String, kind: String, x: Double, y: Double, width: Double, height: Double, label: String?)
     case clearOverlay(revision: UUID?)
     case voiceObservation(requestID: String)
     case execute(DesktopAction)
     case review(EditReview)
     case taskStarted(mode: BrainExecutionMode, target: String?)
-    case taskUpdated(status: String, summary: String, isReply: Bool = false)
+    case taskUpdated(status: String, summary: String)
     case budgetUpdate(BudgetReport)
     case privacyRedacted(count: Int)
     case liveState(String)
@@ -27,6 +29,15 @@ public enum BrainServerEvent: Sendable, Equatable {
     case voiceOut(pcm16: Data, seq: UInt32)
     case error(String)
     case disconnected
+
+    /// Instant replies carry presentation metadata but still finish a task.
+    /// All lifecycle consumers must run the same verification and cleanup path.
+    public var lifecycleEvent: Self {
+        if case .instantReply(let text) = self {
+            return .taskUpdated(status: "completed", summary: text)
+        }
+        return self
+    }
 
     /// Parses a JSON text envelope from Canopy Brain into a typed `BrainServerEvent`.
     public static func parse(jsonString: String, expectedSession: String? = nil) -> BrainServerEvent? {
@@ -49,6 +60,14 @@ public enum BrainServerEvent: Sendable, Equatable {
 
         case "overlay.draw", "draw":
             // A screenshot may be window-relative. Never guess its coordinate space.
+            if data["coordinate_space"] as? String == "ax_element" {
+                guard let value = data["guidance_revision"] as? String,
+                      let revision = UUID(uuidString: value),
+                      let ref = data["element"] as? Int, ref > 0,
+                      let kind = data["kind"] as? String, ["box", "ellipse", "circle"].contains(kind)
+                else { return nil }
+                return .drawElement(revision: revision, ref: ref, kind: kind)
+            }
             guard data["coordinate_space"] as? String == "display",
                   let value = data["guidance_revision"] as? String,
                   let revision = UUID(uuidString: value) else { return nil }
@@ -99,7 +118,8 @@ public enum BrainServerEvent: Sendable, Equatable {
             // Only a verified instant command uses the localized reply as its summary.
             let isReply = data["route"] as? String == "instant" && status == "completed"
                 && summary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-            return .taskUpdated(status: status, summary: summary ?? status, isReply: isReply)
+            if isReply, let summary { return .instantReply(summary) }
+            return .taskUpdated(status: status, summary: summary ?? status)
 
         case "budget.update", "budget.report":
             if let budgetData = try? JSONSerialization.data(withJSONObject: data),

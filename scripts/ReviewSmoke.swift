@@ -83,7 +83,7 @@ enum ReviewSmoke {
         else { throw Failure.unverified }
         try await client.sendAXElements(after.elements, activeApp: bundle, after: action.id)
         try await client.sendActionResult(id: action.id, result: result)
-        guard case .taskUpdated("completed", _) = await events.next(), draft.text == expected
+        guard case .taskUpdated("completed", _) = await events.next()?.lifecycleEvent, draft.text == expected
         else { throw Failure.unverified }
         print("PASS: TextEdit approved edit")
     }

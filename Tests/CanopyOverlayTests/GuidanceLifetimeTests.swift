@@ -52,6 +52,18 @@ private final class Fixture {
 
 @MainActor
 struct GuidanceLifetimeTests {
+    @Test func elementGuidanceIsDisplayLocalAndRevisionBound() throws {
+        let f = Fixture()
+        f.frame = CGRect(x: 850, y: 30, width: 400, height: 300)
+        let revision = try f.bindAndDraw()
+        let frame = CGRect(x: 900, y: 80, width: 50, height: 20)
+        #expect(f.controller.elementRect(frame, revision: revision) == CGRect(x: 100, y: 80, width: 50, height: 20))
+        #expect(f.controller.elementRect(frame, revision: UUID()) == nil)
+        #expect(f.controller.elementRect(frame.offsetBy(dx: -100, dy: 0), revision: revision) == nil)
+        f.identity = UUID()
+        #expect(f.controller.elementRect(frame, revision: revision) == nil)
+    }
+
     @Test func replacedWindowSameFrame() throws {
         let f = Fixture()
         let old = try f.bindAndDraw()

@@ -27,7 +27,13 @@ final class LiveSessionController: ObservableObject {
     private lazy var overlayController = OverlayWindowController(
         target: { [weak self] in
             guard let self else { return nil }
-            return self.executor?.overlayTarget(background: self.activeMode == .background)
+            guard let executor = self.executor,
+                  let target = executor.overlayTarget(background: self.activeMode == .background) else { return nil }
+            // Scrolling can move a control without moving its window.
+            for annotation in self.annotationStore.items {
+                if let ref = annotation.elementRef, executor.guidanceFrame(ref: ref) == nil { return nil }
+            }
+            return target
         },
         invalidateGuidance: { [weak self] in self?.invalidateGuidance() }
     )
@@ -350,10 +356,11 @@ final class LiveSessionController: ObservableObject {
     }
 
     private func handleServerEvent(_ event: BrainServerEvent) async {
-        switch event {
+        switch event.lifecycleEvent {
         case .sessionCreated(let sid):
             statusLine = "Connected (\(sid.prefix(8)))"
 
+        case .instantReply: return // Normalized by lifecycleEvent above.
         case .assistantText(let text):
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
             statusLine = text
@@ -366,6 +373,14 @@ final class LiveSessionController: ObservableObject {
                 companion.transition(to: .thinking, text: msg)
                 overlayController.update(annotations: annotationStore.items, companion: companion)
             }
+
+        case .drawElement(let revision, let ref, let kind):
+            guard taskStarted, activeMode == .guide, let shape = AnnotationKind(rawValue: kind),
+                  let frame = executor?.guidanceFrame(ref: ref),
+                  let rect = overlayController.elementRect(frame, revision: revision) else { return }
+            annotationStore.add(ScreenAnnotation(id: "element-\(ref)", kind: shape, rect: rect, elementRef: ref))
+            companion.transition(to: .guiding, text: "Guiding")
+            overlayController.update(annotations: annotationStore.items, companion: companion)
 
         case .drawAnnotation(let revision, let id, let kind, let x, let y, let w, let h, let label):
             guard taskStarted else { return }
@@ -410,22 +425,24 @@ final class LiveSessionController: ObservableObject {
                 return
             }
             taskStarted = true
+            if companion.state != .thinking {
+                companion.transition(to: .thinking, text: "Working…")
+                overlayController.update(annotations: annotationStore.items, companion: companion)
+            }
             isRunning = true
             statusLine = "Working…"
 
-            if companion.state != .thinking {
-                companion.transition(to: .thinking, text: statusLine)
-                overlayController.update(annotations: annotationStore.items, companion: companion)
-            }
-
-        case .taskUpdated(let status, let summary, let isReply):
+        case .taskUpdated(let status, let summary):
             taskStarted = false
             reviewPanel.dismiss()
             executor?.clearReview()
-            overlayController.clearGuidance()
+            // A completed Guide preview is the marker's display interval.
+            // Keep the original expiry and revision. Late draws still require taskStarted.
+            let guided = activeMode == .guide && status == "preview" && !annotationStore.items.isEmpty
+            if !guided { overlayController.clearGuidance() }
             statusLine = summary.isEmpty ? status : summary
             isRunning = false
-            if isReply {
+            if case .instantReply = event {
                 companion.displayReply(summary, listening: isLiveStreaming)
             } else {
                 companion.transition(to: isLiveStreaming ? .listening : .idle, text: statusLine)

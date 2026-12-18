@@ -64,6 +64,16 @@ public final class DesktopActionExecutor {
         return (binding, frame)
     }
 
+    /// Reject a control that moved or changed while the planner was running.
+    public func guidanceFrame(ref: Int) -> CGRect? {
+        guard let handle = handles[ref], let snapshot = snapshots[ref] else { return nil }
+        guard !handle.sensitive,
+              handle.string(kAXRoleAttribute) == snapshot.role, label(handle) == snapshot.label,
+              let frame = AXTreeCrawler.frameAttribute(handle),
+              snapshot.frame == [frame.minX, frame.minY, frame.width, frame.height] else { return nil }
+        return frame
+    }
+
     public func observe(bundleID: String? = nil) -> DesktopObservation? {
         binding = UUID()
         let previousHandles = handles
