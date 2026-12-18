@@ -52,6 +52,14 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.s.router.stream_plan = plan
         return (await self.s.run_task("Fill the search box"))["task"]
 
+    async def test_coordinate_drag_cannot_dispatch_or_fall_back_to_slider(self):
+        self.s.update_elements([AXElement(1, "AXSlider", "Zoom", (0, 0, 100, 20))])
+        task = await self.exercise([["drag 5 10 75 10", "drag #1 75"]], [])
+        self.assertEqual(task["status"], "blocked")
+        self.assertEqual(task["summary"], "Use an observed control")
+        self.assertEqual(task["commands_dispatched"], 0)
+        self.s.desktop.execute.assert_not_awaited()
+
     async def test_reobserve_discard_suffix_recover_stale_control(self):
         task = await self.exercise(
             [['focus #1', 'type "discard"'], ['ax_set #2 "abc"'], ['ax_set #3 "abc"'], ['done "ok"'], ['complete']],

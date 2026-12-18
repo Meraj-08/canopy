@@ -222,3 +222,57 @@ struct AXPresentationPolicyTests {
         #expect(DesktopActionExecutor.inserting("test", into: "e\u{301}", selection: range) == nil)
     }
 }
+
+@Suite("Slider-only drag")
+@MainActor
+struct SliderDragTests {
+    typealias Slider = AXPresentationPolicy.Slider
+    let observed = Slider(minimum: 0, maximum: 100, value: 10)
+
+    @Test func rejectsPointerAndDisplayArgumentsBeforeExecution() throws {
+        func decode(_ args: String, element: String = "7") throws -> DesktopAction {
+            let wire = #"{"kind":"drag","cmd_id":"test","element":\#(element),"args":\#(args)}"#
+            return try JSONDecoder().decode(DesktopAction.self, from: Data(wire.utf8))
+        }
+        #expect(try decode(#"{"value":"50"}"#).element == 7)
+        #expect(throws: DecodingError.self) { try decode(#"{"value":"50"}"#, element: "null") }
+        for args in [#"{"x1":0,"y1":0,"x2":1,"y2":1}"#, #"{"value":"50","display":"2"}"#,
+                     #"{"value":"50","x1":-10}"#, #"{"value":"50","button":"left"}"#] {
+            #expect(throws: DecodingError.self) { try decode(args) }
+        }
+    }
+
+    @Test func staleOrInterruptedSliderCannotVerify() async {
+        for scenario in ["missing", "changed", "lostWindow", "interrupted", "success"] {
+            var writes: [Double] = []
+            let result = await AXPresentationControls.adjustSlider(
+                observed, label: "Zoom", percent: "50",
+                stillCurrent: { scenario != "lostWindow" && (scenario != "interrupted" || writes.isEmpty) },
+                read: {
+                    if scenario == "missing" { return nil }
+                    return Slider(minimum: 0, maximum: 100, value: writes.last ?? (scenario == "changed" ? 20 : 10))
+                }, write: { writes.append($0); return true })
+            #expect(result.verified == (scenario == "success"))
+            #expect(writes == (["interrupted", "success"].contains(scenario) ? [50] : []))
+        }
+    }
+
+    @Test func cancellationBeforeAndAfterWrite() async {
+        for before in [true, false] {
+            let task = Task { @MainActor in
+                var writes = 0
+                if before { withUnsafeCurrentTask { $0?.cancel() } }
+                let result = await AXPresentationControls.adjustSlider(
+                    observed, label: "Zoom", percent: "50", stillCurrent: { true },
+                    read: { observed }, write: { _ in
+                        writes += 1
+                        withUnsafeCurrentTask { $0?.cancel() }
+                        return true
+                    })
+                #expect(!result.verified)
+                #expect(writes == (before ? 0 : 1))
+            }
+            await task.value
+        }
+    }
+}

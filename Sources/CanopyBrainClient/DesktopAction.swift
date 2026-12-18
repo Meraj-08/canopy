@@ -14,6 +14,24 @@ public struct DesktopAction: Decodable, Sendable, Equatable {
     public let permit: DispatchPermitToken?
     public let actionProof: String?
 
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        id = try fields.decode(String.self, forKey: .id)
+        kind = try fields.decode(String.self, forKey: .kind)
+        element = try fields.decodeIfPresent(Int.self, forKey: .element)
+        permit = try fields.decodeIfPresent(DispatchPermitToken.self, forKey: .permit)
+        actionProof = try fields.decodeIfPresent(String.self, forKey: .actionProof)
+        args = try fields.decode(Arguments.self, forKey: .args)
+        if kind == "drag" {
+            // Arguments ignores unknown keys, including unsigned x1/y1/x2/y2.
+            let raw = try fields.decode([String: String].self, forKey: .args)
+            guard element != nil, raw.keys.count == 1, args.value != nil else {
+                throw DecodingError.dataCorruptedError(forKey: .args, in: fields,
+                                                       debugDescription: "Expected a slider reference and value only")
+            }
+        }
+    }
+
     // Match PermitIssuer.action_proof. Byte lengths distinguish nil, empty,
     // embedded separators and multi-byte Hindi text without JSON normalization.
     func signedContent(signature: String) -> Data {

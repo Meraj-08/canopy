@@ -7,6 +7,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from canopy_brain.commands import CommandKind, CommandParseError, SELECTION_KEYS, parse_command
 from canopy_brain.instant import match_instant_command
 from canopy_brain.protocol import AXElement, ExecutionMode
+from canopy_brain.providers import CANOPY_PLANNER_SYSTEM_PROMPT
+from canopy_brain.recovery import SYSTEM
 from canopy_brain.safety import SafetyDecision, SafetyGate
 from canopy_brain.server import BrainSession
 
@@ -99,6 +101,34 @@ class PresentationScopeTests(unittest.TestCase):
     def evaluate(self, line, app=APP, mode=ExecutionMode.BACKGROUND, elements=None):
         return self.gate.evaluate(parse_command(line), mode=mode,
                                   elements=ELEMENTS if elements is None else elements, active_app=app).decision
+
+    def test_planners_only_advertise_slider_drag(self):
+        for prompt in (CANOPY_PLANNER_SYSTEM_PROMPT, SYSTEM):
+            self.assertIn("drag #N", prompt)
+            self.assertNotIn("drag X1", prompt)
+            self.assertIn("slider", prompt.lower())
+
+    def test_coordinate_drag_never_reaches_live_input(self):
+        for mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND):
+            for line in ("drag 0 0 100 100", "drag -1920 20 200 30", "drag 1 2 999999 999999"):
+                self.assertEqual(self.evaluate(line, mode=mode), SafetyDecision.DENY)
+            for extra in ({"display": 2}, {"x1": 1, "y1": 2, "x2": 3, "y2": 4},
+                          {"button": "left"}, {"value": 50}):
+                cmd = parse_command("drag #1 50")
+                cmd.args.update(extra)
+                result = self.gate.evaluate(cmd, mode=mode, elements=ELEMENTS, active_app=APP)
+                self.assertEqual(result.decision, SafetyDecision.DENY)
+        for line in ("drag NaN 0 1 2", "drag 0 0 1 inf", "drag 1 2 3 4 on display 2"):
+            with self.assertRaises(CommandParseError):
+                parse_command(line)
+
+    def test_requires_current_unique_presentation_slider(self):
+        frame = (1, 2, 3, 4)
+        for elements in ({}, {1: ELEMENTS[3]}, {1: AXElement(1, "AXSlider", "Volume", frame)},
+                         {1: AXElement(1, "AXSlider", "Zoom", frame, enabled=False)},
+                         {1: AXElement(1, "AXSlider", "Zoom", frame, secure=True)},
+                         {1: ELEMENTS[1], 2: AXElement(2, "AXSlider", "Icon Size", frame)}):
+            self.assertEqual(self.evaluate("drag #1 50", elements=elements), SafetyDecision.DENY)
 
     def test_authorized_controls(self):
         for command in ['menu View "Show Grid"', "press cmd+a", "select #2 Light", "drag #1 50",

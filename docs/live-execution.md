@@ -47,6 +47,8 @@ The separate Python `WorkflowRunner` holds one paused run in memory. Pass the re
 | `select #4 "Large"`, `drag #7 75` | Known dropdown choices or a size/zoom slider percentage. Element IDs must come from the current observation. |
 | `ax_press #8` | Verified view toggles, approved tabs, disclosure triangles and binary appearance settings. |
 
+Live `drag` sets an Accessibility slider value directly and verifies it by reading it back. The label must be unique and match Zoom, Magnification, Text Size, Icon Size, Font Size or Thumbnail Size. Coordinate drag remains parseable for offline protocol compatibility only. Drive and Background reject all endpoints, including same-display coordinates, and never press or release a mouse button. Interruption after an AX write can leave the value changed without verification.
+
 ## P0 test results
 
 Development Mac, 18 December 2026. The timings below are individual runs from request submission to final task result. They exclude boot and setup time.

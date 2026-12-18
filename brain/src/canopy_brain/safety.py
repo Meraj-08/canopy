@@ -218,7 +218,14 @@ class SafetyGate:
                         risk_score=0.2,
                     )
                 if live and cmd.kind == CommandKind.DRAG:
-                    if el.role != "AXSlider" or not SLIDER_PERCENT.fullmatch(cmd.args.get("value", "")):
+                    # Match AXPresentationPolicy.Slider. Never sign a mixed pointer/slider payload.
+                    percent = cmd.args.get("value")
+                    if (el.role != "AXSlider" or el.ref != cmd.element_ref
+                            or el.label not in {"Zoom", "Magnification", "Text Size", "Icon Size",
+                                               "Font Size", "Thumbnail Size"}
+                            or sum(other.label == el.label for other in elements.values()) != 1
+                            or set(cmd.args) != {"value"} or not isinstance(percent, str)
+                            or not SLIDER_PERCENT.fullmatch(percent)):
                         return RiskAssessment(SafetyDecision.DENY, "slider_required")
                 if live and cmd.kind == CommandKind.SELECT and el.role != "AXPopUpButton":
                     return RiskAssessment(SafetyDecision.DENY, "dropdown_required")

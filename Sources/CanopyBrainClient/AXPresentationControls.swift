@@ -38,6 +38,11 @@ struct AXPresentationControls {
     }
 
     private func verify(_ evidence: String, _ predicate: () -> Bool) async -> DesktopResult {
+        await Self.verify(evidence, stillCurrent: stillCurrent, predicate)
+    }
+
+    private static func verify(_ evidence: String, stillCurrent: () -> Bool,
+                               _ predicate: () -> Bool) async -> DesktopResult {
         for _ in 0..<12 {
             guard !Task.isCancelled, stillCurrent() else { return .failure("Window changed or task cancelled") }
             if predicate() { return .success(evidence) }
@@ -120,15 +125,28 @@ struct AXPresentationControls {
 
     func moveSlider(_ control: AXUIElement, snapshot: AXElementSnapshot, state: State,
                     percent: String) async -> DesktopResult {
-        guard case .slider(let slider) = state,
-              let destination = slider.destination(label: snapshot.label, percent: percent),
-              stillCurrent(), control.set(kAXValueAttribute, NSNumber(value: destination))
-        else { return .failure("Expected a writable presentation slider and a new percentage from 0 to 100") }
-        return await verify("AX slider value matched requested percentage") {
+        guard case .slider(let slider) = state else { return .failure("Expected a slider") }
+        return await Self.adjustSlider(slider, label: snapshot.label, percent: percent,
+                                       stillCurrent: stillCurrent, read: {
             guard control.element(kAXWindowAttribute) == window, control.rawLabel == snapshot.label,
-                  case .slider(let current) = Self.state(control, role: control.string(kAXRoleAttribute)),
-                  current.minimum == slider.minimum, current.maximum == slider.maximum else { return false }
-            return abs(current.value - destination) <= slider.tolerance
+                  control.bool(kAXEnabledAttribute) == true, !control.sensitive,
+                  case .slider(let current) = Self.state(control, role: control.string(kAXRoleAttribute))
+            else { return nil }
+            return current
+        }, write: { control.set(kAXValueAttribute, NSNumber(value: $0)) })
+    }
+
+    // The only effect is one AX value write. Never acquire or release a mouse button.
+    static func adjustSlider(_ slider: AXPresentationPolicy.Slider, label: String, percent: String,
+                             stillCurrent: () -> Bool, read: () -> AXPresentationPolicy.Slider?,
+                             write: (Double) -> Bool) async -> DesktopResult {
+        guard let destination = slider.destination(label: label, percent: percent),
+              !Task.isCancelled, read() == slider, stillCurrent(), !Task.isCancelled, write(destination)
+        else { return .failure("Expected a current, writable presentation slider and a new percentage from 0 to 100") }
+        return await verify("AX slider value matched requested percentage", stillCurrent: stillCurrent) {
+            guard let current = read(), current.minimum == slider.minimum, current.maximum == slider.maximum,
+                  abs(current.value - destination) <= slider.tolerance else { return false }
+            return stillCurrent() && !Task.isCancelled
         }
     }
 
