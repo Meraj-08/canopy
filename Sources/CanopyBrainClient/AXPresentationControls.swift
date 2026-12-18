@@ -46,28 +46,6 @@ struct AXPresentationControls {
         return .failure("Presentation change unverified")
     }
 
-    func shortcut(_ keys: String, field: AXUIElement, root: AXUIElement) async -> DesktopResult {
-        guard field.editable, field.element(kAXWindowAttribute) == window,
-              root.element(kAXFocusedUIElementAttribute) == field,
-              let value = field.read(kAXValueAttribute) as? String,
-              let current = field.selectedRange,
-              let selection = AXPresentationPolicy.selection(keys: keys, value: value, current: current)
-        else { return .failure("No supported editor selection change") }
-        var range = CFRange(location: selection.location, length: selection.length)
-        guard let encoded = AXValueCreate(.cfRange, &range),
-              stillCurrent(), field.selectedRange == current, field.editable,
-              field.element(kAXWindowAttribute) == window,
-              (field.read(kAXValueAttribute) as? String)?.utf16.elementsEqual(value.utf16) == true,
-              root.element(kAXFocusedUIElementAttribute) == field,
-              field.set(kAXSelectedTextRangeAttribute, encoded)
-        else { return .failure("Editor rejected range or selection changed") }
-        return await verify("AX selection range matched without changing text") {
-            field.editable && root.element(kAXFocusedUIElementAttribute) == field &&
-            field.element(kAXWindowAttribute) == window && field.selectedRange == selection &&
-            (field.read(kAXValueAttribute) as? String)?.utf16.elementsEqual(value.utf16) == true
-        }
-    }
-
     func button(_ action: DesktopAction, control: AXUIElement, snapshot: AXElementSnapshot,
                 elements: [AXElementSnapshot]) async -> DesktopResult {
         guard AXPresentationPolicy.acceptsPress(action, snapshot: snapshot, elements: elements),

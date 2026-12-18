@@ -42,7 +42,7 @@ The separate Python `WorkflowRunner` holds one paused run in memory. Pass the re
 | `move TextEdit to left on display 2` | Displays follow AppKit order, starting at 1. Halves and quadrants use the visible work area. |
 | `move TextEdit to frame 40 80 720 500` | Absolute Accessibility points. The requested rectangle must fit a single display. |
 | `undo` | Restore verified move, resize or maximize geometry for the same unchanged window. No inverse for minimization or content edits. |
-| `press cmd+a`, `press right`, `press shift+left` | Change the selected UTF-16 range without posting global keys or modifying the text. |
+| `press cmd+a`, `press right`, `press shift+left` | Change the selected UTF-16 range without posting global keys or modifying the text. Start Shift selection from a caret. AX does not identify the active edge of an existing selection, so Canopy refuses to extend or reverse it. Use one repeated command such as `press shift+down x2` to preserve the column across short lines. |
 | `menu "View" "Show Toolbar"` | Requires a unique enabled item and a readable inverse title. |
 | `select #4 "Large"`, `drag #7 75` | Known dropdown choices or a size/zoom slider percentage. Element IDs must come from the current observation. |
 | `ax_press #8` | Verified view toggles, approved tabs, disclosure triangles and binary appearance settings. |
