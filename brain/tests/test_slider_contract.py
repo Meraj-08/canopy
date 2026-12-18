@@ -12,6 +12,7 @@ from canopy_brain.recovery import SYSTEM
 from canopy_brain.dispatch import DesktopDispatch
 from canopy_brain.goal_check import receipt, _evidence_covers_goal
 from canopy_brain.protocol import AXElement, Envelope, ExecutionMode
+from canopy_brain.routines import Routine, RoutineStep
 from canopy_brain.safety import PermitIssuer, SafetyDecision, SafetyGate
 from canopy_brain.server import BrainSession
 
@@ -61,6 +62,46 @@ class SliderContract(unittest.IsolatedAsyncioTestCase):
             result = await session.run_task(goal)
             self.assertEqual(result["task"]["commands_dispatched"], 0, goal)
             session.desktop.execute.assert_not_awaited()
+
+    async def test_slider_goal_rejects_other_mutations(self):
+        for mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND):
+            for after in (False, True):
+                with self.subTest(mode=mode, after=after):
+                    session = BrainSession(mode=mode, target_app=APP, drive_consent=True)
+                    session.update_elements([ZOOM])
+                    steps = ["drag #7 50"] if after else []
+                    session.router.stream_plan = AsyncMock(side_effect=[
+                        ("test:fixture", [line], 0) for line in [*steps, "move_window TextEdit left"]
+                    ])
+                    sent = []
+
+                    async def send(raw):
+                        event = Envelope.from_json(raw)
+                        sent.append(event.data["line"])
+                        moved_slider = event.data["kind"] == "drag"
+                        session.update_elements([AXElement(8, "AXSlider", "Zoom", ZOOM.frame)])
+                        self.assertTrue(session.desktop.receive(Envelope("action.result", dict(
+                            cmd_id=event.data["cmd_id"], ok=moved_slider, verified=moved_slider,
+                            evidence=PROOF if moved_slider else ""), session=session.session_id)))
+
+                    session.desktop = DesktopDispatch(session.session_id, send, 1)
+                    task = (await session.run_task(GOAL))["task"]
+                    self.assertEqual(sent, steps)
+                    self.assertEqual(task["commands_dispatched"], len(steps))
+                    self.assertEqual(task["commands_verified"], len(steps))
+                    self.assertEqual(task["status"], "blocked")
+
+    async def test_slider_goal_cannot_run_unrelated_routine(self):
+        session = BrainSession(mode=ExecutionMode.DRIVE, target_app=APP, drive_consent=True)
+        session.update_elements([ZOOM, AXElement(8, "AXButton", "Show Grid", ZOOM.frame)])
+        session.routines.register(Routine(GOAL, APP, GOAL, [RoutineStep("press", "AXButton", "Show Grid")]))
+        session.desktop = AsyncMock()
+        session.desktop.execute.return_value = dict(ok=False, status="failed")
+        session.router.stream_plan = AsyncMock()
+        task = (await session.run_task(GOAL))["task"]
+        session.router.stream_plan.assert_not_awaited()
+        session.desktop.execute.assert_not_awaited()
+        self.assertEqual(task["status"], "blocked")
 
     async def test_signed_transport_and_verified_receipt(self):
         session = BrainSession(mode=ExecutionMode.DRIVE, drive_consent=True)

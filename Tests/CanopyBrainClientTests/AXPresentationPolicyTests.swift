@@ -295,6 +295,29 @@ extension SliderDragTests {
         #expect(!unique([1] + Array(repeating: 3, count: 159)))
     }
 
+    @Test func duplicateAppearingAtResumePreventsSliderWrite() async {
+        var scans = 0
+        var duplicate = false
+        var writes: [Double] = []
+        let result = await AXPresentationControls.adjustSlider(
+            observed, label: "Zoom", percent: "50",
+            stillCurrent: {
+                // The first currentness check on resumption sees a new sibling.
+                // The original handle, window and slider state remain valid.
+                if scans > 0 { duplicate = true }
+                return true
+            }, unique: {
+                scans += 1
+                return !duplicate
+            }, read: {
+                Slider(minimum: 0, maximum: 100, value: writes.last ?? observed.value)
+            }, write: { writes.append($0); return true })
+        #expect(scans == 2)
+        #expect(writes.isEmpty)
+        #expect(!result.verified && !result.retryable && !result.partialChange)
+        #expect(!result.message.contains("may have changed"))
+    }
+
     @Test func sliderWriteBoundaries() async {
         for scenario in ["duplicate", "refresh", "writeFailure", "lostTarget", "range", "timeout", "delayed"] {
             var writes = 0

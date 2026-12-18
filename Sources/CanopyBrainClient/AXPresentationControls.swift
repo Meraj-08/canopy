@@ -201,7 +201,9 @@ struct AXPresentationControls {
               !Task.isCancelled, stillCurrent(), unique() else { return .failure("Slider target unavailable") }
         // Let queued stop/refresh events run after the synchronous AX traversal.
         await Task.yield()
-        guard !Task.isCancelled, stillCurrent(), read() == slider, stillCurrent(), !Task.isCancelled
+        // A sibling can appear during the yield without changing the original handle or value.
+        guard !Task.isCancelled, stillCurrent(), unique(),
+              read() == slider, stillCurrent(), !Task.isCancelled
         else { return .failure("Slider changed before input") }
 
         // A failed AX call can also mean a timeout after delivery. No inverse

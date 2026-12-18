@@ -22,7 +22,7 @@ from .audio.stream import VoiceInput
 from .dispatch import DesktopDispatch
 from .commands import Command, CommandKind, CommandStreamGuard, CommandParseError, parse_command
 from .decider import DecisionEngine, DecisionKind
-from .goal_check import APP_NAMES, normalize_app
+from .goal_check import APP_NAMES, normalize_app, slider_request
 from .instant import match_instant_command
 from .live import LiveConfig, LiveSession
 from .protocol import (
@@ -391,6 +391,11 @@ class BrainSession:
 
         # 3. Try self-healing saved routine
         if routine := self.routines.get(scrubbed_text):
+            # Routines cannot express slider travel. A matching name is ambiguous.
+            if self.mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND) and slider_request(scrubbed_text):
+                task.status = "blocked"
+                task.summary = "Slider request matches a saved routine. Rephrase the request."
+                return {"task": task.to_dict(), "results": [], "route": "routine", "budget": self.budget.report()}
             resolution = self.routines.resolve(
                 routine,
                 elements=list(self.elements.values()),

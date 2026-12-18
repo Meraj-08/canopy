@@ -95,6 +95,7 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
     rejected = waits = turns = 0
     completed = set()
     activation = activation_targets(goal)
+    requested_slider = slider_request(goal)
     needs_document = requests_document(goal)
     new_editor = None
 
@@ -167,6 +168,9 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                     return finish("handoff", session.privacy.scrub_text(cmd.args.get("text", ""))[0][:240])
                 if cmd.kind not in ALLOWED:
                     return finish("blocked", "Unsupported planner action")
+                # Completion review is too late to prevent an unrelated desktop write.
+                if requested_slider and not cmd.is_read_only and cmd.kind != K.DRAG:
+                    return finish("blocked", "Only the requested slider may be changed")
                 if cmd.kind in (K.CLICK, K.AX_PRESS, K.DRAG, K.SELECT) and cmd.element_ref is None:
                     return finish("blocked", "Use an observed control")
                 if cmd.kind == K.OPEN and not destination:
@@ -227,7 +231,7 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                     continue
                 if cmd.kind == K.DRAG:
                     slider = session.elements[cmd.element_ref]
-                    if receipts or slider_request(goal) != (slider.label, int(cmd.args["value"])):
+                    if receipts or requested_slider != (slider.label, int(cmd.args["value"])):
                         return finish("blocked", "Specify a named slider position as a percentage of its range")
                 previous_refs = set(session.elements)
                 result = await session.process_command(cmd, provider_name=used, task=task)
