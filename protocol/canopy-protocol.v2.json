@@ -28,6 +28,7 @@
     "ax.verify",
     "live",
     "voice.out",
+    "voice.observe",
     "draw",
     "draw.visible",
     "routines",

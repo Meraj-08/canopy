@@ -14,6 +14,7 @@ public enum BrainServerEvent: Sendable, Equatable {
     case statusUpdate(String)
     case drawAnnotation(id: String, kind: String, x: Double, y: Double, width: Double, height: Double, label: String?)
     case clearOverlay
+    case voiceObservation(requestID: String)
     case execute(DesktopAction)
     case review(EditReview)
     case taskStarted(mode: BrainExecutionMode, target: String?)
@@ -57,6 +58,13 @@ public enum BrainServerEvent: Sendable, Equatable {
 
         case "overlay.clear", "draw.clear":
             return .clearOverlay
+
+        case "ax.query":
+            guard data["purpose"] as? String == "voice",
+                  let id = data["request_id"] as? String, id.utf8.count == 32,
+                  id.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
+            else { return .error("Invalid voice observation request") }
+            return .voiceObservation(requestID: id)
 
         case "confirm.request":
             guard let bytes = try? JSONSerialization.data(withJSONObject: data),
@@ -118,6 +126,7 @@ public actor BrainConnection {
     public private(set) var state: BrainConnectionState = .disconnected
     public private(set) var sessionID: String?
     private var receiveLoopTask: Task<Void, Never>?
+    private var voiceRefreshUnavailable = false
 
     public init(url: URL = URL(string: "ws://127.0.0.1:8765/v1/session")!, ownerToken: String? = nil) {
         self.url = url
@@ -133,7 +142,8 @@ public actor BrainConnection {
         targetApp: String? = nil,
         driveConsent: Bool = false,
         confirmations: Bool = true,
-        reportTaskStarts: Bool = false
+        reportTaskStarts: Bool = false,
+        refreshVoice: Bool = false
     ) async throws {
         state = .connecting
         let ws = session.webSocketTask(with: url)
@@ -151,7 +161,7 @@ public actor BrainConnection {
                 "ax.query", "ax.elements", "ax.verify", "live",
                 "draw", "routines", "permits.hmac", "undo.window",
                 "privacy.shield", "budget.guard"
-            ] + (reportTaskStarts ? ["task.started"] : [])
+            ] + (reportTaskStarts ? ["task.started"] : []) + (refreshVoice ? ["voice.observe"] : [])
         ]
         if let targetApp { payload["target_app"] = targetApp }
         if let ownerToken {
@@ -178,6 +188,7 @@ public actor BrainConnection {
                       Self.verifyServer(token: ownerToken, nonce: nonce, sessionID: id, proof: proof)
                 else { throw BrainProtocolError.invalidEnvelope("Brain authentication failed") }
             }
+            voiceRefreshUnavailable = refreshVoice && (data["capabilities"] as? [String])?.contains("voice.observe") != true
             self.sessionID = id
             state = .connected
         } catch {
@@ -247,6 +258,22 @@ public actor BrainConnection {
         try await sendEnvelope(type: "ax.elements", data: data)
     }
 
+    /// The server waits for the exact advertised frame before starting inference.
+    /// No frame sequence means this utterance uses fresh accessibility data alone.
+    public func replyToVoiceQuery(_ id: String, observation: DesktopObservation?,
+                                  frame: (seq: UInt32, jpeg: Data)? = nil) async throws {
+        var data: [String: Any] = ["request_id": id]
+        if let observation {
+            data["active_app"] = observation.bundleID
+            data["elements"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(observation.elements))
+            if let frame { data["frame_seq"] = frame.seq }
+        }
+        try await sendEnvelope(type: "ax.result", data: data)
+        if observation != nil, let frame, !Task.isCancelled {
+            try await sendScreenFrame(jpeg: frame.jpeg, seq: frame.seq)
+        }
+    }
+
     public func sendScreenFrame(jpeg: Data, seq: UInt32, timestamp: Double = Date().timeIntervalSince1970) async throws {
         guard let task else { throw BrainProtocolError.invalidEnvelope("Not connected") }
         let frame = BinaryMediaFrame(kind: .screenFrame, timestamp: timestamp, seq: seq, payload: jpeg)
@@ -279,6 +306,9 @@ public actor BrainConnection {
     }
 
     public func setLive(_ enabled: Bool, languageHint: String = "auto") async throws {
+        guard !enabled || !voiceRefreshUnavailable else {
+            throw BrainProtocolError.invalidEnvelope("Restart Canopy Brain to refresh the target before speech commands")
+        }
         try await sendEnvelope(type: enabled ? "live.start" : "live.stop",
                                data: enabled ? ["language_hint": languageHint] : [:])
     }

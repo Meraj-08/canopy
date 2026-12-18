@@ -20,6 +20,7 @@ class TestProtocolV2Conformance(unittest.TestCase):
         schema = json.loads(schema_path.read_text(encoding="utf-8"))
         self.assertEqual(schema["x-version"], 2)
         caps = set(schema["x-capabilities"])
+        self.assertIn("voice.observe", caps)
         for required in {"permits.hmac", "undo.window", "privacy.shield", "budget.guard", "ax.verify", "draw"}:
             self.assertIn(required, caps)
         events = set(schema["properties"]["type"]["enum"])

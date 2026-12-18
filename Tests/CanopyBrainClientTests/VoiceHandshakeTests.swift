@@ -4,6 +4,18 @@ import Testing
 
 @Suite("Voice handshake")
 struct VoiceHandshakeTests {
+    @Test func voiceObservationRequiresSessionPurposeAndFreshRequestID() {
+        let id = "0123456789abcdef0123456789abcdef"
+        let query = #"{"type":"ax.query","session":"s","data":{"purpose":"voice","request_id":"\#(id)"}}"#
+        #expect(BrainServerEvent.parse(jsonString: query, expectedSession: "s") == .voiceObservation(requestID: id))
+        #expect(BrainServerEvent.parse(jsonString: query, expectedSession: "old") == nil)
+        for invalid in [query.replacingOccurrences(of: "voice", with: "other"),
+                        query.replacingOccurrences(of: id, with: "a"),
+                        query.replacingOccurrences(of: id, with: String(repeating: "g", count: 32))] {
+            #expect(BrainServerEvent.parse(jsonString: invalid) == .error("Invalid voice observation request"))
+        }
+    }
+
     @Test func taskStartsCarryTheCurrentModeAndBackgroundScope() {
         let started = #"{"type":"task.started","data":{"mode":"background","target_app":"com.apple.TextEdit"}}"#
         #expect(BrainServerEvent.parse(jsonString: started) == .taskStarted(mode: .background, target: "com.apple.TextEdit"))

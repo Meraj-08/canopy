@@ -423,6 +423,28 @@ class BrainSession:
 class CanopyBrainServer:
     """Async WebSocket server serving Protocol v2 at ws://127.0.0.1:8765/v1/session."""
 
+    VOICE_OBSERVATION_TIMEOUT = 5.0
+
+    @staticmethod
+    def _valid_voice_controls(controls: Any) -> bool:
+        if not isinstance(controls, list) or len(controls) > 160:
+            return False
+        seen = set()
+        for el in controls:
+            if not isinstance(el, dict):
+                return False
+            ref = el.get("ref")
+            if type(ref) is not int or ref < 1 or ref in seen:
+                return False
+            seen.add(ref)
+            frame = el.get("frame", [0, 0, 0, 0])
+            if (not isinstance(frame, list) or len(frame) != 4
+                    or any(type(n) not in (int, float) or not -1e7 < n < 1e7 for n in frame)
+                    or any(type(el.get(k, False)) is not bool for k in ("secure", "enabled", "focused"))
+                    or any(not isinstance(el.get(k), str) for k in ("role", "label"))):
+                return False
+        return True
+
     def __init__(
         self,
         *,
@@ -465,6 +487,8 @@ class CanopyBrainServer:
         requested = data.get("capabilities")
         if isinstance(requested, list) and "task.started" in requested:
             reply["capabilities"].append("task.started")
+            if self.owner_token and "voice.observe" in requested:
+                reply["capabilities"].append("voice.observe")
         if self.owner_token:
             key = self.owner_token.encode()
             session.permits = PermitIssuer(secret=key)
@@ -480,6 +504,10 @@ class CanopyBrainServer:
         worker: asyncio.Task | None = None
         voice: VoiceInput | None = None
         task_events = False
+        refresh_voice = False
+        voice_query: str | None = None
+        voice_ready: asyncio.Future[bool] | None = None
+        voice_frame: int | None = None
         last_observed_command = None
         accept_screen = False
 
@@ -510,14 +538,36 @@ class CanopyBrainServer:
             await emit("task.updated", outcome)
             await emit("budget.update", session.budget.report())
 
-        async def start(text: str) -> None:
+        async def run_speech(text: str) -> None:
+            # Reserve the worker during capture without blocking the socket reader.
+            # Replacing speech, stopping or disconnecting cancels this same worker.
+            nonlocal voice_query, voice_ready, voice_frame, accept_screen
+            voice_query = uuid.uuid4().hex
+            voice_ready = asyncio.get_running_loop().create_future()
+            accept_screen = False
+            try:
+                async with asyncio.timeout(self.VOICE_OBSERVATION_TIMEOUT):
+                    await emit("ax.query", {"purpose": "voice", "request_id": voice_query})
+                    valid = await voice_ready
+            except TimeoutError:
+                valid = False
+            finally:
+                voice_query = voice_ready = voice_frame = None
+                accept_screen = False
+            if not valid:
+                await emit("task.updated", {"task": {"status": "stale", "summary":
+                    "No fresh voice target. Check the intended app and repeat the request."}})
+            elif voice and not session.stopped:
+                await run(text)
+
+        async def start(text: str, *, speech: bool = False) -> None:
             nonlocal worker
             if worker and not worker.done():
                 await emit("error", {"code": "busy", "message": "A task is already running"})
             elif session.stopped or not text.strip():
                 await emit("error", {"code": "inactive", "message": "Empty command or stopped session"})
             else:
-                worker = asyncio.create_task(run(text))
+                worker = asyncio.create_task(run_speech(text) if speech and refresh_voice else run(text))
 
         async def cancel() -> None:
             if worker:
@@ -538,8 +588,8 @@ class CanopyBrainServer:
         async def end_voice() -> None:
             nonlocal voice
             if voice:
-                await voice.stop()
-                voice = None
+                active, voice = voice, None
+                await active.stop()
             session.latest_frame_jpeg = None
             session.latest_frame_seq = 0
 
@@ -554,6 +604,10 @@ class CanopyBrainServer:
                             continue
                         if frame.kind == MediaKind.AUDIO_IN:
                             voice.feed(frame.seq, frame.payload)
+                        elif frame.kind == MediaKind.SCREEN_FRAME and voice_ready is not None:
+                            if not voice_ready.done() and frame.seq == voice_frame:
+                                result = session.ingest_binary_frame(message)
+                                voice_ready.set_result(result["kind"] == "screen_frame")
                         elif frame.kind == MediaKind.SCREEN_FRAME and accept_screen:
                             session.ingest_binary_frame(message)
                     continue
@@ -570,6 +624,7 @@ class CanopyBrainServer:
                         return
                     self.sessions[session.session_id] = session
                     task_events = "task.started" in reply["capabilities"]
+                    refresh_voice = "voice.observe" in reply["capabilities"]
                     await emit("session.created", reply)
                     continue
                 if (session is None or env.session not in (None, session.session_id)
@@ -589,13 +644,30 @@ class CanopyBrainServer:
                         env.data["verified"] = False
                     if not session.desktop or not session.desktop.receive(env):
                         await emit("error", {"code": "unexpected_result", "message": "No matching action"})
-                elif env.type == "ax.elements":
+                elif env.type in ("ax.elements", "ax.result"):
                     # Typed requests and speech share a socket. A second request
                     # must not retarget a running task before it gets a busy reply.
                     accept_screen = False
                     busy = worker is not None and not worker.done()
                     cmd_id = env.data.get("cmd_id")
-                    if task_events and (busy or cmd_id is not None):
+                    observed = env.data.get("active_app")
+                    speech = env.type == "ax.result"
+                    if speech:
+                        if (voice_ready is None or voice_ready.done() or voice_frame is not None
+                                or env.data.get("request_id") != voice_query or cmd_id is not None):
+                            await emit("error", {"code": "unexpected_observation",
+                                                 "message": "No matching voice request"})
+                            continue
+                        seq = env.data.get("frame_seq")
+                        if (not isinstance(observed, str) or not observed.strip() or observed == "*"
+                                or not self._valid_voice_controls(env.data.get("elements"))
+                                or (session.target_app and observed != session.target_app)
+                                or (session.mode == ExecutionMode.BACKGROUND and observed != session.active_app)
+                                or (seq is not None and (type(seq) is not int or not 0 <= seq <= 0xFFFFFFFF))):
+                            voice_ready.set_result(False)
+                            continue
+                        voice_frame = seq
+                    elif task_events and (busy or cmd_id is not None):
                         pending = session.desktop.pending if session.desktop else None
                         if (not busy or not pending or pending[1].done() or env.session != session.session_id
                                 or cmd_id != pending[0] or cmd_id == last_observed_command):
@@ -603,7 +675,6 @@ class CanopyBrainServer:
                                                  "message": "No matching desktop action"})
                             continue
                         last_observed_command = cmd_id
-                    observed = env.data.get("active_app")
                     if busy and session.mode == ExecutionMode.BACKGROUND and observed != session.active_app:
                         # An app switch cannot be an intended result in Background.
                         # Clear the old snapshot before accepting any more speech.
@@ -620,7 +691,12 @@ class CanopyBrainServer:
                             value_preview=None if e.get("secure") else e.get("value"),
                         ) for e in env.data.get("elements", [])
                     ])
-                    accept_screen = True
+                    if speech:
+                        # Never attach a late JPEG to an AX-only utterance.
+                        if voice_frame is None:
+                            voice_ready.set_result(True)
+                    else:
+                        accept_screen = True
                 elif env.type == "memory.set":
                     session.memory_text = str(env.data.get("text", ""))[:2000]
                 elif env.type == "input.text.append":
@@ -629,7 +705,8 @@ class CanopyBrainServer:
                     if not self.owner_token or session.stopped or voice:
                         await emit("error", {"code": "inactive", "message": "Requires an idle authenticated session"})
                         continue
-                    voice = VoiceInput(session.live, on_command=start, on_interrupt=interrupt, on_error=voice_error)
+                    voice = VoiceInput(session.live, on_command=lambda text: start(text, speech=True),
+                                       on_interrupt=interrupt, on_error=voice_error)
                     session.live.config.live_provider = voice.provider
                     state = session.live.start()
                     if not voice.start(str(env.data.get("language_hint", "auto"))):

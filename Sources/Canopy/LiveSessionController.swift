@@ -166,7 +166,7 @@ final class LiveSessionController: ObservableObject {
     // MARK: - Private
 
     private func observeTarget(on conn: BrainConnection, refresh: Bool = false,
-                               after actionID: String? = nil) async throws {
+                               after actionID: String? = nil, voiceQuery: String? = nil) async throws {
         guard let executor else { return }
         observationGeneration &+= 1
         let observationID = observationGeneration
@@ -176,6 +176,10 @@ final class LiveSessionController: ObservableObject {
             throw BrainProtocolError.invalidEnvelope("Background target unavailable")
         }
         guard let observation = executor.observe(bundleID: target) else {
+            if let voiceQuery {
+                try await conn.replyToVoiceQuery(voiceQuery, observation: nil)
+                return
+            }
             observedBundle = nil
             try await conn.sendAXElements([], after: actionID)
             if actionID == nil && (activeMode == .drive || activeMode == .background) {
@@ -184,17 +188,27 @@ final class LiveSessionController: ObservableObject {
             return
         }
         observedBundle = observation.bundleID
-        try await conn.sendAXElements(observation.elements, activeApp: observation.bundleID, after: actionID)
+        if voiceQuery == nil {
+            try await conn.sendAXElements(observation.elements, activeApp: observation.bundleID, after: actionID)
+        }
         // Recheck both the AX target and the user's sharing consent after
         // ScreenCaptureKit yields. Missing/unsafe captures leave this turn AX-only.
         guard connection === conn, isLiveStreaming, liveEnabled,
-              mediaID == mediaGeneration, observationID == observationGeneration,
-              let scope = executor.captureScope(),
-              let frame = try? await capturer.captureOnce(scope: scope),
-              connection === conn, isLiveStreaming, liveEnabled, !Task.isCancelled,
-              mediaID == mediaGeneration, observationID == observationGeneration,
-              executor.captureScope() == scope else { return }
-        try await conn.sendScreenFrame(jpeg: frame.jpeg, seq: frame.seq)
+              mediaID == mediaGeneration, observationID == observationGeneration else { return }
+        let scope = executor.captureScope()
+        var frame: (seq: UInt32, jpeg: Data)?
+        if let scope { frame = try? await capturer.captureOnce(scope: scope) }
+        guard connection === conn, isLiveStreaming, liveEnabled, !Task.isCancelled,
+              mediaID == mediaGeneration, observationID == observationGeneration else { return }
+        let sameWindow = scope == nil || executor.captureScope() == scope
+        if let voiceQuery {
+            let sameTarget = sameWindow && (activeMode == .background ||
+                NSWorkspace.shared.frontmostApplication?.bundleIdentifier == observation.bundleID)
+            try await conn.replyToVoiceQuery(voiceQuery, observation: sameTarget ? observation : nil,
+                                             frame: sameTarget ? frame : nil)
+        } else if sameWindow, let frame {
+            try await conn.sendScreenFrame(jpeg: frame.jpeg, seq: frame.seq)
+        }
     }
 
     private func ensureConnected(mode: BrainExecutionMode) async throws {
@@ -238,7 +252,7 @@ final class LiveSessionController: ObservableObject {
         }
         let conn = BrainConnection(ownerToken: ownerToken)
         try await conn.connect(mode: mode, driveConsent: driveConsent, confirmations: confirmations,
-                               reportTaskStarts: true)
+                               reportTaskStarts: true, refreshVoice: true)
         guard !Task.isCancelled else {
             await conn.stopAndDisconnect()
             throw CancellationError()
@@ -333,6 +347,20 @@ final class LiveSessionController: ObservableObject {
         case .clearOverlay:
             annotationStore.clearAll()
             overlayController.update(annotations: [], companion: companion)
+
+        case .voiceObservation(let requestID):
+            guard let conn = connection, liveEnabled, isLiveStreaming, !taskStarted else { return }
+            do {
+                guard !isRunning else {
+                    try await conn.replyToVoiceQuery(requestID, observation: nil)
+                    return
+                }
+                isRunning = true
+                statusLine = "Checking voice target…"
+                try await observeTarget(on: conn, refresh: activeMode == .background, voiceQuery: requestID)
+            } catch {
+                if connection === conn { emergencyStop(reason: "Could not refresh the voice target") }
+            }
 
         case .review(let review):
             guard taskStarted else { emergencyStop(reason: "Unexpected review request"); return }
