@@ -69,6 +69,26 @@ struct DocumentSessionTests {
         #expect(session.filename == nil)
     }
 
+    @Test func editorReadbackUsesExactBytesAndNeverRecoversFromMismatch() async throws {
+        let root = try temporarySupport()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = DocumentSession(support: root)
+        let text = "नमस्ते 👋\nCafe\u{301} "
+        let bytes = Data(text.utf8)
+        try session.prepare(text: text)
+
+        #expect(try session.acceptReadback(.unavailable) == false)
+        #expect(try session.acceptReadback(DraftEditorReadback.compare(text, expected: bytes)))
+        #expect(DraftEditorReadback.compare("नमस्ते 👋\nCafé ", expected: bytes) == .mismatch)
+        #expect(DraftEditorReadback.compare(text + "\n", expected: bytes) == .mismatch)
+        #expect(throws: DraftError.editorContentChanged) {
+            try session.acceptReadback(DraftEditorReadback.compare("different buffer", expected: bytes))
+        }
+        #expect(throws: DraftError.editorContentChanged) { try session.acceptReadback(.matches) }
+        await #expect(throws: DraftError.editorContentChanged) { try await session.verifiedText() }
+        #expect(!session.evidence.contains("different buffer"))
+    }
+
     @Test(.enabled(if: ProcessInfo.processInfo.environment["CANOPY_DOCUMENT_TEST"] == "1"))
     func realTextEdit() async throws {
         let session = DocumentSession()
