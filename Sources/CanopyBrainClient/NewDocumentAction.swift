@@ -38,7 +38,7 @@ enum NewDocumentPolicy {
 
     static func unsaved(result: AXError, path: String?) -> Bool {
         // AX read failures must never be interpreted as missing file paths.
-        result == .noValue || (result == .success && path == "")
+        EditorTarget.document(status: result, path: path) == ""
     }
 
     static func blankEditor(role: String, enabled: Bool?, sensitive: Bool, writable: Bool,
@@ -54,7 +54,7 @@ enum NewDocumentPolicy {
 @MainActor
 enum NewDocumentAction {
     static func create(target: NSRunningApplication, observedWindow: AXUIElement?,
-                       verified: (AXUIElement, AXUIElement) -> Void) async -> DesktopResult {
+                       requireOpenPanel: Bool, verified: (AXUIElement, AXUIElement) -> Void) async -> DesktopResult {
         let pid = target.processIdentifier
         func active() -> Bool {
             !Task.isCancelled && pid > 0 && !target.isTerminated && target.isActive &&
@@ -90,6 +90,13 @@ enum NewDocumentAction {
         } else {
             command = newMenuItem(root)
             replacingPanel = false
+        }
+        if requireOpenPanel {
+            guard replacingPanel, let panel = observedWindow,
+                  panel.goalDocument(bundle: "com.apple.TextEdit") == .openPanel,
+                  let command, newDocumentButton(panel) == command else {
+                return .failure("TextEdit Open panel changed before creation")
+            }
         }
         guard let command, belongs(command, to: pid), !command.sensitive,
               command.bool(kAXEnabledAttribute) == true,
@@ -150,6 +157,11 @@ enum NewDocumentAction {
         return item
     }
 
+    static func isOpenPanel(_ window: AXUIElement) -> Bool {
+        window.string(kAXRoleAttribute) == kAXWindowRole &&
+            window.string(kAXSubroleAttribute) == kAXDialogSubrole && newDocumentButton(window) != nil
+    }
+
     private static func newDocumentButton(_ panel: AXUIElement) -> AXUIElement? {
         guard panel.element(kAXDefaultButtonAttribute)?.string(kAXTitleAttribute) == "Open",
               panel.element(kAXCancelButtonAttribute)?.string(kAXTitleAttribute) == "Cancel",
@@ -166,7 +178,8 @@ enum NewDocumentAction {
               field.element(kAXWindowAttribute) == win, field.editable else { return false }
         var path: CFTypeRef?
         let status = AXUIElementCopyAttributeValue(win, kAXDocumentAttribute as CFString, &path)
-        guard NewDocumentPolicy.unsaved(result: status, path: path as? String) else { return false }
+        guard path == nil || path is String,
+              NewDocumentPolicy.unsaved(result: status, path: path as? String) else { return false }
         var writable = DarwinBoolean(false)
         guard AXUIElementIsAttributeSettable(field, kAXSelectedTextAttribute as CFString, &writable) == .success
         else { return false }

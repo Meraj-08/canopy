@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 from .commands import Command, CommandKind
 from .protocol import AXElement, Envelope
-from .goal_check import SEARCH_LABELS, unique_search
+from .goal_check import search_alias, unique_search
 from .recovery import challenge_visible
 from .safety import CONFIRM_ELEMENT_LABELS
 
@@ -69,7 +69,7 @@ def matches_snapshot(reply: dict, editor: AXElement) -> bool:
                                    raw["enabled"], raw["focused"], raw["secure"])
     if challenge_visible(refreshed) or sum(el.focused for el in refreshed.values()) > 1:
         return False
-    if editor.label.strip().casefold() in SEARCH_LABELS and not unique_search(refreshed, editor.ref):
+    if search_alias(editor.label) and not unique_search(refreshed, editor.ref):
         return False
     snapshot = refreshed.get(editor.ref)
     return snapshot == AXElement(editor.ref, editor.role, editor.label, editor.frame,

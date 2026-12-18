@@ -1,5 +1,4 @@
 import AppKit
-import CryptoKit
 import ApplicationServices
 
 public struct DesktopObservation: Sendable {
@@ -46,7 +45,7 @@ public final class DesktopActionExecutor {
         let handle: AXUIElement
         let id: String
         let placement: String?
-        let document: SHA256.Digest?
+        let document: GoalDocument
     }
     private var goalWindows: [String: GoalWindow] = [:]
 
@@ -81,7 +80,7 @@ public final class DesktopActionExecutor {
 
     private func bindFocusedEditor() {
         guard let focused, focused.editable else { implicitEditor = ImplicitEditor(); return }
-        implicitEditor.bind(focused, selection: focused.selectedRange)
+        implicitEditor.bind(focused, selection: focused.selectedRange, value: focused.read(kAXValueAttribute) as? String)
     }
 
     public func beginGoal() {
@@ -112,7 +111,7 @@ public final class DesktopActionExecutor {
         guard prior == nil || (prior?.window == window && prior?.field == field && prior?.app == app)
         else { return .failure("Editor changed during task") }
         if requiresFocus || implicitEditor.field == field {
-            implicitEditor.bind(field, selection: selection ?? field.selectedRange)
+            implicitEditor.bind(field, selection: selection ?? field.selectedRange, value: value)
         }
         goalEditors[bundle] = GoalEditor(app: app, window: window, field: field,
             token: prior?.token ?? UUID().uuidString,
@@ -128,7 +127,7 @@ public final class DesktopActionExecutor {
                                              placement: placement ?? old.placement, document: old.document)
         } else {
             goalWindows[bundle] = GoalWindow(app: app, handle: handle, id: UUID().uuidString,
-                placement: placement, document: handle.documentIdentity.map { SHA256.hash(data: Data($0.utf8)) })
+                placement: placement, document: handle.goalDocument(bundle: bundle))
         }
     }
 
@@ -185,7 +184,9 @@ public final class DesktopActionExecutor {
         completeObservation = false
         defer {
             if trackingGoal, implicitEditor.field != nil {
-                implicitEditor.observe(focused, selection: focused == implicitEditor.field ? focused?.selectedRange : nil)
+                let sameEditor = focused == implicitEditor.field && focused?.editable == true
+                implicitEditor.observe(focused, selection: sameEditor ? focused?.selectedRange : nil,
+                                       value: sameEditor ? focused?.read(kAXValueAttribute) as? String : nil)
             }
         }
         let previousHandles = handles
@@ -307,7 +308,7 @@ public final class DesktopActionExecutor {
             return kind == "new_document" && current == nil
         }
         return GoalTarget.acceptsWindow(kind: kind, sameProcess: prior.app == target, sameWindow: prior.handle == current,
-                                        expected: prior.document, current: prior.handle.documentIdentity)
+                                        expected: prior.document, current: prior.handle.goalDocument(bundle: bundle))
     }
 
     public func beginReview(_ request: EditReview, mode: BrainExecutionMode) -> Bool {
@@ -323,8 +324,11 @@ public final class DesktopActionExecutor {
               let document = window.documentIdentity,
               goalEditors[request.targetApp].map({ $0.field == field }) ?? true,
               let value = field.read(kAXValueAttribute) as? String else { return false }
+        let selection = field.selectedRange
+        if trackingGoal, field == implicitEditor.field,
+           !implicitEditor.matches(field, selection: selection, value: value) { return false }
         let lease = EditLease(review: request, pid: app.processIdentifier, window: window,
-                              field: field, selection: field.selectedRange,
+                              field: field, selection: selection,
                               state: EditorEffect(value, document: document),
                               expires: .now + .seconds(30))
         guard leaseMatches(lease) else { return false }
@@ -353,7 +357,7 @@ public final class DesktopActionExecutor {
               lease.expires > .now else { return false }
         if request.command.kind == "type" || request.command.args.expect == "current_editor" {
             return (request.command.kind != "type" || lease.selection != nil)
-                && (!trackingGoal || implicitEditor.matches(el, selection: lease.selection)) && focused == el
+                && (!trackingGoal || implicitEditor.matches(el, selection: lease.selection, value: value)) && focused == el
                 && AXUIElementCreateApplication(lease.pid).element(kAXFocusedUIElementAttribute) == el
         }
         return true
@@ -399,8 +403,9 @@ public final class DesktopActionExecutor {
                   leaseMatches(lease) else { return .failure("Edit approval expired or target changed") }
         }
         if trackingGoal && ["type", "press"].contains(action.kind) {
-            guard let selection = focused?.selectedRange,
-                  implicitEditor.matches(focused, selection: selection) else {
+            guard let focused, focused.editable, let selection = focused.selectedRange,
+                  implicitEditor.matches(focused, selection: selection, value: focused.read(kAXValueAttribute) as? String)
+            else {
                 return .failure("Originally focused editor changed")
             }
         }
@@ -430,7 +435,8 @@ public final class DesktopActionExecutor {
                 return .failure("New documents require foreground TextEdit in Drive")
             }
             createdDocument = nil
-            let result = await NewDocumentAction.create(target: target, observedWindow: window) { win, field in
+            let result = await NewDocumentAction.create(target: target, observedWindow: window,
+                requireOpenPanel: goalWindows[bundle]?.document == .openPanel) { win, field in
                 self.createdDocument = (win, field)
             }
             guard result.verified, let createdDocument else { return result }
@@ -503,7 +509,7 @@ public final class DesktopActionExecutor {
                 return .failure("A selection shortcut requires a focused editor")
             }
             return await controls.shortcut(keys, field: field, root: root,
-                                           expectedSelection: implicitEditor.selection) { result, value, selection in
+                                           expectedEditor: trackingGoal ? implicitEditor : nil) { result, value, selection in
                 recordEditor(result, field: field, value: value, selection: selection)
             }
         case "menu":
@@ -589,8 +595,10 @@ public final class DesktopActionExecutor {
             else { return .failure("A focused, readable, non-secure editor is required") }
             let effect = EditorEffect.operation(length: value.utf16.count, selection: selection)
             guard EditorEffect.allows(action.args.expect, operation: effect),
-                  !trackingGoal || implicitEditor.matches(field, selection: selection),
+                  !trackingGoal || implicitEditor.matches(field, selection: selection, value: value),
                   lease == nil || lease?.selection == selection, readyToWrite(field),
+                  field == root.element(kAXFocusedUIElementAttribute), sameGoalWindow(target, window),
+                  (field.read(kAXValueAttribute) as? String)?.utf8.elementsEqual(value.utf8) == true,
                   field.selectedRange == selection, !Task.isCancelled,
                   field.set(kAXSelectedTextAttribute, text as CFString) else {
                 return .failure("The editor rejected insertion")
@@ -665,23 +673,29 @@ public final class DesktopActionExecutor {
 
 extension AXUIElement {
     fileprivate func editorLabel(role: String, scan: inout SearchScan) -> String? {
-        let title = labelPart(kAXTitleAttribute, scan: &scan)
-        let description = labelPart(kAXDescriptionAttribute, scan: &scan)
+        let (title, description) = scan.parts(title: stringResult(kAXTitleAttribute),
+                                              description: stringResult(kAXDescriptionAttribute))
         guard !AXTreeCrawler.isSecureField(role: role, subrole: string(kAXSubroleAttribute),
                                            title: title, descriptionText: description) else { return nil }
         return title.isEmpty ? description : title
     }
 
-    private func labelPart(_ attribute: String, scan: inout SearchScan) -> String {
+    private func stringResult(_ attribute: String) -> (AXError, String?) {
         var raw: CFTypeRef?
         let status = AXUIElementCopyAttributeValue(self, attribute as CFString, &raw)
-        return scan.labelPart(status: status, value: raw as? String)
+        if raw != nil && !(raw is String) { return (.failure, nil) }
+        return (status, raw as? String)
+    }
+
+    @MainActor func goalDocument(bundle: String) -> GoalDocument {
+        let (status, path) = stringResult(kAXDocumentAttribute)
+        return GoalDocument(status: status, path: path,
+                            openPanel: bundle == "com.apple.TextEdit" && NewDocumentAction.isOpenPanel(self))
     }
 
     var documentIdentity: String? {
-        var raw: CFTypeRef?
-        let status = AXUIElementCopyAttributeValue(self, kAXDocumentAttribute as CFString, &raw)
-        return EditorTarget.document(status: status, path: raw as? String)
+        let (status, path) = stringResult(kAXDocumentAttribute)
+        return EditorTarget.document(status: status, path: path)
     }
 
     func read(_ key: String) -> CFTypeRef? {

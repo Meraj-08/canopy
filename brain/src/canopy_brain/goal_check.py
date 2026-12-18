@@ -31,9 +31,14 @@ _EDITORS = {"AXTextField", "AXTextArea", "AXComboBox"}
 _SLIDERS = {"zoom", "magnification", "text size", "font size", "icon size", "thumbnail size"}
 
 
+def search_alias(label: str) -> bool:
+    """Keep alias detection identical in planner summaries, dispatch and approval."""
+    return label.strip().casefold() in SEARCH_LABELS
+
+
 def unique_search(controls: dict[int, AXElement], ref: int) -> bool:
     return [e.ref for e in controls.values() if e.enabled and not e.secure and e.role in _EDITORS
-            and e.label.strip().casefold() in SEARCH_LABELS] == [ref]
+            and search_alias(e.label)] == [ref]
 
 
 def _control(cmd: Command, controls: dict[int, AXElement]) -> str | None:
@@ -47,7 +52,7 @@ def _control(cmd: Command, controls: dict[int, AXElement]) -> str | None:
         if el in candidates and label in _SLIDERS and sum(e.label.casefold() == label for e in candidates) == 1:
             return label
     elif el.role in _EDITORS:
-        if el.label.strip().casefold() in SEARCH_LABELS:
+        if search_alias(el.label):
             return "search" if unique_search(controls, el.ref) else None
         return "editor"
     return None

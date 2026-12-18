@@ -51,22 +51,22 @@ struct EditorEffectTests {
         for kind in ["move_window", "minimize", "maximize", "scoped_window", "scroll", "drag",
                      "ax_press", "select", "menu", "click"] {
             var reads = 0
-            func unavailable() -> String? { reads += 1; return nil }
+            func unavailable() -> GoalDocument { reads += 1; return .unknown }
             let allowed = GoalTarget.acceptsWindow(kind: kind, sameProcess: true, sameWindow: true,
-                                                   expected: nil, current: unavailable())
+                                                   expected: .unknown, current: unavailable())
             #expect(allowed && reads == 0)
             #expect(!GoalTarget.acceptsWindow(kind: kind, sameProcess: false, sameWindow: true,
-                                              expected: nil, current: nil))
+                                              expected: .unknown, current: .unknown))
             #expect(!GoalTarget.acceptsWindow(kind: kind, sameProcess: true, sameWindow: false,
-                                              expected: nil, current: nil))
+                                              expected: .unknown, current: .unknown))
         }
         let digest = SHA256.hash(data: Data("A".utf8))
         for kind in ["editor", "type", "press", "ax_set", "focus", "new_document"] {
             #expect(GoalTarget.acceptsWindow(kind: kind, sameProcess: true, sameWindow: true,
-                                            expected: digest, current: "A"))
+                                            expected: .known(digest), current: .known(digest)))
             for document: String? in [nil, "", "B"] {
                 #expect(!GoalTarget.acceptsWindow(kind: kind, sameProcess: true, sameWindow: true,
-                                                  expected: digest, current: document))
+                                                  expected: .known(digest), current: GoalDocument(status: .success, path: document, openPanel: false)))
             }
         }
     }
@@ -114,19 +114,108 @@ struct EditorEffectTests {
         var target = ImplicitEditor<Int>()
         let initial = NSRange(location: 1, length: 2)
         let changed = NSRange(location: 2, length: 2)
-        target.bind(1, selection: initial)
-        #expect(target.matches(1, selection: initial))
-        #expect(!target.matches(1, selection: changed))
-        #expect(!target.matches(1, selection: nil))
-        target.observe(1, selection: changed)
-        target.observe(1, selection: initial)
-        #expect(!target.matches(1, selection: initial))
-        target.bind(1, selection: initial)
-        target.observe(2, selection: initial)
-        target.observe(1, selection: initial)
-        #expect(!target.matches(1, selection: initial))
-        target.bind(2, selection: changed)
-        #expect(target.matches(2, selection: changed))
+        target.bind(1, selection: initial, value: "draft")
+        #expect(target.matches(1, selection: initial, value: "draft"))
+        #expect(!target.matches(1, selection: changed, value: "draft"))
+        #expect(!target.matches(1, selection: nil, value: "draft"))
+        target.observe(1, selection: changed, value: "draft")
+        target.observe(1, selection: initial, value: "draft")
+        #expect(!target.matches(1, selection: initial, value: "draft"))
+        target.bind(1, selection: initial, value: "draft")
+        target.observe(2, selection: initial, value: "draft")
+        target.observe(1, selection: initial, value: "draft")
+        #expect(!target.matches(1, selection: initial, value: "draft"))
+        target.bind(2, selection: changed, value: "draft")
+        #expect(target.matches(2, selection: changed, value: "draft"))
+    }
+
+    @Test func sameRangeChangedTextCannotAuthorizeReviewOrDictation() {
+        let range = NSRange(location: 2, length: 4)
+        var target = ImplicitEditor<Int>()
+        target.bind(1, selection: range, value: "A blue car")
+        #expect(target.matches(1, selection: range, value: "A blue car"))
+        #expect(!target.matches(1, selection: range, value: "A grey car"))
+        #expect(!target.matches(1, selection: range, value: nil))
+        target.observe(1, selection: range, value: "A grey car")
+        #expect(!target.matches(1, selection: range, value: "A blue car"))
+        target.bind(1, selection: range, value: "A grey car")
+        #expect(target.matches(1, selection: range, value: "A grey car"))
+        target.bind(1, selection: range, value: nil)
+        #expect(!target.matches(1, selection: range, value: nil))
+    }
+
+    @Test func exactContentIsRequiredEvenAtACollapsedCaret() {
+        var target = ImplicitEditor<Int>()
+        let caret = NSRange(location: 0, length: 0)
+        target.bind(1, selection: caret, value: "é")
+        #expect(!target.matches(1, selection: caret, value: "e\u{301}"))
+        target.observe(1, selection: caret, value: nil)
+        #expect(!target.matches(1, selection: caret, value: "é"))
+        target.bind(1, selection: caret, value: "")
+        #expect(target.matches(1, selection: caret, value: ""))
+    }
+
+    @Test func searchAliasesMatchPythonAndCountDuplicates() {
+        let first = AXElementSnapshot(ref: 1, role: "AXTextField", label: "Search", frame: [])
+        for label in ["ſearch", "SEARCH ﬁeld", "\u{1c}Search Box\u{a0}", " ſearch ﬁeld "] {
+            let other = AXElementSnapshot(ref: 2, role: "AXComboBox", label: label, frame: [])
+            #expect(EditorTarget.uniqueSearch(ref: 2, elements: [other], complete: true))
+            #expect(!EditorTarget.uniqueSearch(ref: 1, elements: [first, other], complete: true))
+        }
+        for label in ["Ｓearch", "Search  box", "Search Results", "Search\u{200b}"] {
+            #expect(!EditorTarget.search(label))
+        }
+    }
+
+    @Test func optionalSearchMetadataRequiresAUsableAlternative() {
+        for missingTitle in [true, false] {
+            var scan = SearchScan()
+            let missing: (AXError, String?) = (.attributeUnsupported, nil)
+            let known: (AXError, String?) = (.success, "Search")
+            let pair = scan.parts(title: missingTitle ? missing : known, description: missingTitle ? known : missing)
+            #expect(pair.0 + pair.1 == "Search")
+            #expect(scan.complete)
+            for status: AXError in [.cannotComplete, .invalidUIElement, .failure, .success] {
+                var failed = SearchScan()
+                _ = failed.parts(title: known, description: (status, nil))
+                #expect(!failed.complete)
+            }
+        }
+    }
+
+    @Test func unsupportedMetadataCannotConcealUnknownEvidence() {
+        for alternative: (AXError, String?) in [(.noValue, nil), (.attributeUnsupported, nil),
+                                               (.success, " "), (.success, nil), (.cannotComplete, nil)] {
+            var scan = SearchScan()
+            _ = scan.parts(title: (.attributeUnsupported, nil), description: alternative)
+            #expect(!scan.complete)
+        }
+        var inconsistent = SearchScan()
+        _ = inconsistent.parts(title: (.attributeUnsupported, "other"), description: (.success, "Search"))
+        #expect(!inconsistent.complete)
+    }
+
+    @Test func onlyVerifiedOpenPanelMayLackDocumentSupport() {
+        let panel = GoalDocument(status: .attributeUnsupported, path: nil, openPanel: true)
+        #expect(GoalTarget.acceptsWindow(kind: "new_document", sameProcess: true, sameWindow: true,
+                                         expected: panel, current: panel))
+        #expect(!GoalTarget.acceptsWindow(kind: "new_document", sameProcess: false, sameWindow: true,
+                                          expected: panel, current: panel))
+        #expect(!GoalTarget.acceptsWindow(kind: "new_document", sameProcess: true, sameWindow: false,
+                                          expected: panel, current: panel))
+        #expect(!NewDocumentPolicy.unsaved(result: .attributeUnsupported, path: nil))
+        #expect(!NewDocumentPolicy.unsaved(result: .noValue, path: "file:///other"))
+        for kind in ["type", "ax_set", "editor", "press"] {
+            #expect(!GoalTarget.acceptsWindow(kind: kind, sameProcess: true, sameWindow: true,
+                                              expected: panel, current: panel))
+        }
+        for unknown in [GoalDocument(status: .cannotComplete, path: nil, openPanel: true),
+                        GoalDocument(status: .attributeUnsupported, path: nil, openPanel: false)] {
+            #expect(!GoalTarget.acceptsWindow(kind: "new_document", sameProcess: true, sameWindow: true,
+                                              expected: unknown, current: unknown))
+            #expect(!GoalTarget.acceptsWindow(kind: "new_document", sameProcess: true, sameWindow: true,
+                                              expected: panel, current: unknown))
+        }
     }
 
     @Test func signedIntentRestrictsWrite() {

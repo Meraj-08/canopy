@@ -1,7 +1,10 @@
 """In-memory desktop, deterministic planner and local approval replies only."""
+import json
 import unittest
 from unittest.mock import AsyncMock, patch
 
+from canopy_brain.goal_check import unique_search
+from canopy_brain.recovery import describe
 from canopy_brain.protocol import AXElement, Envelope, ExecutionMode
 from canopy_brain.routines import Routine, RoutineStep
 from canopy_brain.server import BrainSession
@@ -93,6 +96,29 @@ class ContinuityTests(unittest.IsolatedAsyncioTestCase):
         task = (await self.s.run_task('Focus the field and append "yes"'))["task"]
         self.assertEqual(task["status"], "completed")
         self.assertEqual(self.approvals, [2])
+
+    def test_search_alias_classification_matches_native_and_prompt(self):
+        goal = 'Fill the search field with "yes"'
+        for label in ("ſearch", "SEARCH ﬁeld", "\x1cSearch Box\xa0", " ſearch ﬁeld "):
+            with self.subTest(label=label):
+                self.s.update_elements([field(2, label)])
+                self.assertTrue(unique_search(self.s.elements, 2))
+                prompt = json.loads(describe(self.s, [], goal))
+                self.assertEqual(prompt["controls"][0]["label"], "search")
+                self.s.update_elements([field(label="Search"), field(2, label, False)])
+                self.assertFalse(unique_search(self.s.elements, 1))
+        for label in ("Ｓearch", "Search  box", "Search Results", "Search\u200b"):
+            self.assertFalse(unique_search({1: field(label=label)}, 1))
+
+    async def test_casefold_alias_added_at_approval(self):
+        self.current = [field(label="Search")]
+        self.s.update_elements(self.current)
+        self.additional = [field(2, "ſearch ﬁeld", False)]
+        self.plan("ax_set #1 yes", "done ok", "complete")
+        task = (await self.s.run_task('Fill the search field with "yes"'))["task"]
+        self.assertEqual(task["status"], "stale")
+        self.assertEqual(self.approvals, [1])
+        self.assertFalse(self.actions)
 
     async def test_approval_adds_second_search_alias(self):
         self.current = [field(label="Search")]

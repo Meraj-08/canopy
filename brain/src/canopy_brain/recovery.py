@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 from .commands import Command, CommandKind as K, CommandParseError, parse_command
 from .goal_check import (activation_targets, activation_verdict, allows_textedit_creation, normalize_app, receipt,
-                         allows_next, editor_goal, editors_intact, final_effects_intact, requests_document, verify_goal)
+                         allows_next, editor_goal, editors_intact, final_effects_intact, requests_document, search_alias, verify_goal)
 from .guardrails import PromptInjectionGuard
 from .protocol import AXElement, ExecutionMode
 
@@ -86,8 +86,7 @@ def describe(session: BrainSession, feedback: list[dict], goal: str) -> str:
         if e.role == "AXSlider" and e.label.casefold() in {"zoom", "magnification", "font size", "text size",
                                                            "icon size", "thumbnail size"}:
             return e.label.casefold()
-        if e.role in ("AXTextField", "AXTextArea", "AXComboBox") and e.label.casefold() in (
-                "search", "search field", "search box"):
+        if e.role in ("AXTextField", "AXTextArea", "AXComboBox") and search_alias(e.label):
             return "search"
         return ""
 
