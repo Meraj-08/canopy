@@ -1,6 +1,6 @@
 """In-memory desktop, deterministic planner and local approval replies only."""
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from canopy_brain.protocol import AXElement, Envelope, ExecutionMode
 from canopy_brain.routines import Routine, RoutineStep
@@ -146,6 +146,76 @@ class ContinuityTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.approvals)
         self.assertFalse(self.actions)
 
+    async def run_saved_write(self, *tail):
+        steps = [RoutineStep("type", "AXTextField", "Draft", "yes"), *tail]
+        self.s.routines.register(Routine("Morning setup", APP, "", steps))
+        result = await self.s.run_task("Morning setup")
+        self.assertEqual(result["route"], "routine")
+        self.assertEqual(self.approvals, [1])
+        return result["task"]["status"]
+
+    async def test_routine_missing_editor_proof(self):
+        self.tokens = [None]
+        self.assertEqual(await self.run_saved_write(), "unverified")
+        self.assertEqual(self.actions, ["ax_set"])
+
+    async def test_routine_changed_after_reviewed_write(self):
+        self.tokens = ["before", "different"]
+        self.assertEqual(await self.run_saved_write(), "unverified")
+        self.assertEqual(self.actions, ["ax_set", "inspect"])
+
+    async def test_routine_lost_effect_on_later_step(self):
+        self.tokens = ["before", None, "before"]
+        self.assertEqual(await self.run_saved_write(RoutineStep("verify", text=APP)), "unverified")
+        self.assertEqual(self.actions, ["ax_set", "verify"])
+
+    async def test_routine_retains_proof_through_last_step(self):
+        self.assertEqual(await self.run_saved_write(RoutineStep("verify", text=APP)), "completed")
+        self.assertEqual(self.actions, ["ax_set", "verify", "inspect"])
+
+    async def test_implicit_editor_switch_during_wait(self):
+        self.plan("wait 50", "type yes", "done ok", "complete")
+        self.current = [field(2)]
+        with patch("canopy_brain.recovery.asyncio.sleep", new=AsyncMock()):
+            task = (await self.s.run_task('Append "yes"'))["task"]
+        self.assertEqual(task["status"], "stale")
+        self.assertFalse(self.approvals)
+        self.assertEqual(self.actions, ["inspect"])
+
+    async def test_wait_cannot_hide_lost_selection(self):
+        self.plan("press cmd+a", "wait 50", "type yes", "done ok", "complete")
+        self.tokens = ["before", None, "before", "before"]
+        with patch("canopy_brain.recovery.asyncio.sleep", new=AsyncMock()):
+            task = (await self.s.run_task('Select all text then replace the selection with "yes"'))["task"]
+        self.assertEqual(task["status"], "unverified")
+        self.assertFalse(self.approvals)
+        self.assertEqual(self.actions, ["press", "inspect"])
+
+    async def test_restored_ref_after_wait_cannot_reauthorize_an_implicit_edit(self):
+        self.plan("wait 50", "inspect TextEdit", "type yes", "done ok", "complete")
+        with patch("canopy_brain.recovery.asyncio.sleep", side_effect=lambda _: self.s.update_elements([field(2)])):
+            task = (await self.s.run_task('Append "yes"'))["task"]
+        self.assertEqual(task["status"], "stale")
+        self.assertFalse(self.approvals)
+        self.assertEqual(self.actions, ["inspect"])
+
+    async def test_wait_preserves_an_intact_selection(self):
+        self.plan("press cmd+a", "wait 50", "type yes", "done ok", "complete")
+
+        async def replace(command, permit):
+            result = await self.execute(command, permit)
+            if command["kind"] == "type":
+                self.assertEqual(command["args"]["expect"], "replace_selection")
+                result["edit_effect"] = "replace_selection"
+            return result
+
+        self.s.desktop.execute.side_effect = replace
+        with patch("canopy_brain.recovery.asyncio.sleep", new=AsyncMock()):
+            task = (await self.s.run_task('Select all text then replace the selection with "yes"'))["task"]
+        self.assertEqual(task["status"], "completed")
+        self.assertEqual(self.approvals, [1])
+        self.assertEqual(self.actions, ["press", "inspect", "type", "inspect"])
+
     async def test_distinct_routine_name_remains_available(self):
         self.s.routines.register(Routine("Morning setup", APP, "", [RoutineStep("focus", "AXTextField", "Draft")]))
         result = await self.s.run_task("Morning setup")
@@ -155,6 +225,26 @@ class ContinuityTests(unittest.IsolatedAsyncioTestCase):
 
 class InstantProtocolTests(ReviewFixture):
     options = dict(mode="drive", drive_consent=True, capabilities=["task.started"])
+
+    async def test_saved_write_requires_review_and_independent_correlated_inspection(self):
+        self.session.routines.register(Routine("Morning setup", APP, "",
+            [RoutineStep("type", "AXTextArea", "Draft", "hello")]))
+        self.session.router.stream_plan = AsyncMock()
+        self.post("input.text.append", text="Morning setup")
+        await self.read("task.started")
+        request = (await self.read("confirm.request")).data
+        self.assertIsNone(self.session.desktop.pending)
+        self.approve(request["review_id"])
+        for kind, token in (("ax_set", "editor-A"), ("inspect", "editor-B")):
+            action = (await self.read("action.execute")).data
+            self.assertEqual(action["kind"], kind)
+            self.assertTrue(action["action_proof"])
+            self.assertEqual(action["permit"]["target_app"], APP)
+            self.post("ax.elements", active_app=APP, elements=[self.field], cmd_id=action["cmd_id"])
+            self.post("action.result", cmd_id=action["cmd_id"], ok=True, verified=True,
+                      evidence="Matched", editors={APP: token})
+        await self.status("unverified")
+        self.session.router.stream_plan.assert_not_awaited()
 
     async def literal(self):
         self.session.router.stream_plan = AsyncMock()

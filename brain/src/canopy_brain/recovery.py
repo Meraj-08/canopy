@@ -245,11 +245,15 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                         return finish("stale", "Application or mode changed during wait")
                     if challenge_visible(session.elements):
                         return finish("handoff", "Complete human verification before continuing")
-                    if session.observation_id != revision:
+                    if session.observation_id != revision and implicit_editor != (app, _focused_ref(session)):
+                        # An observed switch cannot be undone by restoring the old ref later.
+                        implicit_editor = (app, None)
+                    if session.observation_id != revision and not any(r.get("_editors") for r in receipts):
                         history.append(dict(action="wait", status="refreshed", app=app, ms=delay))
                         continue
                     # Let the normal authenticated inspection path validate the observed
                     # window. Never send a delayed input or sign a speculative suffix.
+                    revision = session.observation_id
                     cmd = Command(K.INSPECT, "inspect", {"app": app})
                 if not waiting and key in completed and cmd.is_read_only:
                     return finish("blocked", "Repeated action after verification")
@@ -292,6 +296,10 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                     if (destination if cmd.kind == K.OPEN else app) != session.active_app or session.mode != mode:
                         return finish("stale", "Application or mode changed unexpectedly")
                     if waiting:
+                        if implicit_editor != (app, _focused_ref(session)):
+                            implicit_editor = (app, None)
+                        if not editors_intact(receipts + [dict(action="inspect", _editors=editors)]):
+                            return finish("unverified", "Editor effect changed during wait")
                         history.append(dict(action="wait", status="refreshed", app=app, ms=delay))
                         continue
                     if cmd.kind in (K.OPEN, K.NEW_DOCUMENT):

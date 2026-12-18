@@ -321,21 +321,24 @@ class BrainSession:
         # Polite variants previously required review through the planner.
         words = task.text.casefold().split(maxsplit=1)
         direct = provider == "instant:local" and bool(words) and words[0] in {"type", "लिखो", "likho"}
+        editor_proof = None
         for index, cmd in enumerate(commands):
             revision = self.observation_id
             before = self.active_app
             result = await self.process_command(cmd, provider_name=provider, task=task,
                                                 literal_input=direct)
             editors = result.pop("_editors", {})
-            instant_edit = provider == "instant:local" and (
-                cmd.kind == CommandKind.TYPE or
-                (cmd.kind == CommandKind.PRESS and is_selection_shortcut(cmd.args["keys"])))
-            if instant_edit and result["status"] == "verified":
+            writes_editor = cmd.kind in (CommandKind.TYPE, CommandKind.AX_SET) or (
+                cmd.kind == CommandKind.PRESS and is_selection_shortcut(cmd.args["keys"]))
+            if (writes_editor or editor_proof is not None) and result["status"] == "verified":
                 token = editors.get(before)
-                if (not token or self.active_app != before or self.observation_id != revision + 1
-                        or challenge_visible(self.elements)):
-                    result = dict(ok=False, status="unverified", reason="Missing editor evidence",
+                if (not token or self.active_app != before or self.mode.value != task.mode
+                        or self.observation_id != revision + 1 or challenge_visible(self.elements)
+                        or (editor_proof is not None and editor_proof != (before, token))):
+                    result = dict(ok=False, status="unverified", reason="Missing or changed editor evidence",
                                   dispatched=result.get("dispatched", False))
+                else:
+                    editor_proof = (before, token)
             windows = result.pop("_windows", {})
             if compound_layout and cmd.kind in (CommandKind.OPEN, CommandKind.MOVE_WINDOW):
                 steps.append((self.active_app, cmd.args.get("position", ""), windows))
@@ -347,22 +350,6 @@ class BrainSession:
                 task.status = result["status"]
                 task.summary = result.get("reason") or task.status
                 return results
-            if instant_edit and result["status"] == "verified":
-                # A direct literal may skip approval, never the fresh final readback.
-                revision = self.observation_id
-                proof = await self.process_command(Command(CommandKind.INSPECT, "inspect", {"app": before}),
-                                                   provider_name=provider, task=task)
-                task.commands_dispatched += int(proof.get("dispatched", False))
-                if self.stopped:
-                    task.status, task.summary = "stopped", "Stopped"
-                    return results
-                if (not proof.get("ok") or proof.get("status") != "verified" or not proof.get("evidence")
-                        or self.active_app != before or self.mode.value != task.mode
-                        or self.observation_id != revision + 1 or challenge_visible(self.elements)
-                        or proof.get("_editors", {}).get(before) != token):
-                    task.status, task.summary = "unverified", "Final editor effect unavailable"
-                    return results
-                task.commands_verified += 1
             if cmd.kind == CommandKind.DONE:
                 break
             if result["status"] == "verified" and any(
@@ -373,6 +360,24 @@ class BrainSession:
                     task.status = "stale"
                     task.summary = "Cannot continue without a fresh observation of the expected application"
                     return results
+        # Direct literals and reviewed routines share the same evidence requirement.
+        # Inspect only after all steps, so a routine suffix cannot invalidate an edit.
+        if editor_proof is not None:
+            before, token = editor_proof
+            revision = self.observation_id
+            proof = await self.process_command(Command(CommandKind.INSPECT, "inspect", {"app": before}),
+                                               provider_name=provider, task=task)
+            task.commands_dispatched += int(proof.get("dispatched", False))
+            if self.stopped:
+                task.status, task.summary = "stopped", "Stopped"
+                return results
+            if (not proof.get("ok") or proof.get("status") != "verified" or not proof.get("evidence")
+                    or self.active_app != before or self.mode.value != task.mode
+                    or self.observation_id != revision + 1 or challenge_visible(self.elements)
+                    or proof.get("_editors", {}).get(before) != token):
+                task.status, task.summary = "unverified", "Final editor effect unavailable"
+                return results
+            task.commands_verified += 1
         if task.commands_verified and compound_layout and not instant_placements_verified(steps):
             task.status = "unverified"
             task.summary = "Could not verify final placement of the requested windows"

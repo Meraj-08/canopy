@@ -47,11 +47,12 @@ struct AXPresentationControls {
     }
 
     func shortcut(_ keys: String, field: AXUIElement, root: AXUIElement,
+                  expectedSelection: NSRange?,
                   record: (DesktopResult, String, NSRange) -> DesktopResult) async -> DesktopResult {
         guard field.editable, field.element(kAXWindowAttribute) == window,
               root.element(kAXFocusedUIElementAttribute) == field,
               let value = field.read(kAXValueAttribute) as? String,
-              let current = field.selectedRange,
+              let current = field.selectedRange, expectedSelection == nil || current == expectedSelection,
               let selection = AXPresentationPolicy.selection(keys: keys, value: value, current: current)
         else { return .failure("No supported editor selection change") }
         var range = CFRange(location: selection.location, length: selection.length)
