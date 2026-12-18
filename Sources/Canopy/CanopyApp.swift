@@ -29,7 +29,7 @@ struct CanopyApp: App {
 
     var body: some Scene {
         Window("Canopy", id: "main") {
-            WorkspaceView(model: model)
+            WorkspaceView(model: model, liveSession: liveSession)
                 .onAppear { NSApp.activate(ignoringOtherApps: true) }
                 .onDisappear { model.stop() }
                 .task {
@@ -69,8 +69,10 @@ struct CanopyApp: App {
 
         Window("Canopy Routine Library", id: "routines") {
             RoutineLibraryView(model: routineModel) { item, mode in
+                guard !model.running, !liveSession.isRunning else { return }
                 liveSession.sendCommand(item.commandPrompt, mode: mode)
             }
+            .disabled(model.running || liveSession.isRunning)
         }.windowResizability(.contentSize)
 
         Settings {
@@ -138,7 +140,7 @@ private struct MenuBarHost: View {
             Divider()
             HStack {
                 Button("Guide to " + (model.guideApp?.rawValue ?? "reviewed app")) { model.showGuide() }
-                    .disabled(model.running || model.guideApp == nil)
+                    .disabled(model.running || liveSession.isRunning || liveSession.liveEnabled || model.guideApp == nil)
                     .controlSize(.small)
                 Spacer()
                 Button("Quit Canopy") {
@@ -184,6 +186,7 @@ final class Workspace: ObservableObject {
     @Published var noOp = false
     @Published var selected = "Birch"
     @Published var running = false
+    @Published var lastRunWasAgent = false
     @Published var status = "Choose Guide to locate a note without opening it."
     @Published var outcome = "Ready"
     @Published var mascotInspecting = false

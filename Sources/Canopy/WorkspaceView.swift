@@ -6,6 +6,7 @@ import CanopySpeech
 import CanopyCamera
 import CanopyBrowser
 import CanopyPoster
+import CanopyBrainClient
 import ApplicationServices
 
 enum SectionName: String, CaseIterable {
@@ -14,16 +15,17 @@ enum SectionName: String, CaseIterable {
 
 struct WorkspaceView: View {
     @ObservedObject var model: Workspace
+    @ObservedObject var liveSession: LiveSessionController
 
     var body: some View {
         VStack(spacing: 12) {
             HStack(spacing: 10) {
                 WorkspaceMascot(voice: model.mascotVoice, speech: model.speech,
-                                isRunning: model.running, taskOutcome: model.outcome,
+                                isRunning: model.running || liveSession.isRunning, taskOutcome: model.outcome,
                                 isInspecting: model.mascotInspecting)
                 Picker("Workspace", selection: $model.section) {
                     ForEach(SectionName.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }.labelsHidden().pickerStyle(.segmented).disabled(model.running)
+                }.labelsHidden().pickerStyle(.segmented).disabled(model.running || liveSession.isRunning)
             }
             if model.running && model.section != .desktop && model.section != .notes {
                 HStack {
@@ -35,11 +37,12 @@ struct WorkspaceView: View {
             Divider()
             Group {
                 switch model.section {
-                case .desktop: DesktopView(model: model)
+                case .desktop: DesktopView(model: model, liveSession: liveSession)
                 case .browser: BrowserView()
                 case .camera: HandGameView()
                 case .poster: PosterView()
                 case .notes: ControlRoom(model: model)
+                    .disabled(liveSession.isRunning || liveSession.liveEnabled)
                 }
             }.frame(width: 540, height: 480)
         }.padding(16)
@@ -48,6 +51,18 @@ struct WorkspaceView: View {
 
 private struct DesktopView: View {
     @ObservedObject var model: Workspace
+    @ObservedObject var liveSession: LiveSessionController
+
+    private var busy: Bool { model.running || liveSession.isRunning }
+    private var scriptsUnavailable: Bool { busy || liveSession.liveEnabled }
+    private var showingAgent: Bool { liveSession.isRunning || liveSession.liveEnabled || model.lastRunWasAgent }
+
+    private func submitGoal() {
+        // Deliberately bypass WorkflowPlan. A parse error never submits a request.
+        guard !busy, !model.instructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        model.lastRunWasAgent = true
+        liveSession.sendCommand(model.instructions, mode: liveSession.activeMode)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -61,24 +76,35 @@ private struct DesktopView: View {
                             Text("\(index+1) · \(screen.localizedName)").tag(Optional(number.uint32Value))
                         }
                     }
-                }.frame(width: 240).disabled(model.running)
+                }.frame(width: 240).disabled(scriptsUnavailable)
             }
             HStack {
-                if model.instructions.contains("\n") {
-                    Button("Edit multiline workflow…") { model.workflowSource = model.instructions; model.editing = true }
-                    Spacer()
-                } else {
-                    TextField("Open Calculator", text: $model.instructions)
-                        .textFieldStyle(.roundedBorder).controlSize(.large)
-                    Button("Compose…") { model.workflowSource = model.instructions; model.editing = true }
-                }
+                TextField("Describe a goal", text: $model.instructions, axis: .vertical)
+                    .textFieldStyle(.roundedBorder).controlSize(.large).lineLimit(1...2)
+                Button("Compose…") { model.workflowSource = model.instructions; model.editing = true }
                 Button { model.history = true } label: { Image(systemName: "clock.arrow.circlepath") }
                     .help("Recent run timings")
                     .accessibilityLabel("Recent run timings")
-            }.disabled(model.running)
+            }.disabled(busy)
                 .sheet(isPresented: $model.editing) { WorkflowEditor(model: model) }
                 .sheet(isPresented: $model.history) { RunDetails(model: model) }
-            if !model.running && !model.plannerVisible && !model.editing {
+            HStack {
+                Picker("Agent mode", selection: Binding(
+                    get: { liveSession.activeMode },
+                    set: { liveSession.selectMode($0) }
+                )) {
+                    Text("Dry run").tag(BrainExecutionMode.dryRun)
+                    Text("Guide").tag(BrainExecutionMode.guide)
+                    Text("Background").tag(BrainExecutionMode.background)
+                    Text("Drive").tag(BrainExecutionMode.drive)
+                }.disabled(scriptsUnavailable)
+                Button(liveSession.activeMode == .dryRun || liveSession.activeMode == .guide
+                       ? "Preview goal" : "Run goal", action: submitGoal)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(busy || model.instructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .help("Send the request and current app context to your configured agent in the selected mode.")
+            }
+            if !scriptsUnavailable && !model.plannerVisible && !model.editing {
                 VoiceControls(onActivityChange: { activity in
                     model.mascotVoice = switch activity {
                     case .idle: .idle
@@ -90,7 +116,7 @@ private struct DesktopView: View {
                     case .cancelled: .cancelled
                     }
                 }) { command in
-                    if !model.running { model.instructions = command }
+                    if !scriptsUnavailable { model.instructions = command }
                 }
             }
             HStack {
@@ -98,33 +124,26 @@ private struct DesktopView: View {
                     ForEach(["Find trains from Bengaluru to Mysore then save result to TextEdit",
                              "Weather in Bengaluru", "Bengaluru airport route from Indiranagar",
                              "Search YouTube for Build What Moves India finale", "Draft in TextEdit: नमस्ते",
-                             "Search Finder for Canopy", "Scroll down in Preview", "Press Back in Safari"], id: \.self) { command in
+                             "Search Finder for Canopy", "Scroll down in Preview", "Press Back in Safari",
+                             "कैलकुलेटर खोलो", "Create a poster"], id: \.self) { command in
                         Button(command) { model.instructions = command }
                     }
                 }.fixedSize()
-                ForEach(["कैलकुलेटर खोलो","Create a poster"], id: \.self) { sample in
-                    Button(sample) { model.instructions = sample }.controlSize(.small)
-                }
-            }.disabled(model.running)
-            Divider()
-            HStack {
-                Text("Review steps").font(.headline)
                 Spacer()
                 Menu("Guide") {
                     Text("Bring the reviewed app forward and choose Guide from the leaf menu.")
                     Toggle("Speak guidance", isOn: $model.spokenGuide)
                     Toggle("Use Hindi voice", isOn: $model.hindiGuide)
                         .disabled(!model.spokenGuide)
-                }.fixedSize().disabled(model.running)
+                }.fixedSize()
                 Button("Check steps…") { model.checking = true }
-                    .disabled(model.running || model.plan == nil)
+                    .disabled(model.plan == nil)
                     .sheet(isPresented: $model.checking) { PreflightView(steps: model.plan ?? [], display: model.displayID) }
                 if model.localExcerpt != nil {
                     Button("Document text") { model.showExcerpt = true }
-                        .disabled(model.running)
                         .sheet(isPresented: $model.showExcerpt) { DocumentExcerpt(model: model) }
                 }
-            }
+            }.disabled(scriptsUnavailable)
             ScrollView {
                 VStack(alignment: .leading, spacing: 4) {
                     if let plan = model.plan {
@@ -132,7 +151,7 @@ private struct DesktopView: View {
                             Text("\(index + 1).  " + intent.summary)
                         }
                     } else {
-                        Text("Try Open Calculator, Move Safari left, Play rock paper scissors or पोस्टर बनाओ.")
+                        Text("This request needs the agent. Choose an agent mode and submit your goal above.")
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }.frame(height: 72)
@@ -140,21 +159,36 @@ private struct DesktopView: View {
                 Button("Local planner…") {
                     model.proposalStatus = ""
                     model.plannerVisible = true
-                }.disabled(model.running)
-                .sheet(isPresented: $model.plannerVisible) { PlannerSheet(model: model) }
-                Button("Run steps") { model.runSteps() }.buttonStyle(.borderedProminent)
-                    .disabled(model.running || model.plan == nil)
-                Button("Stop") { model.stop() }.disabled(!model.running).keyboardShortcut(.cancelAction)
+                }.disabled(scriptsUnavailable)
+                .sheet(isPresented: $model.plannerVisible) {
+                    PlannerSheet(model: model).disabled(liveSession.isRunning || liveSession.liveEnabled)
+                }
+                Button("Run workflow") {
+                    guard !scriptsUnavailable else { return }
+                    model.lastRunWasAgent = false
+                    model.runSteps()
+                }.disabled(scriptsUnavailable || model.plan == nil)
+                Button("Stop") {
+                    model.stop()
+                    if liveSession.isRunning || liveSession.liveEnabled { liveSession.emergencyStop(reason: "Stopped") }
+                }.disabled(!scriptsUnavailable).keyboardShortcut(.cancelAction)
                 Spacer()
-                Text(model.outcome).font(.headline)
+                Text(showingAgent ? "Agent" : model.outcome).font(.headline)
             }
             ScrollView {
-                Text(model.desktopStatus).textSelection(.enabled)
+                Text(showingAgent ? liveSession.statusLine : model.desktopStatus)
+                    .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }.frame(minHeight: 44, maxHeight: 80)
-            Text("Use the leaf menu to stop. Window placement needs Accessibility permission.")
+            Text("Agent mode applies to goals only. Run workflow executes the listed steps directly.")
                 .font(.caption).foregroundStyle(.secondary)
         }.padding(.horizontal, 8)
+            .onChange(of: liveSession.isRunning) { _, running in
+                if running { model.lastRunWasAgent = true }
+            }
+            .onChange(of: model.running) { _, running in
+                if running { model.lastRunWasAgent = false }
+            }
     }
 }
 

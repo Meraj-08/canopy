@@ -175,7 +175,9 @@ final class LiveSessionController: ObservableObject {
         if refresh && activeMode == .background && target == nil {
             throw BrainProtocolError.invalidEnvelope("Background target unavailable")
         }
-        guard let observation = executor.observe(bundleID: target) else {
+        guard let observation = executor.observe(bundleID: target),
+              activeMode != .drive || NSWorkspace.shared.frontmostApplication?.bundleIdentifier == observation.bundleID
+        else {
             if let voiceQuery {
                 try await conn.replyToVoiceQuery(voiceQuery, observation: nil)
                 return

@@ -55,8 +55,14 @@ struct WorkflowEditor: View {
             RoutineControls(model: model, editor: editor)
             switch compiled {
             case .failure(let error):
-                Label(error.localizedDescription, systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.orange).frame(height: 110, alignment: .top)
+                VStack(alignment: .leading, spacing: 8) {
+                    Label(error.localizedDescription, systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                    if let source = try? resolved(), !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text("Use as goal returns this request to the agent field for review. Nothing is sent yet.")
+                            .font(.callout)
+                    }
+                }.frame(height: 110, alignment: .top)
             case .success(let steps):
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
@@ -72,12 +78,13 @@ struct WorkflowEditor: View {
             HStack {
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Spacer()
-                Button("Use workflow") {
+                Button((try? compiled.get()) == nil ? "Use as goal" : "Use workflow") {
                     guard let source = try? resolved() else { return }
                     model.instructions = source
                     model.outcome = "Review"
                     dismiss()
-                }.buttonStyle(.borderedProminent).disabled((try? compiled.get()) == nil)
+                }.buttonStyle(.borderedProminent)
+                    .disabled((try? resolved().trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) ?? true)
             }
         }.padding(22).frame(width: 510)
     }
