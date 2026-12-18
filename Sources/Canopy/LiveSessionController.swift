@@ -64,11 +64,18 @@ final class LiveSessionController: ObservableObject {
             statusLine = interruptedMessage
             return
         }
+        let requestID = undoAdmission.beginText()
         isRunning = true
         statusLine = "Connecting to Canopy Brain…"
 
         let requestedGeneration = generation
         Task { @MainActor in
+            var sent = false
+            defer {
+                // Recovery, observation failure or another worker can end preparation locally.
+                if !sent, undoAdmission.abandonText(requestID) { isRunning = false }
+            }
+            guard requestedGeneration == generation else { return }
             do {
                 try await ensureConnected(mode: mode)
                 guard requestedGeneration == generation, let conn = connection else { return }
@@ -82,7 +89,6 @@ final class LiveSessionController: ObservableObject {
                           let observation = executor?.observeForRecovery(target, mode: mode) else {
                         statusLine = "Focus the interrupted window in " + (recoveryTarget?.bundleID ?? "the original app")
                             + " and retry the observation. No command sent."
-                        isRunning = false
                         return
                     }
                     try await conn.sendAXElements(observation.elements, activeApp: observation.bundleID)
@@ -93,19 +99,18 @@ final class LiveSessionController: ObservableObject {
                     statusLine = "App observed. No command sent. Check the result and issue a new instruction if needed."
                     companion.transition(to: .idle, text: statusLine)
                     overlayController.update(annotations: annotationStore.items, companion: companion)
-                    isRunning = false
                     return
                 }
                 try await observeTarget(on: conn, refresh: liveEnabled && activeMode == .background)
                 guard requestedGeneration == generation, connection === conn, !taskStarted else { return }
                 statusLine = "Sent (\(mode.rawValue))"
-                try await conn.sendTextRequest(trimmed)
+                try await conn.sendTextRequest(trimmed, requestID: requestID)
+                sent = true
             } catch {
                 guard requestedGeneration == generation else { return }
                 statusLine = "Brain error: \(error.localizedDescription)"
                 companion.transition(to: .stopped, text: statusLine)
                 overlayController.update(annotations: annotationStore.items, companion: companion)
-                isRunning = undoAdmission.isBusy
             }
         }
     }
@@ -356,6 +361,7 @@ final class LiveSessionController: ObservableObject {
     }
 
     private func handleServerEvent(_ event: BrainServerEvent) async {
+        let hadWorker = taskStarted
         guard undoAdmission.accept(event) else { return }
         switch event {
         case .sessionCreated(let sid):
@@ -431,10 +437,12 @@ final class LiveSessionController: ObservableObject {
             statusLine = "Undo was busy. Try again."
 
         case .taskUpdated(let status, let summary, _):
-            interruption.receivedTaskOutcome()
-            recoveryTarget = nil
-            reviewPanel.dismiss()
-            executor?.clearReview()
+            if hadWorker {
+                interruption.receivedTaskOutcome()
+                recoveryTarget = nil
+                reviewPanel.dismiss()
+                executor?.clearReview()
+            }
             isRunning = undoAdmission.isBusy
             guard !isRunning else { return }
             statusLine = summary.isEmpty ? status : summary
@@ -473,7 +481,7 @@ final class LiveSessionController: ObservableObject {
             overlayController.update(annotations: annotationStore.items, companion: companion)
             audio.playVoiceOut(pcm16: pcm16)
 
-        case .error(let msg):
+        case .textRejected(_, let msg), .error(let msg):
             statusLine = "Error: \(msg)"
             // A generic error has no authority to settle a worker or an Undo.
             isRunning = undoAdmission.isBusy

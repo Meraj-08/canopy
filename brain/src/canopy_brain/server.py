@@ -528,6 +528,8 @@ class CanopyBrainServer:
             session.require_initial_observation = True
             if "task.request_id" in requested:
                 reply["capabilities"].append("task.request_id")
+                if "input.text.rejection_id" in requested:
+                    reply["capabilities"].append("input.text.rejection_id")
             if self.owner_token and "voice.observe" in requested:
                 reply["capabilities"].append("voice.observe")
         if self.owner_token:
@@ -546,6 +548,7 @@ class CanopyBrainServer:
         voice: VoiceInput | None = None
         task_events = False
         correlate = False
+        correlate_rejections = False
         worker_request = None
         refresh_voice = False
         voice_query: str | None = None
@@ -646,10 +649,11 @@ class CanopyBrainServer:
 
         async def start(text: str, *, speech: bool = False, request_id: str | None = None) -> None:
             nonlocal worker, worker_request
+            rejection = correlation(request_id) if correlate_rejections else {}
             if worker and not worker.done():
-                await emit("error", {"code": "busy", "message": "A task is already running"})
+                await emit("error", {**rejection, "code": "busy", "message": "A task is already running"})
             elif session.stopped or not text.strip():
-                await emit("error", {"code": "inactive", "message": "Empty command or stopped session"})
+                await emit("error", {**rejection, "code": "inactive", "message": "Empty command or stopped session"})
             else:
                 worker_request = request_id or uuid.uuid4().hex
                 operation = run_speech if speech and refresh_voice else run
@@ -715,6 +719,7 @@ class CanopyBrainServer:
                     self.sessions[session.session_id] = session
                     task_events = "task.started" in reply["capabilities"]
                     correlate = "task.request_id" in reply["capabilities"]
+                    correlate_rejections = "input.text.rejection_id" in reply["capabilities"]
                     refresh_voice = "voice.observe" in reply["capabilities"]
                     await emit("session.created", reply)
                     continue

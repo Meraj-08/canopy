@@ -137,3 +137,61 @@ class ReceiptOrderingTests(VoiceSessionFixture):
         self.assertEqual(terminal.data["task"]["interrupted_cmd_id"], undo["cmd_id"])
         self.assertTrue(self.session.stopped)
         self.assertFalse(self.session.undo_stack)
+
+
+class PreStartTests(VoiceSessionFixture):
+    options = {"mode": "drive", "drive_consent": True,
+               "capabilities": ["task.started", "task.request_id", "input.text.rejection_id"]}
+
+    async def test_stop_queued_before_worker_runs(self):
+        app = "com.apple.TextEdit"
+        self.submit("ax.elements", active_app=app, elements=[])
+        self.submit("input.text.append", text="move TextEdit left")
+        await self.read("task.started")
+        placement = (await self.read("action.execute")).data["cmd_id"]
+        self.submit("ax.elements", cmd_id=placement, active_app=app, elements=[])
+        self.submit("action.result", cmd_id=placement, ok=True, verified=True,
+                    evidence="AX position and size matched")
+        await self.read("task.updated")
+        await self.read("budget.update")
+
+        # Both packets are ready before the reader yields to the new worker.
+        for request in (Envelope("input.text.append", {"text": "scroll down"}, session=self.sid),
+                        Envelope("undo.request", session=self.sid)):
+            self.socket.inbox.put_nowait(request.to_json())
+            self.submit("live.stop")
+            stopped = await self.read("task.updated")
+            self.assertEqual(stopped.data["task"]["status"], "stopped")
+            self.assertEqual(stopped.data["request_id"], request.id)
+            await self.read("live.state")
+            self.assertIsNone(self.session.turn_mutation)
+            self.assertEqual([entry.cmd_id for entry in self.session.undo_stack], [placement])
+
+        self.submit("undo.request")
+        retry = (await self.read("task.started")).data["request_id"]
+        self.assertNotEqual(retry, request.id)
+        undo = (await self.read("action.execute")).data
+        self.assertTrue(undo["action_proof"])
+        self.assertEqual(undo["args"]["position"], "undo:" + placement)
+        self.submit("ax.elements", cmd_id=undo["cmd_id"], active_app=app, elements=[])
+        self.submit("action.result", cmd_id=undo["cmd_id"], ok=True, verified=True, evidence="Restored")
+        terminal = await self.read("task.updated")
+        self.assertEqual(terminal.data["request_id"], retry)
+        self.assertEqual(terminal.data["task"]["status"], "verified")
+        self.assertFalse(self.session.undo_stack)
+
+    async def test_inactive_text_rejection_is_correlated(self):
+        blank = Envelope("input.text.append", {"text": "  "}, session=self.sid)
+        self.socket.inbox.put_nowait(blank.to_json())
+        error = await self.read("error")
+        self.assertEqual(error.data["code"], "inactive")
+        self.assertEqual(error.data["request_id"], blank.id)
+
+    async def test_busy_text_rejection_identifies_only_rejected_request(self):
+        self.submit("input.text.append", text="scroll down")
+        second = Envelope("input.text.append", {"text": "scroll up"}, session=self.sid)
+        self.socket.inbox.put_nowait(second.to_json())
+        error = await self.read("error")
+        self.assertEqual(error.data["code"], "busy")
+        self.assertEqual(error.data.get("request_id"), second.id)
+        self.assertNotEqual((await self.read("task.started")).data["request_id"], second.id)

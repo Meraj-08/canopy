@@ -26,6 +26,7 @@ public enum BrainServerEvent: Sendable, Equatable {
     case liveState(String)
     case voiceUnavailable(String)
     case voiceOut(pcm16: Data, seq: UInt32)
+    case textRejected(requestID: String, message: String)
     case error(String)
     case disconnected
 
@@ -123,6 +124,10 @@ public enum BrainServerEvent: Sendable, Equatable {
                 return .voiceUnavailable(data["message"] as? String ?? "Voice input unavailable")
             }
             let msg = (data["message"] as? String) ?? "Unknown brain error"
+            if let code = data["code"] as? String, ["busy", "inactive"].contains(code),
+               let id = data["request_id"] as? String, !id.isEmpty {
+                return .textRejected(requestID: id, message: msg)
+            }
             return .error(msg)
 
         default:
@@ -169,7 +174,8 @@ public actor BrainConnection {
     }
 
     static func requireRequestIDs(_ capabilities: [String]?) throws {
-        guard let capabilities, capabilities.contains("task.started"), capabilities.contains("task.request_id") else {
+        guard let capabilities, capabilities.contains("task.started"), capabilities.contains("task.request_id"),
+              capabilities.contains("input.text.rejection_id") else {
             throw BrainProtocolError.invalidEnvelope("Update Canopy Brain to support correlated task and Undo replies")
         }
     }
@@ -202,7 +208,7 @@ public actor BrainConnection {
                 "draw", "routines", "permits.hmac", "undo.window",
                 "privacy.shield", "budget.guard"
             ] + (reportTaskStarts ? ["task.started"] : []) + (refreshVoice ? ["voice.observe"] : [])
-              + (requireRequestIDs ? ["task.request_id"] : [])
+              + (requireRequestIDs ? ["task.request_id", "input.text.rejection_id"] : [])
         ]
         if let targetApp { payload["target_app"] = targetApp }
         if let ownerToken {
@@ -298,8 +304,8 @@ public actor BrainConnection {
         }
     }
 
-    public func sendTextRequest(_ text: String) async throws {
-        try await sendEnvelope(type: "input.text.append", data: ["text": text])
+    public func sendTextRequest(_ text: String, requestID: String = UUID().uuidString.prefix(16).lowercased()) async throws {
+        try await sendEnvelope(type: "input.text.append", data: ["text": text], id: requestID)
     }
 
     public func sendAXElements(_ elements: [AXElementSnapshot], activeApp: String? = nil,

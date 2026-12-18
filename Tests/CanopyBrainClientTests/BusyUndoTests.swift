@@ -128,6 +128,85 @@ struct BusyUndoTests {
         #expect(throws: BrainProtocolError.self) { try BrainConnection.requireRequestIDs(["task.started"]) }
         #expect(throws: BrainProtocolError.self) { try BrainConnection.requireRequestIDs(nil) }
         #expect(throws: BrainProtocolError.self) { try BrainConnection.requireRequestIDs(["task.request_id"]) }
-        try BrainConnection.requireRequestIDs(["task.started", "task.request_id"])
+        #expect(throws: BrainProtocolError.self) {
+            try BrainConnection.requireRequestIDs(["task.started", "task.request_id"])
+        }
+        try BrainConnection.requireRequestIDs(["task.started", "task.request_id", "input.text.rejection_id"])
+    }
+}
+
+extension BusyUndoTests {
+    @Test func stoppedBeforeStartReleasesOnlyMatchingUndo() {
+        var state = UndoAdmission()
+        let id = state.begin()
+        let stopped = BrainServerEvent.taskUpdated(status: "stopped", summary: "Interrupted", requestID: id)
+        let wrong = state.accept(.taskUpdated(status: "stopped", summary: "", requestID: "other"))
+        #expect(!wrong && state.isBusy)
+        let ended = state.accept(stopped)
+        #expect(ended && !state.isBusy)
+        let next = state.begin()
+        let duplicate = state.accept(stopped)
+        #expect(!duplicate && state.isBusy)
+        let released = state.accept(.undoBusy(requestID: next))
+        #expect(released)
+    }
+
+    @Test func genericErrorDuringTypedAdmission() {
+        var state = UndoAdmission()
+        let id = state.beginText()
+        var running = true
+        if state.accept(.error("unrelated observation")) { running = state.isBusy }
+        #expect(running && state.isBusy)
+        let started = state.started(id)
+        #expect(started)
+        let late = state.accept(.textRejected(requestID: id, message: "busy"))
+        #expect(!late && state.taskStarted)
+        let done = state.accept(.taskUpdated(status: "completed", summary: "", requestID: id))
+        #expect(done && !state.isBusy)
+    }
+
+    @Test func typedRejectionRequiresMatchingIDAndCode() throws {
+        var state = UndoAdmission()
+        let id = state.beginText()
+        func rejection(_ code: String, _ request: String) throws -> BrainServerEvent {
+            let wire = #"{"type":"error","session":"s","data":{"code":"\#(code)","request_id":"\#(request)","message":"Rejected"}}"#
+            return try #require(BrainServerEvent.parse(jsonString: wire, expectedSession: "s"))
+        }
+        for event in try [rejection("busy", "stale"), rejection("busy", ""), rejection("bad_frame", id),
+                          .undoBusy(requestID: id), .taskUpdated(status: "completed", summary: "", requestID: id)] {
+            let accepted = state.accept(event)
+            #expect(!accepted && state.isBusy)
+        }
+        let busy = try rejection("busy", id)
+        let released = state.accept(busy)
+        #expect(released && !state.isBusy)
+        let next = state.beginText()
+        let duplicate = state.accept(busy)
+        #expect(!duplicate && state.isBusy)
+        let inactive = state.accept(try rejection("inactive", next))
+        #expect(inactive && !state.isBusy)
+    }
+
+    @Test func preStartStopDoesNotSettleConcurrentWorker() {
+        var state = UndoAdmission()
+        let id = state.begin()
+        let started = state.started("other")
+        #expect(started)
+        let stop = state.accept(.taskUpdated(status: "stopped", summary: "", requestID: id))
+        #expect(!stop && state.taskStarted)
+        let done = state.accept(.taskUpdated(status: "completed", summary: "", requestID: "other"))
+        #expect(done && !state.isBusy)
+    }
+
+    @Test func textPreparationAndCancellationRespectOwnership() {
+        var state = UndoAdmission()
+        let old = state.beginText()
+        let local = state.abandonText(old)
+        #expect(local && !state.isBusy)
+        let id = state.beginText()
+        let late = state.abandonText(old)
+        #expect(!late && state.isBusy)
+        let cancelled = state.accept(.taskUpdated(status: "stopped", summary: "", requestID: id))
+        #expect(cancelled && !state.isBusy)
     }
 }
