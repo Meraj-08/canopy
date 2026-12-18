@@ -22,19 +22,28 @@ write already handed to an app may still take effect.
   reports `interrupted_cmd_id` in its session. Late snapshots and results cannot
   authorize work, verify success or restore Undo history. If sending the terminal
   task or Undo receipt fails, the Brain retires the mutation and closes the
-  connection without retrying the receipt.
+  connection without retrying the receipt. This includes cancellation before
+  or after delivery. A successful send clears only the mutation marker it
+  captured. A delayed voice interruption report can outlive its worker and
+  must leave a newer command tracked. A failed send retires the connection
+  including any newer mutation.
 * A received negative result has different semantics from a missing reply.
   A correlated partial placement can still support explicit Undo if the turn
   finishes normally. An interrupted session drops its entire inverse history.
 * The Swift receiver cancels the active native child task before queuing a
-  retirement event. It also rejects buffered actions. Later AX presses and
+  retirement event. It rejects buffered actions and new outbound application
+  messages after retirement. A delivered task outcome can precede a failed
+  send. The controller keeps its local target until the following budget update,
+  emitted after a successful send. Disconnect before that update requires
+  observation if a desktop action was pending. Later AX presses and
   attribute writes check cancellation. A local stop conservatively treats any
   outstanding desktop action as uncertain. The session and command ticket
   blocks local workflows and guidance until native work returns.
 * Check the app. After native work returns, submit a typed Drive or Background
   request to refresh AX in a new session. Canopy discards that instruction.
-  Recovery needs a focused or main AX window with readable geometry and an
-  enabled, nonsecure control. For ordinary edits and placements it must be
+  Recovery needs a focused or main AX window with finite positive geometry and
+  a nonsecure control with finite positive geometry and explicit AXEnabled
+  true. Unknown enabled state cannot establish recovery. For ordinary edits and placements it must be
   the same process and window. Creating a document or minimizing can change
   the window within the process. Launching can create a process, so recovery
   checks the requested destination bundle. Drive requires the app to be active.
@@ -57,4 +66,5 @@ result. `ActionInterruptionTests` exercises the Swift receipt gap, session
 identity, observation-only recovery and stale completions. `InterruptionGuardTests`
 suspends a synthetic write across retirement and tests workflow admission and
 target matching. The Python fixtures also inject failures before and after
-receipt delivery. These tests do not operate real applications.
+receipt delivery and hold voice interruption reports across a newer signed
+dispatch. These tests do not operate real applications.

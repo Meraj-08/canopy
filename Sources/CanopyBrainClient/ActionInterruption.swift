@@ -7,7 +7,15 @@ public struct ActionInterruption: Sendable {
     }
 
     private var executing: Ticket?
-    private var awaitingReceipt = false
+    private enum Receipt { case idle, awaitingOutcome, awaitingConfirmation }
+    private var receipt = Receipt.idle
+    public private(set) var recoveryTarget: RecoveryTarget?
+
+    public mutating func rememberTarget(_ target: RecoveryTarget?) {
+        guard !needsObservation else { return }
+        recoveryTarget = target
+    }
+
     public private(set) var needsObservation = false
     public var draining: Bool { executing != nil && needsObservation }
 
@@ -22,7 +30,7 @@ public struct ActionInterruption: Sendable {
         guard executing == nil, !needsObservation else { return nil }
         let ticket = Ticket(session: session, command: command)
         executing = ticket
-        awaitingReceipt = true
+        receipt = .awaitingOutcome
         return ticket
     }
 
@@ -32,18 +40,28 @@ public struct ActionInterruption: Sendable {
 
     // Result delivery is not a task receipt. A local stop between them is ambiguous.
     public mutating func receivedTaskOutcome() {
-        awaitingReceipt = false
+        if receipt == .awaitingOutcome { receipt = .awaitingConfirmation }
+    }
+
+    // The server emits the ordered budget update only after task.updated
+    // returns successfully. Disconnect in the gap retains the local target.
+    public mutating func confirmTaskOutcome() {
+        guard receipt == .awaitingConfirmation, executing == nil, !needsObservation else { return }
+        receipt = .idle
+        recoveryTarget = nil
     }
 
     public mutating func stop(serverReportedChange: Bool = false) {
-        if serverReportedChange || awaitingReceipt || executing != nil { needsObservation = true }
-        awaitingReceipt = false
+        if serverReportedChange || receipt != .idle || executing != nil { needsObservation = true }
+        receipt = .idle
+        if !needsObservation { recoveryTarget = nil }
     }
 
     /// Called only after sending a fresh observation of the interrupted target.
     public mutating func observedRecoveryTarget() {
         guard executing == nil else { return }
         needsObservation = false
+        recoveryTarget = nil
     }
 }
 
@@ -76,6 +94,11 @@ struct NativeActionSlot {
     mutating func retire() {
         retired = true
         current?.cancel()
+    }
+
+    // The controller can still be suspended in capture after the child returns.
+    func requireDelivery() throws {
+        guard !retired, !Task.isCancelled else { throw CancellationError() }
     }
 
     var busy: Bool { current != nil }

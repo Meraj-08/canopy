@@ -312,12 +312,14 @@ public actor BrainConnection {
 
     public func sendScreenFrame(jpeg: Data, seq: UInt32, timestamp: Double = Date().timeIntervalSince1970) async throws {
         guard let task else { throw BrainProtocolError.invalidEnvelope("Not connected") }
+        try native.requireDelivery()
         let frame = BinaryMediaFrame(kind: .screenFrame, timestamp: timestamp, seq: seq, payload: jpeg)
         try await task.send(.data(frame.encode()))
     }
 
     public func sendAudioPCM16(_ pcm: Data, seq: UInt32, timestamp: Double = Date().timeIntervalSince1970) async throws {
         guard let task else { throw BrainProtocolError.invalidEnvelope("Not connected") }
+        try native.requireDelivery()
         let frame = BinaryMediaFrame(kind: .audioIn, timestamp: timestamp, seq: seq, payload: pcm)
         try await task.send(.data(frame.encode()))
     }
@@ -361,6 +363,7 @@ public actor BrainConnection {
 
     private func sendEnvelope(type: String, data: [String: Any]) async throws {
         guard let task else { throw BrainProtocolError.invalidEnvelope("Not connected") }
+        if type != "task.dismiss" { try native.requireDelivery() }
         let env: [String: Any] = [
             "type": type,
             "id": UUID().uuidString.prefix(16).lowercased(),

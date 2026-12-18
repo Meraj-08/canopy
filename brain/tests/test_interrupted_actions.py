@@ -11,6 +11,38 @@ from canopy_brain.protocol import Envelope, make_owner_proof
 from canopy_brain.safety import DispatchPermit, PermitIssuer
 
 
+class SuspendedReceipt:
+    """Hold the first terminal send at a known point without stalling any retry."""
+    def __init__(self, socket, kind, delivered):
+        self.send = socket.send
+        self.kind = kind
+        self.delivered = delivered
+        self.entered = asyncio.Event()
+        self.fail = False
+        self.resume = asyncio.Event()
+        self.finished = asyncio.Event()
+        self.attempts = []
+        socket.close = AsyncMock()
+        socket.send = self
+
+    async def __call__(self, wire):
+        event = Envelope.from_json(wire)
+        if event.type in ("task.updated", "undo.result"):
+            self.attempts.append(event.type)
+        if event.type == self.kind and not self.entered.is_set():
+            if self.delivered:
+                await self.send(wire)
+            self.entered.set()
+            await self.resume.wait()
+            if self.fail:
+                raise OSError("lost prior receipt")
+            if not self.delivered:
+                await self.send(wire)
+            self.finished.set()
+        else:
+            await self.send(wire)
+
+
 class InterruptedActions(VoiceSessionFixture):
     options = {"mode": "drive", "drive_consent": True, "capabilities": ["task.started", "voice.observe"]}
     app = "com.apple.TextEdit"
@@ -121,6 +153,127 @@ class InterruptedActions(VoiceSessionFixture):
         self.submit("task.dismiss")
         self.assert_retired((await self.read("task.updated")).data["task"])
         await self.reject_late_result(first)
+
+    async def check_prior_receipt(self, delivered, fail=False):
+        await self.listen()
+        self.feed(1)
+        await self.read("ax.query")
+        # Voice onset interrupts capture before any mutation. Its report is
+        # sent by the voice callback independently of the socket reader.
+        receipt = SuspendedReceipt(self.socket, "task.updated", delivered)
+        self.feed(2, SPEECH)
+        await asyncio.wait_for(receipt.entered.wait(), 1)
+        if delivered:
+            self.assertNotIn("interrupted_cmd_id", (await self.read("task.updated")).data["task"])
+        self.assertIsNone(self.session.turn_mutation)
+        pending = await self.begin()
+        owner = self.session.turn_mutation
+        self.assertEqual(owner[0], "0001")
+        if fail:
+            closing = asyncio.Event()
+            self.socket.close.side_effect = closing.set
+            receipt.fail = True
+            receipt.resume.set()
+            await asyncio.wait_for(closing.wait(), 1)
+            self.assertTrue(self.session.stopped)
+            self.assertEqual(self.session.interrupted_cmd_id, owner[0])
+            self.assertIsNone(self.session.active_app)
+            self.assertFalse(self.session.undo_stack)
+            await self.reject_late_result(pending)
+            self.submit("input.text.append", text="scroll down")
+            self.assertEqual((await self.read("error")).data["code"], "inactive")
+            self.socket.close.assert_awaited_once()
+            return
+        receipt.resume.set()
+        await asyncio.wait_for(receipt.finished.wait(), 1)
+        if not delivered:
+            self.assertNotIn("interrupted_cmd_id", (await self.read("task.updated")).data["task"])
+        self.submit("live.stop")
+        stopped = (await self.read("task.updated")).data["task"]
+        await self.read("live.state")
+        self.assertEqual(stopped.get("interrupted_cmd_id"), owner[0])
+        self.assert_retired(stopped)
+        await self.reject_late_result(pending)
+
+    async def test_prior_voice_receipt_delayed_before_delivery(self):
+        await self.check_prior_receipt(False)
+
+    async def test_prior_voice_receipt_delayed_after_delivery(self):
+        await self.check_prior_receipt(True)
+
+    async def test_failed_prior_receipt_retires_newer_mutation(self):
+        await self.check_prior_receipt(True, fail=True)
+
+    async def test_matching_delayed_receipt_settles_only_its_command(self):
+        receipt = SuspendedReceipt(self.socket, "task.updated", True)
+        first = await self.begin()
+        self.release.set()
+        await first
+        await asyncio.wait_for(receipt.entered.wait(), 1)
+        self.assertEqual((await self.read("task.updated")).data["task"]["status"], "completed")
+        self.assertEqual(self.session.turn_mutation[0], "0001")
+        self.submit("input.text.append", text="scroll down")
+        self.assertEqual((await self.read("error")).data["code"], "busy")
+        receipt.resume.set()
+        await self.read("budget.update")
+        self.assertIsNone(self.session.turn_mutation)
+        self.release.clear()
+        second = await self.begin()
+        self.submit("live.stop")
+        stopped = (await self.read("task.updated")).data["task"]
+        self.assertEqual(stopped["interrupted_cmd_id"], "0002")
+        await self.read("live.state")
+        self.release.set()
+        await second
+        for code in ("unexpected_observation", "unexpected_result"):
+            self.assertEqual((await self.read("error")).data["code"], code)
+        self.assertEqual(self.effects, ["0001", "0002"])
+        self.assertTrue(self.session.stopped)
+
+    async def test_stop_during_budget_does_not_replay_completed_receipt(self):
+        receipt = SuspendedReceipt(self.socket, "budget.update", False)
+        pending = await self.begin()
+        self.release.set()
+        await pending
+        await asyncio.wait_for(receipt.entered.wait(), 1)
+        self.assertEqual((await self.read("task.updated")).data["task"]["status"], "completed")
+        self.submit("live.stop")
+        await self.read("live.state")
+        self.assertEqual(receipt.attempts, ["task.updated"])
+        self.assertIsNone(self.session.turn_mutation)
+        self.assertFalse(self.session.stopped)
+
+    async def check_cancelled_receipt(self, delivered, stop):
+        receipt = SuspendedReceipt(self.socket, "task.updated", delivered)
+        first = await self.begin()
+        self.release.set()
+        await first
+        await asyncio.wait_for(receipt.entered.wait(), 1)
+        if delivered:
+            self.assertEqual((await self.read("task.updated")).data["task"]["status"], "completed")
+        self.submit(stop)
+        # A close can take time. Queue stale work before the reader handles the stop.
+        self.submit("ax.elements", active_app=self.app, elements=[], cmd_id="0001")
+        self.submit("action.result", cmd_id="0001", ok=True, verified=True, evidence="late")
+        self.submit("undo.request")
+        self.submit("input.text.append", text="scroll down")
+        await self.socket.inbox.put(None)
+        await asyncio.wait_for(asyncio.shield(self.handler), 1)
+        self.assertEqual(receipt.attempts, ["task.updated"])
+        self.socket.close.assert_awaited_once()
+        self.assertTrue(self.session.stopped)
+        self.assertEqual(self.session.interrupted_cmd_id, "0001")
+        self.assertIsNone(self.session.active_app)
+        self.assertFalse(self.session.elements)
+        self.assertFalse(self.session.undo_stack)
+        self.assertEqual(self.effects, ["0001"])
+        self.assertTrue(self.socket.sent.empty())
+
+    async def test_cancel_after_terminal_delivery(self):
+        await self.check_cancelled_receipt(True, "live.stop")
+
+    async def test_cancel_before_terminal_delivery(self):
+        await self.check_cancelled_receipt(False, "task.dismiss")
 
     async def test_terminal_receipt_failure_retires_before_next_request(self):
         failed = asyncio.Event()
@@ -277,6 +430,29 @@ class InterruptedActions(VoiceSessionFixture):
 
 
 class InterruptedLegacyUndo(VoiceSessionFixture):
+    async def test_cancel_after_undo_delivery(self):
+        self.submit("input.text.append", text="move TextEdit left")
+        move = (await self.read("action.execute")).data
+        self.submit("action.result", cmd_id=move["cmd_id"], ok=True, verified=True,
+                    evidence="AX position and size matched")
+        await self.read("task.updated")
+        await self.read("budget.update")
+        receipt = SuspendedReceipt(self.socket, "undo.result", True)
+        self.submit("undo.request")
+        undo = (await self.read("action.execute")).data
+        self.submit("action.result", cmd_id=undo["cmd_id"], ok=True, verified=True, evidence="Restored")
+        await asyncio.wait_for(receipt.entered.wait(), 1)
+        self.assertEqual((await self.read("undo.result")).data["status"], "verified")
+        self.submit("live.stop")
+        self.submit("undo.request")
+        await self.socket.inbox.put(None)
+        await asyncio.wait_for(asyncio.shield(self.handler), 1)
+        self.assertEqual(receipt.attempts, ["undo.result"])
+        self.socket.close.assert_awaited_once()
+        self.assertEqual(self.session.interrupted_cmd_id, undo["cmd_id"])
+        self.assertFalse(self.session.undo_stack)
+        self.assertTrue(self.socket.sent.empty())
+
     async def test_lost_undo_receipt_never_reopens_history(self):
         for position in ("left", "right"):
             self.submit("input.text.append", text="move TextEdit " + position)

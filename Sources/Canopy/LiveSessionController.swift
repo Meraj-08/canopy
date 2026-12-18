@@ -32,7 +32,6 @@ final class LiveSessionController: ObservableObject {
     private var companion = CompanionModel()
     private var executor: DesktopActionExecutor?
     private var observedBundle: String?
-    private var recoveryTarget: RecoveryTarget?
     private var connectedMode: BrainExecutionMode?
     private var connectionAttempt: Task<Void, Error>?
     private var generation = 0
@@ -77,18 +76,18 @@ final class LiveSessionController: ObservableObject {
 
                 guard !taskStarted else { return }
                 if interruption.needsObservation {
-                    guard let target = recoveryTarget,
+                    guard let target = interruption.recoveryTarget,
                           let observation = executor?.observeForRecovery(target, mode: mode) else {
-                        statusLine = "Focus the interrupted window in " + (recoveryTarget?.bundleID ?? "the original app")
+                        statusLine = "Focus the interrupted window in " + (interruption.recoveryTarget?.bundleID ?? "the original app")
                             + " and retry the observation. No command sent."
                         isRunning = false
                         return
                     }
                     try await conn.sendAXElements(observation.elements, activeApp: observation.bundleID)
-                    guard requestedGeneration == generation, connection === conn, !taskStarted else { return }
+                    guard await conn.executionSessionID != nil, requestedGeneration == generation,
+                          connection === conn, !taskStarted, !Task.isCancelled else { return }
                     observedBundle = observation.bundleID
                     interruption.observedRecoveryTarget()
-                    recoveryTarget = nil
                     statusLine = "App observed. No command sent. Check the result and issue a new instruction if needed."
                     companion.transition(to: .idle, text: statusLine)
                     overlayController.update(annotations: annotationStore.items, companion: companion)
@@ -413,7 +412,7 @@ final class LiveSessionController: ObservableObject {
                 emergencyStop(reason: "Execution mode or background target changed")
                 return
             }
-            recoveryTarget = executor?.recoveryTarget()
+            interruption.rememberTarget(executor?.recoveryTarget())
             taskStarted = true
             isRunning = true
             statusLine = "Working…"
@@ -424,7 +423,6 @@ final class LiveSessionController: ObservableObject {
 
         case .taskUpdated(let status, let summary):
             interruption.receivedTaskOutcome()
-            recoveryTarget = nil
             taskStarted = false
             reviewPanel.dismiss()
             executor?.clearReview()
@@ -434,6 +432,7 @@ final class LiveSessionController: ObservableObject {
             overlayController.update(annotations: annotationStore.items, companion: companion)
 
         case .budgetUpdate(let report):
+            interruption.confirmTaskOutcome()
             spentUSD = report.spentUSD
             maxUSD = report.maxUSD
             if report.remainingUSD <= 0 {
@@ -511,7 +510,7 @@ final class LiveSessionController: ObservableObject {
             return
         }
         if !["inspect", "verify", "wait"].contains(action.kind) {
-            recoveryTarget = executor.recoveryTarget(for: action)
+            interruption.rememberTarget(executor.recoveryTarget(for: action))
         }
         let mode = activeMode
         let result = await conn.executeNative(sessionID: sid) {
@@ -523,7 +522,7 @@ final class LiveSessionController: ObservableObject {
         do {
             try await observeTarget(on: conn, refresh: !(action.kind == "open" && result.verified),
                                     after: action.id)
-            guard connection === conn, !Task.isCancelled else { return }
+            guard await conn.executionSessionID == sid, connection === conn, !Task.isCancelled else { return }
             try await conn.sendActionResult(id: action.id, result: result)
         } catch {
             if connection === conn { emergencyStop(reason: "Could not deliver verification") }

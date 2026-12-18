@@ -548,6 +548,8 @@ class CanopyBrainServer:
         voice_frame: int | None = None
         last_observed_command = None
         accept_screen = False
+        receipt_failed = False
+        reported_worker: asyncio.Task | None = None
 
         async def report(outcome: dict[str, Any]) -> bool:
             task = outcome["task"]
@@ -561,21 +563,43 @@ class CanopyBrainServer:
                     task["status"] = "stopped"
             return await deliver_receipt("task.updated", outcome)
 
+        async def fail_receipt() -> None:
+            nonlocal receipt_failed
+            if receipt_failed:
+                return
+            # Cancellation can arrive after delivery but before send returns.
+            # Latch failure before yielding to close so stop cannot report again.
+            receipt_failed = True
+            session.interrupt_mutation()
+            if worker and worker is not asyncio.current_task() and not worker.done():
+                worker.cancel()
+            if not session.stopped:
+                session.stop_all()
+            try:
+                await websocket.close()
+            except (OSError, ConnectionClosed):
+                pass  # Transport already lost. The session stays retired.
+
         async def deliver_receipt(kind: str, data: dict[str, Any]) -> bool:
+            nonlocal reported_worker
+            if receipt_failed:
+                return False
+            # A voice interrupt reports outside the cancelled worker. A newer
+            # typed or Undo worker may dispatch while that send is suspended.
+            owner = session.turn_mutation
             try:
                 await emit(kind, data)
-            except Exception:
-                # A terminal send may have reached the client. Never replay it or
-                # admit a replacement mutation while the transport is closing.
-                session.interrupt_mutation()
-                if not session.stopped:
-                    session.stop_all()
-                try:
-                    await websocket.close()
-                except (OSError, ConnectionClosed):
-                    pass  # Transport already lost. The session stays retired.
+            except (Exception, asyncio.CancelledError) as error:
+                await fail_receipt()
+                if isinstance(error, asyncio.CancelledError):
+                    raise
                 return False
-            session.turn_mutation = None
+            if receipt_failed:
+                return False
+            if session.turn_mutation is owner:
+                session.turn_mutation = None
+            if asyncio.current_task() is worker:
+                reported_worker = worker
             return True
 
         async def emit(kind: str, data: dict[str, Any]) -> None:
@@ -627,7 +651,7 @@ class CanopyBrainServer:
                 voice_query = voice_ready = voice_frame = None
                 accept_screen = False
             if not valid:
-                await emit("task.updated", {"task": {"status": "stale", "summary":
+                await deliver_receipt("task.updated", {"task": {"status": "stale", "summary":
                     "No fresh voice target. Check the intended app and repeat the request."}})
             elif voice and not session.stopped:
                 await run(text)
@@ -649,7 +673,12 @@ class CanopyBrainServer:
 
         async def interrupt() -> None:
             if worker and not worker.done():
+                interrupted = worker
                 await cancel()
+                # A completed receipt followed by a blocked budget send is
+                # already final. Never stop or report against a replacement.
+                if worker is not interrupted or reported_worker is interrupted or receipt_failed:
+                    return
                 for task in session.tasks.values():
                     if task.status in ("running", "waiting_confirm"):
                         task.status = "stopped"
@@ -704,7 +733,8 @@ class CanopyBrainServer:
                         or (task_events and env.session is None)):
                     await emit("error", {"code": "no_session", "message": "Session mismatch"})
                     continue
-                if session.interrupted_cmd_id and env.type in ("ax.elements", "ax.result", "undo.request"):
+                if ((receipt_failed or session.interrupted_cmd_id)
+                        and env.type in ("ax.elements", "ax.result", "undo.request")):
                     code = "inactive" if env.type == "undo.request" else "unexpected_observation"
                     await emit("error", {"code": code, "message": "Interrupted session. Check the app and reconnect."})
                     continue
@@ -803,6 +833,8 @@ class CanopyBrainServer:
                 elif env.type == "live.stop":
                     await interrupt()
                     await end_voice()
+                    if receipt_failed:
+                        return
                     await emit("live.state", session.live.stop("client_stop").data)
                 elif env.type == "undo.request":
                     if worker and not worker.done():
@@ -811,9 +843,13 @@ class CanopyBrainServer:
                         worker = asyncio.create_task(run(None))
                 elif env.type == "task.dismiss":
                     session.stop_all()
+                    finishing = worker if worker and not worker.done() else None
                     await cancel()
+                    if receipt_failed:
+                        return
                     await end_voice()
-                    await report({"task": {"status": "stopped", "summary": "Stopped"}})
+                    if finishing is None or finishing is not reported_worker:
+                        await report({"task": {"status": "stopped", "summary": "Stopped"}})
         except ConnectionClosed:
             pass
         finally:

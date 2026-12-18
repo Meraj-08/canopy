@@ -20,6 +20,18 @@ public struct DesktopObservation: Sendable {
     let pid: pid_t?
     let window: AXUIElement?
 
+    static func validFrame(_ frame: CGRect) -> Bool {
+        !frame.isNull && !frame.isInfinite && frame.origin.x.isFinite && frame.origin.y.isFinite &&
+            frame.size.width > 0 && frame.size.height > 0 && frame.maxX.isFinite && frame.maxY.isFinite
+    }
+
+    static func controlEnabled(_ value: CFTypeRef?, forRecovery: Bool) -> Bool {
+        if forRecovery {
+            guard let value, CFGetTypeID(value) == CFBooleanGetTypeID() else { return false }
+        }
+        return (value as? NSNumber)?.boolValue != false
+    }
+
     func accepts(_ observation: DesktopObservation, pid: pid_t, window: AXUIElement?) -> Bool {
         guard observation.bundleID == bundleID, pid > 0, self.pid == nil || self.pid == pid,
               let window, self.window == nil || self.window == window else { return false }
@@ -70,11 +82,11 @@ public final class DesktopActionExecutor {
     }
 
     public func observeForRecovery(_ target: RecoveryTarget, mode: BrainExecutionMode) -> DesktopObservation? {
-        guard let observation = observe(bundleID: target.bundleID), let app, !app.isTerminated,
+        guard let observation = observe(bundleID: target.bundleID, forRecovery: true), let app, !app.isTerminated,
               mode == .background || (mode == .drive && app.isActive),
               let window, target.accepts(observation, pid: app.processIdentifier, window: window),
               window.string(kAXRoleAttribute) == kAXWindowRole,
-              let frame = AXTreeCrawler.frameAttribute(window), !frame.isEmpty else { return nil }
+              let frame = AXTreeCrawler.frameAttribute(window), RecoveryTarget.validFrame(frame) else { return nil }
         let root = AXUIElementCreateApplication(app.processIdentifier)
         guard window == (root.element(kAXFocusedWindowAttribute) ?? root.element(kAXMainWindowAttribute)) else {
             return nil
@@ -89,6 +101,10 @@ public final class DesktopActionExecutor {
     }
 
     public func observe(bundleID: String? = nil) -> DesktopObservation? {
+        observe(bundleID: bundleID, forRecovery: false)
+    }
+
+    private func observe(bundleID: String?, forRecovery: Bool) -> DesktopObservation? {
         let previousHandles = handles
         let previousSnapshots = snapshots
         handles.removeAll()
@@ -131,7 +147,10 @@ public final class DesktopActionExecutor {
             let role = element.string(kAXRoleAttribute)
             if element.sensitive { continue }
             if AXTreeCrawler.interactiveRoles.contains(role) || ["AXScrollArea", "AXScrollBar"].contains(role) {
-                let frame = AXTreeCrawler.frameAttribute(element) ?? .zero
+                let rawFrame = AXTreeCrawler.frameAttribute(element) ?? .zero
+                // Avoid CGRect standardizing invalid negative sizes into usable
+                // controls. A valid child may still exist under this element.
+                let frame = forRecovery && !RecoveryTarget.validFrame(rawFrame) ? .zero : rawFrame
                 let name = label(element)
                 let previous = previousHandles.first { id, old in
                     old == element && previousSnapshots[id]?.role == role && previousSnapshots[id]?.label == name
@@ -141,7 +160,8 @@ public final class DesktopActionExecutor {
                 let snapshot = AXElementSnapshot(
                     ref: ref, role: role, label: name,
                     frame: [frame.minX, frame.minY, frame.width, frame.height],
-                    enabled: element.bool(kAXEnabledAttribute) != false, focused: element == focused
+                    enabled: RecoveryTarget.controlEnabled(element.read(kAXEnabledAttribute), forRecovery: forRecovery),
+                    focused: element == focused
                 )
                 handles[ref] = element
                 snapshots[ref] = snapshot

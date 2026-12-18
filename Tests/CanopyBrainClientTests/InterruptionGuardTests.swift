@@ -1,5 +1,6 @@
 import ApplicationServices
 import Testing
+import Foundation
 @testable import CanopyBrainClient
 
 @MainActor
@@ -76,6 +77,55 @@ struct InterruptionGuardTests {
         #expect(state.needsObservation)
         #expect(!state.permitsLocalWorkflow(agentRunning: true, liveEnabled: false))
         #expect(!state.permitsLocalWorkflow(agentRunning: false, liveEnabled: true))
+    }
+
+    @Test func conflictingOrLateOutcomeCannotDiscardRecoveryIdentity() throws {
+        var state = ActionInterruption()
+        let window = AXUIElementCreateApplication(getpid())
+        state.rememberTarget(RecoveryTarget(bundleID: "fixture", pid: 42, window: window))
+        let pending = state.begin(session: "s", command: "0001")
+        state.returned(try #require(pending))
+        state.receivedTaskOutcome()
+        state.stop(serverReportedChange: true)
+        state.stop()
+        state.confirmTaskOutcome()
+        state.rememberTarget(nil)
+        #expect(state.needsObservation)
+        #expect(state.recoveryTarget?.window == window)
+        state.observedRecoveryTarget()
+        #expect(state.recoveryTarget == nil)
+    }
+
+    @Test func retirementAfterNativeReturnBlocksLateDelivery() async throws {
+        var slot = NativeActionSlot()
+        let pending = slot.begin { .success("Done") }
+        let child = try #require(pending)
+        _ = await child.value
+        slot.returned()
+        try slot.requireDelivery()
+        let stop = #"{"session":"s","type":"task.updated","data":{"task":{"status":"stopped","interrupted_cmd_id":"0001"}}}"#
+        _ = slot.receive(stop, sessionID: "s")
+        #expect(throws: CancellationError.self) { try slot.requireDelivery() }
+    }
+
+    @Test func recoveryNeedsPositiveEnabledEvidence() {
+        #expect(RecoveryTarget.controlEnabled(kCFBooleanTrue, forRecovery: true))
+        #expect(!RecoveryTarget.controlEnabled(kCFBooleanFalse, forRecovery: true))
+        #expect(!RecoveryTarget.controlEnabled(nil, forRecovery: true))
+        #expect(!RecoveryTarget.controlEnabled(NSNumber(value: 2), forRecovery: true))
+        #expect(RecoveryTarget.controlEnabled(nil, forRecovery: false))
+    }
+
+    @Test func recoveryRequiresFiniteWindowGeometry() {
+        #expect(RecoveryTarget.validFrame(CGRect(x: -800, y: 10, width: 640, height: 480)))
+        for frame in [CGRect.zero, .infinite, .null,
+                      CGRect(x: 0, y: 0, width: -1, height: 300),
+                      CGRect(x: CGFloat.nan, y: 0, width: 400, height: 300),
+                      CGRect(x: 0, y: CGFloat.infinity, width: 400, height: 300),
+                      CGRect(x: 0, y: 0, width: CGFloat.infinity, height: 300),
+                      CGRect(x: 0, y: 0, width: 400, height: CGFloat.nan)] {
+            #expect(!RecoveryTarget.validFrame(frame))
+        }
     }
 
     @Test func recoveryRequiresMatchingProcessWindowAndReadableControls() {

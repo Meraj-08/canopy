@@ -41,6 +41,16 @@ struct ActionInterruptionTests {
         #expect(!fence.needsObservation)
     }
 
+    @Test func disconnectAfterDeliveredOutcomeStillRequiresRecovery() throws {
+        var fence = ActionInterruption()
+        let pending = fence.begin(session: "s", command: "0001")
+        let ticket = try #require(pending)
+        fence.returned(ticket)
+        fence.receivedTaskOutcome()
+        fence.stop()
+        #expect(fence.needsObservation)
+    }
+
     @Test func idleStopAndSettledTaskDoNotBlock() throws {
         var fence = ActionInterruption()
         fence.stop()
@@ -49,6 +59,7 @@ struct ActionInterruptionTests {
         let ticket = try #require(pending)
         fence.returned(ticket)
         fence.receivedTaskOutcome()
+        fence.confirmTaskOutcome()
         fence.stop()
         #expect(!fence.needsObservation)
     }
