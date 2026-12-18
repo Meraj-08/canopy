@@ -248,7 +248,7 @@ struct SliderDragTests {
             let result = await AXPresentationControls.adjustSlider(
                 observed, label: "Zoom", percent: "50",
                 stillCurrent: { scenario != "lostWindow" && (scenario != "interrupted" || writes.isEmpty) },
-                read: {
+                unique: { true }, read: {
                     if scenario == "missing" { return nil }
                     return Slider(minimum: 0, maximum: 100, value: writes.last ?? (scenario == "changed" ? 20 : 10))
                 }, write: { writes.append($0); return true })
@@ -264,15 +264,61 @@ struct SliderDragTests {
                 if before { withUnsafeCurrentTask { $0?.cancel() } }
                 let result = await AXPresentationControls.adjustSlider(
                     observed, label: "Zoom", percent: "50", stillCurrent: { true },
-                    read: { observed }, write: { _ in
+                    unique: { true }, read: { observed }, write: { _ in
                         writes += 1
                         withUnsafeCurrentTask { $0?.cancel() }
                         return true
                     })
                 #expect(!result.verified)
                 #expect(writes == (before ? 0 : 1))
+                #expect(!result.retryable && !result.partialChange)
+                #expect(result.message.contains("may have changed") == !before)
             }
             await task.value
+        }
+    }
+}
+
+extension SliderDragTests {
+    @Test func freshTraversalRequiresOneReachableTargetAndCompleteTree() {
+        func unique(_ children: [Int], broken: Bool = false) -> Bool {
+            AXPresentationControls.uniqueTarget(1, in: 0) { node in
+                if node == 3 && broken { return nil }
+                return (node == 1 || node == 2, node == 0 ? children : [])
+            }
+        }
+        #expect(unique([1, 3]))
+        #expect(!unique([1, 2]))
+        #expect(!unique([2]))
+        #expect(!unique([3]))
+        #expect(!unique([1, 3], broken: true))
+        #expect(!unique([1] + Array(repeating: 3, count: 159)))
+    }
+
+    @Test func sliderWriteBoundaries() async {
+        for scenario in ["duplicate", "refresh", "writeFailure", "lostTarget", "range", "timeout", "delayed"] {
+            var writes = 0
+            var polls = 0
+            var current = true
+            let result = await AXPresentationControls.adjustSlider(
+                observed, label: "Zoom", percent: "50", stillCurrent: { current },
+                unique: {
+                    if scenario == "refresh" { current = false }
+                    return scenario != "duplicate" && (scenario != "lostTarget" || writes == 0)
+                }, read: {
+                    guard writes > 0 else { return observed }
+                    polls += 1
+                    if scenario == "timeout" || (scenario == "delayed" && polls == 1) { return observed }
+                    return Slider(minimum: 0, maximum: scenario == "range" ? 110 : 100, value: 50)
+                }, write: { _ in
+                    writes += 1
+                    return scenario != "writeFailure"
+                })
+            #expect(writes == (["duplicate", "refresh"].contains(scenario) ? 0 : 1))
+            #expect(result.verified == (scenario == "delayed"))
+            #expect(result.message.contains("may have changed") == (writes == 1 && !result.verified))
+            #expect(!result.retryable && !result.partialChange)
+            if result.verified { #expect(result.evidence == "AX slider Zoom at 50% of range") }
         }
     }
 }

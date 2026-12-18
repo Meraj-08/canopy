@@ -133,6 +133,14 @@ def is_selection_shortcut(keys: str) -> bool:
     return chord in _REPEATABLE_KEYS and bool(re.fullmatch(r"x(?:[2-9]|1[0-9]|20)", repeat))
 
 
+SLIDER_LABELS = ("Zoom", "Magnification", "Text Size", "Icon Size", "Font Size", "Thumbnail Size")
+SLIDER_GUIDANCE = (
+    "Use drag #N PERCENT only for a unique, currently observed AXSlider labeled "
+    + ", ".join(SLIDER_LABELS)
+    + ". PERCENT is an integer from 0 to 100 describing slider travel. Require a named slider "
+    "and explicit fraction of its range, e.g. Set the Zoom slider to 50% of its range. "
+    "Never infer absolute zoom, coordinates, display selection or general drag-and-drop."
+)
 SLIDER_PERCENT = re.compile(r"0|[1-9][0-9]?|100")
 
 
@@ -175,6 +183,20 @@ class Command:
         if self.options:
             out["options"] = self.options
         return out
+
+
+def valid_slider_wire(command: dict[str, Any]) -> bool:
+    """Only a reference and a normalized range position have signed semantics."""
+    ref = command.get("element")
+    args = command.get("args")
+    if (command.keys() - {"kind", "cmd_id", "line", "element", "args"}
+            or type(ref) is not int or not 1 <= ref <= 99999
+            or not isinstance(args, dict) or set(args) != {"value"}
+            or not isinstance(args["value"], str) or not SLIDER_PERCENT.fullmatch(args["value"])):
+        return False
+    line = command.get("line", f"drag #{ref} {args['value']}")
+    return isinstance(line, str) and bool(re.fullmatch(
+        rf"drag[ \t]+#{ref}[ \t]+{args['value']}%?", line, re.I | re.ASCII))
 
 
 class CommandParseError(ValueError):

@@ -6,7 +6,7 @@ import re
 from itertools import count
 from typing import TYPE_CHECKING
 
-from .commands import Command, CommandKind as K
+from .commands import Command, CommandKind as K, SLIDER_LABELS, SLIDER_PERCENT
 from .instant import APP_ALIASES
 
 if TYPE_CHECKING:
@@ -23,6 +23,20 @@ A verified text mutation with literal_in_goal=true used a substring of the reque
 Only matching_literal_ids identify exact quoted values, numbered from zero in order.
 Require the correct app, direction, value and sequence for each effect. Filling a
 search field does not prove that a search ran. Do not infer success from intent."""
+
+
+def slider_request(goal: str) -> tuple[str, int] | None:
+    """Match a whole position request. AX ranges cannot establish displayed zoom."""
+    parts = _clauses(goal)
+    if len(parts) != 1:
+        return None
+    match = re.fullmatch(r"(?:drag|set) (?:the )?(.+?) slider(?: to)? ([0-9]{1,3})% of (?:its|the) range",
+                         parts[0], re.I)
+    if match and SLIDER_PERCENT.fullmatch(match[2]):
+        for label in SLIDER_LABELS:
+            if label.lower() == match[1].lower():
+                return label, int(match[2])
+    return None
 
 
 def receipt(cmd: Command, app: str, after: str, evidence: str, goal: str) -> dict:
@@ -48,7 +62,11 @@ def receipt(cmd: Command, app: str, after: str, evidence: str, goal: str) -> dic
     elif cmd.kind == K.SCROLL:
         row["dy"] = cmd.args["dy"]
     elif cmd.kind == K.DRAG and cmd.element_ref is not None:
-        row["percent"] = int(cmd.args["value"])
+        percent = int(cmd.args["value"])
+        for label in SLIDER_LABELS:
+            if evidence == f"AX slider {label} at {percent}% of range":
+                row.update(slider=label, range_percent=percent, ref=cmd.element_ref)
+                break
     return row
 
 
@@ -209,8 +227,7 @@ def _matches_parameters(index: int, part: str, row: dict) -> bool:
     elif action == "press":
         return row.get("keys") in {"cmd+a", "command+a"}
     elif action == "drag":
-        percent = re.search(r"(?<!\d)(\d{1,3})%", part)
-        return percent is not None and row.get("percent") == int(percent[1])
+        return slider_request(part) == (row.get("slider"), row.get("range_percent"))
     return True
 
 
@@ -233,6 +250,10 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
     if previous != final_app:
         return False
 
+    requested = slider_request(goal)
+    if requested or any(row["action"] == "drag" for row in receipts):
+        return bool(requested and len(receipts) == 1 and receipts[0]["action"] == "drag"
+                    and _matches_parameters(0, goal, receipts[0]))
     clauses = _clauses(goal)
     # Visual requests can specify how many apps must be activated without
     # naming them in the prompt. The reviewer still checks their identities.

@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
-from .commands import Command, CommandKind, SLIDER_PERCENT, is_selection_shortcut
+from .commands import Command, CommandKind, SLIDER_LABELS, is_selection_shortcut, valid_slider_wire
 from .goal_check import APP_NAMES
 from .protocol import AXElement, ExecutionMode
 
@@ -219,13 +219,10 @@ class SafetyGate:
                     )
                 if live and cmd.kind == CommandKind.DRAG:
                     # Match AXPresentationPolicy.Slider. Never sign a mixed pointer/slider payload.
-                    percent = cmd.args.get("value")
                     if (el.role != "AXSlider" or el.ref != cmd.element_ref
-                            or el.label not in {"Zoom", "Magnification", "Text Size", "Icon Size",
-                                               "Font Size", "Thumbnail Size"}
+                            or el.label not in SLIDER_LABELS
                             or sum(other.label == el.label for other in elements.values()) != 1
-                            or set(cmd.args) != {"value"} or not isinstance(percent, str)
-                            or not SLIDER_PERCENT.fullmatch(percent)):
+                            or not valid_slider_wire(cmd.to_wire(""))):
                         return RiskAssessment(SafetyDecision.DENY, "slider_required")
                 if live and cmd.kind == CommandKind.SELECT and el.role != "AXPopUpButton":
                     return RiskAssessment(SafetyDecision.DENY, "dropdown_required")
@@ -437,6 +434,8 @@ class PermitIssuer:
 
     def action_proof(self, command: dict[str, Any], permit: DispatchPermit) -> str:
         """Bind the permit to every executable argument, independent of JSON ordering."""
+        if command["kind"] == "drag" and not valid_slider_wire(command):
+            raise ValueError("Unexpected slider payload")
         fields = ("text", "value", "keys", "target", "app", "position", "button", "expect",
                   "x", "y", "dx", "dy", "count", "ms")
         values = [permit.signature, command["kind"], command.get("element")]

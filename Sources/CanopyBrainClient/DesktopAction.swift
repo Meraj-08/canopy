@@ -14,6 +14,14 @@ public struct DesktopAction: Decodable, Sendable, Equatable {
     public let permit: DispatchPermitToken?
     public let actionProof: String?
 
+    // A typed CodingKeys container silently discards unknown targeting fields.
+    private struct WireKey: CodingKey {
+        let stringValue: String
+        var intValue: Int? { nil }
+        init(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { return nil }
+    }
+
     public init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
         id = try fields.decode(String.self, forKey: .id)
@@ -25,9 +33,31 @@ public struct DesktopAction: Decodable, Sendable, Equatable {
         if kind == "drag" {
             // Arguments ignores unknown keys, including unsigned x1/y1/x2/y2.
             let raw = try fields.decode([String: String].self, forKey: .args)
-            guard element != nil, raw.keys.count == 1, args.value != nil else {
+            let wire = try decoder.container(keyedBy: WireKey.self)
+            let keys = Set(wire.allKeys.map(\.stringValue))
+            let allowed = ["cmd_id", "kind", "element", "args", "permit", "action_proof", "line"]
+            guard keys.isSubset(of: allowed), let element, (1...99999).contains(element),
+                  raw.count == 1, let percent = args.value, let n = Int(percent),
+                  (0...100).contains(n), String(n) == percent else {
                 throw DecodingError.dataCorruptedError(forKey: .args, in: fields,
                                                        debugDescription: "Expected a slider reference and value only")
+            }
+            if keys.contains("line") {
+                let line = try wire.decode(String.self, forKey: WireKey(stringValue: "line"))
+                let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
+                guard parts.count == 3, parts[0].lowercased() == "drag", parts[1] == "#\(element)",
+                      parts[2] == percent || parts[2] == percent + "%" else {
+                    throw DecodingError.dataCorruptedError(forKey: .args, in: fields,
+                                                           debugDescription: "Conflicting slider command")
+                }
+            }
+            if permit != nil {
+                let nested = try fields.nestedContainer(keyedBy: WireKey.self, forKey: .permit)
+                guard nested.allKeys.allSatisfy({ DispatchPermitToken.CodingKeys(rawValue: $0.stringValue) != nil })
+                else {
+                    throw DecodingError.dataCorruptedError(forKey: .permit, in: fields,
+                                                           debugDescription: "Unexpected slider permit field")
+                }
             }
         }
     }

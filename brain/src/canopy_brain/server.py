@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -192,6 +193,7 @@ class BrainSession:
         elif cmd.kind == CommandKind.MOVE_WINDOW and cmd.args.get("position", "").strip().lower() == "undo":
             return {"ok": False, "status": "blocked", "reason": "Request undo explicitly"}
 
+        assessed_revision = self.observation_id
         # Tier-1 deterministic safety gate
         assessment = self.safety.evaluate(
             cmd,
@@ -261,6 +263,12 @@ class BrainSession:
         destination = normalize_app(cmd) if cmd.kind == CommandKind.OPEN else None
         if cmd.kind == CommandKind.OPEN and destination is None:
             return {"ok": False, "status": "blocked", "reason": "Unsupported application"}
+        slider_evidence = None
+        if cmd.kind == CommandKind.DRAG:
+            if assessed_revision != self.observation_id:
+                return {"ok": False, "status": "stale", "reason": "Slider observation changed"}
+            label = self.elements[cmd.element_ref].label
+            slider_evidence = f"AX slider {label} at {cmd.args['value']}% of range"
         command = cmd.to_wire(cmd_id)
         permit = self.permits.issue(session_id=self.session_id, cmd_id=cmd_id,
                                     target_app=target, frame_seq=self.latest_frame_seq)
@@ -268,6 +276,10 @@ class BrainSession:
         command["action_proof"] = self.permits.action_proof(command, permit)
         revision = self.observation_id
         result = await self.desktop.execute(command, permit.to_dict())
+        if slider_evidence and result["ok"] and (
+                result.get("evidence") != slider_evidence or self.observation_id != revision + 1):
+            result = dict(ok=False, status="unverified", retryable=False,
+                          reason="Slider may have changed. Missing matching readback or fresh observation.")
         # In tracked sessions the connection accepts exactly one AX snapshot
         # tagged with this pending action's ID. A partial change is never a
         # success, even when native readback supports an explicit Undo.
@@ -369,6 +381,13 @@ class BrainSession:
                 "results": results,
                 "budget": self.budget.report(),
             }
+
+        # Never allow a planner to reinterpret rejected drag syntax as a valid slider.
+        if (self.mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND)
+                and re.match(r"^\s*drag\s+(?:#|[+-]?\d|nan\b|inf\b)", scrubbed_text, re.I)):
+            task.status = "blocked"
+            task.summary = "Use drag #N PERCENT for an observed slider"
+            return {"task": task.to_dict(), "results": [], "route": "instant"}
 
         # 3. Try self-healing saved routine
         if routine := self.routines.get(scrubbed_text):
