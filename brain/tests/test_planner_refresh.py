@@ -96,6 +96,15 @@ class RefreshTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["task"]["status"], "timeout")
         self.assertFalse(self.actions)
 
+    async def test_challenge_before_planning_suppresses_egress_and_input(self):
+        for label in ["Human verification", "Verify you’re a human", "मैं रोबोट नहीं हूँ",
+                      "hCaptcha", "Confirm that   you are human", "I'm not a robot"]:
+            self.session.update_elements([control(8, label, enabled=False)])
+            outcome = await self.exercise("focus #8")
+            self.assertEqual(outcome["task"]["status"], "handoff")
+        self.assertFalse(self.prompts)
+        self.assertFalse(self.actions)
+
     async def test_no_guessed_hidden_disabled_or_truncated_controls(self):
         self.session.update_elements([control(1, secure=True), control(2, enabled=False)]
                                      + [control(i) for i in range(3, 163)])

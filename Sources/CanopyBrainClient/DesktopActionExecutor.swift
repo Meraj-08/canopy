@@ -25,6 +25,7 @@ public final class DesktopActionExecutor {
     private let windowHistory = WindowHistory()
     private var permits = LocalPermitGuard()
     private var nextReference = 1
+    private var requiresHuman = false
     private var app: NSRunningApplication?
     private var window: AXUIElement?
     private var focused: AXUIElement?
@@ -41,13 +42,14 @@ public final class DesktopActionExecutor {
     }
 
     public func captureScope() -> WindowCaptureScope? {
-        guard let app, let window, let bundle = app.bundleIdentifier, !app.isTerminated,
+        guard !requiresHuman, let app, let window, let bundle = app.bundleIdentifier, !app.isTerminated,
               documentMatches(window) else { return nil }
         return WindowCaptureScope.focused(pid: app.processIdentifier, bundle: bundle, observedWindow: window)
     }
 
     public func observe(bundleID: String? = nil) -> DesktopObservation? {
         let previousHandles = handles
+        requiresHuman = false
         let previousSnapshots = snapshots
         handles.removeAll()
         states.removeAll()
@@ -88,6 +90,14 @@ public final class DesktopActionExecutor {
             offset += 1
             let role = element.string(kAXRoleAttribute)
             if element.sensitive { continue }
+            if role == kAXStaticTextRole && (AXControlPolicy.humanCheck(in: element.string(kAXValueAttribute))
+                    || AXControlPolicy.humanCheck(in: label(element))) {
+                requiresHuman = true
+                let marker = AXElementSnapshot(ref: nextReference, role: role, label: "Human verification",
+                                               frame: [0, 0, 0, 0], enabled: false)
+                nextReference += 1
+                return .init(bundleID: bundle, elements: [marker])
+            }
             if AXTreeCrawler.interactiveRoles.contains(role) || ["AXScrollArea", "AXScrollBar"].contains(role) {
                 let frame = AXTreeCrawler.frameAttribute(element) ?? .zero
                 let name = label(element)
@@ -191,7 +201,7 @@ public final class DesktopActionExecutor {
     public func execute(_ action: DesktopAction, sessionID: String, mode: BrainExecutionMode) async -> DesktopResult {
         let lease = editLease
         clearReview()
-        guard !Task.isCancelled, mode == .drive || mode == .background else {
+        guard !requiresHuman, !Task.isCancelled, mode == .drive || mode == .background else {
             return .failure("Execution disabled")
         }
         guard let target = app, !target.isTerminated, let bundle = target.bundleIdentifier,

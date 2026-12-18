@@ -45,8 +45,9 @@ Read feedback in chronological order. If it already covers every requested step,
 you MUST issue done "summary" instead of starting over. Never repeat a completed step. Use say "reason" to
 hand back control if the goal cannot be safely accomplished. No markdown."""
 
-CHALLENGE = re.compile(r"\b(captcha|recaptcha|verify (?:that )?you(?:'re| are) human|"
-                       r"checking your browser|human verification|security challenge)\b", re.I)
+CHALLENGE = re.compile(r"\b((?:re|h)?captcha|(?:verify|confirm) (?:that )?you(?:['’]re| are) (?:a )?human|"
+                       r"checking your browser|human verification|security challenge|i['’]m not a robot)\b"
+                       r"|आप इंसान हैं|मैं रोबोट नहीं", re.I)
 ALLOWED = {K.OPEN, K.NEW_DOCUMENT, K.MOVE_WINDOW, K.MAXIMIZE, K.MINIMIZE, K.FOCUS, K.AX_SET,
            K.TYPE, K.SCROLL, K.AX_PRESS, K.CLICK, K.INSPECT, K.VERIFY,
            K.MENU, K.SELECT, K.PRESS, K.DRAG, K.WAIT}
@@ -54,7 +55,7 @@ GUARD = PromptInjectionGuard()
 
 
 def challenge_visible(elements: dict[int, AXElement]) -> bool:
-    return any(CHALLENGE.search(e.label) for e in elements.values() if not e.secure)
+    return any(CHALLENGE.search(" ".join(e.label.split())) for e in elements.values() if not e.secure)
 
 
 def _visible_controls(session: BrainSession) -> list[AXElement]:
