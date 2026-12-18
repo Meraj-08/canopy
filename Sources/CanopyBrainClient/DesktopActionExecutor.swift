@@ -47,7 +47,36 @@ public final class DesktopActionExecutor {
         return WindowCaptureScope.focused(pid: app.processIdentifier, bundle: bundle, observedWindow: window)
     }
 
+    // A fresh local identity on every binding also retires guidance when an
+    // editor reuses a window for another document. Never put this on the wire.
+    private var binding = UUID()
+
+    /// Passive checks only validate the observed handle. They must never call
+    /// observe(), rebind action references or satisfy interruption recovery.
+    public func overlayTarget(background: Bool) -> (identity: UUID, frame: CGRect)? {
+        guard let app, let window, !app.isTerminated, !app.isHidden,
+              background || app.isActive else { return nil }
+        let root = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(root, 0.04)
+        guard let current = root.element(kAXFocusedWindowAttribute), current == window else { return nil }
+        AXUIElementSetMessagingTimeout(current, 0.04)
+        guard current.bool(kAXMinimizedAttribute) == false,
+              let frame = AXTreeCrawler.frameAttribute(current) else { return nil }
+        return (binding, frame)
+    }
+
+    /// Reject a control that moved or changed while the planner was running.
+    public func guidanceFrame(ref: Int) -> CGRect? {
+        guard let handle = handles[ref], let snapshot = snapshots[ref] else { return nil }
+        guard !handle.sensitive,
+              handle.string(kAXRoleAttribute) == snapshot.role, label(handle) == snapshot.label,
+              let frame = AXTreeCrawler.frameAttribute(handle),
+              snapshot.frame == [frame.minX, frame.minY, frame.width, frame.height] else { return nil }
+        return frame
+    }
+
     public func observe(bundleID: String? = nil) -> DesktopObservation? {
+        binding = UUID()
         let previousHandles = handles
         requiresHuman = false
         let previousSnapshots = snapshots

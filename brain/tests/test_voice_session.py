@@ -237,3 +237,40 @@ class TestTaskLifecycle(VoiceSessionFixture):
         await self.read("task.started")
         self.assertEqual((await self.read("task.updated")).data["task"]["status"], "undo_empty")
         await self.read("budget.update")
+
+
+class TestGuideMarkers(VoiceSessionFixture):
+    options = {"mode": "guide", "capabilities": ["task.started"]}
+    revision = "3818c6fe-5841-43bb-b15f-8feebe09c201"
+
+    async def guide(self, commands, expected=None):
+        self.session.router.stream_plan = AsyncMock(return_value=("fake", commands, 0))
+        self.submit("input.text.append", text="Show the requested control")
+        await self.read("task.started")
+        if expected:
+            marker = await self.read("overlay.draw")
+            self.assertEqual(marker.data, {"element": 7, "kind": expected,
+                                            "coordinate_space": "ax_element",
+                                            "guidance_revision": self.revision})
+        await self.read("task.updated")
+        await self.read("budget.update")
+
+    def observe(self, revision, secure=False):
+        self.submit("ax.elements", active_app="com.apple.TextEdit", guidance_revision=revision,
+                    elements=[{"ref": 7, "role": "AXButton", "label": "Find", "secure": secure}])
+
+    async def test_one_observation_one_turn(self):
+        self.observe(self.revision)
+        await self.guide(["box #7"], "box")
+        await self.guide(["box #7"])
+        self.observe(self.revision)
+        await self.guide(["ellipse #7", "clear", "circle #7"], "circle")
+
+    async def test_unsafe_or_unbound_draws_are_suppressed(self):
+        for revision in (None, "bad", 123):
+            self.observe(revision)
+            await self.guide(["circle #7"])
+        self.observe(self.revision)
+        await self.guide(["box 10 20 30 40", "box #9"])
+        self.observe(self.revision, secure=True)
+        await self.guide(["box #7"])
