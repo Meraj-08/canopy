@@ -6,9 +6,14 @@ import Testing
 @Suite("MilestoneATests")
 struct MilestoneATests {
     @Test func serverEventParsesDrawBudgetPrivacyAndActionEnvelopes() {
-        let drawJSON = #"{"type":"overlay.draw","data":{"id":"d1","kind":"arrow","x":0.2,"y":0.3,"width":0.1,"height":0.05,"label":"Click Save"}}"#
+        let revision = UUID()
+        let drawJSON = #"{"type":"overlay.draw","data":{"guidance_revision":"\#(revision.uuidString)","coordinate_space":"display","id":"d1","kind":"arrow","x":0.2,"y":0.3,"width":0.1,"height":0.05,"label":"Click Save"}}"#
         let drawEvent = BrainServerEvent.parse(jsonString: drawJSON)
-        #expect(drawEvent == .drawAnnotation(id: "d1", kind: "arrow", x: 0.2, y: 0.3, width: 0.1, height: 0.05, label: "Click Save"))
+        #expect(drawEvent == .drawAnnotation(revision: revision, id: "d1", kind: "arrow", x: 0.2, y: 0.3, width: 0.1, height: 0.05, label: "Click Save"))
+
+        #expect(BrainServerEvent.parse(jsonString: drawJSON.replacingOccurrences(of: "display", with: "window")) == nil)
+        #expect(BrainServerEvent.parse(jsonString: drawJSON.replacingOccurrences(of: "guidance_revision", with: "other")) == nil)
+        #expect(BrainServerEvent.parse(jsonString: #"{"type":"overlay.draw","data":{}}"#) == nil)
 
         let budgetJSON = #"{"type":"budget.update","data":{"calls":3,"input_tokens":1200,"output_tokens":400,"spent_usd":0.012,"max_usd":2.0,"remaining_usd":1.988}}"#
         if case .budgetUpdate(let report) = BrainServerEvent.parse(jsonString: budgetJSON) {
@@ -22,7 +27,10 @@ struct MilestoneATests {
         #expect(BrainServerEvent.parse(jsonString: privacyJSON) == .privacyRedacted(count: 2))
 
         let clearJSON = #"{"type":"overlay.clear","data":{}}"#
-        #expect(BrainServerEvent.parse(jsonString: clearJSON) == .clearOverlay)
+        #expect(BrainServerEvent.parse(jsonString: clearJSON) == .clearOverlay(revision: nil))
+        let scoped = #"{"type":"overlay.clear","data":{"guidance_revision":"\#(revision.uuidString)"}}"#
+        #expect(BrainServerEvent.parse(jsonString: scoped) == .clearOverlay(revision: revision))
+        #expect(BrainServerEvent.parse(jsonString: scoped.replacingOccurrences(of: revision.uuidString, with: "bad")) == nil)
     }
 
     @Test func pcm16ResamplerDownsamplesAndComputesRMS() {

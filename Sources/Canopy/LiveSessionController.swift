@@ -25,7 +25,10 @@ final class LiveSessionController: ObservableObject {
     private let capturer = LiveScreenCapturer()
     private let audio = AudioCaptureStreamer()
     private lazy var overlayController = OverlayWindowController(
-        targetFrame: { [weak self] in self?.executor?.observedWindowFrame },
+        target: { [weak self] in
+            guard let self else { return nil }
+            return self.executor?.overlayTarget(background: self.activeMode == .background)
+        },
         invalidateGuidance: { [weak self] in self?.invalidateGuidance() }
     )
     private let inputDriver = LiveCGEventDriver()
@@ -61,14 +64,17 @@ final class LiveSessionController: ObservableObject {
                 try await ensureConnected(mode: mode)
                 guard requestedGeneration == generation, let conn = connection else { return }
                 companion.transition(to: .thinking, text: trimmed)
+                overlayController.show()
+                overlayController.update(annotations: annotationStore.items, companion: companion)
+
                 guard !taskStarted else { return }
-                try await observeTarget(on: conn, refresh: liveEnabled && activeMode == .background, showOverlay: true)
-                guard requestedGeneration == generation else { return }
-                guard !taskStarted else { return }
+                try await observeTarget(on: conn, refresh: liveEnabled && activeMode == .background)
+                guard requestedGeneration == generation, connection === conn, !taskStarted else { return }
                 statusLine = "Sent (\(mode.rawValue))"
                 try await conn.sendTextRequest(trimmed)
             } catch {
                 guard requestedGeneration == generation else { return }
+                overlayController.clearGuidance()
                 statusLine = "Brain error: \(error.localizedDescription)"
                 companion.transition(to: .stopped, text: statusLine)
                 overlayController.update(annotations: annotationStore.items, companion: companion)
@@ -175,12 +181,12 @@ final class LiveSessionController: ObservableObject {
     }
 
     private func observeTarget(on conn: BrainConnection, refresh: Bool = false,
-                               after actionID: String? = nil, voiceQuery: String? = nil,
-                               showOverlay: Bool = false) async throws {
-        guard let executor else { return }
+                               after actionID: String? = nil, voiceQuery: String? = nil) async throws {
+        guard let executor else { throw CancellationError() }
         observationGeneration &+= 1
         let observationID = observationGeneration
         let mediaID = mediaGeneration
+        overlayController.clearGuidance()
         let target = refresh ? observedBundle : nil
         if refresh && activeMode == .background && target == nil {
             throw BrainProtocolError.invalidEnvelope("Background target unavailable")
@@ -188,7 +194,6 @@ final class LiveSessionController: ObservableObject {
         guard let observation = executor.observe(bundleID: target),
               activeMode != .drive || NSWorkspace.shared.frontmostApplication?.bundleIdentifier == observation.bundleID
         else {
-            invalidateGuidance()
             overlayController.refreshTarget()
             if let voiceQuery {
                 try await conn.replyToVoiceQuery(voiceQuery, observation: nil)
@@ -201,16 +206,18 @@ final class LiveSessionController: ObservableObject {
             }
             return
         }
-        if observedBundle != observation.bundleID { invalidateGuidance() }
         observedBundle = observation.bundleID
-        if showOverlay {
-            overlayController.show()
-            overlayController.update(annotations: annotationStore.items, companion: companion)
+        // The live-media handshake and recovery-only observations are status only.
+        let revision: UUID?
+        if isRunning || voiceQuery != nil {
+            revision = overlayController.beginGuidance()
         } else {
             overlayController.refreshTarget()
+            revision = nil
         }
         if voiceQuery == nil {
-            try await conn.sendAXElements(observation.elements, activeApp: observation.bundleID, after: actionID)
+            try await conn.sendAXElements(observation.elements, activeApp: observation.bundleID,
+                                          after: actionID, guidanceRevision: revision)
         }
         // Recheck both the AX target and the user's sharing consent after
         // ScreenCaptureKit yields. Missing/unsafe captures leave this turn AX-only.
@@ -226,7 +233,7 @@ final class LiveSessionController: ObservableObject {
             let sameTarget = sameWindow && (activeMode == .background ||
                 NSWorkspace.shared.frontmostApplication?.bundleIdentifier == observation.bundleID)
             try await conn.replyToVoiceQuery(voiceQuery, observation: sameTarget ? observation : nil,
-                                             frame: sameTarget ? frame : nil)
+                                             frame: sameTarget ? frame : nil, guidanceRevision: sameTarget ? revision : nil)
         } else if sameWindow, let frame {
             try await conn.sendScreenFrame(jpeg: frame.jpeg, seq: frame.seq)
         }
@@ -304,20 +311,25 @@ final class LiveSessionController: ObservableObject {
         let current = mediaGeneration
         isLiveStreaming = true
         companion.transition(to: .listening, text: "Live voice + screen")
+        overlayController.show()
+        overlayController.update(annotations: [], companion: companion)
 
         do {
-            try await observeTarget(on: conn, refresh: true, showOverlay: true)
-            guard connection === conn, current == mediaGeneration else { return }
-            try audio.startMicrophone { [weak self] pcm, seq, rms in
-                Task { @MainActor [weak self] in
-                    guard let self, self.connection === conn, self.isLiveStreaming,
-                          current == self.mediaGeneration else { return }
-                    self.companion.updateAudioLevel(rms)
-                    self.overlayController.update(annotations: self.annotationStore.items, companion: self.companion)
-                    try? await conn.sendAudioPCM16(pcm, seq: seq)
+            try await observeTarget(on: conn, refresh: true)
+            guard connection === conn, current == mediaGeneration, liveEnabled, !Task.isCancelled else { return }
+            try overlayController.startWhileListening {
+                try audio.startMicrophone { [weak self] pcm, seq, rms in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.connection === conn, self.isLiveStreaming,
+                              current == self.mediaGeneration else { return }
+                        self.companion.updateAudioLevel(rms)
+                        self.overlayController.update(annotations: self.annotationStore.items, companion: self.companion)
+                        try? await conn.sendAudioPCM16(pcm, seq: seq)
+                    }
                 }
             }
         } catch {
+            guard connection === conn, current == mediaGeneration else { return }
             await stopLiveMedia()
             throw error
         }
@@ -329,8 +341,10 @@ final class LiveSessionController: ObservableObject {
         mediaGeneration += 1
         isLiveStreaming = false
         audio.stop()
+        overlayController.clearGuidance()
         await capturer.stop()
         if notifyBrain { try? await conn?.setLive(false) }
+        guard connection === conn, !isLiveStreaming else { return }
         companion.transition(to: .idle, text: "Canopy ready")
         overlayController.update(annotations: annotationStore.items, companion: companion)
     }
@@ -347,10 +361,10 @@ final class LiveSessionController: ObservableObject {
                 overlayController.update(annotations: annotationStore.items, companion: companion)
             }
 
-        case .drawAnnotation(let id, let kind, let x, let y, let w, let h, let label):
-            overlayController.show()
+        case .drawAnnotation(let revision, let id, let kind, let x, let y, let w, let h, let label):
+            guard taskStarted else { return }
             let unit = CGRect(x: x, y: y, width: w, height: h)
-            guard let rect = overlayController.annotationRect(unit) else { return }
+            guard let rect = overlayController.annotationRect(unit, revision: revision) else { return }
             let mappedKind = AnnotationKind(rawValue: kind.lowercased()) ?? .circle
             let ann = ScreenAnnotation(id: id, kind: mappedKind, rect: rect, label: label)
             _ = annotationStore.add(ann)
@@ -358,8 +372,8 @@ final class LiveSessionController: ObservableObject {
             companion.transition(to: .guiding, text: label ?? "Guiding")
             overlayController.update(annotations: annotationStore.items, companion: companion)
 
-        case .clearOverlay:
-            invalidateGuidance()
+        case .clearOverlay(let revision):
+            overlayController.clearGuidance(revision: revision)
 
         case .voiceObservation(let requestID):
             guard let conn = connection, liveEnabled, isLiveStreaming, !taskStarted else { return }
@@ -397,6 +411,7 @@ final class LiveSessionController: ObservableObject {
             taskStarted = false
             reviewPanel.dismiss()
             executor?.clearReview()
+            overlayController.clearGuidance()
             statusLine = summary.isEmpty ? status : summary
             isRunning = false
             companion.transition(to: isLiveStreaming ? .listening : .idle, text: statusLine)
@@ -435,6 +450,7 @@ final class LiveSessionController: ObservableObject {
             audio.playVoiceOut(pcm16: pcm16)
 
         case .error(let msg):
+            overlayController.clearGuidance()
             statusLine = "Error: \(msg)"
             // A rejected second command or bad packet does not finish the worker.
             isRunning = taskStarted
@@ -447,6 +463,7 @@ final class LiveSessionController: ObservableObject {
 
     private func presentReview(_ review: EditReview) {
         guard let executor, let conn = connection else { return }
+        overlayController.clearGuidance()
         let reply: @MainActor (Bool) -> Void = { [weak self] approved in
             guard let self, self.connection === conn else { return }
             let enabled = UserDefaults.standard.object(forKey: "canopy.confirmations") as? Bool ?? true
@@ -469,6 +486,7 @@ final class LiveSessionController: ObservableObject {
     private func executeServerAction(_ action: DesktopAction) async {
         guard let executor, let conn = connection, let sid = await conn.sessionID,
               connection === conn, !Task.isCancelled else { return }
+        overlayController.clearGuidance()
         companion.transition(to: .acting, text: action.kind)
         overlayController.update(annotations: annotationStore.items, companion: companion)
         if activeMode == .drive && !UserDefaults.standard.bool(forKey: "canopy.driveConsent") {

@@ -40,20 +40,32 @@ public final class DesktopActionExecutor {
         self.requiredDocument = requiredDocument
     }
 
-    /// Global AX points for local overlay placement, independent of screen sharing.
-    /// Read the same window handle used for actions, including background targets.
-    public var observedWindowFrame: CGRect? {
-        guard let app, !app.isTerminated, let window else { return nil }
-        return AXTreeCrawler.frameAttribute(window)
-    }
-
     public func captureScope() -> WindowCaptureScope? {
         guard let app, let window, let bundle = app.bundleIdentifier, !app.isTerminated,
               documentMatches(window) else { return nil }
         return WindowCaptureScope.focused(pid: app.processIdentifier, bundle: bundle, observedWindow: window)
     }
 
+    // A fresh local identity on every binding also retires guidance when an
+    // editor reuses a window for another document. Never put this on the wire.
+    private var binding = UUID()
+
+    /// Passive checks only validate the observed handle. They must never call
+    /// observe(), rebind action references or satisfy interruption recovery.
+    public func overlayTarget(background: Bool) -> (identity: UUID, frame: CGRect)? {
+        guard let app, let window, !app.isTerminated, !app.isHidden,
+              background || app.isActive else { return nil }
+        let root = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(root, 0.04)
+        guard let current = root.element(kAXFocusedWindowAttribute), current == window else { return nil }
+        AXUIElementSetMessagingTimeout(current, 0.04)
+        guard current.bool(kAXMinimizedAttribute) == false,
+              let frame = AXTreeCrawler.frameAttribute(current) else { return nil }
+        return (binding, frame)
+    }
+
     public func observe(bundleID: String? = nil) -> DesktopObservation? {
+        binding = UUID()
         let previousHandles = handles
         let previousSnapshots = snapshots
         handles.removeAll()

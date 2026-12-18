@@ -12,8 +12,8 @@ public enum BrainConnectionState: String, Sendable, Equatable {
 public enum BrainServerEvent: Sendable, Equatable {
     case sessionCreated(sessionID: String)
     case statusUpdate(String)
-    case drawAnnotation(id: String, kind: String, x: Double, y: Double, width: Double, height: Double, label: String?)
-    case clearOverlay
+    case drawAnnotation(revision: UUID, id: String, kind: String, x: Double, y: Double, width: Double, height: Double, label: String?)
+    case clearOverlay(revision: UUID?)
     case voiceObservation(requestID: String)
     case execute(DesktopAction)
     case review(EditReview)
@@ -47,17 +47,23 @@ public enum BrainServerEvent: Sendable, Equatable {
             return .statusUpdate(msg)
 
         case "overlay.draw", "draw":
+            // A screenshot may be window-relative. Never guess its coordinate space.
+            guard data["coordinate_space"] as? String == "display",
+                  let value = data["guidance_revision"] as? String,
+                  let revision = UUID(uuidString: value) else { return nil }
             let id = (data["id"] as? String) ?? UUID().uuidString
             let kind = (data["kind"] as? String) ?? (data["shape"] as? String) ?? "circle"
-            let x = (data["x"] as? Double) ?? 0.5
-            let y = (data["y"] as? Double) ?? 0.5
-            let w = (data["width"] as? Double) ?? (data["w"] as? Double) ?? 0.08
-            let h = (data["height"] as? Double) ?? (data["h"] as? Double) ?? 0.08
+            guard let x = data["x"] as? Double, let y = data["y"] as? Double,
+                  let w = (data["width"] ?? data["w"]) as? Double,
+                  let h = (data["height"] ?? data["h"]) as? Double else { return nil }
             let label = data["label"] as? String
-            return .drawAnnotation(id: id, kind: kind, x: x, y: y, width: w, height: h, label: label)
+            return .drawAnnotation(revision: revision, id: id, kind: kind, x: x, y: y, width: w, height: h, label: label)
 
         case "overlay.clear", "draw.clear":
-            return .clearOverlay
+            // Keep explicit global clears, but never promote a malformed scoped clear to global.
+            guard let raw = data["guidance_revision"] else { return .clearOverlay(revision: nil) }
+            guard let value = raw as? String, let revision = UUID(uuidString: value) else { return nil }
+            return .clearOverlay(revision: revision)
 
         case "ax.query":
             guard data["purpose"] as? String == "voice",
@@ -249,21 +255,24 @@ public actor BrainConnection {
     }
 
     public func sendAXElements(_ elements: [AXElementSnapshot], activeApp: String? = nil,
-                               after actionID: String? = nil) async throws {
+                               after actionID: String? = nil, guidanceRevision: UUID? = nil) async throws {
         let encoded = try JSONEncoder().encode(elements)
         let jsonArray = try JSONSerialization.jsonObject(with: encoded)
         var data = ["elements": jsonArray]
         if let activeApp { data["active_app"] = activeApp }
         if let actionID { data["cmd_id"] = actionID }
+        if let guidanceRevision { data["guidance_revision"] = guidanceRevision.uuidString }
         try await sendEnvelope(type: "ax.elements", data: data)
     }
 
     /// The server waits for the exact advertised frame before starting inference.
     /// No frame sequence means this utterance uses fresh accessibility data alone.
     public func replyToVoiceQuery(_ id: String, observation: DesktopObservation?,
-                                  frame: (seq: UInt32, jpeg: Data)? = nil) async throws {
+                                  frame: (seq: UInt32, jpeg: Data)? = nil,
+                                  guidanceRevision: UUID? = nil) async throws {
         var data: [String: Any] = ["request_id": id]
         if let observation {
+            if let guidanceRevision { data["guidance_revision"] = guidanceRevision.uuidString }
             data["active_app"] = observation.bundleID
             data["elements"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(observation.elements))
             if let frame { data["frame_seq"] = frame.seq }
