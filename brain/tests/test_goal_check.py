@@ -41,6 +41,12 @@ class GoalCheckTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("ignore", str(self.prompts[-1]))
         self.assertEqual(len(self.prompts[-1]["receipts"]), 1)
 
+    async def test_export_after_activation_stays_unverified(self):
+        status = await self.run_case([["open Calculator"], ["done ok"], ["complete"]],
+                                     goal="Open Calculator and export the result as PDF")
+        self.assertEqual(status, "unverified")
+        self.assertEqual(len(self.prompts), 2)
+
     async def test_mismatched_readback_or_destination(self):
         self.assertEqual(await self.run_case([["open Calculator"]], after="com.apple.Notes"), "stale")
         self.assertEqual(await self.run_case([["open com.evil.test"]]), "blocked")
@@ -88,7 +94,7 @@ class GoalCheckTests(unittest.IsolatedAsyncioTestCase):
 class CompoundEvidenceTests(unittest.IsolatedAsyncioTestCase):
     """Model agreement cannot replace missing effects or change their order."""
 
-    async def check(self, goal, commands, expected, *, final=None):
+    async def check(self, goal, commands, expected, *, final=None, evidence="AX readback matched"):
         from canopy_brain.commands import parse_command
         from canopy_brain.goal_check import normalize_app, receipt, verify_goal
 
@@ -98,7 +104,7 @@ class CompoundEvidenceTests(unittest.IsolatedAsyncioTestCase):
         for line in commands:
             cmd = parse_command(line)
             destination = normalize_app(cmd) if cmd.kind.value == "open" else session.active_app
-            rows.append(receipt(cmd, session.active_app, destination, "AX readback matched", goal))
+            rows.append(receipt(cmd, session.active_app, destination, evidence, goal))
             session.active_app = destination
         if final:
             session.active_app = final
@@ -112,6 +118,61 @@ class CompoundEvidenceTests(unittest.IsolatedAsyncioTestCase):
             session.router.stream_plan.assert_not_called()
             self.assertEqual(latency, 0)
         return rows
+
+    async def test_unsupported_outcomes_veto_even_a_positive_reviewer(self):
+        for goal in (
+            "Export the image",
+            "Frobnicate it",
+            "!!!",
+            "Open Adobe Photoshop and export poster.png",
+            "Open Photoshop;export poster.png",
+            "Open Photoshop and design a poster",
+            "Open Photoshop then frobnicate it then inspect Photoshop",
+            "Render a portrait in Photoshop on the left",
+            "Open Photoshop to export the image",
+            "Open poster.png in Photoshop",
+            "Open the exported file",
+            "Verify Photoshop exported the poster",
+            "Move the image to the left",
+            "Edit the poster",
+            "Open Photoshop and save the file",
+        ):
+            with self.subTest(goal=goal):
+                await self.check(goal, ["open com.adobe.Photoshop", "move_window Photoshop left",
+                                        "type poster.png", "inspect Photoshop"], False,
+                                 evidence="Export verified: poster.png")
+
+    async def test_document_and_filename_are_not_artifact_evidence(self):
+        commands = ["open TextEdit", "new_document", "type poster.pdf"]
+        goal = 'Open TextEdit, create a blank document and type "poster.pdf"'
+        await self.check(goal, commands, True)
+        for suffix in (" and export it", " and generate a poster", " to save the file"):
+            with self.subTest(suffix=suffix):
+                await self.check(goal + suffix, commands, False)
+        for goal in ("Create a new file", "Create a new file named poster.pdf"):
+            with self.subTest(goal=goal):
+                await self.check(goal, commands, False)
+        await self.check('Type "export and save the poster"', ["type export and save the poster"], True)
+
+    async def test_supported_clauses_still_require_matching_receipts(self):
+        goal = "Open Adobe Photoshop on the left and inspect Photoshop"
+        commands = ["open com.adobe.Photoshop", "move_window Photoshop left", "inspect Photoshop"]
+        await self.check(goal, commands, True)
+        await self.check(goal, commands[::2], False)
+        await self.check(goal, commands, False, evidence=" ")
+        await self.check("लिखो नमस्ते", ["type नमस्ते"], True)
+        await self.check("लिखो नमस्ते", ["type hello"], False)
+        await self.check("Type hello in Notes", ["open Notes", "type hello"], True)
+        await self.check("Type hello in Notes", ["open TextEdit", "type hello"], False)
+        await self.check("Type hello in Notes", ["open Notes", "type goodbye"], False)
+
+    async def test_visual_card_goal_cannot_hide_an_extra_outcome(self):
+        goal = ("Use the two app names in the test card image. Open each once from left to right, "
+                "including the first even if already active. Finish after both activations.")
+        commands = ["open Calculator", "open TextEdit"]
+        await self.check(goal, commands, True)
+        await self.check(goal, commands[:1], False)
+        await self.check(goal + " Export the image.", commands, False)
 
     async def test_missing_effects_cannot_be_replaced_by_inspection_or_activation(self):
         partial = ["open TextEdit", "inspect TextEdit", "verify com.apple.TextEdit"]

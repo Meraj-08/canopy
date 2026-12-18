@@ -106,7 +106,7 @@ def activation_targets(goal: str) -> tuple[list[str], str] | None:
     """Only recognize entire sequences of explicit activation clauses.
 
     Compare identities and order, never substrings of the user's request. Unknown
-    clauses (such as a requested edit) must go through general outcome review.
+    clauses (such as a requested edit) need separate evidence checks.
     """
     parts = re.split(r"(?:,? (?:and )?then | and |[.,] +)", " ".join(goal.lower().split()).rstrip(".!"))
     expected = []
@@ -138,6 +138,7 @@ _QUOTED = re.compile(r'''"[^"]*"|“[^”]*”|‘[^’]*’|(?<!\w)'[^']*'(?!\w
 _SPLIT = re.compile(r"[,;.!?।] | (?:and then|then|and|फिर|और|phir|aur) ", re.I)
 _APPS = {alias: bundle for bundle, name in APP_NAMES.items()
          for alias, canonical in APP_ALIASES.items() if name == canonical}
+_APPS.update({name.lower(): bundle for bundle, name in APP_NAMES.items()})
 _NAMED = re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, sorted(_APPS, key=len, reverse=True))) + r")(?!\w)")
 _POSITION = re.compile(r"\b((?:(?:top|bottom)[ -])?(?:left|right)|center)(?: half| side| corner)?"
                        r"(?: on (?:display|monitor) ([1-9]\d?))?\b")
@@ -148,9 +149,12 @@ _NEW_DOCUMENT = re.compile(
     r"(?:नया|खाली) (?:खाली )?(?:दस्तावेज़?|डॉक्यूमेंट|डॉक्युमेंट|फ़ाइल) (?:बनाओ|खोलो))", re.I)
 
 
-_DICTATION = re.compile(r"(?:type|लिखो|likho) ([\w\-]+(?: [\w\-]+){0,12})", re.I)
+_DESTINATION = rf"(?: (?:in|into|to) (?:the )?({_NAMED.pattern}))?"
+# Python's \w excludes Devanagari vowel signs and the virama.
+_WORD = r"[\w\u0900-\u0963\-]+"
+_DICTATION = re.compile(rf"(?:type|लिखो|likho) ({_WORD}(?: {_WORD}){{0,12}}?){_DESTINATION}", re.I)
 _PREFIX = re.compile(r"^(?:(?:please|first|next|then|finally|and|फिर|और|phir|aur) )+", re.I)
-_WRITE_TARGET = re.compile(r"(?:^| )(?:in|into|to) (?:the )?(" + _NAMED.pattern + ")")
+_DOCUMENT_APP = re.compile(r"(?:in|with|using) (?:text ?edit|टेक्स्ट एडिट)")
 _LAYOUT = {"move_window", "maximize"}
 _QUANTITIES = {"both": 2, "two": 2, "three": 3, "four": 4, "2": 2, "3": 3, "4": 4}
 
@@ -176,7 +180,7 @@ def allows_textedit_creation(goal: str) -> bool:
         if match := _NEW_DOCUMENT.match(part):
             # An unfamiliar application or destination is a handoff.
             suffix = part[match.end():].strip()
-            if suffix and not re.fullmatch(r"(?:in|with|using) (?:text ?edit|टेक्स्ट एडिट)", suffix):
+            if suffix and not _DOCUMENT_APP.fullmatch(suffix):
                 return False
             return (_APPS[named[0]] if named else scope) in (None, "com.apple.TextEdit")
         if named and re.match(r"^(?:bring|open|activate|launch|switch (?:back )?to|focus) ", part):
@@ -190,7 +194,7 @@ def _matches_parameters(index: int, part: str, row: dict) -> bool:
         literals = re.findall(r"\ufffc(\d{1,8})", part)
         if literals:
             return int(literals[-1]) in row.get("matching_literal_ids", [])
-        if _DICTATION.fullmatch(part) and not _WRITE_TARGET.search(part):
+        if _DICTATION.fullmatch(part):
             return index in row.get("dictation_clauses", [])
     elif action == "move_window":
         position = row.get("position", "").lower()
@@ -214,11 +218,31 @@ def _matches_parameters(index: int, part: str, row: dict) -> bool:
     return True
 
 
+# Match whole effects. A recognized verb or app inside a longer request is
+# insufficient, e.g. "open poster.png in Photoshop" or "edit the poster".
+_APP_REF = _NAMED.pattern
+_WINDOW = rf"(?:(?:the )?(?:{_APP_REF}(?: window)?|it|(?:active |current )?window))"
+_PLACEMENT = rf"(?:(?:to|on|at) )?(?:the )?{_POSITION.pattern}"
+_OPEN = re.compile(
+    rf"(?:bring|open|activate|launch|switch (?:back )?to|focus) {_APP_REF}"
+    rf"(?: to the (?:foreground|front))?(?: first)?(?: (?P<placement>{_PLACEMENT}))?"
+    rf"|{_APP_REF} (?:खोलो|kholo)")
+_MOVE = re.compile(
+    rf"(?:(?:move|place|snap|position|arrange|tile|resize) (?:{_WINDOW} )?|{_APP_REF} ){_PLACEMENT}")
+_LITERAL_WRITE = re.compile(
+    rf"(?:type|insert|enter|write|append|replace|fill|edit|लिखो|likho) "
+    rf"(?:(?:the )?(?:text|selection|search box|field) with )?\ufffc\d+{_DESTINATION}")
+_VISUAL_APPS = re.compile(
+    r"(?:read|use) (?:the )?(both|two|three|four|[234]) (?:app|application) names in the (?:test card )?image "
+    r"(?:open|launch|activate) (?:each|both|all)( once)?(?: from left to right)?"
+    r"(?: including the first even if already active)?(?: finish after both activations)?")
+
+
 def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None) -> bool:
     """Veto missing or contradictory evidence before asking the reviewer.
 
     Match explicit effects once, in order and in the requested application.
-    Unrecognized clauses still need independent review. This check never grants
+    Unknown effects (including export) have no receipt type. This check never grants
     completion or expands what the planner can execute.
     """
     if not goal.strip() or not receipts or not final_app:
@@ -234,16 +258,15 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
         return False
 
     clauses = _clauses(goal)
+    if not any(clauses):
+        return False
     # Visual requests can specify how many apps must be activated without
     # naming them in the prompt. The reviewer still checks their identities.
     masked = " ".join(clauses).lower()
-    count_match = re.search(r"\b(both|two|three|four|[234]) (?:apps?|applications?|activations?)\b", masked)
-    if count_match and re.search(r"\b(?:open|launch|activate) (?:each|both|all|the|two|three|four|[234])\b", masked):
+    if visual := _VISUAL_APPS.fullmatch(masked):
         opened = [r["after"] for r in receipts if r["action"] == "open"]
-        if len(set(opened)) < _QUANTITIES[count_match[1]]:
-            return False
-        if "once" in masked and len(opened) != len(set(opened)):
-            return False
+        return (len(set(opened)) == _QUANTITIES[visual[1]]
+                and (not visual[2] or len(opened) == len(set(opened))))
 
     remaining = iter(receipts)
     scope = None
@@ -259,48 +282,56 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
 
         named = _NAMED.search(part)
         target = _APPS[named[0]] if named else None
-        if _NEW_DOCUMENT.match(part):
-            scope = target or scope or "com.apple.TextEdit"
-            if scope != "com.apple.TextEdit" or not any(
-                r["action"] == "new_document" and r["after"] == scope for r in remaining
-            ):
+        if document := _NEW_DOCUMENT.match(part):
+            # A blank editor has no verified filesystem identity.
+            if document[0].endswith("file") or "फ़ाइल" in document[0]:
                 return False
-            continue
-        if (re.match(r"^(?:bring|open|activate|launch|switch (?:back )?to|focus) ", part)
-                or part.endswith((" खोलो", " kholo"))):
-            if target:
-                scope = target
-                if not any(r["action"] == "open" and r["after"] == target for r in remaining):
-                    return False
-            # "Open TextEdit on the left" also requests placement.
-            if not target or not _POSITION.search(part):
+            suffix = part[document.end():].strip()
+            if suffix and not _DOCUMENT_APP.fullmatch(suffix):
+                return False
+            scope = target or scope or "com.apple.TextEdit"
+            if scope != "com.apple.TextEdit":
+                return False
+            actions = {"new_document"}
+        elif activation := _OPEN.fullmatch(part):
+            scope = target
+            if not any(r["action"] == "open" and r["after"] == target for r in remaining):
+                return False
+            if not activation["placement"]:
                 continue
-
-        if re.match(r"^(?:type|insert|enter|write|append|replace|fill|edit|लिखो|likho)(?: |$)", part):
-            # An unquoted app name can itself be the dictated text.
-            destination = _WRITE_TARGET.search(part)
-            target = _APPS[destination[1]] if destination else None
-            actions = _WRITES
-        elif re.match(r"^(?:maximize|maximise|full screen|fullscreen)\b", part):
-            actions = _LAYOUT
-        elif re.match(r"^(?:minimize|minimise)\b", part):
-            actions = {"minimize"}
-        elif re.match(r"^(?:scroll|page (?:up|down)|नीचे स्क्रॉल|ऊपर स्क्रॉल|neeche scroll|oopar scroll)\b", part):
-            actions = {"scroll"}
-        elif re.match(r"^(?:select all|सब चुनो|सभी चुनें|sab chuno)(?: |$)", part):
-            actions = {"press"}
-        elif re.match(r"^(?:drag|set (?:the )?(?:zoom|slider|size))\b", part) and "%" in part:
-            actions = {"drag"}
-        elif re.match(r"^(?:move|place|snap|position|arrange|tile|resize)\b", part) or (
-                target and _POSITION.search(part)):
             actions = {"move_window"}
-        elif target and re.match(r"^(?:check|verify|inspect)\b", part):
+        elif dictated := _DICTATION.fullmatch(part):
+            # An unquoted app name can itself be the dictated text.
+            target = _APPS.get(dictated[2])
+            actions = _WRITES
+        elif _LITERAL_WRITE.fullmatch(part) or re.fullmatch(
+                rf"fill (?:the )?(?:search box|search field|field|draft){_DESTINATION}", part):
+            actions = _WRITES
+        elif re.fullmatch(rf"(?:maximize|maximise|full screen|fullscreen)(?: {_WINDOW})?", part):
+            actions = _LAYOUT
+        elif re.fullmatch(rf"(?:minimize|minimise)(?: {_WINDOW})?", part):
+            actions = {"minimize"}
+        elif re.fullmatch(rf"(?:scroll(?: up| down)?|page (?:up|down)|नीचे स्क्रॉल|ऊपर स्क्रॉल|"
+                          rf"neeche scroll|oopar scroll){_DESTINATION}", part):
+            actions = {"scroll"}
+        elif re.fullmatch(rf"(?:select all|सब चुनो|सभी चुनें|sab chuno)(?: text)?{_DESTINATION}", part):
+            actions = {"press"}
+        elif re.fullmatch(rf"(?:drag|set) (?:the )?(?:zoom|slider|size)(?: to)? \d{{1,3}}%{_DESTINATION}", part):
+            actions = {"drag"}
+        elif _MOVE.fullmatch(part):
+            actions = {"move_window"}
+        elif re.fullmatch(rf"(?:check|verify|inspect) {_APP_REF}(?: controls)?", part):
             actions = {"inspect", "verify"}
-        elif re.match(r"^(?:send|submit|purchase|delete|save|download|upload|publish|pay|book|search for)\b", part):
-            # This desktop action set has no verified transaction or results receipt.
-            return False
-        else:
+        elif part == "look at the active window":
+            actions = {"inspect"}
+        elif part == "find a field":
+            actions = {"focus"}
+        elif part == "inspect its controls" and index and _OPEN.fullmatch(clauses[index - 1].lower()):
+            # The reviewer can inspect the fresh observation after activation.
             continue
+        else:
+            # No action proves a saved/exported artifact or an unknown outcome.
+            return False
 
         if target:
             scope = target
