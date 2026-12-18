@@ -30,6 +30,28 @@ struct NativeTests {
         }
     }
 
+    @Test func nativeIdentityMustSurviveReobservationEvenWhenMetadataMatches() {
+        let frame = CGRect(x: 10, y: 20, width: 120, height: 30)
+        let approved = Control(id: "first-scan", label: "Search", role: "AXSearchField", frame: frame, enabled: true)
+        let lookalike = Control(id: "second-scan", label: "Search", role: "AXSearchField", frame: frame, enabled: true)
+        #expect(!AccessibleSession.sameControl(approved, lookalike, sameNativeElement: false))
+        #expect(AccessibleSession.sameControl(approved, lookalike, sameNativeElement: true))
+    }
+
+    @Test func changedControlMetadataDoesNotSurviveReobservation() {
+        let frame = CGRect(x: 10, y: 20, width: 120, height: 30)
+        let approved = Control(id: "first", label: "Search", role: "AXSearchField", frame: frame, enabled: true)
+        let changes = [
+            Control(id: "changed", label: "Replacement", role: "AXSearchField", frame: frame, enabled: true),
+            Control(id: "changed", label: "Search", role: "AXTextField", frame: frame, enabled: true),
+            Control(id: "changed", label: "Search", role: "AXSearchField", frame: frame, enabled: false),
+            Control(id: "changed", label: "Search", role: "AXSearchField", frame: frame.offsetBy(dx: 5, dy: 0), enabled: true),
+        ]
+        for changed in changes {
+            #expect(!AccessibleSession.sameControl(approved, changed, sameNativeElement: true))
+        }
+    }
+
     @Test func scrollChecksDirectionAndRange() throws {
         let start = ScrollRange(minimum: 0, maximum: 100, value: 90)
         let end = ScrollRange(minimum: 0, maximum: 100, value: 100)
