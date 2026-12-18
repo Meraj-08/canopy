@@ -74,3 +74,48 @@ extension WindowInspectionTests {
         }
     }
 }
+
+extension WindowInspectionTests {
+    @Test func staleObservationRejectsContextChangesEvenWhenWindowBoundsMatch() throws {
+        let initialApp = NativeObservationFreshness.Process(
+            pid: 42, bundle: "com.apple.TextEdit", launchDate: Date(timeIntervalSince1970: 10))
+        let left = NativeObservationFreshness.Display(
+            id: 1, bounds: CGRect(x: -1920, y: 0, width: 1920, height: 1080),
+            pixelWidth: 1920, pixelHeight: 1080, rotation: 0, isMain: false)
+        let main = NativeObservationFreshness.Display(
+            id: 2, bounds: CGRect(x: 0, y: 0, width: 1920, height: 1080),
+            pixelWidth: 3840, pixelHeight: 2160, rotation: 0, isMain: true)
+
+        func stamp(_ app: NativeObservationFreshness.Process, id: CGWindowID = 5, focused: Bool = true,
+                   displays: [NativeObservationFreshness.Display]) -> NativeObservationFreshness? {
+            NativeObservationFreshness(process: app, windowID: id, bounds: bounds, focusVerified: focused,
+                                      displays: displays)
+        }
+        let original = try #require(stamp(initialApp, displays: [left, main]))
+        #expect(original.matches(stamp(initialApp, displays: [main, left])))
+        #expect(!original.matches(stamp(initialApp, id: 6, displays: [left, main])))
+        #expect(!original.matches(stamp(initialApp, focused: false, displays: [left, main])))
+        #expect(!original.matches(stamp(.init(pid: 44, bundle: initialApp.bundle, launchDate: initialApp.launchDate),
+                                        displays: [left, main])))
+        #expect(!original.matches(stamp(.init(pid: 42, bundle: initialApp.bundle,
+                                              launchDate: Date(timeIntervalSince1970: 11)), displays: [left, main])))
+        #expect(!original.matches(stamp(initialApp, displays: [main])))
+        #expect(!original.matches(stamp(initialApp, displays: [left, left, main])))
+        #expect(!original.matches(nil))
+
+        let rearranged = NativeObservationFreshness.Display(
+            id: 1, bounds: left.bounds.offsetBy(dx: 3840, dy: 0),
+            pixelWidth: left.pixelWidth, pixelHeight: left.pixelHeight, rotation: 0, isMain: false)
+        #expect(!original.matches(stamp(initialApp, displays: [main, rearranged])))
+
+        let scaled = NativeObservationFreshness.Display(
+            id: 2, bounds: main.bounds, pixelWidth: 1920, pixelHeight: 1080, rotation: 0, isMain: true)
+        #expect(!original.matches(stamp(initialApp, displays: [left, scaled])))
+    }
+
+    @Test func focusedAndVisibleGeometryMustDescribeTheSameWindow() {
+        #expect(NativeObservationFreshness.sameWindowGeometry(bounds, bounds.offsetBy(dx: 0.5, dy: -1)))
+        #expect(!NativeObservationFreshness.sameWindowGeometry(bounds, bounds.offsetBy(dx: 0, dy: 2)))
+        #expect(!NativeObservationFreshness.sameWindowGeometry(bounds, bounds.insetBy(dx: 0, dy: 14)))
+    }
+}
