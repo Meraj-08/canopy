@@ -43,6 +43,8 @@ Run from the repository root. The live scenarios change the foreground applicati
 
 The speech scenario requires macOS speech synthesis, FFmpeg and a local Whisper binary and multilingual model. Without flags the smoke script tests English and Hindi insertion into a disposable TextEdit document. It checks Accessibility, process, document URL and actual text before proceeding. A blocked check counts as a failure.
 
+When the test executable is packaged as `dist/CanopyLiveSmoke.app` and enabled in macOS Accessibility, run `.venv/bin/python scripts/smoke-live.py --textedit-app`. This launches the approved bundle through Launch Services. Keep the disposable document untouched during the test. If it changes unexpectedly, the runner leaves it available for inspection.
+
 ## Development Mac evidence · 17 December 2026
 
 | Check | Outcome |
@@ -51,7 +53,7 @@ The speech scenario requires macOS speech synthesis, FFmpeg and a local Whisper 
 | Scripted planner with native applications | Open, verify, open, verify passed in one task. This used a deterministic planner fixture. |
 | Missing evidence | Swift and Python returned unverified for both English and Hindi text actions. |
 | Local speech | Synthesized English opened Calculator through Whisper. The base model missed Hindi samples. No microphone was used. |
-| TextEdit draft | Disk contents, URL delivery and foreground application passed. AX typing and window placement remain unverified because Accessibility was unavailable. |
+| TextEdit draft | Disk contents, URL delivery and foreground application passed. On 18 December the approved test app verified English and Hindi insertion by AX readback. The first draft changed after readback and was retained. A second run passed both checks and cleaned up its draft. Window placement remains unverified. |
 | Browser | Live ixigo navigation passed. YouTube exact-title selection and destination verification used local WebKit fixtures. |
 | Canopy app | Cursor visibility, preview, success, no-effect and cancellation checks passed. |
 | Recovery | Controlled observations covered stale references, replay, ambiguity, human checks and timeout. No live cloud planner was used. |

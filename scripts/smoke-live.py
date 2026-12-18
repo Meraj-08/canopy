@@ -3,6 +3,7 @@
 
 Run with Python 3.11+ and the brain's runtime dependencies on a Mac.
 Default mode opens an isolated TextEdit document and checks AX readback.
+--textedit-app uses the Accessibility-approved dist/CanopyLiveSmoke.app.
 --protocol-only deliberately withholds execution evidence without opening apps.
 --local-loop checks a single bilingual request across Calculator and TextEdit.
 --loop verifies a scripted planner over four real desktop actions in one task.
@@ -69,6 +70,29 @@ async def exercise(runner: Path, scenario: str) -> int:
     brain = (FixtureServer if scenario == "loop" else CanopyBrainServer)(owner_token=token)
     async with websockets.serve(brain.handle_connection, "127.0.0.1", 0) as listener:
         port = listener.sockets[0].getsockname()[1]
+        if scenario == "textedit-app":
+            # Launch Services attributes Accessibility to the approved helper.
+            # open -W does not propagate the app's exit code. Require both receipts.
+            with tempfile.TemporaryDirectory(prefix="canopy-ax-") as work:
+                report = Path(work) / "report"
+                report.touch(mode=0o600)
+                launcher = await asyncio.create_subprocess_exec(
+                    "/usr/bin/open", "-n", "-W", "--stdout", report, "--stderr", report,
+                    "--env", "CANOPY_OWNER_TOKEN=" + token, runner, "--args", str(port), "textedit",
+                )
+                try:
+                    code = await asyncio.wait_for(launcher.wait(), 50)
+                finally:
+                    if launcher.returncode is None:
+                        launcher.kill()
+                        await launcher.wait()
+                lines = report.read_text().splitlines()
+                for line in lines:
+                    print(line)
+                expected = ["PASS: type Canopy → completed (TextEdit AX)",
+                            "PASS: लिखो नमस्ते → completed (TextEdit AX)"]
+                return int(code != 0 or [line for line in lines if line.startswith("PASS:")] != expected
+                           or any("Live smoke failed:" in line for line in lines))
         child = await asyncio.create_subprocess_exec(
             runner, str(port), scenario,
             env={**os.environ, "CANOPY_OWNER_TOKEN": token},
@@ -84,6 +108,7 @@ async def exercise(runner: Path, scenario: str) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--textedit-app", action="store_true")
     mode.add_argument("--protocol-only", dest="scenario", action="store_const", const="protocol")
     mode.add_argument("--launch-only", dest="scenario", action="store_const", const="launch")
     mode.add_argument("--local-loop", dest="scenario", action="store_const", const="local")
@@ -91,6 +116,11 @@ def main() -> int:
     mode.add_argument("--voice-only", choices=("en", "hi"))
     mode.add_argument("--delivery-only", action="store_true")
     args = parser.parse_args()
+    if args.textedit_app:
+        app = ROOT / "dist/CanopyLiveSmoke.app"
+        if not app.is_dir():
+            parser.error("Build and authorize dist/CanopyLiveSmoke.app first")
+        return asyncio.run(exercise(app, "textedit-app"))
     if args.delivery_only:
         return delivery_only()
     with tempfile.TemporaryDirectory(prefix="canopy-live-") as work:
