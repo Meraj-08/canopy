@@ -24,7 +24,10 @@ final class LiveSessionController: ObservableObject {
     private var connection: BrainConnection?
     private let capturer = LiveScreenCapturer()
     private let audio = AudioCaptureStreamer()
-    private let overlayController = OverlayWindowController()
+    private lazy var overlayController = OverlayWindowController(
+        targetFrame: { [weak self] in self?.executor?.observedWindowFrame },
+        invalidateGuidance: { [weak self] in self?.invalidateGuidance() }
+    )
     private let inputDriver = LiveCGEventDriver()
     private let keychain = KeychainStore()
 
@@ -58,11 +61,8 @@ final class LiveSessionController: ObservableObject {
                 try await ensureConnected(mode: mode)
                 guard requestedGeneration == generation, let conn = connection else { return }
                 companion.transition(to: .thinking, text: trimmed)
-                overlayController.show()
-                overlayController.update(annotations: annotationStore.items, companion: companion)
-
                 guard !taskStarted else { return }
-                try await observeTarget(on: conn, refresh: liveEnabled && activeMode == .background)
+                try await observeTarget(on: conn, refresh: liveEnabled && activeMode == .background, showOverlay: true)
                 guard requestedGeneration == generation else { return }
                 guard !taskStarted else { return }
                 statusLine = "Sent (\(mode.rawValue))"
@@ -165,8 +165,18 @@ final class LiveSessionController: ObservableObject {
 
     // MARK: - Private
 
+    private func invalidateGuidance() {
+        annotationStore.clearAll()
+        if companion.state == .guiding {
+            companion.transition(to: isLiveStreaming ? .listening : .idle,
+                                 text: isLiveStreaming ? "Live voice + screen" : "Canopy ready")
+        }
+        overlayController.update(annotations: [], companion: companion)
+    }
+
     private func observeTarget(on conn: BrainConnection, refresh: Bool = false,
-                               after actionID: String? = nil, voiceQuery: String? = nil) async throws {
+                               after actionID: String? = nil, voiceQuery: String? = nil,
+                               showOverlay: Bool = false) async throws {
         guard let executor else { return }
         observationGeneration &+= 1
         let observationID = observationGeneration
@@ -178,6 +188,8 @@ final class LiveSessionController: ObservableObject {
         guard let observation = executor.observe(bundleID: target),
               activeMode != .drive || NSWorkspace.shared.frontmostApplication?.bundleIdentifier == observation.bundleID
         else {
+            invalidateGuidance()
+            overlayController.refreshTarget()
             if let voiceQuery {
                 try await conn.replyToVoiceQuery(voiceQuery, observation: nil)
                 return
@@ -189,7 +201,14 @@ final class LiveSessionController: ObservableObject {
             }
             return
         }
+        if observedBundle != observation.bundleID { invalidateGuidance() }
         observedBundle = observation.bundleID
+        if showOverlay {
+            overlayController.show()
+            overlayController.update(annotations: annotationStore.items, companion: companion)
+        } else {
+            overlayController.refreshTarget()
+        }
         if voiceQuery == nil {
             try await conn.sendAXElements(observation.elements, activeApp: observation.bundleID, after: actionID)
         }
@@ -285,11 +304,9 @@ final class LiveSessionController: ObservableObject {
         let current = mediaGeneration
         isLiveStreaming = true
         companion.transition(to: .listening, text: "Live voice + screen")
-        overlayController.show()
-        overlayController.update(annotations: annotationStore.items, companion: companion)
 
         do {
-            try await observeTarget(on: conn, refresh: true)
+            try await observeTarget(on: conn, refresh: true, showOverlay: true)
             guard connection === conn, current == mediaGeneration else { return }
             try audio.startMicrophone { [weak self] pcm, seq, rms in
                 Task { @MainActor [weak self] in
@@ -331,24 +348,18 @@ final class LiveSessionController: ObservableObject {
             }
 
         case .drawAnnotation(let id, let kind, let x, let y, let w, let h, let label):
-            let screenFrame = (NSScreen.main ?? NSScreen.screens.first)?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
-            let rect = CGRect(
-                x: x * screenFrame.width,
-                y: y * screenFrame.height,
-                width: max(24, w * screenFrame.width),
-                height: max(24, h * screenFrame.height)
-            )
+            overlayController.show()
+            let unit = CGRect(x: x, y: y, width: w, height: h)
+            guard let rect = overlayController.annotationRect(unit) else { return }
             let mappedKind = AnnotationKind(rawValue: kind.lowercased()) ?? .circle
             let ann = ScreenAnnotation(id: id, kind: mappedKind, rect: rect, label: label)
             _ = annotationStore.add(ann)
             annotationStore.pruneExpired(now: Date().timeIntervalSince1970)
             companion.transition(to: .guiding, text: label ?? "Guiding")
-            overlayController.show()
             overlayController.update(annotations: annotationStore.items, companion: companion)
 
         case .clearOverlay:
-            annotationStore.clearAll()
-            overlayController.update(annotations: [], companion: companion)
+            invalidateGuidance()
 
         case .voiceObservation(let requestID):
             guard let conn = connection, liveEnabled, isLiveStreaming, !taskStarted else { return }

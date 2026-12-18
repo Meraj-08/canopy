@@ -40,6 +40,13 @@ public final class DesktopActionExecutor {
         self.requiredDocument = requiredDocument
     }
 
+    /// Global AX points for local overlay placement, independent of screen sharing.
+    /// Read the same window handle used for actions, including background targets.
+    public var observedWindowFrame: CGRect? {
+        guard let app, !app.isTerminated, let window else { return nil }
+        return AXTreeCrawler.frameAttribute(window)
+    }
+
     public func captureScope() -> WindowCaptureScope? {
         guard let app, let window, let bundle = app.bundleIdentifier, !app.isTerminated,
               documentMatches(window) else { return nil }

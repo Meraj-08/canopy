@@ -27,12 +27,46 @@ enum OverlayPlacement: Equatable {
     case waiting(CGDirectDisplayID?)
     case visible(OverlayDisplay)
 
-    func refreshed(on screens: [OverlayDisplay]) -> Self {
+    var display: OverlayDisplay? {
+        guard case .visible(let display) = self else { return nil }
+        return display
+    }
+
+    /// Annotation coordinates are normalized to the panel, independent of the
+    /// display's global origin and the companion's safe-area inset.
+    func annotationRect(_ unit: CGRect) -> CGRect? {
+        guard let size = display?.frame.size else { return nil }
+        return CGRect(x: unit.origin.x * size.width, y: unit.origin.y * size.height,
+                      width: max(24, unit.size.width * size.width), height: max(24, unit.size.height * size.height))
+    }
+
+    func refreshed(on screens: [OverlayDisplay], axWindow: CGRect? = nil, primaryTop: CGFloat? = nil) -> Self {
         let preferred: CGDirectDisplayID?
         switch self {
         case .hidden: return .hidden
         case .waiting(let id): preferred = id
         case .visible(let display): preferred = display.id
+        }
+        // AX uses a downward Y axis from the primary display's top. AppKit
+        // uses upward Y, also in points. Prefer the largest overlap, retaining
+        // the current display on ties (including mirrored displays).
+        if let window = axWindow, let primaryTop,
+           window.size.width > 0, window.size.height > 0, !window.isInfinite,
+           window.minX.isFinite, window.maxX.isFinite, window.minY.isFinite, window.maxY.isFinite {
+            let cocoa = CGRect(x: window.minX, y: primaryTop - window.maxY,
+                               width: window.width, height: window.height)
+            var best: OverlayDisplay?
+            var area: CGFloat = 0
+            for screen in screens {
+                let overlap = screen.frame.intersection(cocoa)
+                guard !overlap.isEmpty else { continue }
+                let candidate = overlap.width * overlap.height
+                if candidate > area || (candidate == area && screen.id == preferred) {
+                    best = screen
+                    area = candidate
+                }
+            }
+            if let best { return .visible(best) }
         }
         // NSScreen.screens lists the primary display first. Stick to the fallback
         // after removal, but preserve the request through an empty screen list.
@@ -49,37 +83,55 @@ public final class OverlayWindowController {
     private var panel: NSPanel?
     private let state = OverlayRenderState()
 
-    private var placement = OverlayPlacement.hidden
+    private let targetFrame: () -> CGRect?
+    private let invalidateGuidance: () -> Void
 
-    public init() {
+    public init(targetFrame: @escaping () -> CGRect? = { nil },
+                invalidateGuidance: @escaping () -> Void = {}) {
+        self.targetFrame = targetFrame
+        self.invalidateGuidance = invalidateGuidance
         NotificationCenter.default.addObserver(self, selector: #selector(screensChanged(_:)),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
     }
 
     public func show(on screen: NSScreen? = NSScreen.main) {
-        placement = .waiting(screen.flatMap { OverlayDisplay.identifier($0) })
+        refreshGeometry(show: true, fallback: screen.flatMap { OverlayDisplay.identifier($0) })
+    }
+
+    /// Re-read the controlled window after a desktop observation without
+    /// reopening an overlay that the user stopped.
+    public func refreshTarget() {
+        guard state.placement != .hidden else { return }
         refreshGeometry()
+    }
+
+    public func annotationRect(_ unit: CGRect) -> CGRect? {
+        state.placement.annotationRect(unit)
     }
 
     @objc private func screensChanged(_ notification: Notification) {
-        guard placement != .hidden else { return }
-        refreshGeometry()
+        guard state.placement != .hidden else { return }
+        refreshGeometry(screensChanged: true)
     }
 
-    private func refreshGeometry() {
-        let previous = placement
-        placement = previous.refreshed(on: NSScreen.screens.compactMap { OverlayDisplay.snapshot($0) })
-        guard case .visible(let display) = placement else {
+    private func refreshGeometry(show: Bool = false, fallback: CGDirectDisplayID? = nil,
+                                 screensChanged: Bool = false) {
+        let previous = state.placement
+        let screens = NSScreen.screens
+        state.refresh(on: screens.compactMap { OverlayDisplay.snapshot($0) },
+                      primaryTop: screens.first?.frame.maxY, axWindow: targetFrame(),
+                      show: show, fallback: fallback, screensChanged: screensChanged,
+                      invalidateGuidance: invalidateGuidance)
+        guard case .visible(let display) = state.placement else {
             panel?.orderOut(nil)
             return
         }
         let frame = display.frame
-        if state.topInset != display.topInset { state.topInset = display.topInset }
 
         if let panel {
             if panel.frame != frame { panel.setFrame(frame, display: true) }
             // Only explicit show or recovery from a display outage changes ordering.
-            if case .waiting = previous { panel.orderFrontRegardless() }
+            if show || previous.display == nil { panel.orderFrontRegardless() }
             return
         }
 
@@ -106,12 +158,12 @@ public final class OverlayWindowController {
     }
 
     public func hide() {
-        placement = .hidden
+        state.placement = .hidden
         panel?.orderOut(nil)
     }
 
     public func close() {
-        placement = .hidden
+        state.placement = .hidden
         panel?.close()
         panel = nil
     }
@@ -119,6 +171,29 @@ public final class OverlayWindowController {
 
 @MainActor
 final class OverlayRenderState: ObservableObject {
+    var placement = OverlayPlacement.hidden
+    private var windowFrame: CGRect?
+
+    func refresh(on screens: [OverlayDisplay], primaryTop: CGFloat?, axWindow: CGRect?,
+                 show: Bool = false, fallback: CGDirectDisplayID? = nil, screensChanged: Bool = false,
+                 invalidateGuidance: () -> Void) {
+        let prior = placement
+        // Repeated guidance events must not switch a spanning window to
+        // Canopy's own screen just because the menu or workspace gained focus.
+        if show && (prior.display == nil || axWindow == nil) { placement = .waiting(fallback) }
+        guard placement != .hidden else { return }
+        placement = placement.refreshed(on: screens, axWindow: axWindow, primaryTop: primaryTop)
+        // Clear both the published copy and the producer's store. Otherwise
+        // the next audio-level or status update would replay old screen points.
+        if screensChanged || prior != placement || windowFrame != axWindow {
+            annotations = []
+            invalidateGuidance()
+        }
+        windowFrame = axWindow
+        let inset = placement.display?.topInset ?? 0
+        if topInset != inset { topInset = inset }
+    }
+
     @Published var annotations: [ScreenAnnotation] = []
     @Published var topInset: CGFloat = 0
     @Published var companion = CompanionModel()
