@@ -74,7 +74,9 @@ public enum BrainServerEvent: Sendable, Equatable {
         case "action.execute":
             guard let bytes = try? JSONSerialization.data(withJSONObject: data),
                   let action = try? JSONDecoder().decode(DesktopAction.self, from: bytes),
-                  !action.id.isEmpty else { return .error("Malformed desktop command") }
+                  !action.id.isEmpty,
+                  action.kind != "drag" || Set(obj.keys).isSubset(of: ["type", "session", "id", "ts", "data"])
+            else { return .error("Malformed desktop command") }
             return .execute(action)
         case "undo.result":
             if data["status"] as? String == "verified" {

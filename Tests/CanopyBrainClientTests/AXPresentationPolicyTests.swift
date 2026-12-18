@@ -222,3 +222,126 @@ struct AXPresentationPolicyTests {
         #expect(DesktopActionExecutor.inserting("test", into: "e\u{301}", selection: range) == nil)
     }
 }
+
+@Suite("Slider-only drag")
+@MainActor
+struct SliderDragTests {
+    typealias Slider = AXPresentationPolicy.Slider
+    let observed = Slider(minimum: 0, maximum: 100, value: 10)
+
+    @Test func rejectsPointerAndDisplayArgumentsBeforeExecution() throws {
+        func decode(_ args: String, element: String = "7") throws -> DesktopAction {
+            let wire = #"{"kind":"drag","cmd_id":"test","element":\#(element),"args":\#(args)}"#
+            return try JSONDecoder().decode(DesktopAction.self, from: Data(wire.utf8))
+        }
+        #expect(try decode(#"{"value":"50"}"#).element == 7)
+        #expect(throws: DecodingError.self) { try decode(#"{"value":"50"}"#, element: "null") }
+        for args in [#"{"x1":0,"y1":0,"x2":1,"y2":1}"#, #"{"value":"50","display":"2"}"#,
+                     #"{"value":"50","x1":-10}"#, #"{"value":"50","button":"left"}"#] {
+            #expect(throws: DecodingError.self) { try decode(args) }
+        }
+    }
+
+    @Test func staleOrInterruptedSliderCannotVerify() async {
+        for scenario in ["missing", "changed", "lostWindow", "interrupted", "success"] {
+            var writes: [Double] = []
+            let result = await AXPresentationControls.adjustSlider(
+                observed, label: "Zoom", percent: "50",
+                stillCurrent: { scenario != "lostWindow" && (scenario != "interrupted" || writes.isEmpty) },
+                unique: { true }, read: {
+                    if scenario == "missing" { return nil }
+                    return Slider(minimum: 0, maximum: 100, value: writes.last ?? (scenario == "changed" ? 20 : 10))
+                }, write: { writes.append($0); return true })
+            #expect(result.verified == (scenario == "success"))
+            #expect(writes == (["interrupted", "success"].contains(scenario) ? [50] : []))
+        }
+    }
+
+    @Test func cancellationBeforeAndAfterWrite() async {
+        for before in [true, false] {
+            let task = Task { @MainActor in
+                var writes = 0
+                if before { withUnsafeCurrentTask { $0?.cancel() } }
+                let result = await AXPresentationControls.adjustSlider(
+                    observed, label: "Zoom", percent: "50", stillCurrent: { true },
+                    unique: { true }, read: { observed }, write: { _ in
+                        writes += 1
+                        withUnsafeCurrentTask { $0?.cancel() }
+                        return true
+                    })
+                #expect(!result.verified)
+                #expect(writes == (before ? 0 : 1))
+                #expect(!result.retryable && !result.partialChange)
+                #expect(result.message.contains("may have changed") == !before)
+            }
+            await task.value
+        }
+    }
+}
+
+extension SliderDragTests {
+    @Test func freshTraversalRequiresOneReachableTargetAndCompleteTree() {
+        func unique(_ children: [Int], broken: Bool = false) -> Bool {
+            AXPresentationControls.uniqueTarget(1, in: 0) { node in
+                if node == 3 && broken { return nil }
+                return (node == 1 || node == 2, node == 0 ? children : [])
+            }
+        }
+        #expect(unique([1, 3]))
+        #expect(!unique([1, 2]))
+        #expect(!unique([2]))
+        #expect(!unique([3]))
+        #expect(!unique([1, 3], broken: true))
+        #expect(!unique([1] + Array(repeating: 3, count: 159)))
+    }
+
+    @Test func duplicateAppearingAtResumePreventsSliderWrite() async {
+        var scans = 0
+        var duplicate = false
+        var writes: [Double] = []
+        let result = await AXPresentationControls.adjustSlider(
+            observed, label: "Zoom", percent: "50",
+            stillCurrent: {
+                // The first currentness check on resumption sees a new sibling.
+                // The original handle, window and slider state remain valid.
+                if scans > 0 { duplicate = true }
+                return true
+            }, unique: {
+                scans += 1
+                return !duplicate
+            }, read: {
+                Slider(minimum: 0, maximum: 100, value: writes.last ?? observed.value)
+            }, write: { writes.append($0); return true })
+        #expect(scans == 2)
+        #expect(writes.isEmpty)
+        #expect(!result.verified && !result.retryable && !result.partialChange)
+        #expect(!result.message.contains("may have changed"))
+    }
+
+    @Test func sliderWriteBoundaries() async {
+        for scenario in ["duplicate", "refresh", "writeFailure", "lostTarget", "range", "timeout", "delayed"] {
+            var writes = 0
+            var polls = 0
+            var current = true
+            let result = await AXPresentationControls.adjustSlider(
+                observed, label: "Zoom", percent: "50", stillCurrent: { current },
+                unique: {
+                    if scenario == "refresh" { current = false }
+                    return scenario != "duplicate" && (scenario != "lostTarget" || writes == 0)
+                }, read: {
+                    guard writes > 0 else { return observed }
+                    polls += 1
+                    if scenario == "timeout" || (scenario == "delayed" && polls == 1) { return observed }
+                    return Slider(minimum: 0, maximum: scenario == "range" ? 110 : 100, value: 50)
+                }, write: { _ in
+                    writes += 1
+                    return scenario != "writeFailure"
+                })
+            #expect(writes == (["duplicate", "refresh"].contains(scenario) ? 0 : 1))
+            #expect(result.verified == (scenario == "delayed"))
+            #expect(result.message.contains("may have changed") == (writes == 1 && !result.verified))
+            #expect(!result.retryable && !result.partialChange)
+            if result.verified { #expect(result.evidence == "AX slider Zoom at 50% of range") }
+        }
+    }
+}

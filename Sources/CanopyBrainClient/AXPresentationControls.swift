@@ -38,6 +38,11 @@ struct AXPresentationControls {
     }
 
     private func verify(_ evidence: String, _ predicate: () -> Bool) async -> DesktopResult {
+        await Self.verify(evidence, stillCurrent: stillCurrent, predicate)
+    }
+
+    private static func verify(_ evidence: String, stillCurrent: () -> Bool,
+                               _ predicate: () -> Bool) async -> DesktopResult {
         for _ in 0..<12 {
             guard !Task.isCancelled, stillCurrent() else { return .failure("Window changed or task cancelled") }
             if predicate() { return .success(evidence) }
@@ -96,18 +101,102 @@ struct AXPresentationControls {
         }
     }
 
+    // A cached tree can omit a new duplicate or retain a detached handle. Require
+    // one complete, bounded traversal of the current window before trusting either.
+    static func uniqueTarget<Node: Equatable>(_ target: Node, in root: Node,
+        inspect: (Node) -> (matches: Bool, children: [Node])?) -> Bool {
+        var queue = [root]
+        var index = 0
+        var found = false
+        let deadline = ContinuousClock.now + .milliseconds(450)
+        while index < queue.count {
+            let node = queue[index]
+            guard !Task.isCancelled, let entry = inspect(node), ContinuousClock.now < deadline,
+                  entry.children.count <= 160 - queue.count else { return false }
+            if entry.matches {
+                guard !found, node == target else { return false }
+                found = true
+            }
+            queue.append(contentsOf: entry.children)
+            index += 1
+        }
+        return found
+    }
+
+    private func uniqueSlider(_ target: AXUIElement, label: String) -> Bool {
+        Self.uniqueTarget(target, in: window) { node in
+            let role = node.string(kAXRoleAttribute)
+            guard !role.isEmpty else { return nil }
+            // Missing optional labels are normal. A messaging error could hide a duplicate.
+            func text(_ key: String) -> String? {
+                var value: CFTypeRef?
+                switch AXUIElementCopyAttributeValue(node, key as CFString, &value) {
+                case .attributeUnsupported, .noValue: return ""
+                case .success: return value as? String
+                default: return nil
+                }
+            }
+            var matches = false
+            if AXTreeCrawler.interactiveRoles.contains(role) || ["AXScrollArea", "AXScrollBar"].contains(role) {
+                guard let title = text(kAXTitleAttribute),
+                      let name = title.isEmpty ? text(kAXDescriptionAttribute) : title else { return nil }
+                matches = name == label
+            }
+            var children: CFTypeRef?
+            switch AXUIElementCopyAttributeValue(node, kAXChildrenAttribute as CFString, &children) {
+            case .attributeUnsupported, .noValue: return (matches, [])
+            case .success:
+                guard let items = children as? [AXUIElement] else { return nil }
+                return (matches, items)
+            default: return nil
+            }
+        }
+    }
+
     func moveSlider(_ control: AXUIElement, snapshot: AXElementSnapshot, state: State,
                     percent: String) async -> DesktopResult {
-        guard case .slider(let slider) = state,
-              let destination = slider.destination(label: snapshot.label, percent: percent),
-              stillCurrent(), control.set(kAXValueAttribute, NSNumber(value: destination))
-        else { return .failure("Expected a writable presentation slider and a new percentage from 0 to 100") }
-        return await verify("AX slider value matched requested percentage") {
+        guard case .slider(let slider) = state else { return .failure("Expected a slider") }
+        var writable = DarwinBoolean(false)
+        guard AXUIElementIsAttributeSettable(control, kAXValueAttribute as CFString, &writable) == .success,
+              writable.boolValue else { return .failure("Slider is not writable") }
+        return await Self.adjustSlider(slider, label: snapshot.label, percent: percent,
+                                       stillCurrent: stillCurrent,
+                                       unique: { uniqueSlider(control, label: snapshot.label) }, read: {
             guard control.element(kAXWindowAttribute) == window, control.rawLabel == snapshot.label,
-                  case .slider(let current) = Self.state(control, role: control.string(kAXRoleAttribute)),
-                  current.minimum == slider.minimum, current.maximum == slider.maximum else { return false }
+                  control.bool(kAXEnabledAttribute) == true, !control.sensitive,
+                  case .slider(let current) = Self.state(control, role: control.string(kAXRoleAttribute))
+            else { return nil }
+            return current
+        }, write: { control.set(kAXValueAttribute, NSNumber(value: $0)) })
+    }
+
+    // The only effect is one AX value write. Never acquire or release a mouse button.
+    static func adjustSlider(_ slider: AXPresentationPolicy.Slider, label: String, percent: String,
+                             stillCurrent: () -> Bool, unique: () -> Bool,
+                             read: () -> AXPresentationPolicy.Slider?,
+                             write: (Double) -> Bool) async -> DesktopResult {
+        guard let destination = slider.destination(label: label, percent: percent),
+              !Task.isCancelled, stillCurrent(), unique() else { return .failure("Slider target unavailable") }
+        // Let queued stop/refresh events run after the synchronous AX traversal.
+        await Task.yield()
+        // A sibling can appear during the yield without changing the original handle or value.
+        guard !Task.isCancelled, stillCurrent(), unique(),
+              read() == slider, stillCurrent(), !Task.isCancelled
+        else { return .failure("Slider changed before input") }
+
+        // A failed AX call can also mean a timeout after delivery. No inverse
+        // exists for a slider, so never set the window-only partialChange flag.
+        let uncertain = DesktopResult.failure("Slider may have changed. Check its value before continuing.")
+        guard write(destination) else { return uncertain }
+        func matches() -> Bool {
+            guard let current = read(), current.minimum == slider.minimum, current.maximum == slider.maximum,
+                  (current.minimum...current.maximum).contains(current.value) else { return false }
             return abs(current.value - destination) <= slider.tolerance
         }
+        let result = await verify("AX slider \(label) at \(percent)% of range", stillCurrent: stillCurrent, matches)
+        guard result.verified, !Task.isCancelled, stillCurrent(), unique(), matches(),
+              stillCurrent(), !Task.isCancelled else { return uncertain }
+        return result
     }
 
     func select(_ control: AXUIElement, snapshot: AXElementSnapshot, state: State,

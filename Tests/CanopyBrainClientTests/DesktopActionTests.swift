@@ -69,3 +69,34 @@ struct DesktopActionTests {
         }
     }
 }
+
+extension DesktopActionTests {
+    @Test func signedSliderEnvelope() throws {
+        let wire = #"{"type":"action.execute","id":"event","ts":1995,"session":"ss","data":{"line":"drag #7 50","kind":"drag","cmd_id":"c","element":7,"args":{"value":"50"},"action_proof":"ee9b4b93fd207c59fb5e754dfc2a432573c9a9b47fb5cf7604def125573987ed","permit":{"session_id":"ss","permit_id":"a","cmd_id":"c","target_app":"com.apple.TextEdit","issued_at":1990,"expires_at":2000.25,"frame_seq":1,"signature":"c0283bf49b72d2f5d1b0ed594df5304c47b37fc3a755ea4c4db6e5181184f371"}}}"#
+        func accepted(_ raw: String) -> Bool {
+            guard case .execute(let action) = BrainServerEvent.parse(jsonString: raw, expectedSession: "ss")
+            else { return false }
+            var permits = LocalPermitGuard()
+            return permits.authorize(action, ownerToken: "token", sessionID: "ss",
+                                     bundleID: "com.apple.TextEdit", now: 1995)
+        }
+        #expect(accepted(wire))
+        for (key, extra) in [("type", #""display":2"#), ("line", #""x1":0"#),
+                             ("line", #""options":{"display":2}"#), ("value", #""y2":42"#),
+                             ("permit_id", #""display":1"#)] {
+            let prefix = "\"\(key)\":"
+            let mixed = wire.replacingOccurrences(of: prefix, with: extra + "," + prefix)
+            #expect(!accepted(mixed))
+        }
+        #expect(!accepted(wire.replacingOccurrences(of: "drag #7 50", with: "drag 1 2 3 4")))
+        // Consistent edits pass schema validation but must fail the original HMAC.
+        let forged = wire.replacingOccurrences(of: "drag #7 50", with: "drag #7 51")
+            .replacingOccurrences(of: #""50""#, with: #""51""#)
+        guard case .execute = BrainServerEvent.parse(jsonString: forged) else {
+            Issue.record("Expected well-formed command")
+            return
+        }
+        #expect(!accepted(forged))
+        #expect(!accepted(wire.replacingOccurrences(of: #""element":7"#, with: #""element":8"#)))
+    }
+}

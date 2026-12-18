@@ -92,7 +92,8 @@ public final class DesktopActionExecutor {
                 let frame = AXTreeCrawler.frameAttribute(element) ?? .zero
                 let name = label(element)
                 let previous = previousHandles.first { id, old in
-                    old == element && previousSnapshots[id]?.role == role && previousSnapshots[id]?.label == name
+                    // The signed slider ref is single-observation, even for an unchanged AX handle.
+                    role != kAXSliderRole && old == element && previousSnapshots[id]?.role == role && previousSnapshots[id]?.label == name
                 }
                 let ref = previous?.key ?? nextReference
                 if previous == nil { nextReference += 1 }
@@ -284,7 +285,11 @@ public final class DesktopActionExecutor {
                 return .failure("Expected a unique, unchanged presentation control")
             }
             if action.kind == "drag" {
-                return await controls.moveSlider(el, snapshot: old, state: state, percent: value)
+                guard let permit = action.permit else { return .failure("Missing slider permit") }
+                let sliderControls = AXPresentationControls(window: window) { [self] in
+                    handles[ref] == el && controls.stillCurrent() && Date().timeIntervalSince1970 < permit.expiresAt
+                }
+                return await sliderControls.moveSlider(el, snapshot: old, state: state, percent: value)
             }
             return await controls.select(el, snapshot: old, state: state, choice: value, mode: mode)
         case "verify", "inspect":

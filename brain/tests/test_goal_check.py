@@ -167,7 +167,7 @@ class CompoundEvidenceTests(unittest.IsolatedAsyncioTestCase):
             await self.check("Please move Finder left on display 2", ["move_window Finder " + value],
                              value == "left on display 2")
         await self.check("Set the zoom to 75%", ["drag #1 25"], False)
-        await self.check("Set the zoom to 75%", ["drag #1 75"], True)
+        await self.check("Set the zoom to 75%", ["drag #1 75"], False)
         await self.check("Maximize Finder", ["move_window Finder center"], False)
         await self.check("Maximize Finder", ["move_window Finder maximize"], True)
 

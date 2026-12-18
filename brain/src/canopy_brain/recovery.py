@@ -7,9 +7,9 @@ import re
 from itertools import islice
 from typing import TYPE_CHECKING
 
-from .commands import Command, CommandKind as K, CommandParseError, parse_command
+from .commands import Command, CommandKind as K, CommandParseError, SLIDER_GUIDANCE, parse_command
 from .goal_check import (activation_targets, activation_verdict, allows_textedit_creation, normalize_app, receipt,
-                         requests_document, verify_goal)
+                         requests_document, slider_request, verify_goal)
 from .guardrails import PromptInjectionGuard
 from .protocol import AXElement
 
@@ -33,8 +33,9 @@ Supported: open "App", move_window "App" left|right|center, maximize "App",
 minimize "App", focus #N, ax_set #N "text", type "text", scroll 640 400 0 -420,
 ax_press #N (presentation checkbox, radio or Show/Hide button), inspect "App",
 verify "exact label", menu "View" "Show Toolbar", select #N "Large" (appearance
-popup), drag #N 75 (zoom/size slider percentage), press cmd+a or press shift+left
+popup), press cmd+a or press shift+left
 (editor navigation or selection only, e.g. press option+shift+right x2).
+""" + SLIDER_GUIDANCE + """
 If a control is still loading, use wait 500 to refresh this app without input
 (50 to 1500 ms, twice per task). Use the new refs. Waiting never proves success.
 For window placement use a half, quadrant,
@@ -94,6 +95,7 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
     rejected = waits = turns = 0
     completed = set()
     activation = activation_targets(goal)
+    requested_slider = slider_request(goal)
     needs_document = requests_document(goal)
     new_editor = None
 
@@ -166,6 +168,9 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                     return finish("handoff", session.privacy.scrub_text(cmd.args.get("text", ""))[0][:240])
                 if cmd.kind not in ALLOWED:
                     return finish("blocked", "Unsupported planner action")
+                # Completion review is too late to prevent an unrelated desktop write.
+                if requested_slider and not cmd.is_read_only and cmd.kind != K.DRAG:
+                    return finish("blocked", "Only the requested slider may be changed")
                 if cmd.kind in (K.CLICK, K.AX_PRESS, K.DRAG, K.SELECT) and cmd.element_ref is None:
                     return finish("blocked", "Use an observed control")
                 if cmd.kind == K.OPEN and not destination:
@@ -224,6 +229,10 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                     history.append(dict(action=cmd.kind.value, ref=cmd.element_ref, status="stale",
                                         app=app, evidence="No input sent. Use only listed, enabled controls."))
                     continue
+                if cmd.kind == K.DRAG:
+                    slider = session.elements[cmd.element_ref]
+                    if receipts or requested_slider != (slider.label, int(cmd.args["value"])):
+                        return finish("blocked", "Specify a named slider position as a percentage of its range")
                 previous_refs = set(session.elements)
                 result = await session.process_command(cmd, provider_name=used, task=task)
                 results.append(result)

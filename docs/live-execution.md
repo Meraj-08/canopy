@@ -44,8 +44,14 @@ The separate Python `WorkflowRunner` holds one paused run in memory. Pass the re
 | `undo` | Restore verified move, resize or maximize geometry for the same unchanged window. No inverse for minimization or content edits. |
 | `press cmd+a`, `press right`, `press shift+left` | Change the selected UTF-16 range without posting global keys or modifying the text. Start Shift selection from a caret. AX does not identify the active edge of an existing selection, so Canopy refuses to extend or reverse it. Use one repeated command such as `press shift+down x2` to preserve the column across short lines. |
 | `menu "View" "Show Toolbar"` | Requires a unique enabled item and a readable inverse title. |
-| `select #4 "Large"`, `drag #7 75` | Known dropdown choices or a size/zoom slider percentage. Element IDs must come from the current observation. |
+| `select #4 "Large"`, `drag #7 75` | Known dropdown choices or a percentage of slider travel. Element IDs must come from the current observation. |
 | `ax_press #8` | Verified view toggles, approved tabs, disclosure triangles and binary appearance settings. |
+
+Live `drag #7 75` sets a unique, writable Accessibility slider to 75% of its range. For a range of 20–220, the requested value is 170. The planner accepts a single explicit request such as “Set the Zoom slider to 75% of its range.” Canopy cannot infer a displayed zoom level from travel alone. Supported labels are Zoom, Magnification, Text Size, Icon Size, Font Size and Thumbnail Size.
+
+Each observation assigns fresh slider references. Before input and after readback, Canopy checks that the same control is uniquely reachable within the window scan budget of 160 nodes and 450 ms. A verified planner receipt records the reference, label and `range_percent`. A failed or interrupted write may leave the slider changed. Check its value before continuing. Canopy never retries an uncertain write or offers window Undo for it.
+
+Coordinate drag remains parseable for offline compatibility. Drive and Background reject mixed slider and pointer or display payloads. Slider commands never press or release a mouse button.
 
 ## P0 test results
 
