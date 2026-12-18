@@ -526,6 +526,8 @@ class CanopyBrainServer:
         if isinstance(requested, list) and "task.started" in requested:
             reply["capabilities"].append("task.started")
             session.require_initial_observation = True
+            if "task.request_id" in requested:
+                reply["capabilities"].append("task.request_id")
             if self.owner_token and "voice.observe" in requested:
                 reply["capabilities"].append("voice.observe")
         if self.owner_token:
@@ -543,6 +545,8 @@ class CanopyBrainServer:
         worker: asyncio.Task | None = None
         voice: VoiceInput | None = None
         task_events = False
+        correlate = False
+        worker_request = None
         refresh_voice = False
         voice_query: str | None = None
         voice_ready: asyncio.Future[bool] | None = None
@@ -550,7 +554,10 @@ class CanopyBrainServer:
         last_observed_command = None
         accept_screen = False
 
-        async def report(outcome: dict[str, Any]) -> bool:
+        def correlation(request_id: str | None) -> dict[str, str]:
+            return {"request_id": request_id} if correlate and request_id else {}
+
+        async def report(outcome: dict[str, Any], request_id: str | None) -> bool:
             task = outcome["task"]
             if task["status"] in ("timeout", "stopped") or (session.desktop and session.desktop.unacknowledged):
                 session.interrupt_mutation()
@@ -560,9 +567,11 @@ class CanopyBrainServer:
                                    "a new session with a fresh observation before continuing.")
                 if task["status"] not in ("timeout", "failed"):
                     task["status"] = "stopped"
-            return await deliver_receipt("task.updated", outcome)
+            return await deliver_receipt("task.updated", {**outcome, **correlation(request_id)})
 
         async def deliver_receipt(kind: str, data: dict[str, Any]) -> bool:
+            # A voice callback can finish sending after a different worker starts.
+            owner = session.turn_mutation
             try:
                 await emit(kind, data)
             except Exception:
@@ -576,16 +585,18 @@ class CanopyBrainServer:
                 except (OSError, ConnectionClosed):
                     pass  # Transport already lost. The session stays retired.
                 return False
-            session.turn_mutation = None
+            if session.turn_mutation is owner:
+                session.turn_mutation = None
             return True
 
         async def emit(kind: str, data: dict[str, Any]) -> None:
             sid = session.session_id if session else None
             await websocket.send(Envelope(kind, data, session=sid).to_json())
 
-        async def run(text: str | None) -> None:
+        async def run(text: str | None, request_id: str) -> None:
             if task_events:
-                await emit("task.started", {"mode": session.mode.value, "target_app": session.active_app})
+                await emit("task.started", {"mode": session.mode.value, "target_app": session.active_app,
+                                            **correlation(request_id)})
             try:
                 if text is None:
                     result = await session.process_command(Command(CommandKind.UNDO, "undo", {"steps": 1}))
@@ -608,14 +619,14 @@ class CanopyBrainServer:
                     await emit("error", {"code": "task_failed", "message": "Planning or dispatch failed"})
                     return
                 outcome = {"task": {"status": "failed", "summary": "Planning or dispatch failed"}}
-            if await report(outcome):
+            if await report(outcome, request_id):
                 await emit("budget.update", session.budget.report())
 
-        async def run_speech(text: str) -> None:
+        async def run_speech(text: str, request_id: str) -> None:
             # Reserve the worker during capture without blocking the socket reader.
             # Replacing speech, stopping or disconnecting cancels this same worker.
             nonlocal voice_query, voice_ready, voice_frame, accept_screen
-            voice_query = uuid.uuid4().hex
+            voice_query = request_id
             voice_ready = asyncio.get_running_loop().create_future()
             accept_screen = False
             try:
@@ -628,19 +639,21 @@ class CanopyBrainServer:
                 voice_query = voice_ready = voice_frame = None
                 accept_screen = False
             if not valid:
-                await emit("task.updated", {"task": {"status": "stale", "summary":
+                await emit("task.updated", {**correlation(request_id), "task": {"status": "stale", "summary":
                     "No fresh voice target. Check the intended app and repeat the request."}})
             elif voice and not session.stopped:
-                await run(text)
+                await run(text, request_id)
 
-        async def start(text: str, *, speech: bool = False) -> None:
-            nonlocal worker
+        async def start(text: str, *, speech: bool = False, request_id: str | None = None) -> None:
+            nonlocal worker, worker_request
             if worker and not worker.done():
                 await emit("error", {"code": "busy", "message": "A task is already running"})
             elif session.stopped or not text.strip():
                 await emit("error", {"code": "inactive", "message": "Empty command or stopped session"})
             else:
-                worker = asyncio.create_task(run_speech(text) if speech and refresh_voice else run(text))
+                worker_request = request_id or uuid.uuid4().hex
+                operation = run_speech if speech and refresh_voice else run
+                worker = asyncio.create_task(operation(text, worker_request))
 
         async def cancel() -> None:
             if worker:
@@ -650,11 +663,14 @@ class CanopyBrainServer:
 
         async def interrupt() -> None:
             if worker and not worker.done():
+                interrupted, request_id = worker, worker_request
                 await cancel()
+                if worker is not interrupted:
+                    return
                 for task in session.tasks.values():
                     if task.status in ("running", "waiting_confirm"):
                         task.status = "stopped"
-                await report({"task": {"status": "stopped", "summary": "Interrupted"}})
+                await report({"task": {"status": "stopped", "summary": "Interrupted"}}, request_id)
 
         async def voice_error(message: str) -> None:
             await emit("error", {"code": "voice_error", "message": message})
@@ -698,6 +714,7 @@ class CanopyBrainServer:
                         return
                     self.sessions[session.session_id] = session
                     task_events = "task.started" in reply["capabilities"]
+                    correlate = "task.request_id" in reply["capabilities"]
                     refresh_voice = "voice.observe" in reply["capabilities"]
                     await emit("session.created", reply)
                     continue
@@ -785,7 +802,7 @@ class CanopyBrainServer:
                 elif env.type == "memory.set":
                     session.memory_text = str(env.data.get("text", ""))[:2000]
                 elif env.type == "input.text.append":
-                    await start(str(env.data.get("text", "")))
+                    await start(str(env.data.get("text", "")), request_id=env.id)
                 elif env.type == "live.start":
                     if not self.owner_token or session.stopped or voice:
                         await emit("error", {"code": "inactive", "message": "Requires an idle authenticated session"})
@@ -809,12 +826,13 @@ class CanopyBrainServer:
                     if worker and not worker.done():
                         await emit("undo.result", {"ok": False, "status": "busy", "request_id": env.id})
                     else:
-                        worker = asyncio.create_task(run(None))
+                        worker_request = env.id
+                        worker = asyncio.create_task(run(None, worker_request))
                 elif env.type == "task.dismiss":
                     session.stop_all()
                     await cancel()
                     await end_voice()
-                    await report({"task": {"status": "stopped", "summary": "Stopped"}})
+                    await report({"task": {"status": "stopped", "summary": "Stopped"}}, worker_request)
         except ConnectionClosed:
             pass
         finally:

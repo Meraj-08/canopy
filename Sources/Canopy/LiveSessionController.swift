@@ -36,7 +36,7 @@ final class LiveSessionController: ObservableObject {
     private var connectedMode: BrainExecutionMode?
     private var connectionAttempt: Task<Void, Error>?
     private var generation = 0
-    private var taskStarted = false
+    private var taskStarted: Bool { undoAdmission.taskStarted }
     private var undoAdmission = UndoAdmission()
     @Published private var interruption = ActionInterruption()
     var permitsLocalWorkflow: Bool {
@@ -105,7 +105,7 @@ final class LiveSessionController: ObservableObject {
                 statusLine = "Brain error: \(error.localizedDescription)"
                 companion.transition(to: .stopped, text: statusLine)
                 overlayController.update(annotations: annotationStore.items, companion: companion)
-                isRunning = taskStarted
+                isRunning = undoAdmission.isBusy
             }
         }
     }
@@ -164,7 +164,6 @@ final class LiveSessionController: ObservableObject {
         undoAdmission.clear()
         generation += 1
         liveEnabled = false
-        taskStarted = false
         mediaGeneration += 1
         connectionAttempt?.cancel()
         connectionAttempt = nil
@@ -292,7 +291,7 @@ final class LiveSessionController: ObservableObject {
         }
         let conn = BrainConnection(ownerToken: ownerToken)
         try await conn.connect(mode: mode, driveConsent: driveConsent, confirmations: confirmations,
-                               reportTaskStarts: true, refreshVoice: true)
+                               reportTaskStarts: true, refreshVoice: true, requireRequestIDs: true)
         guard !Task.isCancelled else {
             await conn.stopAndDisconnect()
             throw CancellationError()
@@ -357,6 +356,7 @@ final class LiveSessionController: ObservableObject {
     }
 
     private func handleServerEvent(_ event: BrainServerEvent) async {
+        guard undoAdmission.accept(event) else { return }
         switch event {
         case .sessionCreated(let sid):
             statusLine = "Connected (\(sid.prefix(8)))"
@@ -396,6 +396,7 @@ final class LiveSessionController: ObservableObject {
                     return
                 }
                 isRunning = true
+                undoAdmission.observingVoice(requestID)
                 statusLine = "Checking voice target…"
                 try await observeTarget(on: conn, refresh: activeMode == .background, voiceQuery: requestID)
             } catch {
@@ -411,14 +412,13 @@ final class LiveSessionController: ObservableObject {
             reviewPanel.dismiss()
             await executeServerAction(action)
 
-        case .taskStarted(let mode, let target):
-            guard !taskStarted, mode == activeMode, mode != .background || (target != nil && target == observedBundle) else {
+        case .taskStarted(let mode, let target, let requestID):
+            guard mode == activeMode, mode != .background || (target != nil && target == observedBundle),
+                  undoAdmission.started(requestID) else {
                 emergencyStop(reason: "Execution mode or background target changed")
                 return
             }
             recoveryTarget = executor?.recoveryTarget()
-            undoAdmission.clear()
-            taskStarted = true
             isRunning = true
             statusLine = "Working…"
 
@@ -426,20 +426,18 @@ final class LiveSessionController: ObservableObject {
             interruption.stop(serverReportedChange: true)
             emergencyStop(reason: interruptedMessage)
 
-        case .undoBusy(let requestID):
-            guard undoAdmission.release(requestID, taskStarted: taskStarted) else { return }
+        case .undoBusy:
             isRunning = false
             statusLine = "Undo was busy. Try again."
 
-        case .taskUpdated(let status, let summary):
-            undoAdmission.clear()
+        case .taskUpdated(let status, let summary, _):
             interruption.receivedTaskOutcome()
             recoveryTarget = nil
-            taskStarted = false
             reviewPanel.dismiss()
             executor?.clearReview()
+            isRunning = undoAdmission.isBusy
+            guard !isRunning else { return }
             statusLine = summary.isEmpty ? status : summary
-            isRunning = false
             companion.transition(to: isLiveStreaming ? .listening : .idle, text: statusLine)
             overlayController.update(annotations: annotationStore.items, companion: companion)
 
@@ -477,9 +475,8 @@ final class LiveSessionController: ObservableObject {
 
         case .error(let msg):
             statusLine = "Error: \(msg)"
-            // A rejected second command or bad packet does not finish the worker.
-            undoAdmission.clear()
-            isRunning = taskStarted
+            // A generic error has no authority to settle a worker or an Undo.
+            isRunning = undoAdmission.isBusy
 
         case .disconnected:
             emergencyStop(reason: "Disconnected from Canopy Brain")

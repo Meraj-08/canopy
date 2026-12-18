@@ -17,8 +17,8 @@ public enum BrainServerEvent: Sendable, Equatable {
     case voiceObservation(requestID: String)
     case execute(DesktopAction)
     case review(EditReview)
-    case taskStarted(mode: BrainExecutionMode, target: String?)
-    case taskUpdated(status: String, summary: String)
+    case taskStarted(mode: BrainExecutionMode, target: String?, requestID: String? = nil)
+    case taskUpdated(status: String, summary: String, requestID: String? = nil)
     case interruptedMutation(command: String)
     case undoBusy(requestID: String)
     case budgetUpdate(BudgetReport)
@@ -93,14 +93,16 @@ public enum BrainServerEvent: Sendable, Equatable {
         case "task.started":
             guard let raw = data["mode"] as? String, let mode = BrainExecutionMode(rawValue: raw)
             else { return .error("Invalid task mode") }
-            return .taskStarted(mode: mode, target: data["target_app"] as? String)
+            return .taskStarted(mode: mode, target: data["target_app"] as? String,
+                                requestID: data["request_id"] as? String)
         case "task.updated":
             let task = (data["task"] as? [String: Any]) ?? data
             if let id = task["interrupted_cmd_id"] as? String {
                 return .interruptedMutation(command: id)
             }
             guard let status = task["status"] as? String else { return nil }
-            return .taskUpdated(status: status, summary: (task["summary"] as? String) ?? status)
+            return .taskUpdated(status: status, summary: (task["summary"] as? String) ?? status,
+                                requestID: data["request_id"] as? String)
 
         case "budget.update", "budget.report":
             if let budgetData = try? JSONSerialization.data(withJSONObject: data),
@@ -166,13 +168,20 @@ public actor BrainConnection {
         self.session = URLSession(configuration: config)
     }
 
+    static func requireRequestIDs(_ capabilities: [String]?) throws {
+        guard let capabilities, capabilities.contains("task.started"), capabilities.contains("task.request_id") else {
+            throw BrainProtocolError.invalidEnvelope("Update Canopy Brain to support correlated task and Undo replies")
+        }
+    }
+
     public func connect(
         mode: BrainExecutionMode = .dryRun,
         targetApp: String? = nil,
         driveConsent: Bool = false,
         confirmations: Bool = true,
         reportTaskStarts: Bool = false,
-        refreshVoice: Bool = false
+        refreshVoice: Bool = false,
+        requireRequestIDs: Bool = false
     ) async throws {
         guard !native.busy else { throw BrainProtocolError.invalidEnvelope("Native action still draining") }
         native = NativeActionSlot()
@@ -193,6 +202,7 @@ public actor BrainConnection {
                 "draw", "routines", "permits.hmac", "undo.window",
                 "privacy.shield", "budget.guard"
             ] + (reportTaskStarts ? ["task.started"] : []) + (refreshVoice ? ["voice.observe"] : [])
+              + (requireRequestIDs ? ["task.request_id"] : [])
         ]
         if let targetApp { payload["target_app"] = targetApp }
         if let ownerToken {
@@ -218,6 +228,9 @@ public actor BrainConnection {
                       let proof = data["server_proof"] as? String,
                       Self.verifyServer(token: ownerToken, nonce: nonce, sessionID: id, proof: proof)
                 else { throw BrainProtocolError.invalidEnvelope("Brain authentication failed") }
+            }
+            if requireRequestIDs {
+                try Self.requireRequestIDs(data["capabilities"] as? [String])
             }
             voiceRefreshUnavailable = refreshVoice && (data["capabilities"] as? [String])?.contains("voice.observe") != true
             self.sessionID = id

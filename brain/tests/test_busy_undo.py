@@ -2,14 +2,14 @@
 import asyncio
 
 if __package__:
-    from .test_voice_session import VoiceSessionFixture
+    from .test_voice_session import SPEECH, VoiceSessionFixture
 else:
-    from test_voice_session import VoiceSessionFixture
+    from test_voice_session import SPEECH, VoiceSessionFixture
 from canopy_brain.protocol import Envelope
 
 
 class BusyUndoTests(VoiceSessionFixture):
-    options = {"mode": "drive", "drive_consent": True, "capabilities": ["task.started"]}
+    options = {"mode": "drive", "drive_consent": True, "capabilities": ["task.started", "task.request_id"]}
 
     async def test_busy_before_and_after_terminal_receipt(self):
         # Keep the worker alive after the controller would have become idle.
@@ -26,7 +26,7 @@ class BusyUndoTests(VoiceSessionFixture):
         app = "com.apple.TextEdit"
         self.submit("ax.elements", active_app=app, elements=[])
         self.submit("input.text.append", text="move TextEdit left")
-        await self.read("task.started")
+        placement_id = (await self.read("task.started")).data["request_id"]
         placement = (await self.read("action.execute")).data["cmd_id"]
 
         async def rejected(identifier):
@@ -43,7 +43,9 @@ class BusyUndoTests(VoiceSessionFixture):
             self.submit("ax.elements", cmd_id=placement, active_app=app, elements=[])
             self.submit("action.result", cmd_id=placement, ok=True, verified=True,
                         evidence="AX position and size matched")
-            self.assertEqual((await self.read("task.updated")).data["task"]["status"], "completed")
+            terminal = await self.read("task.updated")
+            self.assertEqual(terminal.data["request_id"], placement_id)
+            self.assertEqual(terminal.data["task"]["status"], "completed")
             await asyncio.wait_for(entered.wait(), 1)
             after = await rejected("after-receipt")
             self.assertEqual(after, "after-receipt")
@@ -54,11 +56,84 @@ class BusyUndoTests(VoiceSessionFixture):
 
         await self.read("budget.update")
         self.submit("undo.request")
-        await self.read("task.started")
+        undo_id = (await self.read("task.started")).data["request_id"]
+        self.assertNotEqual(undo_id, placement_id)
         undo = (await self.read("action.execute")).data
         self.assertEqual(undo["args"]["position"], "undo:" + placement)
         self.assertTrue(undo["action_proof"])
         self.submit("ax.elements", cmd_id=undo["cmd_id"], active_app=app, elements=[])
         self.submit("action.result", cmd_id=undo["cmd_id"], ok=True, verified=True, evidence="Restored")
-        self.assertEqual((await self.read("task.updated")).data["task"]["status"], "verified")
+        terminal = await self.read("task.updated")
+        self.assertEqual(terminal.data["request_id"], undo_id)
+        self.assertEqual(terminal.data["task"]["status"], "verified")
+        self.assertFalse(self.session.undo_stack)
+
+
+class ReceiptOrderingTests(VoiceSessionFixture):
+    options = {"mode": "drive", "drive_consent": True,
+               "capabilities": ["task.started", "voice.observe", "task.request_id"]}
+
+    async def test_old_voice_receipt_delayed_before_delivery(self):
+        await self._check_old_voice(delivered=False)
+
+    async def test_old_voice_receipt_delayed_after_delivery(self):
+        await self._check_old_voice(delivered=True)
+
+    async def _check_old_voice(self, delivered):
+        await self.listen()
+        app = "com.apple.TextEdit"
+        self.submit("ax.elements", active_app=app, elements=[])
+        self.submit("input.text.append", text="move TextEdit left")
+        await self.read("task.started")
+        placement = (await self.read("action.execute")).data["cmd_id"]
+        self.submit("ax.elements", cmd_id=placement, active_app=app, elements=[])
+        self.submit("action.result", cmd_id=placement, ok=True, verified=True,
+                    evidence="AX position and size matched")
+        await self.read("task.updated")
+        await self.read("budget.update")
+
+        self.feed(1)
+        voice = (await self.read("ax.query")).data["request_id"]
+        entered, resume, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        send = self.socket.send
+
+        async def delay_voice(wire):
+            if Envelope.from_json(wire).type == "task.updated" and not entered.is_set():
+                if delivered:
+                    await send(wire)
+                entered.set()
+                await resume.wait()
+                if not delivered:
+                    await send(wire)
+                finished.set()
+            else:
+                await send(wire)
+
+        self.socket.send = delay_voice
+        self.feed(2, SPEECH)
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            if delivered:
+                prior = await self.read("task.updated")
+            request = Envelope("undo.request", id="new-undo", session=self.sid)
+            self.socket.inbox.put_nowait(request.to_json())
+            started = await self.read("task.started")
+            undo = (await self.read("action.execute")).data
+            self.assertEqual(undo["args"]["position"], "undo:" + placement)
+            owner = self.session.turn_mutation
+            self.assertTrue(undo["action_proof"])
+            self.assertEqual(owner[0], undo["cmd_id"])
+        finally:
+            resume.set()
+        await asyncio.wait_for(finished.wait(), 1)
+        if not delivered:
+            prior = await self.read("task.updated")
+        self.assertIs(self.session.turn_mutation, owner)
+        self.assertEqual(started.data.get("request_id"), request.id)
+        self.assertEqual(prior.data.get("request_id"), voice)
+        self.submit("live.stop")
+        terminal = await self.read("task.updated")
+        self.assertEqual(terminal.data["request_id"], request.id)
+        self.assertEqual(terminal.data["task"]["interrupted_cmd_id"], undo["cmd_id"])
+        self.assertTrue(self.session.stopped)
         self.assertFalse(self.session.undo_stack)
