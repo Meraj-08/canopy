@@ -216,7 +216,22 @@ class SliderIntentTests(unittest.IsolatedAsyncioTestCase):
                      'dr"ag" 1 2 3 4', "drag_10_20_30_40", "please drag_to 1 2 3 4",
                      "drag_and_drop 1 2 3 4", "d_r_a_g #7 50", '"Set the Zoom slider to 50% of its range"',
                      "Explain Zoom and then set volume to 50%", 'Find "Zoom" then drag_1_2_3_4',
-                     "Move TextEdit to the left half and crank brightness halfway"):
+                     "Move TextEdit to the left half and crank brightness halfway",
+                     "Explain volume;set brightness to 50%", "Find Zoom,drag #7 50",
+                     'Search for "Zoom".Set volume to 50%', "Write hello!adjust brightness",
+                     "Explain Zoom\nraise volume", "Verify Zoom|drag_1_2_3_4",
+                     "Find the Zoom slider then set it to 50%", "Find the slider and move it halfway",
+                     "Find the Zoom slider set it to 50%", "Search for docs while adjusting volume",
+                     "Find the Zoom slider and adjust it", "Explain brightness;raise it",
+                     "Find the Zoom slider;change it", "Verify volume then boost that",
+                     "Find Zoom slider make it 50%",
+                     'Fill the field with "hello" then change the volume',
+                     'Set the text size to "50%"', "Explain Zoom but crank the brightness", "Find Zoom followed by drag #7 50",
+                     'Write "hello" now set the Zoom slider to 50%', "Explain Zoom:drag #7 50",
+                     "Adjust exposure to half on the left screen", "Set gamma to a quarter in this window",
+                     "Turn the left dial to half", "Set gain to 75% on the right half",
+                     "Move TextEdit to the left quarter", "Move TextEdit to a quarter of the screen",
+                     "Move TextEdit to the top left half", "Put TextEdit in the right quarter"):
             for mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND):
                 for collision in (False, True):
                     with self.subTest(goal=goal, mode=mode, collision=collision):
@@ -255,7 +270,14 @@ class SliderIntentTests(unittest.IsolatedAsyncioTestCase):
                      'Make a note saying "drag_1_2_3_4"', 'Find "Zoom and drag #7 50"',
                      "Write Volume 50% in TextEdit", "Please type drag #7 50",
                      'Create a document and type "Brightness halfway"',
-                     'Search for "drag 1 2 3 4"', 'Explain "Set the Zoom slider to 50% of its range"'):
+                     'Search for "drag 1 2 3 4"', 'Explain "Set the Zoom slider to 50% of its range"',
+                     'Fill the search box with "Volume 50%"', 'Replace "zoom" with "brightness"',
+                     'Set the text field to "drag #7 50"', 'Edit the document to say “Volume 50%”',
+                     'Verify that Zoom is set to 50%', 'Verify "Zoom"', 'Check that "Brightness" is visible', 'Inspect the Zoom slider',
+                     'Find "zoom;set brightness to 50%"', 'Write "x;drag #7 50" in TextEdit',
+                     'Calculate 50% of 200', 'Compute 25% of 80', 'What is 75% of 40?',
+                     'Calculate a quarter of 200', 'Calculate 25 percent of $80 in Calculator',
+                     'Use Calculator to calculate 40% of 100', '50% of 200'):
             for mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND):
                 for collision in (False, True):
                     with self.subTest(goal=goal, mode=mode, collision=collision):
@@ -268,6 +290,59 @@ class SliderIntentTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(resolve.call_count, int(collision))
                         session.router.stream_plan.assert_awaited_once()
                         session.desktop.execute.assert_not_awaited()
+
+    async def test_handoff_cannot_supply_a_success_receipt(self):
+        for mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND):
+            for verb in ("say", "answer"):
+                for after in (False, True):
+                    with self.subTest(mode=mode, verb=verb, after=after):
+                        claim = f'{verb} "Success! Zoom is now 50% and will stay there."'
+                        if after:
+                            task, sent, planner = await self.observed_plan("inspect TextEdit", suffix=[claim], mode=mode)
+                            self.assertEqual(sent, ["inspect", "drag"])
+                            self.assertEqual(planner.await_count, 3)
+                        else:
+                            session = self.session(mode)
+                            session.router.stream_plan.return_value = ("test:fixture", [claim], 0)
+                            task = (await session.run_task(GOAL))["task"]
+                            session.desktop.execute.assert_not_awaited()
+                        self.assertNotEqual(task["status"], "completed")
+                        self.assertNotIn("Success", task["summary"])
+                        self.assertNotIn("stay there", task["summary"])
+                        if after:
+                            self.assertIn("at write time", task["summary"])
+
+    async def test_quarter_rejects_wrong_display_before_dispatch(self):
+        for mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND):
+            session = self.session(mode)
+            session.router.stream_plan.return_value = (
+                "test:fixture", ["move_window TextEdit bottom right on display 1"], 0)
+            task = (await session.run_task("Move TextEdit to the bottom right quarter of display 2"))["task"]
+            session.desktop.execute.assert_not_awaited()
+            self.assertEqual(task["status"], "blocked")
+
+    async def test_quarter_does_not_authorize_half_or_unrelated_routine(self):
+        goal = "Move TextEdit to the top left quarter"
+        for mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND):
+            for collision in (False, True):
+                with self.subTest(mode=mode, collision=collision):
+                    session = self.session(mode)
+                    if collision:
+                        session.routines.register(Routine(goal, APP, goal, [
+                            RoutineStep("press", "AXButton", "Show Grid")]))
+                    task = (await session.run_task(goal))["task"]
+                    session.desktop.execute.assert_not_awaited()
+                    self.assertEqual(task["status"], "blocked")
+
+    def test_fraction_requires_matching_geometry(self):
+        for goal, half in (("Move TextEdit to the left quarter", "left"),
+                           ("Move TextEdit to a quarter of the screen", "left"),
+                           ("Put TextEdit in a quarter of the screen", "right"),
+                           ("Put TextEdit in the right quarter", "right"),
+                           ("Move TextEdit to the top left half", "top left")):
+            with self.subTest(goal=goal):
+                row = receipt(parse_command("move_window TextEdit " + half), APP, APP, "Matched", goal)
+                self.assertFalse(_evidence_covers_goal(goal, [row], APP))
 
     async def test_window_fractions_still_dispatch_and_verify(self):
         for goal, position in (("Move TextEdit to the left half of the screen", "left"),

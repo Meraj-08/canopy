@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 from .commands import Command, CommandKind as K, CommandParseError, SLIDER_GUIDANCE, parse_command
 from .goal_check import (SLIDER_SUMMARY, activation_targets, activation_verdict, allows_textedit_creation,
-                         normalize_app, receipt, requests_document, slider_intent, slider_label,
+                         fraction_placement, normalize_app, receipt, requests_document, slider_intent, slider_label,
                          slider_mutations, slider_request, verify_goal)
 from .guardrails import PromptInjectionGuard
 from .protocol import AXElement
@@ -97,6 +97,7 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
     completed = set()
     activation = activation_targets(goal)
     requested_slider = slider_request(goal)
+    placement = fraction_placement(goal)
     slider_revision = None
     needs_document = requests_document(goal)
     new_editor = None
@@ -179,10 +180,17 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                         return finish("completed", SLIDER_SUMMARY)
                     return finish("completed", f"Goal checked against {len(receipts)} verified actions")
                 if cmd.kind in (K.SAY, K.ANSWER):
-                    return finish("handoff", session.privacy.scrub_text(cmd.args.get("text", ""))[0][:240])
+                    # Planner text is not evidence, even after a verified step.
+                    summary = SLIDER_SUMMARY if slider_revision is not None else "Task handed back without verification."
+                    return finish("handoff", summary)
                 if cmd.kind not in ALLOWED:
                     return finish("blocked", "Unsupported planner action")
                 # Completion review is too late to prevent an unrelated desktop write.
+                if placement and not cmd.is_read_only:
+                    target, position = placement
+                    if (cmd.kind != K.MOVE_WINDOW or destination != (target or app)
+                            or cmd.args.get("position") != position):
+                        return finish("blocked", "Only the requested window placement is allowed")
                 if requested_slider and not cmd.is_read_only and cmd.kind != K.DRAG:
                     return finish("blocked", "Only the requested slider may be changed")
                 if cmd.kind in (K.CLICK, K.AX_PRESS, K.DRAG, K.SELECT) and cmd.element_ref is None:

@@ -22,7 +22,7 @@ from .audio.stream import VoiceInput
 from .dispatch import DesktopDispatch
 from .commands import Command, CommandKind, CommandStreamGuard, CommandParseError, parse_command
 from .decider import DecisionEngine, DecisionKind
-from .goal_check import APP_NAMES, SLIDER_SUMMARY, normalize_app, slider_intent, slider_request
+from .goal_check import APP_NAMES, SLIDER_SUMMARY, fraction_placement, normalize_app, slider_intent, slider_request
 from .instant import match_instant_command
 from .live import LiveConfig, LiveSession
 from .protocol import (
@@ -392,15 +392,15 @@ class BrainSession:
 
         if live and slider_intent(scrubbed_text) and not slider_request(scrubbed_text):
             task.status = "blocked"
-            task.summary = "Specify one named slider and its range position, e.g. Set the Zoom slider to 50% of its range."
+            task.summary = "Specify one named slider range position, a left or right half, or a specific corner quarter."
             return {"task": task.to_dict(), "results": [], "route": "instant", "budget": self.budget.report()}
 
         # 3. Try self-healing saved routine
         if routine := self.routines.get(scrubbed_text):
-            # Routines cannot express slider travel. A matching name is ambiguous.
-            if live and slider_request(scrubbed_text):
+            # Routine steps cannot express slider travel or window geometry.
+            if live and (slider_request(scrubbed_text) or fraction_placement(scrubbed_text)):
                 task.status = "blocked"
-                task.summary = "Slider request matches a saved routine. Rephrase the request."
+                task.summary = "Request matches a saved routine. Rephrase the request."
                 return {"task": task.to_dict(), "results": [], "route": "routine", "budget": self.budget.report()}
             resolution = self.routines.resolve(
                 routine,

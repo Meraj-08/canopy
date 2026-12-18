@@ -35,7 +35,7 @@ _OTHER_LEVEL = re.compile(r"\b(?:volume|brightness|opacity|contrast|saturation)\
 _MENTION = re.compile(
     r"^(?:(?:can|could|would) you (?:please )?)?"
     r"(?:explain|describe|define|(?:tell|show|teach) me (?:about|how|what|why)|how (?:do|can|would|does|to)|"
-    r"what (?:is|does|are)|why (?:is|does)|search|find|look up|google|"
+    r"what (?:is|does|are)|why (?:is|does)|search|find|look up|google|check|verify|inspect|"
     r"(?:in (?:textedit|notes) )?(?:type|write|insert|enter|append|dictate|लिखो|likho)|"
     r"(?:make|create) (?:a )?(?:new )?(?:note|document) (?:saying|containing|that says))\b", re.I,
 )
@@ -50,10 +50,48 @@ _ADJUST = re.compile(
 _UNQUOTE = str.maketrans("", "", "\"'‘’“”`\\")
 
 
+_EMBEDDED = re.compile(
+    _ADJUST.pattern + r"|\b(?:drag|crank|boost|dim|execute|run|apply|adjusting|setting|dragging|moving)\b", re.I,
+)
+_EDITOR = re.compile(
+    r"^(?:in (?:textedit|notes|the editor) )?(?:(?:fill|edit|replace|overwrite|paste)\b|"
+    r"set (?:the )?(?:(?:text|editor|search|input) (?:field|box|area)|field|title|document|text) (?:to|as)\b)", re.I,
+)
+_CALCULATION = re.compile(
+    r"(?:(?:use calculator to |in calculator )?(?:calculate|compute|evaluate|work out) )?"
+    r"(?:[\d.,()+*/% ×÷-]+(?:percent )?|(?:a )?(?:half|quarter) )of [$€£₹]?[\d.,()+*/ ×÷-]+"
+    r"(?: in calculator)?", re.I,
+)
+
+
+def _mention_only(part: str) -> bool:
+    # Quoted data can contain commands. Keep the surrounding instruction
+    # visible so a second imperative cannot borrow the mention exemption.
+    masked = _QUOTED.sub(" \ufffc ", part).strip()
+    if _CALCULATION.fullmatch(masked) or re.fullmatch(
+            r"(?:calculate|compute|evaluate) [\d.,()+*/% ×÷-]+", masked, re.I):
+        return True
+    prefix = _MENTION.match(masked)
+    if not prefix and "\ufffc" in masked:
+        prefix = _EDITOR.match(masked)
+    if not prefix:
+        return False
+    rest = masked[prefix.end():].strip().replace("_", " ")
+    # An explanatory example or literal dictation may itself start with
+    # an action verb. Only consume that verb in the example position.
+    if re.search(r"\b(?:how|type|write|insert|enter|append|dictate|लिखो|likho)\b", prefix[0], re.I):
+        rest = re.sub(r"^(?:i|we|to) ", "", rest, count=1, flags=re.I)
+        if example := _EMBEDDED.match(rest):
+            rest = rest[example.end():]
+    else:
+        rest = re.sub(r"^(?:(?:for )?how to |instructions for )(?:drag|set|adjust|change|move|turn)\b",
+                      "", rest, count=1, flags=re.I)
+    rest = re.sub(r"\b(?:is|was|are|has been) set\b", "", rest, flags=re.I)
+    return not _EMBEDDED.search(rest)
+
+
 def _slider_clause(part: str) -> bool:
-    # A mention is data only within its clause. A subsequent instruction
-    # still needs independent screening, including after a quoted search.
-    if _MENTION.match(part):
+    if _mention_only(part):
         return False
     text = part.translate(_UNQUOTE).replace("_", " ")
     # Never normalize a rejected command into an authorized one. These forms
@@ -64,11 +102,9 @@ def _slider_clause(part: str) -> bool:
     text = re.sub(r"\bzoom meetings?\b", "meeting", text, flags=re.I)
     if _OTHER_LEVEL.search(text) or _SLIDER_NAME.search(text):
         return True
-    # Fractions describe window geometry too. Never exempt a named control
-    # or drag just because the same clause mentions a screen.
-    if (re.search(r"\b(?:half|quarter)\b", text, re.I)
-            and (_POSITION.search(text.lower()) or re.search(r"\b(?:screen|display|window|monitor)\b", text, re.I))):
-        return False
+    # A screen noun or direction alone cannot authorize an adjustment.
+    if _FRACTION.search(text):
+        return fraction_placement(part) is None
     if re.search(r"%|\bpercent(?:age)?\b", text, re.I):
         return True
     if _ADJUST.search(text) and _LEVEL.search(text):
@@ -80,9 +116,23 @@ def _slider_clause(part: str) -> bool:
 
 def slider_intent(goal: str) -> bool:
     """Screen ambiguous adjustments separately from exact slider authorization."""
-    # Keep separators inside quoted literals from starting another instruction.
-    text = _QUOTED.sub(lambda m: _SPLIT.sub(" ", m[0]), " ".join(goal.split()))
-    return any(_slider_clause(_PREFIX.sub("", part)) for part in _SPLIT.split(text))
+    # Tokenize outside quoted strings, including unspaced punctuation.
+    # Keep the original quotes until we know whether the clause uses them as data.
+    start = 0
+    mentioned_control = False
+    for token in _INTENT_TOKENS.finditer(goal + "\n"):
+        if token.lastgroup != "boundary":
+            continue
+        part = _PREFIX.sub("", " ".join(goal[start:token.start()].split()))
+        start = token.end()
+        if _slider_clause(part):
+            return True
+        if mentioned_control and (action := _EMBEDDED.match(part)):
+            if re.match(r" (?:it|that|this)\b", part[action.end():], re.I):
+                return True
+        if _SLIDER_NAME.search(part) or _OTHER_LEVEL.search(part) or re.search(r"\bslider\b", part, re.I):
+            mentioned_control = True
+    return False
 
 
 def slider_label(ref: int, controls: dict[int, AXElement]) -> str | None:
@@ -231,6 +281,10 @@ def activation_verdict(goal: str, receipts: list[dict], final_app: str | None) -
 
 # Mask quoted content before splitting. A dictated "then open Safari" is data.
 _QUOTED = re.compile(r'''"[^"]*"|“[^”]*”|‘[^’]*’|(?<!\w)'[^']*'(?!\w)''')
+_INTENT_TOKENS = re.compile(
+    _QUOTED.pattern + r"|(?P<boundary>[\r\n,;:!?।|&—]|\.(?!\d)|"
+    r"\b(?:and|then|also|but|while|afterwards|followed by|फिर|और|phir|aur)\b)", re.I,
+)
 _SPLIT = re.compile(r"[,;.!?।] | (?:and then|then|and|फिर|और|phir|aur) ", re.I)
 _APPS = {alias: bundle for bundle, name in APP_NAMES.items()
          for alias, canonical in APP_ALIASES.items() if name == canonical}
@@ -249,6 +303,29 @@ _PREFIX = re.compile(r"^(?:(?:please|first|next|then|finally|and|फिर|औ�
 _WRITE_TARGET = re.compile(r"(?:^| )(?:in|into|to) (?:the )?(" + _NAMED.pattern + ")")
 _LAYOUT = {"move_window", "maximize"}
 _QUANTITIES = {"both": 2, "two": 2, "three": 3, "four": 4, "2": 2, "3": 3, "4": 4}
+
+
+_FRACTION = re.compile(r"\b(?:half|quarter)\b", re.I)
+_FRACTION_PLACEMENT = re.compile(
+    rf"(?:(?:move|place|put|snap|tile|position|resize|arrange) )?(?:the )?"
+    rf"(?P<target>(?:{_NAMED.pattern})(?: window)?|it|(?:current |active |focused )?window) "
+    r"(?:(?:to|on|in|into) )?(?:the )?"
+    r"(?P<geometry>(?:left|right) half|(?:top|bottom)[ -](?:left|right) quarter)"
+    r"(?: of (?:the )?screen)?(?: (?:on|of) (?:display|monitor) (?P<display>[1-9]\d?))?", re.I,
+)
+
+
+def fraction_placement(goal: str) -> tuple[str | None, str] | None:
+    """Only a side specifies a half. A quarter requires both axes."""
+    part = _PREFIX.sub("", " ".join(goal.split()).rstrip(".!?।")).lower()
+    match = _FRACTION_PLACEMENT.fullmatch(part)
+    if not match:
+        return None
+    app = _APPS.get(match["target"].removesuffix(" window"))
+    position = match["geometry"].rsplit(" ", 1)[0].replace("-", " ")
+    if match["display"]:
+        position += " on display " + match["display"]
+    return app, position
 
 
 def _clauses(goal: str) -> list[str]:
@@ -290,6 +367,9 @@ def _matches_parameters(index: int, part: str, row: dict) -> bool:
             return index in row.get("dictation_clauses", [])
     elif action == "move_window":
         position = row.get("position", "").lower()
+        if _FRACTION.search(part):
+            placement = fraction_placement(part)
+            return bool(placement and position == placement[1])
         if re.match(r"^(?:maximize|maximise|full screen|fullscreen)\b", part):
             return position == "maximize"
         if match := _POSITION.search(part):
@@ -343,6 +423,10 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
         changes = slider_mutations(receipts)
         return bool(requested and len(changes) == 1 and changes[0]["action"] == "drag"
                     and _matches_parameters(0, goal, changes[0]))
+    # The general reviewer may skip unknown clauses. Never let it upgrade
+    # an unsupported fraction (e.g. "a left quarter") into a verified move.
+    if _FRACTION.search(goal) and slider_intent(goal):
+        return False
     clauses = _clauses(goal)
     # Visual requests can specify how many apps must be activated without
     # naming them in the prompt. The reviewer still checks their identities.
@@ -401,7 +485,7 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
             actions = {"press"}
         elif re.match(r"^(?:drag|set (?:the )?(?:zoom|slider|size))\b", part) and "%" in part:
             actions = {"drag"}
-        elif re.match(r"^(?:move|place|snap|position|arrange|tile|resize)\b", part) or (
+        elif re.match(r"^(?:move|place|snap|position|arrange|tile|resize)\b", part) or fraction_placement(part) or (
                 target and _POSITION.search(part)):
             actions = {"move_window"}
         elif target and re.match(r"^(?:check|verify|inspect)\b", part):

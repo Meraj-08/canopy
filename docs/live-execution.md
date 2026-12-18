@@ -55,6 +55,10 @@ Each observation assigns fresh slider references. Before input and after readbac
 
 Drive and Background stop ambiguous level requests and malformed drag commands before saved routine lookup or planning. An explicit request to explain, search for or write those words follows normal routing. A separate adjustment clause is checked independently.
 
+A standalone half-screen placement needs a side, such as “Move TextEdit to the left half.” A quarter needs both axes, such as “Move TextEdit to the top right quarter on display 2.” Canopy checks the requested geometry before dispatch and again against the receipt. A matching saved routine cannot substitute its own steps.
+
+Live planner `say` and `answer` commands hand control back with a local status message. They cannot supply completion evidence. If a slider write was already verified, the handoff describes only that write.
+
 Coordinate drag remains parseable for offline compatibility. Drive and Background reject mixed slider and pointer or display payloads. Slider commands never press or release a mouse button.
 
 ## P0 test results
