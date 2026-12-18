@@ -11,7 +11,7 @@ public enum BrainExecutionMode: String, Codable, CaseIterable, Sendable {
 public enum MediaFrameKind: UInt8, Sendable {
     case screenFrame = 1 // JPEG client -> brain
     case audioIn = 2     // PCM16 24kHz mono client -> brain
-    case voiceOut = 3    // PCM16 24kHz mono brain -> client
+    // Kind 3 (legacy reply audio) is reserved, never encoded or accepted.
 }
 
 public struct BinaryMediaFrame: Sendable, Equatable {

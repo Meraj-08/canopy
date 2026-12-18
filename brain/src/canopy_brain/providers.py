@@ -129,7 +129,8 @@ Write ONE command per line using Canopy's command grammar so each line executes 
 - Keyboard: type "text" | press KEY[+KEY]
 - Windows: open "App" | minimize "App" | maximize "App" | move_window "App" left|right|center|top left|top right|bottom left|bottom right | undo
 - Annotations (for Guide/teaching): box #N "label" | circle #N | arrow #N "label" | step 1 #N "label" | card #N "text" | answer "markdown" | clear
-- Verification & speech: verify "expected state" | say "short reply" | done "summary"
+- Verification & written replies: verify "expected state" | say "short reply" | done "summary"
+Use say for on-screen replies in the user's language. Never synthesize speech or type replies into another app.
 Prefer semantic AX element refs (#N) over raw pixel coordinates whenever available.
 Never invent credentials, never bypass confirmations, and finish with done "summary"."""
 

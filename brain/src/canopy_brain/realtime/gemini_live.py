@@ -33,7 +33,7 @@ class GeminiLiveClient(RealtimeTransport):
             "setup": {
                 "model": model_path,
                 "generationConfig": {
-                    "responseModalities": ["AUDIO", "TEXT"],
+                    "responseModalities": ["TEXT"],
                     "temperature": 0.2,
                 },
                 "systemInstruction": {
@@ -100,18 +100,19 @@ class GeminiLiveClient(RealtimeTransport):
             if sc.get("interrupted"):
                 return {"kind": "interrupted"}
             texts: list[str] = []
-            audio_chunks: list[bytes] = []
             for part in sc.get("modelTurn", {}).get("parts", []):
-                if "text" in part:
-                    texts.append(str(part["text"]))
-                inline = part.get("inlineData")
-                if inline and str(inline.get("mimeType", "")).startswith("audio/pcm"):
-                    audio_chunks.append(base64.b64decode(inline["data"]))
+                # Never decode inline audio or expose a model's private thought parts.
+                if isinstance(part, dict) and not part.get("thought") and isinstance(part.get("text"), str):
+                    texts.append(part["text"])
+            # Preserve a legacy peer's written output transcript without
+            # treating the user's input transcript as an assistant reply.
+            transcript = sc.get("outputTranscription")
+            if not texts and isinstance(transcript, dict) and isinstance(transcript.get("text"), str):
+                texts.append(transcript["text"])
             return {
                 "kind": "content",
                 "text": "".join(texts),
-                "audio_pcm": b"".join(audio_chunks),
                 "turn_complete": bool(sc.get("turnComplete", False)),
             }
 
-        return {"kind": "unknown", "raw": event}
+        return {"kind": "unknown"}

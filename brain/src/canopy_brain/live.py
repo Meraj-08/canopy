@@ -22,7 +22,7 @@ class LiveState(str, Enum):
     LISTENING = "listening"
     THINKING = "thinking"
     ACTING = "acting"
-    SPEAKING = "speaking"
+    SPEAKING = "speaking"  # Legacy state accepted for interruption only.
     STOPPED = "stopped"
 
 
@@ -51,7 +51,6 @@ class LiveSession:
         self.state = LiveState.IDLE
         self._last_frame_ts = 0.0
         self._last_partial = ""
-        self._speaking_interrupted = False
         self.events: deque[LiveEvent] = deque(maxlen=256)
 
     def _emit(self, kind: str, data: dict[str, Any]) -> LiveEvent:
@@ -63,21 +62,18 @@ class LiveSession:
         self._last_frame_ts = 0.0
         self._last_partial = ""
         self.state = LiveState.LISTENING
-        self._speaking_interrupted = False
         return self._emit("state", {"state": self.state.value, "provider": self.config.live_provider})
 
     def stop(self, reason: str = "user_stop") -> LiveEvent:
         self.state = LiveState.STOPPED
         self._last_partial = ""
         self.events.clear()
-        self._speaking_interrupted = True
         return self._emit("state", {"state": self.state.value, "reason": reason})
 
     def on_user_barge_in(self) -> LiveEvent:
-        """Immediately halt TTS voice output when the user speaks or touches mouse/keyboard."""
+        """Return to listening when the user interrupts a turn."""
         if self.state in {LiveState.IDLE, LiveState.STOPPED}:
             return self._emit("state", {"state": self.state.value})
-        self._speaking_interrupted = True
         self.state = LiveState.LISTENING
         return self._emit("barge_in", {"state": self.state.value})
 
@@ -120,6 +116,8 @@ class LiveSession:
 
         instant = match_instant_command(self._last_partial)
         if instant is not None:
+            # The final task receipt owns the written reply. An early guess
+            # must not announce an action that has not been verified yet.
             self.state = LiveState.ACTING
             return self._emit(
                 "early_action",
@@ -127,7 +125,6 @@ class LiveSession:
                     "intent": instant.intent,
                     "language": instant.language,
                     "commands": [c.raw for c in instant.commands],
-                    "spoken_reply": instant.spoken_reply,
                     "final": is_final,
                 },
             )

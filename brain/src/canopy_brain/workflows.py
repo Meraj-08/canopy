@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 from threading import Lock
 from typing import Any, Callable
 
+from .safety import PrivacyShield
+
 
 @dataclass(frozen=True)
 class WorkflowStep:
@@ -161,6 +163,13 @@ class WorkflowRunner:
             for attempt in range(1, limit + 1):
                 attempts = attempt
                 try:
+                    if step.action_kind == "say":
+                        # A written receipt has no external effect or inverse.
+                        attempts = 0
+                        text = step.params.get("text")
+                        ok = isinstance(text, str) and bool(text.strip())
+                        msg = PrivacyShield().scrub_text(text)[0] if ok else "Missing written reply"
+                        break
                     ok, msg = self._executor(deepcopy(step))
                     if type(ok) is not bool or not isinstance(msg, str):
                         raise ValueError("Invalid executor reply")
@@ -198,7 +207,7 @@ class WorkflowRunner:
                 # Roll back previously completed steps that define a rollback action
                 if self._rollback is not None:
                     for prev in reversed(completed_steps):
-                        if prev.rollback_action:
+                        if prev.action_kind != "say" and prev.rollback_action:
                             try:
                                 restored = self._rollback(deepcopy(prev)) is True
                             except Exception:
@@ -223,7 +232,7 @@ def builtin_workflows() -> dict[str, WorkflowSpec]:
             steps=(
                 WorkflowStep("s1", "Enable Do Not Disturb", "system.dnd", {"enabled": True}, rollback_action="system.dnd.off"),
                 WorkflowStep("s2", "Focus Code Editor", "app.switch", {"app": "Visual Studio Code"}),
-                WorkflowStep("s3", "Announce Ready", "say", {"text": "Deep focus mode active."}),
+                WorkflowStep("s3", "Show Ready Message", "say", {"text": "Deep focus mode active."}),
             ),
         ),
         WorkflowSpec(
@@ -245,7 +254,7 @@ def builtin_workflows() -> dict[str, WorkflowSpec]:
             steps=(
                 WorkflowStep("s1", "Open Calendar", "app.open", {"app": "Calendar"}),
                 WorkflowStep("s2", "Capture Schedule", "screen.capture", {}),
-                WorkflowStep("s3", "Read Briefing Aloud", "say", {"text": "Here is your morning briefing."}),
+                WorkflowStep("s3", "Show Written Briefing", "say", {"text": "Here is your morning briefing."}),
             ),
         ),
         WorkflowSpec(

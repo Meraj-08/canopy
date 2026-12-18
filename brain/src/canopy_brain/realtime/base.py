@@ -47,7 +47,7 @@ LIVE_TOOL_DECLARATIONS: list[dict[str, Any]] = [
     },
     {
         "name": "say",
-        "description": "Display and optionally speak a concise reply to the user.",
+        "description": "Show a concise written reply in the user's language. Never play audio or type it into an app.",
         "parameters": {
             "type": "object",
             "required": ["text"],
@@ -79,7 +79,7 @@ class RealtimeToolCall:
 
 
 class RealtimeTransport:
-    """Base protocol contract for live bidirectional audio+video+tool transports."""
+    """Base protocol contract for live audio and image input with written replies and tool calls."""
 
     def build_setup_payload(self, system_instruction: str) -> dict[str, Any]:
         raise NotImplementedError

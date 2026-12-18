@@ -64,7 +64,7 @@ class TestRealtimeTransports(unittest.TestCase):
 
         pcm_b64 = base64.b64encode(b"\x00\x01").decode("ascii")
         ev_audio = client.parse_server_event({"type": "response.audio.delta", "delta": pcm_b64})
-        self.assertEqual(ev_audio["audio_pcm"], b"\x00\x01")
+        self.assertEqual(ev_audio, {"kind": "unknown"})
 
 
 class TestGeminiComputerUse(unittest.TestCase):

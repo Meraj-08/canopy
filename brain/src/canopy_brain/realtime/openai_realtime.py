@@ -45,9 +45,8 @@ class OpenAIRealtimeClient(RealtimeTransport):
             "type": "session.update",
             "session": {
                 "instructions": system_instruction,
-                "modalities": ["audio", "text"],
+                "modalities": ["text"],
                 "input_audio_format": "pcm16",
-                "output_audio_format": "pcm16",
                 "turn_detection": {"type": "server_vad", "silence_duration_ms": 380},
                 "tools": tools,
             },
@@ -91,10 +90,13 @@ class OpenAIRealtimeClient(RealtimeTransport):
             return {"kind": "ready"}
         if ev_type == "input_audio_buffer.speech_started":
             return {"kind": "barge_in"}
-        if ev_type == "response.audio.delta":
-            return {"kind": "audio", "audio_pcm": base64.b64decode(event.get("delta", ""))}
-        if ev_type == "response.text.delta":
-            return {"kind": "text", "text": str(event.get("delta", ""))}
+        if ev_type in {
+            "response.text.delta", "response.output_text.delta",
+            "response.audio_transcript.delta", "response.output_audio_transcript.delta",
+        }:
+            delta = event.get("delta")
+            if isinstance(delta, str):
+                return {"kind": "text", "text": delta}
         if ev_type == "response.function_call_arguments.done":
             raw_args = event.get("arguments", "{}")
             parsed = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
@@ -104,4 +106,5 @@ class OpenAIRealtimeClient(RealtimeTransport):
                 arguments=parsed,
             )
             return {"kind": "tool_calls", "calls": [call]}
-        return {"kind": "unknown", "raw": event}
+        # Even legacy audio or nested response.done payloads must not reach callers.
+        return {"kind": "unknown"}
