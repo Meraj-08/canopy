@@ -36,7 +36,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
             if controls is not None:
                 self.s.update_elements(controls)
             if isinstance(proof, str):
-                return dict(ok=True, status="verified", evidence=proof)
+                return dict(ok=True, status="verified", evidence=proof, _editors={self.s.active_app: "local"})
             return proof
 
         async def approve(raw):
@@ -50,31 +50,32 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.s.desktop.send.side_effect = approve
         self.s.desktop.execute.side_effect = act
         self.s.router.stream_plan = plan
-        return (await self.s.run_task("Fill the search box"))["task"]
+        return (await self.s.run_task('Fill the search box with "abc"'))["task"]
 
     async def test_search_uses_pre_edit_target_even_when_ref_is_reused(self):
         self.s.update_elements([field(label="Title")])
         task = await self.exercise(
             [["ax_set #1 abc"], ["done ok"], ["complete"]],
             [("Search matched", [field(label="Search")])])
-        self.assertEqual(task["status"], "unverified")
-        self.assertEqual(len(self.prompts), 2)
+        self.assertEqual(task["status"], "blocked")
+        self.assertFalse(self.actions)
+        self.assertEqual(len(self.prompts), 1)
 
     async def test_reobserve_discard_suffix_recover_stale_control(self):
         task = await self.exercise(
             [['focus #1', 'type "discard"'], ['ax_set #2 "abc"'], ['ax_set #3 "abc"'], ['done "ok"'], ['complete']],
             [("focus verified", [field(2)]),
              (dict(ok=False, status="failed", retryable=True), [field(3)]),
-             ("value verified", [field(4)])])
-        self.assertEqual([c["element"] for c in self.actions], [1, 2, 3])
+             ("value verified", [field(4)]), ("still present", [field(4)])])
+        self.assertEqual([c["element"] for c in self.actions[:-1]], [1, 2, 3])
         self.assertEqual(self.prompts[2]["controls"][0]["ref"], 3)
         self.assertEqual(task["status"], "completed")
-        self.assertEqual(task["commands_verified"], 2)
-        self.assertEqual(task["commands_dispatched"], 3)
+        self.assertEqual(task["commands_verified"], 3)
+        self.assertEqual(task["commands_dispatched"], 4)
 
     async def test_no_replay_after_unverified_or_timeout(self):
         for status in ("unverified", "timeout"):
-            task = await self.exercise([['type "abc"']], [(dict(ok=False, status=status), [field()])])
+            task = await self.exercise([['ax_set #1 "abc"']], [(dict(ok=False, status=status), [field()])])
             self.assertEqual(task["status"], status)
         self.assertEqual(len(self.actions), 2)
 

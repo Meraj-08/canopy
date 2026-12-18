@@ -60,9 +60,9 @@ class GoalObligations(unittest.IsolatedAsyncioTestCase):
             ("test:planner", [line], 1) for line in ("drag #2 75", "drag #2 25", "done ok", "complete")
         ]
         task = (await self.session.run_task("Set zoom to 75%"))["task"]
-        self.assertEqual(task["commands_verified"], 2)
-        self.assertEqual(task["status"], "unverified")
-        self.assertEqual(self.session.router.stream_plan.await_count, 3)
+        self.assertEqual(task["commands_verified"], 1)
+        self.assertEqual(task["status"], "blocked")
+        self.assertEqual(self.session.router.stream_plan.await_count, 2)
 
     async def test_overwritten_effects_veto_review(self):
         for goal, commands in [
@@ -75,7 +75,7 @@ class GoalObligations(unittest.IsolatedAsyncioTestCase):
         ]:
             with self.subTest(goal=goal, commands=commands):
                 rows = [receipt(parse_command(line), APP, APP, "Matched", goal,
-                                controls=self.controls, effect="append") for line in commands]
+                                controls=self.controls, editors={APP: "local"}, effect="append") for line in commands]
                 self.assertEqual(await verify_goal(self.session, goal, rows, {}), (False, 0))
         self.session.router.stream_plan.assert_not_awaited()
 
@@ -87,7 +87,7 @@ class GoalObligations(unittest.IsolatedAsyncioTestCase):
         ]:
             with self.subTest(goal=goal):
                 rows = [receipt(parse_command(line), APP, APP, "Matched", goal,
-                                controls=self.controls, effect="replace_selection") for line in commands]
+                                controls=self.controls, editors={APP: "local"}, effect="replace_selection") for line in commands]
                 self.assertEqual(await verify_goal(self.session, goal, rows, {}), (True, 1))
 
     def test_document_scope_normalizes_politeness_and_apps(self):

@@ -63,6 +63,10 @@ class DesktopDispatch:
         # Only structured facts from this command's authenticated result.
         if command["kind"] == "type" and data.get("edit_effect") in ("append", "insert", "replace_selection"):
             verified["edit_effect"] = data["edit_effect"]
+        editors = data.get("editors")
+        if isinstance(editors, dict) and len(editors) <= 10:
+            verified["_editors"] = {app: token for app, token in editors.items()
+                                    if isinstance(app, str) and isinstance(token, str) and 0 < len(token) <= 64}
         windows = data.get("windows")
         if isinstance(windows, dict) and len(windows) <= 10:
             verified["_windows"] = {

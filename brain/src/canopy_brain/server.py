@@ -22,7 +22,7 @@ from .audio.stream import VoiceInput
 from .dispatch import DesktopDispatch
 from .commands import Command, CommandKind, CommandStreamGuard, CommandParseError, parse_command
 from .decider import DecisionEngine, DecisionKind
-from .goal_check import APP_NAMES, instant_placements_verified, normalize_app
+from .goal_check import APP_NAMES, editor_goal, instant_placements_verified, normalize_app
 from .instant import match_instant_command
 from .live import LiveConfig, LiveSession
 from .protocol import (
@@ -317,11 +317,16 @@ class BrainSession:
         compound_layout = (provider == "instant:local" and any(c.kind == CommandKind.OPEN for c in commands)
                            and any(c.kind == CommandKind.MOVE_WINDOW for c in commands))
         steps = []
+        # Keep the existing literal exemption limited to direct dictation.
+        # Polite variants previously required review through the planner.
+        words = task.text.casefold().split(maxsplit=1)
+        direct = provider == "instant:local" and bool(words) and words[0] in {"type", "लिखो", "likho"}
         for index, cmd in enumerate(commands):
             revision = self.observation_id
             before = self.active_app
             result = await self.process_command(cmd, provider_name=provider, task=task,
-                                                literal_input=provider == "instant:local")
+                                                literal_input=direct)
+            result.pop("_editors", None)
             windows = result.pop("_windows", {})
             if compound_layout and cmd.kind in (CommandKind.OPEN, CommandKind.MOVE_WINDOW):
                 steps.append((self.active_app, cmd.args.get("position", ""), windows))
@@ -411,7 +416,8 @@ class BrainSession:
 
         # 4. General multi-model streaming planner with PrivacyShield audit
         full_prompt = describe(self, [], scrubbed_text)
-        frame = self.latest_frame_jpeg if self.frame_observation == self.observation_id else None
+        frame = (self.latest_frame_jpeg if not editor_goal(scrubbed_text)
+                 and self.frame_observation == self.observation_id else None)
         provider_used, lines, inference_ms = await self.router.stream_plan(
             prompt=full_prompt,
             frame_jpeg=frame,

@@ -29,7 +29,7 @@ class RefreshTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(command["action_proof"])
             self.actions.append(command)
             s.update_elements([control(8)])
-            return dict(ok=True, status="verified", evidence="AX refreshed")
+            return dict(ok=True, status="verified", evidence="AX refreshed", _editors={self.session.active_app: "local"})
         s.desktop.execute.side_effect = inspect
 
     async def exercise(self, *plans, **kwargs):
@@ -41,12 +41,12 @@ class RefreshTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_loading_refresh_discards_suffix_and_replans(self):
         result = await self.exercise("wait 50\nfocus #1", "focus #8", "done ok", "complete")
-        self.assertEqual([a["kind"] for a in self.actions], ["inspect", "focus"])
+        self.assertEqual([a["kind"] for a in self.actions], ["inspect", "focus", "inspect"])
         self.assertEqual(self.actions[0]["args"], {"app": "com.apple.TextEdit"})
         self.assertEqual(self.prompts[1]["controls"][0]["ref"], 8)
         self.assertEqual([r["action"] for r in self.prompts[-1]["receipts"]], ["focus"])
         self.assertEqual(result["task"]["status"], "completed")
-        self.assertEqual(result["task"]["commands_verified"], 1)
+        self.assertEqual(result["task"]["commands_verified"], 2)
         self.assertEqual(result["turns"], 3)
 
     async def test_limits_and_budget(self):
@@ -69,7 +69,7 @@ class RefreshTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_no_observation_no_success(self):
         self.session.desktop.execute.side_effect = None
-        self.session.desktop.execute.return_value = dict(ok=True, status="verified", evidence="AX refreshed")
+        self.session.desktop.execute.return_value = dict(ok=True, status="verified", evidence="AX refreshed", _editors={self.session.active_app: "local"})
         result = await self.exercise("wait 50")
         self.assertEqual(result["task"]["status"], "unverified")
         self.assertEqual(result["task"]["commands_verified"], 0)

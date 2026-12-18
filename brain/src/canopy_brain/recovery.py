@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 from .commands import Command, CommandKind as K, CommandParseError, parse_command
 from .goal_check import (activation_targets, activation_verdict, allows_textedit_creation, normalize_app, receipt,
-                         requests_document, verify_goal)
+                         allows_next, editor_goal, editors_intact, final_effects_intact, requests_document, verify_goal)
 from .guardrails import PromptInjectionGuard
 from .protocol import AXElement
 
@@ -31,10 +31,9 @@ Wait for the verified new_document feedback before typing into its focused edito
 Use type for insertion. Preserve exact requested capitalization and punctuation.
 Supported: open "App", move_window "App" left|right|center, maximize "App",
 minimize "App", focus #N, ax_set #N "text", type "text", scroll 640 400 0 -420,
-ax_press #N (presentation checkbox, radio or Show/Hide button), inspect "App",
-verify "exact label", menu "View" "Show Toolbar", select #N "Large" (appearance
-popup), drag #N 75 (zoom/size slider percentage), press cmd+a or press shift+left
-(editor navigation or selection only, e.g. press option+shift+right x2).
+inspect "App", verify "bundle identifier", drag #N 75 (named zoom/size slider
+percentage), press cmd+a (select all). Only use the next requested effect.
+Never supply unspecified text or focus another field before typing.
 If a control is still loading, use wait 500 to refresh this app without input
 (50 to 1500 ms, twice per task). Use the new refs. Waiting never proves success.
 For window placement use a half, quadrant,
@@ -74,12 +73,25 @@ def describe(session: BrainSession, feedback: list[dict], goal: str) -> str:
     def clean(text):
         return GUARD.quarantine(session.privacy.scrub_text(text)[0])[0][:160]
 
+    private = editor_goal(goal)
+
+    def safe_label(e):
+        if not private:
+            return clean(e.label)
+        if e.role == "AXSlider" and e.label.casefold() in {"zoom", "magnification", "font size", "text size",
+                                                           "icon size", "thumbnail size"}:
+            return e.label.casefold()
+        if e.role in ("AXTextField", "AXTextArea", "AXComboBox") and e.label.casefold() in (
+                "search", "search field", "search box"):
+            return "search"
+        return ""
+
     # Values are intentionally excluded. AX names and tool messages are untrusted.
     return json.dumps({
         "goal": goal, "mode": session.mode.value, "app": session.active_app, "preferences": clean(session.memory_text),
         "feedback": feedback,
         "controls": [
-            dict(ref=e.ref, role=clean(e.role), label=clean(e.label), focused=e.focused,
+            dict(ref=e.ref, role=clean(e.role), label=safe_label(e), focused=e.focused,
                  enabled=e.enabled, frame=e.frame)
             for e in _visible_controls(session)
         ]
@@ -96,6 +108,7 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
     activation = activation_targets(goal)
     needs_document = requests_document(goal)
     new_editor = None
+    private = editor_goal(goal)
 
     def finish(status, message):
         task.status, task.summary = status, message
@@ -118,7 +131,7 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                 refs = {e.ref for e in _visible_controls(session) if e.enabled}
                 prompt = describe(session, history, goal)
                 # A pre-action image is stale after desktop input, even when AX is fresh.
-                frame = session.latest_frame_jpeg if session.frame_observation == revision else None
+                frame = session.latest_frame_jpeg if not private and session.frame_observation == revision else None
                 used, lines, latency = await session.router.stream_plan(
                     prompt=prompt, system=SYSTEM, frame_jpeg=frame)
                 inference += latency
@@ -150,7 +163,8 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                 repeated_open = cmd.kind == K.OPEN and any(
                     r["action"] == "open" and r["after"] == destination for r in receipts
                 )
-                if cmd.kind == K.DONE or (repeated_open and not activation):
+                if cmd.kind == K.DONE or (repeated_open and not activation and not
+                                          allows_next(goal, receipts, cmd, app, session.elements, card_order)):
                     if not receipts or history[-1]["status"] != "verified":
                         return finish("unverified", "No verified actions")
                     passed, latency = await verify_goal(session, goal, receipts, redactions, card_order=card_order)
@@ -161,6 +175,21 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                         return finish("stale", "Observation changed during goal verification")
                     if not passed:
                         return finish("unverified", "Verified steps do not establish the full goal")
+                    if private or any(r["action"] in ("move_window", "minimize", "maximize") for r in receipts):
+                        if session.mode != mode or challenge_visible(session.elements):
+                            return finish("stale", "Review context changed")
+                        check = (Command(K.INSPECT, "inspect", {"app": app}) if private
+                                 else Command(K.VERIFY, "verify", {"expect": app}))
+                        proof = await session.process_command(check, provider_name=used, task=task)
+                        task.commands_dispatched += int(proof.get("dispatched", False))
+                        if session.stopped:
+                            return finish("stopped", "Stopped")
+                        if (not proof.get("ok") or proof.get("status") != "verified" or not proof.get("evidence")
+                                or session.observation_id != revision + 1 or session.mode != mode or session.active_app != app
+                                or challenge_visible(session.elements)
+                                or not final_effects_intact(goal, receipts, app, proof)):
+                            return finish("unverified", "Final effect unavailable")
+                        task.commands_verified += 1
                     return finish("completed", f"Goal checked against {len(receipts)} verified actions")
                 if cmd.kind in (K.SAY, K.ANSWER):
                     return finish("handoff", session.privacy.scrub_text(cmd.args.get("text", ""))[0][:240])
@@ -215,7 +244,7 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                     # Let the normal authenticated inspection path validate the observed
                     # window. Never send a delayed input or sign a speculative suffix.
                     cmd = Command(K.INSPECT, "inspect", {"app": app})
-                if not waiting and key in completed and not (activation and cmd.kind == K.OPEN):
+                if not waiting and key in completed and cmd.is_read_only:
                     return finish("blocked", "Repeated action after verification")
                 if cmd.element_ref is not None and cmd.element_ref not in refs:
                     if rejected >= 2:
@@ -224,11 +253,14 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                     history.append(dict(action=cmd.kind.value, ref=cmd.element_ref, status="stale",
                                         app=app, evidence="No input sent. Use only listed, enabled controls."))
                     continue
+                if not activation and not allows_next(goal, receipts, cmd, app, session.elements, card_order):
+                    return finish("blocked", "Action outside the next requested effect")
                 # Bind to the verified action's original control, never to a
                 # potentially reused reference in the post-action snapshot.
                 previous_controls = session.elements.copy()
                 previous_refs = set(previous_controls)
                 result = await session.process_command(cmd, provider_name=used, task=task)
+                editors = result.pop("_editors", {})
                 results.append(result)
                 task.commands_dispatched += int(result.get("dispatched", False))
                 if session.stopped:
@@ -262,10 +294,14 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                     completed.add(key)
                     evidence = result["evidence"]
                 safe = GUARD.quarantine(session.privacy.scrub_text(evidence)[0])[0][:200]
+                if private:
+                    safe = result["status"]
                 if result["ok"]:
                     receipts.append(receipt(cmd, app, session.active_app, safe, goal,
                                             controls=previous_controls, effect=result.get("edit_effect"),
-                                            windows=result.pop("_windows", {})))
+                                            windows=result.pop("_windows", {}), editors=editors))
+                    if not editors_intact(receipts):
+                        return finish("unverified", "Editor changed or evidence unavailable")
                     if (activation and activation_verdict(goal, receipts, session.active_app)
                             and not challenge_visible(session.elements)):
                         return finish("completed", f"Verified requested order of {len(activation[0])} applications")

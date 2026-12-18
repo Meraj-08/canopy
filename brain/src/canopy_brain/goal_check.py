@@ -7,7 +7,7 @@ from itertools import count
 from typing import TYPE_CHECKING
 
 from .commands import Command, CommandKind as K
-from .instant import APP_ALIASES
+from .instant import APP_ALIASES, ambiguous_dictation
 
 if TYPE_CHECKING:
     from .server import BrainSession
@@ -52,9 +52,11 @@ def _control(cmd: Command, controls: dict[int, AXElement]) -> str | None:
 
 def receipt(cmd: Command, app: str, after: str, evidence: str, goal: str, *,
             controls: dict[int, AXElement] | None = None, effect: str | None = None,
-            windows: dict | None = None) -> dict:
+            windows: dict | None = None, editors: dict | None = None) -> dict:
     """Preserve operation scope and readback. Do not copy text values or screenshots."""
     row = dict(action=cmd.kind.value, before=app, after=after, evidence=evidence)
+    if editors:
+        row["_editors"] = editors
     if windows:
         row["_windows"] = windows
     if cmd.kind in (K.AX_SET, K.DRAG, K.FOCUS):
@@ -104,7 +106,7 @@ async def verify_goal(session: BrainSession, goal: str, receipts: list[dict],
     prompt = json.dumps(review, ensure_ascii=False)
     # Only the current, explicitly shared observation can support visual verification.
     frame = session.latest_frame_jpeg if session.frame_observation == session.observation_id else None
-    if review.get("original_card_sequence_matched"):
+    if review.get("original_card_sequence_matched") or editor_goal(goal):
         # The original order was checked locally. A later frame is not the card.
         frame = None
     provider, verdict, latency = await session.router.stream_plan(
@@ -234,6 +236,11 @@ def allows_textedit_creation(goal: str) -> bool:
             if (target or scope) not in (None, "com.apple.TextEdit"):
                 return False
             requested = True
+        elif not requested and part and not (
+                _OPEN.fullmatch(part) or _MOVE.fullmatch(part) or _FRAME.fullmatch(part)
+                or re.fullmatch(rf"(?:inspect|check|verify|maximize|maximise) {_WINDOW}", part)):
+            # Never discard an unknown prefix and default to TextEdit.
+            return False
         elif target:
             scope = target
     return requested
@@ -298,8 +305,7 @@ def _matches_parameters(index: int, part: str, row: dict) -> bool:
         if label not in _SLIDERS or not percent or row.get("percent") != int(percent[1]):
             return False
         wanted = re.sub(r"^(?:drag|set) (?:the )?", "", part[:percent.start()]).removesuffix("to ").strip()
-        return (wanted == label or (wanted == "zoom" and label == "magnification")
-                or (wanted == "size" and label.endswith(" size")) or wanted == "slider")
+        return wanted == label or (wanted == "zoom" and label == "magnification")
     return True
 
 
@@ -365,6 +371,159 @@ def instant_placements_verified(steps: list[tuple[str, str, dict]]) -> bool:
     return bool(placed) and placed.keys() == opened.keys()
 
 
+_EDITOR_ACTIONS = _WRITES | {"new_document", "press", "focus"}
+
+
+def _steps(goal: str, final_app: str | None = None):
+    """Compile the same ordered obligations for dispatch and completion."""
+    steps = []
+    scope = None
+    clauses = _clauses(goal)
+    for index, clause in enumerate(clauses):
+        part = _review_clause(clause)
+        if not part:
+            continue
+        if match := _FINAL.fullmatch(part):
+            if final_app and _APPS.get(match[1]) != final_app:
+                return None
+            continue
+
+        target = _clause_target(part)
+        if _NEW_DOCUMENT.match(part):
+            if not allows_textedit_creation(goal):
+                return None
+            scope = target or scope or "com.apple.TextEdit"
+            if scope != "com.apple.TextEdit":
+                return None
+            actions = {"new_document"}
+        elif activation := _OPEN.fullmatch(part):
+            scope = target
+            steps.append((index, part, target, {"open"}))
+            if not activation["placement"]:
+                continue
+            actions = {"move_window"}
+        elif dictated := _DICTATION.fullmatch(part):
+            if ambiguous_dictation(dictated[1]):
+                return None
+            actions = {"type"}
+        elif _LITERAL_WRITE.fullmatch(part):
+            actions = {"ax_set"} if part.startswith("fill ") else {"type"}
+        elif re.fullmatch(rf"(?:maximize|maximise)(?: {_WINDOW})?", part):
+            actions = _LAYOUT
+        elif re.fullmatch(rf"(?:minimize|minimise)(?: {_WINDOW})?", part):
+            actions = {"minimize"}
+        elif re.fullmatch(rf"(?:scroll(?: up| down)?|page (?:up|down)|नीचे स्क्रॉल|ऊपर स्क्रॉल|"
+                          rf"neeche scroll|oopar scroll){_DESTINATION}", part):
+            actions = {"scroll"}
+        elif re.fullmatch(rf"(?:select all|सब चुनो|सभी चुनें|sab chuno)(?: text)?{_DESTINATION}", part):
+            actions = {"press"}
+        elif re.fullmatch(r"(?:drag|set) (?:the )?(?:zoom|magnification|slider|(?:(?:font|text|icon|thumbnail) )?size)"
+                          rf"(?: to)? \d{{1,3}}%{_DESTINATION}", part):
+            actions = {"drag"}
+        elif _MOVE.fullmatch(part) or _FRAME.fullmatch(part):
+            actions = {"move_window"}
+        elif re.fullmatch(rf"(?:check|verify) {_APP_REF}", part):
+            actions = {"inspect", "verify"}
+        elif (re.fullmatch(rf"(?:inspect|check|verify) (?:{_APP_REF}(?: controls)?|"
+                           r"(?:the )?(?:active|current|focused) window)", part)
+              or re.fullmatch(rf"inspect (?:the )?controls (?:of|in) {_APP_REF}", part)
+              or (scope and part == "inspect its controls")):
+            actions = {"inspect"}
+        elif re.fullmatch(r"(?:find|focus) (?:a|the) (?:text )?field", part):
+            actions = {"focus"}
+        else:
+            # No action proves a saved/exported artifact or an unknown outcome.
+            return None
+
+        if target:
+            scope = target
+        steps.append((index, part, scope, actions))
+    return steps
+
+
+def editor_goal(goal: str) -> bool:
+    # Include unsupported requests so falling back to handoff cannot expose
+    # a document through a screenshot, AX label or tool feedback.
+    return any(re.match(r"(?:type|fill|insert|enter|write|append|replace|select|focus|find|"
+                        r"लिखो|likho|सब|सभी|sab)(?: |$)", _review_clause(part))
+               or _NEW_DOCUMENT.match(_review_clause(part)) for part in _clauses(goal))
+
+
+def editors_intact(rows: list[dict]) -> bool:
+    expected = {}
+    for row in rows:
+        current = row.get("_editors", {})
+        if any(current.get(app) != token for app, token in expected.items()):
+            return False
+        if row["action"] in _EDITOR_ACTIONS:
+            app = row["after"]
+            if not current.get(app):
+                return False
+            expected[app] = current[app]
+    return True
+
+
+def _match(goal, rows, *, proposal=None, final_app=None):
+    steps = _steps(goal, final_app)
+    if not steps:
+        return None
+    matched = []
+    prepared = set()
+    for row in rows:
+        action = row["action"]
+        if len(matched) < len(steps):
+            index, part, scope, actions = steps[len(matched)]
+            if action == "open" and "open" not in actions and scope == row["after"] != row["before"]:
+                continue  # Activate only the next explicitly required application.
+            if (action == "focus" and actions == {"ax_set"} and "search" in part
+                    and (not scope or scope == row["after"]) and row.get("control") == "search"
+                    and index not in prepared):
+                prepared.add(index)
+                continue
+            if action in actions and (not scope or scope == row["after"]):
+                if proposal is not None and row is rows[-1] and action == "move_window":
+                    wanted = _placement(part)
+                    if not wanted or row["position"] != " on ".join(filter(None, wanted)):
+                        return None
+                if proposal is not None and row is rows[-1] and action == "type":
+                    operation = {"replace": "replace_selection", "append": "append",
+                                 "insert": "insert"}.get(part.split()[0])
+                    if operation:
+                        if proposal.args.get("expect") == "new_document" and operation == "replace_selection":
+                            return None  # A verified blank document has no selection to replace.
+                        row["effect"] = operation
+                        proposal.args.setdefault("expect", operation)
+                if not _matches_parameters(index, part, row):
+                    return None
+                matched.append((part, row))
+                continue
+        if action not in ("inspect", "verify"):
+            return None
+    if proposal is None and len(matched) != len(steps):
+        return None
+    return matched
+
+
+def allows_next(goal, rows, cmd, app, controls, card_order):
+    if cmd.kind in (K.INSPECT, K.VERIFY):
+        return True
+    destination = normalize_app(cmd)
+    if visual := _VISUAL_APPS.fullmatch(" ".join(_clauses(goal)).lower()):
+        opened = tuple(r["after"] for r in rows if r["action"] == "open")
+        return (cmd.kind == K.OPEN and len(set(card_order)) == len(card_order) == _QUANTITIES[visual[1]]
+                and opened + (destination,) == card_order[:len(opened)+1])
+    if cmd.kind in (K.MINIMIZE, K.MAXIMIZE, K.MOVE_WINDOW) and destination != app:
+        return False
+    row = receipt(cmd, app, destination if cmd.kind == K.OPEN else app, "proposal", goal, controls=controls)
+    return _match(goal, rows + [row], proposal=cmd) is not None
+
+
+def final_effects_intact(goal, receipts, app, proof):
+    final = dict(action="inspect", before=app, after=app, evidence=proof.get("evidence"),
+                 _editors=proof.get("_editors", {}), _windows=proof.get("_windows", {}))
+    return _evidence_covers_goal(goal, receipts + [final], app)
+
+
 def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None, *,
                           card_order: tuple[str, ...] = ()) -> bool:
     """Veto missing or contradictory evidence before asking the reviewer.
@@ -394,89 +553,21 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
         return (len(set(card_order)) == len(card_order) == _QUANTITIES[visual[1]]
                 and opened == card_order and all(r["action"] in ("open", "verify", "inspect") for r in receipts))
 
-    # Every mutation must belong to a requested clause. A subsequence
-    # alone would accept a later overwrite, slider reset or collapsed selection.
-    remaining = iter(enumerate(receipts))
-    matched = set()
-
-    def consume(actions: set[str], app: str | None) -> dict | None:
-        for ordinal, candidate in remaining:
-            if candidate["action"] in actions and (app is None or candidate["after"] == app):
-                matched.add(ordinal)
-                return candidate
-        return None
-
-    scope = None
+    matched = _match(goal, receipts, final_app=final_app)
+    if not matched or not editors_intact(receipts):
+        return False
     placements = {}
     activated_windows = {}
-    document_row = first_write = None
-    for index, clause in enumerate(clauses):
-        part = _review_clause(clause)
-        if not part:
-            continue
-        if match := _FINAL.fullmatch(part):
-            if _APPS.get(match[1]) != final_app:
-                return False
-            continue
-
-        target = _clause_target(part)
-        if document := _NEW_DOCUMENT.match(part):
-            if not _unsaved_editor(part, document):
-                return False
-            scope = target or scope or "com.apple.TextEdit"
-            if scope != "com.apple.TextEdit":
-                return False
-            actions = {"new_document"}
-        elif activation := _OPEN.fullmatch(part):
-            scope = target
-            opened = consume({"open"}, target)
-            if opened is None:
-                return False
-            activated_windows[target] = opened.get("_windows", {}).get(target, [])
-            if not activation["placement"]:
-                continue
-            actions = {"move_window"}
-        elif _DICTATION.fullmatch(part):
-            actions = {"type"}
-        elif _LITERAL_WRITE.fullmatch(part) or re.fullmatch(
-                rf"fill (?:the )?(?:search box|search field|field){_DESTINATION}", part):
-            actions = {"ax_set"} if part.startswith("fill ") else {"type"}
-        elif re.fullmatch(rf"(?:maximize|maximise)(?: {_WINDOW})?", part):
-            actions = _LAYOUT
-        elif re.fullmatch(rf"(?:minimize|minimise)(?: {_WINDOW})?", part):
-            actions = {"minimize"}
-        elif re.fullmatch(rf"(?:scroll(?: up| down)?|page (?:up|down)|नीचे स्क्रॉल|ऊपर स्क्रॉल|"
-                          rf"neeche scroll|oopar scroll){_DESTINATION}", part):
-            actions = {"scroll"}
-        elif re.fullmatch(rf"(?:select all|सब चुनो|सभी चुनें|sab chuno)(?: text)?{_DESTINATION}", part):
-            actions = {"press"}
-        elif re.fullmatch(r"(?:drag|set) (?:the )?(?:zoom|magnification|slider|(?:(?:font|text|icon|thumbnail) )?size)"
-                          rf"(?: to)? \d{{1,3}}%{_DESTINATION}", part):
-            actions = {"drag"}
-        elif _MOVE.fullmatch(part) or _FRAME.fullmatch(part):
-            actions = {"move_window"}
-        elif re.fullmatch(rf"(?:check|verify) {_APP_REF}", part):
-            actions = {"inspect", "verify"}
-        elif (re.fullmatch(rf"(?:inspect|check|verify) (?:{_APP_REF}(?: controls)?|"
-                           r"(?:the )?(?:active|current|focused) window)", part)
-              or re.fullmatch(rf"inspect (?:the )?controls (?:of|in) {_APP_REF}", part)
-              or (scope and part == "inspect its controls")):
-            actions = {"inspect"}
-        elif re.fullmatch(r"(?:find|focus) (?:a|the) (?:text )?field", part):
-            actions = {"focus"}
-        else:
-            # No action proves a saved/exported artifact or an unknown outcome.
-            return False
-
-        if target:
-            scope = target
-        row = consume(actions, scope)
-        if row is None or not _matches_parameters(index, part, row):
-            return False
+    pending = None
+    for part, row in matched:
+        if row["action"] == "open":
+            activated_windows[row["after"]] = row.get("_windows", {}).get(row["after"], [])
         if row["action"] == "new_document":
-            document_row = row
-        elif document_row and row["action"] in _WRITES and first_write is None:
-            first_write = row
+            pending = row["after"]
+        elif pending and row["action"] in _WRITES and row["after"] == pending:
+            if not row.get("first_write"):
+                return False
+            pending = None
         if row["action"] in _LAYOUT | {"minimize"}:
             app = row["after"]
             facts = row.get("_windows", {}).get(app, [])
@@ -488,31 +579,6 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
             if app in placements and placements[app][0] != facts[0]:
                 return False
             placements[app] = (facts[0], wanted, row)
-
-    # Opening an app or focusing an editor can prepare a requested effect.
-    # After a mutation, only explicit steps and read-only checks may follow.
-    preparing = True
-    for ordinal, row in enumerate(receipts):
-        action = row["action"]
-        if action in ("inspect", "verify"):
-            continue
-        if ordinal not in matched:
-            if preparing and action in ("open", "focus"):
-                continue
-            return False
-        if action != "open":
-            preparing = False
-
-    if document_row:
-        # Creation proves a blank unsaved editor only at that instant. The
-        # native first-write lease is the only bridge to a requested edit.
-        tail = receipts[next(i for i, r in enumerate(receipts) if r is document_row) + 1:]
-        writes = [r for r in tail if r["action"] in _WRITES]
-        if first_write is None:
-            if tail:
-                return False
-        elif writes[0] is not first_write or first_write.get("first_write") is not True:
-            return False
 
     for app, (identity, wanted, placement) in placements.items():
         # Every later action must retain this exact native window. Never

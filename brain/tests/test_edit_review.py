@@ -74,13 +74,13 @@ class TestTrackedBackgroundReview(ReviewFixture):
             ("local:fixture", ["ax_set #1 hello"], 1),
             ("local:fixture", ["ax_set #1 goodbye"], 1),
         ])
-        self.post("input.text.append", text="Fill and change the draft")
+        self.post("input.text.append", text='Fill the field with "hello" then fill the field with "goodbye"')
         await self.read("task.started")
         first = (await self.read("confirm.request")).data
         self.approve(first["review_id"])
         action = (await self.read("action.execute")).data
         self.post("ax.elements", active_app=APP, elements=[self.field], cmd_id=action["cmd_id"])
-        self.post("action.result", cmd_id=action["cmd_id"], ok=True, verified=True, evidence="AX value matched")
+        self.post("action.result", cmd_id=action["cmd_id"], ok=True, verified=True, evidence="AX value matched", editors={APP: "local"})
         second = (await self.read("confirm.request")).data
         self.assertEqual(second["task_id"], first["task_id"])
         self.post("task.dismiss")
@@ -88,7 +88,7 @@ class TestTrackedBackgroundReview(ReviewFixture):
         for request in (first, second):
             self.approve(request["review_id"])
             self.assertEqual((await self.read("error")).data["code"], "unexpected_review")
-        self.post("input.text.append", text="Fill and change the draft")
+        self.post("input.text.append", text='Fill the field with "hello" then fill the field with "goodbye"')
         self.assertEqual((await self.read("error")).data["code"], "inactive")
         task = self.session.tasks[first["task_id"]]
         self.assertEqual((task.status, task.commands_dispatched, task.commands_verified), ("stopped", 1, 1))
@@ -149,7 +149,7 @@ class TestEditReview(ReviewFixture):
             ("local:fixture", ["ax_set #1 hello"], 1),
             ("local:fixture", ["ax_set #1 goodbye"], 1),
         ])
-        self.post("input.text.append", text="Fill and change the draft")
+        self.post("input.text.append", text='Fill the field with "hello" then fill the field with "goodbye"')
         key = (await self.read("confirm.request")).data["review_id"]
         self.incoming.put_nowait(Envelope("confirm.reply", dict(
             review_id=key, approved=True, target_app=APP, elements=[self.field])).to_json())
@@ -157,7 +157,7 @@ class TestEditReview(ReviewFixture):
         self.approve(key)
         action = (await self.read("action.execute")).data
         self.post("ax.elements", active_app=APP, elements=[self.field])
-        self.post("action.result", cmd_id=action["cmd_id"], ok=True, verified=True, evidence="AX value matched")
+        self.post("action.result", cmd_id=action["cmd_id"], ok=True, verified=True, evidence="AX value matched", editors={APP: "local"})
         second = (await self.read("confirm.request")).data
         self.assertNotEqual(second["review_id"], key)
         self.approve(key)
@@ -213,7 +213,7 @@ class TestEditReview(ReviewFixture):
 
     async def test_planner_write_requires_fresh_observation_after_approval(self):
         self.session.router.stream_plan = AsyncMock(return_value=("local:fixture", ["ax_set #1 hello"], 1))
-        self.post("input.text.append", text="Fill the draft")
+        self.post("input.text.append", text='Fill the field with "hello"')
         request = (await self.read("confirm.request")).data
         self.approve(request["review_id"])
         action = (await self.read("action.execute")).data

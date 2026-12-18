@@ -50,6 +50,8 @@ public struct DesktopResult: Sendable, Equatable {
     public let retryable: Bool
     public let partialChange: Bool
     var editEffect: String?
+    // Task-local tokens only. The native readback and its digest stay here.
+    var editors: [String: String] = [:]
     // Opaque window identity and locally verified placement facts only.
     var windows: [String: [String]] = [:]
 
@@ -79,6 +81,7 @@ public struct DesktopResult: Sendable, Equatable {
     func wire(id: String) -> [String: Any] {
         var data: [String: Any] = ["cmd_id": id, "ok": ok, "verified": verified, "message": message,
          "evidence": evidence, "retryable": retryable, "partial_change": partialChange]
+        if !editors.isEmpty { data["editors"] = editors }
         if let editEffect { data["edit_effect"] = editEffect }
         if !windows.isEmpty { data["windows"] = windows }
         return data

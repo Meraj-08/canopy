@@ -378,7 +378,7 @@ final class LiveSessionController: ObservableObject {
                 emergencyStop(reason: "Execution mode or background target changed")
                 return
             }
-            executor?.clearGoalWindows()
+            executor?.beginGoal()
             taskStarted = true
             isRunning = true
             statusLine = "Working…"

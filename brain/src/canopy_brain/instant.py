@@ -83,8 +83,13 @@ def _detect_lang(text: str) -> str:
 
 _QUOTES = {'"': '"', "'": "'", "“": "”", "‘": "’"}
 _AMBIGUOUS = re.compile(
-    r"""[,;।!?]|\.(?:\s|[A-Za-z])|["“”‘]|(?<!\w)['’]|['’](?!\w)"""
-    r"|(?:^|\s)(?:and|then|aur|phir|और|फिर|in|into|to|on|में|mein)(?=\s|$)", re.I)
+    r"""[,;&|:]|[।!?](?=.)|\.(?:\s|[A-Za-z])|["“”‘]|(?<!\w)['’]|['’](?!\w)"""
+    r"|(?:^|\s)(?:and|then|aur|phir|और|फिर|in|into|to|on|inside|within|through|via|using|with|for|onto|at|under|from|"
+    r"over|across|में|mein|मे|par|पर|को|ko)(?=\s|$)", re.I)
+
+
+def ambiguous_dictation(payload: str) -> bool:
+    return bool(_AMBIGUOUS.search(payload))
 
 
 def _dictation(payload: str, lang: str) -> InstantMatch:
@@ -93,7 +98,7 @@ def _dictation(payload: str, lang: str) -> InstantMatch:
     end = _QUOTES.get(payload[0])
     if end and payload.endswith(end) and end not in payload[1:-1]:
         literal = payload[1:-1]
-    elif not end and not _AMBIGUOUS.search(payload):
+    elif not end and not ambiguous_dictation(payload):
         literal = payload
     else:
         literal = ""
@@ -106,8 +111,12 @@ def _dictation(payload: str, lang: str) -> InstantMatch:
 def match_instant_command(text: str, last_app: str | None = None) -> InstantMatch | None:
     """Attempt a 0ms local parse. Returns None if the request needs an LLM planner."""
     raw = text.strip()
-    if m := re.fullmatch(r"(?:type|लिखो|likho)\s+(.+)", raw, re.I | re.S):
-        return _dictation(m[1], _detect_lang(raw))
+    if m := re.fullmatch(r"(?:(?:(?:can|could|would|will)\s+you|please|kindly),?\s+){0,3}"
+                         r"(?:type|लिखो|likho)\s+(.+)", raw, re.I | re.S):
+        payload = m[1] if len(raw.splitlines()) == 1 else "\n"
+        if payload[0] in _QUOTES and payload.endswith(_QUOTES[payload[0]] + "?"):
+            payload = payload[:-1]
+        return _dictation(payload, _detect_lang(raw))
     if not raw or len(raw) > 200 or len(raw.splitlines()) != 1:
         return None
     low = raw.lower().strip(".!?,।")

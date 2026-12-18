@@ -66,11 +66,12 @@ class GoalCheckTests(unittest.IsolatedAsyncioTestCase):
             result = await session.run_task("Open TextEdit left and Safari right")
             self.assertEqual(result["task"]["status"], expected)
 
-    async def test_export_after_activation_stays_unverified(self):
+    async def test_unsupported_export_blocks_before_activation(self):
         status = await self.run_case([["open Calculator"], ["done ok"], ["complete"]],
                                      goal="Open Calculator and export the result as PDF")
-        self.assertEqual(status, "unverified")
-        self.assertEqual(len(self.prompts), 2)
+        self.assertEqual(status, "blocked")
+        self.assertFalse(self.issued)
+        self.assertEqual(len(self.prompts), 1)
 
     async def test_mismatched_readback_or_destination(self):
         self.assertEqual(await self.run_case([["open Calculator"]], after="com.apple.Notes"), "stale")
@@ -135,7 +136,7 @@ class CompoundEvidenceTests(unittest.IsolatedAsyncioTestCase):
             rows.append(receipt(cmd, session.active_app, destination, evidence, goal,
                                 controls=self.controls(cmd.kind.value),
                                 effect=(effects or {}).get(i),
-                                windows=snapshots[i] if snapshots else None))
+                                editors={destination: "local"}, windows=snapshots[i] if snapshots else None))
             session.active_app = destination
         if final:
             session.active_app = final
@@ -285,7 +286,7 @@ class CompoundEvidenceTests(unittest.IsolatedAsyncioTestCase):
                        "select all", "scroll down", "move it to the left", "save the document"]:
             await self.check("Open TextEdit and " + suffix, partial, False)
         await self.check("Open TextEdit and inspect Calculator", partial, False)
-        await self.check("Open TextEdit and fill the search box", partial + ["ax_set #1 abc"], True)
+        await self.check('Open TextEdit and fill the search box with "abc"', partial + ["ax_set #1 abc"], True)
         await self.check("Open TextEdit and select all", partial + ["press left"], False)
         await self.check("Open TextEdit and select all", partial + ["press cmd+a"], True)
 

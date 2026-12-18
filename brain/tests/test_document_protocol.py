@@ -55,15 +55,18 @@ class DocumentProtocolTests(ReviewFixture):
 
     def observed(self, action, elements, evidence):
         self.post("ax.elements", active_app=APP, elements=elements, cmd_id=action["cmd_id"])
-        self.post("action.result", cmd_id=action["cmd_id"], ok=True, verified=True, evidence=evidence)
+        self.post("action.result", cmd_id=action["cmd_id"], ok=True, verified=True, evidence=evidence,
+                  editors={} if action["kind"] == "open" else {APP: "local"})
 
-    async def launch(self, *plans, goal=GOAL):
+    async def launch(self, *plans, goal=GOAL, blocked=False):
         self.session.router.stream_plan = AsyncMock(side_effect=[
             ("test:synthetic", [line], 1) for line in ("open TextEdit", *plans)
         ])
         self.post("ax.elements", active_app=START, elements=[])
         self.post("input.text.append", text=goal)
         self.assertEqual((await self.read("task.started")).data["target_app"], START)
+        if blocked:
+            return
         opened = await self.action("open", START)
         self.assertEqual(opened["args"], {"target": "TextEdit"})
         self.observed(opened, [self.field], "Frontmost application verified: com.apple.TextEdit")
@@ -97,12 +100,13 @@ class DocumentProtocolTests(ReviewFixture):
         request = await self.review()
         action = await self.write(request)
         self.observed(action, [self.draft], "AX selection replacement matched")
+        self.observed(await self.action("inspect"), [self.draft], "Current")
         outcome = (await self.read("task.updated")).data
         self.assertEqual(outcome["route"], "planner")
         task = outcome["task"]
         self.assertEqual(task["task_id"], request["task_id"])
         self.assertEqual(task["status"], "completed")
-        self.assertEqual((task["commands_dispatched"], task["commands_verified"]), (3, 3))
+        self.assertEqual((task["commands_dispatched"], task["commands_verified"]), (4, 4))
         calls = self.session.router.stream_plan.await_args_list
         self.assertEqual(len(calls), 5)
         prompts = [json.loads(call.kwargs["prompt"]) for call in calls]
@@ -119,10 +123,11 @@ class DocumentProtocolTests(ReviewFixture):
         self.observed(create, [self.draft], "New blank editor")
         action = await self.write(await self.review())
         self.observed(action, [self.draft], "AX selection replacement matched")
+        self.observed(await self.action("inspect"), [self.draft], "Current")
         await self.status("completed")
 
     async def test_normalized_notes_scope_cannot_create_in_textedit(self):
-        await self.launch(NEW, goal="Could you bring up Notes and create a blank document?")
+        await self.launch(NEW, blocked=True, goal="Could you bring up Notes and create a blank document?")
         await self.status("blocked")
 
     async def test_premature_edit_is_replanned_before_review(self):
@@ -188,7 +193,7 @@ class DocumentProtocolTests(ReviewFixture):
         self.assertEqual(self.session.router.stream_plan.await_count, 3)
 
     async def test_new_file_cannot_dispatch_an_unsaved_editor(self):
-        await self.launch(NEW, goal="Open TextEdit and create a new file")
+        await self.launch(NEW, blocked=True, goal="Open TextEdit and create a new file")
         await self.status("blocked")
 
     async def test_blank_document_cannot_complete_after_an_extra_write(self):
@@ -196,17 +201,15 @@ class DocumentProtocolTests(ReviewFixture):
         create = await self.action(NEW)
         self.draft = dict(self.field, ref=2)
         self.observed(create, [self.draft], "New blank editor")
-        action = await self.write(await self.review())
-        self.observed(action, [self.draft], "AX selection replacement matched")
-        await self.status("unverified")
-        self.assertEqual(self.session.router.stream_plan.await_count, 4)
+        await self.status("blocked")
+        self.assertEqual(self.session.router.stream_plan.await_count, 3)
 
     async def test_instruction_in_quoted_text_cannot_authorize_creation(self):
         await self.launch(NEW, goal='Open TextEdit and type "create a new document"')
         await self.status("blocked")
 
     async def test_different_requested_editor_never_authorizes_textedit_creation(self):
-        await self.launch(NEW, goal="Create a new document in Notes")
+        await self.launch(NEW, blocked=True, goal="Create a new document in Notes")
         await self.status("blocked")
 
     async def test_document_constraint_cannot_mask_duplicate_insertion(self):
@@ -214,3 +217,11 @@ class DocumentProtocolTests(ReviewFixture):
         action = await self.write(await self.review())
         self.observed(action, [self.draft], "AX selection replacement matched")
         await self.status("blocked")
+
+    async def test_blank_document_survives_read_only_followup(self):
+        await self.launch(NEW, "inspect TextEdit", "done ok", "complete",
+                          goal="Open TextEdit and create a blank document then inspect TextEdit")
+        draft = dict(self.field, ref=2)
+        for kind in (NEW, "inspect", "inspect"):
+            self.observed(await self.action(kind), [draft], "Blank editor verified")
+        await self.status("completed")
