@@ -16,9 +16,9 @@
     "byte_order": "header big endian, PCM16 little endian",
     "kinds": {
       "1": {"name": "screen_frame", "direction": "client-to-brain", "payload": "JPEG"},
-      "2": {"name": "audio_in", "direction": "client-to-brain", "payload": "PCM16 24kHz mono"},
-      "3": {"name": "voice_out", "direction": "brain-to-client", "payload": "PCM16 24kHz mono"}
-    }
+      "2": {"name": "audio_in", "direction": "client-to-brain", "payload": "PCM16 24kHz mono"}
+    },
+    "reserved_kinds": [3]
   },
   "x-modes": ["dry-run", "guide", "background", "drive"],
   "x-default-mode": "dry-run",
@@ -27,7 +27,6 @@
     "ax.elements",
     "ax.verify",
     "live",
-    "voice.out",
     "voice.observe",
     "draw",
     "draw.visible",
@@ -94,6 +93,7 @@
         "client.state",
         "draw.event",
         "say",
+        "assistant.text",
         "task.started",
         "task.updated",
         "task.activate",

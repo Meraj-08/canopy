@@ -193,7 +193,6 @@ final class Workspace: ObservableObject {
     @Published var mascotVoice = MascotExpression.VoiceActivity.idle
     let cursor = CursorOverlay()
     let speech = GuidanceSpeech()
-    @Published var spokenGuide = false
     @Published var hindiGuide = false
     private var permit: DispatchPermit?
     var task: Task<Void, Never>?

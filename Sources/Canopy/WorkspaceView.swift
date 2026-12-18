@@ -132,9 +132,7 @@ private struct DesktopView: View {
                 Spacer()
                 Menu("Guide") {
                     Text("Bring the reviewed app forward and choose Guide from the leaf menu.")
-                    Toggle("Speak guidance", isOn: $model.spokenGuide)
-                    Toggle("Use Hindi voice", isOn: $model.hindiGuide)
-                        .disabled(!model.spokenGuide)
+                    Toggle("Write guidance in Hindi", isOn: $model.hindiGuide)
                 }.fixedSize()
                 Button("Check steps…") { model.checking = true }
                     .disabled(model.plan == nil)

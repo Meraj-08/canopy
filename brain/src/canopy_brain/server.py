@@ -373,6 +373,12 @@ class BrainSession:
         else:
             task.status = "response"
             task.summary = "No desktop action executed"
+        # Surface a standalone reply without claiming execution, bypassing
+        # verification, or showing a speculative comment from a longer plan.
+        if len(commands) == 1 and commands[0].kind in (CommandKind.SAY, CommandKind.ANSWER):
+            reply = self.privacy.scrub_text(commands[0].args.get("text", ""))[0].strip()[:240]
+            if reply and task.status in ("preview", "response"):
+                task.summary = ("Preview only: " if task.status == "preview" else "Reply: ") + reply
         return results
 
     async def run_task(self, text: str, *, routine_param: str = "") -> dict[str, Any]:

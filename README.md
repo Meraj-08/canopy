@@ -4,6 +4,10 @@ Canopy is a macOS desktop agent with a Swift client, a Python decision service a
 
 [Live execution and test results](docs/live-execution.md) · [Freefall engineering review](docs/freefall.md) · [Skydive benchmark plan](docs/benchmark.md)
 
+## Written replies
+
+Speak or type a request and read the reply on screen. Guide → **Write guidance in Hindi** changes the caption language independently of microphone input. Canopy never reads its replies aloud. The legacy `say` command means display text. The client ignores incoming audio, and realtime adapters request text output only. If a provider only supports audio replies, use speech recognition with a text planner instead.
+
 ## Current status
 
 The local Mac client can open and verify named applications, issue signed Accessibility actions and report missing evidence. A general planner can choose a fresh action after each verified result. The default demo provider cannot mutate the desktop through model-generated plans.
@@ -47,7 +51,7 @@ PYTHONPATH=brain/src python3 -m canopy_brain.cli serve --provider gemini:gemini-
 
 ## Architecture
 
-- **`protocol/canopy-protocol.v2.json`** — Formal JSON Schema for bidirectional WebSocket envelopes + 13-byte big-endian binary media frames (`screen_frame`, `audio_in`, `voice_out`), HMAC permits, undo, privacy audit, and budget reports.
+- **`protocol/canopy-protocol.v2.json`** — Formal JSON Schema for bidirectional WebSocket envelopes + 13-byte big-endian binary media frames (`screen_frame` and `audio_in` only, with written replies), HMAC permits, undo, privacy audit, and budget reports.
 - **`brain/src/canopy_brain/`** — Model-agnostic streaming brain (`protocol.py`, `commands.py`, `instant.py`, `safety.py`, `providers.py`, `decider.py`, `routines.py`, `live.py`, `telemetry.py`, `server.py`, `mcp_server.py`, `cli.py`).
 - **`Sources/CanopyBrainClient/`** — Native Swift 6 WebSocket client (`BrainConnection`), perceptual `FrameGate`, `LocalPermitGuard`, `KillSwitchMonitor` (Esc×2), and `WindowUndoStack`.
 - **`Sources/CanopyOverlay/`** — Click-through SwiftUI visual annotation engine (`AnnotationStore`, `AnnotationOverlayView`, `ConfirmationPillView`) with secure-field exclusion and auto-fade caps.

@@ -92,6 +92,12 @@ public enum BrainServerEvent: Sendable, Equatable {
             else { return .error("Invalid voice observation request") }
             return .voiceObservation(requestID: id)
 
+        case "say":
+            // Legacy text envelopes are informational only, never desktop input.
+            guard let text = data["text"] as? String,
+                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return .statusUpdate(text)
+
         case "confirm.request":
             guard let bytes = try? JSONSerialization.data(withJSONObject: data),
                   let review = try? JSONDecoder().decode(EditReview.self, from: bytes),
@@ -236,7 +242,7 @@ public actor BrainConnection {
         return !token.isEmpty && expected.map { String(format: "%02x", $0) }.joined() == proof
     }
 
-    /// Streams decoded text & binary server events until the WebSocket disconnects.
+    /// Streams written server events until the WebSocket disconnects.
     public func eventStream() -> AsyncStream<BrainServerEvent> {
         AsyncStream { continuation in
             self.receiveLoopTask?.cancel()
@@ -256,10 +262,10 @@ public actor BrainConnection {
                                 if case .sessionCreated = event { continue }
                                 continuation.yield(event)
                             }
-                        case .data(let raw):
-                            if let frame = try? BinaryMediaFrame.decode(raw), frame.kind == .voiceOut {
-                                continuation.yield(.voiceOut(pcm16: frame.payload, seq: frame.seq))
-                            }
+                        case .data:
+                            // Media flows only from the client. A legacy peer sending
+                            // PCM must never trigger a playback or speaking event.
+                            continue
                         @unknown default:
                             break
                         }

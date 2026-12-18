@@ -543,18 +543,18 @@ def parse_command(line: str) -> Command | None:
 
     if verb == "answer":
         pos, draw_id, opts = _extract_draw_options(rest)
-        if len(pos) == 1:
-            return Command(CommandKind.ANSWER, stripped, {"markdown": pos[0][:4000]}, draw_id=draw_id, options=opts)
-        if len(pos) == 2 and (ref := _parse_ref(pos[0])) is not None:
-            return Command(CommandKind.ANSWER, stripped, {"markdown": pos[1][:4000]}, element_ref=ref, draw_id=draw_id, options=opts)
-        if len(pos) == 3:
-            return Command(
-                CommandKind.ANSWER,
-                stripped,
-                {"x": _parse_int(pos[0], "X"), "y": _parse_int(pos[1], "Y"), "markdown": pos[2][:4000]},
-                draw_id=draw_id,
-                options=opts,
-            )
+        # The overlay reads markdown; the plain task handoff reads text.
+        if 1 <= len(pos) <= 3:
+            text = pos[-1][:4000]
+            reply_args: dict[str, Any] = {"markdown": text, "text": text}
+            ref = None
+            if len(pos) == 2:
+                ref = _parse_ref(pos[0])
+                if ref is None:
+                    raise CommandParseError('answer expects an element reference')
+            elif len(pos) == 3:
+                reply_args.update(x=_parse_int(pos[0], "X"), y=_parse_int(pos[1], "Y"))
+            return Command(CommandKind.ANSWER, stripped, reply_args, element_ref=ref, draw_id=draw_id, options=opts)
         raise CommandParseError('answer expects: answer "markdown" | answer #N "..." | answer X Y "..."')
 
     # Agent communication & tasks
