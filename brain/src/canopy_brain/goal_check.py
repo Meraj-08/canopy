@@ -44,9 +44,11 @@ async def verify_goal(session: BrainSession, goal: str, receipts: list[dict],
         return activation, 0
     prompt = json.dumps(dict(goal=goal, receipts=receipts, final_app=session.active_app),
                         ensure_ascii=False)
+    # Only the current, explicitly shared observation can support visual verification.
+    frame = session.latest_frame_jpeg if session.frame_observation == session.observation_id else None
     provider, verdict, latency = await session.router.stream_plan(
-        system=REVIEW, prompt=prompt, frame_jpeg=None)
-    session.privacy.record_egress(provider=provider, redactions=redactions, frame_included=False,
+        system=REVIEW, prompt=prompt, frame_jpeg=frame)
+    session.privacy.record_egress(provider=provider, redactions=redactions, frame_included=frame is not None,
                                   target_app=session.active_app, char_count=len(prompt))
     return (not provider.startswith("fake:") and len(verdict) == 1 and
             verdict[0].strip().lower() == "complete"), latency

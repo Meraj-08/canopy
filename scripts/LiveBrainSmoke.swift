@@ -67,6 +67,15 @@ private struct Draft {
         return attribute(field, kAXValueAttribute) as? String
     }
 
+    var selection: NSRange? {
+        guard text != nil, let field = child(app, kAXFocusedUIElementAttribute),
+              let object = attribute(field, kAXSelectedTextRangeAttribute),
+              CFGetTypeID(object) == AXValueGetTypeID() else { return nil }
+        var value = CFRange()
+        guard AXValueGetValue(object as! AXValue, .cfRange, &value) else { return nil }
+        return NSRange(location: value.location, length: value.length)
+    }
+
     func close(expected: String) async {
         // Never close an unrelated window, send global shortcuts, or answer dialogs.
         if let window, text == expected, let close = child(window, kAXCloseButtonAttribute),
@@ -87,7 +96,31 @@ private struct Draft {
 
 @main @MainActor
 private enum LiveBrainSmoke {
-    static func main() async {
+    // AppKit must own the main event loop when a real nonactivating panel is
+    // present. Pumping NSEvents from an async main task re-enters libdispatch.
+    static func main() {
+        if CommandLine.arguments.last != "protocol" {
+            let app = NSApplication.shared
+            app.setActivationPolicy(.accessory)
+            Task { @MainActor in
+                if CommandLine.arguments.last == "panel-only" {
+                    await ReviewSmoke.checkPanel()
+                } else {
+                    await run()
+                }
+                exit(0)
+            }
+            app.run()
+        } else {
+            Task { @MainActor in
+                await run()
+                exit(0)
+            }
+            dispatchMain()
+        }
+    }
+
+    static func run() async {
         do {
             guard CommandLine.arguments.count == 3,
                   let port = UInt16(CommandLine.arguments[1]),
@@ -95,24 +128,33 @@ private enum LiveBrainSmoke {
                   let token = ProcessInfo.processInfo.environment["CANOPY_OWNER_TOKEN"], !token.isEmpty
             else { throw Failure("Start via scripts/smoke-live.py") }
             let scenario = CommandLine.arguments[2]
-            let launch = ["launch", "voice", "loop", "local", "model"].contains(scenario)
+            let launch = ["launch", "voice", "loop", "local", "model", "visual"].contains(scenario)
             let client = BrainConnection(url: url, ownerToken: token)
             try await client.connect(mode: launch ? .drive : .background,
-                                     targetApp: launch ? nil : bundle, driveConsent: launch)
-            let draft = scenario == "textedit" ? try await Draft.open() : nil
+                                     targetApp: launch ? nil : bundle, driveConsent: launch,
+                                     reportTaskStarts: ["visual", "model"].contains(scenario))
+            let draft = ["textedit", "native", "review"].contains(scenario) ? try await Draft.open() : nil
             do {
-                if scenario == "model" {
-                    try await checkModel(client, token: token)
+                if scenario == "model" || scenario == "visual" {
+                    try await checkModel(client, token: token, visual: scenario == "visual")
+                } else if scenario == "review", let draft {
+                    try await ReviewSmoke.run(client: client, token: token, editor: draft.editor, file: draft.file)
+                } else if scenario == "native", let draft {
+                    try await WindowSmoke.run(editor: draft.editor, file: draft.file)
+                    try await background(client, token: token, draft: draft)
                 } else if scenario == "loop" || scenario == "local" {
                     try await checkLoop(client, token: token, local: scenario == "local")
                 } else {
                     try await exercise(client, token: token, draft: draft, launch: launch, voice: scenario == "voice")
                 }
                 await client.stopAndDisconnect()
-                await draft?.close(expected: "Canopyनमस्ते")
+                await draft?.close(expected: scenario == "review" ? "send email" : "Canopyनमस्ते")
             } catch {
                 await client.stopAndDisconnect()
-                if let draft { print("Inspect temporary document at \(draft.file.path)") }
+                if let draft {
+                    if draft.text == "" { await draft.close(expected: "") }
+                    else { print("Inspect temporary document at \(draft.file.path)") }
+                }
                 throw error
             }
         } catch {
@@ -123,9 +165,10 @@ private enum LiveBrainSmoke {
 
     // The model chooses the actions. This independent oracle limits their effects
     // and checks real foreground processes, even if a provider claims completion.
-    static func checkModel(_ client: BrainConnection, token: String) async throws {
+    static func checkModel(_ client: BrainConnection, token: String, visual: Bool) async throws {
         let previous = NSWorkspace.shared.frontmostApplication
-        let allowed = ["com.apple.calculator", bundle]
+        let card = visual ? try VisualSmoke.card() : nil
+        let allowed = card?.expected ?? ["com.apple.calculator", bundle]
         defer {
             if let active = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
                allowed.contains(active) { previous?.activate() }
@@ -134,14 +177,28 @@ private enum LiveBrainSmoke {
         config.addsToRecentItems = false
         let initial = try await NSWorkspace.shared.openApplication(
             at: URL(fileURLWithPath: "/System/Applications/TextEdit.app"), configuration: config)
+        for _ in 0..<40 {
+            if initial.isActive && NSWorkspace.shared.frontmostApplication == initial { break }
+            try await Task.sleep(for: .milliseconds(75))
+        }
         let executor = DesktopActionExecutor(ownerToken: token)
         let stream = await client.eventStream()
         var events = stream.makeAsyncIterator()
-        guard case .sessionCreated(let sid) = await events.next(), initial.isActive,
+        guard case .sessionCreated(let sid) = await events.next(),
               executor.observe()?.bundleID == bundle else { throw Failure("Cannot prepare TextEdit") }
+        if visual {
+            try await client.setLive(true, languageHint: "en")
+            guard case .liveState("listening") = await events.next() else { throw Failure("Live mode unavailable") }
+        }
         try await client.sendAXElements([], activeApp: bundle)
+        if let card { try await client.sendScreenFrame(jpeg: card.jpeg, seq: 1) }
         let start = Date()
-        try await client.sendTextRequest("Bring Calculator to the foreground first, then switch back to TextEdit. Finish with TextEdit frontmost.")
+        try await client.sendTextRequest(visual
+            ? "Use the two app names in the test card image. Open each once from left to right, including the first even if already active. Finish after both activations."
+            : "Bring Calculator to the foreground first, then switch back to TextEdit. Finish with TextEdit frontmost.")
+        guard case .taskStarted(.drive, let app) = await events.next(), app == bundle else {
+            throw Failure("Missing scoped task start")
+        }
         var opened: [String] = []
         var current = bundle
         while let event = await events.next() {
@@ -157,20 +214,78 @@ private enum LiveBrainSmoke {
                 guard result.verified, let observed = executor.observe(), observed.bundleID == current,
                       NSWorkspace.shared.frontmostApplication?.bundleIdentifier == current
                 else { throw Failure("Foreground check failed: \(result.message)") }
-                try await client.sendAXElements([], activeApp: current)
+                try await client.sendAXElements([], activeApp: current, after: action.id)
+                if let card { try await client.sendScreenFrame(jpeg: card.jpeg, seq: UInt32(opened.count + 1)) }
                 try await client.sendActionResult(id: action.id, result: result)
                 print("Verified \(action.kind) \(current)")
             case .taskUpdated(let status, let summary):
                 guard status == "completed", opened == allowed,
-                      NSWorkspace.shared.frontmostApplication?.processIdentifier == initial.processIdentifier
+                      NSWorkspace.shared.frontmostApplication?.bundleIdentifier == allowed.last
                 else { throw Failure("Incomplete model task: \(status) \(summary)") }
-                print("PASS: live planner, Calculator → TextEdit, goal review (\(Int(Date().timeIntervalSince(start)*1000)) ms)")
+                print("PASS: live planner, \(allowed), visual=\(visual), goal review (\(Int(Date().timeIntervalSince(start)*1000)) ms)")
                 return
             case .error(let message): throw Failure(message)
             default: continue
             }
         }
         throw Failure("Connection ended before model completion")
+    }
+
+    static func background(_ client: BrainConnection, token: String, draft: Draft) async throws {
+        let config = NSWorkspace.OpenConfiguration()
+        config.addsToRecentItems = false
+        let other = try await NSWorkspace.shared.openApplication(
+            at: URL(fileURLWithPath: "/System/Applications/Calculator.app"), configuration: config)
+        for _ in 0..<40 {
+            if other.isActive { break }
+            try await Task.sleep(for: .milliseconds(75))
+        }
+        let executor = DesktopActionExecutor(ownerToken: token,
+            requiredPID: draft.editor.processIdentifier, requiredDocument: draft.file)
+        let stream = await client.eventStream()
+        var events = stream.makeAsyncIterator()
+        guard case .sessionCreated(let sid) = await events.next(), other.isActive else {
+            throw Failure("No separate foreground app")
+        }
+        let expected = "Canopyनमस्ते"
+        let length = expected.utf16.count
+        let steps: [(String, String, String, NSRange?)] = [
+            ("type Canopy", "type", "Canopy", nil), ("लिखो नमस्ते", "type", expected, nil),
+            ("press cmd+a", "press", expected, NSRange(location: 0, length: length)),
+            ("press right", "press", expected, NSRange(location: length, length: 0)),
+            ("press cmd+up", "press", expected, NSRange(location: 0, length: 0)),
+            ("press cmd+down", "press", expected, NSRange(location: length, length: 0))
+        ]
+        var prior = ""
+        for (request, kind, value, range) in steps {
+            guard other.isActive, draft.text == prior, let snapshot = executor.observe(bundleID: bundle)
+            else { throw Failure("Background editor changed before \(request)") }
+            try await client.sendAXElements(snapshot.elements, activeApp: bundle)
+            try await client.sendTextRequest(request)
+            var dispatched = false
+            while true {
+                guard let event = await events.next() else { throw Failure("Closed during background test") }
+                if case .budgetUpdate = event { continue }
+                if case .taskUpdated("completed", _) = event, dispatched { break }
+                guard case .execute(let action) = event, !dispatched, action.kind == kind,
+                      action.permit?.targetApp == bundle, draft.text == prior, other.isActive,
+                      kind == "press" ? action.args.keys == String(request.dropFirst(6)) :
+                        action.args.text == String(value.dropFirst(prior.count)) else {
+                    throw Failure("Rejected unexpected background action for \(request)")
+                }
+                dispatched = true
+                let cursor = NSEvent.mouseLocation
+                let result = await executor.execute(action, sessionID: sid, mode: .background)
+                guard result.verified, other.isActive, draft.text == value,
+                      range == nil || range == draft.selection, NSEvent.mouseLocation == cursor,
+                      let after = executor.observe(bundleID: bundle)
+                else { throw Failure("Background state check failed for \(request): \(result.message)") }
+                try await client.sendAXElements(after.elements, activeApp: bundle)
+                try await client.sendActionResult(id: action.id, result: result)
+            }
+            prior = value
+        }
+        print("PASS: background English and Hindi editing and selection with Calculator frontmost")
     }
 
     static func checkLoop(_ client: BrainConnection, token: String, local: Bool) async throws {

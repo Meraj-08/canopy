@@ -29,6 +29,8 @@ class CommandKind(str, Enum):
     # Keyboard & AX semantic targeting
     TYPE = "type"
     PRESS = "press"
+    MENU = "menu"
+    SELECT = "select"
     HOLD = "hold"
     RELEASE = "release"
     FOCUS = "focus"
@@ -108,6 +110,15 @@ DRAW_ID_RE = re.compile(r"^@([A-Za-z0-9_-]{1,24})$")
 ELEMENT_REF_RE = re.compile(r"^#(\d{1,5})$")
 REPEAT_RE = re.compile(r"^x([1-9]\d?)$")
 
+# Matches AXPresentationPolicy.selection. These are semantic caret/selection
+# changes, never synthetic global shortcuts.
+SELECTION_KEYS = frozenset({
+    "cmd+a", "command+a", "left", "right", "shift+left", "shift+right",
+    *(prefix + direction for prefix in ("cmd+", "cmd+shift+", "shift+cmd+")
+      for direction in ("left", "right", "up", "down")),
+})
+SLIDER_PERCENT = re.compile(r"0|[1-9][0-9]?|100")
+
 
 @dataclass(slots=True)
 class Command:
@@ -157,7 +168,7 @@ class CommandParseError(ValueError):
 def _parse_int(tok: str, label: str) -> int:
     try:
         return int(round(float(tok)))
-    except ValueError as exc:
+    except (OverflowError, ValueError) as exc:
         raise CommandParseError(f"Expected number for {label}, got {tok!r}") from exc
 
 
@@ -260,8 +271,13 @@ def parse_command(line: str) -> Command | None:
         return Command(CommandKind.DOUBLE, stripped, {"x": _parse_int(rest[0], "X"), "y": _parse_int(rest[1], "Y")})
 
     if verb == "drag":
+        if len(rest) == 2 and (ref := _parse_ref(rest[0])) is not None:
+            percent = rest[1].removesuffix("%")
+            if not SLIDER_PERCENT.fullmatch(percent):
+                raise CommandParseError("drag #N requires a percentage from 0 to 100")
+            return Command(CommandKind.DRAG, stripped, {"value": percent}, element_ref=ref)
         if len(rest) != 4:
-            raise CommandParseError("drag expects: drag X1 Y1 X2 Y2")
+            raise CommandParseError("drag expects: drag #N PERCENT or drag X1 Y1 X2 Y2")
         return Command(
             CommandKind.DRAG,
             stripped,
@@ -316,9 +332,19 @@ def parse_command(line: str) -> Command | None:
         return Command(CommandKind.TYPE, stripped, {"text": " ".join(rest)})
 
     if verb == "press":
-        if len(rest) != 1:
+        if len(rest) != 1 or not re.fullmatch(r"[^\s+]+(?:\+[^\s+]+)*", rest[0]):
             raise CommandParseError("press expects: press KEY[+KEY]")
-        return Command(CommandKind.PRESS, stripped, {"keys": rest[0]})
+        return Command(CommandKind.PRESS, stripped, {"keys": rest[0].lower()})
+
+    if verb in {"menu", "select"}:
+        if len(rest) != 2 or any(not arg.strip() or len(arg) > 96 or not arg.isprintable() for arg in rest):
+            raise CommandParseError('Expected menu "SECTION" "ITEM" or select #N "VALUE"')
+        if verb == "menu":
+            return Command(CommandKind.MENU, stripped, {"target": rest[0], "value": rest[1]})
+        ref = _parse_ref(rest[0])
+        if ref is None:
+            raise CommandParseError('select expects: select #N "VALUE"')
+        return Command(CommandKind.SELECT, stripped, {"value": rest[1]}, element_ref=ref)
 
     if verb == "focus":
         if len(rest) != 1 or (ref := _parse_ref(rest[0])) is None:

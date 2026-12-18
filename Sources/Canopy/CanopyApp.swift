@@ -11,8 +11,6 @@ import CanopyOverlay
 @MainActor
 final class MenuBarPopoverModel: ObservableObject {
     @Published var commandText = ""
-    @Published var executionMode: BrainExecutionMode = .dryRun
-    @Published var liveVoiceEnabled = false
 }
 
 @main
@@ -71,7 +69,7 @@ struct CanopyApp: App {
 
         Window("Canopy Routine Library", id: "routines") {
             RoutineLibraryView(model: routineModel) { item, mode in
-                liveSession.sendCommand(item.commandPrompt, mode: mode, liveEnabled: popover.liveVoiceEnabled)
+                liveSession.sendCommand(item.commandPrompt, mode: mode)
             }
         }.windowResizability(.contentSize)
 
@@ -96,13 +94,13 @@ private struct MenuBarHost: View {
         VStack(spacing: 0) {
             MenuBarPopoverView(
                 commandText: $popover.commandText,
-                executionMode: $popover.executionMode,
+                executionMode: Binding(
+                    get: { liveSession.activeMode },
+                    set: { liveSession.selectMode($0) }
+                ),
                 liveEnabled: Binding(
-                    get: { popover.liveVoiceEnabled },
-                    set: { newValue in
-                        popover.liveVoiceEnabled = newValue
-                        liveSession.setLiveVoiceAndScreen(newValue, mode: popover.executionMode)
-                    }
+                    get: { liveSession.liveEnabled },
+                    set: { liveSession.setLiveVoiceAndScreen($0) }
                 ),
                 isRunning: model.running || liveSession.isRunning,
                 spentUSD: liveSession.spentUSD,
@@ -110,8 +108,8 @@ private struct MenuBarHost: View {
                 redactionCount: liveSession.redactionCount,
                 onRun: {
                     let trimmed = popover.commandText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !trimmed.isEmpty else { return }
-                    liveSession.sendCommand(trimmed, mode: popover.executionMode, liveEnabled: popover.liveVoiceEnabled)
+                    guard !trimmed.isEmpty, !model.running, !liveSession.isRunning else { return }
+                    liveSession.sendCommand(trimmed, mode: liveSession.activeMode)
                     popover.commandText = ""
                 },
                 onUndo: { liveSession.requestUndo() },

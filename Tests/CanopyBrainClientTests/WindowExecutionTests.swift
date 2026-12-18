@@ -1,0 +1,87 @@
+import ApplicationServices
+import Foundation
+import Testing
+@testable import CanopyBrainClient
+
+@Suite("Multidisplay window placement")
+struct WindowExecutionTests {
+    private let main = WindowDisplay(
+        cocoaBounds: CGRect(x: 0, y: 0, width: 1440, height: 900),
+        visible: CGRect(x: 0, y: 50, width: 1440, height: 825), primaryTop: 900)
+    private let aboveLeft = WindowDisplay(
+        cocoaBounds: CGRect(x: -1920, y: 200, width: 1920, height: 1080),
+        visible: CGRect(x: -1860, y: 200, width: 1860, height: 1040), primaryTop: 900)
+    private let initial = CGRect(x: 100, y: 80, width: 800, height: 600)
+
+    private func resolve(_ value: String) -> CGRect? {
+        WindowDisplay.destination(value, window: initial, displays: [main, aboveLeft])
+    }
+
+    @Test func namedDisplayUsesItsOwnDockAndMenuBar() {
+        #expect(main.workArea == CGRect(x: 0, y: 25, width: 1440, height: 825))
+        #expect(aboveLeft.workArea == CGRect(x: -1860, y: -340, width: 1860, height: 1040))
+        #expect(resolve("left on display 2") == CGRect(x: -1860, y: -340, width: 930, height: 1040))
+        #expect(resolve("top right on display 2") == CGRect(x: -930, y: -340, width: 930, height: 520))
+        #expect(resolve("maximize on display 1") == main.workArea)
+        #expect(resolve("maximize") == main.workArea)
+        #expect(resolve("center on display 2") == CGRect(x: -1330, y: -120, width: 800, height: 600))
+    }
+
+    @Test func exactFrameIsGlobalAndNeverClamped() {
+        #expect(resolve("frame -950 -310 750 550") == CGRect(x: -950, y: -310, width: 750, height: 550))
+        #expect(resolve("frame 0 25 1440 825") == main.workArea)
+        #expect(resolve("frame 100 80 800 600") == initial)
+        #expect(resolve("frame 20 25 160 100") != nil)
+    }
+
+    @Test func refuseInvalidPlacement() {
+        let invalid = [
+            "", "left on display 0", "right on display 3", "center on display -1",
+            "left on display 2 extra", "left on display 1.5", "display 1", "frame",
+            "frame -400 80 800 600", "frame 20 30 2000 700", "frame 20 20 500 300",
+            "frame 300 30 -400 400", "frame 10 25 5 300", "frame 10 25 400 0",
+            "frame 50 50 500", "frame 50 50 500 500 trailing", "frame nan 50 500 500",
+            "frame 9999999999999999999999999 40 500 500", "left on display 999999999999999999999"
+        ]
+        for request in invalid {
+            #expect(resolve(request) == nil, "Unexpectedly accepted \(request)")
+        }
+        #expect(WindowDisplay.destination("left", window: initial, displays: []) == nil)
+    }
+
+    @Test func disconnectedMonitorBlocksUndo() {
+        let original = CGRect(x: -1000, y: -150, width: 600, height: 400)
+        #expect(WindowDisplay.canRestore(original, displays: [main, aboveLeft]))
+        #expect(!WindowDisplay.canRestore(original, displays: [main]))
+        #expect(!WindowDisplay.canRestore(original, displays: []))
+        #expect(!WindowDisplay.canRestore(initial.offsetBy(dx: 0, dy: -80), displays: [main]))
+    }
+
+    @Test @MainActor func undoRequiresExactSessionWindowProcessAndPlacement() {
+        // Construct handles only. No calls into the accessibility server or other apps.
+        let window = AXUIElementCreateApplication(getpid())
+        let different = AXUIElementCreateSystemWide()
+        let history = WindowHistory()
+        let bundle = "com.example.test"
+        let frame = main.workArea
+        let change = WindowHistory.Change(window: window, pid: getpid(), bundle: bundle, original: initial, applied: frame)
+        history.record(change)
+        #expect(history.pending(window: different, pid: getpid(), bundle: bundle, frame: frame) == nil)
+        #expect(history.pending(window: window, pid: 0, bundle: bundle, frame: frame) == nil)
+        #expect(history.pending(window: window, pid: getpid(), bundle: "*", frame: frame) == nil)
+        #expect(history.pending(window: window, pid: getpid(), bundle: bundle, frame: initial) == nil)
+        #expect(WindowHistory().pending(window: window, pid: getpid(), bundle: bundle, frame: frame) == nil)
+        #expect(history.pending(window: window, pid: getpid(), bundle: bundle, frame: frame)?.original == initial)
+        history.restored()
+        #expect(history.pending(window: window, pid: getpid(), bundle: bundle, frame: frame) == nil)
+    }
+
+    @Test @MainActor func onlyOneWindowOperationCanBeInFlight() {
+        let history = WindowHistory()
+        #expect(history.begin())
+        #expect(!history.begin())
+        history.finish()
+        #expect(history.begin())
+        history.finish()
+    }
+}

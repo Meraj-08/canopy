@@ -7,13 +7,13 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from canopy_brain.protocol import AXElement, ExecutionMode
+from canopy_brain.protocol import AXElement, Envelope, ExecutionMode
 from canopy_brain.server import BrainSession
 from canopy_brain.recovery import run_live_plan
 
 
 def field(ref=1, label="Search", secure=False):
-    return AXElement(ref, "AXTextField", label, (1, 2, 3, 4), secure=secure, value_preview="private-value")
+    return AXElement(ref, "AXTextField", label, (1, 2, 3, 4), focused=True, secure=secure, value_preview="private-value")
 
 
 class RecoveryTests(unittest.IsolatedAsyncioTestCase):
@@ -39,6 +39,15 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
                 return dict(ok=True, status="verified", evidence=proof)
             return proof
 
+        async def approve(raw):
+            request = Envelope.from_json(raw)
+            self.assertEqual(request.type, "confirm.request")
+            editors = [dict(e.safe_summary(), value=None) for e in self.s.elements.values()]
+            self.s.review.resolve(Envelope("confirm.reply", dict(
+                review_id=request.data["review_id"], approved=True,
+                elements=editors, target_app=self.s.active_app), session=self.s.session_id))
+
+        self.s.desktop.send.side_effect = approve
         self.s.desktop.execute.side_effect = act
         self.s.router.stream_plan = plan
         return (await self.s.run_task("Fill the search box"))["task"]

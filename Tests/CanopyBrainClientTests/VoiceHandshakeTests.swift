@@ -4,6 +4,21 @@ import Testing
 
 @Suite("Voice handshake")
 struct VoiceHandshakeTests {
+    @Test func taskStartsCarryTheCurrentModeAndBackgroundScope() {
+        let started = #"{"type":"task.started","data":{"mode":"background","target_app":"com.apple.TextEdit"}}"#
+        #expect(BrainServerEvent.parse(jsonString: started) == .taskStarted(mode: .background, target: "com.apple.TextEdit"))
+        let preview = #"{"type":"task.started","data":{"mode":"dry-run","target_app":null}}"#
+        #expect(BrainServerEvent.parse(jsonString: preview) == .taskStarted(mode: .dryRun, target: nil))
+        let malformed = #"{"type":"task.started","data":{"mode":"unsupported"}}"#
+        #expect(BrainServerEvent.parse(jsonString: malformed) == .error("Invalid task mode"))
+        let stopped = #"{"type":"task.updated","data":{"task":{"status":"stopped","summary":"Interrupted"}}}"#
+        #expect(BrainServerEvent.parse(jsonString: stopped) == .taskUpdated(status: "stopped", summary: "Interrupted"))
+        #expect(BrainServerEvent.parse(jsonString: stopped, expectedSession: "active") == nil)
+        let scoped = #"{"type":"task.started","session":"active","data":{"mode":"guide"}}"#
+        #expect(BrainServerEvent.parse(jsonString: scoped, expectedSession: "old") == nil)
+        #expect(BrainServerEvent.parse(jsonString: scoped, expectedSession: "active") == .taskStarted(mode: .guide, target: nil))
+    }
+
     @Test func listeningIsExplicitAndVoiceErrorsAreDistinct() {
         let started = #"{"type":"live.state","data":{"state":"listening","provider":"local"}}"#
         let failed = #"{"type":"error","data":{"code":"voice_unavailable","message":"No local model"}}"#

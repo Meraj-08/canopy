@@ -81,7 +81,7 @@ class LiveSession:
         self.state = LiveState.LISTENING
         return self._emit("barge_in", {"state": self.state.value})
 
-    def accept_frame(self, seq: int, *, changed: bool = True, now: float | None = None) -> bool:
+    def accept_frame(self, seq: int, *, changed: bool = True, fresh_observation: bool = False, now: float | None = None) -> bool:
         """Throttle frame intake by active/idle FPS and change gating."""
         if self.state in {LiveState.IDLE, LiveState.STOPPED}:
             return False
@@ -91,7 +91,7 @@ class LiveSession:
         t = time.monotonic() if now is None else now
         fps = self.config.max_fps_active if self.state in {LiveState.LISTENING, LiveState.ACTING} else self.config.max_fps_idle
         min_interval = 1.0 / max(0.1, fps)
-        if (t - self._last_frame_ts) < min_interval:
+        if not fresh_observation and (t - self._last_frame_ts) < min_interval:
             self._emit("frame_dropped", {"seq": seq, "reason": "rate_limited"})
             return False
         self._last_frame_ts = t

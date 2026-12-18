@@ -1,0 +1,119 @@
+"""One expiring user decision for one editor mutation on one authenticated socket."""
+from __future__ import annotations
+
+import asyncio
+import secrets
+import time
+import unicodedata
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+from .commands import Command, CommandKind
+from .protocol import AXElement, Envelope
+from .recovery import challenge_visible
+from .safety import CONFIRM_ELEMENT_LABELS
+
+if TYPE_CHECKING:
+    from .server import BrainSession, TaskRecord
+
+
+@dataclass
+class PendingReview:
+    identifier: str
+    revision: int
+    deadline: float
+    response: asyncio.Future
+
+    def resolve(self, event: Envelope) -> bool:
+        if self.response.done() or event.data.get("review_id") != self.identifier:
+            return False
+        self.response.set_result(event.data)
+        return True
+
+    def invalidate(self) -> None:
+        if not self.response.done():
+            self.response.set_result(None)
+
+
+def editor_for(session: BrainSession, cmd: Command) -> AXElement | None:
+    if cmd.kind == CommandKind.TYPE:
+        focused = [el for el in session.elements.values() if el.focused]
+        editor = focused[0] if len(focused) == 1 else None
+    elif cmd.kind == CommandKind.AX_SET:
+        editor = session.elements.get(cmd.element_ref)
+    else:
+        return None
+    if (not editor or editor.role not in ("AXTextField", "AXTextArea", "AXComboBox")
+            or not editor.enabled or editor.secure or CONFIRM_ELEMENT_LABELS.search(editor.label)):
+        return None
+    return editor
+
+
+def matches_snapshot(reply: dict, editor: AXElement) -> bool:
+    # No field values travel back to the brain. The native executor compares
+    # the old contents and selection locally, immediately before the write.
+    elements = reply.get("elements")
+    if not isinstance(elements, list) or not 1 <= len(elements) <= 160:
+        return False
+    refreshed = {}
+    for raw in elements:
+        if not isinstance(raw, dict):
+            return False
+        ref = raw.get("ref")
+        if (type(ref) is not int or ref in refreshed or not isinstance(raw.get("label"), str)
+                or not isinstance(raw.get("role"), str) or not isinstance(raw.get("frame"), list)
+                or any(type(raw.get(k)) is not bool for k in ("secure", "focused", "enabled"))):
+            return False
+        refreshed[ref] = AXElement(ref, raw["role"], raw["label"], tuple(raw["frame"]),
+                                   raw["enabled"], raw["focused"], raw["secure"])
+    if challenge_visible(refreshed):
+        return False
+    snapshot = refreshed.get(editor.ref)
+    return snapshot == AXElement(editor.ref, editor.role, editor.label, editor.frame,
+                                 editor.enabled, editor.focused, editor.secure)
+
+
+async def review_edit(session: BrainSession, task: TaskRecord, cmd: Command, target: str) -> tuple[str, str]:
+    """Never issue a permit before approval, never accept replacement command arguments."""
+    editor = editor_for(session, cmd)
+    value = cmd.args.get("value") if cmd.kind == CommandKind.AX_SET else cmd.args.get("text")
+    if (not editor or not isinstance(value, str) or not value or len(value) > 2048
+            or session.active_app != target or session.review is not None
+            or session.privacy.scrub_text(value)[1] or "[REDACTED" in value
+            or any(unicodedata.category(ch) in ("Cc", "Cf") for ch in value + editor.label)):
+        return "blocked", "No safe, unambiguous editor available for review"
+    mode = session.mode
+    review = PendingReview(secrets.token_hex(16), session.observation_id,
+                           time.monotonic() + session.review_timeout,
+                           asyncio.get_running_loop().create_future())
+    cmd_id = "review-" + review.identifier
+    request = Envelope("confirm.request", {
+        "review_id": review.identifier, "task_id": task.task_id,
+        "target_app": target, "mode": mode.value, "editor_ref": editor.ref,
+        "editor_label": editor.label, "editor_role": editor.role,
+        "command": cmd.to_wire(cmd_id),
+    }, session=session.session_id)
+    session.review = review
+    task.status = "waiting_confirm"
+    try:
+        async with asyncio.timeout(session.review_timeout):
+            await session.desktop.send(request.to_json())
+            reply = await review.response
+        if time.monotonic() >= review.deadline:
+            return "expired", "Review expired"
+        if not reply or session.stopped or session.mode != mode or (
+            session.observation_id != review.revision or session.active_app != target
+        ):
+            return "stale", "Target changed during review"
+        if reply.get("approved") is not True:
+            return "declined", "Edit declined"
+        if (reply.get("target_app") != target or not matches_snapshot(reply, editor)
+                or editor_for(session, cmd) != editor or challenge_visible(session.elements)):
+            return "stale", "Could not revalidate the reviewed editor"
+        return "approved", cmd_id
+    except TimeoutError:
+        return "expired", "Review expired"
+    finally:
+        session.review = None
+        if task.status == "waiting_confirm":
+            task.status = "running"

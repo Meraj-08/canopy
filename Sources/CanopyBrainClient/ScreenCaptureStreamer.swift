@@ -24,7 +24,7 @@ public struct CapturePrivacyFilter: Sendable, Equatable {
     public func allowsWindow(bundleID: String) -> Bool {
         let normalized = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalized.isEmpty else { return false }
-        if excludedBundleIDs.contains(normalized) { return false }
+        if excludedBundleIDs.contains(where: { normalized.caseInsensitiveCompare($0) == .orderedSame }) { return false }
         if let target = targetAppBundleID, !target.isEmpty {
             return normalized.caseInsensitiveCompare(target) == .orderedSame
         }

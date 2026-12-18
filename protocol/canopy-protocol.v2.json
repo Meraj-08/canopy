@@ -33,6 +33,7 @@
     "routines",
     "permits.hmac",
     "undo.window",
+    "task.started",
     "privacy.shield",
     "budget.guard"
   ],
@@ -92,6 +93,7 @@
         "client.state",
         "draw.event",
         "say",
+        "task.started",
         "task.updated",
         "task.activate",
         "task.dismiss",

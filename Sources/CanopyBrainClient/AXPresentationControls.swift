@@ -1,0 +1,161 @@
+import ApplicationServices
+import Foundation
+
+/// Per-dispatch handles for a single observed window. No global key events,
+/// cursor movement, pasteboard writes or synthesized clicks.
+@MainActor
+struct AXPresentationControls {
+    let window: AXUIElement
+    let stillCurrent: () -> Bool
+
+    enum State: Equatable {
+        case slider(AXPresentationPolicy.Slider)
+        case choice(String)
+    }
+
+    static func state(_ control: AXUIElement, role: String) -> State? {
+        switch role {
+        case kAXSliderRole:
+            guard let minimum = control.read(kAXMinValueAttribute) as? NSNumber,
+                  let maximum = control.read(kAXMaxValueAttribute) as? NSNumber,
+                  let value = control.read(kAXValueAttribute) as? NSNumber else { return nil }
+            return .slider(.init(minimum: minimum.doubleValue, maximum: maximum.doubleValue,
+                                 value: value.doubleValue))
+        case kAXPopUpButtonRole:
+            guard let value = control.read(kAXValueAttribute) as? String, value.count <= 96 else { return nil }
+            return .choice(value)
+        default: return nil
+        }
+    }
+
+    private func verify(_ evidence: String, _ predicate: () -> Bool) async -> DesktopResult {
+        for _ in 0..<12 {
+            guard !Task.isCancelled, stillCurrent() else { return .failure("Window changed or task cancelled") }
+            if predicate() { return .success(evidence) }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        return .failure("Presentation change unverified")
+    }
+
+    func shortcut(_ keys: String, field: AXUIElement, root: AXUIElement) async -> DesktopResult {
+        guard field.editable, field.element(kAXWindowAttribute) == window,
+              root.element(kAXFocusedUIElementAttribute) == field,
+              let value = field.read(kAXValueAttribute) as? String,
+              let current = field.selectedRange,
+              let selection = AXPresentationPolicy.selection(keys: keys, value: value, current: current)
+        else { return .failure("No supported editor selection change") }
+        var range = CFRange(location: selection.location, length: selection.length)
+        guard let encoded = AXValueCreate(.cfRange, &range),
+              stillCurrent(), field.selectedRange == current, field.editable,
+              root.element(kAXFocusedUIElementAttribute) == field,
+              field.set(kAXSelectedTextRangeAttribute, encoded)
+        else { return .failure("Editor rejected range or selection changed") }
+        return await verify("AX selection range matched without changing text") {
+            field.editable && root.element(kAXFocusedUIElementAttribute) == field &&
+            field.element(kAXWindowAttribute) == window && field.selectedRange == selection &&
+            field.read(kAXValueAttribute) as? String == value
+        }
+    }
+
+    func button(_ action: DesktopAction, control: AXUIElement, snapshot: AXElementSnapshot,
+                elements: [AXElementSnapshot]) async -> DesktopResult {
+        guard AXPresentationPolicy.acceptsPress(action, snapshot: snapshot, elements: elements),
+              let inverse = AXPresentationPolicy.inverseTitle(snapshot.label),
+              control.rawLabel == snapshot.label, control.bool(kAXEnabledAttribute) == true,
+              stillCurrent(), Self.perform(kAXPressAction, on: control)
+        else { return .failure("Button must be a unique, reversible view toggle") }
+        return await verify("AX button title changed to its inverse") {
+            control.element(kAXWindowAttribute) == window && control.string(kAXRoleAttribute) == snapshot.role &&
+            control.rawLabel == inverse
+        }
+    }
+
+    func menu(root: AXUIElement, section: String, item: String) async -> DesktopResult {
+        guard let inverse = AXPresentationPolicy.inverseMenu(section: section, item: item),
+              let bar = root.element(kAXMenuBarAttribute),
+              let heading = Self.child(bar, role: kAXMenuBarItemRole, title: section),
+              let menu = Self.child(heading, role: kAXMenuRole),
+              let command = Self.child(menu, role: kAXMenuItemRole, title: item),
+              !Self.hasTitle(menu, inverse),
+              command.bool(kAXEnabledAttribute) == true, !command.sensitive,
+              stillCurrent(), Self.perform(kAXPressAction, on: command)
+        else { return .failure("View item unavailable, ambiguous or unsupported") }
+        return await verify("AX menu changed to its inverse") {
+            guard let current = Self.child(heading, role: kAXMenuRole),
+                  Self.child(current, role: kAXMenuItemRole, title: inverse) != nil else { return false }
+            return !Self.hasTitle(current, item)
+        }
+    }
+
+    func moveSlider(_ control: AXUIElement, snapshot: AXElementSnapshot, state: State,
+                    percent: String) async -> DesktopResult {
+        guard case .slider(let slider) = state,
+              let destination = slider.destination(label: snapshot.label, percent: percent),
+              stillCurrent(), control.set(kAXValueAttribute, NSNumber(value: destination))
+        else { return .failure("Expected a writable presentation slider and a new percentage from 0 to 100") }
+        return await verify("AX slider value matched requested percentage") {
+            guard control.element(kAXWindowAttribute) == window, control.rawLabel == snapshot.label,
+                  case .slider(let current) = Self.state(control, role: control.string(kAXRoleAttribute)),
+                  current.minimum == slider.minimum, current.maximum == slider.maximum else { return false }
+            return abs(current.value - destination) <= slider.tolerance
+        }
+    }
+
+    func select(_ control: AXUIElement, snapshot: AXElementSnapshot, state: State,
+                choice: String, mode: BrainExecutionMode) async -> DesktopResult {
+        guard case .choice(let current) = state,
+              AXPresentationPolicy.acceptsSelection(label: snapshot.label, current: current, requested: choice),
+              stillCurrent() else { return .failure("Unsupported or unchanged presentation setting") }
+        var writable = DarwinBoolean(false)
+        guard AXUIElementIsAttributeSettable(control, kAXValueAttribute as CFString, &writable) == .success else {
+            return .failure("Unknown dropdown capabilities")
+        }
+        if writable.boolValue {
+            guard control.set(kAXValueAttribute, choice as CFString) else { return .failure("AX dropdown rejected value") }
+        } else {
+            // A transient pop-up could steal focus. Only open one in Drive.
+            guard mode == .drive, Self.perform(kAXPressAction, on: control) else {
+                return .failure("This dropdown needs Drive mode")
+            }
+            var menu: AXUIElement?
+            for _ in 0..<10 {
+                menu = Self.child(control, role: kAXMenuRole)
+                if menu != nil || Task.isCancelled { break }
+                try? await Task.sleep(for: .milliseconds(30))
+            }
+            guard let menu else {
+                _ = Self.perform(kAXCancelAction, on: control)
+                return .failure("Dropdown menu unavailable")
+            }
+            guard stillCurrent(), !Task.isCancelled, control.element(kAXWindowAttribute) == window,
+                  control.rawLabel == snapshot.label, !control.sensitive,
+                  let option = Self.child(menu, role: kAXMenuItemRole, title: choice),
+                  option.bool(kAXEnabledAttribute) == true, !option.sensitive,
+                  Self.perform(kAXPressAction, on: option) else {
+                _ = Self.perform(kAXCancelAction, on: menu)
+                return .failure("No unique, enabled dropdown choice")
+            }
+        }
+        return await verify("AX dropdown selection matched") {
+            control.element(kAXWindowAttribute) == window && control.rawLabel == snapshot.label &&
+            Self.state(control, role: control.string(kAXRoleAttribute)) == .choice(choice)
+        }
+    }
+
+    private static func perform(_ operation: String, on element: AXUIElement) -> Bool {
+        AXUIElementPerformAction(element, operation as CFString) == .success
+    }
+
+    private static func child(_ parent: AXUIElement, role: String, title: String? = nil) -> AXUIElement? {
+        guard let children = parent.read(kAXChildrenAttribute) as? [AXUIElement], children.count <= 128 else { return nil }
+        let matches = children.filter {
+            $0.string(kAXRoleAttribute) == role && (title == nil || $0.string(kAXTitleAttribute) == title)
+        }
+        return matches.count == 1 ? matches.first : nil
+    }
+
+    private static func hasTitle(_ menu: AXUIElement, _ title: String) -> Bool {
+        guard let entries = menu.read(kAXChildrenAttribute) as? [AXUIElement], entries.count <= 128 else { return true }
+        return entries.contains { $0.string(kAXTitleAttribute) == title }
+    }
+}

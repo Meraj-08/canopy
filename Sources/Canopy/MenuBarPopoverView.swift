@@ -79,6 +79,7 @@ public struct MenuBarPopoverView: View {
                 Toggle("Live Voice + Screen", isOn: $liveEnabled)
                     .toggleStyle(.switch)
                     .controlSize(.small)
+                    .disabled(isRunning && !liveEnabled)
                 Spacer()
                 if redactionCount > 0 {
                     Label("\(redactionCount) scrubbed", systemImage: "eye.slash.fill")
@@ -90,6 +91,7 @@ public struct MenuBarPopoverView: View {
             HStack(spacing: 8) {
                 Button("Undo", action: onUndo)
                     .controlSize(.small)
+                    .disabled(isRunning)
                 Button("Setup", action: onOpenOnboarding)
                     .controlSize(.small)
                 Button("Workspace", action: onOpenMain)
@@ -99,7 +101,7 @@ public struct MenuBarPopoverView: View {
                     .buttonStyle(.borderedProminent)
                     .tint(.red)
                     .controlSize(.small)
-                    .disabled(!isRunning)
+                    .disabled(!isRunning && !liveEnabled)
             }
         }
         .padding(14)

@@ -33,7 +33,9 @@ class Socket:
         self.sent.put_nowait(Envelope.from_json(wire))
 
 
-class TestVoiceSession(unittest.IsolatedAsyncioTestCase):
+class VoiceSessionFixture(unittest.IsolatedAsyncioTestCase):
+    options = {"mode": "drive", "target_app": "com.apple.TextEdit", "drive_consent": True}
+
     async def asyncSetUp(self):
         self.socket = Socket()
         self.server = CanopyBrainServer(owner_token="test-owner", action_timeout=2)
@@ -43,10 +45,14 @@ class TestVoiceSession(unittest.IsolatedAsyncioTestCase):
         self.handler = asyncio.create_task(self.server.handle_connection(self.socket))
         self.addAsyncCleanup(self.disconnect)
         self.socket.inbox.put_nowait(Envelope("session.create", {
-            "mode": "drive", "target_app": "com.apple.TextEdit", "drive_consent": True,
+            **self.options,
             "owner_nonce": "test-voice-session", "owner_proof": make_owner_proof("test-owner", "test-voice-session"),
         }).to_json())
-        self.sid = (await self.read("session.created")).session
+        created = await self.read("session.created")
+        self.sid = created.session
+        self.session = self.server.sessions[self.sid]
+        self.assertEqual("task.started" in created.data["capabilities"],
+                         "task.started" in self.options.get("capabilities", []))
 
     async def disconnect(self):
         self.socket.inbox.put_nowait(None)
@@ -68,6 +74,7 @@ class TestVoiceSession(unittest.IsolatedAsyncioTestCase):
         self.submit("live.start", language_hint="hi")
         self.assertEqual((await self.read("live.state")).data["state"], "listening")
 
+class TestVoiceSession(VoiceSessionFixture):
     async def test_hindi_voice_requires_verified_action_result(self):
         await self.listen()
         self.feed(1)
@@ -129,3 +136,104 @@ class TestVoiceSession(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.read("task.updated")).data["task"]["status"], "stopped")
         await asyncio.wait_for(cancelled.wait(), 1)
         self.assertTrue(self.socket.sent.empty())
+
+
+class TestTaskLifecycle(VoiceSessionFixture):
+    options = {"mode": "background", "capabilities": ["task.started"]}
+    editor = "com.apple.TextEdit"
+
+    async def begin_speech(self):
+        self.submit("ax.elements", active_app=self.editor, elements=[])
+        await self.listen()
+        self.feed(1)
+        started = await self.read("task.started")
+        self.assertEqual(started.data, {"mode": "background", "target_app": self.editor})
+        action = await self.read("action.execute")
+        self.assertEqual(action.data["permit"]["target_app"], self.editor)
+        return action.data["cmd_id"]
+
+    async def test_background_speech_rejects_unsolicited_and_replayed_snapshots(self):
+        cmd = await self.begin_speech()
+        self.submit("ax.elements", active_app="com.apple.Notes", elements=[])
+        self.socket.inbox.put_nowait(encode_media_frame(MediaKind.SCREEN_FRAME, b"wrong-window", 1))
+        self.submit("input.text.append", text="scroll up")
+        self.assertEqual((await self.read("error")).data["code"], "unexpected_observation")
+        self.assertEqual((await self.read("error")).data["code"], "busy")
+        self.assertEqual(self.session.active_app, self.editor)
+        self.assertIsNone(self.session.latest_frame_jpeg)
+        self.assertEqual(self.session.observation_id, 1)
+        for command_id in ("unrelated", cmd, cmd):
+            self.submit("ax.elements", active_app=self.editor, elements=[], cmd_id=command_id)
+        for _ in range(2):
+            self.assertEqual((await self.read("error")).data["code"], "unexpected_observation")
+        self.assertEqual(self.session.observation_id, 2)
+        self.submit("action.result", cmd_id=cmd, ok=True, verified=True, evidence="AX scroll changed")
+        self.assertEqual((await self.read("task.updated")).data["task"]["status"], "completed")
+        await self.read("budget.update")
+        self.submit("ax.elements", active_app="com.apple.Notes", elements=[], cmd_id=cmd)
+        self.assertEqual((await self.read("error")).data["code"], "unexpected_observation")
+        self.assertEqual(self.session.active_app, self.editor)
+
+    async def test_different_app_after_action_cancels_background_task_and_clears_target(self):
+        cmd = await self.begin_speech()
+        self.submit("ax.elements", active_app="com.apple.Notes", elements=[], cmd_id=cmd)
+        self.assertEqual((await self.read("task.updated")).data["task"]["status"], "stopped")
+        self.assertIsNone(self.session.active_app)
+        self.assertIsNone(self.session.desktop.pending)
+        self.submit("action.result", cmd_id=cmd, ok=True, verified=True, evidence="Late result")
+        self.assertEqual((await self.read("error")).data["code"], "unexpected_result")
+        self.submit("ax.elements", active_app="com.apple.Notes", elements=[])
+        self.submit("input.text.append", text="scroll up")
+        self.assertEqual((await self.read("task.started")).data["target_app"], "com.apple.Notes")
+        self.assertEqual((await self.read("action.execute")).data["permit"]["target_app"], "com.apple.Notes")
+        self.submit("task.dismiss")
+        self.assertEqual((await self.read("task.updated")).data["task"]["status"], "stopped")
+
+    async def test_stop_during_voice_dispatch_terminates_and_rejects_late_observation(self):
+        cmd = await self.begin_speech()
+        self.submit("live.stop")
+        self.assertEqual((await self.read("task.updated")).data["task"]["status"], "stopped")
+        self.assertEqual((await self.read("live.state")).data["state"], "stopped")
+        self.submit("ax.elements", active_app=self.editor, elements=[], cmd_id=cmd)
+        self.assertEqual((await self.read("error")).data["code"], "unexpected_observation")
+        self.assertEqual(self.session.observation_id, 1)
+
+    async def test_no_success_from_unscoped_or_missing_observation(self):
+        cmd = await self.begin_speech()
+        unscoped = Envelope("ax.elements", dict(cmd_id=cmd, active_app=self.editor, elements=[]))
+        self.socket.inbox.put_nowait(unscoped.to_json())
+        self.assertEqual((await self.read("error")).data["code"], "no_session")
+        self.submit("action.result", cmd_id=cmd, ok=True, verified=True, evidence="No observation")
+        self.assertEqual((await self.read("task.updated")).data["task"]["status"], "unverified")
+
+    async def test_undo_starts_before_dispatch_and_requires_fresh_observation(self):
+        self.submit("ax.elements", active_app=self.editor, elements=[])
+        self.submit("input.text.append", text="move TextEdit left")
+        await self.read("task.started")
+        move = (await self.read("action.execute")).data["cmd_id"]
+        self.submit("ax.elements", cmd_id=move, active_app=self.editor, elements=[])
+        self.submit("action.result", cmd_id=move, ok=True, verified=True, evidence="AX position and size matched")
+        self.assertEqual((await self.read("task.updated")).data["task"]["status"], "completed")
+        await self.read("budget.update")
+        self.submit("undo.request")
+        await self.read("task.started")
+        undo = (await self.read("action.execute")).data
+        self.assertEqual(undo["args"]["position"], "undo")
+        self.submit("ax.elements", cmd_id=undo["cmd_id"], active_app=self.editor, elements=[])
+        self.submit("action.result", cmd_id=undo["cmd_id"], ok=True, verified=True, evidence="Restored")
+        self.assertEqual((await self.read("task.updated")).data["task"]["status"], "verified")
+        await self.read("budget.update")
+
+    async def test_planner_failure_and_empty_undo_each_end_the_busy_state(self):
+        self.submit("ax.elements", active_app=self.editor, elements=[])
+        self.session.run_task = AsyncMock(side_effect=RuntimeError("private details"))
+        self.submit("input.text.append", text="some request")
+        await self.read("task.started")
+        failed = (await self.read("task.updated")).data["task"]
+        self.assertEqual(failed["status"], "failed")
+        self.assertNotIn("private details", failed["summary"])
+        await self.read("budget.update")
+        self.submit("undo.request")
+        await self.read("task.started")
+        self.assertEqual((await self.read("task.updated")).data["task"]["status"], "undo_empty")
+        await self.read("budget.update")

@@ -25,7 +25,13 @@ no #N is valid. Never use focus to activate an app. An open receipt verifies
 the foreground app, so move to the next requested step after activation.
 Supported: open "App", move_window "App" left|right|center, maximize "App",
 minimize "App", focus #N, ax_set #N "text", type "text", scroll 640 400 0 -420,
-ax_press #N (checkbox or radio only), inspect "App", verify "exact label".
+ax_press #N (presentation checkbox, radio or Show/Hide button), inspect "App",
+verify "exact label", menu "View" "Show Toolbar", select #N "Large" (appearance
+popup), drag #N 75 (zoom/size slider percentage), press cmd+a or press shift+left
+(editor selection and navigation only). For window placement use a half, quadrant,
+center, or maximize optionally followed by on display N (1-based), or frame X Y W H
+on a visible display. Never use global shortcuts or raw coordinate drag.
+Only use open in drive mode. Text edits will require user approval.
 Read feedback in chronological order. If it already covers every requested step,
 you MUST issue done "summary" instead of starting over. Never repeat a completed step. Use say "reason" to
 hand back control if the goal cannot be safely accomplished. No markdown."""
@@ -33,7 +39,8 @@ hand back control if the goal cannot be safely accomplished. No markdown."""
 CHALLENGE = re.compile(r"\b(captcha|recaptcha|verify (?:that )?you(?:'re| are) human|"
                        r"checking your browser|human verification|security challenge)\b", re.I)
 ALLOWED = {K.OPEN, K.MOVE_WINDOW, K.MAXIMIZE, K.MINIMIZE, K.FOCUS, K.AX_SET,
-           K.TYPE, K.SCROLL, K.AX_PRESS, K.CLICK, K.INSPECT, K.VERIFY}
+           K.TYPE, K.SCROLL, K.AX_PRESS, K.CLICK, K.INSPECT, K.VERIFY,
+           K.MENU, K.SELECT, K.PRESS, K.DRAG}
 GUARD = PromptInjectionGuard()
 
 
@@ -47,7 +54,7 @@ def describe(session: BrainSession, feedback: list[dict], goal: str) -> str:
 
     # Values are intentionally excluded. AX names and tool messages are untrusted.
     return json.dumps({
-        "goal": goal, "app": session.active_app, "preferences": clean(session.memory_text),
+        "goal": goal, "mode": session.mode.value, "app": session.active_app, "preferences": clean(session.memory_text),
         "feedback": feedback,
         "controls": [
             dict(ref=e.ref, role=clean(e.role), label=clean(e.label), focused=e.focused,
@@ -113,7 +120,9 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                 destination = normalize_app(cmd)
                 # A loop back to a verified activation is a stop signal. Only a
                 # separate positive review can declare this task complete.
-                repeated_open = cmd.kind == K.OPEN and (app, cmd.fingerprint) in completed
+                repeated_open = cmd.kind == K.OPEN and any(
+                    r["action"] == "open" and r["after"] == destination for r in receipts
+                )
                 if cmd.kind == K.DONE or repeated_open:
                     if not receipts or history[-1]["status"] != "verified":
                         return finish("unverified", "No verified actions")
@@ -130,18 +139,11 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                     return finish("handoff", session.privacy.scrub_text(cmd.args.get("text", ""))[0][:240])
                 if cmd.kind not in ALLOWED:
                     return finish("blocked", "Unsupported planner action")
-                if cmd.kind in (K.CLICK, K.AX_PRESS) and cmd.element_ref is None:
+                if cmd.kind in (K.CLICK, K.AX_PRESS, K.DRAG, K.SELECT) and cmd.element_ref is None:
                     return finish("blocked", "Use an observed control")
                 if cmd.kind == K.OPEN and not destination:
                     return finish("blocked", "Unsupported application")
                 key = (app, cmd.fingerprint)
-                if cmd.kind == K.OPEN and destination == app and receipts and receipts[-1]["after"] == app:
-                    if rejected >= 2:
-                        return finish("blocked", "Repeated activation after verification")
-                    rejected += 1
-                    history.append(dict(action="observe", app=app, status="verified",
-                                        evidence="Already frontmost. Skip this activation and continue."))
-                    continue
                 if key in completed:
                     return finish("blocked", "Repeated action after verification")
                 if cmd.element_ref is not None and cmd.element_ref not in session.elements:
@@ -151,7 +153,7 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                     history.append(dict(action=cmd.kind.value, ref=cmd.element_ref, status="stale",
                                         app=app, evidence="No input sent. Unknown reference. Use only listed controls."))
                     continue
-                result = await session.process_command(cmd, provider_name=used)
+                result = await session.process_command(cmd, provider_name=used, task=task)
                 results.append(result)
                 task.commands_dispatched += int(result.get("dispatched", False))
                 task.commands_verified += int(result["status"] == "verified")

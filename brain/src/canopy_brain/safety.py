@@ -20,7 +20,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
-from .commands import Command, CommandKind
+from .commands import Command, CommandKind, SELECTION_KEYS, SLIDER_PERCENT
+from .goal_check import APP_NAMES
 from .protocol import AXElement, ExecutionMode
 
 
@@ -73,10 +74,28 @@ SENSITIVE_APP_NAMES = frozenset({
     "bitwarden",
     "keepassxc",
     "keychain access",
+    "keychainaccess",
     "passwords",
     "lastpass",
     "dashlane",
 })
+
+_APP_IDENTITIES = {
+    alias.casefold(): bundle.casefold()
+    for bundle, name in APP_NAMES.items()
+    for alias in (bundle, name)
+}
+
+
+def _identity(name: str | None) -> str:
+    key = (name or "").casefold()
+    return _APP_IDENTITIES.get(key, key)
+
+
+_VIEW_COMMAND = re.compile(
+    r"(?:Show|Hide) (?:Toolbar|Sidebar|Status Bar|Path Bar|Tab Bar|Ruler|Grid|"
+    r"Invisibles|Line Numbers|Preview|Bookmarks Bar|Favorites Bar|Formatting Bar|Bookmarks Sidebar|Navigator)"
+)
 
 
 class SafetyGate:
@@ -135,26 +154,45 @@ class SafetyGate:
             )
 
         # Excluded / password-manager apps are strictly off-limits
-        target_check = (cmd.args.get("target") or cmd.args.get("app") or active_app or "").lower()
-        if target_check and any(ex in target_check for ex in self.excluded_apps):
+        # Do not allow a benign command argument to mask a sensitive foreground
+        # app or a blocked scoped target. Menu titles are not application names.
+        named_app = None
+        if cmd.kind in (CommandKind.MINIMIZE, CommandKind.MAXIMIZE, CommandKind.OPEN):
+            named_app = cmd.args.get("target")
+        elif cmd.kind == CommandKind.MOVE_WINDOW:
+            named_app = cmd.args.get("app")
+        relevant = {_identity(name) for name in (named_app, active_app, self.target_app) if name}
+        if any(ex in name for ex in self.excluded_apps for name in relevant):
             return RiskAssessment(
                 SafetyDecision.DENY,
-                f"excluded_app_protected: refusing automated input in {target_check!r}",
+                "excluded_app_protected: refusing automated input in a protected app",
                 tier=1,
                 risk_score=1.0,
             )
 
-        # Private/Background scope enforcement
-        if mode == ExecutionMode.BACKGROUND and self.target_app:
-            if active_app and active_app.lower() != self.target_app.lower():
-                if cmd.kind in {CommandKind.CLICK, CommandKind.DOUBLE, CommandKind.DRAG, CommandKind.TYPE}:
-                    if cmd.element_ref is None:
-                        return RiskAssessment(
-                            SafetyDecision.DENY,
-                            f"off_target_window: background mode scoped to {self.target_app!r}, not {active_app!r}",
-                            tier=1,
-                            risk_score=0.85,
-                        )
+        live = mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND)
+        if live:
+            scope = _identity(self.target_app)
+            observed = _identity(active_app)
+            named = _identity(named_app)
+            if ((scope and observed and scope != observed)
+                    or (scope and named and scope != named)
+                    or (named and observed and cmd.kind != CommandKind.OPEN and named != observed)
+                    or "*" in relevant):
+                return RiskAssessment(SafetyDecision.DENY, "off_target_window: application scope changed")
+            if mode == ExecutionMode.BACKGROUND and cmd.kind == CommandKind.OPEN:
+                return RiskAssessment(SafetyDecision.DENY, "background_activation_forbidden")
+            if cmd.element_ref is not None and cmd.element_ref not in (elements or {}):
+                return RiskAssessment(SafetyDecision.DENY, "unknown_element")
+            if cmd.kind in (CommandKind.CLICK, CommandKind.DOUBLE, CommandKind.DRAG, CommandKind.SELECT):
+                if cmd.element_ref is None:
+                    return RiskAssessment(SafetyDecision.DENY, "observed_control_required")
+            if cmd.kind == CommandKind.MENU:
+                if cmd.args.get("target") != "View" or not _VIEW_COMMAND.fullmatch(cmd.args.get("value", "")):
+                    return RiskAssessment(SafetyDecision.DENY, "unsupported_menu_action")
+            if cmd.kind in (CommandKind.TYPE, CommandKind.PRESS) and elements:
+                if any(e.focused and (e.secure or not e.enabled) for e in elements.values()):
+                    return RiskAssessment(SafetyDecision.DENY, "focused_control_protected")
 
         # Secure field protection for AX writes
         if cmd.element_ref is not None and elements:
@@ -174,6 +212,11 @@ class SafetyGate:
                         tier=1,
                         risk_score=0.2,
                     )
+                if live and cmd.kind == CommandKind.DRAG:
+                    if el.role != "AXSlider" or not SLIDER_PERCENT.fullmatch(cmd.args.get("value", "")):
+                        return RiskAssessment(SafetyDecision.DENY, "slider_required")
+                if live and cmd.kind == CommandKind.SELECT and el.role != "AXPopUpButton":
+                    return RiskAssessment(SafetyDecision.DENY, "dropdown_required")
 
         # Hard-block dangerous typed shell/credential strings
         if cmd.kind in {CommandKind.TYPE, CommandKind.AX_SET}:
@@ -199,6 +242,8 @@ class SafetyGate:
                         risk_score=0.8,
                         countdown_s=15,
                     )
+            if live and combo not in SELECTION_KEYS:
+                return RiskAssessment(SafetyDecision.DENY, "unsupported_shortcut")
 
         # Label-based confirmation for sends/deletes/payments
         if cmd.element_ref is not None and elements and (el := elements.get(cmd.element_ref)):
@@ -211,7 +256,11 @@ class SafetyGate:
                         risk_score=0.85,
                         countdown_s=20,
                     )
+                if live:
+                    return RiskAssessment(SafetyDecision.DENY, "unsupported_high_impact_action")
 
+        if live and not active_app and cmd.kind != CommandKind.OPEN:
+            return RiskAssessment(SafetyDecision.DENY, "missing_observation_target")
         return RiskAssessment(SafetyDecision.ALLOW, "passed_tier1_gate", tier=1, risk_score=0.1)
 
 

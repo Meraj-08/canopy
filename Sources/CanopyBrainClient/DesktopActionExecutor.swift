@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import ApplicationServices
 
 public struct DesktopObservation: Sendable {
@@ -14,6 +15,7 @@ public final class DesktopActionExecutor {
     private let requiredPID: pid_t?
     private let requiredDocument: URL?
     private let filter = PromptInjectionFilter()
+    private let windowHistory = WindowHistory()
     private var permits = LocalPermitGuard()
     private var nextReference = 1
     private var app: NSRunningApplication?
@@ -21,6 +23,7 @@ public final class DesktopActionExecutor {
     private var focused: AXUIElement?
     private var handles: [Int: AXUIElement] = [:]
     private var states: [Int: Int] = [:]
+    private var presentationStates: [Int: AXPresentationControls.State] = [:]
     private var snapshots: [Int: AXElementSnapshot] = [:]
 
     public init(ownerToken: String, requiredPID: pid_t? = nil, requiredDocument: URL? = nil) {
@@ -29,11 +32,18 @@ public final class DesktopActionExecutor {
         self.requiredDocument = requiredDocument
     }
 
+    public func captureScope() -> WindowCaptureScope? {
+        guard let app, let window, let bundle = app.bundleIdentifier, !app.isTerminated,
+              documentMatches(window) else { return nil }
+        return WindowCaptureScope.focused(pid: app.processIdentifier, bundle: bundle, observedWindow: window)
+    }
+
     public func observe(bundleID: String? = nil) -> DesktopObservation? {
         let previousHandles = handles
         let previousSnapshots = snapshots
         handles.removeAll()
         states.removeAll()
+        presentationStates.removeAll()
         snapshots.removeAll()
         app = nil
         window = nil
@@ -85,6 +95,9 @@ public final class DesktopActionExecutor {
                 )
                 handles[ref] = element
                 snapshots[ref] = snapshot
+                if !name.isEmpty {
+                    presentationStates[ref] = AXPresentationControls.state(element, role: role)
+                }
                 if role == kAXCheckBoxRole || role == kAXRadioButtonRole {
                     states[ref] = element.binaryState
                 }
@@ -111,7 +124,64 @@ public final class DesktopActionExecutor {
         return url.resolvingSymlinksInPath().path == requiredDocument.resolvingSymlinksInPath().path
     }
 
+    // AX handles, prior value digest, selection and window identity never leave the Mac.
+    private struct EditLease {
+        let review: EditReview
+        let pid: pid_t
+        let window: AXUIElement
+        let field: AXUIElement
+        let selection: NSRange?
+        let value: SHA256.Digest
+        let expires: ContinuousClock.Instant
+        var approved = false
+    }
+    private var editLease: EditLease?
+
+    public func clearReview() { editLease = nil }
+
+    public func beginReview(_ request: EditReview, mode: BrainExecutionMode) -> Bool {
+        editLease = nil
+        guard request.valid, request.mode == mode, let app, let window,
+              let field = handles[request.editorRef], field.editable,
+              let value = field.read(kAXValueAttribute) as? String else { return false }
+        let lease = EditLease(review: request, pid: app.processIdentifier, window: window,
+                              field: field, selection: field.selectedRange,
+                              value: SHA256.hash(data: Data(value.utf8)), expires: .now + .seconds(30))
+        guard leaseMatches(lease) else { return false }
+        editLease = lease
+        return true
+    }
+
+    private func leaseMatches(_ lease: EditLease) -> Bool {
+        let request = lease.review
+        guard let app, app.processIdentifier == lease.pid, !app.isTerminated,
+              app.bundleIdentifier == request.targetApp, request.mode == .background || app.isActive,
+              lease.window == window, lease.window.bool(kAXModalAttribute) != true,
+              let el = handles[request.editorRef], el == lease.field, el.editable,
+              el.element(kAXWindowAttribute) == lease.window, el.string(kAXRoleAttribute) == request.editorRole,
+              el.rawLabel.utf8.elementsEqual(request.editorLabel.utf8),
+              let value = el.read(kAXValueAttribute) as? String,
+              SHA256.hash(data: Data(value.utf8)) == lease.value, lease.selection == el.selectedRange,
+              lease.expires > .now else { return false }
+        if request.command.kind == "type" {
+            return lease.selection != nil && focused == el &&
+                AXUIElementCreateApplication(lease.pid).element(kAXFocusedUIElementAttribute) == el
+        }
+        return true
+    }
+
+    public func approveReview(_ request: EditReview, mode: BrainExecutionMode) -> DesktopObservation? {
+        guard var lease = editLease, !lease.approved, request.mode == mode,
+              request == lease.review, let fresh = observe(bundleID: request.targetApp),
+              leaseMatches(lease) else { clearReview(); return nil }
+        lease.approved = true
+        editLease = lease
+        return fresh
+    }
+
     public func execute(_ action: DesktopAction, sessionID: String, mode: BrainExecutionMode) async -> DesktopResult {
+        let lease = editLease
+        clearReview()
         guard !Task.isCancelled, mode == .drive || mode == .background else {
             return .failure("Execution disabled")
         }
@@ -119,6 +189,10 @@ public final class DesktopActionExecutor {
               mode == .background || target.isActive else { return .failure("Application no longer targeted") }
         guard permits.authorize(action, ownerToken: ownerToken, sessionID: sessionID, bundleID: bundle,
                                 now: Date().timeIntervalSince1970) else { return .failure("Permit rejected") }
+        if lease != nil || action.id.hasPrefix("review-") || action.kind == "ax_set" {
+            guard let lease, lease.approved, lease.review.matches(action, mode: mode, bundle: bundle),
+                  leaseMatches(lease) else { return .failure("Edit approval expired or target changed") }
+        }
         if action.kind == "open", mode == .drive, requiredDocument == nil, requiredPID == nil {
             return await DesktopAppLauncher.open(action)
         }
@@ -140,7 +214,35 @@ public final class DesktopActionExecutor {
             else { return .failure("Stale AX reference", retryable: true) }
             referenced = el
         }
+        let controls = AXPresentationControls(window: window) { [self] in
+            !Task.isCancelled && !target.isTerminated && (mode == .background || target.isActive)
+                && app == target && self.window == window && documentMatches(window)
+                && window.bool(kAXModalAttribute) != true
+                && (root.element(kAXFocusedWindowAttribute) ?? root.element(kAXMainWindowAttribute)) == window
+        }
         switch action.kind {
+        case "press":
+            guard action.element == nil, let keys = action.args.keys, let field = focused else {
+                return .failure("A selection shortcut requires a focused editor")
+            }
+            return await controls.shortcut(keys, field: field, root: root)
+        case "menu":
+            guard action.element == nil, let section = action.args.target, let item = action.args.value else {
+                return .failure("A named View menu item is required")
+            }
+            return await controls.menu(root: root, section: section, item: item)
+        case "drag", "select":
+            guard let ref = action.element, let el = referenced, let old = snapshots[ref],
+                  let state = presentationStates[ref], let value = action.args.value,
+                  old.label == el.rawLabel, el.bool(kAXEnabledAttribute) == true,
+                  AXControlPolicy.uniqueRef(matching: old.label, in: Array(snapshots.values)) == ref,
+                  AXPresentationControls.state(el, role: old.role) == state else {
+                return .failure("Expected a unique, unchanged presentation control")
+            }
+            if action.kind == "drag" {
+                return await controls.moveSlider(el, snapshot: old, state: state, percent: value)
+            }
+            return await controls.select(el, snapshot: old, state: state, choice: value, mode: mode)
         case "verify", "inspect":
             guard let fresh = observe(bundleID: bundle), self.window == window,
                   app?.processIdentifier == target.processIdentifier, !fresh.elements.isEmpty else {
@@ -161,6 +263,10 @@ public final class DesktopActionExecutor {
             }
             return .success("Unique AX label matched")
         case "ax_press", "click":
+            if let id = action.element, let el = referenced, let old = snapshots[id],
+               old.role == kAXButtonRole || old.role == kAXMenuButtonRole {
+                return await controls.button(action, control: el, snapshot: old, elements: Array(snapshots.values))
+            }
             guard let id = action.element, let el = referenced, let old = snapshots[id],
                   let observed = states[id], let current = el.binaryState,
                   let expected = AXControlPolicy.expectedState(for: action, snapshot: old,
@@ -177,12 +283,11 @@ public final class DesktopActionExecutor {
                 el.string(kAXRoleAttribute) == old.role && el.binaryState == expected
             }
         case "move_window", "minimize", "maximize":
-            guard requiredPID == nil, requiredDocument == nil,
-                  window.string(kAXRoleAttribute) == kAXWindowRole,
+            guard window.string(kAXRoleAttribute) == kAXWindowRole,
                   window.bool(kAXModalAttribute) != true else {
                 return .failure("Cannot change this window")
             }
-            return await WindowPlacement.apply(action, to: window, bundle: bundle)
+            return await WindowPlacement.apply(action, to: window, bundle: bundle, history: windowHistory)
         case "type":
             guard let text = action.args.text, !text.isEmpty, text.utf16.count <= 8192,
                   let field = focused, field == root.element(kAXFocusedUIElementAttribute),
@@ -231,7 +336,7 @@ public final class DesktopActionExecutor {
     }
 
     static func inserting(_ text: String, into value: String, selection: NSRange) -> String? {
-        guard let range = Range(selection, in: value) else { return nil }
+        guard let range = AXPresentationPolicy.editorRange(selection, in: value) else { return nil }
         return value.replacingCharacters(in: range, with: text)
     }
 
@@ -245,7 +350,7 @@ public final class DesktopActionExecutor {
     }
 }
 
-private extension AXUIElement {
+extension AXUIElement {
     func read(_ key: String) -> CFTypeRef? {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(self, key as CFString, &value) == .success else { return nil }

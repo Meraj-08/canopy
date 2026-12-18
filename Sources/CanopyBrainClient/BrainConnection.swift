@@ -15,6 +15,8 @@ public enum BrainServerEvent: Sendable, Equatable {
     case drawAnnotation(id: String, kind: String, x: Double, y: Double, width: Double, height: Double, label: String?)
     case clearOverlay
     case execute(DesktopAction)
+    case review(EditReview)
+    case taskStarted(mode: BrainExecutionMode, target: String?)
     case taskUpdated(status: String, summary: String)
     case budgetUpdate(BudgetReport)
     case privacyRedacted(count: Int)
@@ -25,12 +27,13 @@ public enum BrainServerEvent: Sendable, Equatable {
     case disconnected
 
     /// Parses a JSON text envelope from Canopy Brain into a typed `BrainServerEvent`.
-    public static func parse(jsonString: String) -> BrainServerEvent? {
+    public static func parse(jsonString: String, expectedSession: String? = nil) -> BrainServerEvent? {
         guard let raw = jsonString.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
               let type = obj["type"] as? String else {
             return nil
         }
+        if let expectedSession, obj["session"] as? String != expectedSession { return nil }
         let data = obj["data"] as? [String: Any] ?? [:]
 
         switch type {
@@ -55,11 +58,25 @@ public enum BrainServerEvent: Sendable, Equatable {
         case "overlay.clear", "draw.clear":
             return .clearOverlay
 
+        case "confirm.request":
+            guard let bytes = try? JSONSerialization.data(withJSONObject: data),
+                  let review = try? JSONDecoder().decode(EditReview.self, from: bytes),
+                  review.valid else { return .error("Malformed review request") }
+            return .review(review)
         case "action.execute":
             guard let bytes = try? JSONSerialization.data(withJSONObject: data),
                   let action = try? JSONDecoder().decode(DesktopAction.self, from: bytes),
                   !action.id.isEmpty else { return .error("Malformed desktop command") }
             return .execute(action)
+        case "undo.result":
+            if data["status"] as? String == "verified" {
+                return .statusUpdate("Original window placement restored")
+            }
+            return .statusUpdate((data["reason"] as? String) ?? "Window undo unavailable")
+        case "task.started":
+            guard let raw = data["mode"] as? String, let mode = BrainExecutionMode(rawValue: raw)
+            else { return .error("Invalid task mode") }
+            return .taskStarted(mode: mode, target: data["target_app"] as? String)
         case "task.updated":
             let task = (data["task"] as? [String: Any]) ?? data
             guard let status = task["status"] as? String else { return nil }
@@ -115,7 +132,8 @@ public actor BrainConnection {
         mode: BrainExecutionMode = .dryRun,
         targetApp: String? = nil,
         driveConsent: Bool = false,
-        confirmations: Bool = true
+        confirmations: Bool = true,
+        reportTaskStarts: Bool = false
     ) async throws {
         state = .connecting
         let ws = session.webSocketTask(with: url)
@@ -133,7 +151,7 @@ public actor BrainConnection {
                 "ax.query", "ax.elements", "ax.verify", "live",
                 "draw", "routines", "permits.hmac", "undo.window",
                 "privacy.shield", "budget.guard"
-            ]
+            ] + (reportTaskStarts ? ["task.started"] : [])
         ]
         if let targetApp { payload["target_app"] = targetApp }
         if let ownerToken {
@@ -150,6 +168,10 @@ public actor BrainConnection {
                   case .sessionCreated(let id) = BrainServerEvent.parse(jsonString: response),
                   !id.isEmpty, id != "unknown"
             else { throw BrainProtocolError.invalidEnvelope("Brain rejected session") }
+            if reportTaskStarts, (object["session"] as? String != id || data["mode"] as? String != mode.rawValue ||
+                (data["capabilities"] as? [String])?.contains("task.started") != true) {
+                throw BrainProtocolError.invalidEnvelope("Restart Canopy Brain to enable task tracking")
+            }
             if let ownerToken {
                 guard let nonce = payload["owner_nonce"] as? String,
                       let proof = data["server_proof"] as? String,
@@ -188,7 +210,7 @@ public actor BrainConnection {
                         let message = try await ws.receive()
                         switch message {
                         case .string(let text):
-                            if let event = BrainServerEvent.parse(jsonString: text) {
+                            if let event = BrainServerEvent.parse(jsonString: text, expectedSession: self.sessionID) {
                                 if case .sessionCreated = event { continue }
                                 continuation.yield(event)
                             }
@@ -215,11 +237,13 @@ public actor BrainConnection {
         try await sendEnvelope(type: "input.text.append", data: ["text": text])
     }
 
-    public func sendAXElements(_ elements: [AXElementSnapshot], activeApp: String? = nil) async throws {
+    public func sendAXElements(_ elements: [AXElementSnapshot], activeApp: String? = nil,
+                               after actionID: String? = nil) async throws {
         let encoded = try JSONEncoder().encode(elements)
         let jsonArray = try JSONSerialization.jsonObject(with: encoded)
         var data = ["elements": jsonArray]
         if let activeApp { data["active_app"] = activeApp }
+        if let actionID { data["cmd_id"] = actionID }
         try await sendEnvelope(type: "ax.elements", data: data)
     }
 
@@ -233,6 +257,17 @@ public actor BrainConnection {
         guard let task else { throw BrainProtocolError.invalidEnvelope("Not connected") }
         let frame = BinaryMediaFrame(kind: .audioIn, timestamp: timestamp, seq: seq, payload: pcm)
         try await task.send(.data(frame.encode()))
+    }
+
+    public func replyToReview(_ review: EditReview, approval: DesktopObservation?) async throws {
+        var reply: [String: Any] = ["review_id": review.reviewID, "approved": false]
+        if let approval, approval.bundleID == review.targetApp {
+            reply["approved"] = true
+            reply["target_app"] = approval.bundleID
+            let bytes = try JSONEncoder().encode(approval.elements)
+            reply["elements"] = try JSONSerialization.jsonObject(with: bytes)
+        }
+        try await sendEnvelope(type: "confirm.reply", data: reply)
     }
 
     public func sendActionResult(id: String, result: DesktopResult) async throws {

@@ -11,12 +11,15 @@ import SwiftUI
 final class LiveSessionController: ObservableObject {
     @Published var isRunning: Bool = false
     @Published var isLiveStreaming: Bool = false
+    @Published private(set) var activeMode: BrainExecutionMode = .dryRun
+    @Published private(set) var liveEnabled = false
     @Published var statusLine: String = "Ready"
     @Published var spentUSD: Double = 0.0
     @Published var maxUSD: Double = 2.0
     @Published var redactionCount: Int = 0
     @Published var connectionState: BrainConnectionState = .disconnected
 
+    private let reviewPanel = EditReviewPanel()
     private let processManager = BrainProcessManager()
     private var connection: BrainConnection?
     private let capturer = LiveScreenCapturer()
@@ -32,17 +35,17 @@ final class LiveSessionController: ObservableObject {
     private var connectedMode: BrainExecutionMode?
     private var connectionAttempt: Task<Void, Error>?
     private var generation = 0
-    private var liveRequested = false
+    private var taskStarted = false
     private var mediaGeneration = 0
+    private var observationGeneration = 0
     private var eventLoopTask: Task<Void, Never>?
-    private var activeMode: BrainExecutionMode = .dryRun
 
     init() {
         let savedCap = UserDefaults.standard.double(forKey: "canopy.maxSpendUSD")
         if savedCap > 0 { self.maxUSD = savedCap }
     }
 
-    func sendCommand(_ text: String, mode: BrainExecutionMode, liveEnabled: Bool) {
+    func sendCommand(_ text: String, mode: BrainExecutionMode) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isRunning else { return }
         selectMode(mode)
@@ -50,7 +53,6 @@ final class LiveSessionController: ObservableObject {
         statusLine = "Connecting to Canopy Brain…"
 
         let requestedGeneration = generation
-        let requestedMedia = mediaGeneration
         Task { @MainActor in
             do {
                 try await ensureConnected(mode: mode)
@@ -59,14 +61,10 @@ final class LiveSessionController: ObservableObject {
                 overlayController.show()
                 overlayController.update(annotations: annotationStore.items, companion: companion)
 
-                if liveEnabled && requestedMedia == mediaGeneration {
-                    try await startLiveMedia()
-                }
+                guard !taskStarted else { return }
+                try await observeTarget(on: conn, refresh: liveEnabled && activeMode == .background)
                 guard requestedGeneration == generation else { return }
-                if !isLiveStreaming {
-                    try await observeTarget(on: conn)
-                }
-                guard requestedGeneration == generation else { return }
+                guard !taskStarted else { return }
                 statusLine = "Sent (\(mode.rawValue))"
                 try await conn.sendTextRequest(trimmed)
             } catch {
@@ -74,53 +72,66 @@ final class LiveSessionController: ObservableObject {
                 statusLine = "Brain error: \(error.localizedDescription)"
                 companion.transition(to: .stopped, text: statusLine)
                 overlayController.update(annotations: annotationStore.items, companion: companion)
-                isRunning = false
+                isRunning = taskStarted
             }
         }
     }
 
-    func setLiveVoiceAndScreen(_ enabled: Bool, mode: BrainExecutionMode) {
-        selectMode(mode)
-        if !enabled {
-            liveRequested = false
-            mediaGeneration += 1
-            isLiveStreaming = false
-            audio.stop()
+    func selectMode(_ mode: BrainExecutionMode) {
+        guard mode != activeMode else { return }
+        emergencyStop(reason: "Changing mode")
+        activeMode = mode
+    }
+
+    func setLiveVoiceAndScreen(_ enabled: Bool) {
+        guard enabled != liveEnabled else { return }
+        guard enabled else {
+            // Drop queued actions as well as stopping the microphone. A new
+            // session is required before another desktop permit can be used.
+            emergencyStop(reason: "Live voice and screen stopped")
+            return
         }
+        guard !isRunning else { return }
+        liveEnabled = true
         let current = generation
         let currentMedia = mediaGeneration
         Task { @MainActor in
             guard current == generation, currentMedia == mediaGeneration else { return }
-            if enabled {
-                do {
-                    try await ensureConnected(mode: mode)
-                    guard current == generation, currentMedia == mediaGeneration else { return }
-                    try await startLiveMedia()
-                } catch {
-                    guard current == generation, currentMedia == mediaGeneration else { return }
-                    isLiveStreaming = false
-                    statusLine = "Live stream error: \(error.localizedDescription)"
-                }
-            } else {
-                await stopLiveMedia()
+            do {
+                try await ensureConnected(mode: activeMode)
+                guard current == generation, currentMedia == mediaGeneration, let conn = connection else { return }
+                try await observeTarget(on: conn)
+                guard current == generation, currentMedia == mediaGeneration else { return }
+                try await conn.setLive(true)
+            } catch {
+                guard current == generation, currentMedia == mediaGeneration else { return }
+                emergencyStop(reason: "Live stream error: \(error.localizedDescription)")
             }
         }
     }
 
     func requestUndo() {
+        guard !isRunning, let conn = connection else { return }
+        isRunning = true
+        statusLine = "Undo requested"
         Task { @MainActor in
-            try? await connection?.sendUndoRequest()
-            statusLine = "Undo requested"
+            guard connection === conn else { return }
+            do { try await conn.sendUndoRequest() }
+            catch {
+                if connection === conn { emergencyStop(reason: "Could not request undo") }
+            }
         }
     }
 
     func emergencyStop(reason: String = "Stopped (Esc×2)") {
         generation += 1
-        liveRequested = false
+        liveEnabled = false
+        taskStarted = false
         mediaGeneration += 1
         connectionAttempt?.cancel()
         connectionAttempt = nil
         connectedMode = nil
+        reviewPanel.dismiss()
         executor = nil
         observedBundle = nil
         eventLoopTask?.cancel()
@@ -154,24 +165,36 @@ final class LiveSessionController: ObservableObject {
 
     // MARK: - Private
 
-    private func selectMode(_ mode: BrainExecutionMode) {
-        if activeMode != mode { emergencyStop(reason: "Changing mode") }
-        activeMode = mode
-    }
-
-    private func observeTarget(on conn: BrainConnection, refresh: Bool = false) async throws {
+    private func observeTarget(on conn: BrainConnection, refresh: Bool = false,
+                               after actionID: String? = nil) async throws {
         guard let executor else { return }
+        observationGeneration &+= 1
+        let observationID = observationGeneration
+        let mediaID = mediaGeneration
         let target = refresh ? observedBundle : nil
+        if refresh && activeMode == .background && target == nil {
+            throw BrainProtocolError.invalidEnvelope("Background target unavailable")
+        }
         guard let observation = executor.observe(bundleID: target) else {
             observedBundle = nil
-            try await conn.sendAXElements([])
-            if !refresh && (activeMode == .drive || activeMode == .background) {
+            try await conn.sendAXElements([], after: actionID)
+            if actionID == nil && (activeMode == .drive || activeMode == .background) {
                 throw BrainProtocolError.invalidEnvelope("Focus a supported application and enable Accessibility")
             }
             return
         }
         observedBundle = observation.bundleID
-        try await conn.sendAXElements(observation.elements, activeApp: observation.bundleID)
+        try await conn.sendAXElements(observation.elements, activeApp: observation.bundleID, after: actionID)
+        // Recheck both the AX target and the user's sharing consent after
+        // ScreenCaptureKit yields. Missing/unsafe captures leave this turn AX-only.
+        guard connection === conn, isLiveStreaming, liveEnabled,
+              mediaID == mediaGeneration, observationID == observationGeneration,
+              let scope = executor.captureScope(),
+              let frame = try? await capturer.captureOnce(scope: scope),
+              connection === conn, isLiveStreaming, liveEnabled, !Task.isCancelled,
+              mediaID == mediaGeneration, observationID == observationGeneration,
+              executor.captureScope() == scope else { return }
+        try await conn.sendScreenFrame(jpeg: frame.jpeg, seq: frame.seq)
     }
 
     private func ensureConnected(mode: BrainExecutionMode) async throws {
@@ -214,7 +237,8 @@ final class LiveSessionController: ObservableObject {
             throw BrainProtocolError.invalidEnvelope("Drive consent is required")
         }
         let conn = BrainConnection(ownerToken: ownerToken)
-        try await conn.connect(mode: mode, driveConsent: driveConsent, confirmations: confirmations)
+        try await conn.connect(mode: mode, driveConsent: driveConsent, confirmations: confirmations,
+                               reportTaskStarts: true)
         guard !Task.isCancelled else {
             await conn.stopAndDisconnect()
             throw CancellationError()
@@ -229,6 +253,7 @@ final class LiveSessionController: ObservableObject {
         }
 
         let stream = await conn.eventStream()
+        guard connection === conn, !Task.isCancelled else { return }
         eventLoopTask?.cancel()
         eventLoopTask = Task { @MainActor [weak self] in
             for await event in stream {
@@ -238,35 +263,18 @@ final class LiveSessionController: ObservableObject {
         }
     }
 
-    private func startLiveMedia() async throws {
-        guard !liveRequested, let conn = connection else { return }
-        let current = mediaGeneration
-        try await observeTarget(on: conn)
-        guard connection === conn, current == mediaGeneration else { throw CancellationError() }
-        liveRequested = true
-        do {
-            try await conn.setLive(true)
-        } catch {
-            liveRequested = false
-            throw error
-        }
-    }
-
     // A missing speech provider must never leave the microphone running.
     private func beginCapture() async throws {
-        guard liveRequested, !isLiveStreaming, let conn = connection else { return }
+        guard liveEnabled, !isLiveStreaming, let conn = connection else { return }
         let current = mediaGeneration
         isLiveStreaming = true
         companion.transition(to: .listening, text: "Live voice + screen")
         overlayController.show()
         overlayController.update(annotations: annotationStore.items, companion: companion)
 
-        await capturer.start(intervalSeconds: 0.5) { seq, jpeg in
-            try? await conn.sendScreenFrame(jpeg: jpeg, seq: seq)
-        }
-
-        guard connection === conn, current == mediaGeneration else { return }
         do {
+            try await observeTarget(on: conn, refresh: true)
+            guard connection === conn, current == mediaGeneration else { return }
             try audio.startMicrophone { [weak self] pcm, seq, rms in
                 Task { @MainActor [weak self] in
                     guard let self, self.connection === conn, self.isLiveStreaming,
@@ -284,7 +292,7 @@ final class LiveSessionController: ObservableObject {
 
     private func stopLiveMedia(notifyBrain: Bool = true) async {
         let conn = connection
-        liveRequested = false
+        liveEnabled = false
         mediaGeneration += 1
         isLiveStreaming = false
         audio.stop()
@@ -326,10 +334,28 @@ final class LiveSessionController: ObservableObject {
             annotationStore.clearAll()
             overlayController.update(annotations: [], companion: companion)
 
+        case .review(let review):
+            guard taskStarted else { emergencyStop(reason: "Unexpected review request"); return }
+            presentReview(review)
+
         case .execute(let action):
+            guard taskStarted else { emergencyStop(reason: "Unexpected desktop action"); return }
+            reviewPanel.dismiss()
             await executeServerAction(action)
 
+        case .taskStarted(let mode, let target):
+            guard !taskStarted, mode == activeMode, mode != .background || (target != nil && target == observedBundle) else {
+                emergencyStop(reason: "Execution mode or background target changed")
+                return
+            }
+            taskStarted = true
+            isRunning = true
+            statusLine = "Working…"
+
         case .taskUpdated(let status, let summary):
+            taskStarted = false
+            reviewPanel.dismiss()
+            executor?.clearReview()
             statusLine = summary.isEmpty ? status : summary
             isRunning = false
             companion.transition(to: isLiveStreaming ? .listening : .idle, text: statusLine)
@@ -369,12 +395,34 @@ final class LiveSessionController: ObservableObject {
 
         case .error(let msg):
             statusLine = "Error: \(msg)"
-            isRunning = false
+            // A rejected second command or bad packet does not finish the worker.
+            isRunning = taskStarted
 
         case .disconnected:
             emergencyStop(reason: "Disconnected from Canopy Brain")
             connectionState = .disconnected
         }
+    }
+
+    private func presentReview(_ review: EditReview) {
+        guard let executor, let conn = connection else { return }
+        let reply: @MainActor (Bool) -> Void = { [weak self] approved in
+            guard let self, self.connection === conn else { return }
+            let enabled = UserDefaults.standard.object(forKey: "canopy.confirmations") as? Bool ?? true
+            let fresh = approved && enabled ? executor.approveReview(review, mode: self.activeMode) : nil
+            if fresh == nil { executor.clearReview() }
+            self.statusLine = fresh == nil ? "Edit declined or target changed" : "Verifying reviewed edit…"
+            Task {
+                do { try await conn.replyToReview(review, approval: fresh) }
+                catch {
+                    if self.connection === conn { self.emergencyStop(reason: "Could not send edit decision") }
+                }
+            }
+        }
+        guard executor.beginReview(review, mode: activeMode) else { reply(false); return }
+        statusLine = "Waiting for your review"
+        isRunning = true
+        reviewPanel.present(review, reply: reply)
     }
 
     private func executeServerAction(_ action: DesktopAction) async {
@@ -389,10 +437,12 @@ final class LiveSessionController: ObservableObject {
         let result = await executor.execute(action, sessionID: sid, mode: activeMode)
         guard connection === conn, !Task.isCancelled else { return }
         do {
-            try await observeTarget(on: conn, refresh: !(action.kind == "open" && result.verified))
+            try await observeTarget(on: conn, refresh: !(action.kind == "open" && result.verified),
+                                    after: action.id)
+            guard connection === conn, !Task.isCancelled else { return }
             try await conn.sendActionResult(id: action.id, result: result)
         } catch {
-            emergencyStop(reason: "Could not deliver verification")
+            if connection === conn { emergencyStop(reason: "Could not deliver verification") }
         }
     }
 

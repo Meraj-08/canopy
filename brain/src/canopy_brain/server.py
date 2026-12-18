@@ -21,6 +21,7 @@ from .audio.stream import VoiceInput
 from .dispatch import DesktopDispatch
 from .commands import Command, CommandKind, CommandStreamGuard, CommandParseError, parse_command
 from .decider import DecisionEngine, DecisionKind
+from .goal_check import APP_NAMES
 from .instant import match_instant_command
 from .live import LiveConfig, LiveSession
 from .protocol import (
@@ -33,9 +34,10 @@ from .protocol import (
     verify_owner_proof,
 )
 from .providers import BudgetGuard, ModelRouter, ProviderSpec, parse_provider_spec
-from .recovery import run_live_plan, challenge_visible
+from .recovery import run_live_plan, challenge_visible, describe
 from .routines import RoutineEngine
-from .safety import DispatchPermit, PermitIssuer, PrivacyShield, SafetyDecision, SafetyGate
+from .review import PendingReview, review_edit
+from .safety import PermitIssuer, PrivacyShield, SafetyDecision, SafetyGate
 from .telemetry import ClockSample, TelemetryRecorder
 
 
@@ -67,8 +69,7 @@ class TaskRecord:
 @dataclass(slots=True)
 class UndoEntry:
     cmd_id: str
-    description: str
-    inverse_command: str
+    bundle: str
     ts: float = field(default_factory=time.time)
 
 
@@ -105,8 +106,9 @@ class BrainSession:
         self.router = ModelRouter(specs, budget=self.budget)
         self.decider = DecisionEngine(backend=decider_backend)
         self.stream_guard = CommandStreamGuard()
+        self.review_enabled = confirmations
         self.safety = SafetyGate(
-            confirmations_enabled=confirmations,
+            confirmations_enabled=True,
             drive_consent=drive_consent,
             target_app=target_app,
         )
@@ -119,7 +121,8 @@ class BrainSession:
 
         self.tasks: dict[str, TaskRecord] = {}
         self.undo_stack: list[UndoEntry] = []
-        self.pending_confirmations: dict[str, tuple[Command, DispatchPermit]] = {}
+        self.review: PendingReview | None = None
+        self.review_timeout = 30.0
         self._cmd_counter = 0
 
     def next_cmd_id(self) -> str:
@@ -130,25 +133,34 @@ class BrainSession:
         """Immediate Esc x2 kill-switch: revokes all outstanding permits and halts live session."""
         self.stopped = True
         self.permits.revoke_session(self.session_id)
-        self.pending_confirmations.clear()
+        if self.review:
+            self.review.invalidate()
         self.live.stop("kill_switch")
         for t in self.tasks.values():
             if t.status in {"running", "waiting_confirm"}:
                 t.status = "stopped"
 
     def set_mode(self, mode: ExecutionMode, *, drive_consent: bool | None = None) -> None:
+        if self.review:
+            self.review.invalidate()
         self.mode = mode
         if drive_consent is not None:
             self.safety.drive_consent = drive_consent
 
     def update_elements(self, elements: list[AXElement]) -> None:
+        if self.review:
+            self.review.invalidate()
+        self.latest_frame_jpeg = None
+        self.latest_frame_seq = 0
+        self.frame_observation = -1
         self.observation_id += 1
         self.elements = {el.ref: el for el in elements}
 
     def ingest_binary_frame(self, raw: bytes) -> dict[str, Any]:
         frame = decode_media_frame(raw)
         if frame.kind == MediaKind.SCREEN_FRAME:
-            if not self.live.accept_frame(frame.seq, changed=frame.payload != self.latest_frame_jpeg):
+            if (not self.active_app or self.observation_id == 0 or self.frame_observation == self.observation_id
+                    or not frame.payload or not self.live.accept_frame(frame.seq, fresh_observation=True)):
                 return {"kind": "frame_dropped"}
             self.frame_observation = self.observation_id
             self.latest_frame_seq = frame.seq
@@ -156,7 +168,8 @@ class BrainSession:
             return {"kind": "screen_frame", "seq": frame.seq, "bytes": len(frame.payload)}
         return {"kind": frame.kind.name.lower(), "seq": frame.seq, "bytes": len(frame.payload)}
 
-    async def process_command(self, cmd: Command, *, provider_name: str = "direct") -> dict[str, Any]:
+    async def process_command(self, cmd: Command, *, provider_name: str = "direct",
+                              task: TaskRecord | None = None, literal_input: bool = False) -> dict[str, Any]:
         """Run a single Command through StreamGuard -> SafetyGate -> PermitIssuer -> Telemetry."""
         if self.stopped:
             return {"ok": False, "status": "stopped", "reason": "session_stopped"}
@@ -168,9 +181,16 @@ class BrainSession:
         if not allowed_stream:
             return {"ok": False, "status": "suppressed", "reason": stream_reason}
 
-        if cmd.kind == CommandKind.UNDO:
-            # A guessed inverse (e.g. centering a window) is not a reversible snapshot.
-            return {"ok": False, "status": "undo_empty", "reason": "No verified inverse available"}
+        undoing = cmd.kind == CommandKind.UNDO
+        if undoing:
+            if (not self.undo_stack or cmd.args.get("steps") != 1 or
+                    self.undo_stack[-1].bundle != self.active_app or self.active_app not in APP_NAMES):
+                return {"ok": False, "status": "undo_empty", "reason": "No verified window change for this app"}
+            # Geometry and the AX window handle stay in the native executor.
+            cmd = Command(CommandKind.MOVE_WINDOW, "undo",
+                          {"app": APP_NAMES[self.active_app], "position": "undo"})
+        elif cmd.kind == CommandKind.MOVE_WINDOW and cmd.args.get("position", "").strip().lower() == "undo":
+            return {"ok": False, "status": "blocked", "reason": "Request undo explicitly"}
 
         # Tier-1 deterministic safety gate
         assessment = self.safety.evaluate(
@@ -203,15 +223,10 @@ class BrainSession:
                     countdown_s=15,
                 )
 
-        if assessment.decision == SafetyDecision.CONFIRM:
-            return {"ok": False, "status": "confirm_required", "reason": assessment.reason}
-
-        cmd_id = self.next_cmd_id()
-        command = cmd.to_wire(cmd_id)
         if self.mode in (ExecutionMode.DRY_RUN, ExecutionMode.GUIDE):
-            return {"ok": True, "status": "preview", "command": command}
+            return {"ok": True, "status": "preview", "command": cmd.to_wire(self.next_cmd_id())}
         if cmd.kind in (CommandKind.SAY, CommandKind.DONE, CommandKind.NOTE, CommandKind.ANSWER):
-            return {"ok": True, "status": "message", "command": command}
+            return {"ok": True, "status": "message", "command": cmd.to_wire(self.next_cmd_id())}
         if not self.desktop:
             return {"ok": False, "status": "unavailable", "reason": "No authenticated desktop"}
         target = self.target_app or self.active_app
@@ -221,6 +236,29 @@ class BrainSession:
             return {"ok": False, "status": "blocked", "reason": "Unknown accessibility target"}
         if self.stopped:
             return {"ok": False, "status": "stopped"}
+        # Direct low-risk dictation is already a literal user instruction.
+        # Planner/routine writes always require review. Other risky actions
+        # remain blocked even when the user disables interactive prompts.
+        review = (assessment.decision == SafetyDecision.CONFIRM or cmd.kind == CommandKind.AX_SET
+                  or (cmd.kind == CommandKind.TYPE and not literal_input))
+        if review:
+            if cmd.kind not in (CommandKind.AX_SET, CommandKind.TYPE):
+                return {"ok": False, "status": "blocked", "reason": "Complete this high-impact action manually"}
+            if task is None or not self.review_enabled:
+                return {"ok": False, "status": "confirm_required", "reason": "Manual edit review required"}
+            frozen = cmd.to_wire("")
+            frozen["args"] = dict(cmd.args)
+            decision, detail = await review_edit(self, task, cmd, target)
+            if decision != "approved":
+                return {"ok": False, "status": decision, "reason": detail}
+            if frozen != cmd.to_wire("") or self.safety.evaluate(
+                    cmd, mode=self.mode, elements=self.elements, active_app=self.active_app
+            ).decision == SafetyDecision.DENY:
+                return {"ok": False, "status": "stale", "reason": "Reviewed action changed"}
+            cmd_id = detail
+        else:
+            cmd_id = self.next_cmd_id()
+        command = cmd.to_wire(cmd_id)
         permit = self.permits.issue(session_id=self.session_id, cmd_id=cmd_id,
                                     target_app=target, frame_seq=self.latest_frame_seq)
         start = time.perf_counter()
@@ -231,6 +269,17 @@ class BrainSession:
             cmd_id=cmd_id, command=cmd.kind.value, mode=self.mode.value, provider=provider_name,
             ok=result["ok"], dispatch_ms=(start - t_start) * 1000, feedback_ms=elapsed,
         ))
+        if result["status"] == "verified":
+            if undoing:
+                self.undo_stack.pop()
+            elif cmd.kind in (CommandKind.MOVE_WINDOW, CommandKind.MAXIMIZE):
+                if result.get("evidence") == "AX position and size matched":
+                    self.undo_stack.append(UndoEntry(cmd_id, target))
+                    self.undo_stack = self.undo_stack[-32:]
+            elif not cmd.is_read_only:
+                self.undo_stack.clear()
+        elif not cmd.is_read_only and not result.get("retryable"):
+            self.undo_stack.clear()
         if result["ok"] and cmd.kind == CommandKind.OPEN:
             self.last_app = str(cmd.args.get("target", ""))
         return {**result, "cmd_id": cmd_id, "dispatched": True}
@@ -245,7 +294,8 @@ class BrainSession:
         for index, cmd in enumerate(commands):
             revision = self.observation_id
             before = self.active_app
-            result = await self.process_command(cmd, provider_name=provider)
+            result = await self.process_command(cmd, provider_name=provider, task=task,
+                                                literal_input=provider == "instant:local")
             results.append(result)
             task.commands_dispatched += int(result.get("dispatched", False))
             task.commands_verified += int(result["status"] == "verified")
@@ -324,28 +374,16 @@ class BrainSession:
             return await run_live_plan(self, task, scrubbed_text, redactions)
 
         # 4. General multi-model streaming planner with PrivacyShield audit
-        el_context = "\n".join(
-            f"#{el.ref} {el.role} {el.label!r} frame={el.frame}"
-            for el in self.elements.values()
-            if not el.secure
-        )
-        full_prompt = scrubbed_text
-        if el_context:
-            full_prompt += f"\n\nVisible AX elements:\n{el_context}"
-        if self.memory_text:
-            clean_mem, mem_red = self.privacy.scrub_text(self.memory_text)
-            for k, v in mem_red.items():
-                redactions[k] = redactions.get(k, 0) + v
-            full_prompt += f"\n\nUser preferences:\n{clean_mem}"
-
+        full_prompt = describe(self, [], scrubbed_text)
+        frame = self.latest_frame_jpeg if self.frame_observation == self.observation_id else None
         provider_used, lines, inference_ms = await self.router.stream_plan(
             prompt=full_prompt,
-            frame_jpeg=self.latest_frame_jpeg,
+            frame_jpeg=frame,
         )
         self.privacy.record_egress(
             provider=provider_used,
             redactions=redactions,
-            frame_included=self.latest_frame_jpeg is not None,
+            frame_included=frame is not None,
             target_app=self.target_app,
             char_count=len(full_prompt),
         )
@@ -411,6 +449,9 @@ class CanopyBrainServer:
         )
         reply = {"session_id": session.session_id, "mode": mode.value,
                  "capabilities": ["ax.elements", "ax.verify", "routines", "privacy.shield", "budget.guard"]}
+        requested = data.get("capabilities")
+        if isinstance(requested, list) and "task.started" in requested:
+            reply["capabilities"].append("task.started")
         if self.owner_token:
             key = self.owner_token.encode()
             session.permits = PermitIssuer(secret=key)
@@ -425,18 +466,34 @@ class CanopyBrainServer:
         session = None
         worker: asyncio.Task | None = None
         voice: VoiceInput | None = None
+        task_events = False
+        last_observed_command = None
+        accept_screen = False
 
         async def emit(kind: str, data: dict[str, Any]) -> None:
             sid = session.session_id if session else None
             await websocket.send(Envelope(kind, data, session=sid).to_json())
 
-        async def run(text: str) -> None:
+        async def run(text: str | None) -> None:
+            if task_events:
+                await emit("task.started", {"mode": session.mode.value, "target_app": session.active_app})
             try:
-                outcome = await session.run_task(text)
+                if text is None:
+                    result = await session.process_command(Command(CommandKind.UNDO, "undo", {"steps": 1}))
+                    if not task_events:
+                        await emit("undo.result", result)
+                        return
+                    summary = ("Original window placement restored" if result["status"] == "verified"
+                               else result.get("reason") or "Window undo unavailable")
+                    outcome = {"task": {"status": result["status"], "summary": summary}}
+                else:
+                    outcome = await session.run_task(text)
             except Exception:
                 # Avoid leaking provider error bodies, credentials or raw desktop text.
-                await emit("error", {"code": "task_failed", "message": "Planning or dispatch failed"})
-                return
+                if not task_events:
+                    await emit("error", {"code": "task_failed", "message": "Planning or dispatch failed"})
+                    return
+                outcome = {"task": {"status": "failed", "summary": "Planning or dispatch failed"}}
             await emit("task.updated", outcome)
             await emit("budget.update", session.budget.report())
 
@@ -458,7 +515,7 @@ class CanopyBrainServer:
             if worker and not worker.done():
                 await cancel()
                 for task in session.tasks.values():
-                    if task.status == "running":
+                    if task.status in ("running", "waiting_confirm"):
                         task.status = "stopped"
                 await emit("task.updated", {"task": {"status": "stopped", "summary": "Interrupted"}})
 
@@ -484,7 +541,7 @@ class CanopyBrainServer:
                             continue
                         if frame.kind == MediaKind.AUDIO_IN:
                             voice.feed(frame.seq, frame.payload)
-                        elif frame.kind == MediaKind.SCREEN_FRAME:
+                        elif frame.kind == MediaKind.SCREEN_FRAME and accept_screen:
                             session.ingest_binary_frame(message)
                     continue
                 try:
@@ -499,16 +556,49 @@ class CanopyBrainServer:
                         await emit("error", {"code": "unauthorized", "message": str(exc)})
                         return
                     self.sessions[session.session_id] = session
+                    task_events = "task.started" in reply["capabilities"]
                     await emit("session.created", reply)
                     continue
-                if session is None or env.session not in (None, session.session_id):
+                if (session is None or env.session not in (None, session.session_id)
+                        or (task_events and env.session is None)):
                     await emit("error", {"code": "no_session", "message": "Session mismatch"})
                     continue
-                if env.type == "action.result":
+                if env.type == "confirm.reply":
+                    if (env.session != session.session_id or not session.review
+                            or not session.review.resolve(env)):
+                        await emit("error", {"code": "unexpected_review", "message": "No matching review"})
+                elif env.type == "action.result":
+                    if task_events and env.data.get("ok") is True and (
+                        env.data.get("cmd_id") != last_observed_command or not session.active_app
+                    ):
+                        # A success acknowledgement cannot substitute for the
+                        # post-action AX snapshot, including on single-step tasks.
+                        env.data["verified"] = False
                     if not session.desktop or not session.desktop.receive(env):
                         await emit("error", {"code": "unexpected_result", "message": "No matching action"})
                 elif env.type == "ax.elements":
-                    session.active_app = env.data.get("active_app") or session.target_app
+                    # Typed requests and speech share a socket. A second request
+                    # must not retarget a running task before it gets a busy reply.
+                    accept_screen = False
+                    busy = worker is not None and not worker.done()
+                    cmd_id = env.data.get("cmd_id")
+                    if task_events and (busy or cmd_id is not None):
+                        pending = session.desktop.pending if session.desktop else None
+                        if (not busy or not pending or pending[1].done() or env.session != session.session_id
+                                or cmd_id != pending[0] or cmd_id == last_observed_command):
+                            await emit("error", {"code": "unexpected_observation",
+                                                 "message": "No matching desktop action"})
+                            continue
+                        last_observed_command = cmd_id
+                    observed = env.data.get("active_app")
+                    if busy and session.mode == ExecutionMode.BACKGROUND and observed != session.active_app:
+                        # An app switch cannot be an intended result in Background.
+                        # Clear the old snapshot before accepting any more speech.
+                        session.active_app = None
+                        session.update_elements([])
+                        await interrupt()
+                        continue
+                    session.active_app = observed if task_events else observed or session.target_app
                     session.update_elements([
                         AXElement(
                             ref=int(e["ref"]), role=str(e.get("role", "")), label=str(e.get("label", "")),
@@ -517,6 +607,7 @@ class CanopyBrainServer:
                             value_preview=None if e.get("secure") else e.get("value"),
                         ) for e in env.data.get("elements", [])
                     ])
+                    accept_screen = True
                 elif env.type == "memory.set":
                     session.memory_text = str(env.data.get("text", ""))[:2000]
                 elif env.type == "input.text.append":
@@ -540,7 +631,10 @@ class CanopyBrainServer:
                     await interrupt()
                     await emit("live.state", session.live.stop("client_stop").data)
                 elif env.type == "undo.request":
-                    await emit("undo.result", {"ok": False, "status": "undo_empty"})
+                    if worker and not worker.done():
+                        await emit("undo.result", {"ok": False, "status": "busy"})
+                    else:
+                        worker = asyncio.create_task(run(None))
                 elif env.type == "task.dismiss":
                     await end_voice()
                     session.stop_all()

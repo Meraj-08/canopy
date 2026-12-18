@@ -62,7 +62,9 @@ public struct CanopySettingsView: View {
 
             Section("Safety, Speed & Spend Cap") {
                 Toggle("Allow Drive mode (real mouse & keyboard)", isOn: $driveConsent)
-                Toggle("Require confirmation for sends, deletes, and payments", isOn: $confirmations)
+                Toggle("Review proposed edits before applying them", isOn: $confirmations)
+                Text("Turning this off blocks edits that need approval. Complete payments, sends and deletions manually.")
+                    .font(.caption).foregroundStyle(.secondary)
                 Picker("Cursor Speed", selection: $cursorSpeed) {
                     ForEach(CursorSpeedPreset.allCases, id: \.rawValue) { preset in
                         Text(preset.rawValue).tag(preset.rawValue)

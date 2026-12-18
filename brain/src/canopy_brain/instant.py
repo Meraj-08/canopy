@@ -10,7 +10,7 @@ import re
 import shlex
 from dataclasses import dataclass
 
-from .commands import Command, parse_commands
+from .commands import Command, CommandParseError, SELECTION_KEYS, parse_command, parse_commands
 
 
 @dataclass(slots=True, frozen=True)
@@ -85,7 +85,7 @@ def _detect_lang(text: str) -> str:
 def match_instant_command(text: str, last_app: str | None = None) -> InstantMatch | None:
     """Attempt a 0ms local parse. Returns None if the request needs an LLM planner."""
     raw = text.strip()
-    if not raw or len(raw) > 200:
+    if not raw or len(raw) > 200 or len(raw.splitlines()) != 1:
         return None
     low = raw.lower().strip(".!?,।")
     lang = _detect_lang(raw)
@@ -93,6 +93,24 @@ def match_instant_command(text: str, last_app: str | None = None) -> InstantMatc
     # Quote the entire payload, including embedded quotes and command-looking text.
     if m := re.fullmatch(r"(?:type|लिखो|likho)\s+(.+)", raw, re.IGNORECASE):
         return InstantMatch("type", lang, parse_commands("type " + shlex.quote(m[1])), "Text entered.")
+
+    if low in {"select all", "select all text", "सब चुनो", "सभी चुनें", "sab chuno"}:
+        return InstantMatch("press", lang, parse_commands("press cmd+a"), "Text selected.")
+    if m := re.fullmatch(r"(?:press\s+(.+)|(.+?)\s+(?:दबाओ|dabao))", low):
+        keys = m[1] or m[2]
+        if keys in SELECTION_KEYS:
+            return InstantMatch("press", lang, parse_commands("press " + keys), "Selection changed.")
+        return None
+    # Keep explicit control references tied to this observation. Never turn a
+    # coordinate drag into an implicit slider action or vice versa.
+    if re.match(r"^(?:menu|select|drag)\s", low):
+        try:
+            control = parse_command(raw)
+        except CommandParseError:
+            return None
+        if control and (control.element_ref is not None or control.kind.value == "menu"):
+            return InstantMatch(control.kind.value, lang, [control], "Control updated.")
+        return None
 
     # Only compose explicit, independently recognized app launches. Never
     # interpret a separator in dictated text as the start of another action.
@@ -242,14 +260,20 @@ def match_instant_command(text: str, last_app: str | None = None) -> InstantMatc
             )
 
     # Move app / "Move it to the left"
-    m_move = re.match(
-        r"^move\s+(.+?)\s+(?:to\s+(?:the\s+)?)?(top left|top right|bottom left|bottom right|left|right|center)$",
+    m_move = re.fullmatch(
+        r"move\s+(.+?)\s+(?:to\s+(?:the\s+)?)?"
+        r"((?:top left|top right|bottom left|bottom right|left|right|center|maximize)"
+        r"(?: on display [1-9][0-9]?)?|frame -?[0-9]{1,6} -?[0-9]{1,6} [0-9]{1,6} [0-9]{1,6})",
         low,
     )
     if m_move:
         target = m_move.group(1).strip()
         pos = m_move.group(2)
-        app = last_app if target == "it" else _resolve_app(target)
+        if pos.startswith("frame "):
+            width, height = map(int, pos.split()[-2:])
+            if width < 160 or height < 100:
+                return None
+        app = _resolve_app(last_app or "") if target == "it" else _resolve_app(target)
         if app:
             return InstantMatch(
                 intent="move_window",
