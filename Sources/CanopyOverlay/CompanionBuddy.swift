@@ -73,6 +73,18 @@ public struct CompanionBuddyView: View {
     }
 
     public var body: some View {
+        VStack(spacing: 6) {
+            CompanionCloud()
+                .frame(width: 56, height: 42)
+                .accessibilityHidden(true)
+            statusPill
+        }
+        .padding(.top, 10)
+        .padding(.horizontal, 16)
+        .frame(maxWidth: .infinity, alignment: .top)
+    }
+
+    private var statusPill: some View {
         HStack(spacing: 8) {
             ZStack {
                 if model.state == .listening || model.state == .speaking {
@@ -107,8 +119,6 @@ public struct CompanionBuddyView: View {
         .background(.ultraThinMaterial, in: Capsule())
         .overlay(Capsule().stroke(accentColor.opacity(0.5), lineWidth: 1))
         .shadow(radius: 8)
-        .position(x: model.position.x, y: model.position.y)
-        .animation(model.reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.82), value: model.position)
     }
 
     private var accentColor: Color {

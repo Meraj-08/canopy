@@ -13,7 +13,9 @@ public final class OverlayWindowController {
 
     public func show(on screen: NSScreen? = NSScreen.main) {
         let targetScreen = screen ?? NSScreen.screens.first
-        guard let frame = targetScreen?.frame else { return }
+        guard let targetScreen else { return }
+        let frame = targetScreen.frame
+        state.topInset = max(targetScreen.safeAreaInsets.top, frame.maxY - targetScreen.visibleFrame.maxY)
 
         if let panel {
             panel.setFrame(frame, display: true)
@@ -56,6 +58,7 @@ public final class OverlayWindowController {
 @MainActor
 private final class OverlayRenderState: ObservableObject {
     @Published var annotations: [ScreenAnnotation] = []
+    @Published var topInset: CGFloat = 0
     @Published var companion = CompanionModel()
 }
 
@@ -66,6 +69,7 @@ private struct OverlayRootView: View {
         ZStack(alignment: .topLeading) {
             AnnotationOverlayView(annotations: state.annotations)
             CompanionBuddyView(model: state.companion)
+                .padding(.top, state.topInset)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .ignoresSafeArea()
