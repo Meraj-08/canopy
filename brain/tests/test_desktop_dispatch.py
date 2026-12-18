@@ -118,7 +118,7 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_typing_is_literal_and_never_a_command_chain(self):
         text = "hello then open Calculator फिर नोट्स खोलो"
-        action = await self.request("type " + text)
+        action = await self.request(f'type "{text}"')
         self.assertEqual(action["args"]["text"], text)
         await self.verified(action)
         task = (await self.receive("task.updated")).data["task"]

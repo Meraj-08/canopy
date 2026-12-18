@@ -47,7 +47,7 @@ class SliderContract(unittest.IsolatedAsyncioTestCase):
     def test_goal_requires_named_range_readback(self):
         for goal, evidence, expected in [(GOAL, PROOF, True), (GOAL + " and open Safari", PROOF, False), (GOAL, "AX slider Icon Size at 50% of range", False),
                                          (GOAL, "AX readback matched", False), ("Set zoom to 50%", PROOF, False)]:
-            row = receipt(parse_command("drag #7 50"), APP, APP, evidence, goal)
+            row = receipt(parse_command("drag #7 50"), APP, APP, evidence, goal, controls={7: ZOOM})
             self.assertEqual(_evidence_covers_goal(goal, [row], APP), expected, (goal, evidence))
 
     async def test_no_reinterpretation(self):

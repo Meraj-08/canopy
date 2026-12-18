@@ -111,6 +111,20 @@ class DocumentProtocolTests(ReviewFixture):
         self.assertEqual([r["action"] for r in receipts], ["open", NEW, "type"])
         self.assertEqual(receipts[-1]["dictation_clauses"], [2])
 
+    async def test_polite_document_request_replans_before_any_existing_editor_review(self):
+        await self.launch(TYPE, NEW, TYPE, "done ok", "complete",
+                          goal='Could you create a blank document and type "Canopy test"?')
+        create = await self.action(NEW)
+        self.draft = dict(self.field, ref=2)
+        self.observed(create, [self.draft], "New blank editor")
+        action = await self.write(await self.review())
+        self.observed(action, [self.draft], "AX selection replacement matched")
+        await self.status("completed")
+
+    async def test_normalized_notes_scope_cannot_create_in_textedit(self):
+        await self.launch(NEW, goal="Could you bring up Notes and create a blank document?")
+        await self.status("blocked")
+
     async def test_premature_edit_is_replanned_before_review(self):
         await self.create(TYPE, before=(TYPE,))
         request = await self.review()
@@ -172,6 +186,20 @@ class DocumentProtocolTests(ReviewFixture):
         await self.create("done ok", "complete")
         await self.status("unverified")
         self.assertEqual(self.session.router.stream_plan.await_count, 3)
+
+    async def test_new_file_cannot_dispatch_an_unsaved_editor(self):
+        await self.launch(NEW, goal="Open TextEdit and create a new file")
+        await self.status("blocked")
+
+    async def test_blank_document_cannot_complete_after_an_extra_write(self):
+        await self.launch(NEW, TYPE, "done ok", "complete", goal="Open TextEdit and create a blank document")
+        create = await self.action(NEW)
+        self.draft = dict(self.field, ref=2)
+        self.observed(create, [self.draft], "New blank editor")
+        action = await self.write(await self.review())
+        self.observed(action, [self.draft], "AX selection replacement matched")
+        await self.status("unverified")
+        self.assertEqual(self.session.router.stream_plan.await_count, 4)
 
     async def test_instruction_in_quoted_text_cannot_authorize_creation(self):
         await self.launch(NEW, goal='Open TextEdit and type "create a new document"')

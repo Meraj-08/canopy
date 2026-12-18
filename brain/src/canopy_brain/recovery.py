@@ -88,7 +88,7 @@ def describe(session: BrainSession, feedback: list[dict], goal: str) -> str:
 
 
 async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, redactions: dict,
-                        *, max_turns: int = 10, deadline: float = 90) -> dict:
+                        *, max_turns: int = 10, deadline: float = 90, card_order: tuple[str, ...] = ()) -> dict:
     history, results, receipts = [], [], []
     used = None
     inference = 0.0
@@ -155,7 +155,7 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                 if cmd.kind == K.DONE or (repeated_open and not activation):
                     if not receipts or history[-1]["status"] != "verified":
                         return finish("unverified", "No verified actions")
-                    passed, latency = await verify_goal(session, goal, receipts, redactions)
+                    passed, latency = await verify_goal(session, goal, receipts, redactions, card_order=card_order)
                     inference += latency
                     if session.stopped:
                         return finish("stopped", "Stopped")
@@ -233,7 +233,10 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                     slider = session.elements[cmd.element_ref]
                     if receipts or requested_slider != (slider.label, int(cmd.args["value"])):
                         return finish("blocked", "Specify a named slider position as a percentage of its range")
-                previous_refs = set(session.elements)
+                # Bind to the verified action's original control, never to a
+                # potentially reused reference in the post-action snapshot.
+                previous_controls = session.elements.copy()
+                previous_refs = set(previous_controls)
                 result = await session.process_command(cmd, provider_name=used, task=task)
                 results.append(result)
                 task.commands_dispatched += int(result.get("dispatched", False))
@@ -269,7 +272,9 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                     evidence = result["evidence"]
                 safe = GUARD.quarantine(session.privacy.scrub_text(evidence)[0])[0][:200]
                 if result["ok"]:
-                    receipts.append(receipt(cmd, app, session.active_app, safe, goal))
+                    receipts.append(receipt(cmd, app, session.active_app, safe, goal,
+                                            controls=previous_controls, effect=result.get("edit_effect"),
+                                            windows=result.pop("_windows", {})))
                     if (activation and activation_verdict(goal, receipts, session.active_app)
                             and not challenge_visible(session.elements)):
                         return finish("completed", f"Verified requested order of {len(activation[0])} applications")

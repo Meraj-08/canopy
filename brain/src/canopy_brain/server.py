@@ -9,6 +9,7 @@ Orchestrates the full agent loop:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import re
 import time
@@ -22,7 +23,7 @@ from .audio.stream import VoiceInput
 from .dispatch import DesktopDispatch
 from .commands import Command, CommandKind, CommandStreamGuard, CommandParseError, parse_command
 from .decider import DecisionEngine, DecisionKind
-from .goal_check import APP_NAMES, normalize_app, slider_request
+from .goal_check import APP_NAMES, instant_placements_verified, normalize_app, slider_request
 from .instant import match_instant_command
 from .live import LiveConfig, LiveSession
 from .protocol import (
@@ -325,11 +326,17 @@ class BrainSession:
             task.status = "blocked"
             task.summary = "Plan is empty or exceeds the 24 action limit"
             return results
+        compound_layout = (provider == "instant:local" and any(c.kind == CommandKind.OPEN for c in commands)
+                           and any(c.kind == CommandKind.MOVE_WINDOW for c in commands))
+        steps = []
         for index, cmd in enumerate(commands):
             revision = self.observation_id
             before = self.active_app
             result = await self.process_command(cmd, provider_name=provider, task=task,
                                                 literal_input=provider == "instant:local")
+            windows = result.pop("_windows", {})
+            if compound_layout and cmd.kind in (CommandKind.OPEN, CommandKind.MOVE_WINDOW):
+                steps.append((self.active_app, cmd.args.get("position", ""), windows))
             results.append(result)
             task.commands_dispatched += int(result.get("dispatched", False))
             task.commands_verified += int(result["status"] == "verified")
@@ -348,7 +355,10 @@ class BrainSession:
                     task.status = "stale"
                     task.summary = "Cannot continue without a fresh observation of the expected application"
                     return results
-        if task.commands_verified:
+        if task.commands_verified and compound_layout and not instant_placements_verified(steps):
+            task.status = "unverified"
+            task.summary = "Could not verify final placement of the requested windows"
+        elif task.commands_verified:
             task.status = "completed"
             task.summary = summary or f"Verified {task.commands_verified} desktop action(s)"
         elif self.mode in (ExecutionMode.DRY_RUN, ExecutionMode.GUIDE):
@@ -359,7 +369,7 @@ class BrainSession:
             task.summary = "No desktop action executed"
         return results
 
-    async def run_task(self, text: str, *, routine_param: str = "") -> dict[str, Any]:
+    async def run_task(self, text: str, *, routine_param: str = "", card_order: tuple[str, ...] = ()) -> dict[str, Any]:
         """Run an end-to-end user request through instant -> routine -> multi-model planner."""
         self.stream_guard.begin_turn()
         task_id = f"task_{uuid.uuid4().hex[:8]}"
@@ -373,7 +383,11 @@ class BrainSession:
         # 2. Try 0ms multilingual instant fast-path
         instant = match_instant_command(scrubbed_text, last_app=self.last_app)
         if instant is not None:
-            results = await self._execute_plan(task, instant.commands, "instant:local", instant.spoken_reply)
+            if not instant.commands:
+                task.status, task.summary = "handoff", instant.spoken_reply
+                results = []
+            else:
+                results = await self._execute_plan(task, instant.commands, "instant:local", instant.spoken_reply)
             return {
                 "task": task.to_dict(),
                 "route": "instant",
@@ -417,7 +431,7 @@ class BrainSession:
                 task.status = "unavailable"
                 task.summary = "No authenticated desktop"
                 return {"task": task.to_dict(), "results": [], "route": "planner"}
-            return await run_live_plan(self, task, scrubbed_text, redactions)
+            return await run_live_plan(self, task, scrubbed_text, redactions, card_order=card_order)
 
         # 4. General multi-model streaming planner with PrivacyShield audit
         full_prompt = describe(self, [], scrubbed_text)
@@ -548,7 +562,7 @@ class CanopyBrainServer:
             sid = session.session_id if session else None
             await websocket.send(Envelope(kind, data, session=sid).to_json())
 
-        async def run(text: str | None) -> None:
+        async def run(text: str | None, card_order: tuple[str, ...] = ()) -> None:
             if task_events:
                 await emit("task.started", {"mode": session.mode.value, "target_app": session.active_app})
             try:
@@ -561,7 +575,7 @@ class CanopyBrainServer:
                                else result.get("reason") or "Window undo unavailable")
                     outcome = {"task": {"status": result["status"], "summary": summary}}
                 else:
-                    outcome = await session.run_task(text)
+                    outcome = await session.run_task(text, card_order=card_order)
             except Exception:
                 # Avoid leaking provider error bodies, credentials or raw desktop text.
                 if not task_events:
@@ -593,14 +607,14 @@ class CanopyBrainServer:
             elif voice and not session.stopped:
                 await run(text)
 
-        async def start(text: str, *, speech: bool = False) -> None:
+        async def start(text: str, *, speech: bool = False, card_order: tuple[str, ...] = ()) -> None:
             nonlocal worker
             if worker and not worker.done():
                 await emit("error", {"code": "busy", "message": "A task is already running"})
             elif session.stopped or not text.strip():
                 await emit("error", {"code": "inactive", "message": "Empty command or stopped session"})
             else:
-                worker = asyncio.create_task(run_speech(text) if speech and refresh_voice else run(text))
+                worker = asyncio.create_task(run_speech(text) if speech and refresh_voice else run(text, card_order))
 
         async def cancel() -> None:
             if worker:
@@ -740,7 +754,18 @@ class CanopyBrainServer:
                 elif env.type == "memory.set":
                     session.memory_text = str(env.data.get("text", ""))[:2000]
                 elif env.type == "input.text.append":
-                    await start(str(env.data.get("text", "")))
+                    # Bind only producer-supplied identities on the authenticated
+                    # request to the current original JPEG. Never cache the image.
+                    order = env.data.get("card_order")
+                    frame = session.latest_frame_jpeg
+                    if not (task_events and self.owner_token and frame
+                            and session.frame_observation == session.observation_id
+                            and isinstance(order, list) and 2 <= len(order) <= 4
+                            and all(isinstance(app, str) and app in APP_NAMES for app in order)
+                            and len(set(order)) == len(order)
+                            and env.data.get("card_sha256") == hashlib.sha256(frame).hexdigest()):
+                        order = ()
+                    await start(str(env.data.get("text", "")), card_order=tuple(order))
                 elif env.type == "live.start":
                     if not self.owner_token or session.stopped or voice:
                         await emit("error", {"code": "inactive", "message": "Requires an idle authenticated session"})
