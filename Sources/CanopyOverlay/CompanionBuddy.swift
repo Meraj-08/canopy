@@ -43,7 +43,13 @@ public enum CompanionState: String, CaseIterable, Codable, Sendable {
 
 public struct CompanionModel: Sendable, Equatable {
     public var state: CompanionState = .idle
-    public var position: CGPoint = CGPoint(x: 120, y: 120)
+    /// Optional guidance metadata. The companion itself always stays top-center.
+    public var guidanceTarget: CGPoint?
+    @available(*, deprecated, message: "Use guidanceTarget for metadata. Overlay placement is fixed.")
+    public var position: CGPoint {
+        get { guidanceTarget ?? CGPoint(x: 120, y: 120) }
+        set { guidanceTarget = newValue }
+    }
     public var statusText: String = "Canopy ready"
     public var audioLevel: Double = 0.0 // 0.0 ... 1.0
     public var reduceMotion: Bool = false
@@ -53,7 +59,7 @@ public struct CompanionModel: Sendable, Equatable {
     public mutating func transition(to newState: CompanionState, text: String? = nil, target: CGPoint? = nil) {
         self.state = newState
         if let text { self.statusText = text }
-        if let target { self.position = target }
+        if let target { guidanceTarget = target }
         if newState != .listening && newState != .speaking {
             self.audioLevel = 0.0
         }
