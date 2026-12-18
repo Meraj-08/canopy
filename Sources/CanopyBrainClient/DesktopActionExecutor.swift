@@ -28,7 +28,6 @@ public final class DesktopActionExecutor {
     private var app: NSRunningApplication?
     private var window: AXUIElement?
     private var focused: AXUIElement?
-    private var selection: (window: AXUIElement, field: AXUIElement, change: AXPresentationPolicy.Selection)?
     private var createdDocument: (window: AXUIElement, field: AXUIElement)?
     private var handles: [Int: AXUIElement] = [:]
     private var states: [Int: Int] = [:]
@@ -48,12 +47,6 @@ public final class DesktopActionExecutor {
     }
 
     public func observe(bundleID: String? = nil) -> DesktopObservation? {
-        defer {
-            if let prior = selection, prior.window != window || prior.field != focused ||
-                prior.field.selectedRange != prior.change.range {
-                selection = nil
-            }
-        }
         let previousHandles = handles
         let previousSnapshots = snapshots
         handles.removeAll()
@@ -196,8 +189,6 @@ public final class DesktopActionExecutor {
     }
 
     public func execute(_ action: DesktopAction, sessionID: String, mode: BrainExecutionMode) async -> DesktopResult {
-        let previousSelection = selection
-        selection = nil
         let lease = editLease
         clearReview()
         guard !Task.isCancelled, mode == .drive || mode == .background else {
@@ -268,11 +259,17 @@ public final class DesktopActionExecutor {
             guard action.element == nil, let keys = action.args.keys, let field = focused else {
                 return .failure("A selection shortcut requires a focused editor")
             }
-            let sameEditor = previousSelection?.window == window && previousSelection?.field == field
-            return await controls.shortcut(keys, field: field, root: root,
-                                           previous: sameEditor ? previousSelection?.change : nil) { change in
-                selection = (window, field, change)
-            }
+            return await executeSelection(keys, read: {
+                guard controls.stillCurrent(), field.editable, field.element(kAXWindowAttribute) == window,
+                      let value = field.read(kAXValueAttribute) as? String, let range = field.selectedRange,
+                      root.element(kAXFocusedUIElementAttribute) == field
+                else { return nil }
+                return (value, range)
+            }, write: { selection in
+                var range = CFRange(location: selection.location, length: selection.length)
+                guard let encoded = AXValueCreate(.cfRange, &range), !Task.isCancelled else { return false }
+                return field.set(kAXSelectedTextRangeAttribute, encoded)
+            })
         case "menu":
             guard action.element == nil, let section = action.args.target, let item = action.args.value else {
                 return .failure("A named View menu item is required")
@@ -386,6 +383,37 @@ public final class DesktopActionExecutor {
         default:
             return .failure("Unsupported desktop action: \(action.kind)")
         }
+    }
+
+    /// One observation, one guarded write and read-only verification. No editor
+    /// value, anchor or preferred column is carried to the next action.
+    func executeSelection(_ keys: String, read: () -> (value: String, range: NSRange)?,
+                          write: (NSRange) -> Bool) async -> DesktopResult {
+        guard !Task.isCancelled, let initial = read() else { return .failure("Editor unavailable or cancelled") }
+        let target: NSRange
+        switch AXPresentationPolicy.selectionDecision(keys: keys, value: initial.value, current: initial.range) {
+        case .unknownDirection:
+            return .failure("Selection direction is unknown. Start from a caret and use one Shift command.")
+        case .unsupported:
+            return .failure("No supported editor selection change")
+        case .change(let range):
+            target = range
+        }
+
+        guard !Task.isCancelled, let fresh = read(), fresh.range == initial.range,
+              fresh.value.utf16.elementsEqual(initial.value.utf16), !Task.isCancelled, write(target)
+        else { return .failure("Selection changed, cancelled or rejected") }
+
+        for _ in 0..<12 {
+            guard !Task.isCancelled, let after = read(),
+                  after.value.utf16.elementsEqual(initial.value.utf16), !Task.isCancelled else { break }
+            if after.range == target {
+                return .success("AX selection range matched without changing text")
+            }
+            guard after.range == initial.range else { break }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        return .failure("Selection write unverified. Check the editor before continuing.")
     }
 
     static func inserting(_ text: String, into value: String, selection: NSRange) -> String? {

@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 
 /// Only actions with a predictable, directly readable change qualify. In
@@ -216,46 +215,33 @@ enum AXPresentationPolicy {
         return cursor
     }
 
-    // AXSelectedTextRange has no direction. Keep an anchor only for an extension
-    // we made and verified, without retaining the editor contents.
-    struct Selection {
-        let range: NSRange
-        enum Anchor { case lower, upper }
-        let anchor: Anchor?
-        let digest: SHA256.Digest?
-
-        func matches(_ current: NSRange, value: String) -> Bool {
-            range == current && anchor != nil && digest == SHA256.hash(data: Data(value.utf8))
-        }
+    enum SelectionDecision {
+        case change(NSRange)
+        case unknownDirection
+        case unsupported
     }
 
     static func selection(keys: String, value: String, current: NSRange) -> NSRange? {
-        selectionChange(keys: keys, value: value, current: current, previous: nil)?.range
+        guard case .change(let range) = selectionDecision(keys: keys, value: value, current: current)
+        else { return nil }
+        return range
     }
 
     /// Resolve all repetitions against one immutable input. A request past the
     /// boundary fails as a whole. The client makes at most one AX range write.
-    static func selectionChange(keys: String, value: String, current: NSRange,
-                                previous: Selection?) -> Selection? {
-        guard keys.utf8.count <= 48, let valid = editorRange(current, in: value) else { return nil }
+    static func selectionDecision(keys: String, value: String, current: NSRange) -> SelectionDecision {
+        guard keys.utf8.count <= 48, let valid = editorRange(current, in: value) else { return .unsupported }
         let keys = keys.lowercased()
         if keys == "cmd+a" || keys == "command+a" {
             let all = NSRange(value.startIndex..<value.endIndex, in: value)
-            return current == all ? nil : Selection(range: all, anchor: nil, digest: nil)
+            return current == all ? .unsupported : .change(all)
         }
-        guard let navigation = Navigation(keys) else { return nil }
+        guard let navigation = Navigation(keys) else { return .unsupported }
+        // AX exposes neither the active edge nor a selection generation. Even
+        // identical text and range cannot prove continuity across dispatches.
+        if navigation.extend && !valid.isEmpty { return .unknownDirection }
         let backward = navigation.arrow.backward
-        let origin: String.Index
-        let anchor: String.Index
-        if navigation.extend && !valid.isEmpty {
-            guard let previous, previous.matches(current, value: value),
-                  let edge = previous.anchor else { return nil }
-            anchor = edge == .lower ? valid.lowerBound : valid.upperBound
-            origin = edge == .lower ? valid.upperBound : valid.lowerBound
-        } else {
-            origin = backward ? valid.lowerBound : valid.upperBound
-            anchor = origin
-        }
+        let origin = backward ? valid.lowerBound : valid.upperBound
         let destination: String.Index?
         if navigation.arrow.vertical {
             destination = vertical(in: value, from: origin, navigation: navigation)
@@ -272,12 +258,11 @@ enum AXPresentationPolicy {
                                           limitedBy: backward ? value.startIndex : value.endIndex)
             }
         }
-        guard let destination, destination.samePosition(in: value) != nil else { return nil }
-        let fixed = navigation.extend ? anchor : destination
-        let result = NSRange(min(fixed, destination)..<max(fixed, destination), in: value)
-        guard result != current else { return nil }
-        guard result.length > 0 else { return Selection(range: result, anchor: nil, digest: nil) }
-        return Selection(range: result, anchor: anchor < destination ? .lower : .upper,
-                         digest: SHA256.hash(data: Data(value.utf8)))
+        guard let destination, destination.samePosition(in: value) != nil else { return .unsupported }
+        let start = navigation.extend && !backward ? valid.lowerBound : destination
+        let end = navigation.extend && backward ? valid.upperBound : destination
+        guard start <= end else { return .unsupported }
+        let result = NSRange(start..<end, in: value)
+        return result != current ? .change(result) : .unsupported
     }
 }
