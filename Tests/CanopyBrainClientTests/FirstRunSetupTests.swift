@@ -1,0 +1,412 @@
+import Foundation
+import os
+import Testing
+@testable import CanopyBrainClient
+
+@Suite("First-run setup (Section 5)")
+struct FirstRunSetupTests {
+    private static func makeIsolatedDefaults() -> (UserDefaults, String) {
+        let suiteName = "canopy.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        return (defaults, suiteName)
+    }
+
+    private static let fixedNow = Date(timeIntervalSince1970: 1_766_100_000)
+
+    @MainActor
+    private static func makeModel(
+        permissions: PermissionSnapshot = PermissionSnapshot(
+            screenRecording: false,
+            accessibility: false,
+            microphone: false,
+            inputMonitoring: false,
+            camera: false
+        ),
+        desktopFindings: [NonmutatingDesktopProbeFinding] = [
+            NonmutatingDesktopProbeFinding(targetName: "Open TextEdit · left", message: "Moves or resizes the focused window.", blocked: false)
+        ],
+        helperOK: Bool = true,
+        brokerOK: Bool = true,
+        secretStore: InMemorySecretStore = InMemorySecretStore(),
+        defaults: UserDefaults? = nil
+    ) -> FirstRunSetupModel {
+        let targetDefaults = defaults ?? makeIsolatedDefaults().0
+        let deps = FirstRunDependencies(
+            permissionProvider: { permissions },
+            desktopPreflightProvider: { desktopFindings },
+            helperCheckProvider: {
+                helperOK
+                    ? (true, "Helper verified", nil)
+                    : (false, "Helper signature mismatch", "Re-sign helper and click Recheck All.")
+            },
+            brokerCheckProvider: {
+                brokerOK
+                    ? (true, "Broker healthy", nil)
+                    : (false, "Broker lock unavailable", "Fix Writer directory permissions.")
+            },
+            routeProbeProvider: { _ in nil },
+            now: { fixedNow }
+        )
+        return FirstRunSetupModel(
+            defaults: targetDefaults,
+            secretStore: secretStore,
+            dependencies: deps
+        )
+    }
+
+    // MARK: - Step 1: Typed Input Default, Independent Opt-Ins, AX vs Drive, Local Dry Run
+
+    @Test @MainActor func step1DefaultsToTypedInputNoMediaAndNoRemoteSharing() {
+        let (defaults, suite) = Self.makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let model = Self.makeModel(defaults: defaults)
+        #expect(model.step == .inputAndConsent)
+        #expect(model.inputPreferences.typedInputEnabled == true)
+        #expect(model.inputPreferences.microphoneOptIn == false)
+        #expect(model.inputPreferences.screenImagesOptIn == false)
+        #expect(model.inputPreferences.cameraOptIn == false)
+        #expect(model.inputPreferences.axReadOptIn == false)
+        #expect(model.inputPreferences.inputAuthorityOptIn == false)
+        #expect(model.inputPreferences.hasAnyMediaOptIn == false)
+        #expect(model.noRemoteSharing == true)
+    }
+
+    @Test @MainActor func step1IndependentOptInsAndDeniedCapabilityLeavesUnrelatedModesUsable() {
+        let (defaults, suite) = Self.makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        // Microphone denied, while AX, Screen Recording, and Camera are granted.
+        let perms = PermissionSnapshot(
+            screenRecording: true,
+            accessibility: true,
+            microphone: false,
+            inputMonitoring: false,
+            camera: true
+        )
+        let model = Self.makeModel(permissions: perms, defaults: defaults)
+
+        model.inputPreferences.microphoneOptIn = true
+        #expect(model.inputPreferences.screenImagesOptIn == false)
+        #expect(model.inputPreferences.cameraOptIn == false)
+
+        model.inputPreferences.screenImagesOptIn = true
+        model.inputPreferences.cameraOptIn = true
+        model.inputPreferences.axReadOptIn = true
+
+        let usability = model.modeUsability
+        #expect(usability.dryRunUsable == true)
+        #expect(usability.typedInputUsable == true)
+        #expect(usability.axReadUsable == true)
+        #expect(usability.guideUsable == true)
+        #expect(usability.voiceUsable == false)
+        #expect(usability.screenImagesUsable == true)
+        #expect(usability.cameraUsable == true)
+        #expect(usability.driveAuthorityUsable == false)
+        #expect(usability.deniedCapabilities.contains("Microphone"))
+
+        // AX read access alone must NOT grant Drive input authority.
+        let mediaAuth = perms.mediaAuthorization
+        #expect(mediaAuth.axOnlyAuthorized == true)
+        #expect(mediaAuth.microphoneAuthorized == false)
+        #expect(mediaAuth.cameraAuthorized == true)
+    }
+
+    @Test @MainActor func step1DryRunWorksWithoutPermissionsAndNeverGrantsLiveAuthority() {
+        let (defaults, suite) = Self.makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let allDenied = PermissionSnapshot(
+            screenRecording: false,
+            accessibility: false,
+            microphone: false,
+            inputMonitoring: false,
+            camera: false
+        )
+        let model = Self.makeModel(permissions: allDenied, defaults: defaults)
+        #expect(model.modeUsability.dryRunUsable == true)
+
+        let result = model.runLocalDryRun()
+        #expect(result.isSimulation == true)
+        #expect(result.isLiveConnection == false)
+        #expect(result.grantedLiveAuthority == false)
+        #expect(result.connectionBadgeText.localizedCaseInsensitiveContains("simulation"))
+        #expect(result.connectionBadgeText.localizedCaseInsensitiveContains("not a live connection"))
+
+        let dryRunAuthority = LiveExecutionAuthority(mode: .dryRun)
+        #expect(dryRunAuthority.admit(detector: nil) == true)
+        #expect(dryRunAuthority.commitWrite() == false)
+    }
+
+    // MARK: - Step 2: Per-Role Routes, All 6 Readiness Badges, & Handshake Confirmation
+
+    @Test @MainActor func step2CoversAllSixReadinessBadgesAndUnknownVersionDefault() throws {
+        let (defaults, suite) = Self.makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let secrets = InMemorySecretStore()
+        let perms = PermissionSnapshot(
+            screenRecording: true,
+            accessibility: true,
+            microphone: true,
+            inputMonitoring: false,
+            camera: false
+        )
+        let model = Self.makeModel(permissions: perms, secretStore: secrets, defaults: defaults)
+
+        // 1. unconfigured (default vision route)
+        let defaultVision = try #require(model.roleRoutes[.vision])
+        #expect(defaultVision.readiness.status == .unconfigured)
+        #expect(defaultVision.readiness.disclosedVersion == "unknown")
+
+        // 2. degraded (default fake:demo planning route)
+        let defaultPlanning = try #require(model.roleRoutes[.planning])
+        #expect(defaultPlanning.readiness.status == .degraded)
+        #expect(defaultPlanning.endpoint == "in-process://canopy-dry-run")
+        #expect(defaultPlanning.ownership == .builtInOffline)
+
+        // 3. blocked (selecting remote Gemini while noRemoteSharing == true)
+        model.selectRoute(RouteCatalog.geminiFlash(for: .planning), for: .planning)
+        let blockedByPolicy = try #require(model.roleRoutes[.planning])
+        #expect(blockedByPolicy.readiness.status == .blocked)
+        #expect(blockedByPolicy.readiness.reason.contains("no-remote-sharing"))
+        #expect(blockedByPolicy.effectiveFallbacks(noRemoteSharing: true).count == 1)
+        #expect(!blockedByPolicy.expectedData.isEmpty)
+
+        // Opt into remote sharing, still blocked because GEMINI_API_KEY is missing from Keychain.
+        model.noRemoteSharing = false
+        let blockedByKey = try #require(model.roleRoutes[.planning])
+        #expect(blockedByKey.readiness.status == .blocked)
+        #expect(blockedByKey.readiness.reason.contains("GEMINI_API_KEY"))
+
+        // 4. availableForText (local text-only model on a vision-enabled task)
+        model.noRemoteSharing = true
+        model.inputPreferences.screenImagesOptIn = true
+        model.selectRoute(RouteCatalog.ollamaLlamaText(for: .planning), for: .planning)
+        let textOnly = try #require(model.roleRoutes[.planning])
+        #expect(textOnly.readiness.status == .availableForText)
+        #expect(textOnly.readiness.disclosedVersion == "unknown")
+
+        // 5. availableForVision (VLM configured before live endpoint probe)
+        model.selectRoute(RouteCatalog.ollamaQwenVL(for: .vision), for: .vision)
+        let unprobedVision = try #require(model.roleRoutes[.vision])
+        #expect(unprobedVision.readiness.status == .availableForVision)
+
+        // 6. qualifiedForThisTask (VLM verified with probe, disclosed version, & screen opt-in)
+        let probe = RouteProbeResult(
+            isReachable: true,
+            disclosedVersion: "ollama-0.6.2",
+            supportsText: true,
+            supportsVision: true,
+            checkedAt: Self.fixedNow
+        )
+        model.applyProbeResult(probe, for: .vision)
+        let qualifiedVision = try #require(model.roleRoutes[.vision])
+        #expect(qualifiedVision.readiness.status == .qualifiedForThisTask)
+        #expect(qualifiedVision.readiness.disclosedVersion == "ollama-0.6.2")
+        #expect(qualifiedVision.readiness.checkedAt == Self.fixedNow)
+    }
+
+    @Test @MainActor func step2RouteChangesRequireNewHandshakeAndConfirmMatchingEcho() {
+        let (defaults, suite) = Self.makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let model = Self.makeModel(defaults: defaults)
+        model.applyPreset(.localOllama)
+        #expect(!model.handshakeState.isVerified)
+
+        let digest = model.currentRouteDigest()
+        let validEcho: [String: Any] = [
+            "max_spend_usd": model.maxSpendUSD,
+            "local_only": model.noRemoteSharing,
+            "integration_mode": model.integrationMode.rawValue,
+            "route_digest": digest,
+            "providers": ["ollama:qwen2.5-vl"],
+        ]
+        let confirmed = model.confirmRunningBrainHandshake(echoData: validEcho, sessionID: "sess_local_1")
+        #expect(confirmed.isVerified)
+        #expect(defaults.string(forKey: "canopy.savedRouteDigest") == digest)
+
+        // Changing maxSpendUSD invalidates saved digest and demands a new handshake.
+        model.maxSpendUSD = 5.0
+        #expect(!model.handshakeState.isVerified)
+        #expect(defaults.string(forKey: "canopy.savedRouteDigest") == nil)
+
+        // Stale digest echo is rejected.
+        let staleResult = model.confirmRunningBrainHandshake(echoData: validEcho, sessionID: "sess_local_2")
+        #expect(!staleResult.isVerified)
+    }
+
+    // MARK: - Step 3: Nonmutating Preflight Capability Checks & Recheck
+
+    @Test @MainActor func step3NonmutatingPreflightChecksReportFixesAndSupportRecheck() {
+        let (defaults, suite) = Self.makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let state = OSAllocatedUnfairLock(initialState: (axGranted: false, helperValid: false))
+        let deps = FirstRunDependencies(
+            permissionProvider: {
+                let ax = state.withLock { $0.axGranted }
+                return PermissionSnapshot(
+                    screenRecording: false,
+                    accessibility: ax,
+                    microphone: false,
+                    inputMonitoring: false,
+                    camera: false
+                )
+            },
+            desktopPreflightProvider: {
+                let ax = state.withLock { $0.axGranted }
+                return [
+                    NonmutatingDesktopProbeFinding(
+                        targetName: "Read TextEdit",
+                        message: ax ? "Reads a visible excerpt locally." : "Enable Accessibility for Canopy in System Settings before running.",
+                        blocked: !ax
+                    )
+                ]
+            },
+            helperCheckProvider: {
+                let valid = state.withLock { $0.helperValid }
+                return valid
+                    ? (true, "Helper signature valid", nil)
+                    : (false, "Helper signature changed", "Recheck after re-signing.")
+            },
+            brokerCheckProvider: {
+                (true, "Broker ownership verified", nil)
+            },
+            now: { Self.fixedNow }
+        )
+
+        let model = FirstRunSetupModel(defaults: defaults, secretStore: InMemorySecretStore(), dependencies: deps)
+        model.inputPreferences.axReadOptIn = true
+
+        let initialReport = model.runPreflightChecks()
+        #expect(initialReport.isMutating == false)
+        #expect(initialReport.requiredReviewedStepList == false)
+        #expect(initialReport.hasBlockers == true)
+        #expect(initialReport.items.contains { $0.category == .signedHelper && $0.status == .blocked && $0.actionableFix != nil })
+        #expect(initialReport.items.contains { $0.category == .appAvailability && $0.status == .blocked })
+        #expect(Set(initialReport.items.map(\.category)) == Set(PreflightCheckCategory.allCases))
+
+        // Recheck after signature & Accessibility fixes.
+        state.withLock {
+            $0.axGranted = true
+            $0.helperValid = true
+        }
+        let recheckReport = model.runPreflightChecks()
+        #expect(recheckReport.hasBlockers == false)
+        #expect(recheckReport.items.contains { $0.category == .signedHelper && $0.status == .passed })
+        #expect(recheckReport.items.contains { $0.category == .appAvailability && $0.status == .passed })
+    }
+
+    // MARK: - Step 4: Guided Disposable-Target Practice & Truthful Simulation Labeling
+
+    @Test @MainActor func step4PracticeFlowCoversGuideDriveStopVerifyUndoAndNeverLabelsSimulationAsLive() throws {
+        let (defaults, suite) = Self.makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let model = Self.makeModel(defaults: defaults)
+        #expect(model.practiceState.canTrySupportedUndo == false)
+
+        // 1. Practice Guide without modifying target or granting Drive.
+        model.practiceGuideOnDisposableTarget()
+        #expect(model.practiceState.practicedGuide == true)
+        #expect(model.practiceState.driveGrantedSeparately == false)
+        #expect(model.practiceState.currentContent == model.practiceState.initialContent)
+
+        // 2. Grant Drive separately (still simulation because no live authenticated brain).
+        model.grantDriveSeparatelyForPractice()
+        #expect(model.practiceState.driveGrantedSeparately == true)
+        #expect(model.practiceState.liveAuthorityActive == false)
+        #expect(model.practiceState.connectionKind == .simulationDryRun)
+        #expect(model.practiceState.connectionKind.isLiveConnection == false)
+
+        // 3. Apply disposable change, trigger Stop/interrupt, verify change, try supported Undo.
+        model.beginAndApplyDisposableChange()
+        #expect(model.practiceState.appliedChange == true)
+        #expect(model.practiceState.currentContent == model.practiceState.proposedContent)
+        #expect(model.practiceState.canTrySupportedUndo == true)
+
+        model.triggerStopInterruptDuringPractice()
+        #expect(model.practiceState.triggeredStopInterrupt == true)
+        #expect(model.practiceState.liveAuthorityActive == false)
+
+        #expect(model.verifyDisposableChange() == true)
+        #expect(model.practiceState.verifiedChange == true)
+
+        #expect(model.trySupportedUndoOnDisposableTarget() == true)
+        #expect(model.practiceState.triedSupportedUndo == true)
+        #expect(model.practiceState.currentContent == model.practiceState.initialContent)
+        #expect(model.practiceState.allMilestonesCompleted == true)
+
+        // 4. Written readiness summary never claims simulation is a live connection.
+        let summary = model.generateWrittenReadinessSummary()
+        #expect(summary.contains("Simulation (Dry Run) — not a live connection"))
+        #expect(!summary.contains("Authenticated Live Connection"))
+
+        // 5. Persist stores compatible preferences.
+        model.persist(to: defaults)
+        #expect(defaults.bool(forKey: "canopy.localOnly") == true)
+        #expect(defaults.string(forKey: "canopy.providerChain") == "fake:demo")
+        #expect(defaults.bool(forKey: "canopy.driveConsent") == true)
+
+        // Undo cannot run again when content is already restored.
+        #expect(model.practiceState.canTrySupportedUndo == false)
+        #expect(model.trySupportedUndoOnDisposableTarget() == false)
+    }
+
+    @Test @MainActor func step1DeniedCameraLeavesVoiceScreenAndAXUsable() {
+        let (defaults, suite) = Self.makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let perms = PermissionSnapshot(
+            screenRecording: true,
+            accessibility: true,
+            microphone: true,
+            inputMonitoring: false,
+            camera: false
+        )
+        let model = Self.makeModel(permissions: perms, defaults: defaults)
+        model.inputPreferences.microphoneOptIn = true
+        model.inputPreferences.screenImagesOptIn = true
+        model.inputPreferences.cameraOptIn = true
+
+        let usability = model.modeUsability
+        #expect(usability.cameraUsable == false)
+        #expect(usability.voiceUsable == true)
+        #expect(usability.screenImagesUsable == true)
+        #expect(usability.axReadUsable == true)
+        #expect(usability.dryRunUsable == true)
+        #expect(usability.deniedCapabilities == ["Camera"])
+    }
+
+    @Test @MainActor func step3RemoteTestPayloadRequiresExplicitCostConsent() throws {
+        let (defaults, suite) = Self.makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let secrets = InMemorySecretStore()
+        try secrets.setSecret("sk-or-v1-test", for: "OPENROUTER_API_KEY")
+
+        let model = Self.makeModel(secretStore: secrets, defaults: defaults)
+        model.noRemoteSharing = false
+        let openRouter = RouteCatalog.openRouterGPT41Mini(for: .planning)
+        #expect(openRouter.aggregatorRoutingNote != nil)
+        model.selectRoute(
+            openRouter,
+            for: .planning,
+            probe: RouteProbeResult(isReachable: true, disclosedVersion: "2026-12", supportsText: true, supportsVision: true, checkedAt: Self.fixedNow)
+        )
+
+        // Without network cost consent, remote test payload stays paused (warning).
+        let unconsented = model.runPreflightChecks()
+        let planningItem = try #require(unconsented.items.first { $0.id == "model-planning" })
+        #expect(planningItem.status == .warning)
+
+        // With explicit consent, remote model check passes.
+        model.consentedToTestPayloadNetworkCost = true
+        let consented = model.runPreflightChecks()
+        let planningConsented = try #require(consented.items.first { $0.id == "model-planning" })
+        #expect(planningConsented.status == .passed)
+    }
+}

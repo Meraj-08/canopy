@@ -7,6 +7,7 @@ public enum CanopyPermission: String, CaseIterable, Identifiable, Sendable {
     case screenRecording = "Screen Recording"
     case accessibility = "Accessibility"
     case microphone = "Microphone"
+    case camera = "Camera"
     case inputMonitoring = "Input Monitoring"
 
     public var id: String { rawValue }
@@ -14,20 +15,22 @@ public enum CanopyPermission: String, CaseIterable, Identifiable, Sendable {
     public var isRequiredForCore: Bool {
         switch self {
         case .screenRecording, .accessibility: true
-        case .microphone, .inputMonitoring: false
+        case .microphone, .camera, .inputMonitoring: false
         }
     }
 
     public var rationale: String {
         switch self {
         case .screenRecording:
-            "Captures only the approved window when visual observation is authorized. Password managers are excluded."
+            "Captures only the approved window when screen images are opted in. Password managers are excluded."
         case .accessibility:
-            "Reads UI controls and clicks/types inside apps in Background mode without moving your pointer."
+            "AX read access: reads UI controls and window structure. Separate from real mouse/keyboard Drive input authority."
         case .microphone:
-            "Push-to-talk (⌃Space) and Live voice sessions. Authorized independently of screen capture."
+            "Audio input only (push-to-talk or live voice). Opted in independently of screen images and camera."
+        case .camera:
+            "Optional camera input for participant-consented tasks. Opted in independently of microphone and screen images."
         case .inputMonitoring:
-            "Optional fallback for global Esc×2 kill-switch and human-input takeover detection."
+            "Input authority for Drive mode takeover and global Esc×2 kill-switch monitoring."
         }
     }
 
@@ -37,6 +40,7 @@ public enum CanopyPermission: String, CaseIterable, Identifiable, Sendable {
         case .screenRecording: anchor = "Privacy_ScreenCapture"
         case .accessibility: anchor = "Privacy_Accessibility"
         case .microphone: anchor = "Privacy_Microphone"
+        case .camera: anchor = "Privacy_Camera"
         case .inputMonitoring: anchor = "Privacy_ListenEvent"
         }
         return URL(string: "x-apple.systempreferences:com.apple.preference.security?\(anchor)")!
@@ -47,16 +51,19 @@ public struct MediaAuthorization: Codable, Sendable, Equatable {
     public var accessibility: Bool
     public var screenCapture: Bool
     public var microphone: Bool
+    public var camera: Bool
 
-    public init(accessibility: Bool, screenCapture: Bool = false, microphone: Bool = false) {
+    public init(accessibility: Bool, screenCapture: Bool = false, microphone: Bool = false, camera: Bool = false) {
         self.accessibility = accessibility
         self.screenCapture = screenCapture
         self.microphone = microphone
+        self.camera = camera
     }
 
     public var axOnlyAuthorized: Bool { accessibility }
     public var visualAuthorized: Bool { accessibility && screenCapture }
     public var microphoneAuthorized: Bool { microphone }
+    public var cameraAuthorized: Bool { camera }
 
     public func authorizes(mediaRequirement: MediaRequirement, requiresMicrophone: Bool = false) -> Bool {
         if requiresMicrophone && !microphone {
@@ -77,12 +84,20 @@ public struct PermissionSnapshot: Sendable, Equatable {
     public let screenRecording: Bool
     public let accessibility: Bool
     public let microphone: Bool
+    public let camera: Bool
     public let inputMonitoring: Bool
 
-    public init(screenRecording: Bool, accessibility: Bool, microphone: Bool, inputMonitoring: Bool) {
+    public init(
+        screenRecording: Bool,
+        accessibility: Bool,
+        microphone: Bool,
+        inputMonitoring: Bool,
+        camera: Bool = false
+    ) {
         self.screenRecording = screenRecording
         self.accessibility = accessibility
         self.microphone = microphone
+        self.camera = camera
         self.inputMonitoring = inputMonitoring
     }
 
@@ -91,6 +106,7 @@ public struct PermissionSnapshot: Sendable, Equatable {
         case .screenRecording: screenRecording
         case .accessibility: accessibility
         case .microphone: microphone
+        case .camera: camera
         case .inputMonitoring: inputMonitoring
         }
     }
@@ -113,7 +129,12 @@ public struct PermissionSnapshot: Sendable, Equatable {
     }
 
     public var mediaAuthorization: MediaAuthorization {
-        MediaAuthorization(accessibility: accessibility, screenCapture: screenRecording, microphone: microphone)
+        MediaAuthorization(
+            accessibility: accessibility,
+            screenCapture: screenRecording,
+            microphone: microphone,
+            camera: camera
+        )
     }
 
     public var missingRequired: [CanopyPermission] {
@@ -126,12 +147,14 @@ public enum PermissionManager {
         let screen = CGPreflightScreenCaptureAccess()
         let ax = AXIsProcessTrusted()
         let mic = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+        let cam = AVCaptureDevice.authorizationStatus(for: .video) == .authorized
         let listen = CGPreflightListenEventAccess()
         return PermissionSnapshot(
             screenRecording: screen,
             accessibility: ax,
             microphone: mic,
-            inputMonitoring: listen
+            inputMonitoring: listen,
+            camera: cam
         )
     }
 }
