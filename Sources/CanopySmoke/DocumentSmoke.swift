@@ -6,7 +6,7 @@ extension Workspace {
     func documentSmokeTest() async {
         let phrase = "Canopy test · नमस्ते · then open Safari"
         instructions = "Draft in TextEdit: " + phrase + "\nSave result as PDF\nInspect Preview"
-        runSteps()
+        runFixture()
         await task?.value
         print(outcome, desktopStatus)
         guard outcome == "Complete", previousApp == .preview, receipts.first?.verifiedGoals == 3,
@@ -20,7 +20,7 @@ extension Workspace {
         print("Reopened PDF and verified selectable text and Preview delivery.")
         if !AXIsProcessTrusted() {
             instructions = "Read Preview\nSave result to TextEdit"
-            runSteps()
+            runFixture()
             await task?.value
             guard outcome == "Incomplete", desktopStatus.contains("Accessibility"),
                   receipts.first?.actions == 0, receipts.first?.issue == .permission, localExcerpt == nil else { exit(1) }

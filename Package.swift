@@ -28,9 +28,17 @@ let package = Package(
         .executableTarget(
             name: "Canopy",
             dependencies: [
-                "CanopyEngine", "CanopyCore", "CanopyCursor", "CanopyAX",
-                "CanopyPoster", "CanopySpeech", "CanopyCamera", "CanopyDesktop",
-                "CanopyBrowser", "CanopyBrainClient", "CanopyOverlay"
+                "CanopyEngine", "CanopyCore", "CanopySpeech", "CanopyDesktop",
+                "CanopyBrainClient", "CanopyOverlay"
+            ]
+        ),
+        .testTarget(name: "CanopyTests", dependencies: ["Canopy", "CanopyDesktop"]),
+        .executableTarget(
+            name: "CanopySmoke",
+            dependencies: [
+                "CanopyEngine", "CanopyCore", "CanopyCursor",
+                "CanopyPoster", "CanopyCamera", "CanopyDesktop",
+                "CanopyBrowser", "CanopyBrainClient"
             ]
         ),
         .testTarget(name: "CanopyCoreTests", dependencies: ["CanopyCore"]),

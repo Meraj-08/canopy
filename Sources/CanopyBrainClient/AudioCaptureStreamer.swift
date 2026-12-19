@@ -38,13 +38,11 @@ public enum PCM16Resampler {
     }
 }
 
-/// Captures live microphone audio via `AVAudioEngine` (24kHz mono PCM16) and plays incoming voice chunks.
+/// Captures live microphone audio via `AVAudioEngine` (24kHz mono PCM16).
 @MainActor
 public final class AudioCaptureStreamer {
     private let engine = AVAudioEngine()
-    private let playerNode = AVAudioPlayerNode()
     private var isCapturing = false
-    private var playbackAttached = false
     private var seq: UInt32 = 0
 
     public init() {}
@@ -84,48 +82,10 @@ public final class AudioCaptureStreamer {
         }
     }
 
-    public func playVoiceOut(pcm16: Data) {
-        guard pcm16.count >= 2 else { return }
-        guard let format = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: PCM16Resampler.targetSampleRate,
-            channels: 1,
-            interleaved: false
-        ) else { return }
-
-        if !playbackAttached {
-            engine.attach(playerNode)
-            engine.connect(playerNode, to: engine.mainMixerNode, format: format)
-            playbackAttached = true
-        }
-        if !engine.isRunning {
-            try? engine.start()
-        }
-        if !playerNode.isPlaying {
-            playerNode.play()
-        }
-
-        let sampleCount = pcm16.count / 2
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(sampleCount)),
-              let dst = buffer.floatChannelData?[0] else { return }
-        buffer.frameLength = AVAudioFrameCount(sampleCount)
-
-        pcm16.withUnsafeBytes { raw in
-            let ints = raw.bindMemory(to: Int16.self)
-            for i in 0..<sampleCount {
-                dst[i] = Float(Int16(littleEndian: ints[i])) / 32768.0
-            }
-        }
-        playerNode.scheduleBuffer(buffer, completionHandler: nil)
-    }
-
     public func stop() {
         if isCapturing {
             engine.inputNode.removeTap(onBus: 0)
             isCapturing = false
-        }
-        if playbackAttached {
-            playerNode.stop()
         }
         if engine.isRunning {
             engine.stop()

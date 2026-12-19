@@ -1,4 +1,4 @@
-"""Use loopback fixtures and the built app. Never replace an existing server."""
+"""Use loopback fixtures and the smoke harness. Never replace an existing server."""
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -6,7 +6,7 @@ import json
 import subprocess
 import threading
 
-APP = Path(__file__).resolve().parents[1] / "dist/Canopy.app/Contents/MacOS/Canopy"
+APP = Path(__file__).resolve().parents[1] / ".build/release/CanopySmoke"
 EXPECTED = "कैलकुलेटर खोलो\nInspect it"
 CASES = {
     "truncated": (EXPECTED, "length"),

@@ -15,7 +15,7 @@ extension Workspace {
             instructions = try RoutineTemplate.expand(item.source, value: "नमस्ते then open Safari")
             guard plan == [.draft("नमस्ते then open Safari"), .inspect(.textEdit), .open(.calculator, nil)]
             else { exit(1) }
-            runSteps()
+            runFixture()
             await task?.value
             guard outcome == "Complete", previousApp == .calculator,
                   receipts.first?.verifiedGoals == 3, receipts.first?.actions == 3,

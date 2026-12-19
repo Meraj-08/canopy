@@ -68,12 +68,13 @@ public struct MenuBarPopoverView: View {
                 Text("Drive").tag(BrainExecutionMode.drive)
             }
             .pickerStyle(.segmented)
+            .disabled(isRunning || micEnabled || screenCaptureEnabled)
 
             HStack(spacing: 6) {
                 TextField("Ask in English, Hindi, or Hinglish…", text: $commandText)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit(onRun)
-                Button("Run", action: onRun)
+                Button(executionMode == .dryRun || executionMode == .guide ? "Preview" : "Run goal", action: onRun)
                     .buttonStyle(.borderedProminent)
                     .disabled(commandText.trimmingCharacters(in: .whitespaces).isEmpty || isRunning)
             }

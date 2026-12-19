@@ -7,23 +7,33 @@ public struct Routine: Identifiable, Codable, Equatable, Sendable {
     public let id: UUID
     public let name: String
     public let source: String
+
+    /// Keep the original spelling, separators and literal data. Never infer
+    /// missing context, substitute parameters or reconstruct text from summaries.
+    public var reviewGoal: String? {
+        guard source.utf8.count <= 8192,
+              !source.contains("{{"), !source.contains("}}"),
+              (try? WorkflowPlan.parse(source)) != nil else { return nil }
+        return source
+    }
 }
 
 @MainActor
 public final class RoutineLibrary {
     public enum Failure: LocalizedError, Equatable {
-        case invalidName, duplicate, full, tooLong, missing, unavailable, busy, corrupt
+        case invalidName, emptyPrompt, duplicate, full, tooLong, missing, unavailable, busy, corrupt
 
         public var errorDescription: String? {
             switch self {
             case .invalidName: "Choose a name with 1 to 60 visible characters."
+            case .emptyPrompt: "Enter a goal before saving."
             case .duplicate: "That name already exists. Choose a different name."
-            case .full: "The library holds 40 workflows. Remove one before saving."
-            case .tooLong: "Saved workflows must fit in 8 KB."
-            case .missing: "That workflow has already been removed."
-            case .unavailable: "Could not access private workflow storage. Check folder permissions."
+            case .full: "The library holds 40 entries. Remove one before saving."
+            case .tooLong: "Saved entries must fit in 8 KB."
+            case .missing: "That entry has already been removed."
+            case .unavailable: "Could not access private storage. Check folder permissions."
             case .busy: "Another Canopy window is updating this library. Try again."
-            case .corrupt: "Saved workflows could not be validated. The original file is unchanged."
+            case .corrupt: "Saved entries could not be validated. The original file is unchanged."
             }
         }
     }
@@ -33,20 +43,45 @@ public final class RoutineLibrary {
         let routines: [Routine]
     }
 
-    private static let file = "routines.json"
+    public enum Storage { case routines, prompts }
+
+    public enum Review {
+        case items([Routine])
+        case original(Data)
+    }
+
+    private let storage: Storage
+    private var file: String { storage == .prompts ? "prompts.json" : "routines.json" }
     private static let maxBytes = 1_048_576
     private let root: URL?
     private let components: [String]
 
-    public init() {
+    public init(storage: Storage = .routines) {
+        self.storage = storage
         root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-        components = ["Canopy", "Routines"]
+        components = ["Canopy", storage == .prompts ? "Prompts" : "Routines"]
     }
 
     /// The specified directory is private to this library. Its parent must exist.
-    public init(directory: URL) {
+    public init(directory: URL, storage: Storage = .routines) {
+        self.storage = storage
         root = directory.isFileURL ? directory.deletingLastPathComponent() : nil
         components = [directory.lastPathComponent]
+    }
+
+    /// Unlike list(), this never requires an obsolete command to compile.
+    /// Preserve unknown versions or fields byte-for-byte for manual export.
+    public func review() throws -> Review {
+        try locked { dir in
+            guard let (data, _) = try read(dir) else { return .items([]) }
+            guard let items = try? decode(data),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  Set(json.keys) == ["version", "routines"],
+                  let rows = json["routines"] as? [[String: Any]],
+                  rows.allSatisfy({ Set($0.keys) == ["id", "name", "source"] })
+            else { return .original(data) }
+            return .items(items)
+        }
     }
 
     public func list() throws -> [Routine] {
@@ -56,7 +91,7 @@ public final class RoutineLibrary {
     @discardableResult
     public func save(name: String, source: String) throws -> Routine {
         let item = Routine(id: UUID(), name: try Self.normalized(name), source: source)
-        try Self.validate(item)
+        try validate(item)
         return try access(writing: true) { items in
             guard !items.contains(where: { Self.key($0.name) == Self.key(item.name) }) else {
                 throw Failure.duplicate
@@ -86,10 +121,16 @@ public final class RoutineLibrary {
         name.folding(options: [.caseInsensitive, .widthInsensitive], locale: Locale(identifier: "en_US_POSIX"))
     }
 
-    private static func validate(_ item: Routine) throws {
-        guard try normalized(item.name) == item.name else { throw Failure.invalidName }
+    private func validate(_ item: Routine) throws {
+        guard try Self.normalized(item.name) == item.name else { throw Failure.invalidName }
         guard item.source.utf8.count <= 8192 else { throw Failure.tooLong }
-        _ = try WorkflowPlan.parse(item.source, previous: nil)
+        switch storage {
+        case .routines:
+            _ = try WorkflowPlan.parse(item.source, previous: nil)
+        case .prompts:
+            guard !item.source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else { throw Failure.emptyPrompt }
+        }
     }
 
     private func folder() throws -> Int32 {
@@ -126,7 +167,7 @@ public final class RoutineLibrary {
 
     /// One short transaction reads the latest snapshot under a non-blocking
     /// process lock. The lock file stays in place when the snapshot is replaced.
-    private func access<T>(writing: Bool, _ body: (inout [Routine]) throws -> T) throws -> T {
+    private func locked<T>(_ body: (Int32) throws -> T) throws -> T {
         let dir = try folder()
         defer { Darwin.close(dir) }
         let lock = openat(dir, ".lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
@@ -134,39 +175,55 @@ public final class RoutineLibrary {
         defer { Darwin.close(lock) }
         _ = try Self.checkFile(lock)
         guard flock(lock, LOCK_EX | LOCK_NB) == 0 else { throw Failure.busy }
-        var (items, original) = try Self.read(dir)
-        let result = try body(&items)
-        if writing {
-            let snapshot = Snapshot(version: 1, routines: items)
-            try Self.replace(try JSONEncoder().encode(snapshot), in: dir, original: original)
-        }
-        return result
+        return try body(dir)
     }
 
-    private static func read(_ dir: Int32) throws -> ([Routine], stat?) {
+    private func access<T>(writing: Bool, _ body: (inout [Routine]) throws -> T) throws -> T {
+        try locked { dir in
+            let original = try read(dir)
+            var items = try original.map { try decode($0.0) } ?? []
+            for item in items {
+                do { try validate(item) } catch { throw Failure.corrupt }
+            }
+            let result = try body(&items)
+            if writing {
+                let snapshot = Snapshot(version: 1, routines: items)
+                try replace(try JSONEncoder().encode(snapshot), in: dir, original: original?.1)
+            }
+            return result
+        }
+    }
+
+    private func read(_ dir: Int32) throws -> (Data, stat)? {
         let fd = openat(dir, file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         if fd < 0 {
-            if errno == ENOENT { return ([], nil) }
+            if errno == ENOENT { return nil }
             throw Failure.unavailable
         }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? handle.close() }
-        let info = try checkFile(fd)
-        guard info.st_size > 0, info.st_size <= maxBytes,
-              let data = try handle.read(upToCount: maxBytes + 1), data.count == info.st_size,
-              let snapshot = try? JSONDecoder().decode(Snapshot.self, from: data),
+        let info = try Self.checkFile(fd)
+        guard info.st_size <= Self.maxBytes else { throw Failure.corrupt }
+        if info.st_size == 0 { return (Data(), info) }
+        guard let data = try handle.read(upToCount: Self.maxBytes + 1), data.count == info.st_size
+        else { throw Failure.corrupt }
+        return (data, info)
+    }
+
+    private func decode(_ data: Data) throws -> [Routine] {
+        guard let snapshot = try? JSONDecoder().decode(Snapshot.self, from: data),
               snapshot.version == 1, snapshot.routines.count <= 40 else { throw Failure.corrupt }
         var ids = Set<UUID>()
         var names = Set<String>()
         for item in snapshot.routines {
-            guard ids.insert(item.id).inserted, names.insert(key(item.name)).inserted else { throw Failure.corrupt }
-            do { try validate(item) } catch { throw Failure.corrupt }
+            guard ids.insert(item.id).inserted, names.insert(Self.key(item.name)).inserted,
+                  (try? Self.normalized(item.name)) == item.name else { throw Failure.corrupt }
         }
-        return (snapshot.routines, info)
+        return snapshot.routines
     }
 
-    private static func replace(_ data: Data, in dir: Int32, original: stat?) throws {
-        guard data.count <= maxBytes else { throw Failure.full }
+    private func replace(_ data: Data, in dir: Int32, original: stat?) throws {
+        guard data.count <= Self.maxBytes else { throw Failure.full }
         let tmp = ".pending-" + UUID().uuidString
         let fd = openat(dir, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw Failure.unavailable }

@@ -1,61 +1,5 @@
 import AppKit
-import AVFoundation
 import CanopyDesktop
-import Combine
-
-@MainActor
-final class GuidanceSpeech: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
-    private let synthesizer = AVSpeechSynthesizer()
-    private var current: AVSpeechUtterance?
-    @Published private(set) var active = false
-
-    override init() {
-        super.init()
-        synthesizer.delegate = self
-    }
-
-    func stop() {
-        current = nil
-        active = false
-        synthesizer.stopSpeaking(at: .immediate)
-    }
-
-    @discardableResult
-    func speak(_ text: String, language: String) -> Bool {
-        stop()
-        guard let voice = AVSpeechSynthesisVoice(language: language) else { return false }
-        let utterance = AVSpeechUtterance(string: text)
-        utterance.voice = voice
-        current = utterance
-        synthesizer.speak(utterance)
-        return true
-    }
-
-    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
-                                      didStart utterance: AVSpeechUtterance) {
-        let id = ObjectIdentifier(utterance)
-        Task { @MainActor [weak self] in self?.report(id, speaking: true) }
-    }
-
-    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
-                                      didFinish utterance: AVSpeechUtterance) {
-        let id = ObjectIdentifier(utterance)
-        Task { @MainActor [weak self] in self?.report(id, speaking: false) }
-    }
-
-    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
-                                      didCancel utterance: AVSpeechUtterance) {
-        let id = ObjectIdentifier(utterance)
-        Task { @MainActor [weak self] in self?.report(id, speaking: false) }
-    }
-
-    private func report(_ id: ObjectIdentifier, speaking: Bool) {
-        // A stop or replacement invalidates callbacks from the earlier utterance.
-        guard let current, ObjectIdentifier(current) == id else { return }
-        active = speaking && synthesizer.isSpeaking
-        if !speaking { self.current = nil }
-    }
-}
 
 extension Workspace {
     var guideApp: MacApp? {
@@ -68,13 +12,11 @@ extension Workspace {
 
     func showGuide() {
         guard !running, let app = guideApp else { return }
-        speech.stop()
         running = true
         outcome = "Guiding"
         task = Task {
             defer {
                 cursor.hide()
-                speech.stop()
                 running = false
                 task = nil
             }
@@ -85,14 +27,6 @@ extension Workspace {
                 desktopStatus = target.description
                 progress = "Guide · " + app.rawValue
                 cursor.show(axFrame: target.bounds, label: "Guide · " + app.rawValue)
-                if spokenGuide {
-                    let message = hindiGuide ? "कैनोपी सामने वाली विंडो दिखा रहा है।" :
-                        "Canopy is pointing to the visible window for " + app.rawValue + "."
-                    if !speech.speak(message, language: hindiGuide ? "hi-IN" : "en-IN") {
-                        desktopStatus += "\nSelected system voice unavailable."
-                    }
-                }
-
                 let deadline = ContinuousClock.now.advanced(by: .seconds(6))
                 while cursor.isVisible && ContinuousClock.now < deadline {
                     try await Task.sleep(for: .milliseconds(90))
@@ -108,7 +42,7 @@ extension Workspace {
 
     func guideSmokeTest() async {
         instructions = "कैलकुलेटर खोलो"
-        runSteps()
+        runFixture()
         await task?.value
         guard outcome == "Complete" else { exit(1) }
         let receiptsBefore = receipts

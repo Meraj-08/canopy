@@ -31,11 +31,38 @@ extension Workspace {
             print(server.rawValue, "validated a multiline proposal without executing it.")
         }
         guard instructions == expected else { exit(1) }
-        runSteps()
+        runFixture()
         await task?.value
         print(outcome, desktopStatus)
         guard outcome == "Complete", receipts.count == before + 1,
               previousApp == .calculator, receipts.first?.verifiedGoals == 2 else { exit(1) }
         exit(0)
+    }
+}
+
+extension Workspace {
+    func propose() {
+        guard !running else { return }
+        let original = instructions
+        running = true
+        proposalStatus = "Waiting for the selected local server…"
+        task = Task {
+            defer { task = nil; running = false }
+            do {
+                let proposal = try await LocalPlanner.propose(original, model: modelName, provider: provider)
+                try Task.checkCancellation()
+                guard plannerVisible, instructions == original else {
+                    proposalStatus = "Request changed. Propose again."
+                    return
+                }
+                instructions = proposal
+                plannerVisible = false
+                outcome = "Review"
+                desktopStatus = "Original request · " + original + "\nReview every step before running."
+            } catch {
+                proposalStatus = Task.isCancelled ? "Cancelled" : error.localizedDescription
+                outcome = "Ready"
+            }
+        }
     }
 }

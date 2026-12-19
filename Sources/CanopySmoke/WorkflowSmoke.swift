@@ -55,7 +55,7 @@ extension Workspace {
                 }
                 let last = receipts.first?.id
                 instructions = scenario.command
-                runSteps()
+                runFixture()
                 await task?.value
                 let receipt = receipts.first.flatMap { $0.id != last ? $0 : nil }
                 let attempt = BenchmarkAttempt(scenario: scenario, receipt: receipt,

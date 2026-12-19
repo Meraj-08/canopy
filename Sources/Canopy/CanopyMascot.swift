@@ -2,20 +2,6 @@ import AppKit
 import CanopyCore
 import SwiftUI
 
-struct WorkspaceMascot: View {
-    let voice: MascotExpression.VoiceActivity
-    @ObservedObject var speech: GuidanceSpeech
-    let isRunning: Bool
-    let taskOutcome: String
-    let isInspecting: Bool
-
-    var body: some View {
-        CanopyMascot(expression: MascotExpression(voice: voice, isSpeaking: speech.active,
-                                                  isRunning: isRunning, taskOutcome: taskOutcome,
-                                                  isInspecting: isInspecting))
-    }
-}
-
 struct CanopyMascot: View {
     let expression: MascotExpression
     var forceReducedMotion = false
