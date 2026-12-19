@@ -18,6 +18,7 @@ public struct DesktopObservation: Sendable {
 /// and element. An ordinal in a fresh accessibility tree is never a substitute.
 @MainActor
 public final class DesktopActionExecutor {
+    private let authority: LiveExecutionAuthority?
     private let ownerToken: String
     private let requiredPID: pid_t?
     private let requiredDocument: URL?
@@ -35,7 +36,9 @@ public final class DesktopActionExecutor {
     private var presentationStates: [Int: AXPresentationControls.State] = [:]
     private var snapshots: [Int: AXElementSnapshot] = [:]
 
-    public init(ownerToken: String, requiredPID: pid_t? = nil, requiredDocument: URL? = nil) {
+    public init(ownerToken: String, requiredPID: pid_t? = nil, requiredDocument: URL? = nil,
+                authority: LiveExecutionAuthority? = nil) {
+        self.authority = authority
         self.ownerToken = ownerToken
         self.requiredPID = requiredPID
         self.requiredDocument = requiredDocument
@@ -228,6 +231,17 @@ public final class DesktopActionExecutor {
     }
 
     public func execute(_ action: DesktopAction, sessionID: String, mode: BrainExecutionMode) async -> DesktopResult {
+        guard let authority, authority.mode == mode, authority.isActive else {
+            clearReview()
+            return .failure("Execution revoked")
+        }
+        let result = await dispatch(action, sessionID: sessionID, mode: mode, authority: authority)
+        if result.verified { authority.verified() }
+        return result
+    }
+
+    private func dispatch(_ action: DesktopAction, sessionID: String, mode: BrainExecutionMode,
+                          authority: LiveExecutionAuthority) async -> DesktopResult {
         let lease = editLease
         clearReview()
         guard !requiresHuman, !Task.isCancelled, mode == .drive || mode == .background else {
@@ -236,14 +250,14 @@ public final class DesktopActionExecutor {
         guard let target = app, !target.isTerminated, let bundle = target.bundleIdentifier,
               mode == .background || target.isActive else { return .failure("Application no longer targeted") }
         guard permits.authorize(action, ownerToken: ownerToken, sessionID: sessionID, bundleID: bundle,
-                                now: Date().timeIntervalSince1970) else { return .failure("Permit rejected") }
+                                now: Date().timeIntervalSince1970, authority: authority) else { return .failure("Permit rejected") }
         if lease != nil || action.id.hasPrefix("review-") || action.kind == "ax_set" {
             guard let lease, lease.approved, lease.review.matches(action, mode: mode, bundle: bundle),
                   leaseMatches(lease) else { return .failure("Edit approval expired or target changed") }
         }
         if action.kind == "open", mode == .drive, requiredDocument == nil, requiredPID == nil {
             createdDocument = nil
-            return await DesktopAppLauncher.open(action)
+            return await DesktopAppLauncher.open(action, authority: authority)
         }
         if action.kind == "new_document" {
             guard mode == .drive, requiredDocument == nil, requiredPID == nil,
@@ -251,7 +265,7 @@ public final class DesktopActionExecutor {
                 return .failure("New documents require foreground TextEdit in Drive")
             }
             createdDocument = nil
-            return await NewDocumentAction.create(target: target, observedWindow: window) { win, field in
+            return await NewDocumentAction.create(target: target, observedWindow: window, authority: authority) { win, field in
                 self.createdDocument = (win, field)
             }
         }
@@ -287,7 +301,7 @@ public final class DesktopActionExecutor {
                 }
             }
         }
-        let controls = AXPresentationControls(window: window) { [self] in
+        let controls = AXPresentationControls(window: window, authority: authority) { [self] in
             !Task.isCancelled && !target.isTerminated && (mode == .background || target.isActive)
                 && app == target && self.window == window && documentMatches(window)
                 && window.bool(kAXModalAttribute) != true
@@ -354,7 +368,7 @@ public final class DesktopActionExecutor {
                   window.bool(kAXModalAttribute) != true, !Task.isCancelled else {
                 return .failure("Only unambiguous binary presentation controls can be pressed")
             }
-            guard AXUIElementPerformAction(el, kAXPressAction as CFString) == .success else {
+            guard authority.commitWrite(), AXUIElementPerformAction(el, kAXPressAction as CFString) == .success else {
                 return .failure("AX press rejected")
             }
             return await verify("AX control changed from \(current) to \(expected)") {
@@ -366,7 +380,7 @@ public final class DesktopActionExecutor {
                   window.bool(kAXModalAttribute) != true else {
                 return .failure("Cannot change this window")
             }
-            return await WindowPlacement.apply(action, to: window, bundle: bundle, history: windowHistory)
+            return await WindowPlacement.apply(action, to: window, bundle: bundle, history: windowHistory, authority: authority)
         case "type":
             guard let text = action.args.text, !text.isEmpty, text.utf16.count <= 8192,
                   let field = focused, field == root.element(kAXFocusedUIElementAttribute),
@@ -375,7 +389,7 @@ public final class DesktopActionExecutor {
                   let selection = field.selectedRange,
                   let expected = Self.inserting(text, into: value, selection: selection)
             else { return .failure("A focused, readable, non-secure editor is required") }
-            guard field.set(kAXSelectedTextAttribute, text as CFString) else {
+            guard field.set(kAXSelectedTextAttribute, text as CFString, authority: authority) else {
                 return .failure("The editor rejected insertion")
             }
             return await verify("AX selection replacement matched") {
@@ -383,11 +397,11 @@ public final class DesktopActionExecutor {
             }
         case "ax_set":
             guard let field = referenced, field.editable, let value = action.args.value,
-                  value.utf16.count <= 8192, field.set(kAXValueAttribute, value as CFString)
+                  value.utf16.count <= 8192, field.set(kAXValueAttribute, value as CFString, authority: authority)
             else { return .failure("Cannot set field") }
             return await verify("AX field value matched") { (field.read(kAXValueAttribute) as? String) == value }
         case "focus":
-            guard let el = referenced, el.set(kAXFocusedAttribute, kCFBooleanTrue)
+            guard let el = referenced, el.set(kAXFocusedAttribute, kCFBooleanTrue, authority: authority)
             else { return .failure("Cannot focus element") }
             return await verify("AX focus matched") { root.element(kAXFocusedUIElementAttribute) == el }
         case "scroll":
@@ -402,7 +416,7 @@ public final class DesktopActionExecutor {
                 return .failure("No unambiguous vertical AX scrollbar")
             }
             let value = min(1, max(0, old - Double(dy) / 2000))
-            guard old != value, bar.set(kAXValueAttribute, NSNumber(value: value)) else {
+            guard old != value, bar.set(kAXValueAttribute, NSNumber(value: value), authority: authority) else {
                 return .failure("Scrollbar did not accept movement")
             }
             return await verify("AX scrollbar moved in requested direction") {
@@ -471,7 +485,7 @@ extension AXUIElement {
         return NSRange(location: range.location, length: range.length)
     }
 
-    func set(_ key: String, _ value: CFTypeRef) -> Bool {
-        AXUIElementSetAttributeValue(self, key as CFString, value) == .success
+    func set(_ key: String, _ value: CFTypeRef, authority: LiveExecutionAuthority) -> Bool {
+        authority.commitWrite() && AXUIElementSetAttributeValue(self, key as CFString, value) == .success
     }
 }

@@ -34,7 +34,8 @@ enum WindowPlacement {
     }
 
     @MainActor static func apply(
-        _ action: DesktopAction, to window: AXUIElement, bundle: String, history: WindowHistory
+        _ action: DesktopAction, to window: AXUIElement, bundle: String, history: WindowHistory,
+        authority: LiveExecutionAuthority
     ) async -> DesktopResult {
         guard matchesTarget(action, bundle: bundle), !Task.isCancelled, history.begin() else {
             return .failure("Invalid or busy window target")
@@ -51,7 +52,7 @@ enum WindowPlacement {
         }
         if action.kind == "minimize" {
             guard settable(window, kAXMinimizedAttribute), !Task.isCancelled,
-                  AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanTrue) == .success
+                  window.set(kAXMinimizedAttribute, kCFBooleanTrue, authority: authority)
             else { return .failure("Cannot minimize window") }
             for _ in 0..<15 {
                 if Task.isCancelled { break }
@@ -89,7 +90,7 @@ enum WindowPlacement {
 
         // Shrink before moving, grow on the destination display. A single large
         // resize on a smaller source monitor may be silently clamped by AppKit.
-        guard setFrame(window, from: frame, to: destination) else {
+        guard setFrame(window, from: frame, to: destination, authority: authority) else {
             return .failure("Window rejected part of the placement. Check its frame.")
         }
         for _ in 0..<16 {
@@ -118,23 +119,24 @@ enum WindowPlacement {
         return AXUIElementIsAttributeSettable(window, name as CFString, &canSet) == .success && canSet.boolValue
     }
 
-    private static func setFrame(_ window: AXUIElement, from old: CGRect, to target: CGRect) -> Bool {
+    private static func setFrame(_ window: AXUIElement, from old: CGRect, to target: CGRect,
+                                 authority: LiveExecutionAuthority) -> Bool {
         func setSize(_ size: CGSize) -> Bool {
             var size = size
             guard !Task.isCancelled, let sizeValue = AXValueCreate(.cgSize, &size) else { return false }
-            return AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeValue) == .success
+            return window.set(kAXSizeAttribute, sizeValue, authority: authority)
         }
         var origin = target.origin
         guard let point = AXValueCreate(.cgPoint, &origin) else { return false }
         let intermediate = CGSize(width: min(old.width, target.width), height: min(old.height, target.height))
         if intermediate != old.size && !setSize(intermediate) { return false }
         guard !Task.isCancelled,
-              AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, point) == .success else {
+              window.set(kAXPositionAttribute, point, authority: authority) else {
             return false
         }
         if intermediate != target.size {
             guard setSize(target.size), !Task.isCancelled else { return false }
-            return AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, point) == .success
+            return window.set(kAXPositionAttribute, point, authority: authority)
         }
         return true
     }

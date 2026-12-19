@@ -125,7 +125,8 @@ class VoiceInput:
         self._discard = False
         self._vad.reset()
 
-    async def stop(self) -> None:
+    def cancel(self) -> set[asyncio.Task[None]]:
+        """Invalidate callbacks and signal every job before joining any of them."""
         self._enabled = False
         self._epoch += 1
         self._reset_buffers()
@@ -133,8 +134,11 @@ class VoiceInput:
         jobs = self._jobs.difference({asyncio.current_task()})
         for job in jobs:
             job.cancel()
-        await asyncio.gather(*jobs, return_exceptions=True)
         self._recognition = self._interrupt = None
+        return jobs
+
+    async def stop(self) -> None:
+        await asyncio.gather(*self.cancel(), return_exceptions=True)
 
     def _schedule(self, work: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
         job = asyncio.create_task(work)
@@ -212,7 +216,8 @@ class VoiceInput:
             )
         except Exception:
             # Neither raw provider errors nor user speech belong in logs.
-            await self.on_error("Speech recognition failed. Check the transcription configuration.")
+            if self._enabled and self._epoch == epoch:
+                await self.on_error("Speech recognition failed. Check the transcription configuration.")
             return
         if result.partial or not self._enabled or self._epoch != epoch:
             return

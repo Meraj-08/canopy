@@ -151,6 +151,7 @@ public enum BrainServerEvent: Sendable, Equatable {
 /// Native Swift 6 WebSocket client connecting Canopy.app to local or wss:// Canopy Brain.
 public actor BrainConnection {
     public let url: URL
+    public nonisolated let authority: LiveExecutionAuthority?
     private let ownerToken: String?
     private var task: URLSessionWebSocketTask?
     private let session: URLSession
@@ -159,7 +160,9 @@ public actor BrainConnection {
     private var receiveLoopTask: Task<Void, Never>?
     private var voiceRefreshUnavailable = false
 
-    public init(url: URL = URL(string: "ws://127.0.0.1:8765/v1/session")!, ownerToken: String? = nil) {
+    public init(url: URL = URL(string: "ws://127.0.0.1:8765/v1/session")!, ownerToken: String? = nil,
+                authority: LiveExecutionAuthority? = nil) {
+        self.authority = authority
         self.url = url
         self.ownerToken = ownerToken
         let config = URLSessionConfiguration.ephemeral
@@ -176,6 +179,11 @@ public actor BrainConnection {
         reportTaskStarts: Bool = false,
         refreshVoice: Bool = false
     ) async throws {
+        if mode == .drive {
+            guard driveConsent, let authority, authority.mode == .drive, authority.isActive else {
+                throw BrainProtocolError.invalidEnvelope("Drive requires consent and an active input monitor")
+            }
+        }
         state = .connecting
         let ws = session.webSocketTask(with: url)
         self.task = ws
@@ -220,6 +228,7 @@ public actor BrainConnection {
                 else { throw BrainProtocolError.invalidEnvelope("Brain authentication failed") }
             }
             voiceRefreshUnavailable = refreshVoice && (data["capabilities"] as? [String])?.contains("voice.observe") != true
+            if mode == .drive && authority?.isActive != true { throw CancellationError() }
             self.sessionID = id
             state = .connected
         } catch {
@@ -241,6 +250,7 @@ public actor BrainConnection {
         AsyncStream { continuation in
             self.receiveLoopTask?.cancel()
             guard let ws = self.task else {
+                authority?.revoke()
                 continuation.yield(.disconnected)
                 continuation.finish()
                 return
@@ -254,6 +264,7 @@ public actor BrainConnection {
                         case .string(let text):
                             if let event = BrainServerEvent.parse(jsonString: text, expectedSession: self.sessionID) {
                                 if case .sessionCreated = event { continue }
+                                authority?.received(event)
                                 continuation.yield(event)
                             }
                         case .data(let raw):
@@ -265,6 +276,7 @@ public actor BrainConnection {
                         }
                     } catch {
                         if self.task === ws { self.state = .disconnected }
+                        authority?.revoke()
                         continuation.yield(.disconnected)
                         continuation.finish()
                         return
@@ -348,6 +360,7 @@ public actor BrainConnection {
     }
 
     public func stopAndDisconnect() async {
+        authority?.revoke()
         receiveLoopTask?.cancel()
         receiveLoopTask = nil
         try? await sendEnvelope(type: "task.dismiss", data: [:])

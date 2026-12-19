@@ -134,7 +134,12 @@ private enum LiveBrainSmoke {
             else { throw Failure("Start via scripts/smoke-live.py") }
             let scenario = CommandLine.arguments[2]
             let launch = ["launch", "voice", "loop", "local", "model", "visual"].contains(scenario)
-            let client = BrainConnection(url: url, ownerToken: token)
+            let gate = LiveExecutionAuthority(mode: launch ? .drive : .background)
+            let detector = launch ? HumanTakeoverDetector(revoking: gate) : nil
+            detector?.arm(initialCursor: CGEvent(source: nil)?.location)
+            guard gate.admit(detector: detector) else { throw Failure("Drive requires Input Monitoring") }
+            defer { detector?.stopLiveMonitor() }
+            let client = BrainConnection(url: url, ownerToken: token, authority: gate)
             try await client.connect(mode: launch ? .drive : .background,
                                      targetApp: launch ? nil : bundle, driveConsent: launch,
                                      reportTaskStarts: ["visual", "model", "review"].contains(scenario))
@@ -145,7 +150,7 @@ private enum LiveBrainSmoke {
                 } else if scenario == "review", let draft {
                     try await ReviewSmoke.run(client: client, token: token, draft: draft)
                 } else if scenario == "native", let draft {
-                    try await WindowSmoke.run(editor: draft.editor, file: draft.file)
+                    try await WindowSmoke.run(editor: draft.editor, file: draft.file, authority: gate)
                     try await background(client, token: token, draft: draft)
                 } else if scenario == "loop" || scenario == "local" {
                     try await checkLoop(client, token: token, local: scenario == "local")
@@ -186,7 +191,7 @@ private enum LiveBrainSmoke {
             if initial.isActive && NSWorkspace.shared.frontmostApplication == initial { break }
             try await Task.sleep(for: .milliseconds(75))
         }
-        let executor = DesktopActionExecutor(ownerToken: token)
+        let executor = DesktopActionExecutor(ownerToken: token, authority: client.authority)
         let stream = await client.eventStream()
         var events = stream.makeAsyncIterator()
         guard case .sessionCreated(let sid) = await events.next(),
@@ -246,7 +251,7 @@ private enum LiveBrainSmoke {
             try await Task.sleep(for: .milliseconds(75))
         }
         let executor = DesktopActionExecutor(ownerToken: token,
-            requiredPID: draft.editor.processIdentifier, requiredDocument: draft.file)
+            requiredPID: draft.editor.processIdentifier, requiredDocument: draft.file, authority: client.authority)
         let stream = await client.eventStream()
         var events = stream.makeAsyncIterator()
         guard case .sessionCreated(let sid) = await events.next(), other.isActive else {
@@ -294,7 +299,7 @@ private enum LiveBrainSmoke {
     }
 
     static func checkLoop(_ client: BrainConnection, token: String, local: Bool) async throws {
-        let executor = DesktopActionExecutor(ownerToken: token)
+        let executor = DesktopActionExecutor(ownerToken: token, authority: client.authority)
         let stream = await client.eventStream()
         var events = stream.makeAsyncIterator()
         guard case .sessionCreated(let sid) = await events.next(), let first = executor.observe()
@@ -321,7 +326,7 @@ private enum LiveBrainSmoke {
 
     static func exercise(_ client: BrainConnection, token: String, draft: Draft?, launch: Bool, voice: Bool) async throws {
         let executor = DesktopActionExecutor(ownerToken: token,
-            requiredPID: draft?.editor.processIdentifier, requiredDocument: draft?.file)
+            requiredPID: draft?.editor.processIdentifier, requiredDocument: draft?.file, authority: client.authority)
         let stream = await client.eventStream()
         var events = stream.makeAsyncIterator()
         guard case .sessionCreated(let sessionID) = await events.next() else {

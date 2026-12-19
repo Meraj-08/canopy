@@ -10,7 +10,7 @@ enum WindowSmoke {
         init(_ message: String) { description = message }
     }
 
-    static func run(editor: NSRunningApplication, file: URL) async throws {
+    static func run(editor: NSRunningApplication, file: URL, authority: LiveExecutionAuthority) async throws {
         let bundle = "com.apple.TextEdit"
         guard AXIsProcessTrusted(), editor.bundleIdentifier == bundle,
               file.lastPathComponent.hasPrefix("Canopy-live-"),
@@ -51,7 +51,7 @@ enum WindowSmoke {
             }
             let json = #"{"cmd_id":"smoke","kind":"move_window","args":{"app":"TextEdit","position":"\#(request)"}}"#
             let action = try JSONDecoder().decode(DesktopAction.self, from: Data(json.utf8))
-            return await WindowPlacement.apply(action, to: current, bundle: bundle, history: history)
+            return await WindowPlacement.apply(action, to: current, bundle: bundle, history: history, authority: authority)
         }
 
         let moved = try await apply("frame \(x) \(y) \(width) \(height)")

@@ -82,7 +82,7 @@ public struct DesktopResult: Sendable, Equatable {
 extension LocalPermitGuard {
     /// Matches safety.PermitIssuer. Authenticate before adding anything to the replay cache.
     mutating func authorize(_ action: DesktopAction, ownerToken: String, sessionID: String,
-                            bundleID: String, now: Double) -> Bool {
+                            bundleID: String, now: Double, authority: LiveExecutionAuthority? = nil) -> Bool {
         guard let permit = action.permit, !ownerToken.isEmpty, !sessionID.isEmpty,
               !action.id.isEmpty, !permit.permitID.isEmpty,
               permit.cmdID == action.id, permit.sessionID == sessionID,
@@ -95,9 +95,14 @@ extension LocalPermitGuard {
         let expected = HMAC<SHA256>.authenticationCode(for: Data(payload.utf8), using: key)
         let proof = HMAC<SHA256>.authenticationCode(for: action.signedContent(signature: permit.signature), using: key)
         guard proof.map({ String(format: "%02x", $0) }).joined() == action.actionProof,
-              expected.map({ String(format: "%02x", $0) }).joined() == permit.signature,
-              case .success = verifyAndConsume(permit, expectedTarget: bundleID, now: now)
+              expected.map({ String(format: "%02x", $0) }).joined() == permit.signature
         else { return false }
-        return true
+        func consume(_ local: inout LocalPermitGuard) -> Bool {
+            guard case .success = local.verifyAndConsume(permit, expectedTarget: bundleID, now: now)
+            else { return false }
+            return true
+        }
+        if let authority { return authority.consume { consume(&self) } }
+        return consume(&self)
     }
 }

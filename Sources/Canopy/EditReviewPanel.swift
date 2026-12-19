@@ -9,6 +9,7 @@ import SwiftUI
 @MainActor
 final class EditReviewPanel {
     private var panel: NSPanel?
+    var windowNumber: Int? { panel?.windowNumber }
     private var expiry: Task<Void, Never>?
 
     func dismiss() {

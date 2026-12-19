@@ -117,6 +117,26 @@ class TestVoiceSession(VoiceSessionFixture):
         await self.read("live.state")
         self.assertTrue(self.socket.sent.empty())
 
+    async def test_correction_retires_approval_before_replacement(self):
+        await self.listen()
+        editor = dict(ref=1, role="AXTextArea", label="Draft", frame=[0, 0, 800, 500],
+                      enabled=True, focused=True, secure=False)
+        app = self.options["target_app"]
+        self.submit("ax.elements", active_app=app, elements=[editor])
+        self.submit("input.text.append", text="type send email")
+        first = (await self.read("confirm.request")).data
+        self.feed(1, SPEECH)
+        self.assertEqual((await self.read("task.updated")).data["task"]["status"], "stopped")
+        self.submit("confirm.reply", review_id=first["review_id"], approved=True,
+                    target_app=app, elements=[editor])
+        self.assertEqual((await self.read("error")).data["code"], "unexpected_review")
+        self.assertIsNone(self.session.desktop.pending)
+        self.submit("ax.elements", active_app=app, elements=[editor])
+        self.submit("input.text.append", text="type send email tomorrow")
+        second = (await self.read("confirm.request")).data
+        self.assertNotEqual(first["review_id"], second["review_id"])
+        self.assertNotIn("permit", second["command"])
+
     async def test_dismiss_during_recognition_cancels_work(self):
         started = asyncio.Event()
         cancelled = asyncio.Event()
@@ -274,3 +294,60 @@ class TestGuideMarkers(VoiceSessionFixture):
         await self.guide(["box 10 20 30 40", "box #9"])
         self.observe(self.revision, secure=True)
         await self.guide(["box #7"])
+
+
+class TestStalledShutdown(VoiceSessionFixture):
+    async def check_shutdown(self, reason):
+        transcribing, planning = asyncio.Event(), asyncio.Event()
+        cleaning, cleaned, revoked = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def stalled(*args, **kwargs):
+            transcribing.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaning.set()
+                await asyncio.sleep(5)
+                cleaned.set()
+
+        async def late_plan(*args, **kwargs):
+            planning.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                revoked.set()
+                # An uncooperative provider tries to continue after cancellation.
+                return "test:late", ["scroll 0 0 0 -100"], 0
+
+        self.stt.transcribe = stalled
+        self.session.router.stream_plan = late_plan
+        await self.listen()
+        self.feed(1)
+        await asyncio.wait_for(transcribing.wait(), 1)
+        self.submit("input.text.append", text="find the weather widget")
+        await asyncio.wait_for(planning.wait(), 1)
+        with patch.object(self.session.permits, "issue", wraps=self.session.permits.issue) as grants:
+            if reason == "disconnect":
+                self.socket.inbox.put_nowait(None)
+            else:
+                self.submit(reason)
+            await asyncio.wait_for(asyncio.gather(cleaning.wait(), revoked.wait()), 1)
+            self.assertFalse(cleaned.is_set())
+            self.assertEqual(self.session.stopped, reason != "live.stop")
+            if reason != "disconnect":
+                self.assertEqual((await self.read("task.updated")).data["task"]["status"], "stopped")
+            if reason == "live.stop":
+                self.assertEqual((await self.read("live.state")).data["state"], "stopped")
+            await asyncio.wait_for(cleaned.wait(), 6)
+            await self.disconnect()
+            grants.assert_not_called()
+            self.assertTrue(self.socket.sent.empty())
+
+    async def test_live_stop(self):
+        await self.check_shutdown("live.stop")
+
+    async def test_task_dismiss(self):
+        await self.check_shutdown("task.dismiss")
+
+    async def test_disconnect(self):
+        await self.check_shutdown("disconnect")

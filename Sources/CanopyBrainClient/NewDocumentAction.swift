@@ -54,7 +54,7 @@ enum NewDocumentPolicy {
 @MainActor
 enum NewDocumentAction {
     static func create(target: NSRunningApplication, observedWindow: AXUIElement?,
-                       verified: (AXUIElement, AXUIElement) -> Void) async -> DesktopResult {
+                       authority: LiveExecutionAuthority, verified: (AXUIElement, AXUIElement) -> Void) async -> DesktopResult {
         let pid = target.processIdentifier
         func active() -> Bool {
             !Task.isCancelled && pid > 0 && !target.isTerminated && target.isActive &&
@@ -98,7 +98,7 @@ enum NewDocumentAction {
             return .failure("No unique, enabled New Document action in the observed TextEdit window")
         }
         // A timeout can mean AX actually delivered the press. Never retry it.
-        guard AXUIElementPerformAction(command, kAXPressAction as CFString) == .success else {
+        guard authority.commitWrite(), AXUIElementPerformAction(command, kAXPressAction as CFString) == .success else {
             return .failure("Could not confirm New Document delivery. Check TextEdit.")
         }
 

@@ -43,6 +43,8 @@ final class LiveSessionController: ObservableObject {
     private var annotationStore = AnnotationStore()
     private var companion = CompanionModel()
     private var executor: DesktopActionExecutor?
+    private var authority: LiveExecutionAuthority?
+    private var takeoverDetector: HumanTakeoverDetector?
     private var observedBundle: String?
     private var connectedMode: BrainExecutionMode?
     private var connectionAttempt: Task<Void, Error>?
@@ -68,14 +70,16 @@ final class LiveSessionController: ObservableObject {
         Task { @MainActor in
             do {
                 try await ensureConnected(mode: mode)
-                guard requestedGeneration == generation, let conn = connection else { return }
+                guard requestedGeneration == generation, let conn = connection,
+                      let turn = authority?.activeRevision else { return }
                 companion.transition(to: .thinking, text: trimmed)
                 overlayController.show()
                 overlayController.update(annotations: annotationStore.items, companion: companion)
 
                 guard !taskStarted else { return }
                 try await observeTarget(on: conn, refresh: liveEnabled && activeMode == .background)
-                guard requestedGeneration == generation, connection === conn, !taskStarted else { return }
+                guard requestedGeneration == generation, connection === conn, !taskStarted,
+                      authority?.activeRevision == turn else { return }
                 statusLine = "Sent (\(mode.rawValue))"
                 try await conn.sendTextRequest(trimmed)
             } catch {
@@ -123,11 +127,11 @@ final class LiveSessionController: ObservableObject {
     }
 
     func requestUndo() {
-        guard !isRunning, let conn = connection else { return }
+        guard !isRunning, let conn = connection, let turn = authority?.activeRevision else { return }
         isRunning = true
         statusLine = "Undo requested"
         Task { @MainActor in
-            guard connection === conn else { return }
+            guard connection === conn, authority?.activeRevision == turn else { return }
             do { try await conn.sendUndoRequest() }
             catch {
                 if connection === conn { emergencyStop(reason: "Could not request undo") }
@@ -136,6 +140,13 @@ final class LiveSessionController: ObservableObject {
     }
 
     func emergencyStop(reason: String = "Stopped (Esc×2)") {
+        authority?.revoke()
+        let reason = authority?.hasUnresolvedWrite == true
+            ? reason + ". A desktop change may have occurred. Check the target." : reason
+        authority = nil
+        takeoverDetector?.disarm()
+        takeoverDetector?.stopLiveMonitor()
+        takeoverDetector = nil
         generation += 1
         liveEnabled = false
         taskStarted = false
@@ -148,8 +159,11 @@ final class LiveSessionController: ObservableObject {
         observedBundle = nil
         eventLoopTask?.cancel()
         eventLoopTask = nil
-        audio.stop()
+        let activeConn = connection
+        connection = nil
+        Task.detached { await activeConn?.stopAndDisconnect() }
         inputDriver.releaseAllHeldInputs()
+        audio.stop()
         inputDriver.removeEscapeMonitors()
         annotationStore.clearAll()
         companion.transition(to: .stopped, text: reason)
@@ -160,12 +174,7 @@ final class LiveSessionController: ObservableObject {
         statusLine = reason
         connectionState = .stopped
 
-        let activeConn = connection
-        connection = nil
-        Task {
-            await capturer.stop()
-            await activeConn?.stopAndDisconnect()
-        }
+        Task { await capturer.stop() }
     }
 
     func shutdownOnQuit() {
@@ -188,7 +197,7 @@ final class LiveSessionController: ObservableObject {
 
     private func observeTarget(on conn: BrainConnection, refresh: Bool = false,
                                after actionID: String? = nil, voiceQuery: String? = nil) async throws {
-        guard let executor else { throw CancellationError() }
+        guard let executor, let gate = conn.authority, let turn = gate.activeRevision else { return }
         observationGeneration &+= 1
         let observationID = observationGeneration
         let mediaID = mediaGeneration
@@ -201,6 +210,7 @@ final class LiveSessionController: ObservableObject {
               activeMode != .drive || NSWorkspace.shared.frontmostApplication?.bundleIdentifier == observation.bundleID
         else {
             overlayController.refreshTarget()
+            guard gate.activeRevision == turn else { return }
             if let voiceQuery {
                 try await conn.replyToVoiceQuery(voiceQuery, observation: nil)
                 return
@@ -212,6 +222,7 @@ final class LiveSessionController: ObservableObject {
             }
             return
         }
+        guard gate.activeRevision == turn else { return }
         observedBundle = observation.bundleID
         // The live-media handshake and recovery-only observations are status only.
         let revision: UUID?
@@ -227,14 +238,15 @@ final class LiveSessionController: ObservableObject {
         }
         // Recheck both the AX target and the user's sharing consent after
         // ScreenCaptureKit yields. Missing/unsafe captures leave this turn AX-only.
-        guard connection === conn, isLiveStreaming, liveEnabled,
+        guard connection === conn, isLiveStreaming, liveEnabled, gate.activeRevision == turn,
               mediaID == mediaGeneration, observationID == observationGeneration else { return }
         let scope = executor.captureScope()
         var frame: (seq: UInt32, jpeg: Data)?
-        if let scope { frame = try? await capturer.captureOnce(scope: scope) }
+        if let scope, gate.activeRevision == turn { frame = try? await capturer.captureOnce(scope: scope) }
         guard connection === conn, isLiveStreaming, liveEnabled, !Task.isCancelled,
               mediaID == mediaGeneration, observationID == observationGeneration else { return }
         let sameWindow = scope == nil || executor.captureScope() == scope
+        guard gate.activeRevision == turn else { return }
         if let voiceQuery {
             let sameTarget = sameWindow && (activeMode == .background ||
                 NSWorkspace.shared.frontmostApplication?.bundleIdentifier == observation.bundleID)
@@ -246,7 +258,13 @@ final class LiveSessionController: ObservableObject {
     }
 
     private func ensureConnected(mode: BrainExecutionMode) async throws {
-        if let conn = connection, connectedMode == mode, await conn.state == .connected { return }
+        if let conn = connection, connectedMode == mode {
+            guard await conn.state == .connected, connection === conn, authority?.isActive == true else {
+                if connection === conn { emergencyStop(reason: "Session no longer active") }
+                throw CancellationError()
+            }
+            return
+        }
         if let pending = connectionAttempt { return try await pending.value }
         let current = generation
         let pending = Task { try await self.connect(mode: mode) }
@@ -256,10 +274,39 @@ final class LiveSessionController: ObservableObject {
     }
 
     private func connect(mode: BrainExecutionMode) async throws {
+        try Task.checkCancellation()
         let autoStart = UserDefaults.standard.object(forKey: "canopy.autoStartBrain") as? Bool ?? true
         let providerChain = UserDefaults.standard.string(forKey: "canopy.providerChain") ?? "fake:demo"
         let driveConsent = UserDefaults.standard.bool(forKey: "canopy.driveConsent")
         let confirmations = UserDefaults.standard.object(forKey: "canopy.confirmations") as? Bool ?? true
+
+        if mode == .drive && !driveConsent {
+            throw BrainProtocolError.invalidEnvelope("Drive consent is required")
+        }
+        let gate = LiveExecutionAuthority(mode: mode)
+        let detector = mode == .drive ? HumanTakeoverDetector(revoking: gate) { [weak self, weak gate] event in
+            guard let gate else { return }
+            Task { @MainActor in
+                guard let self, self.authority === gate else { return }
+                self.emergencyStop(reason: event.kind == .monitorUnavailable
+                    ? "Drive stopped because input monitoring failed" : "Drive stopped by human input")
+            }
+        } : nil
+        detector?.arm(initialCursor: CGEvent(source: nil)?.location)
+        guard gate.admit(detector: detector) else {
+            detector?.stopLiveMonitor()
+            throw BrainProtocolError.invalidEnvelope("Drive requires an active input monitor. Check Input Monitoring permission.")
+        }
+        authority = gate
+        takeoverDetector = detector
+        defer {
+            if authority === gate && connection == nil {
+                gate.revoke()
+                detector?.stopLiveMonitor()
+                takeoverDetector = nil
+                authority = nil
+            }
+        }
 
         var ownerToken: String? = await processManager.ownerToken
         let brainAlreadyRunning = await processManager.isRunning
@@ -281,23 +328,23 @@ final class LiveSessionController: ObservableObject {
         guard let ownerToken, !ownerToken.isEmpty else {
             throw BrainProtocolError.invalidEnvelope("Start Canopy's authenticated local brain")
         }
-        if mode == .drive && !driveConsent {
-            throw BrainProtocolError.invalidEnvelope("Drive consent is required")
-        }
-        let conn = BrainConnection(ownerToken: ownerToken)
+        guard gate.isActive else { throw CancellationError() }
+        let conn = BrainConnection(ownerToken: ownerToken, authority: gate)
         try await conn.connect(mode: mode, driveConsent: driveConsent, confirmations: confirmations,
                                reportTaskStarts: true, refreshVoice: true)
-        guard !Task.isCancelled else {
+        guard gate.isActive, !Task.isCancelled else {
             await conn.stopAndDisconnect()
             throw CancellationError()
         }
-        executor = DesktopActionExecutor(ownerToken: ownerToken)
+        executor = DesktopActionExecutor(ownerToken: ownerToken, authority: gate)
         connectedMode = mode
         self.connection = conn
         self.connectionState = .connected
 
-        inputDriver.installDoubleEscapeMonitor { [weak self] in
-            self?.emergencyStop(reason: "Emergency Stop (Esc×2)")
+        if mode != .drive {
+            inputDriver.installDoubleEscapeMonitor { [weak self] in
+                self?.emergencyStop(reason: "Emergency Stop (Esc×2)")
+            }
         }
 
         let stream = await conn.eventStream()
@@ -411,11 +458,14 @@ final class LiveSessionController: ObservableObject {
             }
 
         case .review(let review):
+            guard authority?.isActive == true else { return }
             guard taskStarted else { emergencyStop(reason: "Unexpected review request"); return }
             presentReview(review)
 
         case .execute(let action):
+            guard authority?.isActive == true else { return }
             guard taskStarted else { emergencyStop(reason: "Unexpected desktop action"); return }
+            takeoverDetector?.setReviewWindow(nil)
             reviewPanel.dismiss()
             await executeServerAction(action)
 
@@ -434,8 +484,16 @@ final class LiveSessionController: ObservableObject {
 
         case .taskUpdated(let status, let summary):
             taskStarted = false
+            takeoverDetector?.setReviewWindow(nil)
             reviewPanel.dismiss()
             executor?.clearReview()
+            if status == "stopped" {
+                authority?.finishInterruption()
+                if authority?.hasUnresolvedWrite == true {
+                    emergencyStop(reason: "Interrupted")
+                    return
+                }
+            }
             // A completed Guide preview is the marker's display interval.
             // Keep the original expiry and revision. Late draws still require taskStarted.
             let guided = activeMode == .guide && status == "preview" && !annotationStore.items.isEmpty
@@ -467,7 +525,7 @@ final class LiveSessionController: ObservableObject {
             }
 
         case .liveState("stopped"):
-            await stopLiveMedia(notifyBrain: false)
+            emergencyStop(reason: "Live voice and screen stopped")
 
         case .liveState:
             break
@@ -493,15 +551,17 @@ final class LiveSessionController: ObservableObject {
     }
 
     private func presentReview(_ review: EditReview) {
-        guard let executor, let conn = connection else { return }
+        guard let executor, let conn = connection, let gate = authority, let turn = gate.activeRevision else { return }
         overlayController.clearGuidance()
         let reply: @MainActor (Bool) -> Void = { [weak self] approved in
-            guard let self, self.connection === conn else { return }
+            guard let self, self.connection === conn, gate.activeRevision == turn else { return }
+            self.takeoverDetector?.setReviewWindow(nil)
             let enabled = UserDefaults.standard.object(forKey: "canopy.confirmations") as? Bool ?? true
             let fresh = approved && enabled ? executor.approveReview(review, mode: self.activeMode) : nil
             if fresh == nil { executor.clearReview() }
             self.statusLine = fresh == nil ? "Edit declined or target changed" : "Verifying reviewed edit…"
             Task {
+                guard gate.activeRevision == turn, self.connection === conn, self.taskStarted else { return }
                 do { try await conn.replyToReview(review, approval: fresh) }
                 catch {
                     if self.connection === conn { self.emergencyStop(reason: "Could not send edit decision") }
@@ -509,9 +569,11 @@ final class LiveSessionController: ObservableObject {
             }
         }
         guard executor.beginReview(review, mode: activeMode) else { reply(false); return }
+        guard gate.activeRevision == turn else { executor.clearReview(); return }
         statusLine = "Waiting for your review"
         isRunning = true
         reviewPanel.present(review, reply: reply)
+        takeoverDetector?.setReviewWindow(reviewPanel.windowNumber)
     }
 
     private func executeServerAction(_ action: DesktopAction) async {
@@ -525,11 +587,11 @@ final class LiveSessionController: ObservableObject {
             return
         }
         let result = await executor.execute(action, sessionID: sid, mode: activeMode)
-        guard connection === conn, !Task.isCancelled else { return }
+        guard connection === conn, authority?.isActive == true, !Task.isCancelled else { return }
         do {
             try await observeTarget(on: conn, refresh: !(action.kind == "open" && result.verified),
                                     after: action.id)
-            guard connection === conn, !Task.isCancelled else { return }
+            guard connection === conn, authority?.isActive == true, !Task.isCancelled else { return }
             try await conn.sendActionResult(id: action.id, result: result)
         } catch {
             if connection === conn { emergencyStop(reason: "Could not deliver verification") }

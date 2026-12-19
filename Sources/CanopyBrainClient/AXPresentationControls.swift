@@ -6,6 +6,7 @@ import Foundation
 @MainActor
 struct AXPresentationControls {
     let window: AXUIElement
+    let authority: LiveExecutionAuthority
     let stillCurrent: () -> Bool
 
     enum State: Equatable {
@@ -59,7 +60,7 @@ struct AXPresentationControls {
               field.element(kAXWindowAttribute) == window,
               (field.read(kAXValueAttribute) as? String)?.utf16.elementsEqual(value.utf16) == true,
               root.element(kAXFocusedUIElementAttribute) == field,
-              field.set(kAXSelectedTextRangeAttribute, encoded)
+              field.set(kAXSelectedTextRangeAttribute, encoded, authority: authority)
         else { return .failure("Editor rejected range or selection changed") }
         return await verify("AX selection range matched without changing text") {
             field.editable && root.element(kAXFocusedUIElementAttribute) == field &&
@@ -73,7 +74,7 @@ struct AXPresentationControls {
         guard AXPresentationPolicy.acceptsPress(action, snapshot: snapshot, elements: elements),
               let inverse = AXPresentationPolicy.inverseTitle(snapshot.label),
               control.rawLabel == snapshot.label, control.bool(kAXEnabledAttribute) == true,
-              stillCurrent(), Self.perform(kAXPressAction, on: control)
+              stillCurrent(), perform(kAXPressAction, on: control)
         else { return .failure("Button must be a unique, reversible view toggle") }
         return await verify("AX button title changed to its inverse") {
             control.element(kAXWindowAttribute) == window && control.string(kAXRoleAttribute) == snapshot.role &&
@@ -93,7 +94,7 @@ struct AXPresentationControls {
               case .section(let now, let current) = Self.state(control, role: snapshot.role), now == section,
               let expected = section.target(for: action, snapshot: snapshot, elements: elements,
                                             observed: before, current: current),
-              !Task.isCancelled, Self.perform(kAXPressAction, on: control)
+              !Task.isCancelled, perform(kAXPressAction, on: control)
         else { return .failure("Section must be a unique, unchanged, readable presentation control") }
         let evidence = section == .tab ? "AX tab selected" : (expected ? "AX section expanded" : "AX section collapsed")
         return await verify(evidence) {
@@ -109,7 +110,7 @@ struct AXPresentationControls {
               let command = Self.child(menu, role: kAXMenuItemRole, title: item),
               !Self.hasTitle(menu, inverse),
               command.bool(kAXEnabledAttribute) == true, !command.sensitive,
-              stillCurrent(), Self.perform(kAXPressAction, on: command)
+              stillCurrent(), perform(kAXPressAction, on: command)
         else { return .failure("View item unavailable, ambiguous or unsupported") }
         return await verify("AX menu changed to its inverse") {
             guard let current = Self.child(heading, role: kAXMenuRole),
@@ -122,7 +123,7 @@ struct AXPresentationControls {
                     percent: String) async -> DesktopResult {
         guard case .slider(let slider) = state,
               let destination = slider.destination(label: snapshot.label, percent: percent),
-              stillCurrent(), control.set(kAXValueAttribute, NSNumber(value: destination))
+              stillCurrent(), control.set(kAXValueAttribute, NSNumber(value: destination), authority: authority)
         else { return .failure("Expected a writable presentation slider and a new percentage from 0 to 100") }
         return await verify("AX slider value matched requested percentage") {
             guard control.element(kAXWindowAttribute) == window, control.rawLabel == snapshot.label,
@@ -142,10 +143,10 @@ struct AXPresentationControls {
             return .failure("Unknown dropdown capabilities")
         }
         if writable.boolValue {
-            guard control.set(kAXValueAttribute, choice as CFString) else { return .failure("AX dropdown rejected value") }
+            guard control.set(kAXValueAttribute, choice as CFString, authority: authority) else { return .failure("AX dropdown rejected value") }
         } else {
             // A transient pop-up could steal focus. Only open one in Drive.
-            guard mode == .drive, Self.perform(kAXPressAction, on: control) else {
+            guard mode == .drive, perform(kAXPressAction, on: control) else {
                 return .failure("This dropdown needs Drive mode")
             }
             var menu: AXUIElement?
@@ -155,15 +156,15 @@ struct AXPresentationControls {
                 try? await Task.sleep(for: .milliseconds(30))
             }
             guard let menu else {
-                _ = Self.perform(kAXCancelAction, on: control)
+                _ = perform(kAXCancelAction, on: control)
                 return .failure("Dropdown menu unavailable")
             }
             guard stillCurrent(), !Task.isCancelled, control.element(kAXWindowAttribute) == window,
                   control.rawLabel == snapshot.label, !control.sensitive,
                   let option = Self.child(menu, role: kAXMenuItemRole, title: choice),
                   option.bool(kAXEnabledAttribute) == true, !option.sensitive,
-                  Self.perform(kAXPressAction, on: option) else {
-                _ = Self.perform(kAXCancelAction, on: menu)
+                  perform(kAXPressAction, on: option) else {
+                _ = perform(kAXCancelAction, on: menu)
                 return .failure("No unique, enabled dropdown choice")
             }
         }
@@ -173,8 +174,8 @@ struct AXPresentationControls {
         }
     }
 
-    private static func perform(_ operation: String, on element: AXUIElement) -> Bool {
-        AXUIElementPerformAction(element, operation as CFString) == .success
+    private func perform(_ operation: String, on element: AXUIElement) -> Bool {
+        authority.commitWrite() && AXUIElementPerformAction(element, operation as CFString) == .success
     }
 
     private static func child(_ parent: AXUIElement, role: String, title: String? = nil) -> AXUIElement? {

@@ -15,7 +15,7 @@ enum DesktopAppLauncher {
         "chatgpt": "com.openai.chat", "codex": "com.openai.codex"
     ]
 
-    static func open(_ action: DesktopAction) async -> DesktopResult {
+    static func open(_ action: DesktopAction, authority: LiveExecutionAuthority) async -> DesktopResult {
         let workspace = NSWorkspace.shared
         guard action.kind == "open", let name = action.args.target,
               let bundle = applications[name.lowercased()],
@@ -25,6 +25,7 @@ enum DesktopAppLauncher {
         config.activates = true
         config.createsNewApplicationInstance = false
         do {
+            guard authority.commitWrite() else { return .failure("Launch cancelled") }
             let app = try await workspace.openApplication(at: url, configuration: config)
             guard app.bundleIdentifier == bundle else { return .failure("Launch identity mismatch") }
             for _ in 0..<40 {

@@ -199,7 +199,7 @@ class BrainSession:
     async def process_command(self, cmd: Command, *, provider_name: str = "direct",
                               task: TaskRecord | None = None, literal_input: bool = False) -> dict[str, Any]:
         """Run a single Command through StreamGuard -> SafetyGate -> PermitIssuer -> Telemetry."""
-        if self.stopped:
+        if self.stopped or asyncio.current_task().cancelling():
             return {"ok": False, "status": "stopped", "reason": "session_stopped"}
 
         if not cmd.is_read_only and challenge_visible(self.elements):
@@ -289,6 +289,9 @@ class BrainSession:
         destination = normalize_app(cmd) if cmd.kind == CommandKind.OPEN else None
         if cmd.kind == CommandKind.OPEN and destination is None:
             return {"ok": False, "status": "blocked", "reason": "Unsupported application"}
+        # A provider may catch CancelledError and still return a proposal.
+        if self.stopped or asyncio.current_task().cancelling():
+            return {"ok": False, "status": "stopped"}
         command = cmd.to_wire(cmd_id)
         permit = self.permits.issue(session_id=self.session_id, cmd_id=cmd_id,
                                     target_app=target, frame_seq=self.latest_frame_seq)
@@ -568,6 +571,8 @@ class CanopyBrainServer:
                     observation, revision = session.observation_id, session.guidance_revision
                     session.guidance_revision = None
                     outcome = await session.run_task(text)
+                    if asyncio.current_task().cancelling():
+                        return
                     if task_events:
                         for marker in session.guide_markers(outcome, observation, revision):
                             await emit("overlay.draw", marker)
@@ -611,29 +616,48 @@ class CanopyBrainServer:
             else:
                 worker = asyncio.create_task(run_speech(text) if speech and refresh_voice else run(text))
 
-        async def cancel() -> None:
-            if worker:
-                worker.cancel()
-                await asyncio.gather(worker, return_exceptions=True)
+        def cancel_worker() -> asyncio.Task | None:
+            if not worker or worker.done():
+                return None
+            worker.cancel()
+            if session.review:
+                session.review.invalidate()
+            for task in session.tasks.values():
+                if task.status in ("running", "waiting_confirm"):
+                    task.status = "stopped"
+            return worker
 
         async def interrupt() -> None:
-            if worker and not worker.done():
-                await cancel()
-                for task in session.tasks.values():
-                    if task.status in ("running", "waiting_confirm"):
-                        task.status = "stopped"
+            if pending := cancel_worker():
                 await emit("task.updated", {"task": {"status": "stopped", "summary": "Interrupted"}})
+                await asyncio.gather(pending, return_exceptions=True)
 
         async def voice_error(message: str) -> None:
             await emit("error", {"code": "voice_error", "message": message})
 
-        async def end_voice() -> None:
+        async def shutdown(reason: str) -> None:
             nonlocal voice
-            if voice:
-                active, voice = voice, None
-                await active.stop()
+            # No yield until input, review, planning and transcription are revoked.
+            pending = cancel_worker()
+            jobs = voice.cancel() if voice else set()
+            voice = None
             session.latest_frame_jpeg = None
             session.latest_frame_seq = 0
+            if reason == "live.stop":
+                state = session.live.stop("client_stop")
+            else:
+                session.stop_all()
+            if pending:
+                jobs.add(pending)
+            try:
+                if reason == "live.stop":
+                    if pending:
+                        await emit("task.updated", {"task": {"status": "stopped", "summary": "Interrupted"}})
+                    await emit("live.state", state.data)
+                elif reason == "task.dismiss":
+                    await emit("task.updated", {"task": {"status": "stopped", "summary": "Stopped"}})
+            finally:
+                await asyncio.gather(*jobs, return_exceptions=True)
 
         try:
             async for message in websocket:
@@ -759,31 +783,23 @@ class CanopyBrainServer:
                     session.live.config.live_provider = voice.provider
                     state = session.live.start()
                     if not voice.start(str(env.data.get("language_hint", "auto"))):
-                        await end_voice()
+                        await voice.stop()
+                        voice = None
                         session.live.stop("unavailable")
                         await emit("error", {"code": "voice_unavailable",
                                              "message": "Configure a local Whisper model and whisper-cli to enable voice."})
                         continue
                     await emit("live.state", state.data)
-                elif env.type == "live.stop":
-                    await end_voice()
-                    await interrupt()
-                    await emit("live.state", session.live.stop("client_stop").data)
+                elif env.type in ("live.stop", "task.dismiss"):
+                    await shutdown(env.type)
                 elif env.type == "undo.request":
                     if worker and not worker.done():
                         await emit("undo.result", {"ok": False, "status": "busy"})
                     else:
                         worker = asyncio.create_task(run(None))
-                elif env.type == "task.dismiss":
-                    await end_voice()
-                    session.stop_all()
-                    await cancel()
-                    await emit("task.updated", {"task": {"status": "stopped", "summary": "Stopped"}})
         except websockets.exceptions.ConnectionClosed:
             pass
         finally:
             if session:
-                await end_voice()
-                session.stop_all()
                 self.sessions.pop(session.session_id, None)
-            await cancel()
+                await shutdown("disconnect")

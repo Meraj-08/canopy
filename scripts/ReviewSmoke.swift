@@ -32,7 +32,7 @@ enum ReviewSmoke {
         let bundle = "com.apple.TextEdit"
         let expected = "send email"
         let executor = DesktopActionExecutor(ownerToken: token, requiredPID: draft.editor.processIdentifier,
-                                             requiredDocument: draft.file)
+                                             requiredDocument: draft.file, authority: client.authority)
         // TextEdit can expose the blank value before focus, selection and layout settle.
         // Retry only observation, never the request or mutation.
         func readyDraft() async throws -> DesktopObservation {

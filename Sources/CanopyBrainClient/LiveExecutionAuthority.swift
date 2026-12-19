@@ -1,0 +1,110 @@
+import Foundation
+import os
+
+/// One connection's native authority. Never hold this lock over AX, AppKit,
+/// network I/O or cleanup. A revoked instance cannot be admitted again.
+public final class LiveExecutionAuthority: Sendable {
+    private struct State {
+        var admitted = false
+        var revoked = false
+        var interruptions = 0
+        var revision: UInt64 = 0
+        var active: Bool { admitted && !revoked && interruptions == 0 }
+        var monitorHealthy: (@Sendable () -> Bool)?
+        var unresolved = false
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+    public let mode: BrainExecutionMode
+
+    public init(mode: BrainExecutionMode) {
+        self.mode = mode
+    }
+
+    public func admit(detector: HumanTakeoverDetector?) -> Bool {
+        admit {
+            guard let detector, detector.isArmed, detector.startLiveMonitor() else { return nil }
+            return { detector.isArmed && detector.isMonitoring }
+        }
+    }
+
+    func admit(startMonitor: () -> (@Sendable () -> Bool)?) -> Bool {
+        let health = mode == .drive ? startMonitor() : nil
+        guard mode != .drive || health?() == true else { return false }
+        return state.withLock {
+            guard !$0.admitted, !$0.revoked else { return false }
+            $0.monitorHealthy = health
+            $0.admitted = true
+            return true
+        }
+    }
+
+    public func revoke() {
+        state.withLock { $0.revoked = true }
+    }
+
+    /// Called by the socket reader before buffering for the main actor.
+    /// A correction fences even commands already queued for the previous turn.
+    func received(_ event: BrainServerEvent) {
+        switch event {
+        case .disconnected, .liveState("stopped"):
+            revoke()
+        case .taskUpdated("stopped", _):
+            state.withLock {
+                $0.interruptions += 1
+                $0.revision &+= 1
+            }
+        default:
+            break
+        }
+    }
+
+    /// Only the ordered UI consumer can retire an interrupted turn, after
+    /// clearing the old review and task. Never resume an ambiguous write.
+    public func finishInterruption() {
+        state.withLock {
+            if $0.unresolved { $0.revoked = true }
+            if $0.interruptions > 0 { $0.interruptions -= 1 }
+        }
+    }
+
+    public var hasUnresolvedWrite: Bool { state.withLock { $0.unresolved } }
+
+    private func checkMonitor() {
+        let health = state.withLock { $0.monitorHealthy }
+        if health?() == false { revoke() }
+    }
+
+    public var activeRevision: UInt64? {
+        checkMonitor()
+        return state.withLock { $0.active ? $0.revision : nil }
+    }
+
+    public var isActive: Bool { activeRevision != nil }
+
+    /// Only the local permit replay-cache mutation belongs inside this closure.
+    func consume(_ body: () -> Bool) -> Bool {
+        checkMonitor()
+        return state.withLockUnchecked {
+            $0.active && body()
+        }
+    }
+
+    /// Linearization point immediately before each individual native call.
+    /// From here on the effect is possible even if the OS call never returns.
+    func commitWrite() -> Bool {
+        guard !Task.isCancelled, mode == .drive || mode == .background else { return false }
+        checkMonitor()
+        return state.withLock {
+            guard $0.active else { return false }
+            $0.unresolved = true
+            return true
+        }
+    }
+
+    func verified() {
+        state.withLock {
+            if !$0.revoked && $0.interruptions == 0 { $0.unresolved = false }
+        }
+    }
+}

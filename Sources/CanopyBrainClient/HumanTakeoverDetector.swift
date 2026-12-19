@@ -9,6 +9,7 @@ public struct TakeoverEvent: Sendable, Equatable {
         case mouseClick
         case keyPress
         case doubleEscape
+        case monitorUnavailable
     }
 
     public let kind: Kind
@@ -76,8 +77,16 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
     private let lock = OSAllocatedUnfairLock<State>(initialState: State(config: HumanTakeoverConfig()))
     private let onTakeover: @Sendable (TakeoverEvent) -> Void
 
-    private var eventTap: CFMachPort?
-    private var runLoopSource: CFRunLoopSource?
+    private let monitor = OSAllocatedUnfairLock<Monitor?>(initialState: nil)
+    private let reviewWindow = OSAllocatedUnfairLock<Int64?>(initialState: nil)
+
+    public func setReviewWindow(_ number: Int?) {
+        reviewWindow.withLock { $0 = number.map(Int64.init) }
+    }
+
+    public var isMonitoring: Bool {
+        monitor.withLock { $0 }?.healthy == true
+    }
 
     public init(
         config: HumanTakeoverConfig = HumanTakeoverConfig(),
@@ -85,6 +94,15 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
     ) {
         self.onTakeover = onTakeover
         lock.withLock { $0.config = config }
+    }
+
+    /// Revoke on the input thread before scheduling any UI work.
+    public convenience init(revoking authority: LiveExecutionAuthority,
+                            onTakeover: @escaping @Sendable (TakeoverEvent) -> Void = { _ in }) {
+        self.init { [weak authority] event in
+            authority?.revoke()
+            onTakeover(event)
+        }
     }
 
     deinit {
@@ -272,67 +290,124 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
         return triggered
     }
 
-    /// Attaches a passive `.listenOnly` CGEventTap on macOS to stream real
-    /// physical mouse & keyboard events into this detector.
-    /// Returns `true` if the tap was installed (requires Accessibility permission).
-    @discardableResult
+    /// Install before connecting. An AX scan can block the main run loop for
+    /// seconds, so the tap and its refcon live on a dedicated thread.
     public func startLiveMonitor() -> Bool {
-        guard eventTap == nil else { return true }
-        let mask: CGEventMask =
-            (1 << CGEventType.mouseMoved.rawValue) |
-            (1 << CGEventType.leftMouseDown.rawValue) |
-            (1 << CGEventType.rightMouseDown.rawValue) |
-            (1 << CGEventType.keyDown.rawValue)
-
-        let refcon = Unmanaged.passUnretained(self).toOpaque()
-        let callback: CGEventTapCallBack = { _, type, event, refcon in
-            guard let refcon else { return Unmanaged.passUnretained(event) }
-            let detector = Unmanaged<HumanTakeoverDetector>.fromOpaque(refcon).takeUnretainedValue()
-            let tag = event.getIntegerValueField(.eventSourceUserData)
-            switch type {
-            case .mouseMoved:
-                detector.observeMouseMove(to: event.location, userDataTag: tag)
-            case .leftMouseDown, .rightMouseDown:
-                detector.observeMouseClick(at: event.location, userDataTag: tag)
-            case .keyDown:
-                let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
-                detector.observeKeyDown(keyCode: keyCode, userDataTag: tag)
-            default:
-                break
-            }
-            return Unmanaged.passUnretained(event)
-        }
-
-        guard let tap = CGEvent.tapCreate(
-            tap: .cgSessionEventTap,
-            place: .headInsertEventTap,
-            options: .listenOnly,
-            eventsOfInterest: mask,
-            callback: callback,
-            userInfo: refcon
-        ) else {
+        guard CGPreflightListenEventAccess() else { return false }
+        let tap = Monitor(detector: self)
+        guard monitor.withLock({ current in
+            guard current == nil else { return false }
+            current = tap
+            return true
+        }) else { return isMonitoring }
+        Thread.detachNewThread { tap.run() }
+        guard tap.ready.wait(timeout: .now() + 1) == .success, tap.healthy else {
+            stopLiveMonitor()
             return false
         }
-
-        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        CGEvent.tapEnable(tap: tap, enable: true)
-        self.eventTap = tap
-        self.runLoopSource = source
         return true
     }
 
-    /// Detaches the passive CGEventTap if running.
     public func stopLiveMonitor() {
-        if let tap = eventTap {
-            CGEvent.tapEnable(tap: tap, enable: false)
-            if let source = runLoopSource {
-                CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-            }
-            CFMachPortInvalidate(tap)
+        let tap = monitor.withLock { current in
+            defer { current = nil }
+            return current
         }
-        eventTap = nil
-        runLoopSource = nil
+        tap?.stop()
+    }
+
+    private func monitorFailed() {
+        disarm()
+        onTakeover(.init(kind: .monitorUnavailable, timestampMs: Self.monotonicMs()))
+    }
+
+    private func receive(_ type: CGEventType, _ event: CGEvent) {
+        let tag = event.getIntegerValueField(.eventSourceUserData)
+        switch type {
+        case .tapDisabledByTimeout, .tapDisabledByUserInput:
+            monitorFailed()
+        case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+            observeMouseMove(to: event.location, userDataTag: tag)
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel:
+            // A click in our nonactivating review panel is an approval UI
+            // interaction. Do not disarm the tap while review is pending.
+            let window = event.getIntegerValueField(.mouseEventWindowUnderMousePointer)
+            if type == .leftMouseDown, window > 0, reviewWindow.withLock({ $0 == window }) { return }
+            observeMouseClick(at: event.location, userDataTag: tag)
+        case .keyDown:
+            observeKeyDown(keyCode: UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode)),
+                           userDataTag: tag)
+        default:
+            break
+        }
+    }
+
+    private final class Monitor: @unchecked Sendable {
+        weak var detector: HumanTakeoverDetector?
+        let ready = DispatchSemaphore(value: 0)
+        private let lock = NSLock()
+        private var stopped = false
+        private var loop: CFRunLoop?
+        private var port: CFMachPort?
+
+        init(detector: HumanTakeoverDetector) { self.detector = detector }
+
+        var healthy: Bool {
+            lock.withLock {
+                guard !stopped, let port else { return false }
+                return CFMachPortIsValid(port) && CGEvent.tapIsEnabled(tap: port)
+            }
+        }
+
+        func stop() {
+            lock.withLock {
+                stopped = true
+                if let loop {
+                    CFRunLoopPerformBlock(loop, CFRunLoopMode.defaultMode.rawValue) {
+                        CFRunLoopStop(CFRunLoopGetCurrent())
+                    }
+                    CFRunLoopWakeUp(loop)
+                }
+            }
+        }
+
+        func run() {
+            let types: [CGEventType] = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
+                                        .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel, .keyDown]
+            let mask = types.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
+            let callback: CGEventTapCallBack = { _, type, event, context in
+                if let context {
+                    let monitor = Unmanaged<Monitor>.fromOpaque(context).takeUnretainedValue()
+                    monitor.detector?.receive(type, event)
+                }
+                return Unmanaged.passUnretained(event)
+            }
+            guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
+                    options: .listenOnly, eventsOfInterest: mask, callback: callback,
+                    userInfo: Unmanaged.passUnretained(self).toOpaque()),
+                  let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0),
+                  let current = CFRunLoopGetCurrent() else {
+                ready.signal()
+                return
+            }
+            defer { CFMachPortInvalidate(tap) }
+            CFRunLoopAddSource(current, source, .defaultMode)
+            CGEvent.tapEnable(tap: tap, enable: true)
+            guard lock.withLock({
+                guard !stopped else { return false }
+                loop = current
+                port = tap
+                return true
+            }) else { return }
+            CFRunLoopPerformBlock(current, CFRunLoopMode.defaultMode.rawValue) { self.ready.signal() }
+            CFRunLoopRun()
+            let failed = lock.withLock {
+                port = nil
+                loop = nil
+                return !stopped
+            }
+            if failed { detector?.monitorFailed() }
+        }
     }
 
     public static func monotonicMs() -> UInt64 {
