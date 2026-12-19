@@ -185,3 +185,48 @@ class CompoundEvidenceTests(unittest.IsolatedAsyncioTestCase):
         await self.check(goal, ["open Calculator", "open Calculator"], False)
         await self.check(goal, ["open Calculator", "open TextEdit", "open Calculator"], False)
         await self.check(goal, ["open Calculator", "open TextEdit"], True)
+
+    async def test_cross_session_and_cross_mode_goal_verification_isolation(self):
+        from canopy_brain.commands import parse_command
+        from canopy_brain.goal_check import normalize_app, receipt, verify_goal
+
+        goal = "Open TextEdit and type Hello World"
+        drive = BrainSession(mode=ExecutionMode.DRIVE, drive_consent=True)
+        drive.active_app = "com.apple.finder"
+        rows = []
+        for line in ["open TextEdit", "type Hello World"]:
+            cmd = parse_command(line)
+            dest = normalize_app(cmd) if cmd.kind.value == "open" else drive.active_app
+            rows.append(receipt(cmd, drive.active_app, dest, "AX readback matched", goal))
+            drive.active_app = dest
+        drive.router.stream_plan = AsyncMock(return_value=("test:review", ["complete"], 1))
+        ok, _ = await verify_goal(drive, goal, rows, {})
+        self.assertTrue(ok)
+
+        # Separate session in a different foreground app must not accept Drive's receipts as verified.
+        other = BrainSession(mode=ExecutionMode.BACKGROUND, target_app="com.apple.Notes")
+        other.active_app = "com.apple.Notes"
+        other.router.stream_plan = AsyncMock(return_value=("test:review", ["complete"], 1))
+        other_ok, _ = await verify_goal(other, goal, rows, {})
+        self.assertFalse(other_ok)
+        other.router.stream_plan.assert_not_called()
+
+        # Guide mode cannot accept an inspection or model-only completion as a completed write goal.
+        guide = BrainSession(mode=ExecutionMode.GUIDE)
+        guide.active_app = "com.apple.TextEdit"
+        guide.router.stream_plan = AsyncMock(return_value=("test:review", ["complete"], 1))
+        inspect_cmd = parse_command("inspect TextEdit")
+        guide_rows = [receipt(inspect_cmd, "com.apple.TextEdit", "com.apple.TextEdit", "read-only inspect", goal)]
+        guide_ok, _ = await verify_goal(guide, goal, guide_rows, {})
+        self.assertFalse(guide_ok)
+        guide.router.stream_plan.assert_not_called()
+
+        # Background session cannot execute cross-app switch outside its target_app.
+        bg = BrainSession(mode=ExecutionMode.BACKGROUND, target_app="com.apple.TextEdit")
+        bg.active_app = "com.apple.TextEdit"
+        bg.update_elements([])
+        bg.desktop = AsyncMock()
+        bg.router.stream_plan = AsyncMock(return_value=("test:review", ["open Calculator"], 0))
+        bg_status = (await bg.run_task("Bring Calculator to the foreground"))["task"]["status"]
+        self.assertEqual(bg_status, "denied")
+        bg.desktop.execute.assert_not_called()

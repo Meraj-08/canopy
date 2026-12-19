@@ -70,6 +70,58 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(task["status"], status)
         self.assertEqual(len(self.actions), 2)
 
+    async def test_no_replay_across_sessions_or_modes_after_unverified_or_timeout(self):
+        for status in ("unverified", "timeout"):
+            drive_task = await self.exercise([['type "abc"']], [(dict(ok=False, status=status), [field()])])
+            self.assertEqual(drive_task["status"], status)
+
+        drive_action_count = len(self.actions)
+        self.assertEqual(drive_action_count, 2)
+
+        # Fresh Background session must not inherit or replay Drive's unverified/timeout attempt.
+        bg = BrainSession(mode=ExecutionMode.BACKGROUND, target_app="com.apple.TextEdit")
+        bg.active_app = "com.apple.TextEdit"
+        bg.update_elements([field()])
+        bg.desktop = AsyncMock()
+        bg_actions = []
+
+        async def bg_plan(**kw):
+            return "local:fixture", ['type "fresh"'], 1.0
+
+        async def bg_act(command, permit):
+            bg_actions.append(command)
+            bg.update_elements([field()])
+            return dict(ok=False, status="unverified")
+
+        async def bg_approve(raw):
+            request = Envelope.from_json(raw)
+            self.assertEqual(request.session, bg.session_id)
+            self.assertNotEqual(request.session, self.s.session_id)
+            bg.review.resolve(Envelope("confirm.reply", dict(
+                review_id=request.data["review_id"], approved=True,
+                elements=[dict(e.safe_summary(), value=None) for e in bg.elements.values()],
+                target_app=bg.active_app), session=bg.session_id))
+
+        bg.desktop.send.side_effect = bg_approve
+        bg.desktop.execute.side_effect = bg_act
+        bg.router.stream_plan = bg_plan
+
+        bg_task = (await bg.run_task("Fill the search box"))["task"]
+        self.assertEqual(bg_task["status"], "unverified")
+        self.assertEqual(len(bg_actions), 1)
+        self.assertEqual(len(self.actions), drive_action_count)
+        self.assertEqual(bg.mode, ExecutionMode.BACKGROUND)
+
+        # Guide mode must never dispatch native input even after observation updates.
+        guide = BrainSession(mode=ExecutionMode.GUIDE)
+        guide.active_app = "com.apple.TextEdit"
+        guide.update_elements([field()])
+        guide.desktop = AsyncMock()
+        guide.router.stream_plan = AsyncMock(return_value=("local:fixture", ['type "nope"'], 1.0))
+        guide_task = (await guide.run_task("Point at the search box"))["task"]
+        self.assertNotEqual(guide_task["status"], "completed")
+        guide.desktop.execute.assert_not_called()
+
     async def test_repeat_and_missing_observation_fail_closed(self):
         task = await self.exercise([["focus #1"], ["focus #1"]], [("ok", [field()])])
         self.assertEqual(task["status"], "blocked")

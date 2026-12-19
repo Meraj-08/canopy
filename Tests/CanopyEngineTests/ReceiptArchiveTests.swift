@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 @testable import CanopyEngine
@@ -81,5 +82,41 @@ struct ReceiptArchiveTests {
         #expect(throws: ReceiptArchive.Failure.unavailable) { try archive.append(receipt()) }
         #expect(throws: ReceiptArchive.Failure.unavailable) { try archive.clear() }
         #expect(FileManager.default.fileExists(atPath: target.path))
+    }
+
+    @Test func crossSessionIsolationLockContentionAndUnresolvedPhases() throws {
+        let dirA = folder()
+        let dirB = folder()
+        defer {
+            try? FileManager.default.removeItem(at: dirA)
+            try? FileManager.default.removeItem(at: dirB)
+        }
+        let sessionA = ReceiptArchive(directory: dirA)
+        let sessionB = ReceiptArchive(directory: dirB)
+
+        let phases: [Phase] = [.complete, .blocked, .stopped, .uncertain]
+        let saved = phases.enumerated().map { idx, phase -> RunReceipt in
+            let id = UUID()
+            let events = [Event(run: id, index: 0, phase: .started, detail: "start", milliseconds: 0),
+                          Event(run: id, index: 1, phase: phase, detail: "end", milliseconds: idx + 1)]
+            return RunReceipt(Run(id: id, phase: phase, events: events, actions: 1, observations: 1))
+        }
+        for item in saved { try sessionA.append(item) }
+        #expect(try sessionB.list().isEmpty)
+
+        // Reopen in another instance to verify unresolved (.uncertain) state survives restart.
+        let reopenedA = ReceiptArchive(directory: dirA)
+        let loaded = try reopenedA.list()
+        #expect(loaded.map(\.phase) == [.uncertain, .stopped, .blocked, .complete])
+
+        // Concurrent lock contention returns .busy without losing persisted records.
+        let lockPath = dirA.appendingPathComponent(".lock").path
+        let fd = Darwin.open(lockPath, O_RDWR)
+        #expect(fd >= 0)
+        defer { Darwin.close(fd) }
+        #expect(flock(fd, LOCK_EX | LOCK_NB) == 0)
+        defer { _ = flock(fd, LOCK_UN) }
+        #expect(throws: ReceiptArchive.Failure.busy) { try reopenedA.append(receipt()) }
+        #expect(try sessionA.list() == loaded)
     }
 }

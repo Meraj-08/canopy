@@ -181,4 +181,27 @@ struct GuidanceLifetimeTests {
         f.tick?()
         #expect(!f.panel.visible)
     }
+
+    @Test func crossSessionRevisionsAndModeSwitchCannotCrossOrReplay() throws {
+        let guideSession = Fixture()
+        let otherSession = Fixture()
+        let guideRevision = try guideSession.bindAndDraw()
+        let otherRevision = try otherSession.bindAndDraw()
+        #expect(guideRevision != otherRevision)
+
+        // Foreign revision cannot resolve coordinates or clear another session's guidance.
+        #expect(otherSession.controller.annotationRect(otherSession.unit, revision: guideRevision) == nil)
+        #expect(guideSession.controller.annotationRect(guideSession.unit, revision: otherRevision) == nil)
+        otherSession.controller.clearGuidance(revision: guideRevision)
+        #expect(otherSession.controller.annotationRect(otherSession.unit, revision: otherRevision) != nil)
+
+        // Transitioning Guide session to hidden clears its markers without disturbing other session.
+        guideSession.controller.hide()
+        #expect(guideSession.controller.annotationRect(guideSession.unit, revision: guideRevision) == nil)
+        #expect(guideSession.store.items.isEmpty)
+        #expect(otherSession.controller.annotationRect(otherSession.unit, revision: otherRevision) != nil)
+        #expect(throws: (any Error).self) {
+            try guideSession.controller.startWhileListening { Issue.record("Hidden session must not start listening") }
+        }
+    }
 }

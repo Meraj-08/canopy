@@ -160,3 +160,71 @@ class TestBackgroundVoiceRefresh(VoiceSessionFixture):
         self.assertEqual((await self.read("task.updated")).data["task"]["status"], "stale")
         self.assertEqual(self.session.active_app, app)
         self.assertFalse(self.session.tasks)
+
+    async def test_voice_refresh_isolated_across_sessions_and_modes(self):
+        import asyncio
+        from canopy_brain.protocol import make_owner_proof
+        if __package__:
+            from .test_voice_session import Socket
+        else:
+            from test_voice_session import Socket
+
+        app = "com.apple.TextEdit"
+        self.submit("ax.elements", active_app=app, elements=[])
+        await self.listen()
+        self.feed(1)
+        bg_key = (await self.read("ax.query")).data["request_id"]
+
+        # Open a second session in DRIVE mode on the same server.
+        drive_sock = Socket()
+        drive_handler = asyncio.create_task(self.server.handle_connection(drive_sock))
+
+        async def close_drive():
+            drive_sock.inbox.put_nowait(None)
+            await asyncio.wait_for(drive_handler, 2)
+
+        self.addAsyncCleanup(close_drive)
+        drive_sock.inbox.put_nowait(Envelope("session.create", {
+            "mode": "drive", "drive_consent": True, "target_app": "com.apple.Notes",
+            "capabilities": ["task.started", "voice.observe"],
+            "owner_nonce": "nonce-drive-voice",
+            "owner_proof": make_owner_proof("test-owner", "nonce-drive-voice"),
+        }).to_json())
+        drive_created = await asyncio.wait_for(drive_sock.sent.get(), 1)
+        self.assertEqual(drive_created.type, "session.created")
+        drive_sid = drive_created.session
+        self.assertNotEqual(drive_sid, self.sid)
+
+        drive_sock.inbox.put_nowait(Envelope("ax.elements", {
+            "active_app": "com.apple.Notes", "elements": [],
+        }, session=drive_sid).to_json())
+        drive_sock.inbox.put_nowait(Envelope("live.start", {"language_hint": "hi"}, session=drive_sid).to_json())
+        self.assertEqual((await asyncio.wait_for(drive_sock.sent.get(), 1)).data["state"], "listening")
+        drive_sock.inbox.put_nowait(encode_media_frame(MediaKind.AUDIO_IN, self._speech_clip(), 1))
+        drive_query = await asyncio.wait_for(drive_sock.sent.get(), 1)
+        self.assertEqual(drive_query.type, "ax.query")
+        drive_key = drive_query.data["request_id"]
+        self.assertNotEqual(bg_key, drive_key)
+
+        # Answering Background's query on Drive session or Drive's query on Background fails closed.
+        drive_sock.inbox.put_nowait(Envelope("ax.result", {
+            "request_id": bg_key, "active_app": "com.apple.Notes", "elements": [],
+        }, session=drive_sid).to_json())
+        err_drive = await asyncio.wait_for(drive_sock.sent.get(), 1)
+        self.assertEqual(err_drive.data["code"], "unexpected_observation")
+
+        self.submit("ax.result", request_id=drive_key, active_app=app, elements=[])
+        self.assertEqual((await self.read("error")).data["code"], "unexpected_observation")
+
+        # Background still holds its original target_app and rejects cross-app refresh.
+        self.submit("ax.result", request_id=bg_key, active_app="com.apple.Safari", elements=[])
+        self.assertEqual((await self.read("task.updated")).data["task"]["status"], "stale")
+        self.assertEqual(self.session.active_app, app)
+        self.assertFalse(self.session.tasks)
+
+    def _speech_clip(self):
+        if __package__:
+            from .test_voice_session import CLIP
+        else:
+            from test_voice_session import CLIP
+        return CLIP

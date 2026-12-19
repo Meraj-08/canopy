@@ -84,4 +84,28 @@ struct WindowExecutionTests {
         #expect(history.begin())
         history.finish()
     }
+
+    @Test @MainActor func crossSessionHistoriesAndDisplayReorderRemainIsolated() {
+        let reordered = WindowDisplay.destination("left on display 2", window: initial, displays: [aboveLeft, main])
+        #expect(reordered == CGRect(x: 0, y: 25, width: 720, height: 825))
+        #expect(WindowDisplay.canRestore(CGRect(x: -1000, y: -150, width: 600, height: 400), displays: [aboveLeft, main]))
+
+        let window = AXUIElementCreateApplication(getpid())
+        let sessionA = WindowHistory()
+        let sessionB = WindowHistory()
+        let bundle = "com.example.test"
+        let applied = main.workArea
+        sessionA.record(.init(window: window, pid: getpid(), bundle: bundle, original: initial, applied: applied))
+
+        #expect(sessionA.begin())
+        #expect(sessionB.pending(window: window, pid: getpid(), bundle: bundle, frame: applied) == nil)
+        #expect(sessionB.begin())
+        sessionB.finish()
+        sessionA.finish()
+
+        sessionB.restored()
+        #expect(sessionA.pending(window: window, pid: getpid(), bundle: bundle, frame: applied)?.original == initial)
+        sessionA.restored()
+        #expect(sessionA.pending(window: window, pid: getpid(), bundle: bundle, frame: applied) == nil)
+    }
 }
