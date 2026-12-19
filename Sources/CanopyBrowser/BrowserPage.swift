@@ -4,6 +4,11 @@ import WebKit
 @MainActor
 final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
     let target: WebTarget
+    let profile: BrowserProfile
+    let tabID: String
+    let windowID: UInt32
+    let isPrivateOrIncognito: Bool
+
     @Published var search: String
     @Published private(set) var location: URL?
     @Published private(set) var loading = false
@@ -21,12 +26,34 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     private let loadRequest: (WKWebView, URLRequest) -> WKNavigation?
 
     @Published private(set) var evidence: String?
+    @Published private(set) var structuredEvidence: StructuredTableEvidence?
+    @Published private(set) var structuredVerification: StructuredEvidenceVerification?
     private var observation = UUID()
 
     private(set) var navigationID: UUID?
     private var requested: WKNavigation?
     private(set) var verifiedEvidence: (url: URL, summary: String)?
     private(set) var reading = false
+
+    var tabIdentity: BrowserTabIdentity? {
+        guard let url = page?.url ?? location else { return nil }
+        return BrowserTabIdentity(
+            profile: profile,
+            windowID: windowID,
+            tabID: tabID,
+            tabIndex: nil,
+            title: page?.title ?? "",
+            url: url,
+            isActiveTab: navigationID != nil || page != nil,
+            isFocusedWindow: page != nil,
+            isPrivateOrIncognito: isPrivateOrIncognito
+        )
+    }
+
+    static func resolveTab(request: BrowserTargetRequest, among pages: [BrowserPage]) -> BrowserTargetResolution {
+        let identities = pages.compactMap(\.tabIdentity)
+        return BrowserTargetResolver.resolve(request: request, candidates: identities)
+    }
 
     func relinquish() {
         clearVideo()
@@ -62,15 +89,165 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         }
     }
 
+    private struct DOMTableSnapshot: Decodable {
+        let url: String
+        let title: String
+        let challenge: Bool
+        let overflow: Bool
+        let headers: [String]
+        let rows: [[String]]
+        let text: String
+    }
+
+    /// Reads visible table/row DOM structures inside an isolated content world and runs
+    /// deterministic verification without relying on planner/model claims.
+    func extractStructuredEvidence(
+        query: DepartureVerificationQuery = DepartureVerificationQuery()
+    ) async throws -> StructuredEvidenceVerification {
+        guard let view = page, let source = view.url, !loading, !view.isLoading, error == nil else {
+            throw WebTaskError.navigationChanged
+        }
+        if needsCheck || WebTarget.humanCheck(source, title: view.title) {
+            needsCheck = true
+            invalidateEvidence()
+            throw WebTaskError.humanCheck
+        }
+
+        let token = UUID()
+        observation = token
+        reading = true
+        defer {
+            if observation == token {
+                reading = false
+            }
+        }
+
+        let script = #"""
+        (() => {
+          const visible = e => {
+            if (!e || e.closest('[hidden],[inert],[aria-hidden="true"]')) return false;
+            if (!Array.from(e.getClientRects()).some(r => r.width > 0 && r.height > 0)) return false;
+            for (let node = e; node; node = node.parentElement) {
+              const style = getComputedStyle(node);
+              if (style.display === 'none' || style.visibility !== 'visible' || style.opacity === '0') return false;
+            }
+            return true;
+          };
+          const bodyText = (document.body?.innerText ?? '').slice(0, 50000);
+          const headText = bodyText.slice(0, 8000);
+          const challenge = /verify (that )?you are (a )?human|unusual traffic from|confirm you.re not a bot/i.test(headText)
+            || Array.from(document.querySelectorAll('iframe[src*="captcha"],iframe[src*="challenges.cloudflare.com"],.g-recaptcha,#challenge-form')).some(visible);
+          const headers = [];
+          const rows = [];
+          let overflow = false;
+          if (!challenge) {
+            const headerEls = document.querySelectorAll('table th, [role="table"] [role="columnheader"]');
+            for (const h of headerEls) {
+              if (!visible(h)) continue;
+              const t = (h.innerText || '').trim().slice(0, 128);
+              if (t && headers.length < 32) headers.push(t);
+            }
+            const rowEls = document.querySelectorAll('table tr, [role="table"] [role="row"], [data-departure-row], [data-row]');
+            if (rowEls.length > 500) overflow = true;
+            for (const r of Array.from(rowEls).slice(0, 500)) {
+              if (!visible(r)) continue;
+              const cellEls = r.querySelectorAll('td, [role="cell"], [role="gridcell"], [data-cell]');
+              const cells = [];
+              for (const c of cellEls) {
+                if (!visible(c)) continue;
+                const t = (c.innerText || '').trim().slice(0, 512);
+                if (t) cells.push(t);
+              }
+              if (cells.length >= 2) rows.push(cells);
+            }
+          }
+          return JSON.stringify({
+            url: location.href,
+            title: document.title || '',
+            challenge,
+            overflow,
+            headers,
+            rows,
+            text: bodyText
+          });
+        })()
+        """#
+
+        let rawJSON: String = try await withCheckedThrowingContinuation { continuation in
+            view.evaluateJavaScript(script, in: nil, in: .defaultClient) { result in
+                guard case .success(let value) = result, let json = value as? String else {
+                    continuation.resume(throwing: WebTaskError.navigationChanged)
+                    return
+                }
+                continuation.resume(returning: json)
+            }
+        }
+
+        try Task.checkCancellation()
+        guard self.page === view, view.url == source, self.observation == token,
+              !self.loading, !view.isLoading,
+              let snapshot = try? JSONDecoder().decode(DOMTableSnapshot.self, from: Data(rawJSON.utf8)),
+              URL(string: snapshot.url) == source else {
+            throw WebTaskError.navigationChanged
+        }
+
+        if snapshot.challenge || WebTarget.humanCheck(source, title: snapshot.title) {
+            needsCheck = true
+            invalidateEvidence()
+            throw WebTaskError.humanCheck
+        }
+
+        let extractedRows = snapshot.rows.enumerated().map { index, cells in
+            ExtractedTableRow(rowIndex: index, cells: cells)
+        }
+        let verification = PageEvidence.verifyDepartures(
+            for: target,
+            url: source,
+            title: snapshot.title,
+            headers: snapshot.headers,
+            rows: extractedRows,
+            text: snapshot.text,
+            query: query
+        )
+        structuredVerification = verification
+        structuredEvidence = verification.evidence
+
+        if verification.verified, !verification.earliestDepartures.isEmpty {
+            let summary = verification.earliestDepartures.map {
+                "\($0.serviceIdentifier) @ \($0.departureTime) (\($0.travelDate))"
+            }.joined(separator: " · ")
+            evidence = summary
+            verifiedEvidence = (source, summary)
+        } else if let failure = verification.failure {
+            evidence = failure.localizedDescription
+            verifiedEvidence = nil
+        }
+
+        return verification
+    }
+
     private func invalidateEvidence() {
         observation = UUID()
         reading = false
         verifiedEvidence = nil
         evidence = nil
+        structuredEvidence = nil
+        structuredVerification = nil
     }
 
-    init(_ target: WebTarget, loadRequest: @escaping (WKWebView, URLRequest) -> WKNavigation? = { $0.load($1) }) {
+    init(
+        _ target: WebTarget,
+        profile: BrowserProfile = BrowserProfile(id: "canopy-default", name: "Canopy", browserBundleID: "com.canopy.WebKit"),
+        tabID: String = UUID().uuidString,
+        windowID: UInt32 = 0,
+        isPrivateOrIncognito: Bool = false,
+        loadRequest: @escaping (WKWebView, URLRequest) -> WKNavigation? = { $0.load($1) }
+    ) {
         self.target = target
+        self.profile = profile
+        self.tabID = tabID
+        self.windowID = windowID
+        self.isPrivateOrIncognito = isPrivateOrIncognito
         self.search = target.seed
         self.loadRequest = loadRequest
     }

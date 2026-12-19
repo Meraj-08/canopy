@@ -1,30 +1,179 @@
 import AppKit
 import ApplicationServices
 
+/// Tolerance thresholds for independent post-move window frame verification.
+public struct FrameVerificationTolerance: Equatable, Sendable {
+    public let positionPt: CGFloat
+    public let sizePt: CGFloat
+
+    public static let standard = FrameVerificationTolerance(positionPt: 2.0, sizePt: 2.0)
+
+    public init(positionPt: CGFloat = 2.0, sizePt: CGFloat = 2.0) {
+        self.positionPt = max(0, positionPt)
+        self.sizePt = max(0, sizePt)
+    }
+
+    public static func forDisplay(scale: CGFloat) -> Self {
+        let s = scale > 0 ? scale : 1.0
+        let pt = max(2.0, (2.0 / s).rounded(.up))
+        return Self(positionPt: pt, sizePt: pt)
+    }
+}
+
+/// Ordered atomic steps to migrate a window safely across mixed-size / mixed-DPI displays.
+public enum WindowFrameStep: Equatable, Sendable {
+    case resize(CGSize)
+    case move(CGPoint)
+}
+
+/// Independent outcome from reading back a window's actual post-move AX frame.
+public enum FrameVerificationResult: Equatable, Sendable {
+    case verified(actual: CGRect, displayID: UInt32, positionError: CGSize, sizeError: CGSize)
+    case partial(actual: CGRect, displayID: UInt32, reason: String)
+    case mismatch(actual: CGRect?, reason: String)
+
+    public var isVerified: Bool {
+        if case .verified = self { return true }
+        return false
+    }
+
+    public var isPartial: Bool {
+        if case .partial = self { return true }
+        return false
+    }
+}
+
 /// Set and read back the exact observed AX window, without driving the system mouse.
-enum WindowPlacement {
-    static func destination(position: String, window: CGRect, workArea: CGRect) -> CGRect? {
+public enum WindowPlacement {
+    public static func destination(position: String, window: CGRect, workArea: CGRect) -> CGRect? {
+        guard !workArea.isEmpty, !workArea.isNull, !workArea.isInfinite else { return nil }
         let half = workArea.width / 2
         let height = workArea.height / 2
-        switch position {
-        case "left": return CGRect(x: workArea.minX, y: workArea.minY, width: half, height: workArea.height)
-        case "right": return CGRect(x: workArea.midX, y: workArea.minY, width: half, height: workArea.height)
-        case "top left": return CGRect(x: workArea.minX, y: workArea.minY, width: half, height: height)
-        case "top right": return CGRect(x: workArea.midX, y: workArea.minY, width: half, height: height)
-        case "bottom left": return CGRect(x: workArea.minX, y: workArea.midY, width: half, height: height)
-        case "bottom right": return CGRect(x: workArea.midX, y: workArea.midY, width: half, height: height)
+        let normalized = position.lowercased()
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+        switch normalized {
+        case "left", "left half":
+            return CGRect(x: workArea.minX, y: workArea.minY, width: half, height: workArea.height)
+        case "right", "right half":
+            return CGRect(x: workArea.midX, y: workArea.minY, width: half, height: workArea.height)
+        case "top half":
+            return CGRect(x: workArea.minX, y: workArea.minY, width: workArea.width, height: height)
+        case "bottom half":
+            return CGRect(x: workArea.minX, y: workArea.midY, width: workArea.width, height: height)
+        case "top left":
+            return CGRect(x: workArea.minX, y: workArea.minY, width: half, height: height)
+        case "top right":
+            return CGRect(x: workArea.midX, y: workArea.minY, width: half, height: height)
+        case "bottom left":
+            return CGRect(x: workArea.minX, y: workArea.midY, width: half, height: height)
+        case "bottom right":
+            return CGRect(x: workArea.midX, y: workArea.midY, width: half, height: height)
         case "center":
             let width = min(window.width, workArea.width)
             let h = min(window.height, workArea.height)
-            return CGRect(x: workArea.midX-width/2, y: workArea.midY-h/2, width: width, height: h)
-        case "maximize": return workArea
-        default: return nil
+            return CGRect(x: workArea.midX - width / 2, y: workArea.midY - h / 2, width: width, height: h)
+        case "maximize":
+            return workArea
+        default:
+            return nil
         }
     }
 
-    static func matches(_ a: CGRect, _ b: CGRect) -> Bool {
-        abs(a.minX-b.minX) <= 2 && abs(a.minY-b.minY) <= 2 &&
-        abs(a.width-b.width) <= 2 && abs(a.height-b.height) <= 2
+    public static func matches(_ a: CGRect, _ b: CGRect, tolerance: FrameVerificationTolerance = .standard) -> Bool {
+        abs(a.minX - b.minX) <= tolerance.positionPt &&
+        abs(a.minY - b.minY) <= tolerance.positionPt &&
+        abs(a.width - b.width) <= tolerance.sizePt &&
+        abs(a.height - b.height) <= tolerance.sizePt
+    }
+
+    /// Shrink before moving, grow on the destination display, then re-anchor origin.
+    public static func resizeMovePlan(from old: CGRect, to target: CGRect) -> [WindowFrameStep] {
+        let intermediate = CGSize(width: min(old.width, target.width), height: min(old.height, target.height))
+        var steps: [WindowFrameStep] = []
+        if intermediate != old.size {
+            steps.append(.resize(intermediate))
+        }
+        steps.append(.move(target.origin))
+        if intermediate != target.size {
+            steps.append(.resize(target.size))
+            steps.append(.move(target.origin))
+        }
+        return steps
+    }
+
+    /// Independently verifies a read-back AX frame against the requested destination, display containment,
+    /// menu-bar/notch work-area bounds, tolerance thresholds, and optional app minimum window sizes.
+    public static func verifyMove(
+        requested: CGRect,
+        actual: CGRect,
+        original: CGRect,
+        targetDisplay: WindowDisplay,
+        displays: [WindowDisplay],
+        minimumSize: CGSize? = nil,
+        tolerance: FrameVerificationTolerance = .standard
+    ) -> FrameVerificationResult {
+        guard !actual.isEmpty, !actual.isNull, !actual.isInfinite,
+              actual.minX.isFinite, actual.minY.isFinite, actual.width.isFinite, actual.height.isFinite,
+              actual.width > 0, actual.height > 0 else {
+            return .mismatch(actual: nil, reason: "Invalid or empty post-move AX frame.")
+        }
+
+        if targetDisplay.activeSpace?.isFullScreenSpace == true {
+            return .mismatch(actual: actual, reason: "Destination display hosts a full-screen Space.")
+        }
+
+        guard case .resolved(let actualDisplay, _) = WindowDisplay.resolveDisplay(containing: actual, in: displays) else {
+            return .mismatch(actual: actual, reason: "Post-move frame does not resolve to an unambiguous display.")
+        }
+
+        let sameDisplay: Bool
+        if targetDisplay.id != 0 && actualDisplay.id != 0 {
+            sameDisplay = actualDisplay.id == targetDisplay.id && actualDisplay.bounds == targetDisplay.bounds
+        } else {
+            sameDisplay = actualDisplay.bounds == targetDisplay.bounds
+        }
+
+        if !sameDisplay {
+            if matches(actual, original, tolerance: tolerance) {
+                return .mismatch(actual: actual, reason: "Window stayed at original frame instead of moving to target display.")
+            }
+            return .mismatch(actual: actual, reason: "Window landed on display \(actualDisplay.id) instead of target display \(targetDisplay.id).")
+        }
+
+        let work = targetDisplay.workArea
+        if actual.minY < work.minY - tolerance.positionPt {
+            return .mismatch(actual: actual, reason: "Window overlaps menu bar or notch above safe workArea.")
+        }
+        if actual.minX < work.minX - tolerance.positionPt ||
+           actual.maxX > work.maxX + tolerance.positionPt ||
+           actual.maxY > work.maxY + tolerance.positionPt {
+            if !matches(actual, original, tolerance: tolerance) {
+                return .partial(actual: actual, displayID: targetDisplay.id,
+                                reason: "Window moved onto target display but extends past workArea edge.")
+            }
+            return .mismatch(actual: actual, reason: "Window frame lies outside destination workArea.")
+        }
+
+        let posErr = CGSize(width: abs(actual.minX - requested.minX), height: abs(actual.minY - requested.minY))
+        let sizeErr = CGSize(width: abs(actual.width - requested.width), height: abs(actual.height - requested.height))
+        if posErr.width <= tolerance.positionPt && posErr.height <= tolerance.positionPt &&
+           sizeErr.width <= tolerance.sizePt && sizeErr.height <= tolerance.sizePt {
+            return .verified(actual: actual, displayID: targetDisplay.id, positionError: posErr, sizeError: sizeErr)
+        }
+
+        if !matches(actual, original, tolerance: tolerance) {
+            if let minimumSize,
+               actual.width >= minimumSize.width - tolerance.sizePt,
+               actual.height >= minimumSize.height - tolerance.sizePt {
+                return .partial(actual: actual, displayID: targetDisplay.id,
+                                reason: "App minimum size constraints clamped final dimensions; inverse recorded.")
+            }
+            return .partial(actual: actual, displayID: targetDisplay.id,
+                            reason: "Window moved partially on target display; exact frame tolerance missed.")
+        }
+
+        return .mismatch(actual: actual, reason: "Window constraints prevented placement; frame unchanged.")
     }
 
     @MainActor static func matchesTarget(_ action: DesktopAction, bundle: String) -> Bool {
@@ -69,17 +218,21 @@ enum WindowPlacement {
         let displays = WindowDisplay.current()
         let position = action.kind == "maximize" ? "maximize" : action.args.position ?? ""
         let destination: CGRect
+        let targetDisplay: WindowDisplay?
         if position == "undo" {
             guard let change = history.pending(window: window, pid: pid, bundle: bundle, frame: frame),
-                  WindowDisplay.canRestore(change.original, displays: displays) else {
+                  WindowDisplay.canRestore(change.original, displays: displays),
+                  case .resolved(let restoreDisplay, _) = WindowDisplay.resolveDisplay(containing: change.original, in: displays) else {
                 return .failure("Undo requires the same window, unchanged placement and original display")
             }
             destination = change.original
+            targetDisplay = restoreDisplay
         } else {
-            guard let requested = WindowDisplay.destination(position, window: frame, displays: displays) else {
-                return .failure("Unsupported placement or off-screen frame")
+            guard let resolved = WindowDisplay.resolveDestination(position, window: frame, displays: displays) else {
+                return .failure("Unsupported, ambiguous or off-screen display placement")
             }
-            destination = requested
+            destination = resolved.frame
+            targetDisplay = resolved.display
         }
         if matches(frame, destination) { return .success("AX placement already matched") }
         let resizing = frame.size != destination.size
@@ -91,19 +244,50 @@ enum WindowPlacement {
         // Shrink before moving, grow on the destination display. A single large
         // resize on a smaller source monitor may be silently clamped by AppKit.
         guard setFrame(window, from: frame, to: destination, authority: authority) else {
+            if let actual = AXTreeCrawler.frameAttribute(window), !matches(actual, frame), position != "undo" {
+                history.record(.init(window: window, pid: pid, bundle: bundle, original: frame, applied: actual))
+                return .partialPlacement("Window rejected part of the placement; inverse recorded for undo.")
+            }
             return .failure("Window rejected part of the placement. Check its frame.")
         }
+
+        let tolerance = FrameVerificationTolerance.forDisplay(scale: targetDisplay?.scale ?? 1.0)
+        var lastActual: CGRect?
         for _ in 0..<16 {
             guard !Task.isCancelled else { return .failure("Placement interrupted") }
-            if let actual = AXTreeCrawler.frameAttribute(window), matches(actual, destination) {
-                if position == "undo" {
-                    history.restored()
-                    return .success("AX original window position and size restored")
+            if let actual = AXTreeCrawler.frameAttribute(window) {
+                lastActual = actual
+                if let targetDisplay {
+                    let verification = verifyMove(
+                        requested: destination,
+                        actual: actual,
+                        original: frame,
+                        targetDisplay: targetDisplay,
+                        displays: displays,
+                        tolerance: tolerance
+                    )
+                    if case .verified = verification {
+                        if position == "undo" {
+                            history.restored()
+                            return .success("AX original window position and size restored")
+                        }
+                        history.record(.init(window: window, pid: pid, bundle: bundle, original: frame, applied: actual))
+                        return .success("AX position and size matched")
+                    }
+                } else if matches(actual, destination, tolerance: tolerance) {
+                    if position == "undo" {
+                        history.restored()
+                        return .success("AX original window position and size restored")
+                    }
+                    history.record(.init(window: window, pid: pid, bundle: bundle, original: frame, applied: actual))
+                    return .success("AX position and size matched")
                 }
-                history.record(.init(window: window, pid: pid, bundle: bundle, original: frame, applied: actual))
-                return .success("AX position and size matched")
             }
             try? await Task.sleep(for: .milliseconds(50))
+        }
+        if let actual = lastActual, !matches(actual, frame, tolerance: tolerance), position != "undo" {
+            history.record(.init(window: window, pid: pid, bundle: bundle, original: frame, applied: actual))
+            return .partialPlacement("Window placement partially applied; inverse recorded for undo.")
         }
         return .failure("Window constraints prevented exact placement. Check its frame.")
     }
@@ -121,22 +305,16 @@ enum WindowPlacement {
 
     private static func setFrame(_ window: AXUIElement, from old: CGRect, to target: CGRect,
                                  authority: LiveExecutionAuthority) -> Bool {
-        func setSize(_ size: CGSize) -> Bool {
-            var size = size
-            guard !Task.isCancelled, let sizeValue = AXValueCreate(.cgSize, &size) else { return false }
-            return window.set(kAXSizeAttribute, sizeValue, authority: authority)
-        }
-        var origin = target.origin
-        guard let point = AXValueCreate(.cgPoint, &origin) else { return false }
-        let intermediate = CGSize(width: min(old.width, target.width), height: min(old.height, target.height))
-        if intermediate != old.size && !setSize(intermediate) { return false }
-        guard !Task.isCancelled,
-              window.set(kAXPositionAttribute, point, authority: authority) else {
-            return false
-        }
-        if intermediate != target.size {
-            guard setSize(target.size), !Task.isCancelled else { return false }
-            return window.set(kAXPositionAttribute, point, authority: authority)
+        for step in resizeMovePlan(from: old, to: target) {
+            guard !Task.isCancelled else { return false }
+            switch step {
+            case .resize(var size):
+                guard let sizeValue = AXValueCreate(.cgSize, &size),
+                      window.set(kAXSizeAttribute, sizeValue, authority: authority) else { return false }
+            case .move(var origin):
+                guard let point = AXValueCreate(.cgPoint, &origin),
+                      window.set(kAXPositionAttribute, point, authority: authority) else { return false }
+            }
         }
         return true
     }

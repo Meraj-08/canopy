@@ -20,6 +20,7 @@ let package = Package(
         .target(name: "CanopyCore"),
         .target(name: "CanopyCursor"),
         .target(name: "CanopyAX", dependencies: ["CanopyCore"]),
+        .testTarget(name: "CanopyAXTests", dependencies: ["CanopyAX", "CanopyCore"]),
         .target(name: "CanopyBrainClient"),
         .testTarget(name: "CanopyBrainClientTests", dependencies: ["CanopyBrainClient"]),
         .target(name: "CanopyOverlay"),

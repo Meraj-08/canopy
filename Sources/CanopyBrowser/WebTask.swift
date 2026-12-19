@@ -4,7 +4,7 @@ import WebKit
 public enum WebJob: Sendable, Equatable {
     case trains, weather(String), route(String), video(String)
 
-    var target: WebTarget {
+    public var target: WebTarget {
         switch self {
         case .trains: .rail
         case .weather: .weather
@@ -13,7 +13,7 @@ public enum WebJob: Sendable, Equatable {
         }
     }
 
-    func query() throws -> String {
+    public func query() throws -> String {
         let raw: String
         switch self {
         case .trains: return target.seed
@@ -30,7 +30,7 @@ public enum WebJob: Sendable, Equatable {
 
     /// Limit returned evidence to the original query. Redirects to login, consent
     /// or another search are left open for a person to handle.
-    func accepts(_ url: URL) -> Bool {
+    public func accepts(_ url: URL) -> Bool {
         guard WebTarget.permitted(url), url.port == nil,
               let query = try? query(), let original = target.destination(query),
               original.host == url.host else { return false }
@@ -40,7 +40,13 @@ public enum WebJob: Sendable, Equatable {
             return matches.count == 1 ? matches.first?.value : nil
         }
         switch self {
-        case .trains: return url.path == original.path
+        case .trains:
+            guard url.path == original.path else { return false }
+            let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            if let dateParam = items.first(where: { $0.name.caseInsensitiveCompare("date") == .orderedSame })?.value {
+                return WebTarget.isValidISODate(dateParam)
+            }
+            return true
         case .weather: return url.path == "/search" && parameter("q") == query
         case .video: return url.path == "/results" && parameter("search_query") == query
         case .route:
@@ -79,6 +85,10 @@ public final class WebTask {
     private var deadline = ContinuousClock.now
     private var nextRead = ContinuousClock.now
 
+    public private(set) var boundTab: BrowserTabIdentity?
+    public private(set) var lastBlocker: BrowserTargetBlocker?
+    public private(set) var lastVerification: StructuredEvidenceVerification?
+
     public init() {}
 
     public func start(_ job: WebJob) throws {
@@ -95,6 +105,9 @@ public final class WebTask {
         guard let id = page.navigationID else { throw WebTaskError.unavailable }
         Self.owner = self
         run = (job, page, id)
+        boundTab = page.tabIdentity
+        lastBlocker = nil
+        lastVerification = nil
         deadline = .now.advanced(by: .seconds(42))
         nextRead = .now
     }
@@ -137,6 +150,103 @@ public final class WebTask {
     public func cancel() {
         if let run, run.page.navigationID == run.id { run.page.cancel() }
         release()
+    }
+
+    /// Resolves and binds a specific browser profile, window, and tab before running or verifying evidence.
+    /// Wrong-profile, ambiguous-title, or challenge-gated tabs fail closed with `BrowserTargetBlocker`.
+    @discardableResult
+    public func bindTarget(
+        request: BrowserTargetRequest,
+        candidates: [BrowserTabIdentity]
+    ) throws -> BrowserTabIdentity {
+        try Task.checkCancellation()
+        lastBlocker = nil
+        switch BrowserTargetResolver.resolve(request: request, candidates: candidates) {
+        case .matched(let tab):
+            boundTab = tab
+            return tab
+        case .blocked(let blocker):
+            boundTab = nil
+            lastBlocker = blocker
+            throw blocker
+        }
+    }
+
+    /// Revalidates the previously bound profile/window/tab and independently verifies structured row evidence.
+    public func verifyBoundEvidence(
+        for job: WebJob,
+        currentCandidates: [BrowserTabIdentity],
+        headers: [String] = [],
+        rows: [ExtractedTableRow] = [],
+        text: String = "",
+        query: DepartureVerificationQuery = DepartureVerificationQuery(),
+        requireActiveTab: Bool = false
+    ) throws -> StructuredEvidenceVerification {
+        try Task.checkCancellation()
+        guard let bound = boundTab else {
+            let blocker = BrowserTargetBlocker.noMatchingTab
+            lastBlocker = blocker
+            throw blocker
+        }
+        switch BrowserTargetResolver.revalidate(
+            bound: bound,
+            currentCandidates: currentCandidates,
+            requireActiveTab: requireActiveTab
+        ) {
+        case .blocked(let blocker):
+            boundTab = nil
+            lastBlocker = blocker
+            throw blocker
+        case .matched(let current):
+            guard job.accepts(current.url) else {
+                let blocker = BrowserTargetBlocker.originMismatch(
+                    expected: bound.origin ?? job.target.destination(job.target.seed)?.absoluteString ?? "",
+                    actual: current.url.absoluteString
+                )
+                lastBlocker = blocker
+                throw blocker
+            }
+            let verification = PageEvidence.verifyDepartures(
+                for: job.target,
+                url: current.url,
+                title: current.title,
+                headers: headers,
+                rows: rows,
+                text: text,
+                query: query
+            )
+            lastVerification = verification
+            return verification
+        }
+    }
+
+    func bindPage(
+        _ job: WebJob,
+        request: BrowserTargetRequest,
+        among pages: [BrowserPage],
+        query: DepartureVerificationQuery = DepartureVerificationQuery()
+    ) async throws -> StructuredEvidenceVerification {
+        try Task.checkCancellation()
+        let identities = pages.compactMap(\.tabIdentity)
+        let tab = try bindTarget(request: request, candidates: identities)
+        guard let page = pages.first(where: { $0.tabID == tab.tabID }),
+              let view = page.page, let url = view.url, job.accepts(url) else {
+            let blocker = BrowserTargetBlocker.tabSwappedOrMoved(expectedTabID: tab.tabID, actualTabID: nil)
+            lastBlocker = blocker
+            throw blocker
+        }
+        let verification = try await page.extractStructuredEvidence(query: query)
+        // Revalidate after async extraction so tab/profile swaps during JS execution are rejected.
+        let postIdentities = pages.compactMap(\.tabIdentity)
+        switch BrowserTargetResolver.revalidate(bound: tab, currentCandidates: postIdentities) {
+        case .blocked(let blocker):
+            boundTab = nil
+            lastBlocker = blocker
+            throw blocker
+        case .matched:
+            lastVerification = verification
+            return verification
+        }
     }
 
     private func release() {
