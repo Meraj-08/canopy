@@ -1,7 +1,7 @@
 import AVFoundation
 import Foundation
 
-/// Pure-Swift PCM16 24kHz mono converter and RMS audio-level meter for live voice streaming.
+/// Pure-Swift PCM16 24kHz mono converter and RMS audio-level meter for live voice input streaming.
 public enum PCM16Resampler {
     public static let targetSampleRate: Double = 24_000.0
 
@@ -11,7 +11,8 @@ public enum PCM16Resampler {
         var data = Data(capacity: samples.count * 2)
         var sumSq: Double = 0.0
         for s in samples {
-            let clamped = max(-1.0, min(1.0, s))
+            let finite = s.isFinite ? s : 0.0
+            let clamped = max(-1.0, min(1.0, finite))
             sumSq += Double(clamped * clamped)
             var int16 = Int16((clamped * 32767.0).rounded()).littleEndian
             withUnsafeBytes(of: &int16) { data.append(contentsOf: $0) }
@@ -38,17 +39,190 @@ public enum PCM16Resampler {
     }
 }
 
+/// Architectural guardrail: Canopy is strictly audio-input-only; all model replies are written.
+public enum AudioOutputPolicy {
+    public static let isAudioOutputEnabled: Bool = false
+    public static let rejectionReason: String = "Canopy is audio-input-only; model audio playback is disabled."
+}
+
+public enum AudioOutputGuardError: Error, Sendable, Equatable {
+    case audioOutputDisabled
+}
+
+/// Generation-tagged, input-only PCM16 audio chunk held in volatile memory until drained or purged.
+public struct AudioCaptureChunk: Sendable, Equatable {
+    public let seq: UInt32
+    public let generation: UInt64
+    public let pcm16: Data
+    public let rms: Double
+    public let timestamp: Double
+    public let isInputOnly: Bool
+
+    public init(
+        seq: UInt32,
+        generation: UInt64,
+        pcm16: Data,
+        rms: Double,
+        timestamp: Double = Date().timeIntervalSince1970
+    ) {
+        self.seq = seq
+        self.generation = generation
+        self.pcm16 = pcm16
+        self.rms = rms
+        self.timestamp = timestamp
+        self.isInputOnly = true
+    }
+}
+
+/// Bounded volatile buffer for microphone PCM16 chunks with coalescing drop-oldest
+/// under backpressure, generation validation, and instant byte-wipe on Stop/revocation.
+public struct BoundedAudioChunkBuffer: Sendable {
+    public let maxChunks: Int
+    public let maxBytes: Int
+    public private(set) var generation: UInt64 = 0
+    public private(set) var isRevoked: Bool = false
+    public private(set) var nextSeq: UInt32 = 0
+    public private(set) var droppedSupersededCount: Int = 0
+    public private(set) var droppedStaleGenerationCount: Int = 0
+    public private(set) var purgedChunksCount: Int = 0
+    public private(set) var purgedBytesCount: Int = 0
+
+    private var chunks: [AudioCaptureChunk] = []
+    private var bufferedBytes: Int = 0
+
+    public init(maxChunks: Int = 16, maxBytes: Int = 192_000) {
+        self.maxChunks = max(1, maxChunks)
+        self.maxBytes = max(2, maxBytes)
+    }
+
+    public var count: Int { chunks.count }
+    public var totalBufferedBytes: Int { bufferedBytes }
+    public var isEmpty: Bool { chunks.isEmpty }
+
+    @discardableResult
+    public mutating func push(
+        pcm16: Data,
+        rms: Double,
+        timestamp: Double = Date().timeIntervalSince1970,
+        generation explicitGeneration: UInt64? = nil
+    ) -> AudioCaptureChunk? {
+        guard !isRevoked else { return nil }
+        if let explicitGeneration, explicitGeneration != generation {
+            droppedStaleGenerationCount += 1
+            return nil
+        }
+        guard !pcm16.isEmpty, pcm16.count % 2 == 0 else { return nil }
+        guard pcm16.count <= maxBytes else {
+            droppedSupersededCount += 1
+            return nil
+        }
+
+        while !chunks.isEmpty && (chunks.count >= maxChunks || bufferedBytes + pcm16.count > maxBytes) {
+            let dropped = chunks.removeFirst()
+            bufferedBytes = max(0, bufferedBytes - dropped.pcm16.count)
+            droppedSupersededCount += 1
+        }
+
+        nextSeq &+= 1
+        if nextSeq == 0 { nextSeq = 1 }
+        let chunk = AudioCaptureChunk(
+            seq: nextSeq,
+            generation: generation,
+            pcm16: pcm16,
+            rms: rms,
+            timestamp: timestamp
+        )
+        chunks.append(chunk)
+        bufferedBytes += pcm16.count
+        return chunk
+    }
+
+    public mutating func drainCurrent() -> [AudioCaptureChunk] {
+        guard !isRevoked else {
+            _ = wipeQueue()
+            return []
+        }
+        let valid = chunks.filter { $0.generation == generation }
+        droppedStaleGenerationCount += chunks.count - valid.count
+        chunks.removeAll(keepingCapacity: false)
+        bufferedBytes = 0
+        return valid
+    }
+
+    @discardableResult
+    public mutating func revokeAndPurge() -> (generation: UInt64, purgedChunks: Int, purgedBytes: Int) {
+        isRevoked = true
+        generation &+= 1
+        let wiped = wipeQueue()
+        purgedChunksCount += wiped.chunks
+        purgedBytesCount += wiped.bytes
+        return (generation, wiped.chunks, wiped.bytes)
+    }
+
+    @discardableResult
+    public mutating func purge() -> (purgedChunks: Int, purgedBytes: Int) {
+        let wiped = wipeQueue()
+        purgedChunksCount += wiped.chunks
+        purgedBytesCount += wiped.bytes
+        return (purgedChunks: wiped.chunks, purgedBytes: wiped.bytes)
+    }
+
+    @discardableResult
+    public mutating func resetForNewSession() -> UInt64 {
+        isRevoked = false
+        generation &+= 1
+        _ = wipeQueue()
+        return generation
+    }
+
+    private mutating func wipeQueue() -> (chunks: Int, bytes: Int) {
+        let count = chunks.count
+        let bytes = bufferedBytes
+        while !chunks.isEmpty {
+            var dropped = chunks.removeLast().pcm16
+            if !dropped.isEmpty {
+                dropped.resetBytes(in: 0..<dropped.count)
+            }
+            dropped.removeAll(keepingCapacity: false)
+        }
+        chunks.removeAll(keepingCapacity: false)
+        bufferedBytes = 0
+        return (count, bytes)
+    }
+}
+
 /// Captures live microphone audio via `AVAudioEngine` (24kHz mono PCM16).
+///
+/// The capture engine has no output path. All playback attempts are rejected.
 @MainActor
 public final class AudioCaptureStreamer {
+    public static let audioOutputEnabled: Bool = AudioOutputPolicy.isAudioOutputEnabled
+
     private let engine = AVAudioEngine()
     private var isCapturing = false
     private var seq: UInt32 = 0
 
-    public init() {}
+    public private(set) var inputBuffer: BoundedAudioChunkBuffer
+    public private(set) var blockedPlaybackAttempts: Int = 0
+    public private(set) var blockedPlaybackBytes: Int = 0
+
+    public var generation: UInt64 { inputBuffer.generation }
+    public var isRevoked: Bool { inputBuffer.isRevoked }
+
+    public init(maxBufferedChunks: Int = 16, maxBufferedBytes: Int = 192_000) {
+        self.inputBuffer = BoundedAudioChunkBuffer(maxChunks: maxBufferedChunks, maxBytes: maxBufferedBytes)
+    }
 
     public func startMicrophone(
         onChunk: @escaping @Sendable (Data, UInt32, Double) -> Void
+    ) throws {
+        try startMicrophone { chunk in
+            onChunk(chunk.pcm16, chunk.seq, chunk.rms)
+        }
+    }
+
+    public func startMicrophone(
+        onTaggedChunk: @escaping @Sendable (AudioCaptureChunk) -> Void
     ) throws {
         guard !isCapturing else { return }
         let input = engine.inputNode
@@ -57,6 +231,7 @@ public final class AudioCaptureStreamer {
             throw BrainProtocolError.invalidEnvelope("No active microphone input device available")
         }
 
+        let sessionGeneration = inputBuffer.resetForNewSession()
         let sourceRate = inputFormat.sampleRate
         input.installTap(onBus: 0, bufferSize: 2048, format: inputFormat) { [weak self] buffer, _ in
             guard let channelData = buffer.floatChannelData?[0] else { return }
@@ -67,8 +242,14 @@ public final class AudioCaptureStreamer {
             guard !pcm.isEmpty else { return }
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.seq &+= 1
-                onChunk(pcm, self.seq, rms)
+                guard !self.isRevoked, self.generation == sessionGeneration else { return }
+                guard let chunk = self.inputBuffer.push(
+                    pcm16: pcm,
+                    rms: rms,
+                    generation: sessionGeneration
+                ) else { return }
+                self.seq = chunk.seq
+                onTaggedChunk(chunk)
             }
         }
 
@@ -78,11 +259,46 @@ public final class AudioCaptureStreamer {
             isCapturing = true
         } catch {
             input.removeTap(onBus: 0)
+            _ = inputBuffer.revokeAndPurge()
             throw error
         }
     }
 
-    public func stop() {
+    /// Submits a PCM16 input chunk into the volatile buffer (useful for deterministic offline testing).
+    @discardableResult
+    public func submitInputChunk(
+        pcm16: Data,
+        rms: Double = 0.0,
+        timestamp: Double = Date().timeIntervalSince1970,
+        generation explicitGeneration: UInt64? = nil
+    ) -> AudioCaptureChunk? {
+        guard let chunk = inputBuffer.push(
+            pcm16: pcm16,
+            rms: rms,
+            timestamp: timestamp,
+            generation: explicitGeneration
+        ) else { return nil }
+        seq = chunk.seq
+        return chunk
+    }
+
+    /// Drains all current-generation microphone input chunks and clears the volatile buffer.
+    public func drainInputChunks() -> [AudioCaptureChunk] {
+        inputBuffer.drainCurrent()
+    }
+
+    /// Explicitly rejects any model audio playback attempt (audio is input-only).
+    @discardableResult
+    public func attemptAudioOutput(pcm16: Data) -> Result<Void, AudioOutputGuardError> {
+        blockedPlaybackAttempts += 1
+        blockedPlaybackBytes += pcm16.count
+        return .failure(.audioOutputDisabled)
+    }
+
+    /// Immediately revokes the active generation, stops microphone capture, and wipes volatile PCM buffers.
+    @discardableResult
+    public func revokeAndPurge() -> (generation: UInt64, purgedChunks: Int, purgedBytes: Int) {
+        let purged = inputBuffer.revokeAndPurge()
         if isCapturing {
             engine.inputNode.removeTap(onBus: 0)
             isCapturing = false
@@ -90,5 +306,10 @@ public final class AudioCaptureStreamer {
         if engine.isRunning {
             engine.stop()
         }
+        return purged
+    }
+
+    public func stop() {
+        _ = revokeAndPurge()
     }
 }

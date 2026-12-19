@@ -1,12 +1,21 @@
-"""Google Gemini Live API (BidiGenerateContent) WebSocket wire protocol client."""
+"""Google Gemini Live API (BidiGenerateContent) WebSocket client (text-only replies, audio-in only)."""
 
 from __future__ import annotations
 
 import base64
+import binascii
 import os
 from typing import Any
 
-from .base import LIVE_TOOL_DECLARATIONS, RealtimeToolCall, RealtimeTransport
+from ..egress.policy import EgressPolicy
+from .base import (
+    LIVE_TOOL_DECLARATIONS,
+    TEXT_ONLY_POLICY_REASON,
+    AudioOutputBlockedError,
+    RealtimeToolCall,
+    RealtimeTransport,
+    validate_tool_call_to_proposal,
+)
 
 GEMINI_LIVE_WS_BASE = (
     "wss://generativelanguage.googleapis.com/ws/"
@@ -15,13 +24,27 @@ GEMINI_LIVE_WS_BASE = (
 
 
 class GeminiLiveClient(RealtimeTransport):
-    """Builds and parses Gemini Live API BidiGenerateContent JSON frames."""
+    """Builds and parses Gemini Live API BidiGenerateContent frames with strict text-only replies."""
 
-    def __init__(self, model: str = "gemini-2.5-flash", key_env: str = "GEMINI_API_KEY") -> None:
+    vendor = "gemini"
+
+    def __init__(
+        self,
+        model: str = "gemini-2.5-flash",
+        key_env: str = "GEMINI_API_KEY",
+        *,
+        egress_policy: EgressPolicy | None = None,
+        text_only: bool = True,
+    ) -> None:
+        if not text_only:
+            raise AudioOutputBlockedError("Canopy enforces text-only replies; audio output is disabled")
         self.model = model
         self.key_env = key_env
+        self.egress_policy = egress_policy
+        self.text_only = True
 
     def websocket_url(self) -> str:
+        self.validate_egress(GEMINI_LIVE_WS_BASE, self.egress_policy)
         key = os.environ.get(self.key_env)
         if not key:
             raise RuntimeError(f"Missing {self.key_env} for Gemini Live")
@@ -33,7 +56,8 @@ class GeminiLiveClient(RealtimeTransport):
             "setup": {
                 "model": model_path,
                 "generationConfig": {
-                    "responseModalities": ["AUDIO", "TEXT"],
+                    # Strictly written responses only; audio output is forbidden.
+                    "responseModalities": ["TEXT"],
                     "temperature": 0.2,
                 },
                 "systemInstruction": {
@@ -44,6 +68,8 @@ class GeminiLiveClient(RealtimeTransport):
         }
 
     def build_audio_payload(self, pcm16: bytes, sample_rate: int = 24_000) -> dict[str, Any]:
+        if len(pcm16) % 2 != 0:
+            raise ValueError("PCM16 audio payload must have an even byte length")
         return {
             "realtimeInput": {
                 "mediaChunks": [
@@ -67,6 +93,9 @@ class GeminiLiveClient(RealtimeTransport):
             }
         }
 
+    def build_cancel_payload(self) -> dict[str, Any]:
+        return {"clientContent": {"turnComplete": True}}
+
     def build_tool_response_payload(self, call_id: str, name: str, result: dict[str, Any]) -> dict[str, Any]:
         return {
             "toolResponse": {
@@ -82,36 +111,73 @@ class GeminiLiveClient(RealtimeTransport):
 
     def parse_server_event(self, event: dict[str, Any]) -> dict[str, Any]:
         if "setupComplete" in event:
-            return {"kind": "ready"}
+            return {"kind": "ready", "text_only": True, "playback_allowed": False}
+
+        if "toolCallCancellation" in event:
+            raw_ids = (event.get("toolCallCancellation") or {}).get("ids") or []
+            return {
+                "kind": "cancelled",
+                "cancelled_ids": [str(cid) for cid in raw_ids],
+                "playback_allowed": False,
+            }
+
+        if "goAway" in event:
+            return {
+                "kind": "go_away",
+                "time_left": (event.get("goAway") or {}).get("timeLeft"),
+                "playback_allowed": False,
+            }
 
         if "toolCall" in event:
-            calls = [
-                RealtimeToolCall(
+            calls: list[RealtimeToolCall] = []
+            proposals = []
+            for fc in event["toolCall"].get("functionCalls", []):
+                args = fc.get("args")
+                call = RealtimeToolCall(
                     call_id=str(fc.get("id", "")),
                     name=str(fc.get("name", "")),
-                    arguments=dict(fc.get("args") or {}),
+                    arguments=dict(args) if isinstance(args, dict) else {},
                 )
-                for fc in event["toolCall"].get("functionCalls", [])
-            ]
-            return {"kind": "tool_calls", "calls": calls}
+                calls.append(call)
+                proposals.append(validate_tool_call_to_proposal(call))
+            return {
+                "kind": "tool_calls",
+                "calls": calls,
+                "proposals": proposals,
+                "executable": False,
+                "playback_allowed": False,
+            }
 
         if "serverContent" in event:
             sc = event["serverContent"]
             if sc.get("interrupted"):
-                return {"kind": "interrupted"}
+                return {"kind": "interrupted", "reason": "server_interrupted", "playback_allowed": False}
             texts: list[str] = []
-            audio_chunks: list[bytes] = []
+            dropped_audio_bytes = 0
+            audio_blocked = False
             for part in sc.get("modelTurn", {}).get("parts", []):
                 if "text" in part:
                     texts.append(str(part["text"]))
                 inline = part.get("inlineData")
-                if inline and str(inline.get("mimeType", "")).startswith("audio/pcm"):
-                    audio_chunks.append(base64.b64decode(inline["data"]))
-            return {
+                if inline and str(inline.get("mimeType", "")).lower().startswith("audio/"):
+                    audio_blocked = True
+                    raw_data = inline.get("data", "")
+                    if isinstance(raw_data, str) and raw_data:
+                        try:
+                            dropped_audio_bytes += len(base64.b64decode(raw_data))
+                        except (binascii.Error, ValueError):
+                            dropped_audio_bytes += len(raw_data)
+            result: dict[str, Any] = {
                 "kind": "content",
                 "text": "".join(texts),
-                "audio_pcm": b"".join(audio_chunks),
+                "audio_pcm": b"",
+                "audio_blocked": audio_blocked,
+                "dropped_audio_bytes": dropped_audio_bytes,
+                "playback_allowed": False,
                 "turn_complete": bool(sc.get("turnComplete", False)),
             }
+            if audio_blocked:
+                result["reason"] = TEXT_ONLY_POLICY_REASON
+            return result
 
-        return {"kind": "unknown", "raw": event}
+        return {"kind": "unknown", "raw": event, "playback_allowed": False}

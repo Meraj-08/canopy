@@ -8,19 +8,30 @@ from .stt import (
     pcm16_to_wav_bytes,
 )
 from .utterance import EndpointDecision, EndpointState, UtteranceTracker
-from .vad import AdaptiveVAD, VADConfig, VADFrameResult, compute_rms_and_zcr
+from .vad import (
+    AdaptiveVAD,
+    BargeInEvent,
+    SpeechSegment,
+    VADConfig,
+    VADFrameResult,
+    compute_frame_metrics,
+    compute_rms_and_zcr,
+)
 
 __all__ = [
     "AdaptiveVAD",
+    "BargeInEvent",
     "EndpointDecision",
     "EndpointState",
     "FakeStreamingSTT",
     "LocalWhisperSTT",
     "OpenAIWhisperSTT",
     "STTResult",
+    "SpeechSegment",
     "UtteranceTracker",
     "VADConfig",
     "VADFrameResult",
+    "compute_frame_metrics",
     "compute_rms_and_zcr",
     "pcm16_to_wav_bytes",
 ]

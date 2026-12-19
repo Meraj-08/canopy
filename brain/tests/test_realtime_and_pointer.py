@@ -64,7 +64,10 @@ class TestRealtimeTransports(unittest.TestCase):
 
         pcm_b64 = base64.b64encode(b"\x00\x01").decode("ascii")
         ev_audio = client.parse_server_event({"type": "response.audio.delta", "delta": pcm_b64})
-        self.assertEqual(ev_audio["audio_pcm"], b"\x00\x01")
+        self.assertEqual(ev_audio["kind"], "audio_blocked")
+        self.assertEqual(ev_audio["audio_pcm"], b"")
+        self.assertFalse(ev_audio["playback_allowed"])
+        self.assertEqual(ev_audio["dropped_audio_bytes"], 2)
 
 
 class TestGeminiComputerUse(unittest.TestCase):

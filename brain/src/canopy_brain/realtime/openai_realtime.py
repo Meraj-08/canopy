@@ -1,26 +1,50 @@
-"""OpenAI Realtime API WebSocket wire protocol client."""
+"""OpenAI Realtime API WebSocket wire protocol client (text-only replies, audio-in only)."""
 
 from __future__ import annotations
 
 import base64
+import binascii
 import json
 import os
 from typing import Any
 
-from .base import LIVE_TOOL_DECLARATIONS, RealtimeToolCall, RealtimeTransport
+from ..egress.policy import EgressPolicy
+from .base import (
+    LIVE_TOOL_DECLARATIONS,
+    TEXT_ONLY_POLICY_REASON,
+    AudioOutputBlockedError,
+    RealtimeToolCall,
+    RealtimeTransport,
+    validate_tool_call_to_proposal,
+)
 
 OPENAI_REALTIME_WS_BASE = "wss://api.openai.com/v1/realtime"
 
 
 class OpenAIRealtimeClient(RealtimeTransport):
-    """Builds and parses OpenAI Realtime WebSocket events including barge-in cancellation."""
+    """Builds and parses OpenAI Realtime WebSocket events with strict text-only replies."""
 
-    def __init__(self, model: str = "gpt-4o-realtime-preview", key_env: str = "OPENAI_API_KEY") -> None:
+    vendor = "openai"
+
+    def __init__(
+        self,
+        model: str = "gpt-4o-realtime-preview",
+        key_env: str = "OPENAI_API_KEY",
+        *,
+        egress_policy: EgressPolicy | None = None,
+        text_only: bool = True,
+    ) -> None:
+        if not text_only:
+            raise AudioOutputBlockedError("Canopy enforces text-only replies; audio output is disabled")
         self.model = model
         self.key_env = key_env
+        self.egress_policy = egress_policy
+        self.text_only = True
 
     def websocket_url(self) -> str:
-        return f"{OPENAI_REALTIME_WS_BASE}?model={self.model}"
+        url = f"{OPENAI_REALTIME_WS_BASE}?model={self.model}"
+        self.validate_egress(url, self.egress_policy)
+        return url
 
     def headers(self) -> dict[str, str]:
         key = os.environ.get(self.key_env)
@@ -45,15 +69,21 @@ class OpenAIRealtimeClient(RealtimeTransport):
             "type": "session.update",
             "session": {
                 "instructions": system_instruction,
-                "modalities": ["audio", "text"],
+                # Audio is input-only; model replies must be text-only.
+                "modalities": ["text"],
                 "input_audio_format": "pcm16",
-                "output_audio_format": "pcm16",
-                "turn_detection": {"type": "server_vad", "silence_duration_ms": 380},
+                "turn_detection": {
+                    "type": "server_vad",
+                    "silence_duration_ms": 380,
+                    "interrupt_response": True,
+                },
                 "tools": tools,
             },
         }
 
     def build_audio_payload(self, pcm16: bytes, sample_rate: int = 24_000) -> dict[str, Any]:
+        if len(pcm16) % 2 != 0:
+            raise ValueError("PCM16 audio payload must have an even byte length")
         return {
             "type": "input_audio_buffer.append",
             "audio": base64.b64encode(pcm16).decode("ascii"),
@@ -88,20 +118,81 @@ class OpenAIRealtimeClient(RealtimeTransport):
     def parse_server_event(self, event: dict[str, Any]) -> dict[str, Any]:
         ev_type = str(event.get("type", ""))
         if ev_type == "session.updated":
-            return {"kind": "ready"}
+            return {"kind": "ready", "text_only": True, "playback_allowed": False}
         if ev_type == "input_audio_buffer.speech_started":
-            return {"kind": "barge_in"}
+            return {"kind": "barge_in", "reason": "speech_started", "playback_allowed": False}
+        if ev_type == "response.cancelled":
+            return {"kind": "cancelled", "reason": "response_cancelled", "playback_allowed": False}
         if ev_type == "response.audio.delta":
-            return {"kind": "audio", "audio_pcm": base64.b64decode(event.get("delta", ""))}
-        if ev_type == "response.text.delta":
-            return {"kind": "text", "text": str(event.get("delta", ""))}
+            raw_delta = event.get("delta", "")
+            dropped = 0
+            if isinstance(raw_delta, str) and raw_delta:
+                try:
+                    dropped = len(base64.b64decode(raw_delta))
+                except (binascii.Error, ValueError):
+                    dropped = len(raw_delta)
+            return {
+                "kind": "audio_blocked",
+                "audio_pcm": b"",
+                "audio_blocked": True,
+                "dropped_audio_bytes": dropped,
+                "playback_allowed": False,
+                "reason": TEXT_ONLY_POLICY_REASON,
+            }
+        if ev_type in {"response.text.delta", "response.audio_transcript.delta"}:
+            return {
+                "kind": "text",
+                "text": str(event.get("delta", "")),
+                "source": "audio_transcript" if ev_type == "response.audio_transcript.delta" else "text",
+                "playback_allowed": False,
+            }
         if ev_type == "response.function_call_arguments.done":
             raw_args = event.get("arguments", "{}")
-            parsed = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+            if isinstance(raw_args, str):
+                try:
+                    parsed = json.loads(raw_args)
+                except ValueError as exc:
+                    return {
+                        "kind": "error",
+                        "code": "invalid_tool_arguments",
+                        "message": f"Malformed function call arguments: {exc}",
+                        "playback_allowed": False,
+                    }
+            elif isinstance(raw_args, dict):
+                parsed = dict(raw_args)
+            else:
+                return {
+                    "kind": "error",
+                    "code": "invalid_tool_arguments",
+                    "message": "Function call arguments must be a JSON object",
+                    "playback_allowed": False,
+                }
+            if not isinstance(parsed, dict):
+                return {
+                    "kind": "error",
+                    "code": "invalid_tool_arguments",
+                    "message": "Decoded function call arguments must be a JSON object",
+                    "playback_allowed": False,
+                }
             call = RealtimeToolCall(
                 call_id=str(event.get("call_id", "")),
                 name=str(event.get("name", "")),
                 arguments=parsed,
             )
-            return {"kind": "tool_calls", "calls": [call]}
-        return {"kind": "unknown", "raw": event}
+            proposal = validate_tool_call_to_proposal(call)
+            return {
+                "kind": "tool_calls",
+                "calls": [call],
+                "proposals": [proposal],
+                "executable": False,
+                "playback_allowed": False,
+            }
+        if ev_type == "error":
+            err = event.get("error") if isinstance(event.get("error"), dict) else {}
+            return {
+                "kind": "error",
+                "code": err.get("code"),
+                "message": str(err.get("message", "")),
+                "playback_allowed": False,
+            }
+        return {"kind": "unknown", "raw": event, "playback_allowed": False}
