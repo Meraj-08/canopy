@@ -583,7 +583,7 @@ public final class DesktopActionExecutor {
         } catch { return .refused("Missing or spent native grant") }
         let result = await dispatch(action, sessionID: sessionID, mode: mode, authority: authority)
         if result.verified { authority.verified() }
-        broker.returned(grant, verified: result.verified)
+        broker.returned(grant, result: result)
         return result
     }
 

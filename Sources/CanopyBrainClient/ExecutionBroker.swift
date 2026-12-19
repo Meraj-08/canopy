@@ -123,6 +123,12 @@ public final class ExecutionBroker {
         catch { receipts[grant.id]?.state = .unresolved; throw error }
     }
 
+    /// A native refusal leaves the goal available for a fresh command.
+    /// The refused command and its digest remain spent.
+    func returned(_ grant: Grant, result: DesktopResult) {
+        returned(grant, verified: result.verified || result.dispatchCertainty == .notSent)
+    }
+
     public func returned(_ grant: Grant, verified: Bool) {
         guard active == grant, receipts[grant.id]?.state == .dispatching else { return }
         receipts[grant.id]?.state = verified && !draining ? .admitted : .unresolved

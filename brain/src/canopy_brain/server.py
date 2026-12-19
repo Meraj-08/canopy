@@ -632,9 +632,11 @@ class BrainSession:
         command["action_proof"] = self.permits.action_proof(command, permit)
         trace.mark("local_authorization")
         revision = self.observation_id
-        trace.mark("native_commit")
+        dispatch_ns = now_monotonic_ns()
         result = await self.desktop.execute(command, permit.to_dict())
         certainty = result.get("dispatch_certainty")
+        if certainty != "not_sent":
+            trace.mark("native_commit", monotonic_ns=dispatch_ns)
         if result.get("ok") and certainty not in ("not_sent", "possibly_sent"):
             trace.mark("observed_effect")
         # In tracked sessions the connection accepts exactly one AX snapshot

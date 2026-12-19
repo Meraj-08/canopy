@@ -114,8 +114,10 @@ async def review_edit(session: BrainSession, task: TaskRecord, cmd: Command, tar
             return "stale", "Could not revalidate the reviewed editor"
         reply_gen = reply.get("capture_generation")
         if reply_gen is not None:
-            if type(reply_gen) is not int or reply_gen < session.capture_generation:
+            if type(reply_gen) is not int or reply_gen <= session.capture_generation:
                 return "stale", "Stale capture generation in review reply"
+            # The native generation already includes releasing the hold.
+            session.release_capture_hold()
             session.capture_generation = reply_gen
         return "approved", cmd_id
     except TimeoutError:
