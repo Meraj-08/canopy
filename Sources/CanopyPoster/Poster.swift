@@ -57,7 +57,9 @@ struct Poster {
 
     private func titleSize(_ text: String, maximum: CGFloat) -> CGFloat {
         let width = (text as NSString).size(withAttributes: lettering(text, 100, heading: true)).width
-        return min(maximum, floor(108000 / max(1, width)))
+        let fitted = 108000 / max(1, width)
+        // AppKit treats a zero point size as the default font size.
+        return min(maximum, fitted < 1 ? fitted : floor(fitted))
     }
 
     // Drawing uses 72 dpi, bottom-left origin. One canvas unit is one exported pixel.
