@@ -27,8 +27,11 @@ private final class SettingsKeyEditorModel: ObservableObject {
 
 /// Native macOS Settings view for models, Keychain API keys, cursor speed, Drive-mode consent, and spend cap.
 public struct CanopySettingsView: View {
+    @AppStorage("canopy.integrationMode") private var integrationModeRaw = BrainIntegrationMode.canopyUsesPlanner.rawValue
     @AppStorage("canopy.providerChain") private var providerChain = "fake:demo"
+    @AppStorage("canopy.localOnly") private var localOnly = false
     @AppStorage("canopy.maxSpendUSD") private var maxSpendUSD = 2.0
+    @AppStorage("canopy.savedRouteDigest") private var savedRouteDigest = ""
     @AppStorage("canopy.driveConsent") private var driveConsent = false
     @AppStorage("canopy.confirmations") private var confirmations = true
     @AppStorage("canopy.cursorSpeed") private var cursorSpeed = CursorSpeedPreset.normal.rawValue
@@ -39,10 +42,41 @@ public struct CanopySettingsView: View {
     public init() {}
 
     public var body: some View {
+        let mode = BrainIntegrationMode(rawValue: integrationModeRaw) ?? .canopyUsesPlanner
         Form {
-            Section("Models & Auto-Failover") {
-                TextField("Provider Chain", text: $providerChain)
-                Toggle("Start local Canopy Brain automatically", isOn: $autoStartBrain)
+            Section("Integration Direction") {
+                Picker("Mode", selection: $integrationModeRaw) {
+                    ForEach(BrainIntegrationMode.allCases, id: \.rawValue) { item in
+                        Text(item.title).tag(item.rawValue)
+                    }
+                }
+                .onChange(of: integrationModeRaw) { _, _ in savedRouteDigest = "" }
+                Text(mode.summary)
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
+            if mode == .canopyUsesPlanner {
+                Section("Canopy uses a planner") {
+                    TextField("Provider Chain", text: $providerChain)
+                        .onChange(of: providerChain) { _, _ in savedRouteDigest = "" }
+                    Toggle("Local-only privacy mode (block cloud fallbacks & remote STT)", isOn: $localOnly)
+                        .onChange(of: localOnly) { _, _ in savedRouteDigest = "" }
+                    Toggle("Start local Canopy Brain automatically", isOn: $autoStartBrain)
+                    if !savedRouteDigest.isEmpty {
+                        HStack {
+                            Text("Approved Route Digest")
+                            Spacer()
+                            Text(String(savedRouteDigest.prefix(12))).font(.caption.monospaced()).foregroundStyle(.secondary)
+                            Button("Clear") { savedRouteDigest = "" }.controlSize(.small)
+                        }
+                    }
+                }
+            } else {
+                Section("External agent uses Canopy") {
+                    Text("Expose Canopy only through its local stdio MCP server (`canopy-brain mcp`). Native permissions, single-use permits, and Esc×2 Stop still govern every desktop action.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Toggle("Start local Canopy Brain automatically", isOn: $autoStartBrain)
+                }
             }
 
             Section("API Keys (macOS Keychain)") {
@@ -76,9 +110,10 @@ public struct CanopySettingsView: View {
                     Text(String(format: "$%.2f", maxSpendUSD)).monospacedDigit()
                 }
                 Slider(value: $maxSpendUSD, in: 0.25...50.0, step: 0.25)
+                    .onChange(of: maxSpendUSD) { _, _ in savedRouteDigest = "" }
             }
         }
         .formStyle(.grouped)
-        .frame(width: 480, height: 420)
+        .frame(width: 500, height: 520)
     }
 }

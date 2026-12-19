@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import math
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -21,6 +22,7 @@ from .audio.stream import VoiceInput
 from .dispatch import DesktopDispatch
 from .commands import Command, CommandKind, CommandStreamGuard, CommandParseError, parse_command
 from .decider import DecisionEngine, DecisionKind
+from .egress.policy import EgressPolicy
 from .goal_check import APP_NAMES, normalize_app
 from .instant import match_instant_command
 from .live import LiveConfig, LiveSession, LiveState
@@ -35,7 +37,7 @@ from .protocol import (
     decode_media_frame,
     verify_owner_proof,
 )
-from .providers import BudgetGuard, ModelRouter, ProviderSpec, parse_provider_spec
+from .providers import BudgetGuard, ModelRouter, ProviderSpec, compute_route_digest, parse_provider_spec
 from .recovery import run_live_plan, challenge_visible, describe
 from .routines import RoutineEngine
 from .review import PendingReview, review_edit
@@ -88,6 +90,9 @@ class BrainSession:
         drive_consent: bool = False,
         confirmations: bool = True,
         max_cost_usd: float = 2.00,
+        local_only: bool = False,
+        egress: EgressPolicy | None = None,
+        integration_mode: str = "canopy_uses_planner",
     ) -> None:
         self.session_id = f"sess_{uuid.uuid4().hex[:12]}"
         self.mode = mode
@@ -117,8 +122,17 @@ class BrainSession:
         self.stopped: bool = False
 
         specs = providers or [parse_provider_spec("fake:demo")]
-        self.budget = BudgetGuard(max_usd=max_cost_usd)
-        self.router = ModelRouter(specs, budget=self.budget)
+        self.egress = egress if egress is not None else EgressPolicy(local_only_mode=local_only)
+        if local_only:
+            self.egress.local_only_mode = True
+        self.local_only = bool(local_only or self.egress.local_only_mode)
+        self.integration_mode = (
+            integration_mode
+            if integration_mode in {"canopy_uses_planner", "external_agent_uses_canopy"}
+            else "canopy_uses_planner"
+        )
+        self.budget = BudgetGuard(max_usd=max_cost_usd, strict_cap=True)
+        self.router = ModelRouter(specs, budget=self.budget, egress=self.egress, local_only=self.local_only)
         self.decider = DecisionEngine(backend=decider_backend)
         self.stream_guard = CommandStreamGuard()
         self.review_enabled = confirmations
@@ -143,6 +157,16 @@ class BrainSession:
     def next_cmd_id(self) -> str:
         self._cmd_counter += 1
         return f"{self._cmd_counter:04d}"
+
+    def route_digest(self, *, stt_backend: str = "local") -> str:
+        return compute_route_digest(
+            self.router.specs,
+            local_only=self.local_only,
+            max_usd=self.budget.max_usd,
+            stt_backend=stt_backend,
+            integration_mode=self.integration_mode,
+            strict_cap=self.budget.strict_cap,
+        )
 
     def stop_all(self) -> None:
         """Immediate Esc x2 kill-switch: revokes all outstanding permits and halts live session."""
@@ -687,12 +711,18 @@ class CanopyBrainServer:
         providers: list[ProviderSpec] | None = None,
         owner_token: str | None = None,
         action_timeout: float = 12.0,
+        max_cost_usd: float = 2.00,
+        local_only: bool = False,
+        integration_mode: str = "canopy_uses_planner",
     ) -> None:
         self.host = host
         self.port = port
         self.providers = providers or [parse_provider_spec("fake:demo")]
         self.owner_token = owner_token
         self.action_timeout = action_timeout
+        self.max_cost_usd = max_cost_usd
+        self.local_only = local_only
+        self.integration_mode = integration_mode
         self.nonces: set[str] = set()
         self.sessions: dict[str, BrainSession] = {}
 
@@ -711,15 +741,43 @@ class CanopyBrainServer:
         mode = ExecutionMode(data.get("mode", "dry-run"))
         if mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND) and not self.owner_token:
             raise PermissionError("Live actions require an authenticated desktop")
+        max_cost = self.max_cost_usd
+        if "max_spend_usd" in data and data["max_spend_usd"] is not None:
+            raw_cap = data["max_spend_usd"]
+            if type(raw_cap) not in (int, float) or not math.isfinite(raw_cap) or raw_cap <= 0:
+                raise ValueError("max_spend_usd must be a finite positive number")
+            max_cost = min(float(raw_cap), float(self.max_cost_usd)) if self.max_cost_usd > 0 else float(raw_cap)
+        local_only = bool(self.local_only or data.get("local_only") is True)
+        raw_integration = data.get("integration_mode")
+        integration_mode = (
+            raw_integration
+            if isinstance(raw_integration, str) and raw_integration in {"canopy_uses_planner", "external_agent_uses_canopy"}
+            else self.integration_mode
+        )
         session = BrainSession(
             providers=self.providers, mode=mode, target_app=data.get("target_app"),
             drive_consent=data.get("drive_consent") is True,
             confirmations=data.get("confirmations") is not False,
+            max_cost_usd=max_cost,
+            local_only=local_only,
+            integration_mode=integration_mode,
         )
         session.mic_authorized = data.get("mic_authorized") is True
         session.screen_authorized = data.get("screen_authorized") is True
-        reply = {"session_id": session.session_id, "mode": mode.value,
-                 "capabilities": ["ax.elements", "ax.verify", "routines", "privacy.shield", "budget.guard"]}
+        expected_digest = data.get("expected_route_digest")
+        digest = session.route_digest()
+        if isinstance(expected_digest, str) and expected_digest and expected_digest != digest:
+            raise PermissionError("Route configuration digest mismatch")
+        reply = {
+            "session_id": session.session_id,
+            "mode": mode.value,
+            "max_spend_usd": session.budget.max_usd,
+            "local_only": session.local_only,
+            "integration_mode": session.integration_mode,
+            "providers": [s.full_name for s in session.router.specs],
+            "route_digest": digest,
+            "capabilities": ["ax.elements", "ax.verify", "routines", "privacy.shield", "budget.guard"],
+        }
         requested = data.get("capabilities")
         if isinstance(requested, list) and "capture.invalidation" in requested:
             reply["capabilities"].append("capture.invalidation")
@@ -1049,8 +1107,15 @@ class CanopyBrainServer:
                     if not self.owner_token or session.stopped or voice:
                         await emit("error", {"code": "inactive", "message": "Requires an idle authenticated session"})
                         continue
-                    voice = VoiceInput(session.live, on_command=lambda text: start(text, speech=True),
-                                       on_interrupt=interrupt, on_error=voice_error)
+                    voice = VoiceInput(
+                        session.live,
+                        on_command=lambda text: start(text, speech=True),
+                        on_interrupt=interrupt,
+                        on_error=voice_error,
+                        local_only=session.local_only,
+                        egress=session.egress,
+                        budget=session.budget,
+                    )
                     session.live.config.live_provider = voice.provider
                     state = session.live.start()
                     if not voice.start(str(env.data.get("language_hint", "auto"))):

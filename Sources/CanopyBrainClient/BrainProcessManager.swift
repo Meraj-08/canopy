@@ -7,6 +7,8 @@ public struct BrainLaunchPlan: Sendable, Equatable {
     public let host: String
     public let port: Int
     public let providerChain: String
+    public let maxSpendUSD: Double
+    public let localOnly: Bool
     public let logFilePath: String
 
     public var websocketURL: URL {
@@ -49,7 +51,9 @@ public actor BrainProcessManager {
         repoRoot: URL,
         host: String = "127.0.0.1",
         port: Int = 8765,
-        providerChain: String = "fake:demo"
+        providerChain: String = "fake:demo",
+        maxSpendUSD: Double = 2.0,
+        localOnly: Bool = false
     ) throws -> BrainLaunchPlan {
         guard host == "127.0.0.1" || host == "localhost" || host == "::1" else {
             throw BrainProcessError.nonLoopbackHost(host)
@@ -57,11 +61,15 @@ public actor BrainProcessManager {
         guard (1024...65535).contains(port) else {
             throw BrainProcessError.invalidPort(port)
         }
+        let effectiveCap = maxSpendUSD.isFinite && maxSpendUSD > 0 ? maxSpendUSD : 2.0
         let venvPython = repoRoot.appendingPathComponent(".venv/bin/python3").path
         let executable = FileManager.default.isExecutableFile(atPath: venvPython) ? venvPython : "/usr/bin/env"
-        let args: [String] = executable == "/usr/bin/env"
-            ? ["python3", "-m", "canopy_brain.cli", "serve", "--host", host, "--port", "\(port)", "--provider", providerChain]
-            : ["-m", "canopy_brain.cli", "serve", "--host", host, "--port", "\(port)", "--provider", providerChain]
+        var args: [String] = executable == "/usr/bin/env"
+            ? ["python3", "-m", "canopy_brain.cli", "serve", "--host", host, "--port", "\(port)", "--provider", providerChain, "--max-cost", String(format: "%.6f", effectiveCap)]
+            : ["-m", "canopy_brain.cli", "serve", "--host", host, "--port", "\(port)", "--provider", providerChain, "--max-cost", String(format: "%.6f", effectiveCap)]
+        if localOnly {
+            args.append("--local-only")
+        }
 
         let logsDir = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Logs/Canopy", isDirectory: true)
@@ -74,6 +82,8 @@ public actor BrainProcessManager {
             host: host,
             port: port,
             providerChain: providerChain,
+            maxSpendUSD: effectiveCap,
+            localOnly: localOnly,
             logFilePath: logFile
         )
     }

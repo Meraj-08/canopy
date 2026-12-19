@@ -20,6 +20,9 @@ from pathlib import Path
 
 import httpx
 
+from ..egress.policy import EgressPolicy, EgressViolation
+from ..providers import BudgetGuard
+
 MAX_CLIP_SECONDS = 30.0
 
 
@@ -144,13 +147,29 @@ class LocalWhisperSTT:
 
 
 class OpenAIWhisperSTT:
-    """Thin HTTP client for OpenAI Audio Transcriptions API (requires explicit key)."""
+    """Thin HTTP client for OpenAI Audio Transcriptions API (requires explicit key and egress approval)."""
 
-    def __init__(self, model: str = "gpt-4o-mini-transcribe", key_env: str = "OPENAI_API_KEY") -> None:
+    def __init__(
+        self,
+        model: str = "gpt-4o-mini-transcribe",
+        key_env: str = "OPENAI_API_KEY",
+        *,
+        base_url: str = "https://api.openai.com/v1",
+        egress: EgressPolicy | None = None,
+        budget: BudgetGuard | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
         self.model = model
         self.key_env = key_env
+        self.base_url = base_url.rstrip("/")
+        self.egress = egress if egress is not None else EgressPolicy()
+        self.budget = budget
+        self.transport = transport
 
     async def transcribe(self, pcm16: bytes, *, sample_rate: int = 24_000, language_hint: str = "auto") -> STTResult:
+        url = f"{self.base_url}/audio/transcriptions"
+        # Enforce EgressPolicy before reading secrets or sending any audio bytes.
+        self.egress.validate_url(url, vendor="openai")
         api_key = os.environ.get(self.key_env)
         if not api_key:
             raise RuntimeError(f"Missing {self.key_env}")
@@ -159,19 +178,49 @@ class OpenAIWhisperSTT:
         data = {"model": self.model}
         if language_hint and language_hint != "auto":
             data["language"] = language_hint
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.post(
-                "https://api.openai.com/v1/audio/transcriptions",
-                headers={"Authorization": f"Bearer {api_key}"},
-                data=data,
-                files={"file": ("clip.wav", wav_bytes, "audio/wav")},
-            )
-            resp.raise_for_status()
-            body = resp.json()
+        res = None
+        est_in = max(25, len(wav_bytes) // 1000)
+        if self.budget is not None:
+            res = self.budget.reserve("openai", est_in, 128, model=self.model, role="transcription")
+        try:
+            async with httpx.AsyncClient(
+                timeout=30.0,
+                follow_redirects=False,
+                transport=self.transport,
+            ) as client:
+                resp = await client.post(
+                    url,
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    data=data,
+                    files={"file": ("clip.wav", wav_bytes, "audio/wav")},
+                )
+                if resp.status_code in {301, 302, 303, 307, 308}:
+                    location = resp.headers.get("location", "")
+                    self.egress.validate_redirect(url, location, vendor="openai")
+                    raise EgressViolation(f"Blocked unapproved STT redirect to {location!r}")
+                resp.raise_for_status()
+                body = resp.json()
+        except asyncio.CancelledError:
+            if self.budget is not None and res is not None:
+                self.budget.mark_pending(res, reason="cancelled")
+            raise
+        except EgressViolation:
+            if self.budget is not None and res is not None:
+                self.budget.mark_pending(res, reason="redirect_blocked")
+            raise
+        except Exception as exc:
+            if self.budget is not None and res is not None:
+                self.budget.mark_pending(res, reason=type(exc).__name__)
+            raise
         if not isinstance(body.get("text"), str):
+            if self.budget is not None and res is not None:
+                self.budget.mark_pending(res, reason="invalid_response")
             raise ValueError("Invalid transcription response")
+        text = body["text"].strip()
+        if self.budget is not None and res is not None:
+            self.budget.settle(res, est_in, max(1, len(text) // 4))
         return STTResult(
-            text=body["text"].strip(),
+            text=text,
             language=language_hint,
             latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
             backend=f"openai:{self.model}",

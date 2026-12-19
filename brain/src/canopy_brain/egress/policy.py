@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 LOCAL_VENDORS = frozenset({"ollama", "lmstudio", "vllm"})
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -58,3 +58,21 @@ class EgressPolicy:
 
         if host not in self.allowed_hosts:
             raise EgressViolation(f"Host {host!r} is not in Canopy's approved egress allowlist")
+
+    def validate_redirect(self, origin_url: str, location: str, *, vendor: str) -> str:
+        """Resolve and validate an HTTP redirect destination against the active egress policy."""
+        if not location or not location.strip():
+            raise EgressViolation("Redirect response missing Location header")
+        resolved = urljoin(origin_url, location.strip())
+        origin_host = (urlparse(origin_url).hostname or "").lower()
+        target_host = (urlparse(resolved).hostname or "").lower()
+        if self.local_only_mode and target_host not in LOOPBACK_HOSTS:
+            raise EgressViolation(
+                f"Local-only privacy mode blocks redirect from {origin_host!r} to {target_host!r}"
+            )
+        self.validate_url(resolved, vendor=vendor)
+        if target_host != origin_host:
+            raise EgressViolation(
+                f"Unapproved cross-host redirect from {origin_host!r} to {target_host!r}"
+            )
+        return resolved

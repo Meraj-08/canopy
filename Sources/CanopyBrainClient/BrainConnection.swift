@@ -1,6 +1,36 @@
 import CryptoKit
 import Foundation
 
+public enum BrainIntegrationMode: String, Sendable, CaseIterable, Equatable {
+    case canopyUsesPlanner = "canopy_uses_planner"
+    case externalAgentUsesCanopy = "external_agent_uses_canopy"
+
+    public var title: String {
+        switch self {
+        case .canopyUsesPlanner: "Canopy uses a planner"
+        case .externalAgentUsesCanopy: "External agent uses Canopy"
+        }
+    }
+
+    public var summary: String {
+        switch self {
+        case .canopyUsesPlanner:
+            "Canopy calls your selected model or local server for typed proposals. Nested desktop/MCP tools are blocked."
+        case .externalAgentUsesCanopy:
+            "An external agent calls Canopy's scoped MCP tools. Canopy remains the sole native consent & execution boundary."
+        }
+    }
+}
+
+public struct BrainRouteHandshake: Sendable, Equatable {
+    public let sessionID: String
+    public let maxSpendUSD: Double?
+    public let localOnly: Bool?
+    public let integrationMode: String?
+    public let routeDigest: String?
+    public let providers: [String]
+}
+
 public enum BrainConnectionState: String, Sendable, Equatable {
     case disconnected
     case connecting
@@ -162,6 +192,7 @@ public actor BrainConnection {
     private let session: URLSession
     public private(set) var state: BrainConnectionState = .disconnected
     public private(set) var sessionID: String?
+    public private(set) var routeHandshake: BrainRouteHandshake?
     private var receiveLoopTask: Task<Void, Never>?
     private var voiceRefreshUnavailable = false
 
@@ -176,6 +207,40 @@ public actor BrainConnection {
         self.session = URLSession(configuration: config)
     }
 
+    public static func validateRouteEcho(
+        data: [String: Any],
+        sessionID: String,
+        requestedMaxSpendUSD: Double?,
+        requestedLocalOnly: Bool?,
+        expectedRouteDigest: String?
+    ) throws -> BrainRouteHandshake {
+        let echoedCap = data["max_spend_usd"] as? Double
+        let echoedLocalOnly = data["local_only"] as? Bool
+        let echoedIntegration = data["integration_mode"] as? String
+        let echoedDigest = data["route_digest"] as? String
+        let echoedProviders = (data["providers"] as? [String]) ?? []
+
+        if let requestedMaxSpendUSD, requestedMaxSpendUSD > 0 {
+            guard let echoedCap, echoedCap.isFinite, echoedCap > 0, echoedCap <= requestedMaxSpendUSD + 1e-6 else {
+                throw BrainProtocolError.invalidEnvelope("Brain did not acknowledge requested spend cap")
+            }
+        }
+        if requestedLocalOnly == true, echoedLocalOnly != true {
+            throw BrainProtocolError.invalidEnvelope("Brain did not acknowledge local-only privacy mode")
+        }
+        if let expectedRouteDigest, !expectedRouteDigest.isEmpty, echoedDigest != expectedRouteDigest {
+            throw BrainProtocolError.invalidEnvelope("Route configuration digest mismatch")
+        }
+        return BrainRouteHandshake(
+            sessionID: sessionID,
+            maxSpendUSD: echoedCap,
+            localOnly: echoedLocalOnly,
+            integrationMode: echoedIntegration,
+            routeDigest: echoedDigest,
+            providers: echoedProviders
+        )
+    }
+
     public func connect(
         mode: BrainExecutionMode = .dryRun,
         targetApp: String? = nil,
@@ -184,7 +249,11 @@ public actor BrainConnection {
         reportTaskStarts: Bool = false,
         refreshVoice: Bool = false,
         micAuthorized: Bool = false,
-        screenAuthorized: Bool = false
+        screenAuthorized: Bool = false,
+        maxSpendUSD: Double? = nil,
+        localOnly: Bool? = nil,
+        integrationMode: BrainIntegrationMode? = nil,
+        expectedRouteDigest: String? = nil
     ) async throws {
         if mode == .drive {
             guard driveConsent, let authority, authority.mode == .drive, authority.isActive else {
@@ -212,6 +281,18 @@ public actor BrainConnection {
             ] + (reportTaskStarts ? ["task.started"] : []) + (refreshVoice ? ["voice.observe"] : [])
         ]
         if let targetApp { payload["target_app"] = targetApp }
+        if let maxSpendUSD, maxSpendUSD.isFinite, maxSpendUSD > 0 {
+            payload["max_spend_usd"] = maxSpendUSD
+        }
+        if let localOnly {
+            payload["local_only"] = localOnly
+        }
+        if let integrationMode {
+            payload["integration_mode"] = integrationMode.rawValue
+        }
+        if let expectedRouteDigest, !expectedRouteDigest.isEmpty {
+            payload["expected_route_digest"] = expectedRouteDigest
+        }
         if let ownerToken {
             let nonce = UUID().uuidString.replacingOccurrences(of: "-", with: "") + UUID().uuidString.replacingOccurrences(of: "-", with: "")
             payload["owner_nonce"] = nonce
@@ -236,6 +317,14 @@ public actor BrainConnection {
                       Self.verifyServer(token: ownerToken, nonce: nonce, sessionID: id, proof: proof)
                 else { throw BrainProtocolError.invalidEnvelope("Brain authentication failed") }
             }
+            let handshake = try Self.validateRouteEcho(
+                data: data,
+                sessionID: id,
+                requestedMaxSpendUSD: maxSpendUSD,
+                requestedLocalOnly: localOnly,
+                expectedRouteDigest: expectedRouteDigest
+            )
+            self.routeHandshake = handshake
             voiceRefreshUnavailable = refreshVoice && (data["capabilities"] as? [String])?.contains("voice.observe") != true
             if mode == .drive && authority?.isActive != true { throw CancellationError() }
             self.sessionID = id

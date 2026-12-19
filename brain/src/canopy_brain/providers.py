@@ -7,14 +7,19 @@ with automatic circuit-breaker failover and live USD/token spend caps.
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import hashlib
 import json
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator
 
 import httpx
+
+from .egress.policy import EgressPolicy, EgressViolation, LOCAL_VENDORS
 
 
 @dataclass(slots=True, frozen=True)
@@ -79,22 +84,243 @@ class BudgetExceededError(RuntimeError):
     pass
 
 
+class UnexpectedToolCallError(PermissionError):
+    """Raised when a planner route attempts a nested desktop or MCP tool invocation."""
+
+
+FORBIDDEN_PLANNER_TOOLS = frozenset({
+    "canopy_observe",
+    "canopy_run_task",
+    "canopy_act",
+    "canopy_decide",
+    "canopy_draw",
+    "canopy_undo",
+    "canopy_privacy_audit",
+    "canopy_budget",
+    "canopy_set_mode",
+    "canopy_stop",
+    "tool_call",
+    "function_call",
+    "mcp_call",
+})
+
+_FORBIDDEN_TOOL_RE = re.compile(
+    r"^(?:mcp(?:\.|__|:))?(?:canopy_(?:observe|run_task|act|decide|draw|undo|privacy_audit|budget|set_mode|stop)|tool_call|function_call|mcp_call)\b",
+    re.I,
+)
+
+
+def _check_no_nested_tool_line(line: str) -> None:
+    stripped = line.strip()
+    if not stripped:
+        return
+    if _FORBIDDEN_TOOL_RE.match(stripped):
+        raise UnexpectedToolCallError(f"Blocked nested tool invocation from planner: {stripped.split()[0]!r}")
+    if stripped.startswith("{") and stripped.endswith("}"):
+        try:
+            obj = json.loads(stripped)
+        except ValueError:
+            return
+        if isinstance(obj, dict):
+            if any(k in obj for k in ("tool_calls", "function_call", "mcp_call", "tool_use")):
+                raise UnexpectedToolCallError("Blocked structured nested tool call from planner")
+            if obj.get("type") in {"tool_use", "tool_call", "function_call", "mcp_call"}:
+                raise UnexpectedToolCallError("Blocked structured nested tool call from planner")
+            name = obj.get("name") or obj.get("tool")
+            if isinstance(name, str) and name.lower() in FORBIDDEN_PLANNER_TOOLS:
+                raise UnexpectedToolCallError(f"Blocked nested MCP tool call: {name!r}")
+
+
+def _check_no_nested_tool_payload(chunk: dict[str, Any]) -> None:
+    if not isinstance(chunk, dict):
+        return
+    if chunk.get("type") in {"tool_use", "tool_call", "function_call", "mcp_call"}:
+        raise UnexpectedToolCallError(f"Blocked unexpected tool event {chunk.get('type')!r} from planner")
+    if isinstance(chunk.get("content_block"), dict) and chunk["content_block"].get("type") in {
+        "tool_use", "mcp_tool_use", "server_tool_use"
+    }:
+        raise UnexpectedToolCallError("Blocked unexpected tool_use block from planner")
+    for choice in chunk.get("choices") or []:
+        if not isinstance(choice, dict):
+            continue
+        delta = choice.get("delta") or {}
+        if isinstance(delta, dict) and (delta.get("tool_calls") or delta.get("function_call")):
+            raise UnexpectedToolCallError("Blocked unexpected tool_calls from planner")
+        if choice.get("finish_reason") in {"tool_calls", "function_call"}:
+            raise UnexpectedToolCallError("Blocked tool_calls finish_reason from planner")
+    for cand in chunk.get("candidates") or []:
+        if not isinstance(cand, dict):
+            continue
+        content = cand.get("content") or {}
+        for part in content.get("parts") or []:
+            if isinstance(part, dict) and ("functionCall" in part or "executableCode" in part):
+                raise UnexpectedToolCallError("Blocked unexpected functionCall from planner")
+
+
+def compute_route_digest(
+    specs: list[ProviderSpec],
+    *,
+    local_only: bool,
+    max_usd: float,
+    stt_backend: str = "local",
+    integration_mode: str = "canopy_uses_planner",
+    strict_cap: bool = True,
+) -> str:
+    """Deterministic SHA-256 digest of the effective routing and budget configuration."""
+    payload = {
+        "integration_mode": integration_mode,
+        "local_only": bool(local_only),
+        "max_usd": round(float(max_usd), 6),
+        "strict_cap": bool(strict_cap),
+        "stt_backend": stt_backend,
+        "providers": [
+            {
+                "vendor": s.vendor,
+                "model": s.model,
+                "base_url": s.base_url or "",
+                "key_env": s.key_env or "",
+            }
+            for s in specs
+        ],
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+@dataclass(slots=True)
+class BudgetReservation:
+    id: str
+    vendor: str
+    model: str
+    role: str
+    reserved_usd: float
+    reserved_tokens: int
+    status: str = "pending"  # pending | settled | released | failed_pending
+    actual_usd: float = 0.0
+    reason: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "vendor": self.vendor,
+            "model": self.model,
+            "role": self.role,
+            "reserved_usd": round(self.reserved_usd, 6),
+            "actual_usd": round(self.actual_usd, 6),
+            "status": self.status,
+            "reason": self.reason,
+        }
+
+
 @dataclass(slots=True)
 class BudgetGuard:
-    """Tracks live session token & USD spend with hard caps (never silently burns a $100+ quota)."""
+    """Tracks live session token & USD spend with pre-flight reservations and hard caps."""
 
     max_usd: float = 2.00
     max_tokens: int = 500_000
+    strict_cap: bool = True
     input_tokens: int = 0
     output_tokens: int = 0
     spent_usd: float = 0.0
+    reserved_usd: float = 0.0
+    reserved_tokens: int = 0
     calls: int = 0
+    failed_attempts: int = 0
+    reservations: list[BudgetReservation] = field(default_factory=list)
+    _seq: int = 0
+
+    def estimate_usd(self, vendor: str, in_tok: int, out_tok: int, *, strict_cap: bool | None = None) -> float:
+        strict = self.strict_cap if strict_cap is None else strict_cap
+        if vendor not in MODEL_PRICING_PER_1M:
+            if strict:
+                raise BudgetExceededError(
+                    f"Unpriceable paid route {vendor!r} blocked under strict budget cap"
+                )
+            in_rate, out_rate = (1.0, 4.0)
+        else:
+            in_rate, out_rate = MODEL_PRICING_PER_1M[vendor]
+        return (max(0, in_tok) * in_rate + max(0, out_tok) * out_rate) / 1_000_000.0
 
     def check_before_call(self) -> None:
-        if self.spent_usd >= self.max_usd:
-            raise BudgetExceededError(f"Session USD budget cap reached (${self.spent_usd:.4f} >= ${self.max_usd:.2f})")
-        if (self.input_tokens + self.output_tokens) >= self.max_tokens:
-            raise BudgetExceededError(f"Session token cap reached ({self.input_tokens + self.output_tokens} >= {self.max_tokens})")
+        committed = self.spent_usd + self.reserved_usd
+        if committed >= self.max_usd:
+            raise BudgetExceededError(
+                f"Session USD budget cap reached (${committed:.4f} >= ${self.max_usd:.2f})"
+            )
+        total_tok = self.input_tokens + self.output_tokens + self.reserved_tokens
+        if total_tok >= self.max_tokens:
+            raise BudgetExceededError(f"Session token cap reached ({total_tok} >= {self.max_tokens})")
+
+    def reserve(
+        self,
+        vendor: str,
+        max_in_tok: int,
+        max_out_tok: int,
+        *,
+        model: str = "",
+        role: str = "planner",
+    ) -> BudgetReservation:
+        est_usd = self.estimate_usd(vendor, max_in_tok, max_out_tok)
+        est_tok = max(0, max_in_tok) + max(0, max_out_tok)
+        committed_usd = self.spent_usd + self.reserved_usd
+        if est_usd > 0 and (committed_usd + est_usd > self.max_usd + 1e-12):
+            raise BudgetExceededError(
+                f"Pre-flight budget shortfall: need ${est_usd:.6f}, "
+                f"remaining ${max(0.0, self.max_usd - committed_usd):.6f}"
+            )
+        if est_usd == 0 and committed_usd >= self.max_usd:
+            raise BudgetExceededError(
+                f"Session USD budget cap reached (${committed_usd:.4f} >= ${self.max_usd:.2f})"
+            )
+        committed_tok = self.input_tokens + self.output_tokens + self.reserved_tokens
+        if committed_tok + est_tok > self.max_tokens:
+            raise BudgetExceededError(
+                f"Session token cap shortfall: need {est_tok}, "
+                f"remaining {max(0, self.max_tokens - committed_tok)}"
+            )
+        self._seq += 1
+        res = BudgetReservation(
+            id=f"res_{self._seq:04d}",
+            vendor=vendor,
+            model=model,
+            role=role,
+            reserved_usd=est_usd,
+            reserved_tokens=est_tok,
+            status="pending",
+        )
+        self.reserved_usd += est_usd
+        self.reserved_tokens += est_tok
+        self.reservations.append(res)
+        return res
+
+    def settle(self, res: BudgetReservation, in_tok: int, out_tok: int) -> None:
+        if res.status != "pending":
+            return
+        self.reserved_usd = max(0.0, self.reserved_usd - res.reserved_usd)
+        self.reserved_tokens = max(0, self.reserved_tokens - res.reserved_tokens)
+        actual = self.estimate_usd(res.vendor, in_tok, out_tok, strict_cap=False)
+        self.calls += 1
+        self.input_tokens += max(0, in_tok)
+        self.output_tokens += max(0, out_tok)
+        self.spent_usd += actual
+        res.actual_usd = actual
+        res.status = "settled"
+
+    def release(self, res: BudgetReservation, reason: str = "not_sent") -> None:
+        if res.status != "pending":
+            return
+        self.reserved_usd = max(0.0, self.reserved_usd - res.reserved_usd)
+        self.reserved_tokens = max(0, self.reserved_tokens - res.reserved_tokens)
+        res.status = "released"
+        res.reason = reason
+
+    def mark_pending(self, res: BudgetReservation, reason: str = "attempt_failed") -> None:
+        if res.status != "pending":
+            return
+        self.calls += 1
+        self.failed_attempts += 1
+        res.status = "failed_pending"
+        res.reason = reason
 
     def record(self, vendor: str, in_tok: int, out_tok: int) -> None:
         self.calls += 1
@@ -104,13 +330,18 @@ class BudgetGuard:
         self.spent_usd += (in_tok * in_rate + out_tok * out_rate) / 1_000_000.0
 
     def report(self) -> dict[str, Any]:
+        pending_count = sum(1 for r in self.reservations if r.status in {"pending", "failed_pending"})
         return {
             "calls": self.calls,
+            "failed_attempts": self.failed_attempts,
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
             "spent_usd": round(self.spent_usd, 6),
+            "reserved_usd": round(self.reserved_usd, 6),
+            "pending_reservations": pending_count,
             "max_usd": self.max_usd,
-            "remaining_usd": round(max(0.0, self.max_usd - self.spent_usd), 6),
+            "strict_cap": self.strict_cap,
+            "remaining_usd": round(max(0.0, self.max_usd - self.spent_usd - self.reserved_usd), 6),
         }
 
 
@@ -135,8 +366,30 @@ Never invent credentials, never bypass confirmations, and finish with done "summ
 
 
 class BaseAdapter:
-    def __init__(self, spec: ProviderSpec) -> None:
+    def __init__(
+        self,
+        spec: ProviderSpec,
+        *,
+        egress: EgressPolicy | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
         self.spec = spec
+        self.egress = egress
+        self.transport = transport
+
+    def endpoint_url(self) -> str | None:
+        return None
+
+    def _validate_destination(self, url: str) -> None:
+        if self.egress is not None:
+            self.egress.validate_url(url, vendor=self.spec.vendor)
+
+    def _check_redirect(self, origin_url: str, resp: httpx.Response) -> None:
+        if resp.status_code in {301, 302, 303, 307, 308}:
+            location = resp.headers.get("location", "")
+            if self.egress is not None:
+                self.egress.validate_redirect(origin_url, location, vendor=self.spec.vendor)
+            raise EgressViolation(f"Blocked unapproved redirect ({resp.status_code}) from {origin_url!r} to {location!r}")
 
     def api_key(self) -> str | None:
         if not self.spec.key_env:
@@ -197,6 +450,9 @@ class FakeAdapter(BaseAdapter):
 class OpenAICompatibleAdapter(BaseAdapter):
     """Thin SSE streaming adapter for OpenAI, OpenRouter, Ollama, LM Studio, and vLLM."""
 
+    def endpoint_url(self) -> str:
+        return f"{(self.spec.base_url or '').rstrip('/')}/chat/completions"
+
     async def stream_lines(
         self,
         *,
@@ -204,7 +460,8 @@ class OpenAICompatibleAdapter(BaseAdapter):
         system: str = CANOPY_PLANNER_SYSTEM_PROMPT,
         frame_jpeg: bytes | None = None,
     ) -> AsyncIterator[str]:
-        url = f"{(self.spec.base_url or '').rstrip('/')}/chat/completions"
+        url = self.endpoint_url()
+        self._validate_destination(url)
         headers: dict[str, str] = {"Content-Type": "application/json"}
         if key := self.api_key():
             headers["Authorization"] = f"Bearer {key}"
@@ -230,8 +487,9 @@ class OpenAICompatibleAdapter(BaseAdapter):
             ],
         }
         buf = ""
-        async with httpx.AsyncClient(timeout=45.0) as client:
+        async with httpx.AsyncClient(timeout=45.0, follow_redirects=False, transport=self.transport) as client:
             async with client.stream("POST", url, headers=headers, json=payload) as resp:
+                self._check_redirect(url, resp)
                 resp.raise_for_status()
                 async for raw_line in resp.aiter_lines():
                     if not raw_line.startswith("data:"):
@@ -240,6 +498,7 @@ class OpenAICompatibleAdapter(BaseAdapter):
                     if data == "[DONE]":
                         break
                     chunk = json.loads(data)
+                    _check_no_nested_tool_payload(chunk)
                     delta = (chunk.get("choices") or [{}])[0].get("delta", {}).get("content", "")
                     if not isinstance(delta, str) or not delta:
                         continue
@@ -247,13 +506,18 @@ class OpenAICompatibleAdapter(BaseAdapter):
                     while "\n" in buf:
                         line, buf = buf.split("\n", 1)
                         if line.strip():
+                            _check_no_nested_tool_line(line.strip())
                             yield line.strip()
         if buf.strip():
+            _check_no_nested_tool_line(buf.strip())
             yield buf.strip()
 
 
 class AnthropicAdapter(BaseAdapter):
     """Thin SSE streaming adapter for Anthropic Messages API."""
+
+    def endpoint_url(self) -> str:
+        return f"{(self.spec.base_url or 'https://api.anthropic.com/v1').rstrip('/')}/messages"
 
     async def stream_lines(
         self,
@@ -262,10 +526,11 @@ class AnthropicAdapter(BaseAdapter):
         system: str = CANOPY_PLANNER_SYSTEM_PROMPT,
         frame_jpeg: bytes | None = None,
     ) -> AsyncIterator[str]:
+        url = self.endpoint_url()
+        self._validate_destination(url)
         key = self.api_key()
         if not key:
             raise RuntimeError("Missing ANTHROPIC_API_KEY")
-        url = f"{(self.spec.base_url or 'https://api.anthropic.com/v1').rstrip('/')}/messages"
         headers = {
             "x-api-key": key,
             "anthropic-version": "2023-06-01",
@@ -293,13 +558,15 @@ class AnthropicAdapter(BaseAdapter):
             "messages": [{"role": "user", "content": content}],
         }
         buf = ""
-        async with httpx.AsyncClient(timeout=45.0) as client:
+        async with httpx.AsyncClient(timeout=45.0, follow_redirects=False, transport=self.transport) as client:
             async with client.stream("POST", url, headers=headers, json=payload) as resp:
+                self._check_redirect(url, resp)
                 resp.raise_for_status()
                 async for raw_line in resp.aiter_lines():
                     if not raw_line.startswith("data:"):
                         continue
                     event = json.loads(raw_line[5:].strip())
+                    _check_no_nested_tool_payload(event)
                     if event.get("type") == "content_block_delta":
                         delta = event.get("delta", {}).get("text", "")
                         if delta:
@@ -307,13 +574,19 @@ class AnthropicAdapter(BaseAdapter):
                             while "\n" in buf:
                                 line, buf = buf.split("\n", 1)
                                 if line.strip():
+                                    _check_no_nested_tool_line(line.strip())
                                     yield line.strip()
         if buf.strip():
+            _check_no_nested_tool_line(buf.strip())
             yield buf.strip()
 
 
 class GeminiAdapter(BaseAdapter):
     """Thin SSE streaming adapter for Google Gemini API."""
+
+    def endpoint_url(self) -> str:
+        base = (self.spec.base_url or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
+        return f"{base}/models/{self.spec.model}:streamGenerateContent?alt=sse"
 
     async def stream_lines(
         self,
@@ -322,11 +595,11 @@ class GeminiAdapter(BaseAdapter):
         system: str = CANOPY_PLANNER_SYSTEM_PROMPT,
         frame_jpeg: bytes | None = None,
     ) -> AsyncIterator[str]:
+        url = self.endpoint_url()
+        self._validate_destination(url)
         key = self.api_key()
         if not key:
             raise RuntimeError("Missing GEMINI_API_KEY")
-        base = (self.spec.base_url or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
-        url = f"{base}/models/{self.spec.model}:streamGenerateContent?alt=sse"
         parts: list[dict[str, Any]] = [{"text": prompt}]
         if frame_jpeg:
             parts.append(
@@ -343,13 +616,15 @@ class GeminiAdapter(BaseAdapter):
             "generationConfig": {"temperature": 0.0, "maxOutputTokens": 512},
         }
         buf = ""
-        async with httpx.AsyncClient(timeout=45.0) as client:
+        async with httpx.AsyncClient(timeout=45.0, follow_redirects=False, transport=self.transport) as client:
             async with client.stream("POST", url, headers={"x-goog-api-key": key}, json=payload) as resp:
+                self._check_redirect(url, resp)
                 resp.raise_for_status()
                 async for raw_line in resp.aiter_lines():
                     if not raw_line.startswith("data:"):
                         continue
                     chunk = json.loads(raw_line[5:].strip())
+                    _check_no_nested_tool_payload(chunk)
                     cands = chunk.get("candidates", [])
                     if not cands:
                         continue
@@ -360,19 +635,26 @@ class GeminiAdapter(BaseAdapter):
                             while "\n" in buf:
                                 line, buf = buf.split("\n", 1)
                                 if line.strip():
+                                    _check_no_nested_tool_line(line.strip())
                                     yield line.strip()
         if buf.strip():
+            _check_no_nested_tool_line(buf.strip())
             yield buf.strip()
 
 
-def build_adapter(spec: ProviderSpec) -> BaseAdapter:
+def build_adapter(
+    spec: ProviderSpec,
+    *,
+    egress: EgressPolicy | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> BaseAdapter:
     if spec.vendor == "fake":
-        return FakeAdapter(spec)
+        return FakeAdapter(spec, egress=egress, transport=transport)
     if spec.vendor == "anthropic":
-        return AnthropicAdapter(spec)
+        return AnthropicAdapter(spec, egress=egress, transport=transport)
     if spec.vendor == "gemini":
-        return GeminiAdapter(spec)
-    return OpenAICompatibleAdapter(spec)
+        return GeminiAdapter(spec, egress=egress, transport=transport)
+    return OpenAICompatibleAdapter(spec, egress=egress, transport=transport)
 
 
 @dataclass(slots=True)
@@ -382,21 +664,27 @@ class _CircuitState:
 
 
 class ModelRouter:
-    """Routes planner calls across an ordered fallback chain with circuit breakers and BudgetGuard."""
+    """Routes planner calls across an ordered fallback chain with egress validation, reservations, and circuit breakers."""
 
     def __init__(
         self,
         specs: list[ProviderSpec],
         *,
         budget: BudgetGuard | None = None,
+        egress: EgressPolicy | None = None,
+        local_only: bool = False,
+        transport: httpx.AsyncBaseTransport | None = None,
         failure_threshold: int = 2,
         cooldown_s: float = 30.0,
     ) -> None:
         if not specs:
             raise ValueError("ModelRouter requires at least one ProviderSpec")
         self.specs = specs
-        self.adapters = [build_adapter(s) for s in specs]
         self.budget = budget or BudgetGuard()
+        self.egress = egress if egress is not None else EgressPolicy(local_only_mode=local_only)
+        if local_only:
+            self.egress.local_only_mode = True
+        self.adapters = [build_adapter(s, egress=self.egress, transport=transport) for s in specs]
         self.failure_threshold = failure_threshold
         self.cooldown_s = cooldown_s
         self._circuits: dict[str, _CircuitState] = {s.full_name: _CircuitState() for s in specs}
@@ -405,40 +693,91 @@ class ModelRouter:
         st = self._circuits[name]
         return st.open_until > now
 
+    def _validate_adapter(self, adapter: BaseAdapter) -> None:
+        vendor = adapter.spec.vendor
+        if vendor == "fake":
+            return
+        if self.egress.local_only_mode and vendor not in LOCAL_VENDORS:
+            raise EgressViolation(f"Local-only privacy mode blocks remote vendor {vendor!r}")
+        url = adapter.endpoint_url()
+        if url:
+            self.egress.validate_url(url, vendor=vendor)
+
     async def stream_plan(
         self,
         *,
         prompt: str,
         system: str = CANOPY_PLANNER_SYSTEM_PROMPT,
         frame_jpeg: bytes | None = None,
+        role: str = "planner",
     ) -> tuple[str, list[str], float]:
-        """Stream lines from the first healthy provider, automatically failing over on error."""
+        """Stream lines from the first healthy, policy-approved provider within pre-flight budget."""
         self.budget.check_before_call()
         now = time.monotonic()
         last_err: Exception | None = None
+        egress_err: EgressViolation | None = None
+
+        est_in = max(1, (len(prompt) + len(system)) // 4) + (256 if frame_jpeg else 0)
 
         for adapter in self.adapters:
             name = adapter.spec.full_name
             if self._is_open(name, now):
                 continue
+
+            # 1. Enforce EgressPolicy before reservation or any bytes leaving.
+            try:
+                self._validate_adapter(adapter)
+            except EgressViolation as exc:
+                egress_err = exc
+                last_err = exc
+                continue
+
+            # 2. Reserve upper-bound spend before any bytes leave.
+            est_max_out = 0 if adapter.spec.vendor == "fake" else 512
+            res = self.budget.reserve(
+                adapter.spec.vendor,
+                est_in,
+                est_max_out,
+                model=adapter.spec.model,
+                role=role,
+            )
+
             t0 = time.perf_counter()
             lines: list[str] = []
             try:
                 async for line in adapter.stream_lines(prompt=prompt, system=system, frame_jpeg=frame_jpeg):
+                    _check_no_nested_tool_line(line)
                     lines.append(line)
                 if not lines:
                     raise RuntimeError("Provider returned no command")
                 latency_ms = (time.perf_counter() - t0) * 1000.0
                 self._circuits[name] = _CircuitState()  # reset on success
-                est_in = max(1, (len(prompt) + len(system)) // 4) + (256 if frame_jpeg else 0)
                 est_out = max(1, sum(len(l) for l in lines) // 4)
-                self.budget.record(adapter.spec.vendor, est_in, est_out)
+                self.budget.settle(res, est_in, est_out)
                 return name, lines, latency_ms
+            except asyncio.CancelledError:
+                self.budget.mark_pending(res, reason="cancelled")
+                raise
+            except EgressViolation as exc:
+                self.budget.release(res, reason="egress_blocked")
+                egress_err = exc
+                last_err = exc
+                if self.egress.local_only_mode:
+                    raise
+                continue
+            except UnexpectedToolCallError:
+                self.budget.mark_pending(res, reason="unexpected_tool_call")
+                raise
             except Exception as exc:  # noqa: BLE001
+                self.budget.mark_pending(res, reason=type(exc).__name__)
                 last_err = exc
                 st = self._circuits[name]
                 st.failures += 1
                 if st.failures >= self.failure_threshold:
                     st.open_until = time.monotonic() + self.cooldown_s
 
+        if egress_err is not None and self.egress.local_only_mode:
+            raise egress_err
+        if isinstance(last_err, EgressViolation):
+            raise last_err
         raise RuntimeError(f"No available planner ({type(last_err).__name__})") from None

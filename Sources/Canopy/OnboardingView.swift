@@ -26,13 +26,38 @@ public enum OnboardingStep: Int, CaseIterable, Sendable {
 private final class OnboardingViewModel: ObservableObject {
     @Published var step: OnboardingStep = .welcome
     @Published var permissions = PermissionManager.currentSnapshot()
-    @Published var providerChain = "gemini:gemini-2.5-flash,ollama:qwen2.5-vl"
+    @Published var integrationMode: BrainIntegrationMode = .canopyUsesPlanner
+    @Published var providerChain = "fake:demo"
+    @Published var localOnly = false
     @Published var keyEnvName = "GEMINI_API_KEY"
     @Published var apiKeyInput = ""
     @Published var maxSpendUSD: Double = 2.0
     @Published var allowDriveMode = false
     @Published var keySavedNotice = ""
     private let keychain = KeychainStore()
+
+    init(defaults: UserDefaults = .standard) {
+        if let rawMode = defaults.string(forKey: "canopy.integrationMode"),
+           let parsed = BrainIntegrationMode(rawValue: rawMode) {
+            integrationMode = parsed
+        }
+        if let savedChain = defaults.string(forKey: "canopy.providerChain"), !savedChain.isEmpty {
+            providerChain = savedChain
+        }
+        localOnly = defaults.bool(forKey: "canopy.localOnly")
+        let savedCap = defaults.double(forKey: "canopy.maxSpendUSD")
+        if savedCap > 0 { maxSpendUSD = savedCap }
+        allowDriveMode = defaults.bool(forKey: "canopy.driveConsent")
+    }
+
+    func persist(to defaults: UserDefaults = .standard) {
+        defaults.set(integrationMode.rawValue, forKey: "canopy.integrationMode")
+        defaults.set(providerChain.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "canopy.providerChain")
+        defaults.set(localOnly, forKey: "canopy.localOnly")
+        defaults.set(maxSpendUSD, forKey: "canopy.maxSpendUSD")
+        defaults.set(allowDriveMode, forKey: "canopy.driveConsent")
+        defaults.removeObject(forKey: "canopy.savedRouteDigest")
+    }
 
     func saveKey() {
         guard !apiKeyInput.isEmpty else { return }
@@ -84,8 +109,11 @@ public struct OnboardingView: View {
                 }
                 Spacer()
                 if state.step == .ready {
-                    Button("Start Dry-Run", action: onFinish)
-                        .buttonStyle(.borderedProminent)
+                    Button("Start Dry-Run") {
+                        state.persist()
+                        onFinish()
+                    }
+                    .buttonStyle(.borderedProminent)
                 } else {
                     Button("Continue") {
                         if let next = OnboardingStep(rawValue: state.step.rawValue + 1) { state.step = next }
@@ -131,16 +159,42 @@ public struct OnboardingView: View {
 
         case .model:
             VStack(alignment: .leading, spacing: 10) {
-                Text("Enter a single provider or a comma-separated failover chain:")
-                    .font(.callout)
-                TextField("gemini:gemini-2.5-flash,ollama:qwen2.5-vl", text: $state.providerChain)
-                    .textFieldStyle(.roundedBorder)
-                HStack {
-                    Button("Demo (No Key)") { state.providerChain = "fake:demo" }
-                    Button("Gemini + Local") { state.providerChain = "gemini:gemini-2.5-flash,ollama:qwen2.5-vl" }
-                    Button("100% Local") { state.providerChain = "ollama:qwen2.5-vl,lmstudio:qwen2.5-vl-7b" }
+                Picker("Integration", selection: $state.integrationMode) {
+                    ForEach(BrainIntegrationMode.allCases, id: \.rawValue) { item in
+                        Text(item.title).tag(item)
+                    }
                 }
-                .controlSize(.small)
+                .pickerStyle(.segmented)
+                Text(state.integrationMode.summary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                if state.integrationMode == .canopyUsesPlanner {
+                    Text("Provider or comma-separated failover chain:")
+                        .font(.callout)
+                    TextField("gemini:gemini-2.5-flash,ollama:qwen2.5-vl", text: $state.providerChain)
+                        .textFieldStyle(.roundedBorder)
+                    Toggle("Local-only privacy mode (block cloud fallback & remote STT)", isOn: $state.localOnly)
+                        .font(.callout)
+                    HStack {
+                        Button("Demo (No Key)") {
+                            state.providerChain = "fake:demo"
+                            state.localOnly = true
+                        }
+                        Button("Gemini + Local") {
+                            state.providerChain = "gemini:gemini-2.5-flash,ollama:qwen2.5-vl"
+                            state.localOnly = false
+                        }
+                        Button("100% Local") {
+                            state.providerChain = "ollama:qwen2.5-vl,lmstudio:qwen2.5-vl-7b"
+                            state.localOnly = true
+                        }
+                    }
+                    .controlSize(.small)
+                } else {
+                    Text("External MCP clients must be paired locally. Canopy will not invoke nested tools or fall back to paid APIs.")
+                        .font(.callout)
+                }
             }
 
         case .apiKey:
@@ -179,7 +233,9 @@ public struct OnboardingView: View {
             VStack(alignment: .leading, spacing: 10) {
                 Text("Canopy starts in Dry-Run mode so you can watch its plans and visual overlay before granting live control.")
                     .font(.callout)
-                Text("Provider chain: \(state.providerChain)").font(.caption.monospaced())
+                Text("Direction: \(state.integrationMode.title)").font(.caption.monospaced())
+                Text("Provider chain: \(state.providerChain) · Local-only: \(state.localOnly ? "Yes" : "No")")
+                    .font(.caption.monospaced())
                 Text(String(format: "Spend cap: $%.2f · Drive mode: %@", state.maxSpendUSD, state.allowDriveMode ? "Allowed" : "Locked"))
                     .font(.caption.monospaced())
             }

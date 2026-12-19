@@ -15,9 +15,11 @@ from collections.abc import Awaitable, Callable, Coroutine
 from pathlib import Path
 from typing import Any, Protocol
 
+from ..egress.policy import EgressPolicy
 from ..instant import match_instant_command
 from ..live import LiveSession, LiveState
 from ..multilingual import route_multilingual_command
+from ..providers import BudgetGuard
 from .stt import MAX_CLIP_SECONDS, LocalWhisperSTT, OpenAIWhisperSTT, STTResult
 from .utterance import TRAILING_INCOMPLETE_RE
 from .vad import AdaptiveVAD, VADConfig
@@ -32,12 +34,24 @@ class Transcriber(Protocol):
     async def transcribe(self, pcm16: bytes, *, sample_rate: int, language_hint: str) -> STTResult: ...
 
 
-def configured_stt() -> Transcriber | None:
-    """Only the local process environment can enable remote transcription."""
+def configured_stt(
+    *,
+    local_only: bool = False,
+    egress: EgressPolicy | None = None,
+    budget: BudgetGuard | None = None,
+) -> Transcriber | None:
+    """Only the local process environment can enable remote transcription.
+
+    When local_only mode is enabled, remote STT is always refused even if
+    CANOPY_STT=openai and OPENAI_API_KEY are set.
+    """
+    enforce_local = local_only or (egress is not None and egress.local_only_mode)
     backend = os.getenv("CANOPY_STT", "local").lower()
-    if backend == "openai" and os.getenv("OPENAI_API_KEY"):
-        return OpenAIWhisperSTT()
-    if backend == "local" and (model := os.getenv("CANOPY_WHISPER_MODEL")):
+    if backend == "openai" and os.getenv("OPENAI_API_KEY") and not enforce_local:
+        policy = egress if egress is not None else EgressPolicy()
+        policy.validate_url("https://api.openai.com/v1/audio/transcriptions", vendor="openai")
+        return OpenAIWhisperSTT(egress=policy, budget=budget)
+    if (backend == "local" or enforce_local) and (model := os.getenv("CANOPY_WHISPER_MODEL")):
         executable = shutil.which(os.getenv("CANOPY_WHISPER_BIN", "whisper-cli"))
         if executable and Path(model).is_file():
             return LocalWhisperSTT(Path(executable), Path(model))
@@ -83,12 +97,19 @@ class VoiceInput:
         on_interrupt: Callable[[], Awaitable[None]],
         on_error: Callable[[str], Coroutine[Any, Any, None]],
         stt: Transcriber | None = None,
+        local_only: bool = False,
+        egress: EgressPolicy | None = None,
+        budget: BudgetGuard | None = None,
     ) -> None:
         self.live = live
         self.on_command = on_command
         self.on_interrupt = on_interrupt
         self.on_error = on_error
-        self.stt = stt if stt is not None else configured_stt()
+        self.stt = (
+            stt
+            if stt is not None
+            else configured_stt(local_only=local_only, egress=egress, budget=budget)
+        )
         self._vad = AdaptiveVAD(VADConfig(hangover_frames=25))
         self._partial = bytearray()
         self._preroll: deque[bytes] = deque(maxlen=8)

@@ -548,6 +548,13 @@ final class LiveSessionController: ObservableObject {
         try Task.checkCancellation()
         let autoStart = UserDefaults.standard.object(forKey: "canopy.autoStartBrain") as? Bool ?? true
         let providerChain = UserDefaults.standard.string(forKey: "canopy.providerChain") ?? "fake:demo"
+        let savedCap = UserDefaults.standard.double(forKey: "canopy.maxSpendUSD")
+        let maxSpendUSD = savedCap > 0 ? savedCap : self.maxUSD
+        let localOnly = UserDefaults.standard.bool(forKey: "canopy.localOnly")
+        let integrationRaw = UserDefaults.standard.string(forKey: "canopy.integrationMode") ?? ""
+        let integrationMode = BrainIntegrationMode(rawValue: integrationRaw) ?? .canopyUsesPlanner
+        let savedRouteDigest = UserDefaults.standard.string(forKey: "canopy.savedRouteDigest")
+        let expectedDigest = (savedRouteDigest?.isEmpty == false) ? savedRouteDigest : nil
         let driveConsent = UserDefaults.standard.bool(forKey: "canopy.driveConsent")
         let confirmations = UserDefaults.standard.object(forKey: "canopy.confirmations") as? Bool ?? true
 
@@ -587,7 +594,9 @@ final class LiveSessionController: ObservableObject {
                     repoRoot: repoRoot,
                     host: "127.0.0.1",
                     port: 8765,
-                    providerChain: providerChain
+                    providerChain: providerChain,
+                    maxSpendUSD: maxSpendUSD,
+                    localOnly: localOnly
                 )
                 try await processManager.start(plan: plan, secrets: keychain)
                 ownerToken = await processManager.ownerToken
@@ -601,12 +610,31 @@ final class LiveSessionController: ObservableObject {
         }
         guard gate.isActive else { throw CancellationError() }
         let conn = BrainConnection(ownerToken: ownerToken, authority: gate)
-        try await conn.connect(mode: mode, driveConsent: driveConsent, confirmations: confirmations,
-                               reportTaskStarts: true, refreshVoice: true,
-                               micAuthorized: micEnabled, screenAuthorized: screenCaptureEnabled)
+        try await conn.connect(
+            mode: mode,
+            driveConsent: driveConsent,
+            confirmations: confirmations,
+            reportTaskStarts: true,
+            refreshVoice: true,
+            micAuthorized: micEnabled,
+            screenAuthorized: screenCaptureEnabled,
+            maxSpendUSD: maxSpendUSD,
+            localOnly: localOnly,
+            integrationMode: integrationMode,
+            expectedRouteDigest: expectedDigest
+        )
+        let handshake = await conn.routeHandshake
         guard gate.isActive, !Task.isCancelled else {
             await conn.stopAndDisconnect()
             throw CancellationError()
+        }
+        if let handshake {
+            if let echoedCap = handshake.maxSpendUSD, echoedCap > 0 {
+                self.maxUSD = echoedCap
+            }
+            if expectedDigest == nil, let digest = handshake.routeDigest, !digest.isEmpty {
+                UserDefaults.standard.set(digest, forKey: "canopy.savedRouteDigest")
+            }
         }
         executor = DesktopActionExecutor(ownerToken: ownerToken, authority: gate)
         connectedMode = mode

@@ -76,7 +76,7 @@ async def verify_goal(session: BrainSession, goal: str, receipts: list[dict],
     if session.media_requirement.value == "image_required" and frame is None:
         return False, 0
     provider, verdict, latency = await session.router.stream_plan(
-        system=REVIEW, prompt=prompt, frame_jpeg=frame)
+        system=REVIEW, prompt=prompt, frame_jpeg=frame, role="verification")
     session.privacy.record_egress(provider=provider, redactions=redactions, frame_included=frame is not None,
                                   target_app=session.active_app, char_count=len(prompt))
     return (not provider.startswith("fake:") and len(verdict) == 1 and

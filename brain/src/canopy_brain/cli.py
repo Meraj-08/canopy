@@ -86,6 +86,8 @@ def main(argv: list[str] | None = None) -> int:
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", type=int, default=8765)
     p_serve.add_argument("--provider", default="fake:demo")
+    p_serve.add_argument("--max-cost", type=float, default=2.0, help="Hard USD spend cap for this server")
+    p_serve.add_argument("--local-only", action="store_true", help="Block all remote outbound destinations")
 
     sub.add_parser("mcp", help="Start Canopy JSON-RPC 2.0 MCP server on stdio")
 
@@ -104,8 +106,14 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(_cmd_run(args))
     if args.cmd == "serve":
         specs = [parse_provider_spec(p) for p in args.provider.split(",")]
-        server = CanopyBrainServer(host=args.host, port=args.port, providers=specs,
-                                   owner_token=os.getenv("CANOPY_OWNER_TOKEN"))
+        server = CanopyBrainServer(
+            host=args.host,
+            port=args.port,
+            providers=specs,
+            owner_token=os.getenv("CANOPY_OWNER_TOKEN"),
+            max_cost_usd=args.max_cost,
+            local_only=args.local_only,
+        )
         print(f"Canopy Brain listening on ws://{args.host}:{args.port}/v1/session", file=sys.stderr)
         asyncio.run(server.serve_forever())
         return 0
