@@ -1,20 +1,21 @@
-"""Always-on Live Realtime Voice + Screen Session with barge-in and early-start.
-
-Streams partial transcripts and change-gated frames concurrently so Canopy can begin
-preparing or executing the first safe step while the user is still finishing their sentence,
-while respecting Esc x2 instant stop and human-input takeover priority.
-"""
+"""Live voice previews and a revisioned, single-flight desktop effect loop."""
 
 from __future__ import annotations
 
+import asyncio
 import time
+import uuid
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Any
+from typing import Any, Protocol
 
+from .audio.utterance import UtteranceTracker
+from .capture.ring import CapturedFrame, FrameRingBuffer
+from .dispatch import DispatchCertainty
 from .decider import DecisionEngine, DecisionKind
 from .instant import match_instant_command
+from .multilingual import route_multilingual_command
 
 
 class LiveState(str, Enum):
@@ -33,6 +34,9 @@ class LiveConfig:
     max_fps_idle: float = 0.25
     early_start_min_words: int = 3
     language_hint: str = "auto"  # auto | en | hi
+    settle_timeout_s: float = 1.5
+    goal_timeout_s: float = 90.0
+    max_turns: int = 10
 
 
 @dataclass(slots=True)
@@ -49,7 +53,12 @@ class LiveSession:
         self.config = config or LiveConfig()
         self.decider = decider or DecisionEngine("local")
         self.state = LiveState.IDLE
-        self._last_frame_ts = 0.0
+        self.frames = FrameRingBuffer(min_interval_s=0)
+        self._upload: CapturedFrame | None = None
+        self.utterance = UtteranceTracker()
+        self.goal: LiveGoal | None = None
+        self._epoch = 0
+        self._last_frame_ts = -float("inf")
         self._last_partial = ""
         self._speaking_interrupted = False
         self.events: deque[LiveEvent] = deque(maxlen=256)
@@ -60,13 +69,41 @@ class LiveSession:
         return ev
 
     def start(self) -> LiveEvent:
-        self._last_frame_ts = 0.0
+        self._invalidate()
+        self._last_frame_ts = -float("inf")
         self._last_partial = ""
         self.state = LiveState.LISTENING
         self._speaking_interrupted = False
         return self._emit("state", {"state": self.state.value, "provider": self.config.live_provider})
 
+    def _invalidate(self) -> None:
+        self._epoch += 1
+        self.frames.clear()
+        self._upload = None
+        self.utterance.reset()
+        if self.goal:
+            self.goal.cancel()
+
+    def begin_goal(self, steps: list[Subgoal], *, date: str = "") -> LiveGoal:
+        if self.state in {LiveState.STOPPED, LiveState.IDLE}:
+            raise RuntimeError("Start listening before admitting a goal")
+        if self.goal and (self.goal.running or self.goal.pending or (
+            not self.goal.cancelled and self.goal.remaining
+        )):
+            raise RuntimeError("Finish or reconcile the active goal first")
+        self.goal = LiveGoal(self, steps, date)
+        return self.goal
+
+    def observe_frame(self, seq: int, jpeg: bytes, **metadata: Any) -> bool:
+        """Record local changes even while inference is pending. Upload at most once."""
+        if self.state in {LiveState.IDLE, LiveState.STOPPED}:
+            return False
+        frame = self.frames.push(seq=seq, jpeg=jpeg, **metadata)
+        self._upload = frame if frame and frame.jpeg else None
+        return self.accept_frame(seq, changed=self._upload is not None, fresh_observation=True)
+
     def stop(self, reason: str = "user_stop") -> LiveEvent:
+        self._invalidate()
         self.state = LiveState.STOPPED
         self._last_partial = ""
         self.events.clear()
@@ -77,6 +114,10 @@ class LiveSession:
         """Immediately halt TTS voice output when the user speaks or touches mouse/keyboard."""
         if self.state in {LiveState.IDLE, LiveState.STOPPED}:
             return self._emit("state", {"state": self.state.value})
+        self._epoch += 1
+        self._upload = None
+        if self.goal:
+            self.goal.pause()
         self._speaking_interrupted = True
         self.state = LiveState.LISTENING
         return self._emit("barge_in", {"state": self.state.value})
@@ -102,31 +143,53 @@ class LiveSession:
         """Check if a partial or final utterance is directed at Canopy and eligible for early-start."""
         if self.state in {LiveState.IDLE, LiveState.STOPPED}:
             return self._emit("state", {"state": self.state.value})
-        if self.state == LiveState.SPEAKING and text.strip():
+        active = self.goal and (self.goal.pending or self.goal.running or (
+            not self.goal.cancelled and self.goal.remaining
+        ))
+        if (self.state == LiveState.SPEAKING or active) and text.strip():
             self.on_user_barge_in()
 
         self._last_partial = text.strip()
         self._emit("transcript", {"text": self._last_partial, "final": is_final})
 
+        if not is_final:
+            self.utterance.on_partial(text)
+            if active:
+                return self.events[-1]
+        else:
+            endpoint = self.utterance.on_final(text)
+            if route_multilingual_command(text).action == "stop":
+                return self.stop()
+            if endpoint.replacement_date:
+                if self.goal is None:
+                    return self._emit("clarify", {"reason": "no_active_goal"})
+                return self.goal.correct_date(endpoint.replacement_date)
+            if active:
+                return self._emit("clarify", {"reason": "confirm_remaining_work"})
+
         words = self._last_partial.split()
         if not is_final and len(words) < self.config.early_start_min_words:
             return self.events[-1]
 
+        epoch = self._epoch
         decision = await self.decider.decide(DecisionKind.IS_FOR_ME, {"transcript": self._last_partial})
         if self.state in {LiveState.IDLE, LiveState.STOPPED}:
+            return self._emit("state", {"state": self.state.value})
+        if epoch != self._epoch:
             return self._emit("state", {"state": self.state.value})
         if not decision.answer:
             return self._emit("state", {"state": self.state.value, "ignored_reason": decision.reason})
 
         instant = match_instant_command(self._last_partial)
         if instant is not None:
-            self.state = LiveState.ACTING
+            if is_final:
+                self.state = LiveState.ACTING
             return self._emit(
                 "early_action",
                 {
                     "intent": instant.intent,
                     "language": instant.language,
-                    "commands": [c.raw for c in instant.commands],
+                    "commands": [c.raw for c in instant.commands] if is_final else [],
                     "spoken_reply": instant.spoken_reply,
                     "final": is_final,
                 },
@@ -137,3 +200,279 @@ class LiveSession:
             return self._emit("state", {"state": self.state.value, "handoff_to_planner": self._last_partial})
 
         return self.events[-1]
+
+
+@dataclass(frozen=True, slots=True)
+class Subgoal:
+    """Planner intent with a stable logical ID and exact readback predicate.
+
+    Use {date} in dependent predicates. A creation conflict requires new review.
+    """
+    effect_id: str
+    operation: str
+    scope: str
+    expected: str
+    creates: bool = False
+
+    # Insert a prior readback as literal data, never as a command or template.
+    source: str | None = None
+
+    def resolve(self, date: str, outputs: dict[str, str]) -> Subgoal:
+        expected = self.expected.replace("{date}", date)
+        if self.source and self.source in outputs:
+            expected = expected.replace("{result}", outputs[self.source])
+        return replace(self, expected=expected)
+
+
+@dataclass(frozen=True, slots=True)
+class Target:
+    """Independent, scoped native readback. Keep duplicate values distinct."""
+    identity: str
+    values: tuple[str, ...] = ()
+    enabled: bool = True
+    output: str = field(default="", repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class Observation:
+    seq: int
+    targets: tuple[Target, ...]
+    attempt_id: str | None = None
+    blocked: bool = False
+    frame_seq: int | None = None
+    capture_generation: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class Attempt:
+    step: Subgoal
+    target: str
+    observation: int
+    revision: int
+    id: str = field(default_factory=lambda: uuid.uuid4().hex)
+
+
+@dataclass(frozen=True, slots=True)
+class DispatchResult:
+    certainty: DispatchCertainty
+    retryable: bool = False
+
+
+class LiveAdapter(Protocol):
+    """Native boundary. Observe/prepare are read-only. Dispatch must independently
+    enforce mode, consent, review and the bound observation immediately before input.
+    """
+    async def observe(self, step: Subgoal, after: Attempt | None) -> Observation: ...
+    async def prepare(self, attempt: Attempt, frame: CapturedFrame | None) -> bool: ...
+    async def dispatch(self, attempt: Attempt) -> DispatchResult: ...
+
+
+class LiveGoal:
+    """One ordered plan. Keep pending attempts across timeouts and corrections."""
+
+    def __init__(self, live: LiveSession, steps: list[Subgoal], date: str):
+        if not 0 < len(steps) <= live.config.max_turns:
+            raise ValueError("Invalid plan length")
+        if (len({s.effect_id for s in steps}) != len(steps)
+                or len({(s.operation, s.scope, s.expected) for s in steps}) != len(steps)
+                or any(not all((s.effect_id, s.operation, s.scope, s.expected))
+                       or ("{date}" in s.expected and not date) for s in steps)):
+            raise ValueError("Incomplete or duplicate effect")
+        seen = set()
+        for step in steps:
+            if (bool(step.source) != ("{result}" in step.expected)
+                    or step.source is not None and step.source not in seen):
+                raise ValueError("Results must come from an earlier effect")
+            seen.add(step.effect_id)
+        self._outputs: dict[str, str] = {}
+        self.live = live
+        self.steps = tuple(steps)
+        self.date = date
+        self.revision = 1
+        self.verified: dict[str, Attempt] = {}
+        self.pending: Attempt | None = None
+        self._bindings: dict[str, str] = {}
+        self._last_seq = -1
+        self._paused = self.running = self.cancelled = False
+        self._conflict = False
+        self._turns = 0
+        self._retries = 0
+        self._refusal: str | None = None
+
+    @property
+    def remaining(self) -> tuple[Subgoal, ...]:
+        return tuple(step.resolve(self.date, self._outputs) for step in self.steps if step.effect_id not in self.verified)
+
+    def pause(self) -> None:
+        self._paused = True
+
+    def cancel(self) -> None:
+        """A cancelled goal may only reconcile an outstanding write after restart."""
+        self.cancelled = True
+        self._paused = False
+        self._outputs.clear()
+
+    def choose(self, scope: str, identity: str) -> None:
+        """Explicit user choice. The observer must still return this exact identity."""
+        if self.running or self.pending or scope in self._bindings or not identity:
+            raise RuntimeError("Cannot replace a bound or pending target")
+        self._bindings[scope] = identity
+
+    def correct_date(self, date: str) -> LiveEvent:
+        if self.cancelled:
+            return self._event("paused")
+        dependent = {}
+        for step in self.steps:
+            if "{date}" in step.expected or step.source in dependent:
+                dependent[step.effect_id] = step
+        if not dependent:
+            self.pause()
+            return self.live._emit("clarify", {"reason": "no_date_dependency"})
+        if date != self.date:
+            self.revision += 1
+            self.date = date
+            for step in dependent.values():
+                prior = self.verified.get(step.effect_id)
+                if prior and step.creates:
+                    self._conflict = True
+                elif prior:
+                    del self.verified[step.effect_id]
+                    self._outputs.pop(step.effect_id, None)
+        self._paused = False
+        return self._event("review_required" if self._conflict else "corrected")
+
+    def _event(self, kind: str) -> LiveEvent:
+        return self.live._emit(kind, {"revision": self.revision,
+                                      "verified": list(self.verified),
+                                      "remaining": [s.effect_id for s in self.remaining]})
+
+    async def _settle(self, adapter: LiveAdapter, step: Subgoal) -> tuple[Observation, Target] | str:
+        """Wait for the predicate, at most two refreshes. Never dispatch from a wait."""
+        after = self.pending
+        binding = self._bindings.get(step.scope)
+        async with asyncio.timeout(min(1.5, self.live.config.settle_timeout_s)):
+            for _ in range(3):
+                obs = await adapter.observe(step, after)
+                if self.live.state == LiveState.STOPPED or self._paused:
+                    return "paused"
+                if obs.blocked:
+                    return "blocked"
+                if obs.frame_seq is not None and (
+                    obs.frame_seq != self.live.frames.latest_seq
+                    or obs.capture_generation != self.live.frames.generation
+                ):
+                    continue
+                if obs.seq <= self._last_seq or (after and obs.attempt_id != after.id):
+                    continue
+                self._last_seq = obs.seq
+                targets = [t for t in obs.targets if not binding or t.identity == binding]
+                if len(targets) > 1:
+                    return "ambiguous_target"
+                if not targets or not targets[0].identity:
+                    continue
+                target = targets[0]
+                if target.values.count(step.expected) > 1 or (step.creates and len(target.values) > 1):
+                    return "ambiguous_effect"
+                if step.expected in target.values:
+                    if any(s.source == step.effect_id for s in self.steps) and not target.output:
+                        continue
+                    return obs, target
+                if step.creates and target.values:
+                    return "review_required"
+                if not after and target.enabled:
+                    return obs, target
+        return "reconcile" if after else "unavailable"
+
+    async def run(self, adapter: LiveAdapter) -> LiveEvent:
+        if self.running or self.live.goal is not self:
+            raise RuntimeError("Goal is already running or superseded")
+        if self.live.state in {LiveState.STOPPED, LiveState.IDLE} or self._paused or (
+                self.cancelled and not self.pending):
+            return self._event("paused")
+        self.running = True
+        try:
+            async with asyncio.timeout(self.live.config.goal_timeout_s):
+                return await self._advance(adapter)
+        except (TimeoutError, ConnectionError):
+            return self._event("reconcile" if self.pending else "unavailable")
+        finally:
+            self.running = False
+
+    async def _advance(self, adapter: LiveAdapter) -> LiveEvent:
+        read_only = self.pending is not None
+        while self.pending or self.remaining:
+            if self._paused or self.live.state == LiveState.STOPPED or (self.cancelled and not self.pending):
+                return self._event("paused")
+            if self._conflict and not self.pending:
+                return self._event("review_required")
+            revision = self.revision
+            step = self.pending.step if self.pending else self.remaining[0]
+            epoch = self.live._epoch
+            settled = await self._settle(adapter, step)
+            if isinstance(settled, str):
+                return self._event(settled)
+            if revision != self.revision or epoch != self.live._epoch:
+                continue
+            obs, target = settled
+            attempt = self.pending or Attempt(step, target.identity, obs.seq, revision)
+            self._bindings[step.scope] = target.identity
+            if step.expected in target.values:
+                self.pending = None
+                if self.cancelled:
+                    return self._event("reconciled")
+                current = next(s for s in self.steps if s.effect_id == step.effect_id)
+                if current.resolve(self.date, self._outputs) == step:
+                    self.verified[step.effect_id] = attempt
+                    if target.output:
+                        self._outputs[step.effect_id] = target.output
+                    self._event("verified")
+                elif step.creates:
+                    self.verified[step.effect_id] = attempt
+                    self._conflict = True
+                if self._conflict:
+                    return self._event("review_required")
+                self._retries = 0
+                self._refusal = None
+                if read_only:
+                    return self._event("reconciled" if self.remaining else "completed")
+                continue
+
+            if self._refusal:
+                return self._event(self._refusal)
+            if self._turns >= self.live.config.max_turns:
+                return self._event("budget_exhausted")
+            self._turns += 1
+            material = self.live.frames.revision
+            frame = self.live._upload
+            if frame and frame.seq == obs.frame_seq:
+                self.live._upload = None
+            else:
+                frame = None
+            if await adapter.prepare(attempt, frame) is not True:
+                return self._event("handoff")
+            if self.cancelled or self._paused or self.live.state == LiveState.STOPPED or asyncio.current_task().cancelling():
+                return self._event("paused")
+            if (epoch, revision, material) != (self.live._epoch, self.revision, self.live.frames.revision):
+                self._retries += 1
+                if self._retries > 2:
+                    self._refusal = "stale"
+                    return self._event(self._refusal)
+                continue
+
+            # Mark uncertain before crossing the input boundary, including cancellation.
+            self.pending = attempt
+            try:
+                result = await adapter.dispatch(attempt)
+            except (TimeoutError, ConnectionError):
+                result = DispatchResult(DispatchCertainty.POSSIBLY_SENT)
+            if not isinstance(result, DispatchResult):
+                read_only = True
+            elif result.certainty == DispatchCertainty.NOT_SENT:
+                self.pending = None
+                self._retries += 1
+                if result.retryable is not True or self._retries > 2:
+                    self._refusal = "not_sent"
+                    return self._event(self._refusal)
+            elif result.certainty != DispatchCertainty.OBSERVED_EFFECT:
+                read_only = True
+        return self._event("review_required" if self._conflict else "completed")

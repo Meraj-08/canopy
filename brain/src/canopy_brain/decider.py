@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
+from .multilingual import correction_date
+
 
 class DecisionKind(str, Enum):
     IS_FOR_ME = "is_for_me"
@@ -62,6 +64,8 @@ class DecisionEngine:
                 return self._make(kind, False, 0.99, "empty_transcript", t0)
             if SIDE_CONVERSATION_RE.search(transcript):
                 return self._make(kind, False, 0.92, "side_conversation_filtered", t0)
+            if correction_date(transcript):
+                return self._make(kind, True, 1.0, "date_correction", t0)
             if "canopy" in transcript.lower() or ACTIONABLE_SPEECH_RE.search(transcript):
                 return self._make(kind, True, 0.94, "actionable_intent_detected", t0)
             # Short question directed at screen
@@ -84,7 +88,7 @@ class DecisionEngine:
                     "expected_evidence_matched" if matched else "expected_evidence_missing",
                     t0,
                 )
-            return self._make(kind, True, 0.85, "command_acknowledged_ok", t0)
+            return self._make(kind, False, 1.0, "missing_effect_predicate", t0)
 
         if kind == DecisionKind.IS_RISKY:
             line = str(context.get("line", ""))
@@ -99,9 +103,12 @@ class DecisionEngine:
             current_app = str(context.get("current_app", "")).lower()
             plan_seq = int(context.get("plan_frame_seq", 0))
             current_seq = int(context.get("current_frame_seq", 0))
+            for key in ("revision", "material_revision", "target"):
+                if f"plan_{key}" in context and context[f"plan_{key}"] != context.get(f"current_{key}"):
+                    return self._make(kind, True, 1.0, f"{key}_changed", t0)
             if plan_app and current_app and plan_app != current_app:
                 return self._make(kind, True, 0.97, f"app_changed:{plan_app}->{current_app}", t0)
-            if current_seq - plan_seq > 15:
+            if "plan_material_revision" not in context and current_seq - plan_seq > 15:
                 return self._make(kind, True, 0.80, "frame_drift_exceeded", t0)
             return self._make(kind, False, 0.91, "screen_context_fresh", t0)
 

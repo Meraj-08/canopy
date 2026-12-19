@@ -30,7 +30,7 @@ def detect_language(text: str) -> str:
 
 @dataclass(frozen=True)
 class MultilingualIntent:
-    action: str  # "stop" | "undo" | "open_app" | "save" | "guide" | "clear_overlay" | "plan"
+    action: str  # "stop" | "undo" | "open_app" | "save" | "guide" | "clear_overlay" | "correct_date" | "plan"
     target: str | None
     language: str
     confirmation_reply: str
@@ -65,6 +65,34 @@ def _reply(lang: str, en: str, hi: str, hinglish: str) -> str:
     return en
 
 
+_WEEKDAYS = {
+    alias: day
+    for day, hindi, roman in (
+        ("Monday", "सोमवार", "somvar"), ("Tuesday", "मंगलवार", "mangalvar"),
+        ("Wednesday", "बुधवार", "budhvar"), ("Thursday", "गुरुवार", "guruvar"),
+        ("Friday", "शुक्रवार", "shukravar"), ("Saturday", "शनिवार", "shanivar"),
+        ("Sunday", "रविवार", "ravivar"),
+    )
+    for alias in (day.lower(), hindi, roman, roman.replace("var", "war"))
+}
+_DATE_CHANGE = re.compile(
+    r"(?:(?:actually|instead|नहीं|nahi)[, ]+)?"
+    r"(?:(?P<use>use|make it|change (?:it|the date) to) )?"
+    r"(?P<day>[^ ]+)"
+    r"(?P<suffix> instead| (?:का |को |के लिए |ka |ko |ke liye )?"
+    r"(?:कर दो|करो|kar do|karo))?"
+)
+
+
+def correction_date(text: str) -> str | None:
+    """Accept one explicit replacement only. Never extract a date from a larger goal."""
+    cleaned = " ".join(text.casefold().split()).rstrip(".!।")
+    match = _DATE_CHANGE.fullmatch(cleaned)
+    if match and (match["use"] or match["suffix"] or cleaned.startswith("actually")):
+        return _WEEKDAYS.get(match["day"])
+    return None
+
+
 def route_multilingual_command(text: str) -> MultilingualIntent:
     """Routes English, Hindi, or Hinglish desktop commands into deterministic Canopy intents."""
     cleaned = " ".join(text.strip().split())
@@ -78,6 +106,13 @@ def route_multilingual_command(text: str) -> MultilingualIntent:
                 language=lang,
                 confirmation_reply=_reply(lang, "Stopped immediately.", "तुरंत रोक दिया गया है।", "Turant rok diya gaya hai."),
             )
+
+    if day := correction_date(cleaned):
+        return MultilingualIntent(
+            "correct_date", day, lang,
+            _reply(lang, "Checking the remaining steps.", "बाकी चरण जाँच रहा हूँ।",
+                   "Baaki steps check kar raha hoon."),
+        )
 
     for pat in UNDO_PATTERNS:
         if pat.search(cleaned):

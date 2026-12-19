@@ -1,6 +1,6 @@
 """Semantic utterance endpointing and speculative early-start tracker.
 
-Decides when a user's spoken request is complete enough to start acting (even before the
+Decides when a user's spoken request is complete enough to prepare a preview (even before the
 final STT transcript arrives) and distinguishes trailing conjunctions ("open Safari and...")
 from completed commands in both English and Hindi/Hinglish.
 """
@@ -11,6 +11,8 @@ import re
 import time
 from dataclasses import dataclass
 from enum import Enum
+
+from ..multilingual import correction_date
 
 
 class EndpointState(str, Enum):
@@ -27,6 +29,7 @@ class EndpointDecision:
     reason: str
     silence_ms: float
     reused_speculative: bool = False
+    replacement_date: str | None = None
 
 
 TRAILING_INCOMPLETE_RE = re.compile(
@@ -94,8 +97,13 @@ class UtteranceTracker:
         if not cleaned:
             return EndpointDecision(EndpointState.INCOMPLETE, "", "empty_final", 0.0)
 
-        if self._speculative_sent_text is not None:
-            norm_spec = self._speculative_sent_text.lower().rstrip(".?!।")
+        speculative = self._speculative_sent_text
+        self.reset()
+        if day := correction_date(cleaned):
+            return EndpointDecision(EndpointState.CORRECTION_NEEDED, cleaned,
+                                    "date_correction", 0.0, replacement_date=day)
+        if speculative is not None:
+            norm_spec = speculative.lower().rstrip(".?!।")
             norm_final = cleaned.lower().rstrip(".?!।")
             if norm_spec == norm_final:
                 return EndpointDecision(
@@ -108,7 +116,7 @@ class UtteranceTracker:
             return EndpointDecision(
                 EndpointState.CORRECTION_NEEDED,
                 cleaned,
-                f"final_differs_from_speculative:{self._speculative_sent_text!r}",
+                "final_differs_from_speculative",
                 0.0,
                 reused_speculative=False,
             )

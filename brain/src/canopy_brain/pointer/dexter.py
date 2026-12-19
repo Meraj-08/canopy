@@ -6,6 +6,7 @@ Refuses cleartext `ws://` connections to non-loopback hosts unless the user expl
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import os
@@ -27,11 +28,7 @@ class PointerResult:
     confidence: float = 0.0
 
     def to_command_line(self) -> str:
-        if self.action == "double":
-            return f"double {self.x} {self.y}"
-        if self.action == "drag" and self.x2 is not None and self.y2 is not None:
-            return f"drag {self.x} {self.y} {self.x2} {self.y2}"
-        return f"click {self.x} {self.y}"
+        raise ValueError("Unbound visual coordinates are Guide-only")
 
 
 def validate_dexter_url(url: str, *, allow_cleartext: bool | None = None) -> None:
@@ -68,15 +65,17 @@ class DexterPointerClient:
             "instruction": instruction,
             "image_jpeg_b64": base64.b64encode(frame_jpeg).decode("ascii"),
         }
-        async with websockets.connect(self.url, additional_headers=headers) as ws:
+        async with asyncio.timeout(1.5), websockets.connect(
+            self.url, additional_headers=headers, max_size=4096, close_timeout=0.1
+        ) as ws:
             await ws.send(json.dumps(payload))
             raw = await ws.recv()
         data = json.loads(raw)
+        if (not isinstance(data, dict) or data.get("action", "click") != "click"
+                or any(type(data.get(k)) is not int or data[k] < 0 for k in ("x", "y"))
+                or type(data.get("confidence")) not in (int, float)
+                or not 0 <= data["confidence"] <= 1):
+            raise ValueError("Invalid localization response")
         return PointerResult(
-            action=str(data.get("action", "click")),
-            x=int(data["x"]),
-            y=int(data["y"]),
-            x2=int(data["x2"]) if data.get("x2") is not None else None,
-            y2=int(data["y2"]) if data.get("y2") is not None else None,
-            confidence=float(data.get("confidence", 0.9)),
+            action="click", x=data["x"], y=data["y"], confidence=data["confidence"],
         )
