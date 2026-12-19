@@ -1,5 +1,69 @@
 import Foundation
 
+public enum BrainReadinessStatus: String, Sendable, Equatable, Codable {
+    case ready
+    case warning
+    case blocked
+}
+
+public struct BrainReadinessCheck: Sendable, Equatable, Codable {
+    public let id: String
+    public let status: BrainReadinessStatus
+    public let message: String
+    public let remediation: String?
+
+    public init(id: String, status: BrainReadinessStatus, message: String, remediation: String? = nil) {
+        self.id = id
+        self.status = status
+        self.message = message
+        self.remediation = remediation
+    }
+}
+
+public struct BrainReadinessReport: Sendable, Equatable, Codable {
+    public let checks: [BrainReadinessCheck]
+    public let pythonPath: String?
+    public let pythonVersion: String?
+    public let brainSourcePath: String
+
+    public init(
+        checks: [BrainReadinessCheck],
+        pythonPath: String?,
+        pythonVersion: String?,
+        brainSourcePath: String
+    ) {
+        self.checks = checks
+        self.pythonPath = pythonPath
+        self.pythonVersion = pythonVersion
+        self.brainSourcePath = brainSourcePath
+    }
+
+    public var isReady: Bool {
+        !checks.contains { $0.status == .blocked }
+    }
+
+    public var blockingChecks: [BrainReadinessCheck] {
+        checks.filter { $0.status == .blocked }
+    }
+
+    public var warningChecks: [BrainReadinessCheck] {
+        checks.filter { $0.status == .warning }
+    }
+
+    public var summary: String {
+        let state = isReady ? (warningChecks.isEmpty ? "ready" : "ready with warnings") : "blocked"
+        var lines = ["Brain launch readiness: \(state)"]
+        for check in checks {
+            let label = check.status.rawValue.uppercased()
+            lines.append("  [\(label)] \(check.id): \(check.message)")
+            if let remediation = check.remediation, !remediation.isEmpty {
+                lines.append("          fix: \(remediation)")
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+}
+
 public struct BrainLaunchPlan: Sendable, Equatable {
     public let executablePath: String
     public let arguments: [String]
@@ -11,8 +75,17 @@ public struct BrainLaunchPlan: Sendable, Equatable {
     public let localOnly: Bool
     public let logFilePath: String
 
+    public var brainSourcePath: String {
+        URL(fileURLWithPath: workingDirectory).appendingPathComponent("brain/src").path
+    }
+
+    public var isLoopbackHost: Bool {
+        BrainProcessManager.isLoopbackHost(host)
+    }
+
     public var websocketURL: URL {
-        URL(string: "ws://\(host):\(port)/v1/session")!
+        let formattedHost = host.contains(":") ? "[\(host)]" : host
+        return URL(string: "ws://\(formattedHost):\(port)/v1/session")!
     }
 }
 
@@ -20,12 +93,16 @@ public enum BrainProcessError: Error, LocalizedError, Sendable, Equatable {
     case nonLoopbackHost(String)
     case invalidPort(Int)
     case executableNotFound(String)
+    case missingOwnerToken
+    case readinessFailed(BrainReadinessReport)
 
     public var errorDescription: String? {
         switch self {
         case .nonLoopbackHost(let h): "Refusing to spawn local brain on non-loopback host \(h)."
         case .invalidPort(let p): "Invalid brain port: \(p)."
         case .executableNotFound(let p): "Python executable not found at \(p)."
+        case .missingOwnerToken: "Refusing to launch local brain without a per-launch owner token."
+        case .readinessFailed(let report): report.summary
         }
     }
 }
@@ -33,6 +110,9 @@ public enum BrainProcessError: Error, LocalizedError, Sendable, Equatable {
 /// Spawns and supervises the local `canopy-brain` Python server on loopback, injecting Keychain
 /// secrets strictly into the child process environment and stopping cleanly on app quit.
 public actor BrainProcessManager {
+    public static let minimumPythonVersion = (major: 3, minor: 11)
+    public static let minimumOwnerTokenLength = 32
+
     public static let knownKeyEnvVars = [
         "OPENAI_API_KEY",
         "ANTHROPIC_API_KEY",
@@ -47,23 +127,108 @@ public actor BrainProcessManager {
 
     public init() {}
 
+    public static func isLoopbackHost(_ host: String) -> Bool {
+        host == "127.0.0.1" || host == "localhost" || host == "::1"
+    }
+
+    public static func generateOwnerToken() -> String {
+        UUID().uuidString.replacingOccurrences(of: "-", with: "")
+            + UUID().uuidString.replacingOccurrences(of: "-", with: "")
+    }
+
+    public static func isValidOwnerToken(_ token: String?) -> Bool {
+        guard let token else { return false }
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed == token,
+              trimmed.count >= minimumOwnerTokenLength,
+              trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else {
+            return false
+        }
+        return true
+    }
+
+    public static func parsePythonVersion(_ output: String) -> (major: Int, minor: Int, patch: Int)? {
+        let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let candidate = trimmed
+            .split(whereSeparator: { $0.isWhitespace })
+            .first(where: { $0.contains(".") && $0.first?.isNumber == true })
+            .map(String.init) ?? trimmed
+        let parts = candidate.split(separator: ".")
+        guard parts.count >= 2,
+              let major = Int(parts[0]),
+              let minor = Int(parts[1]) else {
+            return nil
+        }
+        let patch = parts.count >= 3 ? (Int(parts[2].prefix(while: { $0.isNumber })) ?? 0) : 0
+        return (major, minor, patch)
+    }
+
+    public static func isSupportedPythonVersion(_ version: (major: Int, minor: Int, patch: Int)) -> Bool {
+        version.major > minimumPythonVersion.major
+            || (version.major == minimumPythonVersion.major && version.minor >= minimumPythonVersion.minor)
+    }
+
+    public static func probePythonVersion(at executablePath: String) -> String? {
+        guard executablePath != "/usr/bin/env",
+              executablePath.hasPrefix("/"),
+              FileManager.default.isExecutableFile(atPath: executablePath) else {
+            return nil
+        }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: executablePath)
+        proc.arguments = [
+            "-c",
+            "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}')"
+        ]
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        do {
+            try proc.run()
+        } catch {
+            return nil
+        }
+        let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        guard proc.terminationStatus == 0,
+              let raw = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
     public static func makeLaunchPlan(
         repoRoot: URL,
         host: String = "127.0.0.1",
         port: Int = 8765,
         providerChain: String = "fake:demo",
         maxSpendUSD: Double = 2.0,
-        localOnly: Bool = false
+        localOnly: Bool = false,
+        pythonExecutable: String? = nil
     ) throws -> BrainLaunchPlan {
-        guard host == "127.0.0.1" || host == "localhost" || host == "::1" else {
+        guard isLoopbackHost(host) else {
             throw BrainProcessError.nonLoopbackHost(host)
         }
         guard (1024...65535).contains(port) else {
             throw BrainProcessError.invalidPort(port)
         }
         let effectiveCap = maxSpendUSD.isFinite && maxSpendUSD > 0 ? maxSpendUSD : 2.0
-        let venvPython = repoRoot.appendingPathComponent(".venv/bin/python3").path
-        let executable = FileManager.default.isExecutableFile(atPath: venvPython) ? venvPython : "/usr/bin/env"
+        let executable: String
+        if let pythonExecutable {
+            let trimmed = pythonExecutable.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  trimmed.hasPrefix("/"),
+                  FileManager.default.isExecutableFile(atPath: trimmed) else {
+                throw BrainProcessError.executableNotFound(pythonExecutable)
+            }
+            executable = trimmed
+        } else {
+            let venvPython = repoRoot.appendingPathComponent(".venv/bin/python3").path
+            executable = FileManager.default.isExecutableFile(atPath: venvPython) ? venvPython : "/usr/bin/env"
+        }
         var args: [String] = executable == "/usr/bin/env"
             ? ["python3", "-m", "canopy_brain.cli", "serve", "--host", host, "--port", "\(port)", "--provider", providerChain, "--max-cost", String(format: "%.6f", effectiveCap)]
             : ["-m", "canopy_brain.cli", "serve", "--host", host, "--port", "\(port)", "--provider", providerChain, "--max-cost", String(format: "%.6f", effectiveCap)]
@@ -88,6 +253,204 @@ public actor BrainProcessManager {
         )
     }
 
+    /// Evaluates clean-Mac launch-plan readiness without modifying system state, touching
+    /// Keychain, or making network calls.
+    public static func validateLaunchPlanReadiness(
+        _ plan: BrainLaunchPlan,
+        ownerToken: String?,
+        pythonVersionProbe: ((String) -> String?)? = nil,
+        signingIdentity: String? = nil
+    ) -> BrainReadinessReport {
+        let fm = FileManager.default
+        var checks: [BrainReadinessCheck] = []
+
+        // 1. Loopback-only host enforcement
+        if isLoopbackHost(plan.host) {
+            checks.append(BrainReadinessCheck(
+                id: "loopback_host",
+                status: .ready,
+                message: "Brain bind host '\(plan.host)' is loopback-only."
+            ))
+        } else {
+            checks.append(BrainReadinessCheck(
+                id: "loopback_host",
+                status: .blocked,
+                message: "Host '\(plan.host)' is not a loopback address; refusing non-loopback brain bind.",
+                remediation: "Set host to 127.0.0.1, localhost, or ::1."
+            ))
+        }
+
+        // 2. Unprivileged port check
+        if (1024...65535).contains(plan.port) {
+            checks.append(BrainReadinessCheck(
+                id: "port",
+                status: .ready,
+                message: "Port \(plan.port) is in the valid unprivileged range (1024-65535)."
+            ))
+        } else {
+            checks.append(BrainReadinessCheck(
+                id: "port",
+                status: .blocked,
+                message: "Port \(plan.port) is outside the valid unprivileged range (1024-65535).",
+                remediation: "Choose a port between 1024 and 65535 (default: 8765)."
+            ))
+        }
+
+        // 3. Per-launch owner token presence & minimum strength
+        if isValidOwnerToken(ownerToken) {
+            checks.append(BrainReadinessCheck(
+                id: "owner_token",
+                status: .ready,
+                message: "Per-launch owner token is present (value redacted)."
+            ))
+        } else {
+            let reason: String
+            if ownerToken == nil || ownerToken?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true {
+                reason = "Per-launch owner token is missing."
+            } else {
+                reason = "Per-launch owner token is invalid or shorter than \(minimumOwnerTokenLength) characters."
+            }
+            checks.append(BrainReadinessCheck(
+                id: "owner_token",
+                status: .blocked,
+                message: reason,
+                remediation: "Generate a fresh random per-launch token with BrainProcessManager.generateOwnerToken()."
+            ))
+        }
+
+        // 4. Explicit Python 3.11+ binary path
+        var resolvedPythonPath: String?
+        var resolvedPythonVersion: String?
+        if plan.executablePath == "/usr/bin/env" {
+            checks.append(BrainReadinessCheck(
+                id: "python_executable",
+                status: .blocked,
+                message: "Launch plan falls back to /usr/bin/env python3 instead of an explicit Python 3.11+ binary path.",
+                remediation: "Create .venv with Python 3.11+ (e.g. python3.11 -m venv .venv) or pass an explicit pythonExecutable path."
+            ))
+        } else if !plan.executablePath.hasPrefix("/") {
+            checks.append(BrainReadinessCheck(
+                id: "python_executable",
+                status: .blocked,
+                message: "Python executable path '\(plan.executablePath)' is not an absolute path.",
+                remediation: "Provide an explicit absolute path to a Python 3.11+ binary."
+            ))
+        } else if !fm.isExecutableFile(atPath: plan.executablePath) {
+            checks.append(BrainReadinessCheck(
+                id: "python_executable",
+                status: .blocked,
+                message: "Python executable not found or not executable at '\(plan.executablePath)'.",
+                remediation: "Verify the Python 3.11+ binary exists and has execute permissions."
+            ))
+        } else {
+            resolvedPythonPath = plan.executablePath
+            checks.append(BrainReadinessCheck(
+                id: "python_executable",
+                status: .ready,
+                message: "Explicit Python executable found at '\(plan.executablePath)'."
+            ))
+
+            if !plan.executablePath.contains("/.venv/") && !plan.executablePath.contains("/Contents/Resources/python/") {
+                checks.append(BrainReadinessCheck(
+                    id: "python_isolation",
+                    status: .warning,
+                    message: "Python executable is outside .venv and not bundled inside Canopy.app; clean-Mac dependency isolation is not guaranteed.",
+                    remediation: "Prefer .venv/bin/python3 or a relocatable runtime under Canopy.app/Contents/Resources/python."
+                ))
+            }
+
+            let probe = pythonVersionProbe ?? Self.probePythonVersion
+            if let versionText = probe(plan.executablePath),
+               let parsed = parsePythonVersion(versionText) {
+                resolvedPythonVersion = "\(parsed.major).\(parsed.minor).\(parsed.patch)"
+                if isSupportedPythonVersion(parsed) {
+                    checks.append(BrainReadinessCheck(
+                        id: "python_version",
+                        status: .ready,
+                        message: "Python version \(resolvedPythonVersion!) meets requirement (>= \(minimumPythonVersion.major).\(minimumPythonVersion.minor))."
+                    ))
+                } else {
+                    checks.append(BrainReadinessCheck(
+                        id: "python_version",
+                        status: .blocked,
+                        message: "Python version \(resolvedPythonVersion!) at '\(plan.executablePath)' is below required \(minimumPythonVersion.major).\(minimumPythonVersion.minor)+.",
+                        remediation: "Install Python 3.11+ and recreate .venv with it."
+                    ))
+                }
+            } else {
+                checks.append(BrainReadinessCheck(
+                    id: "python_version",
+                    status: .blocked,
+                    message: "Could not determine Python version for '\(plan.executablePath)'.",
+                    remediation: "Ensure the Python executable runs cleanly and outputs a valid semantic version."
+                ))
+            }
+        }
+
+        // 5. Brain source/package availability
+        let repoRootURL = URL(fileURLWithPath: plan.workingDirectory)
+        let brainSrcURL = repoRootURL.appendingPathComponent("brain/src")
+        let pkgInitURL = brainSrcURL.appendingPathComponent("canopy_brain/__init__.py")
+        let pkgCLIURL = brainSrcURL.appendingPathComponent("canopy_brain/cli.py")
+        let pyprojectURL = repoRootURL.appendingPathComponent("brain/pyproject.toml")
+
+        if fm.isReadableFile(atPath: pkgInitURL.path) && fm.isReadableFile(atPath: pkgCLIURL.path) {
+            checks.append(BrainReadinessCheck(
+                id: "brain_package",
+                status: .ready,
+                message: "Found canopy_brain package sources at '\(brainSrcURL.path)'."
+            ))
+            if !fm.isReadableFile(atPath: pyprojectURL.path) {
+                checks.append(BrainReadinessCheck(
+                    id: "brain_pyproject",
+                    status: .warning,
+                    message: "Missing brain/pyproject.toml at '\(pyprojectURL.path)'; dependency metadata may be incomplete.",
+                    remediation: "Ensure the complete brain/ directory is packaged alongside brain/src."
+                ))
+            }
+        } else {
+            checks.append(BrainReadinessCheck(
+                id: "brain_package",
+                status: .blocked,
+                message: "Missing canopy_brain package files under '\(brainSrcURL.path)' (expected canopy_brain/__init__.py and canopy_brain/cli.py).",
+                remediation: "Point workingDirectory at the Canopy repository root or bundle brain/src/canopy_brain."
+            ))
+        }
+
+        // 6. Optional signing identity caveat reporting
+        if let signingIdentity {
+            let trimmed = signingIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed == "-" || trimmed.lowercased() == "adhoc" || trimmed.lowercased() == "ad-hoc" {
+                checks.append(BrainReadinessCheck(
+                    id: "signing_identity",
+                    status: .warning,
+                    message: "App uses ad-hoc signing; rebuilds change CDHash and risk breaking TCC permission persistence across upgrades.",
+                    remediation: "Sign release builds with a stable 'Developer ID Application: <Team>' identity."
+                ))
+            } else if trimmed.hasPrefix("Developer ID Application:") {
+                checks.append(BrainReadinessCheck(
+                    id: "signing_identity",
+                    status: .ready,
+                    message: "Developer ID Application signing identity configured (\(trimmed))."
+                ))
+            } else {
+                checks.append(BrainReadinessCheck(
+                    id: "signing_identity",
+                    status: .warning,
+                    message: "Non-Developer-ID signing identity (\(trimmed)); clean-Mac Gatekeeper and upgrade persistence may be restricted.",
+                    remediation: "Use a 'Developer ID Application: <Team>' identity for clean-Mac distribution."
+                ))
+            }
+        }
+
+        return BrainReadinessReport(
+            checks: checks,
+            pythonPath: resolvedPythonPath,
+            pythonVersion: resolvedPythonVersion,
+            brainSourcePath: brainSrcURL.path
+        )
+    }
+
     /// scripts/bundle.sh opts in via CANOPY_WHISPER_DIR. A user-configured
     /// recognizer always takes precedence over the bundled local pair.
     static func configureBundledSpeech(in env: inout [String: String], bundle: URL) {
@@ -103,8 +466,11 @@ public actor BrainProcessManager {
 
     public func start(plan: BrainLaunchPlan, secrets: any SecretStoring) throws {
         stop()
-        let token = UUID().uuidString.replacingOccurrences(of: "-", with: "")
-            + UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        let token = Self.generateOwnerToken()
+        let readiness = Self.validateLaunchPlanReadiness(plan, ownerToken: token)
+        guard readiness.isReady else {
+            throw BrainProcessError.readinessFailed(readiness)
+        }
         self.ownerToken = token
         self.activePlan = plan
 

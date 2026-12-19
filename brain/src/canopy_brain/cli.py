@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import importlib.metadata
+import importlib.util
 import json
 import os
 import platform
+import shutil
+import subprocess
 import sys
+from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import Any
 
 from . import __version__
 from .mcp_server import CanopyMCPServer
@@ -17,15 +23,365 @@ from .providers import DEFAULT_KEY_ENVS, parse_provider_spec
 from .server import BrainSession, CanopyBrainServer
 from .telemetry import TelemetryRecorder
 
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+REQUIRED_DEPENDENCIES = ("httpx", "websockets")
+OPTIONAL_DEPENDENCIES = ("pytest",)
+MIN_PYTHON_VERSION = (3, 11)
+MIN_OWNER_TOKEN_LENGTH = 32
 
-def _cmd_doctor() -> int:
-    print(f"Canopy Brain v{__version__} · Python {platform.python_version()} · {platform.system()} {platform.machine()}")
-    print("\nAPI Keys detected (names only, never values):")
+
+def _default_module_probe(name: str) -> str | None:
+    """Return installed distribution version if importable, without importing it."""
+    if importlib.util.find_spec(name) is None:
+        return None
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return "installed (version unknown)"
+
+
+def _default_signing_probe(bundle_path: Path) -> dict[str, Any]:
+    """Read-only codesign inspection. Never touches keychains or the network."""
+    if platform.system() != "Darwin" or shutil.which("codesign") is None:
+        return {"available": False, "class": "unknown", "identity": None, "team_id": None}
+    try:
+        verify = subprocess.run(
+            ["codesign", "--verify", "--strict", str(bundle_path)],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        detail = subprocess.run(
+            ["codesign", "-dv", "--verbose=4", str(bundle_path)],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"available": False, "class": "unknown", "identity": None, "team_id": None, "error": str(exc)}
+
+    combined = f"{detail.stdout}\n{detail.stderr}"
+    signature = ""
+    authority = ""
+    team_id = ""
+    for line in combined.splitlines():
+        if line.startswith("Signature=") and not signature:
+            signature = line.split("=", 1)[1].strip()
+        elif line.startswith("Authority=") and not authority:
+            authority = line.split("=", 1)[1].strip()
+        elif line.startswith("TeamIdentifier=") and not team_id:
+            team_id = line.split("=", 1)[1].strip()
+
+    if verify.returncode != 0:
+        return {
+            "available": True,
+            "verified": False,
+            "class": "unsigned-or-invalid",
+            "identity": None,
+            "team_id": None,
+        }
+    if signature == "adhoc":
+        return {
+            "available": True,
+            "verified": True,
+            "class": "ad-hoc",
+            "identity": "ad-hoc (-)",
+            "team_id": None,
+        }
+    if authority.startswith("Developer ID Application:"):
+        return {
+            "available": True,
+            "verified": True,
+            "class": "developer-id",
+            "identity": authority,
+            "team_id": None if team_id in ("", "not set") else team_id,
+        }
+    return {
+        "available": True,
+        "verified": True,
+        "class": "custom" if authority else "unknown",
+        "identity": authority or None,
+        "team_id": None if team_id in ("", "not set") else team_id,
+    }
+
+
+def _check_bundle_layout(bundle_path: Path) -> tuple[bool, list[str]]:
+    issues: list[str] = []
+    required = [
+        bundle_path / "Contents" / "Info.plist",
+        bundle_path / "Contents" / "MacOS" / "Canopy",
+        bundle_path / "Contents" / "Resources" / "Canopy.icns",
+        bundle_path / "Contents" / "Resources" / "hindi.gbnf",
+    ]
+    for path in required:
+        if not path.exists():
+            issues.append(f"missing {path.relative_to(bundle_path)}")
+    w_bin = bundle_path / "Contents" / "MacOS" / "whisper-cli"
+    w_model = bundle_path / "Contents" / "Resources" / "ggml-base.bin"
+    if w_bin.exists() != w_model.exists():
+        issues.append("incomplete whisper helper pair (need both whisper-cli and ggml-base.bin)")
+    return (len(issues) == 0, issues)
+
+
+def _discover_default_bundle() -> Path | None:
+    # brain/src/canopy_brain/cli.py -> repo root is 3 parents up
+    candidate = Path(__file__).resolve().parents[3] / "dist" / "Canopy.app"
+    return candidate if candidate.exists() else None
+
+
+def collect_doctor_report(
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    app_bundle: Path | None = None,
+    environ: Mapping[str, str] | None = None,
+    python_version: tuple[int, int, int] | None = None,
+    python_executable: str | None = None,
+    in_virtualenv: bool | None = None,
+    module_probe: Callable[[str], str | None] | None = None,
+    signing_probe: Callable[[Path], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Collect clean-Mac runtime readiness diagnostics without network calls or reading secrets."""
+    env = os.environ if environ is None else environ
+    py_ver = tuple(sys.version_info[:3]) if python_version is None else python_version
+    py_ver_str = f"{py_ver[0]}.{py_ver[1]}.{py_ver[2]}"
+    py_exec = sys.executable if python_executable is None else python_executable
+    is_venv = (sys.prefix != sys.base_prefix) if in_virtualenv is None else in_virtualenv
+    probe_mod = _default_module_probe if module_probe is None else module_probe
+    probe_sig = _default_signing_probe if signing_probe is None else signing_probe
+
+    checks: list[dict[str, Any]] = []
+
+    def add_check(check_id: str, status: str, message: str, remediation: str | None = None) -> None:
+        item: dict[str, Any] = {"id": check_id, "status": status, "message": message}
+        if remediation:
+            item["remediation"] = remediation
+        checks.append(item)
+
+    # 1. Python version check
+    if py_ver >= MIN_PYTHON_VERSION:
+        add_check(
+            "python_version",
+            "ready",
+            f"Python {py_ver_str} meets minimum requirement (>= {MIN_PYTHON_VERSION[0]}.{MIN_PYTHON_VERSION[1]}).",
+        )
+    else:
+        add_check(
+            "python_version",
+            "blocked",
+            f"Python {py_ver_str} is below required {MIN_PYTHON_VERSION[0]}.{MIN_PYTHON_VERSION[1]}+.",
+            "Install Python 3.11+ and recreate .venv with it.",
+        )
+
+    if is_venv:
+        add_check("python_isolation", "ready", f"Running inside isolated virtual environment ({py_exec}).")
+    else:
+        add_check(
+            "python_isolation",
+            "warning",
+            f"Running outside a virtual environment ({py_exec}); clean-Mac dependency isolation is not guaranteed.",
+            "Create and use .venv with Python 3.11+.",
+        )
+
+    # 2. Required and optional dependencies (offline metadata/find_spec only)
+    deps_status: dict[str, dict[str, Any]] = {}
+    missing_required: list[str] = []
+    for pkg in REQUIRED_DEPENDENCIES:
+        ver = probe_mod(pkg)
+        present = ver is not None
+        deps_status[pkg] = {"required": True, "present": present, "version": ver}
+        if not present:
+            missing_required.append(pkg)
+    for pkg in OPTIONAL_DEPENDENCIES:
+        ver = probe_mod(pkg)
+        deps_status[pkg] = {"required": False, "present": ver is not None, "version": ver}
+
+    if not missing_required:
+        installed_summary = ", ".join(f"{p}={deps_status[p]['version']}" for p in REQUIRED_DEPENDENCIES)
+        add_check("dependencies", "ready", f"All required Python dependencies available ({installed_summary}).")
+    else:
+        add_check(
+            "dependencies",
+            "blocked",
+            f"Missing required Python dependencies: {', '.join(missing_required)}.",
+            f"Install offline or in .venv: .venv/bin/python -m pip install {' '.join(missing_required)}",
+        )
+
+    # 3. Loopback bind policy (no sockets opened, no network access)
+    port_ok = isinstance(port, int) and not isinstance(port, bool) and 1024 <= port <= 65535
+    host_ok = host in LOOPBACK_HOSTS
+    if host_ok and port_ok:
+        add_check("loopback_bind", "ready", f"Bind target {host}:{port} enforces loopback-only unprivileged access.")
+    elif not host_ok:
+        add_check(
+            "loopback_bind",
+            "blocked",
+            f"Refusing non-loopback bind host '{host}'.",
+            "Use 127.0.0.1, localhost, or ::1.",
+        )
+    else:
+        add_check(
+            "loopback_bind",
+            "blocked",
+            f"Port {port} is outside the valid unprivileged range (1024-65535).",
+            "Choose a port between 1024 and 65535 (default: 8765).",
+        )
+
+    # 4. Per-launch owner token presence (never reads/prints token value)
+    raw_token = env.get("CANOPY_OWNER_TOKEN")
+    if raw_token and raw_token == raw_token.strip() and len(raw_token) >= MIN_OWNER_TOKEN_LENGTH:
+        add_check("owner_token", "ready", "CANOPY_OWNER_TOKEN is set (value redacted).")
+    elif raw_token:
+        add_check(
+            "owner_token",
+            "warning",
+            f"CANOPY_OWNER_TOKEN is set but shorter than {MIN_OWNER_TOKEN_LENGTH} chars or has whitespace (value redacted).",
+            "Let Canopy.app inject a fresh per-launch token when launching the server.",
+        )
+    else:
+        add_check(
+            "owner_token",
+            "warning",
+            "CANOPY_OWNER_TOKEN is not set (expected outside an app-launched child session).",
+            "Canopy.app generates and injects a fresh per-launch owner token automatically.",
+        )
+
+    # 5. Packaging & signing identity caveats (read-only, no keychain writes)
+    bundle = app_bundle if app_bundle is not None else _discover_default_bundle()
+    signing_summary: dict[str, Any] = {"bundle_path": str(bundle) if bundle else None, "class": "not-bundled"}
+    if bundle is None or not bundle.exists():
+        add_check(
+            "packaging_signing",
+            "warning",
+            "No Canopy.app bundle found; clean-Mac packaging and stable signing identity are unverified.",
+            "Run ./scripts/bundle.sh and ./scripts/bundle.sh --verify-only; use a Developer ID Application identity for TCC upgrade persistence.",
+        )
+    else:
+        layout_ok, layout_issues = _check_bundle_layout(bundle)
+        if layout_ok:
+            add_check("bundle_layout", "ready", f"Canopy.app bundle layout looks complete at {bundle}.")
+        else:
+            add_check(
+                "bundle_layout",
+                "blocked",
+                f"Canopy.app layout issues at {bundle}: {'; '.join(layout_issues)}.",
+                "Rebuild with ./scripts/bundle.sh and verify with ./scripts/bundle.sh --verify-only.",
+            )
+
+        sig = probe_sig(bundle)
+        sig_class = sig.get("class", "unknown")
+        signing_summary = {
+            "bundle_path": str(bundle),
+            "class": sig_class,
+            "identity": sig.get("identity"),
+            "team_id": sig.get("team_id"),
+            "verified": sig.get("verified"),
+        }
+        if sig_class == "developer-id":
+            add_check(
+                "packaging_signing",
+                "ready",
+                f"Bundle is signed with Developer ID ({sig.get('identity')}); stable code identity supports TCC persistence across upgrades (notarization still required for Gatekeeper).",
+            )
+        elif sig_class == "ad-hoc":
+            add_check(
+                "packaging_signing",
+                "warning",
+                "Bundle uses ad-hoc signing; rebuilds change CDHash and risk breaking macOS TCC permission persistence (Accessibility, Screen Recording, Microphone, Camera).",
+                "Sign with 'Developer ID Application: <Team>' via CANOPY_SIGN_IDENTITY, or remove and re-add the app in System Settings after rebuild.",
+            )
+        elif sig_class == "unsigned-or-invalid":
+            add_check(
+                "packaging_signing",
+                "blocked",
+                f"Bundle signature verification failed for {bundle}.",
+                "Re-sign via ./scripts/bundle.sh and confirm with ./scripts/bundle.sh --verify-only.",
+            )
+        else:
+            add_check(
+                "packaging_signing",
+                "warning",
+                f"Could not confirm a Developer ID signature for {bundle} (class={sig_class}).",
+                "Inspect locally with 'codesign -dv --verbose=4 <bundle>' or './scripts/bundle.sh --verify-only'.",
+            )
+
+    # Accessibility TCC caveat (applies on macOS regardless of bundle state)
+    add_check(
+        "accessibility_tcc_caveat",
+        "warning",
+        "Accessibility (AX) has no Info.plist usage description key on macOS; runtime AXIsProcessTrusted() requires manual System Settings approval.",
+    )
+
+    # 6. Provider env var presence only (never reads/prints values)
+    key_presence = {vendor: bool(env.get(env_name)) for vendor, env_name in DEFAULT_KEY_ENVS.items()}
+
+    statuses = {c["status"] for c in checks}
+    if "blocked" in statuses:
+        overall = "blocked"
+    elif "warning" in statuses:
+        overall = "warning"
+    else:
+        overall = "ready"
+
+    return {
+        "version": __version__,
+        "status": overall,
+        "platform": {"system": platform.system(), "machine": platform.machine()},
+        "python": {"version": py_ver_str, "executable": py_exec, "in_virtualenv": is_venv},
+        "dependencies": deps_status,
+        "loopback": {"host": host, "port": port, "valid": host_ok and port_ok},
+        "signing": signing_summary,
+        "provider_keys_present": key_presence,
+        "local_servers_supported": ["ollama:<model>", "lmstudio:<model>", "vllm:<model>", "fake:demo"],
+        "network_calls_made": False,
+        "credentials_accessed": False,
+        "checks": checks,
+    }
+
+
+def _format_doctor_report(report: dict[str, Any]) -> str:
+    py = report["python"]
+    plat = report["platform"]
+    lines = [
+        f"Canopy Brain v{report['version']} · Python {py['version']} · {plat['system']} {plat['machine']}",
+        f"Overall readiness: {report['status'].upper()} (offline check; no network calls or credential reads)",
+        "",
+        "Runtime readiness checks:",
+    ]
+    for check in report["checks"]:
+        lines.append(f"  [{check['status'].upper()}] {check['id']}: {check['message']}")
+        if check.get("remediation"):
+            lines.append(f"          fix: {check['remediation']}")
+
+    lines.append("\nDependencies:")
+    for pkg, info in report["dependencies"].items():
+        kind = "required" if info["required"] else "optional"
+        state = info["version"] if info["present"] else "MISSING"
+        lines.append(f"  - {pkg:<12} ({kind}): {state}")
+
+    lines.append("\nAPI Keys detected (names only, never values):")
     for vendor, env_name in DEFAULT_KEY_ENVS.items():
-        present = "SET" if os.environ.get(env_name) else "not set"
-        print(f"  - {vendor:<12} ({env_name}): {present}")
-    print("\nLocal servers supported without API keys: ollama:<model>, lmstudio:<model>, vllm:<model>, fake:demo")
-    return 0
+        present = "SET" if report["provider_keys_present"].get(vendor) else "not set"
+        lines.append(f"  - {vendor:<12} ({env_name}): {present}")
+    lines.append("\nLocal servers supported without API keys: ollama:<model>, lmstudio:<model>, vllm:<model>, fake:demo")
+    return "\n".join(lines)
+
+
+def _cmd_doctor(
+    *,
+    json_output: bool = False,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    app_bundle: Path | None = None,
+) -> int:
+    report = collect_doctor_report(host=host, port=port, app_bundle=app_bundle)
+    if json_output:
+        print(json.dumps(report, indent=2))
+    else:
+        print(_format_doctor_report(report))
+    return 1 if report["status"] == "blocked" else 0
 
 
 async def _cmd_demo() -> int:
@@ -73,7 +429,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="canopy-brain", description="Canopy v2.0 Brain Engine CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("doctor", help="Check environment, Python version, and available provider keys")
+    p_doctor = sub.add_parser("doctor", help="Check environment, Python version, dependencies, loopback bind, and packaging caveats")
+    p_doctor.add_argument("--json", action="store_true", help="Emit structured JSON readiness report")
+    p_doctor.add_argument("--host", default="127.0.0.1", help="Loopback bind host to validate (default: 127.0.0.1)")
+    p_doctor.add_argument("--port", type=int, default=8765, help="Unprivileged port to validate (default: 8765)")
+    p_doctor.add_argument("--app-bundle", type=Path, default=None, help="Optional path to Canopy.app for read-only packaging/signing checks")
     sub.add_parser("demo", help="Run offline zero-key multilingual + overlay dry-run demo")
 
     p_run = sub.add_parser("run", help="Run a single request through Canopy Brain")
@@ -99,7 +459,12 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     if args.cmd == "doctor":
-        return _cmd_doctor()
+        return _cmd_doctor(
+            json_output=args.json,
+            host=args.host,
+            port=args.port,
+            app_bundle=args.app_bundle,
+        )
     if args.cmd == "demo":
         return asyncio.run(_cmd_demo())
     if args.cmd == "run":
