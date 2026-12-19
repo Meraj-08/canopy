@@ -1,6 +1,4 @@
-"""Localhost-only (`127.0.0.1`) live telemetry & session inspector HTTP console for Canopy Brain.
-Zero external dependencies — serves a clean dark-mode dashboard + JSON `/api/status` & `/api/stop`.
-"""
+"""Loopback telemetry with a read-only redacted history inspector."""
 
 from __future__ import annotations
 
@@ -9,6 +7,9 @@ import threading
 from dataclasses import asdict, dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
+
+from .memory_graph import MemoryGraph
+from .storage.journal import ActionJournal, _ROUTES, _metric
 
 
 @dataclass
@@ -58,8 +59,9 @@ DASHBOARD_HTML = """<!doctype html>
 <body>
   <h1>
     <span>Canopy v2 Local Console <span id="mode" class="pill">dry-run</span></span>
-    <button class="stop" onclick="triggerStop()">Emergency Stop (Esc×2)</button>
+    <!-- stop-control -->
   </h1>
+  <!-- inspector-links -->
   <div class="grid">
     <div class="card"><div class="label">BudgetGuard Spend</div><div id="spend" class="metric">$0.000 / $2.00</div></div>
     <div class="card"><div class="label">Privacy Shield Redactions</div><div id="redactions" class="metric">0</div></div>
@@ -78,8 +80,13 @@ async function refresh() {
   document.getElementById('redactions').textContent = s.redactions;
   document.getElementById('injections').textContent = s.prompt_injections_blocked;
   document.getElementById('actions').textContent = s.actions_executed;
-  const rows = Object.entries(s.clocks_ms).map(([k,v]) => `<tr><td>${k}</td><td>${Number(v).toFixed(1)} ms</td></tr>`).join('');
-  document.getElementById('clocks').innerHTML = rows;
+  const table = document.getElementById('clocks');
+  table.replaceChildren();
+  for (const [name, value] of Object.entries(s.clocks_ms)) {
+    const row = table.insertRow();
+    row.insertCell().textContent = name;
+    row.insertCell().textContent = `${Number(value).toFixed(1)} ms`;
+  }
 }
 async function triggerStop() { await fetch('/api/stop', {method:'POST'}); refresh(); }
 refresh(); setInterval(refresh, 1500);
@@ -97,9 +104,14 @@ class CanopyWebConsole:
         snapshot: ConsoleSnapshot | None = None,
         on_stop: Callable[[], None] | None = None,
         port: int = 0,
+        *,
+        journal: ActionJournal | None = None,
+        memory_graph: MemoryGraph | None = None,
     ) -> None:
         self.snapshot = snapshot or ConsoleSnapshot()
-        self._on_stop = on_stop
+        self._journal = journal
+        self._memory_graph = memory_graph
+        self._on_stop = on_stop if journal is None and memory_graph is None else None
         self._port = port
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -112,41 +124,102 @@ class CanopyWebConsole:
                 return
 
             def do_GET(self) -> None:  # noqa: N802
+                if not self._local_request():
+                    self._send(403)
+                    return
+                if self.path == "/":
+                    self._send(200, console._dashboard(), content_type="text/html; charset=utf-8")
+                    return
+                journal, graph = console._journal, console._memory_graph
                 if self.path == "/api/status":
-                    body = json.dumps(asdict(console.snapshot)).encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
+                    data = console._redacted_status()
+                elif self.path == "/api/receipts" and journal is not None:
+                    snapshot = journal.inspect()
+                    data = {key: snapshot[key] for key in ("receipts", "automatic_continuation")}
+                elif self.path == "/api/unresolved" and journal is not None:
+                    data = {"unresolved": journal.inspect(limit=0)["unresolved"]}
+                elif self.path == "/api/memory" and graph is not None:
+                    data = {"memory_graph": graph.inspect()}
+                elif self.path == "/api/export" and (journal is not None or graph is not None):
+                    data = journal.export_redacted() if journal is not None else {"schema_version": 1, "redacted": True}
+                    if graph is not None:
+                        data["memory_graph"] = graph.inspect()
                 else:
-                    body = DASHBOARD_HTML.encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/html; charset=utf-8")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
+                    self._send(404)
+                    return
+                self._send(200, json.dumps(data, allow_nan=False).encode(), export=self.path == "/api/export")
 
             def do_POST(self) -> None:  # noqa: N802
-                if self.path == "/api/stop":
+                if not self._local_request():
+                    self._send(403)
+                elif self.path == "/api/stop" and console._on_stop is not None:
+                    console._on_stop()
                     console.snapshot.stopped = True
-                    if console._on_stop:
-                        console._on_stop()
-                    body = b'{"ok":true,"stopped":true}'
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
+                    self._send(200, b'{"ok":true,"stopped":true}')
                 else:
-                    self.send_response(404)
-                    self.end_headers()
+                    self._send(405)
+
+            def _local_request(self) -> bool:
+                hosts = {f"127.0.0.1:{self.server.server_port}", f"localhost:{self.server.server_port}"}
+                host = self.headers.get("Host")
+                origin = self.headers.get("Origin")
+                return (
+                    len(self.headers.get_all("Host", [])) == 1 and host in hosts
+                    and (origin is None or origin == f"http://{host}")
+                    and self.headers.get("Sec-Fetch-Site") not in {"cross-site", "same-site"}
+                )
+
+            def _send(self, status: int, body: bytes = b"", *, content_type: str = "application/json",
+                      export: bool = False) -> None:
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("Referrer-Policy", "no-referrer")
+                if export:
+                    self.send_header("Content-Disposition", 'attachment; filename="canopy-redacted.json"')
+                self.end_headers()
+                self.wfile.write(body)
 
         self._server = ThreadingHTTPServer(("127.0.0.1", self._port), Handler)
         host, bound_port = self._server.server_address[:2]
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
         return str(host), int(bound_port)
+
+    def _dashboard(self) -> bytes:
+        links = []
+        if self._journal is not None:
+            links.extend(('<a href="/api/receipts">Receipts</a>',
+                          '<a href="/api/unresolved">Unresolved effects</a>'))
+        if self._memory_graph is not None:
+            links.append('<a href="/api/memory">Memory graph</a>')
+        if links:
+            links.append('<a href="/api/export">Download redacted export</a>')
+        body = DASHBOARD_HTML.replace("<!-- inspector-links -->", " · ".join(links))
+        if self._on_stop is not None:
+            body = body.replace("<!-- stop-control -->",
+                                '<button class="stop" onclick="triggerStop()">Emergency Stop</button>')
+        return body.encode()
+
+    def _redacted_status(self) -> dict:
+        snapshot = self.snapshot
+        data = asdict(snapshot)
+        vendors = [part.strip().partition(":")[0] for part in snapshot.provider_chain.split(",")]
+        data["provider_chain"] = ",".join(vendor if vendor in _ROUTES else "unknown" for vendor in vendors)
+        data["session_id"] = "idle" if snapshot.session_id == "idle" else "active"
+        if snapshot.mode not in {"dry-run", "guide", "drive", "background", "live", "active"}:
+            data["mode"] = "unknown"
+        data["clocks_ms"] = {
+            name: _metric(value) or 0 for name, value in snapshot.clocks_ms.items()
+            if name in ConsoleSnapshot().clocks_ms
+        }
+        for name in ("spent_usd", "max_usd", "redactions", "prompt_injections_blocked", "actions_executed"):
+            data[name] = _metric(data[name]) or 0
+        data["stopped"] = snapshot.stopped is True
+        return data
 
     def stop(self) -> None:
         if self._server is not None:

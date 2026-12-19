@@ -1,14 +1,16 @@
-"""Declarative multi-step Workflow & Routine engine with retry-with-backoff, dry-run diffing,
-postcondition verification, checkpoints, and rollback hooks.
-"""
+"""Declarative workflows and verified window recovery playbooks."""
 
 from __future__ import annotations
 
+import json
+import math
 import time
 from copy import deepcopy
 from dataclasses import dataclass, field
 from threading import Lock
 from typing import Any, Callable
+
+from .storage.journal import ActionJournal, JournalStatus, _ACTIONS
 
 
 @dataclass(frozen=True)
@@ -57,6 +59,7 @@ class _Pending:
     spec: WorkflowSpec
     index: int
     history: list[StepExecutionRecord]
+    generation: int | None
 
 
 ExecutorFn = Callable[[WorkflowStep], tuple[bool, str]]
@@ -64,17 +67,20 @@ RollbackFn = Callable[[WorkflowStep], bool]
 
 
 class WorkflowRunner:
-    """Executes Canopy workflows deterministically with retries, confirmation gates, and rollback."""
+    """Run workflows with single-use confirmation and optional durable effect tracking."""
 
     def __init__(
         self,
         executor: ExecutorFn,
         rollback: RollbackFn | None = None,
         auto_approve_confirm: bool = False,
+        *,
+        journal: ActionJournal | None = None,
     ) -> None:
         self._executor = executor
         self._rollback = rollback
         self._auto_approve_confirm = auto_approve_confirm
+        self._journal = journal
         # A synchronous executor may call back into this runner, or start a
         # thread and join it. Never block another live operation on that call.
         self._busy = Lock()
@@ -87,9 +93,12 @@ class WorkflowRunner:
         if not self._busy.acquire(blocking=False):
             raise RuntimeError("Workflow already executing")
         try:
+            generation = self._journal.generation if self._journal else None
+            if self._pending is not None and self._pending.generation != generation:
+                self._pending = None
             if self._pending is not None:
                 raise RuntimeError("Approve or cancel the pending workflow before starting another")
-            return self._execute(deepcopy(spec), report)
+            return self._execute(deepcopy(spec), report, generation=generation)
         finally:
             self._busy.release()
 
@@ -101,11 +110,14 @@ class WorkflowRunner:
             gate = self._pending
             if gate is None or gate.ticket is not paused:
                 raise ValueError("No matching pending workflow")
+            if self._journal and gate.generation != self._journal.generation:
+                self._pending = None
+                raise ValueError("History grants have been revoked")
             if gate.spec.steps[gate.index].step_id != step_id:
                 raise ValueError("Wrong confirmation step")
             self._pending = None
             report = WorkflowRunReport(gate.spec.workflow_id, False, True, records=gate.history)
-            return self._execute(gate.spec, report, approved_index=gate.index)
+            return self._execute(gate.spec, report, approved_index=gate.index, generation=gate.generation)
         finally:
             self._busy.release()
 
@@ -120,7 +132,7 @@ class WorkflowRunner:
             self._busy.release()
 
     def _execute(self, spec: WorkflowSpec, report: WorkflowRunReport,
-                 approved_index: int | None = None) -> WorkflowRunReport:
+                 approved_index: int | None = None, generation: int | None = None) -> WorkflowRunReport:
         start = approved_index if approved_index is not None else 0
         completed_steps = list(spec.steps[:start])
         for index, step in enumerate(spec.steps[start:], start):
@@ -137,7 +149,10 @@ class WorkflowRunner:
                 )
                 continue
 
-            if step.requires_confirm and not self._auto_approve_confirm and index != approved_index:
+            automatic = self._auto_approve_confirm and (
+                self._journal is None or self._journal.automatic_continuation
+            )
+            if step.requires_confirm and not automatic and index != approved_index:
                 report.succeeded = False
                 report.records.append(
                     StepExecutionRecord(
@@ -150,36 +165,54 @@ class WorkflowRunner:
                 )
                 # The public report serves as an identity token only. Callers
                 # may mutate it while paused, including nested history records.
-                self._pending = _Pending(report, spec, index, deepcopy(report.records[:index]))
+                self._pending = _Pending(report, spec, index, deepcopy(report.records[:index]), generation)
                 return report
 
-            ok = False
-            msg = ""
-            attempts = 0
-            # A manual decision authorizes a single attempt, even on ambiguous failure.
-            limit = 1 if index == approved_index else max(1, step.max_retries)
-            for attempt in range(1, limit + 1):
-                attempts = attempt
+            action_id = None
+            if self._journal is not None:
+                failure = "History grants revoked."
                 try:
-                    ok, msg = self._executor(deepcopy(step))
-                    if type(ok) is not bool or not isinstance(msg, str):
-                        raise ValueError("Invalid executor reply")
-                except Exception:
-                    # Delivery may already have occurred. Retrying could repeat
-                    # the effect. Keep exception details out of user receipts.
-                    ok, msg = False, "Executor failed. Check the outcome before trying again."
-                    break
-                if ok:
-                    break
+                    effect = json.dumps(
+                        [step.action_kind, step.params],
+                        sort_keys=True, allow_nan=False,
+                    )
+                    action_id = self._journal.record_intent(
+                        session_id=spec.workflow_id, permit_id=step.step_id, command_kind=step.action_kind,
+                        target_app=str(step.params.get("app", "")), generation=generation,
+                        automatic=step.requires_confirm and index != approved_index, effect=effect,
+                    )
+                except PermissionError:
+                    pass
+                except (TypeError, ValueError):
+                    failure = "The effect needs review before dispatch."
+                if action_id is None or not self._journal.mark(
+                    action_id, JournalStatus.DISPATCHED, generation=generation,
+                ):
+                    report.succeeded = False
+                    report.records.append(StepExecutionRecord(step.step_id, "failed", 0, failure, 0))
+                    return report
+
+            # A Boolean failure cannot attest that the action was never dispatched.
+            try:
+                ok, msg = self._executor(deepcopy(step))
+                if type(ok) is not bool or not isinstance(msg, str):
+                    raise ValueError("Invalid executor reply")
+            except Exception:
+                ok, msg = False, "Executor failed. Check the outcome before trying again."
 
             elapsed = (time.monotonic() - t0) * 1000.0
+            if action_id is not None and self._journal is not None:
+                self._journal.mark(
+                    action_id, JournalStatus.VERIFIED if ok else JournalStatus.UNCERTAIN,
+                    reason="verified" if ok else "unknown_effect", elapsed_ms=elapsed,
+                )
             if ok:
                 completed_steps.append(step)
                 report.records.append(
                     StepExecutionRecord(
                         step_id=step.step_id,
                         status="ok",
-                        attempts=attempts,
+                        attempts=1,
                         message=msg,
                         elapsed_ms=elapsed,
                     )
@@ -190,15 +223,15 @@ class WorkflowRunner:
                     StepExecutionRecord(
                         step_id=step.step_id,
                         status="failed",
-                        attempts=attempts,
+                        attempts=1,
                         message=msg,
                         elapsed_ms=elapsed,
                     )
                 )
-                # Roll back previously completed steps that define a rollback action
-                if self._rollback is not None:
+                # Explicit legacy hooks remain available to unjournaled custom runners.
+                if self._journal is None and self._rollback is not None:
                     for prev in reversed(completed_steps):
-                        if prev.rollback_action:
+                        if prev.rollback_action and prev.action_kind not in _ACTIONS:
                             try:
                                 restored = self._rollback(deepcopy(prev)) is True
                             except Exception:
@@ -212,6 +245,119 @@ class WorkflowRunner:
         return report
 
 
+@dataclass(frozen=True)
+class WindowTarget:
+    app_id: str
+    window_id: str
+    instance_id: str  # Native identity for this particular window lifetime.
+
+    @property
+    def identity(self) -> tuple[str, str]:
+        return self.window_id, self.instance_id
+
+
+@dataclass(frozen=True)
+class WindowState:
+    target: WindowTarget
+    frame: tuple[float, float, float, float]
+    display_id: str
+
+    def __post_init__(self) -> None:
+        if (type(self.frame) is not tuple or len(self.frame) != 4 or not all(math.isfinite(v) for v in self.frame)
+                or self.frame[2] <= 0 or self.frame[3] <= 0
+                or not all((self.target.app_id, self.target.window_id, self.target.instance_id, self.display_id))):
+            raise ValueError("Invalid window state")
+
+
+@dataclass(frozen=True)
+class _WindowInverse:
+    before: WindowState
+    after: WindowState
+    generation: int
+
+
+class RecoveryPlaybooks:
+    """Offer one checked geometry inverse per observed placement.
+
+    The trusted adapter supplies window-instance readback and restore. Restore
+    must check the expected state and current native authority at dispatch.
+    Window geometry lives in memory. Every attempted inverse has a durable receipt.
+    """
+
+    def __init__(
+        self, journal: ActionJournal, observe: Callable[[WindowTarget], WindowState | None],
+        restore: Callable[[WindowState, WindowState], None],
+    ) -> None:
+        self._journal = journal
+        self._observe = observe
+        self._restore = restore
+        self._inverses: dict[WindowTarget, tuple[str, _WindowInverse]] = {}
+        self._lock = Lock()
+
+    def _matches(self, state: WindowState) -> bool:
+        try:
+            return self._observe(state.target) == state
+        except Exception:
+            return False
+
+    def remember_placement(self, receipt: str, before: WindowState, after: WindowState) -> bool:
+        """Register adapter-verified before and actual after states, including partial placement."""
+        if before.target != after.target or before == after or not self._matches(after):
+            return False
+        generation = self._journal.placement_generation(receipt, after.target.app_id, after.target.identity)
+        if generation is None:
+            return False
+        with self._lock:
+            self._inverses[after.target] = (receipt, _WindowInverse(before, after, generation))
+        return True
+
+    def undo_available(self, target: WindowTarget) -> bool:
+        with self._lock:
+            registered = self._inverses.get(target)
+        if registered is None:
+            return False
+        receipt, inverse = registered
+        return (self._matches(inverse.after)
+                and self._journal.placement_generation(receipt, target.app_id, target.identity) == inverse.generation)
+
+    def recovery_mode(self, command_kind: str, target: WindowTarget) -> str:
+        if command_kind in ("move_window", "maximize") and self.undo_available(target):
+            return "undo"
+        return "manual"
+
+    def undo(self, target: WindowTarget, *, session_id: str, permit_id: str) -> bool:
+        """Consume the inverse once and verify restoration with a new readback."""
+        with self._lock:
+            registered = self._inverses.pop(target, None)
+        if registered is None:
+            return False
+        receipt, inverse = registered
+        if (not self._matches(inverse.after)
+                or self._journal.placement_generation(receipt, target.app_id, target.identity) != inverse.generation):
+            return False
+        try:
+            action_id = self._journal.record_intent(
+                session_id=session_id, permit_id=permit_id, command_kind="window.restore",
+                target_app=target.app_id, window=target.identity, effect=f"undo:{receipt}",
+                generation=inverse.generation,
+            )
+        except (PermissionError, ValueError):
+            return False
+        if not self._journal.mark(action_id, JournalStatus.DISPATCHED, generation=inverse.generation):
+            return False
+        try:
+            self._restore(inverse.after, inverse.before)
+        except Exception:
+            restored = False
+        else:
+            restored = self._matches(inverse.before)
+        recorded = self._journal.mark(
+            action_id, JournalStatus.VERIFIED if restored else JournalStatus.UNCERTAIN,
+            reason="verified" if restored else "unknown_effect",
+        )
+        return restored and recorded
+
+
 def builtin_workflows() -> dict[str, WorkflowSpec]:
     """Built-in cross-platform Canopy starter workflows."""
     specs = [
@@ -221,7 +367,7 @@ def builtin_workflows() -> dict[str, WorkflowSpec]:
             description="Mute notifications, open editor, and enable Privacy Shield.",
             tags=("productivity", "local"),
             steps=(
-                WorkflowStep("s1", "Enable Do Not Disturb", "system.dnd", {"enabled": True}, rollback_action="system.dnd.off"),
+                WorkflowStep("s1", "Enable Do Not Disturb", "system.dnd", {"enabled": True}),
                 WorkflowStep("s2", "Focus Code Editor", "app.switch", {"app": "Visual Studio Code"}),
                 WorkflowStep("s3", "Announce Ready", "say", {"text": "Deep focus mode active."}),
             ),
@@ -251,11 +397,11 @@ def builtin_workflows() -> dict[str, WorkflowSpec]:
         WorkflowSpec(
             workflow_id="clean-desktop",
             name="Clean Desktop",
-            description="Group loose screenshots into a dated folder with instant undo support.",
+            description="Group loose screenshots into a dated folder.",
             tags=("files", "organization"),
             steps=(
                 WorkflowStep("s1", "Scan Desktop Files", "fs.list", {"dir": "~/Desktop"}),
-                WorkflowStep("s2", "Move Screenshots", "fs.move", {"pattern": "Screenshot*"}, rollback_action="fs.restore"),
+                WorkflowStep("s2", "Move Screenshots", "fs.move", {"pattern": "Screenshot*"}),
             ),
         ),
     ]
