@@ -103,3 +103,25 @@ public struct FrameGate: Sendable {
         lastAcceptedTime = -1_000_000
     }
 }
+
+/// Confirms a meaningful patch persisted across two local samples. Moving
+/// pixels alone cannot invalidate a proposal or supply an effect receipt.
+public struct FrameChangeProbe: Sendable {
+    private let baseline: [UInt8]
+    private var previous: [UInt8]?
+
+    public init(baseline: [UInt8]) {
+        self.baseline = baseline
+    }
+
+    public mutating func inspect(sample: [UInt8]) -> Bool {
+        guard sample.count == 256, baseline.count == sample.count else { return false }
+        defer { previous = sample }
+        guard let previous else { return false }
+        let changed = sample.indices.filter { index in
+            abs(Int(sample[index]) - Int(baseline[index])) >= 28
+                && abs(Int(sample[index]) - Int(previous[index])) <= 6
+        }
+        return changed.count >= 8
+    }
+}

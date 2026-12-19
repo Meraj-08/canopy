@@ -56,7 +56,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         task = await self.exercise(
             [['focus #1', 'type "discard"'], ['ax_set #2 "abc"'], ['ax_set #3 "abc"'], ['done "ok"'], ['complete']],
             [("focus verified", [field(2)]),
-             (dict(ok=False, status="failed", retryable=True), [field(3)]),
+             (dict(ok=False, status="failed", retryable=True, dispatch_certainty="not_sent"), [field(3)]),
              ("value verified", [field(4)])])
         self.assertEqual([c["element"] for c in self.actions], [1, 2, 3])
         self.assertEqual(self.prompts[2]["controls"][0]["ref"], 3)
@@ -101,7 +101,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_only_two_stale_recoveries(self):
         task = await self.exercise(
             [[f"focus #{i}"] for i in range(1, 4)],
-            [(dict(ok=False, status="failed", retryable=True), [field(i)]) for i in range(2, 5)])
+            [(dict(ok=False, status="failed", retryable=True, dispatch_certainty="not_sent"), [field(i)]) for i in range(2, 5)])
         self.assertEqual(task["status"], "failed")
         self.assertEqual(len(self.prompts), 3)
 

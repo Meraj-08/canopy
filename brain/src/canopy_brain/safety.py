@@ -203,6 +203,8 @@ class SafetyGate:
         if cmd.element_ref is not None and elements:
             el = elements.get(cmd.element_ref)
             if el is not None:
+                if el.ambiguous:
+                    return RiskAssessment(SafetyDecision.DENY, "ambiguous_element")
                 if el.secure:
                     return RiskAssessment(
                         SafetyDecision.DENY,

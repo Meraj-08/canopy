@@ -3,9 +3,16 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from enum import StrEnum
 from typing import Any
 
 from .protocol import Envelope
+
+
+class DispatchCertainty(StrEnum):
+    NOT_SENT = "not_sent"
+    POSSIBLY_SENT = "possibly_sent"
+    OBSERVED_EFFECT = "observed_effect"
 
 
 class DesktopDispatch:
@@ -36,10 +43,12 @@ class DesktopDispatch:
                 data = await result
         except TimeoutError:
             # Ambiguous delivery is never retried. The desktop may already have mutated.
-            return {"ok": False, "status": "timeout", "reason": "No action result. Check the desktop."}
+            return {"ok": False, "status": "timeout", "reason": "No action result. Check the desktop.",
+                    "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT}
         finally:
             self.pending = None
 
+        certainty = data.get("dispatch_certainty")
         evidence = data.get("evidence")
         partial = data.get("partial_change", False)
         if partial is not False:
@@ -49,14 +58,22 @@ class DesktopDispatch:
                     and command["kind"] in ("move_window", "maximize")):
                 return {"ok": False, "status": "failed", "partial_change": True,
                         "reason": str(data.get("message", "Window placement incomplete"))[:300],
-                        "retryable": False}
+                        "retryable": False, "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT}
             return {"ok": False, "status": "unverified", "reason": "Inconsistent partial change result",
-                    "retryable": False}
+                    "retryable": False, "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT}
         if data.get("ok") is False:
+            certainty = (DispatchCertainty.NOT_SENT if certainty == DispatchCertainty.NOT_SENT
+                         else DispatchCertainty.POSSIBLY_SENT)
             return {"ok": False, "status": "failed",
                     "reason": str(data.get("message", "Desktop rejected the action"))[:300],
-                    "retryable": data.get("retryable") is True}
+                    "retryable": certainty == DispatchCertainty.NOT_SENT and data.get("retryable") is True,
+                    "dispatch_certainty": certainty}
         if (data.get("ok") is not True or data.get("verified") is not True
-                or not isinstance(evidence, str) or not evidence.strip()):
-            return {"ok": False, "status": "unverified", "reason": "Missing desktop evidence"}
-        return {"ok": True, "status": "verified", "evidence": evidence[:500]}
+                or not isinstance(evidence, str) or not evidence.strip()
+                or (certainty is not None and certainty != DispatchCertainty.OBSERVED_EFFECT
+                    and not (certainty == DispatchCertainty.NOT_SENT and command["kind"] in ("inspect", "verify")))):
+            return {"ok": False, "status": "unverified", "reason": "Missing desktop evidence",
+                    "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT}
+        return {"ok": True, "status": "verified", "evidence": evidence[:500],
+                "dispatch_certainty": (DispatchCertainty.NOT_SENT if certainty == DispatchCertainty.NOT_SENT
+                                       else DispatchCertainty.OBSERVED_EFFECT)}

@@ -189,6 +189,7 @@ class AXElement:
     focused: bool = False
     secure: bool = False
     value_preview: str | None = None  # Always None when secure=True
+    ambiguous: bool = False
 
     def safe_summary(self) -> dict[str, Any]:
         """Return a privacy-safe summary that never leaks secure field values."""

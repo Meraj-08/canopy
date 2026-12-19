@@ -237,6 +237,7 @@ public struct AXElementSnapshot: Codable, Sendable, Equatable {
     public let focused: Bool
     public let secure: Bool
     public let value: String?
+    public let ambiguous: Bool?
 
     public init(
         ref: Int,
@@ -246,7 +247,8 @@ public struct AXElementSnapshot: Codable, Sendable, Equatable {
         enabled: Bool = true,
         focused: Bool = false,
         secure: Bool = false,
-        value: String? = nil
+        value: String? = nil,
+        ambiguous: Bool? = nil
     ) {
         self.ref = ref
         self.role = role
@@ -257,6 +259,7 @@ public struct AXElementSnapshot: Codable, Sendable, Equatable {
         self.secure = secure
         // Security invariant: never retain a value for secure text fields.
         self.value = secure ? nil : value
+        self.ambiguous = ambiguous
     }
 }
 

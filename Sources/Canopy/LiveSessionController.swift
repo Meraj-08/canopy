@@ -54,6 +54,9 @@ final class LiveSessionController: ObservableObject {
     private var taskStarted = false
     private var mediaGeneration = 0
     private var observationGeneration = 0
+    private var observationWatch: Task<Void, Never>?
+    private var nativeActionPending = false
+    private var frameProbe: FrameChangeProbe?
     private var eventLoopTask: Task<Void, Never>?
 
     init() {
@@ -232,11 +235,12 @@ final class LiveSessionController: ObservableObject {
         guard enabled else {
             screenCaptureEnabled = false
             mediaGeneration += 1
-            executor?.revokeCaptureScope()
+            frameProbe = nil
+            let gen = executor?.revokeCaptureScope() ?? 0
             let activeConn = connection
             let bundle = observedBundle
             Task {
-                let gen = await capturer.invalidate(reason: .scopeRevoked)
+                await capturer.invalidate(reason: .scopeRevoked)
                 try? await activeConn?.sendObservationHeld(generation: gen, reason: .scopeRevoked, scopeBundle: bundle)
             }
             if !micEnabled {
@@ -301,6 +305,10 @@ final class LiveSessionController: ObservableObject {
         micEnabled = false
         screenCaptureEnabled = false
         taskStarted = false
+        observationWatch?.cancel()
+        observationWatch = nil
+        nativeActionPending = false
+        frameProbe = nil
         mediaGeneration += 1
         connectionAttempt?.cancel()
         connectionAttempt = nil
@@ -348,8 +356,11 @@ final class LiveSessionController: ObservableObject {
     }
 
     private func observeTarget(on conn: BrainConnection, refresh: Bool = false,
-                               after actionID: String? = nil, voiceQuery: String? = nil) async throws {
+                               after actionID: String? = nil, voiceQuery: String? = nil,
+                               capture: Bool = true) async throws {
         guard let executor, let gate = conn.authority, let turn = gate.activeRevision else { return }
+        if actionID == nil { executor.resetVisualHold() }
+        frameProbe = nil
         observationGeneration &+= 1
         let observationID = observationGeneration
         let mediaID = mediaGeneration
@@ -358,7 +369,8 @@ final class LiveSessionController: ObservableObject {
         if refresh && activeMode == .background && target == nil {
             throw BrainProtocolError.invalidEnvelope("Background target unavailable")
         }
-        guard let observation = executor.observe(bundleID: target),
+        let mediaRequirement: MediaRequirement = screenCaptureEnabled && capture ? .imageRequired : .axSufficient
+        guard let observation = executor.observe(bundleID: target, mediaRequirement: mediaRequirement),
               activeMode != .drive || NSWorkspace.shared.frontmostApplication?.bundleIdentifier == observation.bundleID
         else {
             overlayController.refreshTarget()
@@ -376,7 +388,6 @@ final class LiveSessionController: ObservableObject {
         }
         guard gate.activeRevision == turn else { return }
         observedBundle = observation.bundleID
-        let mediaRequirement: MediaRequirement = screenCaptureEnabled ? .imageRequired : .axSufficient
         let revision: UUID?
         if isRunning || voiceQuery != nil {
             revision = overlayController.beginGuidance()
@@ -387,20 +398,7 @@ final class LiveSessionController: ObservableObject {
 
         // Intentional AX-only turn: requires neither image nor microphone.
         guard mediaRequirement == .imageRequired else {
-            let axBinding = CaptureGrantBinding(
-                captureGeneration: executor.captureGeneration,
-                windowID: executor.boundScope?.windowID == 0 ? nil : executor.boundScope?.windowID,
-                displayID: executor.boundScope?.display?.id,
-                displayScale: executor.boundScope?.display?.scale,
-                windowBounds: executor.boundScope.map {
-                    [Double($0.bounds.minX), Double($0.bounds.minY), Double($0.bounds.width), Double($0.bounds.height)]
-                },
-                isHeld: executor.captureHeld,
-                isRevoked: executor.scopeRevoked,
-                hasSecureControl: executor.hasSecureControl,
-                mediaRequirement: .axSufficient,
-                omissionReason: executor.hasSecureControl ? .secureControlDetected : nil
-            )
+            let axBinding = executor.currentCaptureBinding
             if let voiceQuery {
                 try await conn.replyToVoiceQuery(
                     voiceQuery,
@@ -419,7 +417,8 @@ final class LiveSessionController: ObservableObject {
                     guidanceRevision: revision,
                     binding: axBinding,
                     micAuthorized: micEnabled,
-                    screenAuthorized: false
+                    screenAuthorized: false,
+                    observation: observation
                 )
             }
             return
@@ -466,8 +465,11 @@ final class LiveSessionController: ObservableObject {
 
         switch finalOutcome {
         case .captured(let frame):
-            let binding = await capturer.currentBinding(mediaRequirement: .imageRequired, hasSecureControl: false)
-            guard captureIsCurrent() else { return }
+            guard captureIsCurrent(), frame.captureGeneration == (await capturer.generation),
+                  captureIsCurrent(), executor.captureScope() == scope else { return }
+            executor.bindObservationScope(frame.scope, mediaRequirement: .imageRequired)
+            let binding = executor.currentCaptureBinding
+            frameProbe = FrameChangeProbe(baseline: frame.sample)
             if let voiceQuery {
                 let sameTarget = activeMode == .background ||
                     NSWorkspace.shared.frontmostApplication?.bundleIdentifier == observation.bundleID
@@ -488,16 +490,16 @@ final class LiveSessionController: ObservableObject {
                     guidanceRevision: revision,
                     binding: binding,
                     micAuthorized: micEnabled,
-                    screenAuthorized: true
+                    screenAuthorized: true,
+                    observation: observation
                 )
                 guard captureIsCurrent(), executor.captureScope() == scope else { return }
                 try await conn.sendScreenFrame(jpeg: frame.jpeg, seq: frame.seq)
             }
         case .blocked(let reason):
-            let blockedBinding = await capturer.currentBinding(
-                mediaRequirement: .imageRequired,
-                hasSecureControl: reason == .secureControlDetected
-            )
+            guard captureIsCurrent() else { return }
+            executor.holdCapture()
+            let blockedBinding = executor.currentCaptureBinding
             overlayController.clearGuidance()
             guard captureIsCurrent() else { return }
             if let voiceQuery {
@@ -518,7 +520,8 @@ final class LiveSessionController: ObservableObject {
                     guidanceRevision: nil,
                     binding: blockedBinding,
                     micAuthorized: micEnabled,
-                    screenAuthorized: screenCaptureEnabled
+                    screenAuthorized: screenCaptureEnabled,
+                    observation: observation
                 )
                 try await conn.sendObservationHeld(generation: blockedBinding.captureGeneration,
                                                    reason: reason, scopeBundle: observation.bundleID)
@@ -691,6 +694,7 @@ final class LiveSessionController: ObservableObject {
     private func stopLiveMedia(notifyBrain: Bool = true) async {
         let conn = connection
         micEnabled = false
+        frameProbe = nil
         mediaGeneration += 1
         isLiveStreaming = false
         audio.stop()
@@ -732,7 +736,7 @@ final class LiveSessionController: ObservableObject {
             overlayController.update(annotations: annotationStore.items, companion: companion)
 
         case .drawAnnotation(let revision, let id, let kind, let x, let y, let w, let h, let label):
-            guard taskStarted else { return }
+            guard taskStarted, activeMode == .guide else { return }
             let unit = CGRect(x: x, y: y, width: w, height: h)
             guard let rect = overlayController.annotationRect(unit, revision: revision) else { return }
             let mappedKind = AnnotationKind(rawValue: kind.lowercased()) ?? .circle
@@ -777,6 +781,7 @@ final class LiveSessionController: ObservableObject {
                 return
             }
             taskStarted = true
+            watchObservation()
             if companion.state != .thinking {
                 companion.transition(to: .thinking, text: "Working…")
                 overlayController.update(annotations: annotationStore.items, companion: companion)
@@ -787,6 +792,8 @@ final class LiveSessionController: ObservableObject {
         case .taskUpdated(let status, let summary):
             taskStarted = false
             takeoverDetector?.setReviewWindow(nil)
+            observationWatch?.cancel()
+            observationWatch = nil
             reviewPanel.dismiss()
             executor?.clearReview()
             if status == "stopped" {
@@ -860,6 +867,43 @@ final class LiveSessionController: ObservableObject {
         }
     }
 
+    private func watchObservation() {
+        observationWatch?.cancel()
+        guard let conn = connection, activeMode != .dryRun else { return }
+        observationWatch = Task { [weak self] in
+            var nextSample = ContinuousClock.now
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled, let self, self.connection === conn, self.taskStarted else { return }
+                guard !self.nativeActionPending, let executor = self.executor else { continue }
+                var invalid = executor.pollInvalidation(mode: self.activeMode)
+                if !invalid, .now >= nextSample, self.frameProbe != nil, self.screenCaptureEnabled,
+                   let scope = executor.captureScope() {
+                    nextSample = .now + .milliseconds(500)
+                    let revision = self.observationGeneration
+                    let media = self.mediaGeneration
+                    let sample = try? await self.capturer.sample(scope: scope)
+                    guard !Task.isCancelled, self.connection === conn, self.taskStarted,
+                          !self.nativeActionPending, revision == self.observationGeneration,
+                          media == self.mediaGeneration, executor.captureScope() == scope else { continue }
+                    if let sample, self.frameProbe?.inspect(sample: sample) == true {
+                        executor.holdForVisualInspection()
+                        invalid = true
+                    }
+                }
+                guard invalid else { continue }
+                self.frameProbe = nil
+                self.overlayController.clearGuidance()
+                self.reviewPanel.dismiss()
+                do { try await conn.invalidateAXObservation() }
+                catch {
+                    if self.connection === conn { self.emergencyStop(reason: "Could not invalidate the observation") }
+                    return
+                }
+            }
+        }
+    }
+
     private func presentReview(_ review: EditReview) {
         guard let executor, let conn = connection, let gate = authority, let turn = gate.activeRevision else { return }
         overlayController.clearGuidance()
@@ -889,9 +933,8 @@ final class LiveSessionController: ObservableObject {
         guard gate.activeRevision == turn else { executor.clearReview(); return }
         Task {
             guard gate.activeRevision == turn, connection === conn, taskStarted else { return }
-            let holdGen = await capturer.beginHold(reason: .captureHeld)
-            guard gate.activeRevision == turn, connection === conn, taskStarted else { return }
-            try? await conn.sendObservationHeld(generation: holdGen, reason: .captureHeld, scopeBundle: review.targetApp)
+            // review_edit already holds the server. observation.held would cancel this review.
+            await capturer.beginHold(reason: .captureHeld)
         }
         statusLine = "Waiting for your review"
         isRunning = true
@@ -909,11 +952,13 @@ final class LiveSessionController: ObservableObject {
             emergencyStop(reason: "Drive consent withdrawn")
             return
         }
+        nativeActionPending = true
+        defer { nativeActionPending = false }
         let result = await executor.execute(action, sessionID: sid, mode: activeMode, grant: grant)
         guard connection === conn, authority?.isActive == true, !Task.isCancelled else { return }
         do {
             try await observeTarget(on: conn, refresh: !(action.kind == "open" && result.verified),
-                                    after: action.id)
+                                    after: action.id, capture: action.kind != "inspect" && result.ok)
             guard connection === conn, authority?.isActive == true, !Task.isCancelled else { return }
             try await conn.sendActionResult(id: action.id, result: result)
         } catch {

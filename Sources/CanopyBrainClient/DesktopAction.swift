@@ -42,6 +42,12 @@ public struct DesktopAction: Decodable, Sendable, Equatable {
     }
 }
 
+public enum DispatchCertainty: String, Sendable {
+    case notSent = "not_sent"
+    case possiblySent = "possibly_sent"
+    case observedEffect = "observed_effect"
+}
+
 public struct DesktopResult: Sendable, Equatable {
     public let ok: Bool
     public let verified: Bool
@@ -49,23 +55,36 @@ public struct DesktopResult: Sendable, Equatable {
     public let evidence: String
     public let retryable: Bool
     public let partialChange: Bool
+    public let dispatchCertainty: DispatchCertainty
 
     init(ok: Bool, verified: Bool, message: String, evidence: String, retryable: Bool,
-         partialChange: Bool = false) {
+         partialChange: Bool = false, dispatchCertainty: DispatchCertainty = .possiblySent) {
         self.ok = ok
         self.verified = verified
         self.message = message
         self.evidence = evidence
         self.retryable = retryable
         self.partialChange = partialChange
+        self.dispatchCertainty = dispatchCertainty
     }
 
     static func failure(_ message: String, retryable: Bool = false) -> Self {
         .init(ok: false, verified: false, message: message, evidence: "", retryable: retryable, partialChange: false)
     }
 
+    static func refused(_ message: String, refresh: Bool = false) -> Self {
+        .init(ok: false, verified: false, message: message, evidence: "", retryable: refresh,
+              dispatchCertainty: .notSent)
+    }
+
+    static func inspection(_ evidence: String) -> Self {
+        .init(ok: true, verified: true, message: "Verified", evidence: evidence, retryable: false,
+              dispatchCertainty: .notSent)
+    }
+
     static func success(_ evidence: String) -> Self {
-        .init(ok: true, verified: true, message: "Verified", evidence: evidence, retryable: false, partialChange: false)
+        .init(ok: true, verified: true, message: "Verified", evidence: evidence, retryable: false,
+              dispatchCertainty: .observedEffect)
     }
 
     /// Only after the native history retains a verified inverse of a partial placement.
@@ -75,7 +94,7 @@ public struct DesktopResult: Sendable, Equatable {
 
     func wire(id: String) -> [String: Any] {
         ["cmd_id": id, "ok": ok, "verified": verified, "message": message,
-         "evidence": evidence, "retryable": retryable, "partial_change": partialChange]
+         "evidence": evidence, "retryable": retryable, "partial_change": partialChange, "dispatch_certainty": dispatchCertainty.rawValue]
     }
 }
 

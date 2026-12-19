@@ -102,6 +102,10 @@ class BrainSession:
         self.displays: list[DisplayInfo] = []
         self.elements: dict[int, AXElement] = {}
         self.observation_id = 0
+        self.observation_invalidated = asyncio.Event()
+        self.scope_id: str | None = None
+        self.scan_status: str | None = None
+        self.transient_layer: str | None = None
         self.guidance_revision: str | None = None
         self.frame_observation = -1
         self.latest_frame_seq: int = 0
@@ -188,6 +192,15 @@ class BrainSession:
         self.mode = mode
         if drive_consent is not None:
             self.safety.drive_consent = drive_consent
+
+    def invalidate_observation(self) -> None:
+        self.observation_invalidated.set()
+        self.guidance_revision = None
+        self.latest_frame_jpeg = None
+        self.latest_frame_seq = 0
+        self.frame_observation = -1
+        if self.review:
+            self.review.invalidate()
 
     def has_secure_control(self) -> bool:
         return any(el.secure for el in self.elements.values())
@@ -298,6 +311,7 @@ class BrainSession:
         self.latest_frame_jpeg = None
         self.latest_frame_seq = 0
         self.frame_observation = -1
+        self.observation_invalidated.clear()
         self.observation_id += 1
         self.elements = {el.ref: el for el in elements}
 
@@ -363,7 +377,7 @@ class BrainSession:
                 continue
             ref = command.get("element")
             element = self.elements.get(ref)
-            if kind in ("box", "circle", "ellipse") and element and not element.secure:
+            if kind in ("box", "circle", "ellipse") and element and not element.secure and not element.ambiguous:
                 markers[ref] = {"coordinate_space": "ax_element", "guidance_revision": revision,
                                 "element": ref, "kind": kind}
         return list(markers.values())
@@ -372,7 +386,8 @@ class BrainSession:
         frame = decode_media_frame(raw)
         if frame.kind == MediaKind.SCREEN_FRAME:
             if (
-                self.stopped
+                self.observation_invalidated.is_set()
+                or self.stopped
                 or self.capture_held
                 or self.scope_revoked
                 or self.has_secure_control()
@@ -406,7 +421,10 @@ class BrainSession:
 
         if not cmd.is_read_only and challenge_visible(self.elements):
             return {"ok": False, "status": "handoff", "reason": "Complete human verification first"}
+        if not cmd.is_read_only and self.observation_invalidated.is_set():
+            return {"ok": False, "status": "stale", "reason": "Observation needs inspection"}
         t_start = time.perf_counter()
+        proposed_revision = (self.observation_id, self.active_app, self.mode, self.scope_id)
         allowed_stream, stream_reason = self.stream_guard.check(cmd)
         if not allowed_stream:
             return {"ok": False, "status": "suppressed", "reason": stream_reason}
@@ -496,6 +514,9 @@ class BrainSession:
         # A provider may catch CancelledError and still return a proposal.
         if self.stopped or asyncio.current_task().cancelling():
             return {"ok": False, "status": "stopped"}
+        if not cmd.is_read_only and (self.observation_invalidated.is_set() or proposed_revision != (
+                self.observation_id, self.active_app, self.mode, self.scope_id)):
+            return {"ok": False, "status": "stale", "reason": "Observation changed before dispatch"}
         command = cmd.to_wire(cmd_id)
         bind_capture = (
             self.capture_generation > 0
@@ -517,6 +538,7 @@ class BrainSession:
         command["action_proof"] = self.permits.action_proof(command, permit)
         revision = self.observation_id
         result = await self.desktop.execute(command, permit.to_dict())
+        certainty = result.get("dispatch_certainty")
         # In tracked sessions the connection accepts exactly one AX snapshot
         # tagged with this pending action's ID. A partial change is never a
         # success, even when native readback supports an explicit Undo.
@@ -549,11 +571,11 @@ class BrainSession:
                     self.undo_stack = self.undo_stack[-32:]
             elif not cmd.is_read_only:
                 self.undo_stack.clear()
-        elif not cmd.is_read_only and not result.get("retryable"):
+        elif not cmd.is_read_only and result.get("dispatch_certainty") != "not_sent":
             self.undo_stack.clear()
         if destination and result["ok"] and result["status"] == "verified":
             self.last_app = APP_NAMES[destination]
-        return {**result, "cmd_id": cmd_id, "dispatched": True}
+        return {**result, "dispatch_certainty": certainty, "cmd_id": cmd_id, "dispatched": True}
 
     async def _execute_plan(self, task: TaskRecord, commands: list[Command], provider: str,
                             summary: str = "") -> list[dict[str, Any]]:
@@ -992,6 +1014,10 @@ class CanopyBrainServer:
                         env.data["verified"] = False
                     if not session.desktop or not session.desktop.receive(env):
                         await emit("error", {"code": "unexpected_result", "message": "No matching action"})
+                elif env.type == "ax.invalidated":
+                    if task_events and self.owner_token and env.session == session.session_id:
+                        accept_screen = False
+                        session.invalidate_observation()
                 elif env.type in ("ax.elements", "ax.result"):
                     # Typed requests and speech share a socket. A second request
                     # must not retarget a running task before it gets a busy reply.
@@ -1067,6 +1093,12 @@ class CanopyBrainServer:
                     disp_id = env.data.get("display_id")
                     disp_scale = env.data.get("display_scale")
                     session.active_app = observed if task_events else observed or session.target_app
+                    scope_id = env.data.get("scope_id")
+                    session.scope_id = scope_id if isinstance(scope_id, str) and len(scope_id) == 36 else None
+                    scan = env.data.get("scan_status")
+                    session.scan_status = scan if scan in ("complete", "truncated", "unavailable", "ambiguous") else None
+                    layer = env.data.get("transient_layer")
+                    session.transient_layer = layer if isinstance(layer, str) and layer.startswith("AX") else None
                     session.update_elements(
                         [
                             AXElement(
@@ -1074,6 +1106,7 @@ class CanopyBrainServer:
                                 frame=tuple(e.get("frame", [0, 0, 0, 0])), enabled=bool(e.get("enabled", True)),
                                 focused=bool(e.get("focused")), secure=bool(e.get("secure")),
                                 value_preview=None if e.get("secure") else e.get("value"),
+                                ambiguous=e.get("ambiguous") is True,
                             ) for e in env.data.get("elements", [])
                         ],
                         guidance_revision=env.data.get("guidance_revision"),

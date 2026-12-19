@@ -393,7 +393,8 @@ public actor BrainConnection {
                                after actionID: String? = nil, guidanceRevision: UUID? = nil,
                                binding: CaptureGrantBinding? = nil,
                                micAuthorized: Bool? = nil,
-                               screenAuthorized: Bool? = nil) async throws {
+                               screenAuthorized: Bool? = nil,
+                               observation: DesktopObservation? = nil) async throws {
         let encoded = try JSONEncoder().encode(elements)
         let jsonArray = try JSONSerialization.jsonObject(with: encoded)
         var data: [String: Any] = ["elements": jsonArray]
@@ -413,6 +414,7 @@ public actor BrainConnection {
             if binding.isHeld { data["capture_held"] = true }
             if binding.isRevoked { data["scope_revoked"] = true }
         }
+        if let observation { addObservationMetadata(observation, to: &data) }
         try await sendEnvelope(type: "ax.elements", data: data)
     }
 
@@ -423,6 +425,16 @@ public actor BrainConnection {
         ]
         if let scopeBundle { data["target_app"] = scopeBundle }
         try await sendEnvelope(type: "observation.held", data: data)
+    }
+
+    public func invalidateAXObservation() async throws {
+        try await sendEnvelope(type: "ax.invalidated", data: [:])
+    }
+
+    private func addObservationMetadata(_ observation: DesktopObservation, to data: inout [String: Any]) {
+        data["scope_id"] = observation.scopeID.uuidString
+        data["scan_status"] = observation.scanStatus
+        if let layer = observation.layer { data["transient_layer"] = layer }
     }
 
     /// The server waits for the exact advertised frame before starting inference.
@@ -450,6 +462,7 @@ public actor BrainConnection {
         if let observation {
             if let guidanceRevision { data["guidance_revision"] = guidanceRevision.uuidString }
             data["active_app"] = observation.bundleID
+            addObservationMetadata(observation, to: &data)
             data["elements"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(observation.elements))
             if let frame { data["frame_seq"] = frame.seq }
         }

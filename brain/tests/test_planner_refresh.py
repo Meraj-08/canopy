@@ -56,9 +56,12 @@ class RefreshTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["task"]["status"], "blocked")
         self.assertFalse(self.actions)
         self.prompts.clear()
-        with patch("canopy_brain.recovery.asyncio.sleep", new=AsyncMock()) as sleep:
+        async def expire(event, _):
+            event.close()
+            raise TimeoutError
+        with patch("canopy_brain.recovery.asyncio.wait_for", side_effect=expire) as wait:
             result = await self.exercise("wait 1500", "wait 1500", "wait 50")
-        self.assertEqual([a.args for a in sleep.await_args_list], [(1.5,), (1.5,)])
+        self.assertEqual([a.args[1] for a in wait.await_args_list], [1.5, 1.5])
         self.assertEqual(len(self.actions), 2)
         self.assertEqual(result["task"]["status"], "blocked")
 
@@ -86,7 +89,10 @@ class RefreshTests(unittest.IsolatedAsyncioTestCase):
                 self.session.set_mode(ExecutionMode.DRIVE)
                 self.session.update_elements([control(1)])
                 self.prompts.clear()
-                with patch("canopy_brain.recovery.asyncio.sleep", side_effect=lambda _: change()):
+                async def wake(event, _):
+                    event.close()
+                    change()
+                with patch("canopy_brain.recovery.asyncio.wait_for", side_effect=wake):
                     result = await self.exercise("wait 500")
                 self.assertEqual(result["task"]["status"], status)
                 self.assertFalse(self.actions)

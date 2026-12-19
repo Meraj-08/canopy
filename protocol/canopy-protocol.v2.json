@@ -25,6 +25,7 @@
   "x-capabilities": [
     "ax.query",
     "ax.elements",
+    "ax.invalidated",
     "ax.verify",
     "live",
     "voice.out",
@@ -88,6 +89,7 @@
         "input.audio.end",
         "media.frame.meta",
         "ax.elements",
+        "ax.invalidated",
         "ax.query",
         "ax.result",
         "observation.ready",
