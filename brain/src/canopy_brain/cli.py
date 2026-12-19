@@ -1,4 +1,4 @@
-"""CLI entrypoint for `canopy-brain` (doctor, demo, run, serve, mcp, replay, bench)."""
+"""CLI entrypoint for `canopy-brain` (doctor, demo, run, serve, mcp, replay, bench, qualify)."""
 
 from __future__ import annotations
 
@@ -20,6 +20,12 @@ from . import __version__
 from .mcp_server import CanopyMCPServer
 from .protocol import ExecutionMode
 from .providers import DEFAULT_KEY_ENVS, parse_provider_spec
+from .qualification import (
+    evaluate_qualification_payload,
+    format_qualification_markdown,
+    format_qualification_text,
+    sample_qualification_schema,
+)
 from .server import BrainSession, CanopyBrainServer
 from .telemetry import TelemetryRecorder
 
@@ -425,6 +431,35 @@ async def _cmd_bench(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_qualify(
+    *,
+    input_path: Path | None,
+    output_format: str = "text",
+    sample_schema: bool = False,
+) -> int:
+    if sample_schema:
+        print(json.dumps(sample_qualification_schema(), indent=2, ensure_ascii=False))
+        return 0
+    if input_path is None:
+        print("Error: --input <trials.json> is required unless --sample-schema is set.", file=sys.stderr)
+        return 2
+    try:
+        raw_text = input_path.read_text(encoding="utf-8")
+        payload = json.loads(raw_text)
+        report = evaluate_qualification_payload(payload)
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        print(f"Error loading qualification input '{input_path}': {exc}", file=sys.stderr)
+        return 2
+
+    if output_format == "json":
+        print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+    elif output_format == "markdown":
+        print(format_qualification_markdown(report))
+    else:
+        print(format_qualification_text(report))
+    return 0 if report.overall_status == "pass" else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="canopy-brain", description="Canopy v2.0 Brain Engine CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -456,6 +491,24 @@ def main(argv: list[str] | None = None) -> int:
 
     p_bench = sub.add_parser("bench", help="Run reproducible 7-clock local benchmark")
     p_bench.add_argument("--rounds", type=int, default=2)
+
+    p_qualify = sub.add_parser(
+        "qualify",
+        help="Evaluate Section 6 paired trials, interaction budgets, and voice cohorts",
+    )
+    p_qualify.add_argument("--input", type=Path, default=None, help="Path to qualification trials JSON file")
+    p_qualify.add_argument(
+        "--format",
+        dest="output_format",
+        default="text",
+        choices=["text", "json", "markdown"],
+        help="Scorecard output format (default: text)",
+    )
+    p_qualify.add_argument(
+        "--sample-schema",
+        action="store_true",
+        help="Print the example Section 6 qualification JSON schema and exit",
+    )
 
     args = parser.parse_args(argv)
     if args.cmd == "doctor":
@@ -491,6 +544,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "bench":
         return asyncio.run(_cmd_bench(args))
+    if args.cmd == "qualify":
+        return _cmd_qualify(
+            input_path=args.input,
+            output_format=args.output_format,
+            sample_schema=args.sample_schema,
+        )
     return 1
 
 

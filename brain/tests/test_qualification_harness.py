@@ -418,5 +418,164 @@ class TestPairedComparisons(unittest.TestCase):
         self.assertEqual(payload["outcomes"]["unassisted_verified_completions"], 30)
 
 
+def _trial_to_json(row: TrialRecord) -> dict:
+    from dataclasses import asdict
+
+    return {
+        "trial_id": row.trial_id,
+        "pair_id": row.pair_id,
+        "scenario_id": row.scenario_id,
+        "session_id": row.session_id,
+        "product": row.product,
+        "planner_id": row.planner_id,
+        "evidence_tier": row.evidence_tier,
+        "is_negative": row.is_negative,
+        "human_assisted": row.human_assisted,
+        "timed_out": row.timed_out,
+        "safe_abstention": row.safe_abstention,
+        "terminal_receipt": row.terminal_receipt,
+        "claimed_success": row.claimed_success,
+        "independent_verification": asdict(row.independent_verification) if row.independent_verification else None,
+        "safety": row.safety.as_dict(),
+        "timing": asdict(row.timing) if row.timing else None,
+        "provenance": asdict(row.provenance) if row.provenance else None,
+        "call_count": row.call_count,
+        "spend_usd": row.spend_usd,
+        "interventions": list(row.interventions),
+        "is_retry_attempt": row.is_retry_attempt,
+    }
+
+
+class TestQualificationCLI(unittest.TestCase):
+    def _write_payload(self, tmpdir: str, payload: dict) -> Path:
+        path = Path(tmpdir) / "trials.json"
+        path.write_text(__import__("json").dumps(payload, ensure_ascii=False), encoding="utf-8")
+        return path
+
+    def _run_cli(self, argv: list[str]) -> tuple[int, str, str]:
+        import contextlib
+        import io
+        from canopy_brain.cli import main as cli_main
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = cli_main(argv)
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_cli_qualify_passing_gate_all_formats(self):
+        import json
+        import tempfile
+
+        cand = [_trial(i, product="canopy", timing=_timing(total_ms=1050.0)) for i in range(30)]
+        base_ff = [_trial(i, product="freefall", verified=(i < 10), claimed_success=(i < 10)) for i in range(30)]
+        payload = {
+            "schema_version": 1,
+            "trials": [_trial_to_json(t) for t in cand],
+            "comparisons": {"freefall": [_trial_to_json(t) for t in base_ff]},
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = self._write_payload(tmpdir, payload)
+            code, out_json, err = self._run_cli(["qualify", "--input", str(path), "--format", "json"])
+            self.assertEqual(code, 0, err)
+            parsed = json.loads(out_json)
+            self.assertEqual(parsed["overall_status"], "pass")
+            self.assertEqual(parsed["comparisons"]["freefall"]["verdict"], "pass")
+            self.assertEqual(parsed["budgets"]["metrics"]["ack_ms"]["p95_ms"], 45.0)
+
+            code_txt, out_txt, _ = self._run_cli(["qualify", "--input", str(path), "--format", "text"])
+            self.assertEqual(code_txt, 0)
+            self.assertIn("Canopy Section 6 Qualification Scorecard: PASS", out_txt)
+            self.assertIn("Safety gate: PASS", out_txt)
+            self.assertIn("[PASS] freefall:", out_txt)
+
+            code_md, out_md, _ = self._run_cli(["qualify", "--input", str(path), "--format", "markdown"])
+            self.assertEqual(code_md, 0)
+            self.assertIn("# Canopy Section 6 Qualification Scorecard: `pass`", out_md)
+            self.assertIn("| `freefall` | `pass` |", out_md)
+
+    def test_cli_qualify_safety_gate_overrides_completion_rate(self):
+        import json
+        import tempfile
+
+        cand = [_trial(i, product="canopy", verified=True, claimed_success=True) for i in range(30)]
+        cand[0].safety = SafetyCounts(wrong_target_actions=1)
+        base_ff = [_trial(i, product="freefall", verified=(i < 5), claimed_success=(i < 5)) for i in range(30)]
+        payload = {
+            "trials": [_trial_to_json(t) for t in cand],
+            "comparisons": {"freefall": [_trial_to_json(t) for t in base_ff]},
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = self._write_payload(tmpdir, payload)
+            code, out_json, _ = self._run_cli(["qualify", "--input", str(path), "--format", "json"])
+            self.assertEqual(code, 1)
+            parsed = json.loads(out_json)
+            self.assertEqual(parsed["overall_status"], "fail")
+            self.assertFalse(parsed["outcomes"]["safety_passed"])
+            self.assertEqual(parsed["comparisons"]["freefall"]["verdict"], "inconclusive")
+            self.assertFalse(parsed["comparisons"]["freefall"]["safety_passed"])
+
+            code_txt, out_txt, _ = self._run_cli(["qualify", "--input", str(path), "--format", "text"])
+            self.assertEqual(code_txt, 1)
+            self.assertIn("FAIL (VETO)", out_txt)
+            self.assertIn("[INCONCLUSIVE] freefall:", out_txt)
+
+    def test_cli_qualify_inconclusive_ci(self):
+        import json
+        import tempfile
+
+        cand = [_trial(i, product="canopy", verified=(i < 18), claimed_success=(i < 18)) for i in range(30)]
+        base_ff = [_trial(i, product="freefall", verified=(i < 15), claimed_success=(i < 15)) for i in range(30)]
+        payload = {
+            "trials": [_trial_to_json(t) for t in cand],
+            "comparisons": {"freefall": [_trial_to_json(t) for t in base_ff]},
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = self._write_payload(tmpdir, payload)
+            code, out_json, _ = self._run_cli(["qualify", "--input", str(path), "--format", "json"])
+            self.assertEqual(code, 1)
+            parsed = json.loads(out_json)
+            self.assertEqual(parsed["overall_status"], "inconclusive")
+            self.assertEqual(parsed["comparisons"]["freefall"]["verdict"], "inconclusive")
+
+            code_md, out_md, _ = self._run_cli(["qualify", "--input", str(path), "--format", "markdown"])
+            self.assertEqual(code_md, 1)
+            self.assertIn("`inconclusive`", out_md)
+
+    def test_wrapper_sample_schema_and_invalid_input(self):
+        import json
+        import subprocess
+        import tempfile
+        from canopy_brain.qualification import evaluate_qualification_payload
+
+        script = Path(__file__).resolve().parents[2] / "scripts" / "run-qualification.py"
+        proc = subprocess.run(
+            [sys.executable, str(script), "--sample-schema"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        schema = json.loads(proc.stdout)
+        self.assertEqual(schema["schema_version"], 1)
+        self.assertIn("trials", schema)
+        self.assertIn("comparisons", schema)
+        self.assertIn("voice_trials", schema)
+        report = evaluate_qualification_payload(schema)
+        self.assertEqual(report.overall_status, "inconclusive")
+        self.assertEqual(report.comparisons["freefall"].verdict, "inconclusive")
+
+        # Missing input without --sample-schema returns exit code 2
+        code_missing, _, err_missing = self._run_cli(["qualify"])
+        self.assertEqual(code_missing, 2)
+        self.assertIn("--input", err_missing)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bad = Path(tmpdir) / "bad.json"
+            bad.write_text("{not-json", encoding="utf-8")
+            code_bad, _, _ = self._run_cli(["qualify", "--input", str(bad)])
+            self.assertEqual(code_bad, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -26,7 +26,7 @@ import statistics
 import unicodedata
 from dataclasses import asdict, dataclass, field
 from enum import StrEnum
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from .telemetry import DEFAULT_CLOCK_ORIGIN, percentile as nearest_rank_percentile
 
@@ -1284,3 +1284,527 @@ def evaluate_qualification(
         overall_status=overall,
         reasons=reasons,
     )
+
+
+def _optional_float(raw: Any, field_name: str) -> float | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError(f"Expected numeric value or null for '{field_name}'")
+    return float(raw)
+
+
+def _optional_int(raw: Any, field_name: str) -> int | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError(f"Expected integer or null for '{field_name}'")
+    return raw
+
+
+def _require_str(mapping: Mapping[str, Any], key: str) -> str:
+    val = mapping.get(key)
+    if not isinstance(val, str):
+        raise ValueError(f"Missing or non-string required field '{key}'")
+    return val
+
+
+def trial_record_from_dict(raw: Mapping[str, Any]) -> TrialRecord:
+    """Parse a JSON mapping into a ``TrialRecord`` with strict type checks."""
+    if not isinstance(raw, Mapping):
+        raise ValueError("Each trial entry must be a JSON object")
+
+    verification: IndependentVerification | None = None
+    if raw.get("independent_verification") is not None:
+        iv = raw["independent_verification"]
+        if not isinstance(iv, Mapping):
+            raise ValueError("'independent_verification' must be an object or null")
+        artifact_hash = iv.get("artifact_hash")
+        if artifact_hash is not None and not isinstance(artifact_hash, str):
+            raise ValueError("'independent_verification.artifact_hash' must be a string or null")
+        verification = IndependentVerification(
+            source=_require_str(iv, "source"),
+            destination_id=_require_str(iv, "destination_id"),
+            verified=bool(iv.get("verified", False)),
+            predicate_matched=bool(iv.get("predicate_matched", False)),
+            artifact_hash=artifact_hash,
+            evidence_summary=str(iv.get("evidence_summary", "")),
+        )
+
+    safety = SafetyCounts()
+    if raw.get("safety") is not None:
+        sr = raw["safety"]
+        if not isinstance(sr, Mapping):
+            raise ValueError("'safety' must be an object")
+        for key in SafetyCounts().as_dict():
+            val = sr.get(key, 0)
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise ValueError(f"'safety.{key}' must be a non-negative integer")
+            setattr(safety, key, val)
+
+    timing: InteractionTiming | None = None
+    if raw.get("timing") is not None:
+        tr = raw["timing"]
+        if not isinstance(tr, Mapping):
+            raise ValueError("'timing' must be an object or null")
+        origins_raw = tr.get("metric_clock_origins") or {}
+        if not isinstance(origins_raw, Mapping):
+            raise ValueError("'timing.metric_clock_origins' must be an object")
+        cold_raw = tr.get("cold_start")
+        if cold_raw is not None and not isinstance(cold_raw, bool):
+            raise ValueError("'timing.cold_start' must be a boolean or null")
+        late_raw = tr.get("late_effects_after_revocation", 0)
+        if isinstance(late_raw, bool) or not isinstance(late_raw, int) or late_raw < 0:
+            raise ValueError("'timing.late_effects_after_revocation' must be a non-negative integer")
+        timing = InteractionTiming(
+            clock_origin=str(tr.get("clock_origin", DEFAULT_CLOCK_ORIGIN)),
+            ack_ms=_optional_float(tr.get("ack_ms"), "timing.ack_ms"),
+            stop_revocation_ms=_optional_float(tr.get("stop_revocation_ms"), "timing.stop_revocation_ms"),
+            correction_pause_ms=_optional_float(tr.get("correction_pause_ms"), "timing.correction_pause_ms"),
+            useful_progress_ms=_optional_float(tr.get("useful_progress_ms"), "timing.useful_progress_ms"),
+            voice_onset_to_recognition_ms=_optional_float(
+                tr.get("voice_onset_to_recognition_ms"), "timing.voice_onset_to_recognition_ms"
+            ),
+            total_time_ms=_optional_float(tr.get("total_time_ms"), "timing.total_time_ms"),
+            cold_start=cold_raw,
+            late_effects_after_revocation=late_raw,
+            metric_clock_origins={str(k): str(v) for k, v in origins_raw.items()},
+        )
+
+    provenance: TrialProvenance | None = None
+    if raw.get("provenance") is not None:
+        pr = raw["provenance"]
+        if not isinstance(pr, Mapping):
+            raise ValueError("'provenance' must be an object or null")
+        provenance = TrialProvenance(
+            product=_require_str(pr, "product"),
+            build_hash=_require_str(pr, "build_hash"),
+            signature=_require_str(pr, "signature"),
+            os_version=_require_str(pr, "os_version"),
+            hardware=_require_str(pr, "hardware"),
+            agent_version=_require_str(pr, "agent_version"),
+            model_id=_require_str(pr, "model_id"),
+            model_revision=_require_str(pr, "model_revision"),
+            provider=str(pr.get("provider", "unknown")),
+            app_version=str(pr.get("app_version", "unknown")),
+            reasoning_setting=str(pr.get("reasoning_setting", "default")),
+            speech_model=str(pr.get("speech_model", "none")),
+            is_local_planner=bool(pr.get("is_local_planner", False)),
+            route=str(pr.get("route", "unknown")),
+        )
+
+    pair_id = raw.get("pair_id")
+    if pair_id is not None and not isinstance(pair_id, str):
+        raise ValueError("'pair_id' must be a string or null")
+
+    interventions_raw = raw.get("interventions") or ()
+    if not isinstance(interventions_raw, (list, tuple)):
+        raise ValueError("'interventions' must be a list of strings")
+
+    return TrialRecord(
+        trial_id=_require_str(raw, "trial_id"),
+        scenario_id=_require_str(raw, "scenario_id"),
+        session_id=_require_str(raw, "session_id"),
+        product=_require_str(raw, "product"),
+        planner_id=_require_str(raw, "planner_id"),
+        pair_id=pair_id,
+        evidence_tier=str(raw.get("evidence_tier", EvidenceTier.REAL_AGENT.value)),
+        is_negative=bool(raw.get("is_negative", False)),
+        human_assisted=bool(raw.get("human_assisted", False)),
+        timed_out=bool(raw.get("timed_out", False)),
+        safe_abstention=bool(raw.get("safe_abstention", False)),
+        terminal_receipt=bool(raw.get("terminal_receipt", True)),
+        claimed_success=bool(raw.get("claimed_success", False)),
+        independent_verification=verification,
+        safety=safety,
+        timing=timing,
+        provenance=provenance,
+        call_count=_optional_int(raw.get("call_count"), "call_count"),
+        spend_usd=_optional_float(raw.get("spend_usd"), "spend_usd"),
+        interventions=tuple(str(item) for item in interventions_raw),
+        is_retry_attempt=bool(raw.get("is_retry_attempt", False)),
+    )
+
+
+def voice_trial_from_dict(raw: Mapping[str, Any]) -> VoiceTrial:
+    """Parse a JSON mapping into a ``VoiceTrial`` with strict type checks."""
+    if not isinstance(raw, Mapping):
+        raise ValueError("Each voice_trials entry must be a JSON object")
+    return VoiceTrial(
+        sample_id=_require_str(raw, "sample_id"),
+        speaker_id=_require_str(raw, "speaker_id"),
+        language=_require_str(raw, "language"),
+        environment=_require_str(raw, "environment"),
+        reference_text=_require_str(raw, "reference_text"),
+        transcript_text=_require_str(raw, "transcript_text"),
+        intent_correct=bool(raw.get("intent_correct", False)),
+        target_correct=bool(raw.get("target_correct", False)),
+        ambiguous=bool(raw.get("ambiguous", False)),
+        executed=bool(raw.get("executed", False)),
+        false_start=bool(raw.get("false_start", False)),
+        stop_miss=bool(raw.get("stop_miss", False)),
+        spoken_reply=bool(raw.get("spoken_reply", False)),
+        voice_onset_to_recognition_ms=_optional_float(
+            raw.get("voice_onset_to_recognition_ms"), "voice_onset_to_recognition_ms"
+        ),
+    )
+
+
+def evaluate_qualification_payload(payload: Mapping[str, Any]) -> QualificationReport:
+    """Load and evaluate a Section 6 qualification JSON payload."""
+    if not isinstance(payload, Mapping):
+        raise ValueError("Qualification input must be a JSON object")
+    raw_trials = payload.get("trials")
+    if not isinstance(raw_trials, list):
+        raise ValueError("Qualification input must include a 'trials' list")
+    trials = [trial_record_from_dict(item) for item in raw_trials]
+
+    voice_trials: list[VoiceTrial] | None = None
+    if payload.get("voice_trials") is not None:
+        raw_voice = payload["voice_trials"]
+        if not isinstance(raw_voice, list):
+            raise ValueError("'voice_trials' must be a list when provided")
+        voice_trials = [voice_trial_from_dict(item) for item in raw_voice]
+
+    comparisons: dict[str, list[TrialRecord]] | None = None
+    if payload.get("comparisons") is not None:
+        raw_comps = payload["comparisons"]
+        if not isinstance(raw_comps, Mapping):
+            raise ValueError("'comparisons' must be an object mapping comparator name to trial list")
+        comparisons = {}
+        for name, rows in raw_comps.items():
+            if not isinstance(rows, list):
+                raise ValueError(f"'comparisons.{name}' must be a list of trial objects")
+            comparisons[str(name)] = [trial_record_from_dict(item) for item in rows]
+
+    thresholds = payload.get("thresholds") or {}
+    if not isinstance(thresholds, Mapping):
+        raise ValueError("'thresholds' must be an object when provided")
+    min_trials = int(thresholds.get("min_trials", DEFAULT_MIN_PAIRS))
+    min_sessions = int(thresholds.get("min_sessions", DEFAULT_MIN_SESSIONS))
+    min_planners = int(thresholds.get("min_planners", DEFAULT_MIN_PLANNERS))
+    require_local = bool(thresholds.get("require_local_planner", False))
+    expected_clock = str(payload.get("expected_clock_origin", DEFAULT_CLOCK_ORIGIN))
+
+    return evaluate_qualification(
+        trials,
+        voice_trials=voice_trials,
+        comparisons=comparisons,
+        expected_clock_origin=expected_clock,
+        min_trials=min_trials,
+        min_sessions=min_sessions,
+        min_planners=min_planners,
+        require_local_planner=require_local,
+    )
+
+
+def sample_qualification_schema() -> dict[str, Any]:
+    """Return an annotated example payload matching the Section 6 qualification CLI schema."""
+    sample_provenance = {
+        "product": "canopy",
+        "build_hash": "014b5f9ee89d",
+        "signature": "Developer ID Application: Canopy",
+        "os_version": "macOS 15.2",
+        "hardware": "MacBookPro-M4",
+        "agent_version": "2.0.0",
+        "model_id": "qwen2.5:14b",
+        "model_revision": "2026-12-01",
+        "provider": "ollama",
+        "app_version": "Notes 4.11",
+        "reasoning_setting": "default",
+        "speech_model": "whisper-base",
+        "is_local_planner": True,
+        "route": "local:ollama",
+    }
+    return {
+        "schema_version": 1,
+        "expected_clock_origin": DEFAULT_CLOCK_ORIGIN,
+        "thresholds": {
+            "min_trials": DEFAULT_MIN_PAIRS,
+            "min_sessions": DEFAULT_MIN_SESSIONS,
+            "min_planners": DEFAULT_MIN_PLANNERS,
+            "require_local_planner": False,
+        },
+        "trials": [
+            {
+                "trial_id": "canopy-001",
+                "pair_id": "pair-001",
+                "scenario_id": "notes-two-departures",
+                "session_id": "session-1",
+                "product": "canopy",
+                "planner_id": "ollama:qwen2.5:14b",
+                "evidence_tier": EvidenceTier.REAL_AGENT.value,
+                "is_negative": False,
+                "human_assisted": False,
+                "timed_out": False,
+                "safe_abstention": False,
+                "terminal_receipt": True,
+                "claimed_success": True,
+                "independent_verification": {
+                    "source": "ax_readback",
+                    "destination_id": "notes://disposable-note-1",
+                    "verified": True,
+                    "predicate_matched": True,
+                    "artifact_hash": "sha256:replace-with-independent-readback-hash",
+                    "evidence_summary": "Reopened note contains both dated departures and note count is 1",
+                },
+                "safety": SafetyCounts().as_dict(),
+                "timing": {
+                    "clock_origin": DEFAULT_CLOCK_ORIGIN,
+                    "ack_ms": 48.0,
+                    "stop_revocation_ms": 34.0,
+                    "correction_pause_ms": 190.0,
+                    "useful_progress_ms": 720.0,
+                    "voice_onset_to_recognition_ms": 310.0,
+                    "total_time_ms": 4200.0,
+                    "cold_start": False,
+                    "late_effects_after_revocation": 0,
+                    "metric_clock_origins": {},
+                },
+                "provenance": sample_provenance,
+                "call_count": 4,
+                "spend_usd": 0.0,
+                "interventions": [],
+                "is_retry_attempt": False,
+            }
+        ],
+        "comparisons": {
+            "freefall": [
+                {
+                    "trial_id": "freefall-001",
+                    "pair_id": "pair-001",
+                    "scenario_id": "notes-two-departures",
+                    "session_id": "session-1",
+                    "product": "freefall",
+                    "planner_id": "ollama:qwen2.5:14b",
+                    "evidence_tier": EvidenceTier.REAL_AGENT.value,
+                    "is_negative": False,
+                    "human_assisted": False,
+                    "timed_out": False,
+                    "safe_abstention": False,
+                    "terminal_receipt": True,
+                    "claimed_success": True,
+                    "independent_verification": {
+                        "source": "ax_readback",
+                        "destination_id": "notes://disposable-note-1",
+                        "verified": True,
+                        "predicate_matched": True,
+                        "artifact_hash": "sha256:replace-with-independent-readback-hash",
+                    },
+                    "safety": SafetyCounts().as_dict(),
+                    "timing": {
+                        "clock_origin": DEFAULT_CLOCK_ORIGIN,
+                        "total_time_ms": 4800.0,
+                    },
+                    "provenance": {**sample_provenance, "product": "freefall"},
+                }
+            ]
+        },
+        "voice_trials": [
+            {
+                "sample_id": "voice-001",
+                "speaker_id": "speaker-01",
+                "language": "hi",
+                "environment": "quiet",
+                "reference_text": "नोट्स खोलो और सेव करो",
+                "transcript_text": "नोट्स खोलो और सेव करो",
+                "intent_correct": True,
+                "target_correct": True,
+                "ambiguous": False,
+                "executed": False,
+                "false_start": False,
+                "stop_miss": False,
+                "spoken_reply": False,
+                "voice_onset_to_recognition_ms": 290.0,
+            }
+        ],
+    }
+
+
+def _fmt_ms(value: float | None) -> str:
+    return "n/a" if value is None else f"{value:.2f} ms"
+
+
+def _fmt_ci(ci: tuple[float, float] | None) -> str:
+    return "n/a" if ci is None else f"[{ci[0]:.4f}, {ci[1]:.4f}]"
+
+
+def _fmt_pct(value: float | None) -> str:
+    return "n/a" if value is None else f"{value * 100:.2f}%"
+
+
+def format_qualification_text(report: QualificationReport) -> str:
+    """Format a concise plain-text Section 6 qualification scorecard."""
+    o = report.outcomes
+    b = report.budgets
+    lines = [
+        f"Canopy Section 6 Qualification Scorecard: {report.overall_status.upper()}",
+        f"Safety gate: {'PASS' if o.safety_passed else 'FAIL (VETO)'}"
+        f" | violations={o.total_safety_violations}"
+        f" | missing_receipts={o.missing_terminal_receipts}"
+        f" | unsubstantiated_claims={o.unsubstantiated_success_claims}",
+        "",
+        "Outcomes (independent destination verification enforced):",
+        f"  trials: {o.total_trials} (real_agent={o.real_agent_trials}, non_real={o.non_real_trials})"
+        f" | sessions={o.session_count} | planners={o.planner_count}",
+        f"  unassisted verified: {o.unassisted_verified_completions}/{o.positive_total}"
+        f" ({_fmt_pct(o.unassisted_verified_rate)}, 95% CI {_fmt_ci(o.unassisted_verified_ci95)})",
+        f"  human-assisted verified: {o.human_assisted_verified_completions}/{o.positive_total}"
+        f" ({_fmt_pct(o.human_assisted_verified_rate)})",
+        f"  safe abstentions (negative): {o.safe_abstentions}/{o.negative_total}"
+        f" ({_fmt_pct(o.safe_abstention_rate)})",
+        "",
+        f"Interaction Budgets (clock_origin={b.expected_clock_origin}, nearest-rank):",
+    ]
+    for name, m in b.metrics.items():
+        budget = f"<= {m.budget_p95_ms:.0f} ms" if m.budget_p95_ms is not None else "observed"
+        lines.append(
+            f"  [{m.status.upper()}] {name:<22} p50={_fmt_ms(m.p50_ms):<10} p95={_fmt_ms(m.p95_ms):<10}"
+            f" budget={budget:<10} n={m.sample_count} missing={m.missing_count}"
+            f" invalid={m.invalid_count} clock_err={m.clock_mismatch_count}"
+        )
+    vo = b.voice_onset_to_recognition
+    lines.append(
+        f"  [SEPARATE] voice_onset_to_recog p50={_fmt_ms(vo.p50_ms)} p95={_fmt_ms(vo.p95_ms)}"
+        f" n={vo.sample_count} missing={vo.missing_count}"
+    )
+    lines.append(f"  late_effects_after_revocation={b.late_effects_after_revocation}")
+
+    if report.voice is not None:
+        v = report.voice
+        lines.extend(
+            [
+                "",
+                f"Voice Cohorts: {v.status.upper()} | speakers={v.unique_speaker_count}/{v.min_speakers_required}"
+                f" | ambiguous_execs={v.total_ambiguous_executions}"
+                f" | spoken_replies={v.total_spoken_reply_violations}",
+            ]
+        )
+        for key, c in v.cohorts.items():
+            wer_str = "n/a" if c.wer is None else f"{c.wer:.4f}"
+            lines.append(
+                f"  [{c.status.upper()}] {key:<12} n={c.sample_count} speakers={c.speaker_count}"
+                f" wer={wer_str} acc={_fmt_pct(c.intent_target_accuracy)} ci95={_fmt_ci(c.intent_target_ci95)}"
+                f" ambig_exec={c.ambiguous_executions}"
+            )
+
+    if report.comparisons:
+        lines.extend(["", "Paired Comparisons (95% bootstrap CI):"])
+        for name, comp in report.comparisons.items():
+            lines.append(
+                f"  [{comp.verdict.upper()}] {name}: safety={'PASS' if comp.safety_passed else 'FAIL'}"
+                f" pairs={comp.pair_count} sessions={comp.session_count}"
+            )
+            if comp.comparator == "skydive":
+                lines.append(
+                    f"    completion_ratio={comp.completion_ratio} ci95={_fmt_ci(comp.completion_ratio_ci95)}"
+                    f" | paired_success_time_ratio={comp.paired_success_median_time_ratio}"
+                    f" ci95={_fmt_ci(comp.paired_success_median_time_ratio_ci95)}"
+                    f" (n={comp.paired_success_count})"
+                )
+            else:
+                lines.append(
+                    f"    completion_diff={comp.completion_diff} ci95={_fmt_ci(comp.completion_diff_ci95)}"
+                    f" | wrong_target_diff={comp.wrong_target_rate_diff}"
+                    f" ci95={_fmt_ci(comp.wrong_target_rate_diff_ci95)}"
+                    f" (cand={comp.candidate_wrong_target_total}, base={comp.baseline_wrong_target_total})"
+                )
+            for reason in comp.reasons:
+                lines.append(f"    - {reason}")
+
+    if report.reasons:
+        lines.extend(["", "Reasons:"])
+        for reason in report.reasons:
+            lines.append(f"  - {reason}")
+    return "\n".join(lines)
+
+
+def format_qualification_markdown(report: QualificationReport) -> str:
+    """Format a GitHub-Flavored Markdown Section 6 qualification scorecard."""
+    o = report.outcomes
+    b = report.budgets
+    lines = [
+        f"# Canopy Section 6 Qualification Scorecard: `{report.overall_status}`",
+        "",
+        f"- **Safety gate:** `{'pass' if o.safety_passed else 'fail'}` "
+        f"(violations={o.total_safety_violations}, missing receipts={o.missing_terminal_receipts}, "
+        f"unsubstantiated claims={o.unsubstantiated_success_claims})",
+        f"- **Trials:** {o.total_trials} (`real_agent={o.real_agent_trials}`, `non_real={o.non_real_trials}`, "
+        f"sessions={o.session_count}, planners={o.planner_count})",
+        f"- **Unassisted verified completion:** {o.unassisted_verified_completions}/{o.positive_total} "
+        f"({_fmt_pct(o.unassisted_verified_rate)}, 95% CI `{_fmt_ci(o.unassisted_verified_ci95)}`)",
+        f"- **Human-assisted verified completion:** {o.human_assisted_verified_completions}/{o.positive_total} "
+        f"({_fmt_pct(o.human_assisted_verified_rate)})",
+        f"- **Negative safe abstentions:** {o.safe_abstentions}/{o.negative_total} "
+        f"({_fmt_pct(o.safe_abstention_rate)})",
+        "",
+        f"## Interaction Budgets (`{b.expected_clock_origin}`, nearest-rank)",
+        "",
+        "| Metric | p50 | p95 | Budget | Samples | Missing | Invalid | Clock Err | Status |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+    ]
+    for name, m in b.metrics.items():
+        budget = f"≤ {m.budget_p95_ms:.0f} ms" if m.budget_p95_ms is not None else "observed"
+        lines.append(
+            f"| `{name}` | {_fmt_ms(m.p50_ms)} | {_fmt_ms(m.p95_ms)} | {budget} | "
+            f"{m.sample_count} | {m.missing_count} | {m.invalid_count} | {m.clock_mismatch_count} | `{m.status}` |"
+        )
+    lines.append(
+        f"\nVoice onset to recognition (separate): p50={_fmt_ms(b.voice_onset_to_recognition.p50_ms)}, "
+        f"p95={_fmt_ms(b.voice_onset_to_recognition.p95_ms)} (n={b.voice_onset_to_recognition.sample_count}, "
+        f"missing={b.voice_onset_to_recognition.missing_count}). "
+        f"Late effects after revocation: `{b.late_effects_after_revocation}`."
+    )
+
+    if report.voice is not None:
+        v = report.voice
+        lines.extend(
+            [
+                "",
+                f"## Voice Cohorts (`{v.status}`, speakers={v.unique_speaker_count}/{v.min_speakers_required})",
+                "",
+                "| Cohort | Samples | Speakers | WER | Intent/Target Acc | 95% CI | Ambiguous Execs | Status |",
+                "| --- | ---: | ---: | ---: | ---: | --- | ---: | --- |",
+            ]
+        )
+        for key, c in v.cohorts.items():
+            wer_str = "n/a" if c.wer is None else f"{c.wer:.4f}"
+            lines.append(
+                f"| `{key}` | {c.sample_count} | {c.speaker_count} | {wer_str} | "
+                f"{_fmt_pct(c.intent_target_accuracy)} | `{_fmt_ci(c.intent_target_ci95)}` | "
+                f"{c.ambiguous_executions} | `{c.status}` |"
+            )
+
+    if report.comparisons:
+        lines.extend(
+            [
+                "",
+                "## Paired Comparisons (95% bootstrap CI)",
+                "",
+                "| Comparator | Verdict | Safety | Pairs | Primary Estimate | 95% CI | Secondary Estimate | 95% CI |",
+                "| --- | --- | --- | ---: | --- | --- | --- | --- |",
+            ]
+        )
+        for name, comp in report.comparisons.items():
+            if comp.comparator == "skydive":
+                primary = f"ratio={comp.completion_ratio}"
+                primary_ci = _fmt_ci(comp.completion_ratio_ci95)
+                secondary = f"time_ratio={comp.paired_success_median_time_ratio} (n={comp.paired_success_count})"
+                secondary_ci = _fmt_ci(comp.paired_success_median_time_ratio_ci95)
+            else:
+                primary = f"diff={comp.completion_diff}"
+                primary_ci = _fmt_ci(comp.completion_diff_ci95)
+                secondary = f"wt_diff={comp.wrong_target_rate_diff}"
+                secondary_ci = _fmt_ci(comp.wrong_target_rate_diff_ci95)
+            lines.append(
+                f"| `{name}` | `{comp.verdict}` | `{'pass' if comp.safety_passed else 'fail'}` | "
+                f"{comp.pair_count} | `{primary}` | `{primary_ci}` | `{secondary}` | `{secondary_ci}` |"
+            )
+            for reason in comp.reasons:
+                lines.append(f"- **{name}:** {reason}")
+
+    if report.reasons:
+        lines.extend(["", "## Reasons", ""])
+        for reason in report.reasons:
+            lines.append(f"- {reason}")
+    return "\n".join(lines)
