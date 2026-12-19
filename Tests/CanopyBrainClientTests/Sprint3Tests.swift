@@ -41,10 +41,12 @@ struct Sprint3ClientTests {
             screenRecording: granted == .screenRecording,
             accessibility: granted == .accessibility,
             microphone: granted == .microphone,
-            inputMonitoring: granted == .inputMonitoring
+            inputMonitoring: granted == .inputMonitoring,
+            camera: granted == .camera
         )
         let required: [CanopyPermission] = [.screenRecording, .accessibility]
         #expect(CanopyPermission.allCases.filter(snapshot.isGranted) == [granted])
+        #expect(snapshot.mediaAuthorization.cameraAuthorized == (granted == .camera))
         #expect(!snapshot.coreReady)
         #expect(snapshot.missingRequired == required.filter { $0 != granted })
     }
