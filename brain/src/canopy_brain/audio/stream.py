@@ -115,6 +115,8 @@ class VoiceInput:
         self._preroll: deque[bytes] = deque(maxlen=8)
         self._utterance = bytearray()
         self._discard = False
+        self._quiet_frames = 0
+        self._pending_epoch: int | None = None
         self._last_seq: int | None = None
         self._enabled = False
         self._language = "auto"
@@ -144,12 +146,14 @@ class VoiceInput:
         self._preroll.clear()
         self._utterance.clear()
         self._discard = False
+        self._quiet_frames = 0
         self._vad.reset()
 
     def cancel(self) -> set[asyncio.Task[None]]:
         """Invalidate callbacks and signal every job before joining any of them."""
         self._enabled = False
         self._epoch += 1
+        self._pending_epoch = None
         self._reset_buffers()
         self._last_seq = None
         jobs = self._jobs.difference({asyncio.current_task()})
@@ -167,20 +171,40 @@ class VoiceInput:
         job.add_done_callback(self._jobs.discard)
         return job
 
+    def _drop_damaged_audio(self) -> None:
+        # A lost packet may contain a correction. Invalidate even a recognizer
+        # that ignores cancellation, but never cancel an admitted command here.
+        pending = self._pending_epoch == self._epoch
+        warn = pending or bool(self._utterance)
+        if pending:
+            self._epoch += 1
+            self._pending_epoch = None
+            if self._recognition is not None:
+                self._recognition.cancel()
+        self._reset_buffers()
+        self._discard = True
+        if warn:
+            self._schedule(self._report_gap(self._epoch))
+
+    async def _report_gap(self, epoch: int) -> None:
+        if (self._enabled and self._epoch == epoch
+                and self.live.state not in {LiveState.STOPPED, LiveState.IDLE}):
+            await self.on_error("Audio was interrupted. Check the app before you repeat the full request.")
+
     def feed(self, seq: int, pcm_bytes: bytes) -> None:
         if not self._enabled or self.live.state in {LiveState.IDLE, LiveState.STOPPED}:
             return
+        gap = False
         if self._last_seq is not None:
             distance = (seq - self._last_seq) & 0xFFFFFFFF
             if not 0 < distance < 0x80000000:
                 return  # replay or out-of-order frame
-            if distance != 1:
-                self._reset_buffers()
-                self._discard = True  # don't dispatch a fragment after a gap
+            gap = distance != 1
         self._last_seq = seq
-        if not pcm_bytes or len(pcm_bytes) % 2 or len(pcm_bytes) > _RATE * 2:
-            self._reset_buffers()
-            self._discard = True
+        malformed = not pcm_bytes or len(pcm_bytes) % 2 != 0 or len(pcm_bytes) > _RATE * 2
+        if gap or malformed:
+            self._drop_damaged_audio()
+        if malformed:
             return
         self._partial.extend(pcm_bytes)
         end = len(self._partial) // _WINDOW_BYTES * _WINDOW_BYTES
@@ -191,11 +215,18 @@ class VoiceInput:
     def _window(self, frame: bytes) -> None:
         result = self._vad.process_frame(frame)
         if self._discard:
-            if result.speech_ended or (not result.is_speech and result.rms < self._vad.config.min_rms):
+            # One quiet frame can be a mid-word dip. Wait for the usual VAD
+            # endpoint, or equivalent silence if the onset itself was lost.
+            quiet = not result.is_speech and result.rms < self._vad.config.min_rms
+            self._quiet_frames = self._quiet_frames + 1 if quiet else 0
+            if result.speech_ended or self._quiet_frames >= self._vad.config.hangover_frames:
                 self._discard = False
+                self._quiet_frames = 0
+                self._vad.reset()
             return
         if result.speech_started:
             self._epoch += 1
+            self._pending_epoch = None
             if self._recognition is not None:
                 self._recognition.cancel()
             self.live.on_user_barge_in()
@@ -213,6 +244,7 @@ class VoiceInput:
         elif result.speech_ended:
             clip = bytes(self._utterance)
             self._utterance.clear()
+            self._pending_epoch = self._epoch
             self._recognition = self._schedule(self._recognize(clip, self._epoch))
         else:
             self._preroll.append(frame)
@@ -240,6 +272,9 @@ class VoiceInput:
             if self._enabled and self._epoch == epoch:
                 await self.on_error("Speech recognition failed. Check the transcription configuration.")
             return
+        finally:
+            if self._pending_epoch == epoch:
+                self._pending_epoch = None
         if result.partial or not self._enabled or self._epoch != epoch:
             return
         if self.live.state in {LiveState.STOPPED, LiveState.IDLE}:
