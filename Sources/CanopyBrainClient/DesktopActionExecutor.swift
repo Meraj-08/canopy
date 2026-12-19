@@ -340,13 +340,19 @@ public final class DesktopActionExecutor {
         return fresh
     }
 
-    public func execute(_ action: DesktopAction, sessionID: String, mode: BrainExecutionMode) async -> DesktopResult {
+    public func execute(_ action: DesktopAction, sessionID: String, mode: BrainExecutionMode,
+                        grant: ExecutionBroker.Grant? = nil) async -> DesktopResult {
         guard let authority, authority.mode == mode, authority.isActive else {
             clearReview()
             return .failure("Execution revoked")
         }
+        guard let grant, let broker = ExecutionBroker.shared else { return .failure("Execution disabled") }
+        do {
+            try broker.consume(grant, command: action.id, body: action.signedContent(signature: sessionID))
+        } catch { return .failure("Missing or spent native grant") }
         let result = await dispatch(action, sessionID: sessionID, mode: mode, authority: authority)
         if result.verified { authority.verified() }
+        broker.returned(grant, verified: result.verified)
         return result
     }
 

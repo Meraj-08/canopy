@@ -104,6 +104,8 @@ public actor BrainProcessManager {
         proc.currentDirectoryURL = URL(fileURLWithPath: plan.workingDirectory)
 
         var env = ProcessInfo.processInfo.environment
+        env["CANOPY_MCP_TOKEN"] = nil
+        env["CANOPY_MCP_PAIRS"] = nil
         let brainSrc = URL(fileURLWithPath: plan.workingDirectory).appendingPathComponent("brain/src").path
         env["PYTHONPATH"] = brainSrc
         env["CANOPY_OWNER_TOKEN"] = token

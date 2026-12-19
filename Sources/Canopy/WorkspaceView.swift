@@ -197,6 +197,10 @@ extension Workspace {
 
     func runSteps() {
         guard !running, let steps = plan else { return }
+        let grant: ExecutionBroker.Grant
+        do { grant = try ExecutionBroker.local(instructions) }
+        catch ExecutionBroker.Failure.busy { desktopStatus = "Busy"; return }
+        catch { desktopStatus = "Read-only • writer unavailable"; return }
         running = true
         desktopStatus = ""
         localExcerpt = nil
@@ -205,7 +209,7 @@ extension Workspace {
             defer { task = nil; running = false; mascotInspecting = false }
             var goals = [AutonomousGoal]()
             for step in steps {
-                goals.append(AutonomousGoal(step, workspace: self, prior: goals.last))
+                goals.append(AutonomousGoal(step, grant: grant, workspace: self, prior: goals.last))
             }
             let run = await ExecutionEngine().execute(goals) { [self] event in
                 progress = event.detail
@@ -224,6 +228,7 @@ extension Workspace {
                 default: break
                 }
             }
+            ExecutionBroker.shared?.finish(grant, stopped: Task.isCancelled, uncertain: run.phase == .uncertain)
             let receipt = RunReceipt(run)
             record(receipt)
             outcome = run.complete ? "Complete" : (Task.isCancelled ? "Stopped" : "Incomplete")

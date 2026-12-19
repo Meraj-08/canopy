@@ -59,12 +59,100 @@ final class LiveSessionController: ObservableObject {
     init() {
         let savedCap = UserDefaults.standard.double(forKey: "canopy.maxSpendUSD")
         if savedCap > 0 { self.maxUSD = savedCap }
+        if let owner = ExecutionBroker.shared,
+           let config = ProcessInfo.processInfo.environment["CANOPY_MCP_PAIRS"] {
+            let port = LocalGoalPort(owner: owner, pairs: Set(config.split(separator: ",").map(String.init)),
+                available: { [weak self] in
+                    guard let self else { return false }
+                    return !self.isRunning && !self.liveEnabled
+                }, submit: { [weak self] grant, text in
+                    guard let self else {
+                        owner.finish(grant, stopped: true)
+                        return
+                    }
+                    self.confirmExternal(grant, text: text)
+                }, cancel: { [weak self] id in
+                    guard let self, self.grant?.id == id else { return }
+                    if self.external { self.emergencyStop(reason: "Client cancelled") }
+                    else { self.declineExternal() }
+                })
+            do { try port.listen() }
+            catch { statusLine = "Paired clients unavailable" }
+        }
+    }
+
+    private func confirmExternal(_ pending: ExecutionBroker.Grant, text: String) {
+        grant = pending
+        isRunning = true
+        statusLine = "Review paired client request"
+        reviewPanel.presentGoal(text, mode: activeMode) { [weak self] approved in
+            guard let self, self.grant == pending else { return }
+            guard approved else { self.declineExternal(); return }
+            self.detachSession()
+            self.external = true
+            self.start(text, mode: self.activeMode)
+        }
+    }
+
+    private func declineExternal() {
+        reviewPanel.dismiss()
+        release(stopped: true)
+        isRunning = false
+        statusLine = "Paired client request stopped"
+    }
+
+    private var grant: ExecutionBroker.Grant?
+    private var external = false
+
+    // Do not share conversation state, reviews or undo history between clients.
+    private func detachSession() {
+        authority?.revoke()
+        authority = nil
+        takeoverDetector?.disarm()
+        takeoverDetector?.stopLiveMonitor()
+        takeoverDetector = nil
+        connectionAttempt?.cancel()
+        connectionAttempt = nil
+        generation += 1
+        observationGeneration += 1
+        eventLoopTask?.cancel()
+        eventLoopTask = nil
+        let old = connection
+        connection = nil
+        connectedMode = nil
+        executor = nil
+        observedBundle = nil
+        inputDriver.removeEscapeMonitors()
+        connectionState = .disconnected
+        Task { await old?.stopAndDisconnect() }
+    }
+
+    private func reserve(_ body: String, mode: BrainExecutionMode) -> Bool {
+        guard !isRunning, grant == nil else { statusLine = "Busy"; return false }
+        if mode == .drive || mode == .background {
+            do { grant = try ExecutionBroker.local(body) }
+            catch ExecutionBroker.Failure.busy { statusLine = "Busy"; return false }
+            catch { statusLine = "Read-only • writer unavailable"; return false }
+        }
+        return true
+    }
+
+    private func release(stopped: Bool) {
+        if let grant { ExecutionBroker.shared?.finish(grant, stopped: stopped) }
+        grant = nil
+        if external { external = false; detachSession() }
     }
 
     func sendCommand(_ text: String, mode: BrainExecutionMode) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !isRunning else { return }
+        guard !trimmed.isEmpty else { return }
+        guard !isRunning else { statusLine = "Busy"; return }
         selectMode(mode)
+        guard reserve(trimmed, mode: mode) else { return }
+        start(trimmed, mode: mode)
+    }
+
+    private func start(_ trimmed: String, mode: BrainExecutionMode) {
         isRunning = true
         statusLine = "Connecting to Canopy Brain…"
 
@@ -91,6 +179,7 @@ final class LiveSessionController: ObservableObject {
                 companion.transition(to: .stopped, text: statusLine)
                 overlayController.update(annotations: annotationStore.items, companion: companion)
                 isRunning = taskStarted
+                if !taskStarted { release(stopped: true) }
             }
         }
     }
@@ -186,7 +275,8 @@ final class LiveSessionController: ObservableObject {
     }
 
     func requestUndo() {
-        guard !isRunning, let conn = connection, let turn = authority?.activeRevision else { return }
+        guard !isRunning, let conn = connection, let turn = authority?.activeRevision,
+              reserve("undo", mode: activeMode) else { return }
         isRunning = true
         statusLine = "Undo requested"
         Task { @MainActor in
@@ -206,6 +296,7 @@ final class LiveSessionController: ObservableObject {
         takeoverDetector?.disarm()
         takeoverDetector?.stopLiveMonitor()
         takeoverDetector = nil
+        release(stopped: true)
         generation += 1
         micEnabled = false
         screenCaptureEnabled = false
@@ -629,7 +720,7 @@ final class LiveSessionController: ObservableObject {
         case .voiceObservation(let requestID):
             guard let conn = connection, micEnabled, isLiveStreaming, !taskStarted else { return }
             do {
-                guard !isRunning else {
+                guard reserve(requestID, mode: activeMode) else {
                     try await conn.replyToVoiceQuery(requestID, observation: nil)
                     return
                 }
@@ -653,7 +744,7 @@ final class LiveSessionController: ObservableObject {
             await executeServerAction(action)
 
         case .taskStarted(let mode, let target):
-            guard !taskStarted, mode == activeMode, mode != .background || (target != nil && target == observedBundle) else {
+            guard isRunning, !taskStarted, mode == activeMode, mode != .background || (target != nil && target == observedBundle) else {
                 emergencyStop(reason: "Execution mode or background target changed")
                 return
             }
@@ -677,6 +768,7 @@ final class LiveSessionController: ObservableObject {
                     return
                 }
             }
+            release(stopped: status == "stopped")
             // A completed Guide preview is the marker's display interval.
             // Keep the original expiry and revision. Late draws still require taskStarted.
             let guided = activeMode == .guide && status == "preview" && !annotationStore.items.isEmpty
@@ -732,6 +824,7 @@ final class LiveSessionController: ObservableObject {
             statusLine = "Error: \(msg)"
             // A rejected second command or bad packet does not finish the worker.
             isRunning = taskStarted
+            if !taskStarted { release(stopped: true) }
 
         case .disconnected:
             emergencyStop(reason: "Disconnected from Canopy Brain")
@@ -788,7 +881,7 @@ final class LiveSessionController: ObservableObject {
             emergencyStop(reason: "Drive consent withdrawn")
             return
         }
-        let result = await executor.execute(action, sessionID: sid, mode: activeMode)
+        let result = await executor.execute(action, sessionID: sid, mode: activeMode, grant: grant)
         guard connection === conn, authority?.isActive == true, !Task.isCancelled else { return }
         do {
             try await observeTarget(on: conn, refresh: !(action.kind == "open" && result.verified),

@@ -1,3 +1,4 @@
+import CanopyBrainClient
 import AppKit
 import CanopyBrowser
 import CanopyDesktop
@@ -18,7 +19,11 @@ final class AutonomousGoal: Goal {
     private var excerpt: String?
     private let web = WebTask()
 
-    init(_ step: Intent, workspace: Workspace, prior: AutonomousGoal? = nil) {
+    private let grant: ExecutionBroker.Grant
+    private let occurrence = UUID().uuidString
+
+    init(_ step: Intent, grant: ExecutionBroker.Grant, workspace: Workspace, prior: AutonomousGoal? = nil) {
+        self.grant = grant
         self.prior = prior
         self.step = step
         self.workspace = workspace
@@ -145,6 +150,16 @@ final class AutonomousGoal: Goal {
     }
 
     func dispatch(_ id: String) async throws {
+        try Task.checkCancellation()
+        guard let broker = ExecutionBroker.shared else { throw ControlError.blocked }
+        try broker.consume(grant, command: occurrence + id, body: Data((occurrence + id + ":" + step.summary).utf8))
+        var completed = false
+        defer { broker.returned(grant, verified: completed) }
+        try await perform(id)
+        completed = true
+    }
+
+    private func perform(_ id: String) async throws {
         switch step {
         case .inspect, .read: throw ControlError.blocked
         case .pdf, .savePDF:

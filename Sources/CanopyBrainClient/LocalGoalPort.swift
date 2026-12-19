@@ -1,0 +1,113 @@
+import CryptoKit
+import Darwin
+import Foundation
+
+/// One bounded JSON request per private Unix stream. Only the lease holder
+/// may bind the endpoint. Pairing is configured locally at owner launch.
+@MainActor
+public final class LocalGoalPort {
+    private struct Request: Decodable {
+        let token, operation: String
+        let requestID, text, taskID: String?
+    }
+    private let owner: ExecutionBroker
+    private let pairs: Set<String>
+    private let available: () -> Bool
+    private let submit: (ExecutionBroker.Grant, String) -> Void
+    private let cancel: (UUID) -> Void
+
+    public init(owner: ExecutionBroker, pairs: Set<String>,
+                available: @escaping () -> Bool = { true },
+                submit: @escaping (ExecutionBroker.Grant, String) -> Void,
+                cancel: @escaping (UUID) -> Void) {
+        self.owner = owner
+        self.pairs = pairs
+        self.available = available
+        self.submit = submit
+        self.cancel = cancel
+    }
+
+    func handle(_ data: Data) -> [String: String] {
+        guard let request = try? JSONDecoder().decode(Request.self, from: data),
+              request.token.utf8.count >= 32 else { return ["error": "Unpaired"] }
+        let caller = SHA256.hash(data: Data(request.token.utf8)).map { String(format: "%02x", $0) }.joined()
+        guard pairs.contains(caller) else { return ["error": "Unpaired"] }
+        let receipt: ExecutionBroker.Receipt
+        switch request.operation {
+        case "submit":
+            guard let id = request.requestID, (1...128).contains(id.utf8.count),
+                  let text = request.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else { return ["error": "Invalid goal"] }
+            do {
+                switch try owner.admit(caller: caller, request: id, body: text, available: available()) {
+                case .existing(let previous): receipt = previous
+                case .accepted(let grant):
+                    submit(grant, text)
+                    guard let created = owner.status(caller: caller, id: grant.id) else { return ["error": "Read-only"] }
+                    receipt = created
+                }
+            } catch ExecutionBroker.Failure.busy { return ["error": "Busy"] }
+            catch ExecutionBroker.Failure.conflict { return ["error": "Request conflict"] }
+            catch { return ["error": "Read-only"] }
+        case "status", "cancel":
+            guard let id = UUID(uuidString: request.taskID ?? ""),
+                  let found = owner.status(caller: caller, id: id) else { return ["error": "Unknown task"] }
+            if request.operation == "cancel" && (found.state == .admitted || found.state == .dispatching) {
+                cancel(id)
+            }
+            receipt = owner.status(caller: caller, id: id) ?? found
+        default: return ["error": "Unsupported"]
+        }
+        return ["task_id": receipt.id.uuidString, "status": receipt.state.rawValue]
+    }
+
+    public func listen() throws {
+        guard owner === ExecutionBroker.shared, !pairs.isEmpty else { throw ExecutionBroker.Failure.unavailable }
+        let path = ExecutionBroker.directory.appending(path: "goals.sock").path
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        guard path.utf8.count < MemoryLayout.size(ofValue: address.sun_path) else {
+            throw ExecutionBroker.Failure.unavailable
+        }
+        withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: path.utf8) }
+        let listener = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard listener >= 0 else { throw ExecutionBroker.Failure.unavailable }
+        _ = fcntl(listener, F_SETFD, FD_CLOEXEC)
+        unlink(path)
+        let bound = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(listener, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard bound == 0, Darwin.listen(listener, 4) == 0 else {
+            close(listener)
+            throw ExecutionBroker.Failure.unavailable
+        }
+        // Process lifetime, like the native owner. Never block UI on a client read.
+        DispatchQueue.global(qos: .utility).async { [self] in
+            defer { close(listener) }
+            while true {
+                let fd = accept(listener, nil, nil)
+                if fd < 0 { if errno == EINTR { continue }; return }
+                _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+                var timeout = timeval(tv_sec: 1, tv_usec: 0)
+                var one: Int32 = 1
+                setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout.size(ofValue: one)))
+                setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout)))
+                let client = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+                var buffer = Data()
+                let deadline = ContinuousClock.now.advanced(by: .seconds(1))
+                while buffer.count < 16384, buffer.last != 10, ContinuousClock.now < deadline,
+                      let chunk = try? client.read(upToCount: 16384 - buffer.count), !chunk.isEmpty {
+                    buffer.append(chunk)
+                }
+                guard buffer.last == 10 else { try? client.close(); continue }
+                Task { @MainActor [data = buffer] in
+                    let reply = handle(data)
+                    if let bytes = try? JSONEncoder().encode(reply) { try? client.write(contentsOf: bytes + Data([10])) }
+                    try? client.close()
+                }
+            }
+        }
+    }
+}

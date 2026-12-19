@@ -1,0 +1,54 @@
+import asyncio
+import json
+import unittest
+from unittest.mock import AsyncMock, Mock, patch
+
+from canopy_brain.mcp_server import CanopyMCPServer
+
+
+class TestMCPOwnership(unittest.IsolatedAsyncioTestCase):
+    async def test_unpaired_never_reads_or_runs_injected_session(self):
+        server = CanopyMCPServer(object(), token="")
+        result = await server._dispatch_tool("canopy_run_task", {"text": "open Calculator"})
+        self.assertTrue(result["simulation"])
+        self.assertNotIn("tasks", await server._dispatch_tool("canopy_observe", {}))
+        for name in ("canopy_stop", "canopy_set_mode", "canopy_act", "canopy_task_status", "canopy_undo"):
+            with self.assertRaises(ValueError):
+                await server._dispatch_tool(name, {})
+
+    async def test_paired_request_identity_outside_arguments(self):
+        server = CanopyMCPServer(token="local")
+        with patch.object(server, "_exchange", new_callable=AsyncMock) as send:
+            for args in ({"text": "goal"}, {"text": "goal", "request_id": "1", "caller": "other"},
+                         {"text": "goal", "request_id": "1", "drive_consent": True}):
+                with self.assertRaises(ValueError):
+                    await server._dispatch_tool("canopy_run_task", args)
+            for name in ("canopy_observe", "canopy_set_mode", "canopy_approve", "canopy_act"):
+                with self.assertRaises(ValueError):
+                    await server._dispatch_tool(name, {})
+            send.assert_not_called()
+            await server._dispatch_tool("canopy_run_task", {"text": "goal", "request_id": "1"})
+            send.assert_awaited_once_with({"operation": "submit", "requestID": "1", "text": "goal"})
+            await server._dispatch_tool("canopy_task_status", {"task_id": "opaque"})
+            send.assert_awaited_with({"operation": "status", "taskID": "opaque"})
+            await server._dispatch_tool("canopy_stop", {"task_id": "opaque"})
+            send.assert_awaited_with({"operation": "cancel", "taskID": "opaque"})
+
+    async def test_framed_exchange_redacts_response(self):
+        reader = asyncio.StreamReader()
+        reader.feed_data(b'{"task_id":"opaque","status":"admitted","private":"hidden"}\n')
+        writer = Mock(drain=AsyncMock(), wait_closed=AsyncMock())
+        server = CanopyMCPServer(token="paired-secret")
+        with patch("asyncio.open_unix_connection", return_value=(reader, writer)):
+            result = await server._dispatch_tool("canopy_run_task", {"text": "goal", "request_id": "1"})
+        self.assertEqual(result, {"task_id": "opaque", "status": "admitted"})
+        wire = writer.write.call_args.args[0]
+        self.assertTrue(wire.endswith(b"\n"))
+        self.assertEqual(json.loads(wire), {"operation": "submit", "token": "paired-secret",
+                                           "requestID": "1", "text": "goal"})
+
+    async def test_no_owner_no_fallback(self):
+        server = CanopyMCPServer(token="local")
+        with patch("asyncio.open_unix_connection", side_effect=ConnectionRefusedError):
+            with self.assertRaisesRegex(ValueError, "Native owner unavailable"):
+                await server._dispatch_tool("canopy_run_task", {"text": "goal", "request_id": "1"})

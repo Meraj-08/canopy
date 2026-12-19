@@ -1,110 +1,66 @@
-"""JSON-RPC 2.0 MCP Server for Canopy (stdio transport).
-
-Allows Claude Code, Codex, Cursor, and any MCP client to observe the screen, run tasks,
-dispatch safety-gated commands, draw annotations, query the fast decision model, undo,
-and inspect privacy/budget reports through Canopy's exact same safety & permit pipeline.
-"""
+"""Stdio MCP adapter. A client can request local review, never a desktop grant."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import os
+from pathlib import Path
 import sys
 from typing import Any
 
-from .commands import parse_command
-from .decider import DecisionKind
-from .protocol import ExecutionMode
-from .server import BrainSession
+from .instant import match_instant_command
 
-MCP_TOOLS: list[dict[str, Any]] = [
-    {
-        "name": "canopy_observe",
-        "description": "Return current mode, target app, visible AX elements (secure fields redacted), frame seq, and tasks.",
-        "inputSchema": {"type": "object", "properties": {}},
-    },
-    {
-        "name": "canopy_run_task",
-        "description": "Run a natural-language task (English, Hindi, or Hinglish) through Canopy's instant/routine/planner pipeline.",
+
+def _tool(name: str, description: str, *fields: str) -> dict[str, Any]:
+    return {
+        "name": name, "description": description,
         "inputSchema": {
-            "type": "object",
-            "required": ["text"],
-            "properties": {
-                "text": {"type": "string"},
-                "routine_param": {"type": "string"},
-            },
+            "type": "object", "additionalProperties": False,
+            "required": list(fields), "properties": {field: {"type": "string"} for field in fields},
         },
-    },
-    {
-        "name": "canopy_act",
-        "description": "Execute one or more Canopy command lines through the 2-tier safety gate and single-use permit issuer.",
-        "inputSchema": {
-            "type": "object",
-            "required": ["commands"],
-            "properties": {"commands": {"type": "string"}},
-        },
-    },
-    {
-        "name": "canopy_decide",
-        "description": "Ask Canopy's fast decision engine a bounded typed question (is_for_me, is_step_done, is_risky, is_plan_stale, verify_evidence).",
-        "inputSchema": {
-            "type": "object",
-            "required": ["kind", "context"],
-            "properties": {
-                "kind": {"type": "string"},
-                "context": {"type": "object"},
-            },
-        },
-    },
-    {
-        "name": "canopy_draw",
-        "description": "Draw a visual annotation or answer card on screen (box, circle, arrow, step, card, answer, clear).",
-        "inputSchema": {
-            "type": "object",
-            "required": ["command"],
-            "properties": {"command": {"type": "string"}},
-        },
-    },
-    {
-        "name": "canopy_undo",
-        "description": "Revert the last reversible desktop action from Canopy's undo stack.",
-        "inputSchema": {"type": "object", "properties": {}},
-    },
-    {
-        "name": "canopy_privacy_audit",
-        "description": "Return the live 'What Left Your Mac' privacy redaction audit log.",
-        "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer"}}},
-    },
-    {
-        "name": "canopy_budget",
-        "description": "Return live token usage, estimated USD spend, and remaining session budget.",
-        "inputSchema": {"type": "object", "properties": {}},
-    },
-    {
-        "name": "canopy_set_mode",
-        "description": "Switch session execution mode between dry-run, guide, background, and drive.",
-        "inputSchema": {
-            "type": "object",
-            "required": ["mode"],
-            "properties": {
-                "mode": {"type": "string", "enum": ["dry-run", "guide", "background", "drive"]},
-                "drive_consent": {"type": "boolean"},
-            },
-        },
-    },
-    {
-        "name": "canopy_stop",
-        "description": "Immediately trigger the kill-switch: stop active tasks and revoke all outstanding dispatch permits.",
-        "inputSchema": {"type": "object", "properties": {}},
-    },
+    }
+
+
+PREVIEW = [
+    _tool("canopy_run_task", "Simulate locally without desktop access.", "text"),
+    _tool("canopy_observe", "Check simulation mode."),
+    _tool("canopy_budget", "Check simulation spend."),
+]
+PAIRED = [
+    _tool("canopy_run_task", "Request local review. Reuse request_id only for identical retries.", "text", "request_id"),
+    _tool("canopy_task_status", "Check your own task.", "task_id"),
+    _tool("canopy_stop", "Cancel your own task.", "task_id"),
 ]
 
 
 class CanopyMCPServer:
-    """In-process JSON-RPC 2.0 MCP handler."""
+    def __init__(self, session: object | None = None, *, token: str | None = None) -> None:
+        # Legacy callers can still pass a session. Never expose it, even for reads.
+        self._token = os.getenv("CANOPY_MCP_TOKEN", "") if token is None else token
+        self._tools = PAIRED if self._token else PREVIEW
 
-    def __init__(self, session: BrainSession | None = None) -> None:
-        self.session = session or BrainSession()
+    async def _exchange(self, request: dict[str, str]) -> dict[str, str]:
+        path = Path.home() / "Library/Application Support/Canopy/Writer/goals.sock"
+        data = json.dumps(dict(request, token=self._token), ensure_ascii=False).encode() + b"\n"
+        if len(data) > 16384:
+            raise ValueError("Request too large")
+        try:
+            async with asyncio.timeout(3):
+                reader, writer = await asyncio.open_unix_connection(str(path), limit=16384)
+                try:
+                    writer.write(data)
+                    writer.write_eof()
+                    await writer.drain()
+                    result = json.loads(await reader.readuntil(b"\n"))
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+        except (OSError, ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+            raise ValueError("Native owner unavailable") from None
+        if "error" in result:
+            raise ValueError(result["error"])
+        return {"task_id": result["task_id"], "status": result["status"]}
 
     async def handle_request(self, req: dict[str, Any]) -> dict[str, Any]:
         req_id = req.get("id")
@@ -123,7 +79,7 @@ class CanopyMCPServer:
             }
 
         if method == "tools/list":
-            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": self._tools}}
 
         if method == "tools/call":
             name = params.get("name", "")
@@ -155,60 +111,21 @@ class CanopyMCPServer:
         }
 
     async def _dispatch_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
-        if name == "canopy_observe":
-            return {
-                "session_id": self.session.session_id,
-                "mode": self.session.mode.value,
-                "target_app": self.session.target_app,
-                "frame_seq": self.session.latest_frame_seq,
-                "elements": [el.safe_summary() for el in self.session.elements.values()],
-                "tasks": [t.to_dict() for t in self.session.tasks.values()],
-            }
+        tool = next((item for item in self._tools if item["name"] == name), None)
+        if not tool or not isinstance(args, dict) or set(args) != set(tool["inputSchema"]["required"]):
+            raise ValueError("Unsupported tool or arguments")
+        if not all(isinstance(value, str) and value.strip() for value in args.values()):
+            raise ValueError("Expected nonempty strings")
+        if not self._token:
+            if name == "canopy_run_task":
+                match = match_instant_command(args["text"])
+                return {"simulation": True, "route": "instant" if match else "preview",
+                        "language": match.language if match else None}
+            return {"simulation": True, "mode": "dry-run", "spent_usd": 0}
         if name == "canopy_run_task":
-            return await self.session.run_task(
-                str(args["text"]),
-                routine_param=str(args.get("routine_param", "")),
-            )
-        if name == "canopy_act":
-            results = []
-            for line in str(args["commands"]).splitlines():
-                cmd = parse_command(line)
-                if cmd:
-                    results.append(await self.session.process_command(cmd, provider_name="mcp"))
-            return {"results": results}
-        if name == "canopy_decide":
-            kind = DecisionKind(str(args["kind"]))
-            dec = await self.session.decider.decide(kind, dict(args.get("context") or {}))
-            return {
-                "kind": dec.kind.value,
-                "answer": dec.answer,
-                "confidence": dec.confidence,
-                "reason": dec.reason,
-                "latency_ms": dec.latency_ms,
-            }
-        if name == "canopy_draw":
-            cmd = parse_command(str(args["command"]))
-            if cmd is None or not cmd.is_draw:
-                raise ValueError("canopy_draw only accepts visual annotation commands")
-            return await self.session.process_command(cmd, provider_name="mcp")
-        if name == "canopy_undo":
-            cmd = parse_command("undo 1")
-            assert cmd is not None
-            return await self.session.process_command(cmd, provider_name="mcp")
-        if name == "canopy_privacy_audit":
-            return {"entries": self.session.privacy.audit_log(limit=int(args.get("limit", 50)))}
-        if name == "canopy_budget":
-            return self.session.budget.report()
-        if name == "canopy_set_mode":
-            self.session.set_mode(
-                ExecutionMode(str(args["mode"])),
-                drive_consent=args.get("drive_consent"),
-            )
-            return {"mode": self.session.mode.value, "drive_consent": self.session.safety.drive_consent}
-        if name == "canopy_stop":
-            self.session.stop_all()
-            return {"stopped": True}
-        raise ValueError(f"Unknown MCP tool: {name}")
+            return await self._exchange({"operation": "submit", "text": args["text"], "requestID": args["request_id"]})
+        operation = "cancel" if name == "canopy_stop" else "status"
+        return await self._exchange({"operation": operation, "taskID": args["task_id"]})
 
     async def serve_stdio(self) -> None:
         loop = asyncio.get_running_loop()

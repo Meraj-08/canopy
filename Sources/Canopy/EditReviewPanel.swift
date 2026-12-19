@@ -20,12 +20,37 @@ final class EditReviewPanel {
     }
 
     func present(_ request: EditReview, reply: @escaping @MainActor (Bool) -> Void) {
+        present(title: "Canopy · Review an edit", reply: reply) { finish in
+            EditReviewView(request: request, finish: finish)
+        }
+    }
+
+    func presentGoal(_ text: String, mode: BrainExecutionMode, reply: @escaping @MainActor (Bool) -> Void) {
+        present(title: "Canopy · Paired client request", reply: reply) { finish in
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Run this request in \(mode.rawValue) mode?").font(.title3.bold())
+                ScrollView {
+                    Text(verbatim: text).font(.body.monospaced())
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                HStack {
+                    Text("Expires in 30 seconds").font(.caption)
+                    Spacer()
+                    Button("Decline") { finish(false) }
+                    Button("Run once") { finish(true) }.buttonStyle(.borderedProminent)
+                }
+            }.padding(20).frame(width: 460, height: 335)
+        }
+    }
+
+    private func present<Content: View>(title: String, reply: @escaping @MainActor (Bool) -> Void,
+                                       content: (@escaping @MainActor (Bool) -> Void) -> Content) {
         dismiss()
         let panel = NSPanel(
             contentRect: NSRect(x: 0, y: 0, width: 460, height: 335),
             styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false
         )
-        panel.title = "Canopy · Review an edit"
+        panel.title = title
         panel.isFloatingPanel = true
         panel.hidesOnDeactivate = false
         panel.level = .floating
@@ -36,7 +61,7 @@ final class EditReviewPanel {
             self.dismiss()
             reply(approved)
         }
-        panel.contentView = NSHostingView(rootView: EditReviewView(request: request, finish: finish))
+        panel.contentView = NSHostingView(rootView: content(finish))
         self.panel = panel
         panel.center()
         panel.orderFrontRegardless()

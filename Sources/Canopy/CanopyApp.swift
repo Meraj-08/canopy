@@ -262,6 +262,11 @@ final class Workspace: ObservableObject {
 
     func run() {
         guard !running, let engine else { return }
+        let grant: ExecutionBroker.Grant?
+        let useDesktop = live
+        do { grant = useDesktop ? try ExecutionBroker.local(command) : nil }
+        catch ExecutionBroker.Failure.busy { status = "Busy"; return }
+        catch { status = "Read-only • writer unavailable"; return }
         running = true
         outcome = "Observing"
         status = live ? "Opening the bundled Field Notes fixture…" : "Checking the local note list…"
@@ -269,6 +274,7 @@ final class Workspace: ObservableObject {
         permit = token
         task = Task { [self] in
             defer {
+                if let grant { ExecutionBroker.shared?.finish(grant, stopped: Task.isCancelled) }
                 if let monitor { NSWorkspace.shared.notificationCenter.removeObserver(monitor) }
                 monitor = nil
                 cursor.hide()
@@ -278,7 +284,11 @@ final class Workspace: ObservableObject {
             }
             do {
                 let driver: any WindowDriver
-                if live {
+                var completed = false
+                defer { if let grant { ExecutionBroker.shared?.returned(grant, verified: completed) } }
+                if let grant {
+                    guard let broker = ExecutionBroker.shared else { return }
+                    try broker.consume(grant, command: "fixture", body: Data(command.utf8))
                     guard AXIsProcessTrusted() else {
                         outcome = "Permission required"
                         status = "Enable Canopy under System Settings → Privacy & Security → Accessibility."
@@ -321,6 +331,7 @@ final class Workspace: ObservableObject {
                     await self?.show(target, token: token)
                 }
                 if let demo = driver as? Demo { selected = demo.observe().selectedTitle }
+                completed = true
                 outcome = result.outcome.rawValue.capitalized
                 status = result.message
             } catch {

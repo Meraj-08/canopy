@@ -37,7 +37,11 @@ open dist/Canopy.app
 PYTHONPATH=brain/src python3 -m canopy_brain.cli mcp
 ```
 
-Exposed tools: `canopy_observe`, `canopy_run_task`, `canopy_act`, `canopy_decide`, `canopy_draw`, `canopy_undo`, `canopy_privacy_audit`, `canopy_budget`, `canopy_set_mode`, `canopy_stop`.
+Without pairing, `canopy_run_task` is a local simulation. `canopy_observe` and `canopy_budget` describe that simulation only.
+
+For local pairing, generate a distinct random token for each host (for example, 32 random bytes encoded as hex). Give only that host the token via its stdio server’s `CANOPY_MCP_TOKEN` environment variable. Launch the Mac app with `CANOPY_MCP_PAIRS` set to the comma-separated lowercase SHA-256 hex digests of the exact token strings, excluding any trailing newline. Remove a digest and restart the app to revoke access. Keep tokens out of tool arguments and logs.
+
+Paired hosts submit `text` and a stable `request_id` through `canopy_run_task`. Canopy asks locally before running in the selected mode. Retry with identical text and ID to recover the same opaque `task_id`. Changing the text conflicts. Use `canopy_task_status` or `canopy_stop` with that task ID. Only the originating host can look up or cancel the task. Busy requests are never queued. After a restart, inspect unresolved work manually before requesting another occurrence.
 
 ### Start the Multi-Model Brain Server with Failover & Spend Cap
 
