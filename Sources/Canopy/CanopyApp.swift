@@ -100,9 +100,13 @@ private struct MenuBarHost: View {
                     get: { liveSession.activeMode },
                     set: { liveSession.selectMode($0) }
                 ),
-                liveEnabled: Binding(
-                    get: { liveSession.liveEnabled },
-                    set: { liveSession.setLiveVoiceAndScreen($0) }
+                micEnabled: Binding(
+                    get: { liveSession.micEnabled },
+                    set: { liveSession.setMicrophoneEnabled($0) }
+                ),
+                screenCaptureEnabled: Binding(
+                    get: { liveSession.screenCaptureEnabled },
+                    set: { liveSession.setScreenCaptureEnabled($0) }
                 ),
                 isRunning: model.running || liveSession.isRunning,
                 spentUSD: liveSession.spentUSD,

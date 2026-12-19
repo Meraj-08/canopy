@@ -93,6 +93,7 @@ async def review_edit(session: BrainSession, task: TaskRecord, cmd: Command, tar
         "editor_label": editor.label, "editor_role": editor.role,
         "command": cmd.to_wire(cmd_id),
     }, session=session.session_id)
+    session.hold_capture("capture_held", invalidate_review=False)
     session.review = review
     task.status = "waiting_confirm"
     try:
@@ -108,12 +109,20 @@ async def review_edit(session: BrainSession, task: TaskRecord, cmd: Command, tar
         if reply.get("approved") is not True:
             return "declined", "Edit declined"
         if (reply.get("target_app") != target or not matches_snapshot(reply, editor)
-                or editor_for(session, cmd) != editor or challenge_visible(session.elements)):
+                or editor_for(session, cmd) != editor or challenge_visible(session.elements)
+                or session.has_secure_control()):
             return "stale", "Could not revalidate the reviewed editor"
+        reply_gen = reply.get("capture_generation")
+        if reply_gen is not None:
+            if type(reply_gen) is not int or reply_gen < session.capture_generation:
+                return "stale", "Stale capture generation in review reply"
+            session.capture_generation = reply_gen
         return "approved", cmd_id
     except TimeoutError:
         return "expired", "Review expired"
     finally:
         session.review = None
+        if session.capture_held:
+            session.release_capture_hold()
         if task.status == "waiting_confirm":
             task.status = "running"

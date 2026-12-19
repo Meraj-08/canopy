@@ -22,6 +22,26 @@ struct WindowDisplay: Equatable, Sendable {
         }
     }
 
+    @MainActor static func currentDisplayGeometries() -> [DisplayGeometry] {
+        let screens = NSScreen.screens
+        guard let primary = screens.first else { return [] }
+        let primaryTop = primary.frame.maxY
+        return screens.compactMap { screen in
+            guard let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value else {
+                return nil
+            }
+            let axY = primaryTop - screen.frame.maxY
+            return DisplayGeometry(
+                id: id,
+                widthPt: Double(screen.frame.width),
+                heightPt: Double(screen.frame.height),
+                scale: Double(screen.backingScaleFactor),
+                originX: Double(screen.frame.minX),
+                originY: Double(axY)
+            )
+        }
+    }
+
     static func destination(_ request: String, window: CGRect, displays: [Self]) -> CGRect? {
         guard !window.isEmpty, !displays.isEmpty else { return nil }
         let words = request.lowercased().split(separator: " ").map(String.init)

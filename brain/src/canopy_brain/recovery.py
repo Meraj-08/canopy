@@ -113,13 +113,24 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                     return finish("stopped", "Stopped")
                 if challenge_visible(session.elements):
                     return finish("handoff", "Complete human verification before continuing")
+                if blocker := session.is_visual_turn_blocked():
+                    return finish("blocked", f"Capture blocked: {blocker}")
                 revision = session.observation_id
                 app = session.active_app
                 mode = session.mode
                 refs = {e.ref for e in _visible_controls(session) if e.enabled}
                 prompt = describe(session, history, goal)
                 # A pre-action image is stale after desktop input, even when AX is fresh.
-                frame = session.latest_frame_jpeg if session.frame_observation == revision else None
+                frame = (
+                    session.latest_frame_jpeg
+                    if (
+                        not session.capture_held
+                        and not session.scope_revoked
+                        and not session.has_secure_control()
+                        and session.frame_observation == revision
+                    )
+                    else None
+                )
                 used, lines, latency = await session.router.stream_plan(
                     prompt=prompt, system=SYSTEM, frame_jpeg=frame)
                 inference += latency

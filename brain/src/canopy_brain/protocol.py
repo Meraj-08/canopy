@@ -30,6 +30,23 @@ class MediaKind(int, Enum):
     VOICE_OUT = 3     # PCM16 24kHz mono brain -> client
 
 
+class MediaRequirement(str, Enum):
+    AX_SUFFICIENT = "ax_sufficient"
+    IMAGE_REQUIRED = "image_required"
+    UNAVAILABLE = "unavailable"
+
+
+class CaptureInvalidationReason(str, Enum):
+    CAPTURE_HELD = "capture_held"
+    SCOPE_REVOKED = "scope_revoked"
+    WINDOW_MOVED = "window_moved"
+    DISPLAY_SCALE_CHANGED = "display_scale_changed"
+    SECURE_CONTROL_DETECTED = "secure_control_detected"
+    PERMISSION_DENIED = "permission_denied"
+    WINDOW_AMBIGUOUS_OR_MISSING = "window_ambiguous_or_missing"
+    STALE_GENERATION = "stale_generation"
+
+
 @dataclass(slots=True, frozen=True)
 class BinaryFrame:
     kind: MediaKind
@@ -126,6 +143,40 @@ class DisplayInfo:
         """Convert screenshot pixel coordinates to macOS/OS logical screen points."""
         scale = self.scale if self.scale > 0 else 1.0
         return (self.origin[0] + x_px / scale, self.origin[1] + y_px / scale)
+
+    def matches_geometry(self, other: DisplayInfo) -> bool:
+        return (
+            self.id == other.id
+            and abs(self.scale - other.scale) <= 1e-3
+            and abs(self.origin[0] - other.origin[0]) <= 0.5
+            and abs(self.origin[1] - other.origin[1]) <= 0.5
+            and abs(self.width_pt - other.width_pt) <= 0.5
+            and abs(self.height_pt - other.height_pt) <= 0.5
+        )
+
+
+@dataclass(slots=True, frozen=True)
+class CaptureBinding:
+    capture_generation: int = 0
+    window_id: int | None = None
+    display_id: int | None = None
+    display_scale: float | None = None
+    window_bounds: tuple[float, float, float, float] | None = None
+    held: bool = False
+    revoked: bool = False
+    has_secure_control: bool = False
+    media_requirement: MediaRequirement = MediaRequirement.AX_SUFFICIENT
+    omission_reason: str | None = None
+
+    @property
+    def is_actionable(self) -> bool:
+        return (
+            not self.held
+            and not self.revoked
+            and not self.has_secure_control
+            and self.media_requirement != MediaRequirement.UNAVAILABLE
+            and self.omission_reason is None
+        )
 
 
 @dataclass(slots=True)

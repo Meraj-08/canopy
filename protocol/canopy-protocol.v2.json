@@ -36,7 +36,8 @@
     "undo.window",
     "task.started",
     "privacy.shield",
-    "budget.guard"
+    "budget.guard",
+    "capture.invalidation"
   ],
   "x-client-errors": [
     "stale_target",
@@ -54,7 +55,13 @@
     "draw_secure_field",
     "draw_paused",
     "evidence_mismatch",
-    "undo_empty"
+    "undo_empty",
+    "capture_held",
+    "capture_revoked",
+    "capture_stale_generation",
+    "visual_blocked",
+    "secure_control_suppressed",
+    "display_scale_changed"
   ],
   "x-observed-via": [
     "ax-press",
@@ -83,6 +90,8 @@
         "ax.elements",
         "ax.query",
         "ax.result",
+        "observation.ready",
+        "observation.held",
         "computer.commands",
         "computer.command.results",
         "computer.input.nack",

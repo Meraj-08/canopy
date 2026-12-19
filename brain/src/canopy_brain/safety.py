@@ -385,9 +385,13 @@ class DispatchPermit:
     issued_at: float
     expires_at: float
     signature: str
+    capture_generation: int | None = None
+    window_id: int | None = None
+    display_id: int | None = None
+    display_scale: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "permit_id": self.permit_id,
             "session_id": self.session_id,
             "cmd_id": self.cmd_id,
@@ -397,6 +401,15 @@ class DispatchPermit:
             "expires_at": round(self.expires_at, 3),
             "signature": self.signature,
         }
+        if self.capture_generation is not None:
+            payload["capture_generation"] = self.capture_generation
+        if self.window_id is not None:
+            payload["window_id"] = self.window_id
+        if self.display_id is not None:
+            payload["display_id"] = self.display_id
+        if self.display_scale is not None:
+            payload["display_scale"] = self.display_scale
+        return payload
 
 
 class PermitIssuer:
@@ -408,15 +421,62 @@ class PermitIssuer:
         self._consumed: set[str] = set()
         self._revoked_sessions: set[str] = set()
 
-    def _sign(self, permit_id: str, session_id: str, cmd_id: str, target_app: str, frame_seq: int, expires_at: float) -> str:
-        payload = f"{permit_id}|{session_id}|{cmd_id}|{target_app}|{frame_seq}|{expires_at:.3f}".encode("utf-8")
-        return hmac.new(self._secret, payload, hashlib.sha256).hexdigest()
+    def _sign(
+        self,
+        permit_id: str,
+        session_id: str,
+        cmd_id: str,
+        target_app: str,
+        frame_seq: int,
+        expires_at: float,
+        *,
+        capture_generation: int | None = None,
+        window_id: int | None = None,
+        display_id: int | None = None,
+        display_scale: float | None = None,
+    ) -> str:
+        base = f"{permit_id}|{session_id}|{cmd_id}|{target_app}|{frame_seq}|{expires_at:.3f}"
+        if (
+            capture_generation is not None
+            or window_id is not None
+            or display_id is not None
+            or display_scale is not None
+        ):
+            gen_part = "" if capture_generation is None else str(capture_generation)
+            win_part = "" if window_id is None else str(window_id)
+            disp_part = "" if display_id is None else str(display_id)
+            scale_part = "" if display_scale is None else f"{display_scale:.2f}"
+            base = f"{base}|{gen_part}|{win_part}|{disp_part}|{scale_part}"
+        return hmac.new(self._secret, base.encode("utf-8"), hashlib.sha256).hexdigest()
 
-    def issue(self, *, session_id: str, cmd_id: str, target_app: str, frame_seq: int, now: float | None = None) -> DispatchPermit:
+    def issue(
+        self,
+        *,
+        session_id: str,
+        cmd_id: str,
+        target_app: str,
+        frame_seq: int,
+        now: float | None = None,
+        capture_generation: int | None = None,
+        window_id: int | None = None,
+        display_id: int | None = None,
+        display_scale: float | None = None,
+    ) -> DispatchPermit:
         t = time.time() if now is None else now
         pid = secrets.token_hex(12)
         exp = t + self.ttl_s
-        sig = self._sign(pid, session_id, cmd_id, target_app, frame_seq, exp)
+        sig = self._sign(
+            pid,
+            session_id,
+            cmd_id,
+            target_app,
+            frame_seq,
+            exp,
+            capture_generation=capture_generation,
+            window_id=window_id,
+            display_id=display_id,
+            display_scale=display_scale,
+        )
         return DispatchPermit(
             permit_id=pid,
             session_id=session_id,
@@ -426,6 +486,10 @@ class PermitIssuer:
             issued_at=t,
             expires_at=exp,
             signature=sig,
+            capture_generation=capture_generation,
+            window_id=window_id,
+            display_id=display_id,
+            display_scale=display_scale,
         )
 
     def action_proof(self, command: dict[str, Any], permit: DispatchPermit) -> str:
@@ -463,6 +527,10 @@ class PermitIssuer:
             permit.target_app,
             permit.frame_seq,
             permit.expires_at,
+            capture_generation=permit.capture_generation,
+            window_id=permit.window_id,
+            display_id=permit.display_id,
+            display_scale=permit.display_scale,
         )
         if not hmac.compare_digest(expected, permit.signature):
             return False, "permit_invalid"

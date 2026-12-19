@@ -27,6 +27,7 @@ public enum BrainServerEvent: Sendable, Equatable {
     case liveState(String)
     case voiceUnavailable(String)
     case voiceOut(pcm16: Data, seq: UInt32)
+    case observationHeld(generation: UInt64, reason: String)
     case error(String)
     case disconnected
 
@@ -135,6 +136,10 @@ public enum BrainServerEvent: Sendable, Equatable {
         case "live.state":
             guard let state = data["state"] as? String else { return nil }
             return .liveState(state)
+        case "observation.held":
+            let gen = (data["capture_generation"] as? NSNumber)?.uint64Value ?? 0
+            let reason = (data["reason"] as? String) ?? CaptureInvalidationReason.captureHeld.rawValue
+            return .observationHeld(generation: gen, reason: reason)
         case "error":
             if data["code"] as? String == "voice_unavailable" {
                 return .voiceUnavailable(data["message"] as? String ?? "Voice input unavailable")
@@ -177,7 +182,9 @@ public actor BrainConnection {
         driveConsent: Bool = false,
         confirmations: Bool = true,
         reportTaskStarts: Bool = false,
-        refreshVoice: Bool = false
+        refreshVoice: Bool = false,
+        micAuthorized: Bool = false,
+        screenAuthorized: Bool = false
     ) async throws {
         if mode == .drive {
             guard driveConsent, let authority, authority.mode == .drive, authority.isActive else {
@@ -195,11 +202,13 @@ public actor BrainConnection {
             "modes": BrainExecutionMode.allCases.map(\.rawValue),
             "drive_consent": driveConsent,
             "confirmations": confirmations,
+            "mic_authorized": micAuthorized,
+            "screen_authorized": screenAuthorized,
             "platform": "macos",
             "capabilities": [
                 "ax.query", "ax.elements", "ax.verify", "live",
                 "draw", "routines", "permits.hmac", "undo.window",
-                "privacy.shield", "budget.guard"
+                "privacy.shield", "budget.guard", "capture.invalidation"
             ] + (reportTaskStarts ? ["task.started"] : []) + (refreshVoice ? ["voice.observe"] : [])
         ]
         if let targetApp { payload["target_app"] = targetApp }
@@ -292,22 +301,63 @@ public actor BrainConnection {
     }
 
     public func sendAXElements(_ elements: [AXElementSnapshot], activeApp: String? = nil,
-                               after actionID: String? = nil, guidanceRevision: UUID? = nil) async throws {
+                               after actionID: String? = nil, guidanceRevision: UUID? = nil,
+                               binding: CaptureGrantBinding? = nil,
+                               micAuthorized: Bool? = nil,
+                               screenAuthorized: Bool? = nil) async throws {
         let encoded = try JSONEncoder().encode(elements)
         let jsonArray = try JSONSerialization.jsonObject(with: encoded)
-        var data = ["elements": jsonArray]
+        var data: [String: Any] = ["elements": jsonArray]
         if let activeApp { data["active_app"] = activeApp }
         if let actionID { data["cmd_id"] = actionID }
         if let guidanceRevision { data["guidance_revision"] = guidanceRevision.uuidString }
+        if let micAuthorized { data["mic_authorized"] = micAuthorized }
+        if let screenAuthorized { data["screen_authorized"] = screenAuthorized }
+        if let binding {
+            data["capture_generation"] = binding.captureGeneration
+            data["media_requirement"] = binding.mediaRequirement.rawValue
+            if let windowID = binding.windowID { data["window_id"] = windowID }
+            if let displayID = binding.displayID { data["display_id"] = displayID }
+            if let displayScale = binding.displayScale { data["display_scale"] = displayScale }
+            if let windowBounds = binding.windowBounds { data["window_bounds"] = windowBounds }
+            if let omissionReason = binding.omissionReason { data["omission_reason"] = omissionReason.rawValue }
+            if binding.isHeld { data["capture_held"] = true }
+            if binding.isRevoked { data["scope_revoked"] = true }
+        }
         try await sendEnvelope(type: "ax.elements", data: data)
     }
 
+    public func sendObservationHeld(generation: UInt64, reason: CaptureInvalidationReason, scopeBundle: String? = nil) async throws {
+        var data: [String: Any] = [
+            "capture_generation": generation,
+            "reason": reason.rawValue,
+        ]
+        if let scopeBundle { data["target_app"] = scopeBundle }
+        try await sendEnvelope(type: "observation.held", data: data)
+    }
+
     /// The server waits for the exact advertised frame before starting inference.
-    /// No frame sequence means this utterance uses fresh accessibility data alone.
+    /// No frame sequence with `ax_sufficient` means this utterance uses fresh accessibility data alone.
     public func replyToVoiceQuery(_ id: String, observation: DesktopObservation?,
                                   frame: (seq: UInt32, jpeg: Data)? = nil,
-                                  guidanceRevision: UUID? = nil) async throws {
+                                  guidanceRevision: UUID? = nil,
+                                  binding: CaptureGrantBinding? = nil,
+                                  micAuthorized: Bool? = nil,
+                                  screenAuthorized: Bool? = nil) async throws {
         var data: [String: Any] = ["request_id": id]
+        if let micAuthorized { data["mic_authorized"] = micAuthorized }
+        if let screenAuthorized { data["screen_authorized"] = screenAuthorized }
+        if let binding {
+            data["capture_generation"] = binding.captureGeneration
+            data["media_requirement"] = binding.mediaRequirement.rawValue
+            if let windowID = binding.windowID { data["window_id"] = windowID }
+            if let displayID = binding.displayID { data["display_id"] = displayID }
+            if let displayScale = binding.displayScale { data["display_scale"] = displayScale }
+            if let windowBounds = binding.windowBounds { data["window_bounds"] = windowBounds }
+            if let omissionReason = binding.omissionReason { data["omission_reason"] = omissionReason.rawValue }
+            if binding.isHeld { data["capture_held"] = true }
+            if binding.isRevoked { data["scope_revoked"] = true }
+        }
         if let observation {
             if let guidanceRevision { data["guidance_revision"] = guidanceRevision.uuidString }
             data["active_app"] = observation.bundleID
@@ -332,13 +382,21 @@ public actor BrainConnection {
         try await task.send(.data(frame.encode()))
     }
 
-    public func replyToReview(_ review: EditReview, approval: DesktopObservation?) async throws {
+    public func replyToReview(_ review: EditReview, approval: DesktopObservation?,
+                              binding: CaptureGrantBinding? = nil) async throws {
         var reply: [String: Any] = ["review_id": review.reviewID, "approved": false]
         if let approval, approval.bundleID == review.targetApp {
             reply["approved"] = true
             reply["target_app"] = approval.bundleID
             let bytes = try JSONEncoder().encode(approval.elements)
             reply["elements"] = try JSONSerialization.jsonObject(with: bytes)
+            if let binding {
+                reply["capture_generation"] = binding.captureGeneration
+                reply["media_requirement"] = binding.mediaRequirement.rawValue
+                if let windowID = binding.windowID { reply["window_id"] = windowID }
+                if let displayID = binding.displayID { reply["display_id"] = displayID }
+                if let displayScale = binding.displayScale { reply["display_scale"] = displayScale }
+            }
         }
         try await sendEnvelope(type: "confirm.reply", data: reply)
     }

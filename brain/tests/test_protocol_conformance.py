@@ -21,11 +21,14 @@ class TestProtocolV2Conformance(unittest.TestCase):
         self.assertEqual(schema["x-version"], 2)
         caps = set(schema["x-capabilities"])
         self.assertIn("voice.observe", caps)
-        for required in {"permits.hmac", "undo.window", "privacy.shield", "budget.guard", "ax.verify", "draw"}:
+        for required in {"permits.hmac", "undo.window", "privacy.shield", "budget.guard", "ax.verify", "draw", "capture.invalidation"}:
             self.assertIn(required, caps)
         events = set(schema["properties"]["type"]["enum"])
-        for ev in {"undo.request", "undo.result", "privacy.audit", "budget.report"}:
+        for ev in {"undo.request", "undo.result", "privacy.audit", "budget.report", "observation.ready", "observation.held"}:
             self.assertIn(ev, events)
+        errors = set(schema["x-client-errors"])
+        for err in {"capture_held", "capture_revoked", "capture_stale_generation", "visual_blocked", "secure_control_suppressed", "display_scale_changed"}:
+            self.assertIn(err, errors)
 
 
 class TestAdversarialSafetyAndGrammar(unittest.TestCase):

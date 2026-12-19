@@ -99,6 +99,77 @@ public enum OwnerProof {
     }
 }
 
+public enum MediaRequirement: String, Codable, Sendable, Equatable {
+    case axSufficient = "ax_sufficient"
+    case imageRequired = "image_required"
+    case unavailable = "unavailable"
+}
+
+public enum CaptureInvalidationReason: String, Codable, Sendable, Equatable {
+    case captureHeld = "capture_held"
+    case scopeRevoked = "scope_revoked"
+    case windowMoved = "window_moved"
+    case displayScaleChanged = "display_scale_changed"
+    case secureControlDetected = "secure_control_detected"
+    case permissionDenied = "permission_denied"
+    case windowAmbiguousOrMissing = "window_ambiguous_or_missing"
+    case staleGeneration = "stale_generation"
+}
+
+public struct CaptureGrantBinding: Codable, Sendable, Equatable {
+    public let captureGeneration: UInt64
+    public let windowID: UInt32?
+    public let displayID: UInt32?
+    public let displayScale: Double?
+    public let windowBounds: [Double]?
+    public let isHeld: Bool
+    public let isRevoked: Bool
+    public let hasSecureControl: Bool
+    public let mediaRequirement: MediaRequirement
+    public let omissionReason: CaptureInvalidationReason?
+
+    enum CodingKeys: String, CodingKey {
+        case captureGeneration = "capture_generation"
+        case windowID = "window_id"
+        case displayID = "display_id"
+        case displayScale = "display_scale"
+        case windowBounds = "window_bounds"
+        case isHeld = "is_held"
+        case isRevoked = "is_revoked"
+        case hasSecureControl = "has_secure_control"
+        case mediaRequirement = "media_requirement"
+        case omissionReason = "omission_reason"
+    }
+
+    public init(
+        captureGeneration: UInt64,
+        windowID: UInt32? = nil,
+        displayID: UInt32? = nil,
+        displayScale: Double? = nil,
+        windowBounds: [Double]? = nil,
+        isHeld: Bool = false,
+        isRevoked: Bool = false,
+        hasSecureControl: Bool = false,
+        mediaRequirement: MediaRequirement = .axSufficient,
+        omissionReason: CaptureInvalidationReason? = nil
+    ) {
+        self.captureGeneration = captureGeneration
+        self.windowID = windowID
+        self.displayID = displayID
+        self.displayScale = displayScale
+        self.windowBounds = windowBounds
+        self.isHeld = isHeld
+        self.isRevoked = isRevoked
+        self.hasSecureControl = hasSecureControl
+        self.mediaRequirement = mediaRequirement
+        self.omissionReason = omissionReason
+    }
+
+    public var isActionable: Bool {
+        !isHeld && !isRevoked && !hasSecureControl && mediaRequirement != .unavailable && omissionReason == nil
+    }
+}
+
 public struct DispatchPermitToken: Codable, Sendable, Equatable {
     public let permitID: String
     public let sessionID: String
@@ -108,6 +179,10 @@ public struct DispatchPermitToken: Codable, Sendable, Equatable {
     public let issuedAt: Double
     public let expiresAt: Double
     public let signature: String
+    public let captureGeneration: UInt64?
+    public let windowID: UInt32?
+    public let displayID: UInt32?
+    public let displayScale: Double?
 
     enum CodingKeys: String, CodingKey {
         case permitID = "permit_id"
@@ -118,6 +193,10 @@ public struct DispatchPermitToken: Codable, Sendable, Equatable {
         case issuedAt = "issued_at"
         case expiresAt = "expires_at"
         case signature
+        case captureGeneration = "capture_generation"
+        case windowID = "window_id"
+        case displayID = "display_id"
+        case displayScale = "display_scale"
     }
 
     public init(
@@ -128,7 +207,11 @@ public struct DispatchPermitToken: Codable, Sendable, Equatable {
         frameSeq: Int,
         issuedAt: Double,
         expiresAt: Double,
-        signature: String
+        signature: String,
+        captureGeneration: UInt64? = nil,
+        windowID: UInt32? = nil,
+        displayID: UInt32? = nil,
+        displayScale: Double? = nil
     ) {
         self.permitID = permitID
         self.sessionID = sessionID
@@ -138,6 +221,10 @@ public struct DispatchPermitToken: Codable, Sendable, Equatable {
         self.issuedAt = issuedAt
         self.expiresAt = expiresAt
         self.signature = signature
+        self.captureGeneration = captureGeneration
+        self.windowID = windowID
+        self.displayID = displayID
+        self.displayScale = displayScale
     }
 }
 

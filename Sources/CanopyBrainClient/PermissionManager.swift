@@ -21,11 +21,11 @@ public enum CanopyPermission: String, CaseIterable, Identifiable, Sendable {
     public var rationale: String {
         switch self {
         case .screenRecording:
-            "Streams change-gated frames to your chosen model. Password managers are excluded."
+            "Captures only the approved window when visual observation is authorized. Password managers are excluded."
         case .accessibility:
             "Reads UI controls and clicks/types inside apps in Background mode without moving your pointer."
         case .microphone:
-            "Push-to-talk (⌃Space) and Live voice sessions. Closed whenever you aren't talking."
+            "Push-to-talk (⌃Space) and Live voice sessions. Authorized independently of screen capture."
         case .inputMonitoring:
             "Optional fallback for global Esc×2 kill-switch and human-input takeover detection."
         }
@@ -40,6 +40,36 @@ public enum CanopyPermission: String, CaseIterable, Identifiable, Sendable {
         case .inputMonitoring: anchor = "Privacy_ListenEvent"
         }
         return URL(string: "x-apple.systempreferences:com.apple.preference.security?\(anchor)")!
+    }
+}
+
+public struct MediaAuthorization: Codable, Sendable, Equatable {
+    public var accessibility: Bool
+    public var screenCapture: Bool
+    public var microphone: Bool
+
+    public init(accessibility: Bool, screenCapture: Bool = false, microphone: Bool = false) {
+        self.accessibility = accessibility
+        self.screenCapture = screenCapture
+        self.microphone = microphone
+    }
+
+    public var axOnlyAuthorized: Bool { accessibility }
+    public var visualAuthorized: Bool { accessibility && screenCapture }
+    public var microphoneAuthorized: Bool { microphone }
+
+    public func authorizes(mediaRequirement: MediaRequirement, requiresMicrophone: Bool = false) -> Bool {
+        if requiresMicrophone && !microphone {
+            return false
+        }
+        switch mediaRequirement {
+        case .axSufficient:
+            return accessibility
+        case .imageRequired:
+            return accessibility && screenCapture
+        case .unavailable:
+            return false
+        }
     }
 }
 
@@ -67,6 +97,23 @@ public struct PermissionSnapshot: Sendable, Equatable {
 
     public var coreReady: Bool {
         screenRecording && accessibility
+    }
+
+    /// Authorized AX-only turns require neither screen recording nor microphone access.
+    public var axOnlyReady: Bool {
+        accessibility
+    }
+
+    public var visualReady: Bool {
+        accessibility && screenRecording
+    }
+
+    public var voiceReady: Bool {
+        microphone
+    }
+
+    public var mediaAuthorization: MediaAuthorization {
+        MediaAuthorization(accessibility: accessibility, screenCapture: screenRecording, microphone: microphone)
     }
 
     public var missingRequired: [CanopyPermission] {

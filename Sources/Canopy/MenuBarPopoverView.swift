@@ -5,7 +5,8 @@ import SwiftUI
 public struct MenuBarPopoverView: View {
     @Binding public var commandText: String
     @Binding public var executionMode: BrainExecutionMode
-    @Binding public var liveEnabled: Bool
+    @Binding public var micEnabled: Bool
+    @Binding public var screenCaptureEnabled: Bool
     public let isRunning: Bool
     public let spentUSD: Double
     public let maxUSD: Double
@@ -19,7 +20,8 @@ public struct MenuBarPopoverView: View {
     public init(
         commandText: Binding<String>,
         executionMode: Binding<BrainExecutionMode>,
-        liveEnabled: Binding<Bool>,
+        micEnabled: Binding<Bool>,
+        screenCaptureEnabled: Binding<Bool>,
         isRunning: Bool,
         spentUSD: Double = 0.0,
         maxUSD: Double = 2.0,
@@ -32,7 +34,8 @@ public struct MenuBarPopoverView: View {
     ) {
         self._commandText = commandText
         self._executionMode = executionMode
-        self._liveEnabled = liveEnabled
+        self._micEnabled = micEnabled
+        self._screenCaptureEnabled = screenCaptureEnabled
         self.isRunning = isRunning
         self.spentUSD = spentUSD
         self.maxUSD = maxUSD
@@ -76,10 +79,14 @@ public struct MenuBarPopoverView: View {
             }
 
             HStack {
-                Toggle("Live Voice + Screen", isOn: $liveEnabled)
+                Toggle("Voice (Mic)", isOn: $micEnabled)
                     .toggleStyle(.switch)
                     .controlSize(.small)
-                    .disabled(isRunning && !liveEnabled)
+                    .disabled(isRunning && !micEnabled)
+                Toggle("Share Window", isOn: $screenCaptureEnabled)
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .disabled(isRunning && !screenCaptureEnabled)
                 Spacer()
                 if redactionCount > 0 {
                     Label("\(redactionCount) scrubbed", systemImage: "eye.slash.fill")
@@ -101,7 +108,7 @@ public struct MenuBarPopoverView: View {
                     .buttonStyle(.borderedProminent)
                     .tint(.red)
                     .controlSize(.small)
-                    .disabled(!isRunning && !liveEnabled)
+                    .disabled(!isRunning && !micEnabled && !screenCaptureEnabled)
             }
         }
         .padding(14)

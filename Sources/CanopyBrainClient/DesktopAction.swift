@@ -82,15 +82,47 @@ public struct DesktopResult: Sendable, Equatable {
 extension LocalPermitGuard {
     /// Matches safety.PermitIssuer. Authenticate before adding anything to the replay cache.
     mutating func authorize(_ action: DesktopAction, ownerToken: String, sessionID: String,
-                            bundleID: String, now: Double, authority: LiveExecutionAuthority? = nil) -> Bool {
+                            bundleID: String, now: Double, binding: CaptureGrantBinding? = nil, authority: LiveExecutionAuthority? = nil) -> Bool {
         guard let permit = action.permit, !ownerToken.isEmpty, !sessionID.isEmpty,
               !action.id.isEmpty, !permit.permitID.isEmpty,
               permit.cmdID == action.id, permit.sessionID == sessionID,
               !bundleID.isEmpty, bundleID != "*", permit.targetApp == bundleID,
               permit.issuedAt <= now + 1, now < permit.expiresAt, permit.signature.utf8.count == 64
         else { return false }
+        if let binding {
+            guard binding.isActionable,
+                  permit.captureGeneration == binding.captureGeneration else {
+                return false
+            }
+            if let expectedWin = binding.windowID, expectedWin != 0,
+               permit.windowID != expectedWin {
+                return false
+            }
+            if let expectedDisp = binding.displayID,
+               permit.displayID != expectedDisp {
+                return false
+            }
+            if let expectedScale = binding.displayScale {
+                guard let permitScale = permit.displayScale,
+                      abs(permitScale - expectedScale) <= 0.001 else {
+                    return false
+                }
+            }
+            if binding.mediaRequirement == .imageRequired, permit.frameSeq <= 0 {
+                return false
+            }
+        }
         let expiry = String(format: "%.3f", locale: Locale(identifier: "en_US_POSIX"), permit.expiresAt)
-        let payload = [permit.permitID, sessionID, action.id, bundleID, String(permit.frameSeq), expiry].joined(separator: "|")
+        var payload = [permit.permitID, sessionID, action.id, bundleID, String(permit.frameSeq), expiry].joined(separator: "|")
+        if permit.captureGeneration != nil || permit.windowID != nil || permit.displayID != nil || permit.displayScale != nil {
+            let genPart = permit.captureGeneration.map(String.init) ?? ""
+            let winPart = permit.windowID.map(String.init) ?? ""
+            let dispPart = permit.displayID.map(String.init) ?? ""
+            let scalePart = permit.displayScale.map {
+                String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), $0)
+            } ?? ""
+            payload += "|\(genPart)|\(winPart)|\(dispPart)|\(scalePart)"
+        }
         let key = SymmetricKey(data: Data(ownerToken.utf8))
         let expected = HMAC<SHA256>.authenticationCode(for: Data(payload.utf8), using: key)
         let proof = HMAC<SHA256>.authenticationCode(for: action.signedContent(signature: permit.signature), using: key)

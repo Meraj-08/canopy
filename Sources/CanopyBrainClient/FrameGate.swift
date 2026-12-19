@@ -18,12 +18,47 @@ public struct DisplayGeometry: Codable, Sendable, Equatable {
         self.originY = originY
     }
 
+    public var bounds: CGRect {
+        CGRect(x: originX, y: originY, width: widthPt, height: heightPt)
+    }
+
     public func pixelToPoint(xPx: Double, yPx: Double) -> CGPoint {
         CGPoint(x: originX + xPx / scale, y: originY + yPx / scale)
     }
 
     public func pointToPixel(xPt: Double, yPt: Double) -> CGPoint {
         CGPoint(x: (xPt - originX) * scale, y: (yPt - originY) * scale)
+    }
+
+    public func matchesGeometry(_ other: DisplayGeometry) -> Bool {
+        id == other.id &&
+            abs(scale - other.scale) <= 0.001 &&
+            abs(originX - other.originX) <= 0.5 &&
+            abs(originY - other.originY) <= 0.5 &&
+            abs(widthPt - other.widthPt) <= 0.5 &&
+            abs(heightPt - other.heightPt) <= 0.5
+    }
+
+    public func hasMixedScaleOrDisplayChange(comparedTo other: DisplayGeometry) -> Bool {
+        id != other.id || abs(scale - other.scale) > 0.001 || !matchesGeometry(other)
+    }
+
+    public static func containing(windowBounds: CGRect, in displays: [DisplayGeometry]) -> DisplayGeometry? {
+        guard !windowBounds.isEmpty, !windowBounds.isNull, !windowBounds.isInfinite else { return nil }
+        var best: DisplayGeometry?
+        var bestArea: Double = 0
+        for display in displays {
+            let intersection = display.bounds.intersection(windowBounds)
+            guard !intersection.isEmpty else { continue }
+            let area = Double(intersection.width * intersection.height)
+            if area > bestArea {
+                best = display
+                bestArea = area
+            }
+        }
+        if let best { return best }
+        let center = CGPoint(x: windowBounds.midX, y: windowBounds.midY)
+        return displays.first { $0.bounds.contains(center) }
     }
 }
 

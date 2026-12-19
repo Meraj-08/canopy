@@ -35,6 +35,12 @@ public final class DesktopActionExecutor {
     private var states: [Int: Int] = [:]
     private var presentationStates: [Int: AXPresentationControls.State] = [:]
     private var snapshots: [Int: AXElementSnapshot] = [:]
+    public private(set) var captureGeneration: UInt64 = 0
+    public private(set) var captureHeld = false
+    public private(set) var scopeRevoked = false
+    public private(set) var hasSecureControl = false
+    public private(set) var mediaRequirement: MediaRequirement = .axSufficient
+    public private(set) var boundScope: WindowCaptureScope?
 
     public init(ownerToken: String, requiredPID: pid_t? = nil, requiredDocument: URL? = nil,
                 authority: LiveExecutionAuthority? = nil) {
@@ -44,8 +50,90 @@ public final class DesktopActionExecutor {
         self.requiredDocument = requiredDocument
     }
 
+    public var currentCaptureBinding: CaptureGrantBinding {
+        let omission: CaptureInvalidationReason?
+        if scopeRevoked {
+            omission = .scopeRevoked
+        } else if captureHeld {
+            omission = .captureHeld
+        } else if hasSecureControl {
+            omission = .secureControlDetected
+        } else {
+            omission = nil
+        }
+        let boundsArray = boundScope.map {
+            [Double($0.bounds.minX), Double($0.bounds.minY), Double($0.bounds.width), Double($0.bounds.height)]
+        }
+        return CaptureGrantBinding(
+            captureGeneration: captureGeneration,
+            windowID: boundScope?.windowID == 0 ? nil : boundScope?.windowID,
+            displayID: boundScope?.display?.id,
+            displayScale: boundScope?.display?.scale,
+            windowBounds: boundsArray,
+            isHeld: captureHeld,
+            isRevoked: scopeRevoked,
+            hasSecureControl: hasSecureControl,
+            mediaRequirement: mediaRequirement,
+            omissionReason: omission
+        )
+    }
+
+    @discardableResult
+    public func bindObservationScope(
+        _ scope: WindowCaptureScope,
+        mediaRequirement: MediaRequirement = .axSufficient,
+        hasSecureControl: Bool = false
+    ) -> UInt64 {
+        captureGeneration &+= 1
+        boundScope = scope
+        self.mediaRequirement = mediaRequirement
+        self.hasSecureControl = hasSecureControl
+        captureHeld = false
+        scopeRevoked = false
+        return captureGeneration
+    }
+
+    @discardableResult
+    public func holdCapture() -> UInt64 {
+        captureGeneration &+= 1
+        captureHeld = true
+        return captureGeneration
+    }
+
+    @discardableResult
+    public func releaseCaptureHold(freshScope: WindowCaptureScope? = nil) -> UInt64 {
+        captureGeneration &+= 1
+        captureHeld = false
+        if let freshScope {
+            boundScope = freshScope
+        }
+        return captureGeneration
+    }
+
+    @discardableResult
+    public func revokeCaptureScope() -> UInt64 {
+        captureGeneration &+= 1
+        scopeRevoked = true
+        boundScope = nil
+        return captureGeneration
+    }
+
+    public func invalidateIfScopeChanged(currentScope: WindowCaptureScope) -> CaptureInvalidationReason? {
+        guard let boundScope else { return .scopeRevoked }
+        if let reason = boundScope.invalidationReason(comparedTo: currentScope) {
+            captureGeneration &+= 1
+            if reason == .scopeRevoked {
+                scopeRevoked = true
+            }
+            self.boundScope = nil
+            return reason
+        }
+        return nil
+    }
+
     public func captureScope() -> WindowCaptureScope? {
-        guard !requiresHuman, let app, let window, let bundle = app.bundleIdentifier, !app.isTerminated,
+        guard !requiresHuman, !captureHeld, !scopeRevoked, !hasSecureControl,
+              let app, let window, let bundle = app.bundleIdentifier, !app.isTerminated,
               documentMatches(window) else { return nil }
         return WindowCaptureScope.focused(pid: app.processIdentifier, bundle: bundle, observedWindow: window)
     }
@@ -80,8 +168,12 @@ public final class DesktopActionExecutor {
 
     public func observe(bundleID: String? = nil) -> DesktopObservation? {
         binding = UUID()
+        captureGeneration &+= 1
         let previousHandles = handles
         requiresHuman = false
+        hasSecureControl = false
+        scopeRevoked = false
+        boundScope = nil
         let previousSnapshots = snapshots
         handles.removeAll()
         states.removeAll()
@@ -121,10 +213,14 @@ public final class DesktopActionExecutor {
             let element = queue[offset]
             offset += 1
             let role = element.string(kAXRoleAttribute)
-            if element.sensitive { continue }
+            if element.sensitive {
+                hasSecureControl = true
+                continue
+            }
             if role == kAXStaticTextRole && (AXControlPolicy.humanCheck(in: element.string(kAXValueAttribute))
                     || AXControlPolicy.humanCheck(in: label(element))) {
                 requiresHuman = true
+                hasSecureControl = true
                 let marker = AXElementSnapshot(ref: nextReference, role: role, label: "Human verification",
                                                frame: [0, 0, 0, 0], enabled: false)
                 nextReference += 1
@@ -158,6 +254,12 @@ public final class DesktopActionExecutor {
                 queue.append(contentsOf: children.prefix(160 - queue.count))
             }
         }
+        if !hasSecureControl, WindowCaptureScope.containsSecureControl(in: elements) {
+            hasSecureControl = true
+        }
+        if !requiresHuman, !hasSecureControl {
+            boundScope = WindowCaptureScope.focused(pid: target.processIdentifier, bundle: bundle, observedWindow: win)
+        }
         return .init(bundleID: bundle, elements: elements)
     }
 
@@ -187,7 +289,12 @@ public final class DesktopActionExecutor {
     }
     private var editLease: EditLease?
 
-    public func clearReview() { editLease = nil }
+    public func clearReview() {
+        editLease = nil
+        if captureHeld {
+            _ = releaseCaptureHold()
+        }
+    }
 
     public func beginReview(_ request: EditReview, mode: BrainExecutionMode) -> Bool {
         editLease = nil
@@ -198,6 +305,7 @@ public final class DesktopActionExecutor {
                               field: field, selection: field.selectedRange,
                               value: SHA256.hash(data: Data(value.utf8)), expires: .now + .seconds(30))
         guard leaseMatches(lease) else { return false }
+        _ = holdCapture()
         editLease = lease
         return true
     }
@@ -225,6 +333,8 @@ public final class DesktopActionExecutor {
               request == lease.review, let fresh = observe(bundleID: request.targetApp),
               request.command.kind != "type" || fresh.focusedEditor?.ref == request.editorRef,
               leaseMatches(lease) else { clearReview(); return nil }
+        captureHeld = false
+        captureGeneration &+= 1
         lease.approved = true
         editLease = lease
         return fresh
@@ -247,10 +357,24 @@ public final class DesktopActionExecutor {
         guard !requiresHuman, !Task.isCancelled, mode == .drive || mode == .background else {
             return .failure("Execution disabled")
         }
+        guard !captureHeld else {
+            return .failure("Capture is held; waiting for a fresh observation")
+        }
+        guard !scopeRevoked else {
+            return .failure("Capture scope revoked")
+        }
+        guard !hasSecureControl else {
+            return .failure("Secure control detected; action blocked")
+        }
         guard let target = app, !target.isTerminated, let bundle = target.bundleIdentifier,
               mode == .background || target.isActive else { return .failure("Application no longer targeted") }
+        let enforcedBinding: CaptureGrantBinding? = (boundScope != nil || action.permit?.captureGeneration != nil)
+            ? currentCaptureBinding
+            : nil
         guard permits.authorize(action, ownerToken: ownerToken, sessionID: sessionID, bundleID: bundle,
-                                now: Date().timeIntervalSince1970, authority: authority) else { return .failure("Permit rejected") }
+                                now: Date().timeIntervalSince1970, binding: enforcedBinding, authority: authority) else {
+            return .failure("Permit rejected")
+        }
         if lease != nil || action.id.hasPrefix("review-") || action.kind == "ax_set" {
             guard let lease, lease.approved, lease.review.matches(action, mode: mode, bundle: bundle),
                   leaseMatches(lease) else { return .failure("Edit approval expired or target changed") }
@@ -279,6 +403,19 @@ public final class DesktopActionExecutor {
         let root = AXUIElementCreateApplication(target.processIdentifier)
         guard window == (root.element(kAXFocusedWindowAttribute) ?? root.element(kAXMainWindowAttribute)),
               documentMatches(window) else { return .failure("Window changed") }
+        if let boundScope, let currentBounds = AXTreeCrawler.frameAttribute(window) {
+            let currentDisplay = DisplayGeometry.containing(windowBounds: currentBounds, in: WindowDisplay.currentDisplayGeometries())
+            let currentScope = WindowCaptureScope(
+                pid: target.processIdentifier,
+                bundle: bundle,
+                windowID: boundScope.windowID,
+                bounds: currentBounds,
+                display: currentDisplay
+            )
+            if let reason = invalidateIfScopeChanged(currentScope: currentScope) {
+                return .failure("Capture scope invalidated: \(reason.rawValue)")
+            }
+        }
         var referenced: AXUIElement?
         if let id = action.element {
             guard let el = handles[id], let old = snapshots[id],

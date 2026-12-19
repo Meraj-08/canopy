@@ -23,13 +23,15 @@ from .commands import Command, CommandKind, CommandStreamGuard, CommandParseErro
 from .decider import DecisionEngine, DecisionKind
 from .goal_check import APP_NAMES, normalize_app
 from .instant import match_instant_command
-from .live import LiveConfig, LiveSession
+from .live import LiveConfig, LiveSession, LiveState
 from .protocol import (
     AXElement,
+    CaptureBinding,
     DisplayInfo,
     Envelope,
     ExecutionMode,
     MediaKind,
+    MediaRequirement,
     decode_media_frame,
     verify_owner_proof,
 )
@@ -99,6 +101,18 @@ class BrainSession:
         self.frame_observation = -1
         self.latest_frame_seq: int = 0
         self.latest_frame_jpeg: bytes | None = None
+        self.mic_authorized: bool = False
+        self.screen_authorized: bool = False
+        self.capture_generation: int = 0
+        self.capture_held: bool = False
+        self.capture_hold_reason: str | None = None
+        self.scope_revoked: bool = False
+        self.bound_window_id: int | None = None
+        self.bound_display_id: int | None = None
+        self.bound_display_scale: float | None = None
+        self.bound_window_bounds: tuple[float, float, float, float] | None = None
+        self.media_requirement: MediaRequirement = MediaRequirement.AX_SUFFICIENT
+        self.omission_reason: str | None = None
         self.memory_text: str = ""
         self.stopped: bool = False
 
@@ -133,6 +147,9 @@ class BrainSession:
     def stop_all(self) -> None:
         """Immediate Esc x2 kill-switch: revokes all outstanding permits and halts live session."""
         self.stopped = True
+        self.mic_authorized = False
+        self.screen_authorized = False
+        self.revoke_capture_scope("session_stopped")
         self.permits.revoke_session(self.session_id)
         if self.review:
             self.review.invalidate()
@@ -148,7 +165,104 @@ class BrainSession:
         if drive_consent is not None:
             self.safety.drive_consent = drive_consent
 
-    def update_elements(self, elements: list[AXElement], *, guidance_revision: Any = None) -> None:
+    def has_secure_control(self) -> bool:
+        return any(el.secure for el in self.elements.values())
+
+    def hold_capture(
+        self,
+        reason: str = "capture_held",
+        *,
+        new_generation: int | None = None,
+        invalidate_review: bool = True,
+    ) -> int:
+        self.capture_held = True
+        self.capture_hold_reason = reason
+        self.capture_generation = max(self.capture_generation + 1, int(new_generation or 0))
+        self.latest_frame_jpeg = None
+        self.latest_frame_seq = 0
+        self.frame_observation = -1
+        self.guidance_revision = None
+        if invalidate_review and self.review:
+            self.review.invalidate()
+        return self.capture_generation
+
+    def release_capture_hold(self) -> int:
+        self.capture_held = False
+        self.capture_hold_reason = None
+        self.capture_generation += 1
+        self.latest_frame_jpeg = None
+        self.latest_frame_seq = 0
+        self.frame_observation = -1
+        return self.capture_generation
+
+    def revoke_capture_scope(self, reason: str = "scope_revoked") -> int:
+        self.scope_revoked = True
+        self.omission_reason = reason
+        self.capture_generation += 1
+        self.bound_window_id = None
+        self.bound_display_id = None
+        self.bound_display_scale = None
+        self.bound_window_bounds = None
+        self.latest_frame_jpeg = None
+        self.latest_frame_seq = 0
+        self.frame_observation = -1
+        self.guidance_revision = None
+        if self.review:
+            self.review.invalidate()
+        return self.capture_generation
+
+    def current_capture_binding(self) -> CaptureBinding:
+        omission = self.omission_reason
+        if self.scope_revoked:
+            omission = omission or "scope_revoked"
+        elif self.capture_held:
+            omission = self.capture_hold_reason or "capture_held"
+        elif self.has_secure_control():
+            omission = omission or "secure_control_detected"
+        return CaptureBinding(
+            capture_generation=self.capture_generation,
+            window_id=self.bound_window_id,
+            display_id=self.bound_display_id,
+            display_scale=self.bound_display_scale,
+            window_bounds=self.bound_window_bounds,
+            held=self.capture_held,
+            revoked=self.scope_revoked,
+            has_secure_control=self.has_secure_control(),
+            media_requirement=self.media_requirement,
+            omission_reason=omission,
+        )
+
+    def is_visual_turn_blocked(self) -> str | None:
+        if self.capture_held:
+            return self.capture_hold_reason or "capture_held"
+        if self.scope_revoked:
+            return self.omission_reason or "scope_revoked"
+        if self.media_requirement == MediaRequirement.UNAVAILABLE:
+            return self.omission_reason or "unavailable"
+        if self.media_requirement == MediaRequirement.IMAGE_REQUIRED:
+            if self.has_secure_control():
+                return "secure_control_detected"
+            if self.omission_reason:
+                return self.omission_reason
+            if self.frame_observation != self.observation_id or not self.latest_frame_jpeg:
+                return "missing_matched_frame"
+        return None
+
+    def update_elements(
+        self,
+        elements: list[AXElement],
+        *,
+        guidance_revision: Any = None,
+        media_requirement: MediaRequirement | str | None = None,
+        omission_reason: str | None = None,
+        capture_generation: int | None = None,
+        window_id: int | None = None,
+        display_id: int | None = None,
+        display_scale: float | None = None,
+        window_bounds: tuple[float, float, float, float] | None = None,
+        clear_hold: bool = True,
+        clear_revoked: bool = True,
+    ) -> None:
         self.guidance_revision = None
         if self.mode == ExecutionMode.GUIDE and isinstance(guidance_revision, str):
             try:
@@ -162,6 +276,52 @@ class BrainSession:
         self.frame_observation = -1
         self.observation_id += 1
         self.elements = {el.ref: el for el in elements}
+
+        if clear_hold and self.capture_held:
+            self.capture_held = False
+            self.capture_hold_reason = None
+        if clear_revoked and self.scope_revoked and omission_reason != "scope_revoked":
+            self.scope_revoked = False
+
+        if capture_generation is not None:
+            self.capture_generation = max(self.capture_generation, int(capture_generation))
+        elif (
+            window_id != self.bound_window_id
+            or display_id != self.bound_display_id
+            or display_scale != self.bound_display_scale
+            or window_bounds != self.bound_window_bounds
+            or clear_hold
+        ):
+            self.capture_generation += 1
+
+        if window_id is not None:
+            self.bound_window_id = int(window_id)
+        if display_id is not None:
+            self.bound_display_id = int(display_id)
+        if display_scale is not None:
+            self.bound_display_scale = float(display_scale)
+        if window_bounds is not None:
+            self.bound_window_bounds = tuple(float(v) for v in window_bounds)  # type: ignore[assignment]
+
+        if isinstance(media_requirement, MediaRequirement):
+            self.media_requirement = media_requirement
+        elif isinstance(media_requirement, str):
+            try:
+                self.media_requirement = MediaRequirement(media_requirement)
+            except ValueError:
+                self.media_requirement = MediaRequirement.UNAVAILABLE
+        elif omission_reason:
+            self.media_requirement = MediaRequirement.IMAGE_REQUIRED
+        else:
+            self.media_requirement = MediaRequirement.AX_SUFFICIENT
+
+        if self.has_secure_control():
+            self.omission_reason = omission_reason or "secure_control_detected"
+        elif omission_reason == "scope_revoked":
+            self.scope_revoked = True
+            self.omission_reason = omission_reason
+        else:
+            self.omission_reason = omission_reason
 
     def guide_markers(self, outcome: dict[str, Any], observation: int, revision: str | None):
         """Return only approved Guide previews anchored to the original AX snapshot."""
@@ -184,11 +344,29 @@ class BrainSession:
                                 "element": ref, "kind": kind}
         return list(markers.values())
 
-    def ingest_binary_frame(self, raw: bytes) -> dict[str, Any]:
+    def ingest_binary_frame(self, raw: bytes, *, expected_generation: int | None = None) -> dict[str, Any]:
         frame = decode_media_frame(raw)
         if frame.kind == MediaKind.SCREEN_FRAME:
-            if (not self.active_app or self.observation_id == 0 or self.frame_observation == self.observation_id
-                    or not frame.payload or not self.live.accept_frame(frame.seq, fresh_observation=True)):
+            if (
+                self.stopped
+                or self.capture_held
+                or self.scope_revoked
+                or self.has_secure_control()
+                or self.omission_reason is not None
+                or self.media_requirement == MediaRequirement.UNAVAILABLE
+                or (expected_generation is not None and expected_generation != self.capture_generation)
+                or not self.active_app
+                or self.observation_id == 0
+                or self.frame_observation == self.observation_id
+                or not frame.payload
+            ):
+                return {"kind": "frame_dropped"}
+            if self.live.state == LiveState.STOPPED:
+                return {"kind": "frame_dropped"}
+            if self.live.state != LiveState.IDLE:
+                if not self.live.accept_frame(frame.seq, fresh_observation=True):
+                    return {"kind": "frame_dropped"}
+            elif not (self.screen_authorized or self.media_requirement == MediaRequirement.IMAGE_REQUIRED):
                 return {"kind": "frame_dropped"}
             self.frame_observation = self.observation_id
             self.latest_frame_seq = frame.seq
@@ -286,6 +464,8 @@ class BrainSession:
             cmd_id = detail
         else:
             cmd_id = self.next_cmd_id()
+        if not cmd.is_read_only and (blocker := self.is_visual_turn_blocked()):
+            return {"ok": False, "status": "blocked", "reason": blocker}
         destination = normalize_app(cmd) if cmd.kind == CommandKind.OPEN else None
         if cmd.kind == CommandKind.OPEN and destination is None:
             return {"ok": False, "status": "blocked", "reason": "Unsupported application"}
@@ -293,8 +473,22 @@ class BrainSession:
         if self.stopped or asyncio.current_task().cancelling():
             return {"ok": False, "status": "stopped"}
         command = cmd.to_wire(cmd_id)
-        permit = self.permits.issue(session_id=self.session_id, cmd_id=cmd_id,
-                                    target_app=target, frame_seq=self.latest_frame_seq)
+        bind_capture = (
+            self.capture_generation > 0
+            or self.bound_window_id is not None
+            or self.bound_display_id is not None
+            or self.bound_display_scale is not None
+        )
+        permit = self.permits.issue(
+            session_id=self.session_id,
+            cmd_id=cmd_id,
+            target_app=target,
+            frame_seq=self.latest_frame_seq,
+            capture_generation=self.capture_generation if bind_capture else None,
+            window_id=self.bound_window_id,
+            display_id=self.bound_display_id,
+            display_scale=self.bound_display_scale,
+        )
         start = time.perf_counter()
         command["action_proof"] = self.permits.action_proof(command, permit)
         revision = self.observation_id
@@ -522,9 +716,13 @@ class CanopyBrainServer:
             drive_consent=data.get("drive_consent") is True,
             confirmations=data.get("confirmations") is not False,
         )
+        session.mic_authorized = data.get("mic_authorized") is True
+        session.screen_authorized = data.get("screen_authorized") is True
         reply = {"session_id": session.session_id, "mode": mode.value,
                  "capabilities": ["ax.elements", "ax.verify", "routines", "privacy.shield", "budget.guard"]}
         requested = data.get("capabilities")
+        if isinstance(requested, list) and "capture.invalidation" in requested:
+            reply["capabilities"].append("capture.invalidation")
         if isinstance(requested, list) and "task.started" in requested:
             reply["capabilities"].append("task.started")
             if self.owner_token and "voice.observe" in requested:
@@ -548,8 +746,10 @@ class CanopyBrainServer:
         voice_query: str | None = None
         voice_ready: asyncio.Future[bool] | None = None
         voice_frame: int | None = None
+        voice_frame_gen: int | None = None
         last_observed_command = None
         accept_screen = False
+        accept_screen_gen: int | None = None
 
         async def emit(kind: str, data: dict[str, Any]) -> None:
             sid = session.session_id if session else None
@@ -588,10 +788,11 @@ class CanopyBrainServer:
         async def run_speech(text: str) -> None:
             # Reserve the worker during capture without blocking the socket reader.
             # Replacing speech, stopping or disconnecting cancels this same worker.
-            nonlocal voice_query, voice_ready, voice_frame, accept_screen
+            nonlocal voice_query, voice_ready, voice_frame, voice_frame_gen, accept_screen, accept_screen_gen
             voice_query = uuid.uuid4().hex
             voice_ready = asyncio.get_running_loop().create_future()
             accept_screen = False
+            accept_screen_gen = None
             try:
                 async with asyncio.timeout(self.VOICE_OBSERVATION_TIMEOUT):
                     await emit("ax.query", {"purpose": "voice", "request_id": voice_query})
@@ -599,8 +800,9 @@ class CanopyBrainServer:
             except TimeoutError:
                 valid = False
             finally:
-                voice_query = voice_ready = voice_frame = None
+                voice_query = voice_ready = voice_frame = voice_frame_gen = None
                 accept_screen = False
+                accept_screen_gen = None
             if not valid:
                 await emit("task.updated", {"task": {"status": "stale", "summary":
                     "No fresh voice target. Check the intended app and repeat the request."}})
@@ -638,6 +840,7 @@ class CanopyBrainServer:
         async def shutdown(reason: str) -> None:
             nonlocal voice
             # No yield until input, review, planning and transcription are revoked.
+            session.mic_authorized = False
             pending = cancel_worker()
             jobs = voice.cancel() if voice else set()
             voice = None
@@ -662,20 +865,21 @@ class CanopyBrainServer:
         try:
             async for message in websocket:
                 if isinstance(message, bytes):
-                    if session and voice and not session.stopped:
+                    if session and not session.stopped:
                         try:
                             frame = decode_media_frame(message)
                         except ValueError:
                             await emit("error", {"code": "bad_frame", "message": "Bad media packet"})
                             continue
                         if frame.kind == MediaKind.AUDIO_IN:
-                            voice.feed(frame.seq, frame.payload)
+                            if voice:
+                                voice.feed(frame.seq, frame.payload)
                         elif frame.kind == MediaKind.SCREEN_FRAME and voice_ready is not None:
                             if not voice_ready.done() and frame.seq == voice_frame:
-                                result = session.ingest_binary_frame(message)
+                                result = session.ingest_binary_frame(message, expected_generation=voice_frame_gen)
                                 voice_ready.set_result(result["kind"] == "screen_frame")
                         elif frame.kind == MediaKind.SCREEN_FRAME and accept_screen:
-                            session.ingest_binary_frame(message)
+                            session.ingest_binary_frame(message, expected_generation=accept_screen_gen)
                     continue
                 try:
                     env = Envelope.from_json(message)
@@ -701,6 +905,19 @@ class CanopyBrainServer:
                     if (env.session != session.session_id or not session.review
                             or not session.review.resolve(env)):
                         await emit("error", {"code": "unexpected_review", "message": "No matching review"})
+                elif env.type == "observation.held":
+                    accept_screen = False
+                    accept_screen_gen = None
+                    reason = str(env.data.get("reason") or "capture_held")
+                    raw_gen = env.data.get("capture_generation")
+                    gen = int(raw_gen) if isinstance(raw_gen, int) else None
+                    if reason == "scope_revoked":
+                        session.revoke_capture_scope(reason)
+                    else:
+                        session.hold_capture(reason, new_generation=gen)
+                    if voice_ready is not None and not voice_ready.done():
+                        voice_ready.set_result(False)
+                    await interrupt()
                 elif env.type == "action.result":
                     if env.data.get("partial_change") is True and (
                         not task_events or env.data.get("cmd_id") != last_observed_command
@@ -721,10 +938,25 @@ class CanopyBrainServer:
                     # Typed requests and speech share a socket. A second request
                     # must not retarget a running task before it gets a busy reply.
                     accept_screen = False
+                    accept_screen_gen = None
                     busy = worker is not None and not worker.done()
                     cmd_id = env.data.get("cmd_id")
                     observed = env.data.get("active_app")
                     speech = env.type == "ax.result"
+                    raw_gen = env.data.get("capture_generation")
+                    obs_gen = int(raw_gen) if type(raw_gen) is int and raw_gen >= 0 else None
+                    raw_media_req = env.data.get("media_requirement")
+                    omission = env.data.get("omission_reason")
+                    omission_str = str(omission) if isinstance(omission, str) and omission else None
+                    held_flag = env.data.get("capture_held") is True
+                    revoked_flag = env.data.get("scope_revoked") is True
+                    if obs_gen is not None and obs_gen < session.capture_generation:
+                        if speech and voice_ready is not None and not voice_ready.done():
+                            voice_ready.set_result(False)
+                        else:
+                            await emit("error", {"code": "capture_stale_generation",
+                                                 "message": "Stale capture generation"})
+                        continue
                     if speech:
                         if (voice_ready is None or voice_ready.done() or voice_frame is not None
                                 or env.data.get("request_id") != voice_query or cmd_id is not None):
@@ -732,14 +964,21 @@ class CanopyBrainServer:
                                                  "message": "No matching voice request"})
                             continue
                         seq = env.data.get("frame_seq")
+                        blocked_visual = (
+                            held_flag
+                            or revoked_flag
+                            or (seq is None and (raw_media_req in ("image_required", "unavailable") or omission_str is not None))
+                        )
                         if (not isinstance(observed, str) or not observed.strip() or observed == "*"
                                 or not self._valid_voice_controls(env.data.get("elements"))
                                 or (session.target_app and observed != session.target_app)
                                 or (session.mode == ExecutionMode.BACKGROUND and observed != session.active_app)
-                                or (seq is not None and (type(seq) is not int or not 0 <= seq <= 0xFFFFFFFF))):
+                                or (seq is not None and (type(seq) is not int or not 0 <= seq <= 0xFFFFFFFF))
+                                or blocked_visual):
                             voice_ready.set_result(False)
                             continue
                         voice_frame = seq
+                        voice_frame_gen = obs_gen
                     elif task_events and (busy or cmd_id is not None):
                         pending = session.desktop.pending if session.desktop else None
                         if (not busy or not pending or pending[1].done() or env.session != session.session_id
@@ -755,21 +994,53 @@ class CanopyBrainServer:
                         session.update_elements([])
                         await interrupt()
                         continue
+                    if "mic_authorized" in env.data:
+                        session.mic_authorized = env.data.get("mic_authorized") is True
+                    if "screen_authorized" in env.data:
+                        session.screen_authorized = env.data.get("screen_authorized") is True
+                    bounds_raw = env.data.get("window_bounds")
+                    bounds_tuple = (
+                        tuple(float(v) for v in bounds_raw)
+                        if isinstance(bounds_raw, list) and len(bounds_raw) == 4
+                        and all(type(v) in (int, float) for v in bounds_raw)
+                        else None
+                    )
+                    win_id = env.data.get("window_id")
+                    disp_id = env.data.get("display_id")
+                    disp_scale = env.data.get("display_scale")
                     session.active_app = observed if task_events else observed or session.target_app
-                    session.update_elements([
-                        AXElement(
-                            ref=int(e["ref"]), role=str(e.get("role", "")), label=str(e.get("label", "")),
-                            frame=tuple(e.get("frame", [0, 0, 0, 0])), enabled=bool(e.get("enabled", True)),
-                            focused=bool(e.get("focused")), secure=bool(e.get("secure")),
-                            value_preview=None if e.get("secure") else e.get("value"),
-                        ) for e in env.data.get("elements", [])
-                    ], guidance_revision=env.data.get("guidance_revision"))
+                    session.update_elements(
+                        [
+                            AXElement(
+                                ref=int(e["ref"]), role=str(e.get("role", "")), label=str(e.get("label", "")),
+                                frame=tuple(e.get("frame", [0, 0, 0, 0])), enabled=bool(e.get("enabled", True)),
+                                focused=bool(e.get("focused")), secure=bool(e.get("secure")),
+                                value_preview=None if e.get("secure") else e.get("value"),
+                            ) for e in env.data.get("elements", [])
+                        ],
+                        guidance_revision=env.data.get("guidance_revision"),
+                        media_requirement=raw_media_req,
+                        omission_reason=omission_str,
+                        capture_generation=obs_gen,
+                        window_id=win_id if type(win_id) is int else None,
+                        display_id=disp_id if type(disp_id) is int else None,
+                        display_scale=float(disp_scale) if type(disp_scale) in (int, float) else None,
+                        window_bounds=bounds_tuple,  # type: ignore[arg-type]
+                        clear_hold=not held_flag,
+                        clear_revoked=not revoked_flag,
+                    )
+                    if held_flag:
+                        session.hold_capture(omission_str or "capture_held", new_generation=obs_gen)
+                    if revoked_flag:
+                        session.revoke_capture_scope(omission_str or "scope_revoked")
                     if speech:
-                        # Never attach a late JPEG to an AX-only utterance.
+                        # Only an intentional AX-only turn (ax_sufficient) may proceed without a frame.
                         if voice_frame is None:
-                            voice_ready.set_result(True)
+                            voice_ready.set_result(not session.is_visual_turn_blocked())
                     else:
-                        accept_screen = True
+                        if not held_flag and not revoked_flag and not session.has_secure_control() and omission_str is None:
+                            accept_screen = True
+                            accept_screen_gen = session.capture_generation
                 elif env.type == "memory.set":
                     session.memory_text = str(env.data.get("text", ""))[:2000]
                 elif env.type == "input.text.append":
@@ -789,6 +1060,7 @@ class CanopyBrainServer:
                         await emit("error", {"code": "voice_unavailable",
                                              "message": "Configure a local Whisper model and whisper-cli to enable voice."})
                         continue
+                    session.mic_authorized = True
                     await emit("live.state", state.data)
                 elif env.type in ("live.stop", "task.dismiss"):
                     await shutdown(env.type)

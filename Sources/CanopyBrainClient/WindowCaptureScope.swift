@@ -4,29 +4,147 @@ import Foundation
 /// Matched against a single ScreenCaptureKit window. AX references and labels
 /// remain local and never cross into the capture actor.
 public struct WindowCaptureScope: Sendable, Equatable {
-    let pid: pid_t
-    let bundle: String
-    let bounds: CGRect
+    public let pid: pid_t
+    public let bundle: String
+    public let windowID: UInt32
+    public let bounds: CGRect
+    public let display: DisplayGeometry?
 
-    struct Candidate {
-        let pid: pid_t
-        let bundle: String
-        let bounds: CGRect
-        let layer: Int
+    public init(
+        pid: pid_t,
+        bundle: String,
+        windowID: UInt32 = 0,
+        bounds: CGRect,
+        display: DisplayGeometry? = nil
+    ) {
+        self.pid = pid
+        self.bundle = bundle
+        self.windowID = windowID
+        self.bounds = bounds
+        self.display = display
     }
 
-    func match(_ candidates: [Candidate], filter: CapturePrivacyFilter) -> Int? {
+    public struct Candidate: Sendable, Equatable {
+        public let pid: pid_t
+        public let bundle: String
+        public let bounds: CGRect
+        public let layer: Int
+        public let windowID: UInt32
+        public let display: DisplayGeometry?
+        public let hasSecureContent: Bool
+        public let title: String
+
+        public init(
+            pid: pid_t,
+            bundle: String,
+            bounds: CGRect,
+            layer: Int,
+            windowID: UInt32 = 0,
+            display: DisplayGeometry? = nil,
+            hasSecureContent: Bool = false,
+            title: String = ""
+        ) {
+            self.pid = pid
+            self.bundle = bundle
+            self.bounds = bounds
+            self.layer = layer
+            self.windowID = windowID
+            self.display = display
+            self.hasSecureContent = hasSecureContent
+            self.title = title
+        }
+    }
+
+    public func match(_ candidates: [Candidate], filter: CapturePrivacyFilter) -> Int? {
         guard pid > 0, filter.allowsWindow(bundleID: bundle), !bounds.isEmpty,
               !bounds.isInfinite, !bounds.isNull else { return nil }
         let indices = candidates.indices.filter { index in
             let item = candidates[index]
-            return item.layer == 0 && item.pid == pid && item.bundle == bundle &&
-                WindowPlacement.matches(item.bounds, bounds)
+            guard item.layer == 0, item.pid == pid, item.bundle == bundle,
+                  !item.hasSecureContent, Self.allowsText(item.title),
+                  WindowPlacement.matches(item.bounds, bounds) else {
+                return false
+            }
+            if windowID != 0, item.windowID != 0, item.windowID != windowID {
+                return false
+            }
+            if let boundDisplay = display, let itemDisplay = item.display,
+               !boundDisplay.matchesGeometry(itemDisplay) {
+                return false
+            }
+            return true
         }
         return indices.count == 1 ? indices.first : nil
     }
 
-    @MainActor static func focused(pid: pid_t, bundle: String, observedWindow: AXUIElement) -> Self? {
+    public func invalidationReason(comparedTo other: WindowCaptureScope) -> CaptureInvalidationReason? {
+        if pid != other.pid || bundle != other.bundle {
+            return .scopeRevoked
+        }
+        if windowID != 0, other.windowID != 0, windowID != other.windowID {
+            return .scopeRevoked
+        }
+        if let boundDisplay = display, let otherDisplay = other.display,
+           boundDisplay.hasMixedScaleOrDisplayChange(comparedTo: otherDisplay) {
+            return .displayScaleChanged
+        }
+        if (display == nil) != (other.display == nil) {
+            return .displayScaleChanged
+        }
+        if !WindowPlacement.matches(bounds, other.bounds) {
+            return .windowMoved
+        }
+        return nil
+    }
+
+    public func diagnoseMismatch(against candidates: [Candidate], filter: CapturePrivacyFilter) -> CaptureInvalidationReason {
+        guard pid > 0, filter.allowsWindow(bundleID: bundle) else {
+            return .scopeRevoked
+        }
+        let ownerCandidates = candidates.filter { item in
+            item.layer == 0 && item.pid == pid && item.bundle == bundle &&
+                (windowID == 0 || item.windowID == 0 || item.windowID == windowID)
+        }
+        guard !ownerCandidates.isEmpty else {
+            return .windowAmbiguousOrMissing
+        }
+        if ownerCandidates.contains(where: { $0.hasSecureContent || !Self.allowsText($0.title) }) {
+            return .secureControlDetected
+        }
+        if let boundDisplay = display {
+            let matchingBounds = ownerCandidates.filter { WindowPlacement.matches($0.bounds, bounds) }
+            if let sameBounds = matchingBounds.first, let candDisplay = sameBounds.display,
+               boundDisplay.hasMixedScaleOrDisplayChange(comparedTo: candDisplay) {
+                return .displayScaleChanged
+            }
+            if ownerCandidates.contains(where: { cand in
+                cand.display.map { boundDisplay.hasMixedScaleOrDisplayChange(comparedTo: $0) } ?? false
+            }) {
+                return .displayScaleChanged
+            }
+        }
+        if ownerCandidates.contains(where: { !WindowPlacement.matches($0.bounds, bounds) }) {
+            return .windowMoved
+        }
+        return .windowAmbiguousOrMissing
+    }
+
+    public static func containsSecureControl(in elements: [AXElementSnapshot]) -> Bool {
+        elements.contains { element in
+            element.secure ||
+                element.role == (kAXSecureTextFieldSubrole as String) ||
+                element.role == "AXSecureTextField" ||
+                !allowsText(element.label) ||
+                (element.value.map { !allowsText($0) } ?? false)
+        }
+    }
+
+    @MainActor public static func focused(
+        pid: pid_t,
+        bundle: String,
+        observedWindow: AXUIElement,
+        displays: [DisplayGeometry]? = nil
+    ) -> Self? {
         guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier,
               CapturePrivacyFilter().allowsWindow(bundleID: bundle), AXIsProcessTrusted() else { return nil }
         let app = AXUIElementCreateApplication(pid)
@@ -36,7 +154,9 @@ public struct WindowCaptureScope: Sendable, Equatable {
               let focused, CFEqual(focused, observedWindow),
               let bounds = AXTreeCrawler.frameAttribute(observedWindow), !bounds.isEmpty,
               safeTree(observedWindow) else { return nil }
-        return Self(pid: pid, bundle: bundle, bounds: bounds)
+        let availableDisplays = displays ?? WindowDisplay.currentDisplayGeometries()
+        let display = DisplayGeometry.containing(windowBounds: bounds, in: availableDisplays)
+        return Self(pid: pid, bundle: bundle, bounds: bounds, display: display)
     }
 
     static func allowsText(_ text: String) -> Bool {
