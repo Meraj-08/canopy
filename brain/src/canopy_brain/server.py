@@ -42,7 +42,13 @@ from .recovery import run_live_plan, challenge_visible, describe
 from .routines import RoutineEngine
 from .review import PendingReview, review_edit
 from .safety import PermitIssuer, PrivacyShield, SafetyDecision, SafetyGate
-from .telemetry import ClockSample, TelemetryRecorder
+from .telemetry import (
+    DEFAULT_CLOCK_ORIGIN,
+    AttemptTrace,
+    ClockSample,
+    TelemetryRecorder,
+    now_monotonic_ns,
+)
 
 
 @dataclass(slots=True)
@@ -413,31 +419,100 @@ class BrainSession:
             return {"kind": "screen_frame", "seq": frame.seq, "bytes": len(frame.payload)}
         return {"kind": frame.kind.name.lower(), "seq": frame.seq, "bytes": len(frame.payload)}
 
+    def _make_trace(
+        self,
+        *,
+        cmd_id: str,
+        provider_name: str,
+        task: TaskRecord | None,
+        admission_ns: int,
+        revision: int,
+        trace_context: dict[str, Any] | None,
+    ) -> AttemptTrace:
+        ctx = trace_context or {}
+        goal_id = str(ctx.get("goal_id") or (task.task_id if task is not None else f"goal_{cmd_id}"))
+        attempt_id = str(ctx.get("attempt_id") or f"{goal_id}:cmd:{cmd_id}")
+        route = str(ctx.get("route") or provider_name)
+        trace = AttemptTrace(
+            goal_id=goal_id,
+            revision=int(ctx.get("revision", revision)),
+            attempt_id=attempt_id,
+            route=route,
+            clock_origin=DEFAULT_CLOCK_ORIGIN,
+        )
+        trace.mark("admission", monotonic_ns=int(ctx.get("admission_ns", admission_ns)))
+        if (snap := ctx.get("snapshot_ready_ns")) is not None:
+            trace.mark("snapshot_readiness", monotonic_ns=int(snap))
+        if (first := ctx.get("first_output_ns")) is not None:
+            trace.mark("first_model_output", monotonic_ns=int(first))
+        if (prop := ctx.get("proposal_done_ns")) is not None:
+            trace.mark("proposal_completion", monotonic_ns=int(prop))
+        for name, info in (ctx.get("external_intervals") or {}).items():
+            trace.record_external_interval(
+                name,
+                info.get("duration_ms"),
+                clock_origin=str(info.get("clock_origin", "provider.reported")),
+                detail=str(info.get("detail", "")),
+            )
+        return trace
+
     async def process_command(self, cmd: Command, *, provider_name: str = "direct",
-                              task: TaskRecord | None = None, literal_input: bool = False) -> dict[str, Any]:
+                              task: TaskRecord | None = None, literal_input: bool = False,
+                              trace_context: dict[str, Any] | None = None) -> dict[str, Any]:
         """Run a single Command through StreamGuard -> SafetyGate -> PermitIssuer -> Telemetry."""
+        admission_ns = now_monotonic_ns()
+        entry_revision = self.observation_id
+        pending_id = f"{self._cmd_counter + 1:04d}"
+        trace = self._make_trace(
+            cmd_id=pending_id,
+            provider_name=provider_name,
+            task=task,
+            admission_ns=admission_ns,
+            revision=entry_revision,
+            trace_context=trace_context,
+        )
+
+        def record_outcome(cmd_id: str, ok: bool, *, failed_reason: str | None = None) -> None:
+            trace.mark("visible_response")
+            self.telemetry.finalize_trace(
+                trace,
+                cmd_id=cmd_id,
+                command=cmd.kind.value,
+                mode=self.mode.value,
+                provider=provider_name,
+                ok=ok,
+                failed_reason=failed_reason,
+            )
+
         if self.stopped or asyncio.current_task().cancelling():
+            record_outcome(pending_id, False, failed_reason="stopped")
             return {"ok": False, "status": "stopped", "reason": "session_stopped"}
 
         if not cmd.is_read_only and challenge_visible(self.elements):
+            record_outcome(pending_id, False, failed_reason="handoff")
             return {"ok": False, "status": "handoff", "reason": "Complete human verification first"}
         if not cmd.is_read_only and self.observation_invalidated.is_set():
+            record_outcome(pending_id, False, failed_reason="stale")
             return {"ok": False, "status": "stale", "reason": "Observation needs inspection"}
-        t_start = time.perf_counter()
         proposed_revision = (self.observation_id, self.active_app, self.mode, self.scope_id)
+        if "snapshot_readiness" not in trace.events and (self.active_app or self.elements):
+            trace.mark("snapshot_readiness")
         allowed_stream, stream_reason = self.stream_guard.check(cmd)
         if not allowed_stream:
+            record_outcome(pending_id, False, failed_reason="suppressed")
             return {"ok": False, "status": "suppressed", "reason": stream_reason}
 
         undoing = cmd.kind == CommandKind.UNDO
         if undoing:
             if (not self.undo_stack or cmd.args.get("steps") != 1 or
                     self.undo_stack[-1].bundle != self.active_app or self.active_app not in APP_NAMES):
+                record_outcome(pending_id, False, failed_reason="undo_empty")
                 return {"ok": False, "status": "undo_empty", "reason": "No verified window change for this app"}
             # Geometry and the AX window handle stay in the native executor.
             cmd = Command(CommandKind.MOVE_WINDOW, "undo",
                           {"app": APP_NAMES[self.active_app], "position": "undo"})
         elif cmd.kind == CommandKind.MOVE_WINDOW and cmd.args.get("position", "").strip().lower() == "undo":
+            record_outcome(pending_id, False, failed_reason="blocked")
             return {"ok": False, "status": "blocked", "reason": "Request undo explicitly"}
 
         # Tier-1 deterministic safety gate
@@ -448,6 +523,7 @@ class BrainSession:
             active_app=self.active_app,
         )
         if assessment.decision == SafetyDecision.DENY:
+            record_outcome(pending_id, False, failed_reason="denied")
             return {
                 "ok": False,
                 "status": "denied",
@@ -472,17 +548,27 @@ class BrainSession:
                 )
 
         if self.mode in (ExecutionMode.DRY_RUN, ExecutionMode.GUIDE):
-            return {"ok": True, "status": "preview", "command": cmd.to_wire(self.next_cmd_id())}
+            cid = self.next_cmd_id()
+            trace.mark("local_authorization")
+            record_outcome(cid, True)
+            return {"ok": True, "status": "preview", "command": cmd.to_wire(cid)}
         if cmd.kind in (CommandKind.SAY, CommandKind.DONE, CommandKind.NOTE, CommandKind.ANSWER):
-            return {"ok": True, "status": "message", "command": cmd.to_wire(self.next_cmd_id())}
+            cid = self.next_cmd_id()
+            trace.mark("local_authorization")
+            record_outcome(cid, True)
+            return {"ok": True, "status": "message", "command": cmd.to_wire(cid)}
         if not self.desktop:
+            record_outcome(pending_id, False, failed_reason="unavailable")
             return {"ok": False, "status": "unavailable", "reason": "No authenticated desktop"}
         target = self.target_app or self.active_app
         if not target or target == "*":
+            record_outcome(pending_id, False, failed_reason="blocked")
             return {"ok": False, "status": "blocked", "reason": "No application target"}
         if cmd.element_ref is not None and cmd.element_ref not in self.elements:
+            record_outcome(pending_id, False, failed_reason="blocked")
             return {"ok": False, "status": "blocked", "reason": "Unknown accessibility target"}
         if self.stopped:
+            record_outcome(pending_id, False, failed_reason="stopped")
             return {"ok": False, "status": "stopped"}
         # Direct low-risk dictation is already a literal user instruction.
         # Planner/routine writes always require review. Other risky actions
@@ -491,31 +577,40 @@ class BrainSession:
                   or (cmd.kind == CommandKind.TYPE and not literal_input))
         if review:
             if cmd.kind not in (CommandKind.AX_SET, CommandKind.TYPE):
+                record_outcome(pending_id, False, failed_reason="blocked")
                 return {"ok": False, "status": "blocked", "reason": "Complete this high-impact action manually"}
             if task is None or not self.review_enabled:
+                record_outcome(pending_id, False, failed_reason="confirm_required")
                 return {"ok": False, "status": "confirm_required", "reason": "Manual edit review required"}
             frozen = cmd.to_wire("")
             frozen["args"] = dict(cmd.args)
             decision, detail = await review_edit(self, task, cmd, target)
             if decision != "approved":
+                record_outcome(pending_id, False, failed_reason=decision)
                 return {"ok": False, "status": decision, "reason": detail}
             if frozen != cmd.to_wire("") or self.safety.evaluate(
                     cmd, mode=self.mode, elements=self.elements, active_app=self.active_app
             ).decision == SafetyDecision.DENY:
+                record_outcome(pending_id, False, failed_reason="stale")
                 return {"ok": False, "status": "stale", "reason": "Reviewed action changed"}
             cmd_id = detail
         else:
             cmd_id = self.next_cmd_id()
         if not cmd.is_read_only and (blocker := self.is_visual_turn_blocked()):
+            record_outcome(cmd_id, False, failed_reason="blocked")
             return {"ok": False, "status": "blocked", "reason": blocker}
         destination = normalize_app(cmd) if cmd.kind == CommandKind.OPEN else None
         if cmd.kind == CommandKind.OPEN and destination is None:
+            record_outcome(cmd_id, False, failed_reason="blocked")
+            record_outcome(cmd_id, False, failed_reason="blocked")
             return {"ok": False, "status": "blocked", "reason": "Unsupported application"}
         # A provider may catch CancelledError and still return a proposal.
         if self.stopped or asyncio.current_task().cancelling():
+            record_outcome(cmd_id, False, failed_reason="stopped")
             return {"ok": False, "status": "stopped"}
         if not cmd.is_read_only and (self.observation_invalidated.is_set() or proposed_revision != (
                 self.observation_id, self.active_app, self.mode, self.scope_id)):
+            record_outcome(cmd_id, False, failed_reason="stale")
             return {"ok": False, "status": "stale", "reason": "Observation changed before dispatch"}
         command = cmd.to_wire(cmd_id)
         bind_capture = (
@@ -534,11 +629,14 @@ class BrainSession:
             display_id=self.bound_display_id,
             display_scale=self.bound_display_scale,
         )
-        start = time.perf_counter()
         command["action_proof"] = self.permits.action_proof(command, permit)
+        trace.mark("local_authorization")
         revision = self.observation_id
+        trace.mark("native_commit")
         result = await self.desktop.execute(command, permit.to_dict())
         certainty = result.get("dispatch_certainty")
+        if result.get("ok") and certainty not in ("not_sent", "possibly_sent"):
+            trace.mark("observed_effect")
         # In tracked sessions the connection accepts exactly one AX snapshot
         # tagged with this pending action's ID. A partial change is never a
         # success, even when native readback supports an explicit Undo.
@@ -555,11 +653,7 @@ class BrainSession:
             or self.active_app != (destination or target)
         ):
             result = dict(ok=False, status="stale", reason="Expected application was not observed")
-        elapsed = (time.perf_counter() - start) * 1000
-        self.telemetry.record(ClockSample(
-            cmd_id=cmd_id, command=cmd.kind.value, mode=self.mode.value, provider=provider_name,
-            ok=result["ok"], dispatch_ms=(start - t_start) * 1000, feedback_ms=elapsed,
-        ))
+        record_outcome(cmd_id, result["ok"], failed_reason=(None if result["ok"] else result.get("status")))
         if partial or result["status"] == "verified":
             if undoing:
                 # A partial restoration updates the native entry in place.
@@ -578,7 +672,7 @@ class BrainSession:
         return {**result, "dispatch_certainty": certainty, "cmd_id": cmd_id, "dispatched": True}
 
     async def _execute_plan(self, task: TaskRecord, commands: list[Command], provider: str,
-                            summary: str = "") -> list[dict[str, Any]]:
+                            summary: str = "", *, trace_context: dict[str, Any] | None = None) -> list[dict[str, Any]]:
         results = []
         if not commands or len(commands) > 24:
             task.status = "blocked"
@@ -587,8 +681,16 @@ class BrainSession:
         for index, cmd in enumerate(commands):
             revision = self.observation_id
             before = self.active_app
+            step_ctx = None
+            if trace_context is not None:
+                step_ctx = {
+                    **trace_context,
+                    "revision": revision,
+                    "attempt_id": f"{task.task_id}:step:{index + 1}",
+                }
             result = await self.process_command(cmd, provider_name=provider, task=task,
-                                                literal_input=provider == "instant:local")
+                                                literal_input=provider == "instant:local",
+                                                trace_context=step_ctx)
             results.append(result)
             task.commands_dispatched += int(result.get("dispatched", False))
             task.commands_verified += int(result["status"] == "verified")
@@ -620,6 +722,8 @@ class BrainSession:
 
     async def run_task(self, text: str, *, routine_param: str = "") -> dict[str, Any]:
         """Run an end-to-end user request through instant -> routine -> multi-model planner."""
+        admission_ns = now_monotonic_ns()
+        entry_revision = self.observation_id
         self.stream_guard.begin_turn()
         task_id = f"task_{uuid.uuid4().hex[:8]}"
         scrubbed_text, redactions = self.privacy.scrub_text(text)
@@ -632,7 +736,14 @@ class BrainSession:
         # 2. Try 0ms multilingual instant fast-path
         instant = match_instant_command(scrubbed_text, last_app=self.last_app)
         if instant is not None:
-            results = await self._execute_plan(task, instant.commands, "instant:local", instant.spoken_reply)
+            ctx = {
+                "goal_id": task_id,
+                "revision": entry_revision,
+                "route": "instant",
+                "admission_ns": admission_ns,
+                "snapshot_ready_ns": now_monotonic_ns() if (self.active_app or self.elements) else None,
+            }
+            results = await self._execute_plan(task, instant.commands, "instant:local", instant.spoken_reply, trace_context=ctx)
             return {
                 "task": task.to_dict(),
                 "route": "instant",
@@ -649,7 +760,14 @@ class BrainSession:
                 param=routine_param,
             )
             if not resolution.needs_planner_handoff:
-                results = await self._execute_plan(task, resolution.commands, "routine:local")
+                ctx = {
+                    "goal_id": task_id,
+                    "revision": entry_revision,
+                    "route": "routine",
+                    "admission_ns": admission_ns,
+                    "snapshot_ready_ns": now_monotonic_ns() if (self.active_app or self.elements) else None,
+                }
+                results = await self._execute_plan(task, resolution.commands, "routine:local", trace_context=ctx)
                 return {
                     "task": task.to_dict(),
                     "route": "routine",
@@ -663,16 +781,82 @@ class BrainSession:
             if self.desktop is None:
                 task.status = "unavailable"
                 task.summary = "No authenticated desktop"
+                fail_trace = AttemptTrace(
+                    goal_id=task_id,
+                    revision=entry_revision,
+                    attempt_id=f"{task_id}:planner:0",
+                    route="planner",
+                    clock_origin=DEFAULT_CLOCK_ORIGIN,
+                )
+                fail_trace.mark("admission", monotonic_ns=admission_ns)
+                fail_trace.mark("visible_response")
+                self.telemetry.finalize_trace(
+                    fail_trace,
+                    cmd_id=self.next_cmd_id(),
+                    command="plan",
+                    mode=self.mode.value,
+                    provider="none",
+                    ok=False,
+                    failed_reason="unavailable",
+                )
                 return {"task": task.to_dict(), "results": [], "route": "planner"}
-            return await run_live_plan(self, task, scrubbed_text, redactions)
+            return await run_live_plan(self, task, scrubbed_text, redactions, admission_ns=admission_ns)
 
         # 4. General multi-model streaming planner with PrivacyShield audit
         full_prompt = describe(self, [], scrubbed_text)
         frame = self.latest_frame_jpeg if self.frame_observation == self.observation_id else None
-        provider_used, lines, inference_ms = await self.router.stream_plan(
-            prompt=full_prompt,
-            frame_jpeg=frame,
-        )
+        snapshot_ready_ns = now_monotonic_ns()
+        if hasattr(self.router, "last_timing"):
+            self.router.last_timing = None
+        try:
+            provider_used, lines, inference_ms = await self.router.stream_plan(
+                prompt=full_prompt,
+                frame_jpeg=frame,
+            )
+        except Exception:
+            fail_trace = AttemptTrace(
+                goal_id=task_id,
+                revision=entry_revision,
+                attempt_id=f"{task_id}:planner:error",
+                route="planner",
+                clock_origin=DEFAULT_CLOCK_ORIGIN,
+            )
+            fail_trace.mark("admission", monotonic_ns=admission_ns)
+            fail_trace.mark("snapshot_readiness", monotonic_ns=snapshot_ready_ns)
+            last_timing = getattr(self.router, "last_timing", None)
+            if isinstance(last_timing, dict) and last_timing.get("first_output_ns") is not None:
+                fail_trace.mark("first_model_output", monotonic_ns=int(last_timing["first_output_ns"]))
+            fail_trace.mark("visible_response")
+            failed_provider = (
+                str(last_timing.get("provider"))
+                if isinstance(last_timing, dict) and last_timing.get("provider")
+                else "none"
+            )
+            self.telemetry.finalize_trace(
+                fail_trace,
+                cmd_id=self.next_cmd_id(),
+                command="plan",
+                mode=self.mode.value,
+                provider=failed_provider,
+                ok=False,
+                failed_reason="planner_error",
+            )
+            raise
+        proposal_done_ns = now_monotonic_ns()
+        last_timing = getattr(self.router, "last_timing", None)
+        first_output_ns: int | None = None
+        external_intervals: dict[str, dict[str, Any]] = {}
+        if isinstance(last_timing, dict) and last_timing.get("clock_origin") == DEFAULT_CLOCK_ORIGIN:
+            if last_timing.get("first_output_ns") is not None:
+                first_output_ns = int(last_timing["first_output_ns"])
+            if last_timing.get("completed_ns") is not None:
+                proposal_done_ns = int(last_timing["completed_ns"])
+        else:
+            external_intervals["provider_reported_inference_ms"] = {
+                "clock_origin": "provider.reported",
+                "duration_ms": inference_ms,
+                "detail": "separate_clock_origin",
+            }
         self.privacy.record_egress(
             provider=provider_used,
             redactions=redactions,
@@ -681,14 +865,42 @@ class BrainSession:
             char_count=len(full_prompt),
         )
 
+        plan_ctx = {
+            "goal_id": task_id,
+            "revision": entry_revision,
+            "route": f"planner:{provider_used}",
+            "admission_ns": admission_ns,
+            "snapshot_ready_ns": snapshot_ready_ns,
+            "first_output_ns": first_output_ns,
+            "proposal_done_ns": proposal_done_ns,
+            "external_intervals": external_intervals,
+        }
         try:
             commands = [cmd for line in lines if (cmd := parse_command(line)) is not None]
         except CommandParseError:
             task.status = "parse_error"
             task.summary = "Invalid plan. No commands dispatched."
+            err_trace = self._make_trace(
+                cmd_id=self.next_cmd_id(),
+                provider_name=provider_used,
+                task=task,
+                admission_ns=admission_ns,
+                revision=entry_revision,
+                trace_context=plan_ctx,
+            )
+            err_trace.mark("visible_response")
+            self.telemetry.finalize_trace(
+                err_trace,
+                cmd_id=self.next_cmd_id(),
+                command="plan",
+                mode=self.mode.value,
+                provider=provider_used,
+                ok=False,
+                failed_reason="parse_error",
+            )
             results = []
         else:
-            results = await self._execute_plan(task, commands, provider_used)
+            results = await self._execute_plan(task, commands, provider_used, trace_context=plan_ctx)
         return {
             "task": task.to_dict(),
             "route": "planner",

@@ -13,6 +13,7 @@ from .goal_check import (activation_targets, activation_verdict, allows_textedit
                          requests_document, verify_goal)
 from .guardrails import PromptInjectionGuard
 from .protocol import AXElement
+from .telemetry import DEFAULT_CLOCK_ORIGIN, AttemptTrace, now_monotonic_ns
 
 if TYPE_CHECKING:
     from .server import BrainSession, TaskRecord
@@ -92,7 +93,8 @@ def describe(session: BrainSession, feedback: list[dict], goal: str) -> str:
 
 
 async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, redactions: dict,
-                        *, max_turns: int = 10, deadline: float = 90) -> dict:
+                        *, max_turns: int = 10, deadline: float = 90,
+                        admission_ns: int | None = None) -> dict:
     history, results, receipts = [], [], []
     used = None
     inference = 0.0
@@ -102,8 +104,52 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
     needs_document = requests_document(goal)
     new_editor = None
     pending_dispatch = False
+    goal_admission_ns = now_monotonic_ns() if admission_ns is None else admission_ns
+    active_turn_ctx: dict | None = None
+    active_turn_recorded = False
+
+    def record_turn_failure(status: str, message: str, *, ctx: dict | None = None,
+                            command: str = "plan") -> None:
+        nonlocal active_turn_recorded
+        if active_turn_recorded:
+            return
+        active_turn_recorded = True
+        info = ctx or active_turn_ctx or {}
+        trace = AttemptTrace(
+            goal_id=task.task_id,
+            revision=int(info.get("revision", session.observation_id)),
+            attempt_id=str(info.get("attempt_id") or f"{task.task_id}:turn:{turns}"),
+            route=str(info.get("route") or (f"planner:{used}" if used else "planner")),
+            clock_origin=DEFAULT_CLOCK_ORIGIN,
+        )
+        trace.mark("admission", monotonic_ns=int(info.get("admission_ns", goal_admission_ns)))
+        if (snap := info.get("snapshot_ready_ns")) is not None:
+            trace.mark("snapshot_readiness", monotonic_ns=int(snap))
+        if (first := info.get("first_output_ns")) is not None:
+            trace.mark("first_model_output", monotonic_ns=int(first))
+        if (prop := info.get("proposal_done_ns")) is not None:
+            trace.mark("proposal_completion", monotonic_ns=int(prop))
+        for name, ext in (info.get("external_intervals") or {}).items():
+            trace.record_external_interval(
+                name,
+                ext.get("duration_ms"),
+                clock_origin=str(ext.get("clock_origin", "provider.reported")),
+                detail=str(ext.get("detail", "")),
+            )
+        trace.mark("visible_response")
+        session.telemetry.finalize_trace(
+            trace,
+            cmd_id=session.next_cmd_id(),
+            command=command,
+            mode=session.mode.value,
+            provider=used or "none",
+            ok=False,
+            failed_reason=status,
+        )
 
     def finish(status, message):
+        if status not in {"completed", "response"}:
+            record_turn_failure(status, message)
         task.status, task.summary = status, message
         if status not in {"completed", "response", "stopped"}:
             task.commands_blocked += 1
@@ -135,13 +181,22 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
     try:
         async with asyncio.timeout(deadline):
             for turns in range(1, max_turns + 1):
+                turn_admission_ns = goal_admission_ns if turns == 1 else now_monotonic_ns()
+                active_turn_recorded = False
+                revision = session.observation_id
+                active_turn_ctx = {
+                    "goal_id": task.task_id,
+                    "revision": revision,
+                    "attempt_id": f"{task.task_id}:turn:{turns}",
+                    "route": "planner",
+                    "admission_ns": turn_admission_ns,
+                }
                 if session.stopped:
                     return finish("stopped", "Stopped")
                 if challenge_visible(session.elements):
                     return finish("handoff", "Complete human verification before continuing")
                 if blocker := session.is_visual_turn_blocked():
                     return finish("blocked", f"Capture blocked: {blocker}")
-                revision = session.observation_id
                 app = session.active_app
                 mode = session.mode
                 scope = session.scope_id
@@ -163,8 +218,42 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                     )
                     else None
                 )
-                used, lines, latency = await session.router.stream_plan(
-                    prompt=prompt, system=SYSTEM, frame_jpeg=frame)
+                snapshot_ready_ns = now_monotonic_ns()
+                active_turn_ctx["snapshot_ready_ns"] = snapshot_ready_ns
+                if hasattr(session.router, "last_timing"):
+                    session.router.last_timing = None
+                try:
+                    used, lines, latency = await session.router.stream_plan(
+                        prompt=prompt, system=SYSTEM, frame_jpeg=frame)
+                except Exception:
+                    last_timing = getattr(session.router, "last_timing", None)
+                    if isinstance(last_timing, dict):
+                        if last_timing.get("first_output_ns") is not None:
+                            active_turn_ctx["first_output_ns"] = int(last_timing["first_output_ns"])
+                        if isinstance(last_timing.get("provider"), str):
+                            used = last_timing["provider"]
+                    raise
+                proposal_done_ns = now_monotonic_ns()
+                last_timing = getattr(session.router, "last_timing", None)
+                first_output_ns = None
+                external_intervals = {}
+                if isinstance(last_timing, dict) and last_timing.get("clock_origin") == DEFAULT_CLOCK_ORIGIN:
+                    if last_timing.get("first_output_ns") is not None:
+                        first_output_ns = int(last_timing["first_output_ns"])
+                    if last_timing.get("completed_ns") is not None:
+                        proposal_done_ns = int(last_timing["completed_ns"])
+                else:
+                    external_intervals["provider_reported_inference_ms"] = {
+                        "clock_origin": "provider.reported",
+                        "duration_ms": latency,
+                        "detail": "separate_clock_origin",
+                    }
+                active_turn_ctx.update(
+                    route=f"planner:{used}",
+                    first_output_ns=first_output_ns,
+                    proposal_done_ns=proposal_done_ns,
+                    external_intervals=external_intervals,
+                )
                 inference += latency
                 session.privacy.record_egress(provider=used, redactions=redactions,
                                               frame_included=frame is not None,
@@ -182,6 +271,7 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                     rejected += 1
                     if session.observation_invalidated.is_set() and not await inspect(app, mode, scope):
                         return finish("stale", "Could not refresh the authorized target")
+                    record_turn_failure("stale", "Layout changed during planning")
                     history.append(dict(action="observe", app=app, status="stale",
                                         evidence="Layout changed. Use only current controls."))
                     continue
@@ -201,6 +291,11 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                         return finish("unverified", "No verified actions")
                     passed, latency = await verify_goal(session, goal, receipts, redactions)
                     inference += latency
+                    active_turn_ctx.setdefault("external_intervals", {})["goal_verification_ms"] = {
+                        "clock_origin": "provider.reported",
+                        "duration_ms": latency,
+                        "detail": "separate_verification_call",
+                    }
                     if session.stopped:
                         return finish("stopped", "Stopped")
                     if (session.active_app, session.mode, session.scope_id) != (app, mode, scope) or (
@@ -208,6 +303,35 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                         return finish("stale", "Observation changed during goal verification")
                     if not passed:
                         return finish("unverified", "Verified steps do not establish the full goal")
+                    done_trace = AttemptTrace(
+                        goal_id=task.task_id,
+                        revision=revision,
+                        attempt_id=active_turn_ctx["attempt_id"],
+                        route=active_turn_ctx["route"],
+                        clock_origin=DEFAULT_CLOCK_ORIGIN,
+                    )
+                    done_trace.mark("admission", monotonic_ns=turn_admission_ns)
+                    done_trace.mark("snapshot_readiness", monotonic_ns=snapshot_ready_ns)
+                    if first_output_ns is not None:
+                        done_trace.mark("first_model_output", monotonic_ns=first_output_ns)
+                    done_trace.mark("proposal_completion", monotonic_ns=proposal_done_ns)
+                    for name, ext in (active_turn_ctx.get("external_intervals") or {}).items():
+                        done_trace.record_external_interval(
+                            name,
+                            ext.get("duration_ms"),
+                            clock_origin=str(ext.get("clock_origin", "provider.reported")),
+                            detail=str(ext.get("detail", "")),
+                        )
+                    done_trace.mark("visible_response")
+                    session.telemetry.finalize_trace(
+                        done_trace,
+                        cmd_id=session.next_cmd_id(),
+                        command="done",
+                        mode=session.mode.value,
+                        provider=used,
+                        ok=True,
+                    )
+                    active_turn_recorded = True
                     return finish("completed", f"Goal checked against {len(receipts)} verified actions")
                 if cmd.kind in (K.SAY, K.ANSWER):
                     return finish("handoff", session.privacy.scrub_text(cmd.args.get("text", ""))[0][:240])
@@ -226,6 +350,7 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                         if rejected >= 2:
                             return finish("blocked", "No verified new document for this edit")
                         rejected += 1
+                        record_turn_failure("blocked", "No verified new document for this edit")
                         history.append(dict(action=cmd.kind.value, status="blocked",
                                             evidence="No input sent. First use new_document in TextEdit."))
                         continue
@@ -264,12 +389,15 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                     if rejected >= 2:
                         return finish("stale", "Planner referenced an unknown control")
                     rejected += 1
+                    record_turn_failure("stale", "Planner referenced an unknown control")
                     history.append(dict(action=cmd.kind.value, ref=cmd.element_ref, status="stale",
                                         app=app, evidence="No input sent. Use only listed, enabled controls."))
                     continue
                 previous_refs = set(session.elements)
                 pending_dispatch = not cmd.is_read_only
-                result = await session.process_command(cmd, provider_name=used, task=task)
+                result = await session.process_command(cmd, provider_name=used, task=task,
+                                                       trace_context=active_turn_ctx)
+                active_turn_recorded = True
                 pending_dispatch = False
                 results.append(result)
                 task.commands_dispatched += int(result.get("dispatched", False))

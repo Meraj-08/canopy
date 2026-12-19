@@ -2,24 +2,14 @@ import SwiftUI
 import CanopyBrainClient
 
 /// Live telemetry & safety state backing the native macOS Telemetry Dashboard.
+///
+/// Live instances start completely empty with zero invented providers or latency values.
+/// Any sample/fixture data is gated behind `TelemetryDashboardModel.demoFixture()` and
+/// explicitly marked with `isDemoFixture = true`.
 @MainActor
 public final class TelemetryDashboardModel: ObservableObject {
-    public struct ClockSample: Identifiable, Sendable, Equatable {
-        public let id = UUID()
-        public let label: String
-        public let p50Ms: Double
-        public let p95Ms: Double
-        public let budgetMs: Double
-
-        public init(label: String, p50Ms: Double, p95Ms: Double, budgetMs: Double) {
-            self.label = label
-            self.p50Ms = p50Ms
-            self.p95Ms = p95Ms
-            self.budgetMs = budgetMs
-        }
-
-        public var withinBudget: Bool { p95Ms <= budgetMs }
-    }
+    public typealias ClockSample = TelemetryClockSample
+    public typealias ProviderHealth = TelemetryProviderHealth
 
     public struct RedactionEvent: Identifiable, Sendable, Equatable {
         public let id = UUID()
@@ -36,46 +26,54 @@ public final class TelemetryDashboardModel: ObservableObject {
         }
     }
 
-    public struct ProviderHealth: Identifiable, Sendable, Equatable {
-        public let id: String
-        public let name: String
-        public let tier: String
-        public let circuitOpen: Bool
-        public let latencyMs: Double
-
-        public init(id: String, name: String, tier: String, circuitOpen: Bool, latencyMs: Double) {
-            self.id = id
-            self.name = name
-            self.tier = tier
-            self.circuitOpen = circuitOpen
-            self.latencyMs = latencyMs
-        }
-    }
-
-    @Published public var clocks: [ClockSample] = [
-        ClockSample(label: "Capture → FrameGate", p50Ms: 8.4, p95Ms: 14.2, budgetMs: 30.0),
-        ClockSample(label: "AX Tree Crawl", p50Ms: 11.2, p95Ms: 22.8, budgetMs: 45.0),
-        ClockSample(label: "Privacy Shield Scrub", p50Ms: 1.9, p95Ms: 4.1, budgetMs: 15.0),
-        ClockSample(label: "Policy Gate + HMAC", p50Ms: 0.4, p95Ms: 0.9, budgetMs: 5.0),
-        ClockSample(label: "Model First-Token", p50Ms: 245.0, p95Ms: 410.0, budgetMs: 650.0),
-        ClockSample(label: "CGEvent Dispatch", p50Ms: 3.1, p95Ms: 6.4, budgetMs: 20.0)
-    ]
-
-    @Published public var providers: [ProviderHealth] = [
-        ProviderHealth(id: "gemini", name: "Gemini 2.5 Flash Live", tier: "Cloud Primary", circuitOpen: false, latencyMs: 245),
-        ProviderHealth(id: "claude", name: "Claude 3.7 Sonnet", tier: "Cloud Fallback", circuitOpen: false, latencyMs: 390),
-        ProviderHealth(id: "openai", name: "GPT-4o Realtime", tier: "Cloud Fallback", circuitOpen: false, latencyMs: 320),
-        ProviderHealth(id: "ollama", name: "Ollama Local (Qwen2.5-VL)", tier: "100% Local Offline", circuitOpen: false, latencyMs: 180)
-    ]
-
+    @Published public var clocks: [ClockSample] = []
+    @Published public var providers: [ProviderHealth] = []
     @Published public var redactionLog: [RedactionEvent] = []
     @Published public var spentUSD: Double = 0.0
     @Published public var maxUSD: Double = 2.0
     @Published public var localOnlyMode: Bool = false
     @Published public var takeoverCount: Int = 0
     @Published public var selectedTab: Int = 0
+    @Published public private(set) var isDemoFixture: Bool = false
+    @Published public private(set) var aggregator = TelemetryAggregator()
 
-    public init() {}
+    public init(isDemoFixture: Bool = false) {
+        self.isDemoFixture = isDemoFixture
+    }
+
+    /// Explicit demo/fixture dashboard strictly separated from live telemetry state.
+    public static func demoFixture() -> TelemetryDashboardModel {
+        let model = TelemetryDashboardModel(isDemoFixture: true)
+        model.clocks = [
+            ClockSample(label: "Admission → Snapshot Ready", route: "demo:fixture", p50Ms: 8.4, p95Ms: 14.2, budgetMs: 30.0, sampleCount: 12, missingCount: 0, coldCount: 1, warmCount: 11, coldP50Ms: 14.2, warmP50Ms: 8.1),
+            ClockSample(label: "Snapshot → First Model Output", route: "demo:fixture", p50Ms: 245.0, p95Ms: 410.0, budgetMs: 650.0, sampleCount: 12, missingCount: 0, coldCount: 1, warmCount: 11, coldP50Ms: 410.0, warmP50Ms: 235.0),
+            ClockSample(label: "Native Commit → Observed Effect", route: "demo:fixture", p50Ms: 3.1, p95Ms: 6.4, budgetMs: 20.0, sampleCount: 12, missingCount: 0, coldCount: 1, warmCount: 11, coldP50Ms: 6.4, warmP50Ms: 3.0)
+        ]
+        model.providers = [
+            ProviderHealth(id: "demo:fixture", name: "Demo Fixture Planner", tier: "DEMO ONLY (not live)", route: "demo:fixture", circuitOpen: false, latencyMs: 245.0, sampleCount: 12, missingCount: 0)
+        ]
+        return model
+    }
+
+    public func ingestAttempt(_ attempt: TelemetryAttemptRecord) {
+        aggregator.ingestAttempt(attempt)
+        refreshFromAggregator()
+    }
+
+    public func ingestEvents(_ events: [TelemetryTimingEvent], clockOrigin: String = "brain.monotonic") {
+        aggregator.ingestEvents(events, clockOrigin: clockOrigin)
+        refreshFromAggregator()
+    }
+
+    public func applySnapshot(clocks: [ClockSample], providers: [ProviderHealth]) {
+        self.clocks = clocks
+        self.providers = providers
+    }
+
+    private func refreshFromAggregator() {
+        self.clocks = aggregator.clockSamples()
+        self.providers = aggregator.providerHealth()
+    }
 
     public func recordRedaction(category: String, source: String, count: Int = 1) {
         let event = RedactionEvent(category: category, source: source, count: count)
@@ -88,9 +86,9 @@ public final class TelemetryDashboardModel: ObservableObject {
     public func syncFromLiveSession(spentUSD: Double, maxUSD: Double, redactionCount: Int) {
         self.spentUSD = spentUSD
         self.maxUSD = max(0.01, maxUSD)
-        if redactionCount > redactionLog.reduce(0, { $0 + $1.count }) {
-            let delta = redactionCount - redactionLog.reduce(0, { $0 + $1.count })
-            recordRedaction(category: "privacy_shield", source: "live_frame", count: delta)
+        let recorded = redactionLog.reduce(0, { $0 + $1.count })
+        if redactionCount > recorded {
+            recordRedaction(category: "privacy_shield", source: "live_frame", count: redactionCount - recorded)
         }
     }
 
@@ -98,10 +96,14 @@ public final class TelemetryDashboardModel: ObservableObject {
         guard maxUSD > 0 else { return 0 }
         return min(1.0, max(0.0, spentUSD / maxUSD))
     }
+
+    public var hasTimingMeasurements: Bool {
+        clocks.contains(where: \.hasMeasurements)
+    }
 }
 
-/// Native macOS SwiftUI dashboard showing Canopy's 6-clock latency telemetry,
-/// BudgetGuard cap, Privacy Shield redaction log, and cloud-to-local failover.
+/// Native macOS SwiftUI dashboard showing Canopy's boundary latency telemetry,
+/// BudgetGuard cap, Privacy Shield redaction log, and observed provider health.
 public struct TelemetryDashboardView: View {
     @ObservedObject var model: TelemetryDashboardModel
     let onEmergencyStop: () -> Void
@@ -113,11 +115,14 @@ public struct TelemetryDashboardView: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 16) {
+            if model.isDemoFixture {
+                demoBanner
+            }
             headerBar
             budgetCard
             Picker("Section", selection: $model.selectedTab) {
-                Text("6-Clock Latency").tag(0)
-                Text("Providers").tag(1)
+                Text("Boundary Latency").tag(0)
+                Text("Providers (\(model.providers.count))").tag(1)
                 Text("Privacy Shield (\(model.redactionLog.count))").tag(2)
             }
             .pickerStyle(.segmented)
@@ -137,12 +142,24 @@ public struct TelemetryDashboardView: View {
         .frame(minWidth: 560, minHeight: 460)
     }
 
+    private var demoBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "flask.fill")
+                .foregroundStyle(.orange)
+            Text("DEMO FIXTURE — Synthetic sample data only. Not live measurements.")
+                .font(.caption.weight(.semibold))
+            Spacer()
+        }
+        .padding(8)
+        .background(Color.orange.opacity(0.15), in: RoundedRectangle(cornerRadius: 8))
+    }
+
     private var headerBar: some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
                 Label("Canopy Telemetry & Safety", systemImage: "waveform.path.ecg")
                     .font(.title2.bold())
-                Text("Real-time 6-clock latency · HMAC Policy Gate · Local Privacy Shield")
+                Text("Monotonic boundary timing · HMAC Policy Gate · Local Privacy Shield")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -183,44 +200,99 @@ public struct TelemetryDashboardView: View {
     }
 
     private var clocksSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(model.clocks) { sample in
-                HStack {
-                    Circle()
-                        .fill(sample.withinBudget ? Color.green : Color.orange)
-                        .frame(width: 8, height: 8)
-                    Text(sample.label)
-                        .font(.callout)
-                    Spacer()
-                    Text(String(format: "p50 %.1fms · p95 %.1fms", sample.p50Ms, sample.p95Ms))
-                        .font(.caption.monospacedDigit())
+        Group {
+            if model.clocks.isEmpty || !model.hasTimingMeasurements {
+                VStack(spacing: 8) {
+                    Image(systemName: "clock.badge.questionmark")
+                        .font(.largeTitle)
                         .foregroundStyle(.secondary)
-                    Text(String(format: "(≤ %.0fms)", sample.budgetMs))
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.tertiary)
+                    Text("No measurements")
+                        .font(.headline)
+                    Text("Boundary timings appear here after real actions or planner calls are recorded on a monotonic clock.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
                 }
-                .padding(.vertical, 4)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(model.clocks) { sample in
+                            HStack(alignment: .top) {
+                                Circle()
+                                    .fill(statusColor(for: sample))
+                                    .frame(width: 8, height: 8)
+                                    .padding(.top, 5)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(sample.label)
+                                        .font(.callout)
+                                    Text(sample.provenanceSummary)
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.tertiary)
+                                }
+                                Spacer()
+                                VStack(alignment: .trailing, spacing: 2) {
+                                    Text(sample.displaySummary)
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                    if let budgetMs = sample.budgetMs {
+                                        Text(String(format: "≤ %.0fms budget", budgetMs))
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                }
+                            }
+                            .padding(.vertical, 4)
+                        }
+                    }
+                }
             }
         }
     }
 
+    private func statusColor(for sample: TelemetryClockSample) -> Color {
+        guard let withinBudget = sample.withinBudget else { return .secondary }
+        return withinBudget ? .green : .orange
+    }
+
     private var providersSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ForEach(model.providers) { provider in
-                HStack {
-                    Image(systemName: provider.circuitOpen ? "bolt.slash.fill" : "checkmark.circle.fill")
-                        .foregroundStyle(provider.circuitOpen ? .red : .green)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(provider.name).font(.callout.weight(.medium))
-                        Text(provider.tier).font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Text(String(format: "%.0f ms", provider.latencyMs))
-                        .font(.caption.monospacedDigit())
+        Group {
+            if model.providers.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "server.rack")
+                        .font(.largeTitle)
                         .foregroundStyle(.secondary)
+                    Text("No measurements")
+                        .font(.headline)
+                    Text("No providers have been observed yet in this session.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
                 }
-                .padding(8)
-                .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(model.providers) { provider in
+                            HStack {
+                                Image(systemName: provider.circuitOpen ? "bolt.slash.fill" : "checkmark.circle.fill")
+                                    .foregroundStyle(provider.circuitOpen ? .red : .green)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(provider.name).font(.callout.weight(.medium))
+                                    Text("\(provider.tier) · route: \(provider.route) · n=\(provider.sampleCount)\(provider.missingCount > 0 ? " · missing=\(provider.missingCount)" : "")")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Text(provider.displayLatency)
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(8)
+                            .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+                        }
+                    }
+                }
             }
         }
     }

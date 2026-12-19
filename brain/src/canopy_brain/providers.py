@@ -688,6 +688,7 @@ class ModelRouter:
         self.failure_threshold = failure_threshold
         self.cooldown_s = cooldown_s
         self._circuits: dict[str, _CircuitState] = {s.full_name: _CircuitState() for s in specs}
+        self.last_timing: dict[str, Any] | None = None
 
     def _is_open(self, name: str, now: float) -> bool:
         st = self._circuits[name]
@@ -712,6 +713,7 @@ class ModelRouter:
         role: str = "planner",
     ) -> tuple[str, list[str], float]:
         """Stream lines from the first healthy, policy-approved provider within pre-flight budget."""
+        self.last_timing = None
         self.budget.check_before_call()
         now = time.monotonic()
         last_err: Exception | None = None
@@ -742,15 +744,29 @@ class ModelRouter:
                 role=role,
             )
 
+            started_ns = time.monotonic_ns()
+            first_output_ns: int | None = None
             t0 = time.perf_counter()
             lines: list[str] = []
             try:
                 async for line in adapter.stream_lines(prompt=prompt, system=system, frame_jpeg=frame_jpeg):
                     _check_no_nested_tool_line(line)
+                    if first_output_ns is None:
+                        first_output_ns = time.monotonic_ns()
                     lines.append(line)
                 if not lines:
                     raise RuntimeError("Provider returned no command")
+                completed_ns = time.monotonic_ns()
                 latency_ms = (time.perf_counter() - t0) * 1000.0
+                self.last_timing = {
+                    "clock_origin": "brain.monotonic",
+                    "provider": name,
+                    "started_ns": started_ns,
+                    "first_output_ns": first_output_ns,
+                    "completed_ns": completed_ns,
+                    "ok": True,
+                    "error": None,
+                }
                 self._circuits[name] = _CircuitState()  # reset on success
                 est_out = max(1, sum(len(l) for l in lines) // 4)
                 self.budget.settle(res, est_in, est_out)
@@ -771,6 +787,15 @@ class ModelRouter:
             except Exception as exc:  # noqa: BLE001
                 self.budget.mark_pending(res, reason=type(exc).__name__)
                 last_err = exc
+                self.last_timing = {
+                    "clock_origin": "brain.monotonic",
+                    "provider": name,
+                    "started_ns": started_ns,
+                    "first_output_ns": first_output_ns,
+                    "completed_ns": time.monotonic_ns(),
+                    "ok": False,
+                    "error": type(exc).__name__,
+                }
                 st = self._circuits[name]
                 st.failures += 1
                 if st.failures >= self.failure_threshold:
