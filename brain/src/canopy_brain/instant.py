@@ -74,6 +74,21 @@ def _resolve_app(raw: str) -> str | None:
     return APP_ALIASES.get(cleaned)
 
 
+def _normalize_instant_position(raw: str) -> str | None:
+    cleaned = " ".join(raw.lower().strip().split())
+    display = None
+    if m := re.search(r"\s+on\s+(?:display|monitor)\s+([1-9][0-9]?)$", cleaned):
+        display = int(m[1])
+        cleaned = cleaned[: m.start()].strip()
+    cleaned = re.sub(r"\s+(?:half|side|corner)$", "", cleaned)
+    cleaned = re.sub(r"\b(top|bottom)-(left|right)\b", r"\1 \2", cleaned)
+    if cleaned in ("maximise", "fullscreen", "full screen"):
+        cleaned = "maximize"
+    if cleaned not in {"left", "right", "center", "top left", "top right", "bottom left", "bottom right", "maximize"}:
+        return None
+    return f"{cleaned} on display {display}" if display is not None else cleaned
+
+
 def _detect_lang(text: str) -> str:
     if any("\u0900" <= ch <= "\u097F" for ch in text):
         return "hi"
@@ -191,17 +206,20 @@ def match_instant_command(text: str, last_app: str | None = None) -> InstantMatc
             spoken_reply="Going forward.",
         )
 
-    # Two-app split: "Open TextEdit left and Safari right"
-    m_split = re.match(
-        r"^(?:open\s+)?([a-zA-Z ]+?)\s+(left|right)\s+and\s+(?:open\s+)?([a-zA-Z ]+?)\s+(left|right)$",
+    # Two-app split with optional quadrants, center, and display targets:
+    # e.g. "Open TextEdit left and Safari right"
+    #      "Open Notes top-left on display 1 and Chrome bottom-right on display 2"
+    pos_pat = r"(?:top[ -]left|top[ -]right|bottom[ -]left|bottom[ -]right|left|right|center)(?:\s+(?:half|side|corner))?(?:\s+on\s+(?:display|monitor)\s+[1-9][0-9]?)?"
+    m_split = re.fullmatch(
+        rf"(?:open\s+)?([a-zA-Z ]+?)\s+(?:to\s+(?:the\s+)?)?({pos_pat})\s+and\s+(?:open\s+)?([a-zA-Z ]+?)\s+(?:to\s+(?:the\s+)?)?({pos_pat})",
         low,
     )
     if m_split:
         app1 = _resolve_app(m_split.group(1))
-        pos1 = m_split.group(2)
+        pos1 = _normalize_instant_position(m_split.group(2))
         app2 = _resolve_app(m_split.group(3))
-        pos2 = m_split.group(4)
-        if app1 and app2:
+        pos2 = _normalize_instant_position(m_split.group(4))
+        if app1 and app2 and pos1 and pos2:
             script = (
                 f'open "{app1}"\n'
                 f'move_window "{app1}" {pos1}\n'
@@ -214,6 +232,26 @@ def match_instant_command(text: str, last_app: str | None = None) -> InstantMatc
                 language=lang,
                 commands=parse_commands(script),
                 spoken_reply=f"Placed {app1} on the {pos1} and {app2} on the {pos2}.",
+            )
+
+    # English open + place: "Open Safari on the right on display 2" / "Open TextEdit top-left"
+    m_open_place_en = re.fullmatch(
+        rf"(?:open|launch|start)\s+([a-zA-Z ]+?)\s+(?:on\s+(?:the\s+)?|to\s+(?:the\s+)?)?({pos_pat}|maximize|maximise|full\s*screen)(?:\s+on\s+(?:display|monitor)\s+([1-9][0-9]?))?",
+        low,
+    )
+    if m_open_place_en:
+        app = _resolve_app(m_open_place_en.group(1))
+        raw_pos = m_open_place_en.group(2)
+        if m_open_place_en.group(3) and " on display " not in raw_pos and " on monitor " not in raw_pos:
+            raw_pos = f"{raw_pos} on display {m_open_place_en.group(3)}"
+        pos = _normalize_instant_position(raw_pos)
+        if app and pos:
+            script = f'open "{app}"\nmove_window "{app}" {pos}\ndone "{app} opened and moved {pos}"'
+            return InstantMatch(
+                intent="open_and_place",
+                language=lang,
+                commands=parse_commands(script),
+                spoken_reply=f"Opened {app} and placed it at {pos}.",
             )
 
     # Hindi open + place: "सफारी खोलो और इसे बाएं रखो"
@@ -265,10 +303,23 @@ def match_instant_command(text: str, last_app: str | None = None) -> InstantMatc
                 spoken_reply=f"Minimized {app}.",
             )
 
-    m_max = re.match(r"^(?:maximize|fullscreen)\s+(.+)$", low)
+    m_max = re.fullmatch(
+        r"(?:maximize|maximise|fullscreen|full screen)\s+(.+?)(?:\s+on\s+(?:display|monitor)\s+([1-9][0-9]?))?",
+        low,
+    )
     if m_max:
         app = _resolve_app(m_max.group(1)) or (last_app if m_max.group(1) == "it" else None)
         if app:
+            display = m_max.group(2)
+            if display:
+                return InstantMatch(
+                    intent="maximize_app",
+                    language=lang,
+                    commands=parse_commands(
+                        f'move_window "{app}" maximize on display {display}\ndone "Maximized {app} on display {display}"'
+                    ),
+                    spoken_reply=f"Maximized {app} on display {display}.",
+                )
             return InstantMatch(
                 intent="maximize_app",
                 language=lang,
@@ -276,19 +327,25 @@ def match_instant_command(text: str, last_app: str | None = None) -> InstantMatc
                 spoken_reply=f"Maximized {app}.",
             )
 
-    # Move app / "Move it to the left"
+    # Move app / "Move it to the left" / "Move Safari top-right on monitor 2"
     m_move = re.fullmatch(
         r"move\s+(.+?)\s+(?:to\s+(?:the\s+)?)?"
-        r"((?:top left|top right|bottom left|bottom right|left|right|center|maximize)"
-        r"(?: on display [1-9][0-9]?)?|frame -?[0-9]{1,6} -?[0-9]{1,6} [0-9]{1,6} [0-9]{1,6})",
+        r"((?:top[ -]left|top[ -]right|bottom[ -]left|bottom[ -]right|left|right|center|maximize|maximise|full\s*screen)"
+        r"(?:\s+(?:half|side|corner))?"
+        r"(?: on (?:display|monitor) [1-9][0-9]?)?|frame -?[0-9]{1,6} -?[0-9]{1,6} [0-9]{1,6} [0-9]{1,6})",
         low,
     )
     if m_move:
         target = m_move.group(1).strip()
-        pos = m_move.group(2)
-        if pos.startswith("frame "):
-            width, height = map(int, pos.split()[-2:])
+        raw_pos = m_move.group(2)
+        if raw_pos.startswith("frame "):
+            width, height = map(int, raw_pos.split()[-2:])
             if width < 160 or height < 100:
+                return None
+            pos = raw_pos
+        else:
+            pos = _normalize_instant_position(raw_pos)
+            if not pos:
                 return None
         app = _resolve_app(last_app or "") if target == "it" else _resolve_app(target)
         if app:
