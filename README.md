@@ -1,121 +1,74 @@
-# Canopy v2.0
+<p align="center">
+  <img src="Resources/CanopyIcon.png" width="174" height="174" alt="Pip, Canopy’s peach cloud companion, on the blue macOS app icon">
+</p>
 
-Canopy is a macOS desktop agent with a Swift client, a Python decision service and an MCP interface. It supports local English and Hindi text shortcuts, optional speech recognition and a bounded execution loop.
+<h1 align="center">Canopy</h1>
 
-[Live execution and test results](docs/live-execution.md) · [Freefall engineering review](docs/freefall.md) · [Skydive benchmark plan](docs/benchmark.md)
+<p align="center"><strong>A little cloud for getting things done on your Mac.</strong></p>
+<p align="center">Type or speak to Pip. Get a written reply, see where to click, or let Canopy take a supported step you authorize.</p>
+<p align="center">
+  <a href="#try-it-offline">Try it offline</a> ·
+  <a href="#how-canopy-helps">Modes &amp; Workspace</a> ·
+  <a href="#privacy-and-control">Privacy &amp; control</a> ·
+  <a href="#connect-an-agent">Agent setup</a>
+</p>
 
-## Current status
+## Try it offline
 
-The local Mac client can open and verify named applications, issue signed Accessibility actions and report missing evidence. A general planner can choose a fresh action after each verified result. The default demo provider cannot mutate the desktop through model-generated plans.
-
-GPT-4.1 mini completed two-app activation from text and from a randomized image on the development Mac. A separate native test verified TextEdit window placement, undo, English and Hindi insertion and selection while Calculator was frontmost. A later helper rebuild could not revalidate the draft in the interactive approval test. [P0 results and reproduction steps](docs/live-execution.md#p0-test-results) distinguish the passing runs from the remaining gaps. A matched Freefall comparison is still pending.
-
-## Quick Start
+With Python 3.11+ and `httpx` and `websockets` already installed, run this from the checkout:
 
 ```sh
-# From the repository root with Python 3.11 or newer
-python3 -m venv .venv
-source .venv/bin/activate
-python3 -m pip install httpx websockets
-
-# 1. Run the offline demo
 make demo
-
-# 2. Run all Canopy Brain unit & WebSocket integration tests
-make test-brain
-
-# 3. Build & test the native Swift 6 macOS app (macOS 14+, Swift 6)
-./scripts/bundle.sh
-make test-swift
-open dist/Canopy.app
 ```
 
-### Use the floating assistant
+The terminal demo previews a Hindi Calculator request and runs a scripted guide example. It uses no account, API key, network, microphone, screen capture, or desktop input. [Set up Python dependencies and build from source](docs/setup.md#quick-start).
 
-Canopy opens as a peach cloud at the top center of the display under the pointer. Click the cloud or press **Control–Space** to expand it. If macOS reserves that combination, check **Shortcut** in the leaf menu for the active shortcut. You can select another combination or turn it off.
+**Your first minute in the Mac app.** After building on macOS 14+ with Swift 6, open `dist/Canopy.app`. In Setup, try **Practice with Pip** on the sample note or open **More practice tools and troubleshooting → Preview a request locally** for a simulation. Then click Pip or press **Control–Space**, select **Dry run**, type `scroll down`, and choose **Preview goal**. Keep the demo route and media sharing off for the offline trial. If macOS uses the shortcut, check **Shortcut** in the leaf menu.
 
-1. Leave **Dry run** selected. Type `scroll down` in **Describe a goal** and choose **Preview goal**. The panel collapses while the request runs. A preview leaves the desktop unchanged.
-2. For voice input, choose **Voice input** and **Record**. Say “Canopy” followed by your request, then choose **Review transcript**. Check the text and submit it yourself. Opening the assistant does not start recording.
-3. **Stop** interrupts a run. Check the target if an action was already underway. Escape collapses the editor. **Hide Assistant** in the leaf menu also stops activity and clears the draft. Click Canopy in the Dock to bring it back. Choose **Open Workspace** from the Dock menu for saved prompts and history.
+## How Canopy helps
 
-**Guide** can point out controls without operating them. Guide, Background and Drive need an accessible window in a foreground app outside Canopy. Bring that window forward first, expand the cloud and check the mode before submitting. **Background** stays with the selected app. **Drive** can change focus and requires consent in Settings and a working input monitor. Both modes use **Run goal** and can change the desktop. macOS Accessibility access is needed for controls such as scrollbars. A rebuild signed ad hoc can require renewed permission.
+| Mode | What Pip does |
+| --- | --- |
+| **Dry run** | Previews a goal without posting desktop input. |
+| **Guide** | Points out supported controls so you can operate them yourself. |
+| **Background** | Acts on supported controls in the selected app through macOS Accessibility. |
+| **Drive** | Can change focus and use mouse and keyboard input. Requires explicit opt-in and a working input monitor. |
 
-The default `fake:demo` planner cannot operate the desktop through generated plans. Built-in commands such as `scroll down` can still perform real actions in Background or Drive when a supported control is available. Free-form planning needs a configured provider. Keep **Start local Canopy Brain automatically** enabled and the app in this checkout's `dist` directory so it can find `brain/src` and `.venv`.
+**Voice in, written replies out.** Use **Voice input → Record**, address Canopy in English or Hindi, then choose **Review transcript**. Edit the draft before submitting it. Continuous listening is a separate opt-in. Speech availability depends on the configured recognizer. [Voice setup and qualification](docs/voice-qualification.md).
 
-To check local dispatch without controlling another app, run the following from the repository root. The test uses an authenticated loopback connection to the Python brain and a windowless AppKit scrollbar. It checks both preview and signed Background dispatch without using desktop permissions, audio, or an account.
+**Open Workspace** from the panel or Dock menu for conversations, saved prompts, task history, and saved receipts. Step outcomes show what Canopy verified and where you need to inspect the target. Private mode keeps the chat in memory. [Workspace and storage controls](docs/connected-canopy.md#continue-in-the-workspace).
 
-```sh
-CANOPY_TEST_BRAIN_PYTHON="$PWD/.venv/bin/python3" swift test --jobs 1 --filter AssistantDispatchTests
-```
+## Privacy and control
 
-### Use Canopy from Claude Code, Codex, or Cursor (MCP)
+- **Choose what to share.** Microphone capture and **Share Window** are separate opt-ins. Grant only the macOS permissions you need to Canopy itself. Accessibility enables supported app controls, Screen Recording enables window capture, and Input Monitoring supports interruption. See the active target, grants and recipients in **Settings → Diagnostics & data recipients**.
+- **Choose where it goes.** A hosted planner may receive your request, sanitized Accessibility labels and a shared window image. Cloud speech recognition can send audio to its provider. **Local-only** blocks cloud routing and remote speech recognition. Dry run controls desktop input, and Workspace private mode controls conversation storage. [Data and retention details](docs/connected-canopy.md#know-what-is-saved-and-shared).
+- **Review before changes.** Canopy rechecks the authorized target before acting. Supported proposed edits wait for approval and stop on decline, expiry or a changed target. Handle sends, payments and deletions yourself. **Stop** cancels pending work. **Esc twice** also stops it when the input monitor is available. Inspect the target if input was already dispatched. [Execution and review details](docs/live-execution.md).
+- **Control planner spend.** Settings exposes the session BudgetGuard cap, cloud consent and provider chain. Provider API keys saved in the app go to macOS Keychain. External agents have their own billing and tool permissions.
 
-```sh
-# Start Canopy MCP server over stdio
-PYTHONPATH=brain/src python3 -m canopy_brain.cli mcp
-```
+## Connect an agent
 
-Without pairing, `canopy_run_task` is a local simulation. `canopy_observe` and `canopy_budget` describe that simulation only.
+- [Claude Code, Codex or Cursor via local stdio MCP](docs/setup.md#pair-an-agent-over-mcp). Unpaired requests simulate. Paired desktop requests require local Canopy approval.
+- [Standalone Claude Code pairing walkthrough](docs/setup.md#pair-standalone-claude-code-over-stdio).
+- [Optional Claude Code session and reviewed handoff](docs/setup.md#run-claude-code-as-an-external-agent). Enable it explicitly, choose a trusted workspace, and review what you share.
+- [Planner chain and failover setup](docs/setup.md#configure-a-planner-chain).
 
-For local pairing, generate a distinct random token for each host (for example, 32 random bytes encoded as hex). Give only that host the token via its stdio server’s `CANOPY_MCP_TOKEN` environment variable. Launch the Mac app with `CANOPY_MCP_PAIRS` set to the comma-separated lowercase SHA-256 hex digests of the exact token strings, excluding any trailing newline. Remove a digest and restart the app to revoke access. Keep tokens out of tool arguments and logs.
+## Compare desktop assistants
 
-Paired hosts submit `text` and a stable `request_id` through `canopy_run_task`. Canopy asks locally before running in the selected mode. Retry with identical text and ID to recover the same opaque `task_id`. Changing the text conflicts. Use `canopy_task_status` or `canopy_stop` with that task ID. Only the originating host can look up or cancel the task. Busy requests are never queued. After a restart, inspect unresolved work manually before requesting another occurrence.
+Public documentation checked **20 December 2026**. “Unverified” means the cited material did not establish the feature.
 
-### Pair standalone Claude Code with Canopy over stdio
+| Product | Desktop | Guidance and actions | Demo without an account |
+| --- | --- | --- | --- |
+| **Canopy** | macOS 14+, source build | English and Hindi input with written replies, Guide, and scoped desktop actions | Offline terminal demo and local Setup preview |
+| **[OpenAI Skydive](https://help.openai.com/en/articles/20001745-using-skydive-on-mac-and-windows)** | ChatGPT on macOS 26+ and Windows | Voice or typed requests, on-screen pointers and text, and desktop actions with permission | Unverified |
+| **[HeyClicky](https://www.heyclicky.com/for-mac)** | macOS 14.2+ and Windows | Voice or typed chat, on-screen drawings, dictation, and agents with app integrations | Unverified |
+| **[Freefall](https://github.com/walidboulanouar/freefall/releases/tag/v0.3.0)** | macOS 14+ on Apple silicon, Windows and Linux previews | Guide overlays, Background and Drive, and optional Live voice | Scripted offline demo |
 
-Use this path when you run Claude Code yourself. It requires a trusted Canopy checkout, the virtual environment and the built app from Quick Start. It does not start an ACP session, sign in, or access a hosted Claude service. No Canopy external-agent opt-in is needed.
+[OpenAI launch announcement](https://openai.com/index/meet-skydive/) · [HeyClicky changelog](https://www.heyclicky.com/changelog) · [Freefall project docs](https://github.com/walidboulanouar/freefall/blob/main/README.md)
 
-Quit any running Canopy instance. From the Canopy repository root, start the native owner with the digest printed by the launcher. Keep the terminal open.
+## Status and limits
 
-```sh
-root="$PWD"
-digest="$("$root/.venv/bin/python3" -I "$root/scripts/claude-mcp.py" --init)" &&
-  CANOPY_MCP_PAIRS="$digest" "$root/dist/Canopy.app/Contents/MacOS/Canopy"
-```
+This README describes the Mac app on `main`. The default demo planner cannot turn a generated plan into real desktop input. Supported built-in commands can act in Background or Drive when the target and permissions allow it. Free-form planning needs a configured provider. App support depends on the controls Canopy can observe and verify.
 
-In a second terminal at the same repository root, check for `"native": "available"`. Then register the server in the trusted project where you use Claude Code. Change directory after setting `root` if that is a different project.
+Real-device voice acceptance, clean-Mac distribution, and broad cross-app coverage are still qualification work. The [voice-gap handling](https://github.com/Meraj-08/canopy/pull/7) and [reply protocol cleanup](https://github.com/Meraj-08/canopy/pull/8) drafts are tracked separately from the current app behavior.
 
-```sh
-root="$PWD"
-"$root/.venv/bin/python3" -I "$root/scripts/claude-mcp.py" --status
-claude mcp add --scope local --transport stdio canopy -- "$root/.venv/bin/python3" -I "$root/scripts/claude-mcp.py"
-```
-
-Verify the server and its three paired tools in Claude Code with `/mcp`. A healthy native status only confirms the socket and token. Managed policy can still block [local MCP registration](https://code.claude.com/docs/en/mcp). Keep Canopy in dry-run mode for initial checks. Every new desktop goal requires native review.
-
-The launcher stores a reusable token at `~/.config/canopy/claude-mcp.token` with mode 600. Only the launcher and its MCP process need the token. Do not put it in Claude settings, prompts or source control. Local registration limits where Claude loads the server. Other processes running as your macOS user may still be able to read that file. To revoke, quit Canopy and relaunch without that digest, then run `claude mcp remove --scope local canopy` in the registered project. To rotate, retire the old token file before running `--init` again.
-
-### Run Claude Code as an external agent
-
-Install your own [Claude Code CLI](https://code.claude.com/docs/en/cli-reference) and [claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp). Use a compatible CLI (2.1.327 or later for current adapters). Canopy launches the adapter with `CLAUDE_CODE_EXECUTABLE` set to the local CLI. To select specific executables, set `CANOPY_CLAUDE_EXECUTABLE` and `CANOPY_CLAUDE_ACP_COMMAND` to absolute paths in the app's environment.
-
-1. Open **Claude Code…** in the workspace or **Open Claude Code External Agent…** in Settings. Enable the local integration. It starts disabled.
-2. Choose your sign-in method and click **Sign in via official Claude CLI**. Complete the official flow in your browser. If your organization requires a terminal, run `claude auth login` there and click **Refresh**. Never paste credentials into Canopy. Console uses API billing. Claude Code follows its own account billing and permissions outside Canopy's spend cap.
-3. Choose a trusted workspace. Optionally enable **Attach scoped paired Canopy MCP** before starting. **Start Session** opens an ACP conversation. Review permission requests individually. Canopy issues a temporary pairing token only for the MCP server. Native pairing, managed policy and tool discovery are separate checks. An attached server remains unverified until a matching tool appears. Desktop requests still require local Canopy review.
-4. To continue a typed Canopy task, finish or stop it and turn off Live. Keep the same goal or clear the draft to use the last goal. Expand **Review shared progress**, then choose **Hand off to Claude Code…** and **Send Handoff**. A different draft starts without the earlier action history. The transfer shares the goal, mode, target, summary and action evidence. Review these for private information before sending.
-5. **Cancel Turn** interrupts a response. **Hide Session** leaves the agent running. **Stop Session** ends the bridge and revokes its scoped pairing. Use Canopy's native stop for desktop work.
-
-The handoff records verified actions as complete and asks Claude to inspect uncertain effects before acting. Canopy blocks duplicate handoff IDs in memory. These instructions cannot guarantee what an external agent does with its own tools. Check uncertain changes before approving more work. The integration does not turn a consumer subscription into a planner route. Review [Anthropic's terms](https://code.claude.com/docs/en/legal-and-compliance) before distribution or hosting.
-
-For a local readiness check from the project root, run the following with the virtual environment active. The first command checks installation without invoking Claude. The second checks native MCP pairing using any configured host token.
-
-```sh
-PYTHONPATH=brain/src python3 -m canopy_brain.cli external-agent status --skip-auth-check
-PYTHONPATH=brain/src python3 -m canopy_brain.cli mcp --status
-```
-
-Disabled or unpaired checks return a nonzero exit status. Add `--enable-external-agent` to `external-agent status` and omit `--skip-auth-check` to query the CLI's sign-in status. The same opt-in flag applies to `external-agent login` and `external-agent run --cwd /path/to/workspace`. The run command accepts newline-delimited JSON on stdin, including `{"type":"cancel"}` and `{"type":"close"}`. For manually paired hosts, `--require-mcp` refuses startup if Canopy cannot attach the server.
-
-### Start the Multi-Model Brain Server with Failover & Spend Cap
-
-```sh
-PYTHONPATH=brain/src python3 -m canopy_brain.cli serve --provider gemini:gemini-2.5-flash,openrouter:anthropic/claude-sonnet-4,ollama:qwen2.5
-```
-
-## Architecture
-
-- **`protocol/canopy-protocol.v2.json`** — Formal JSON Schema for bidirectional WebSocket envelopes + 13-byte big-endian binary media frames (`screen_frame`, `audio_in`, `voice_out`), HMAC permits, undo, privacy audit, and budget reports.
-- **`brain/src/canopy_brain/`** — Model-agnostic streaming brain (`protocol.py`, `commands.py`, `instant.py`, `safety.py`, `providers.py`, `decider.py`, `routines.py`, `live.py`, `telemetry.py`, `server.py`, `mcp_server.py`, `cli.py`).
-- **`Sources/CanopyBrainClient/`** — Native Swift 6 WebSocket client (`BrainConnection`), perceptual `FrameGate`, `LocalPermitGuard`, `KillSwitchMonitor` (Esc×2), and `WindowUndoStack`.
-- **`Sources/CanopyOverlay/`** — Click-through SwiftUI visual annotation engine (`AnnotationStore`, `AnnotationOverlayView`, `ConfirmationPillView`) with secure-field exclusion and auto-fade caps.
-- **`Sources/Canopy*`** — Original verified `CanopyEngine`, `CanopyCore` SQLite journal, `CanopyDesktop`, `CanopyAX`, `CanopySpeech` (Apple Speech + offline Hindi Whisper GBNF), `CanopyBrowser`, `CanopyCamera`, and `CanopyPoster`.
+[Build and test](docs/setup.md#quick-start) · [Architecture](docs/architecture.md) · [Packaging](docs/packaging.md) · [Live execution evidence](docs/live-execution.md) · [Comparison methodology](docs/benchmark.md)
