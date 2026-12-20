@@ -41,7 +41,7 @@ public enum CompanionState: String, CaseIterable, Codable, Sendable {
     }
 }
 
-enum PipExpression {
+package enum PipExpression: Sendable {
     case neutral, listening, micActivity, working, reply
 }
 
@@ -61,7 +61,12 @@ public struct CompanionModel: Sendable, Equatable {
     private var micActive = false
     private var showingReply = false
 
-    var expression: PipExpression {
+    package enum Outcome: Sendable {
+        case finished, blocked, stopped, unverified
+    }
+    package private(set) var outcome: Outcome?
+
+    package var expression: PipExpression {
         if showingReply { return .reply }
         switch state {
         case .listening: return micActive && !reduceMotion ? .micActivity : .listening
@@ -90,6 +95,7 @@ public struct CompanionModel: Sendable, Equatable {
     }
 
     public mutating func transition(to newState: CompanionState, text: String? = nil, target: CGPoint? = nil) {
+        outcome = nil
         showingReply = false
         if state != .listening || newState != .listening {
             micActive = false
@@ -100,13 +106,29 @@ public struct CompanionModel: Sendable, Equatable {
         if let target { guidanceTarget = target }
     }
 
+    /// Only the structured task status determines the outcome. Summaries are display text.
+    package mutating func finishTask(status: String, text: String, listening: Bool) {
+        if status == "response" && showingReply { return }
+        transition(to: listening ? .listening : .idle, text: text)
+        switch status {
+        case "completed": outcome = .finished
+        case "blocked", "failed", "refused", "denied", "stale": outcome = .blocked
+        case "unverified": outcome = .unverified
+        case "stopped", "cancelled": outcome = .stopped
+        default: break
+        }
+    }
+
     public mutating func updateAudioLevel(_ level: Double) {
         guard state == .listening || state == .speaking else { return }
         audioLevel = level.isFinite ? min(1, max(0, level)) : 0
         guard state == .listening else { return }
         // Hysteresis on the streamer's scaled RMS. This detects sound, not speech.
         micActive = audioLevel >= (micActive ? 0.05 : 0.10)
-        if micActive { showingReply = false }
+        if micActive {
+            showingReply = false
+            outcome = nil
+        }
     }
 }
 

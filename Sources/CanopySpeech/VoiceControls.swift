@@ -1,4 +1,5 @@
 import AVFoundation
+import Accelerate
 import os
 import Speech
 import SwiftUI
@@ -84,16 +85,37 @@ struct MicrophoneContinuity {
     }
 }
 
-private final class StreamingMicrophone: Sendable {
-    private let position = OSAllocatedUnfairLock(initialState: TimeInterval.zero)
+/// The same scaled RMS thresholds as live input, with hysteresis around silence.
+enum VoiceMeter {
+    static func detectsSound(rms: Float, previouslyActive: Bool) -> Bool {
+        rms.isFinite && rms * 3 >= (previouslyActive ? 0.05 : 0.10)
+    }
+}
 
-    var elapsed: TimeInterval { position.withLock { $0 } }
+private final class StreamingMicrophone: Sendable {
+    private let meter = OSAllocatedUnfairLock(initialState: (elapsed: TimeInterval.zero, rms: Float.zero))
+
+    var elapsed: TimeInterval { meter.withLock { $0.elapsed } }
+    func takeLevel() -> Float {
+        meter.withLock {
+            let level = $0.rms
+            $0.rms = 0
+            return level
+        }
+    }
 
     func tap(for request: SFSpeechAudioBufferRecognitionRequest) -> AVAudioNodeTapBlock {
         { [self] buffer, _ in
             request.append(buffer)
             let duration = Double(buffer.frameLength) / buffer.format.sampleRate
-            position.withLock { $0 += duration }
+            var rms: Float = 0
+            if let data = buffer.floatChannelData, buffer.frameLength > 0 {
+                vDSP_rmsqv(data[0], vDSP_Stride(buffer.stride), &rms, vDSP_Length(buffer.frameLength))
+            }
+            meter.withLock { [rms] in
+                $0.elapsed += duration
+                $0.rms = max($0.rms, rms)
+            }
         }
     }
 }
@@ -145,6 +167,7 @@ package final class VoiceSession: ObservableObject {
     @Published var language = VoiceLanguage.english
     @Published var allowNetwork = false
     @Published package private(set) var status = ""
+    @Published package private(set) var hasSound = false
     @Published var model = Bundle.main.url(forResource: "ggml-base", withExtension: "bin")
     @Published var choosingModel = false
     @Published private(set) var state = VoiceState()
@@ -185,6 +208,7 @@ package final class VoiceSession: ObservableObject {
     }
 
     func cancel(_ message: String = "", activity: VoiceControlActivity = .idle) {
+        hasSound = false
         stoppedActivity = activity
         state.cancel()
         pressToken = nil
@@ -276,6 +300,7 @@ package final class VoiceSession: ObservableObject {
                     AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false
                 ])
                 self.recorder = recorder
+                recorder.isMeteringEnabled = true
                 guard recorder.record(forDuration: 30) else { return fail("Could not start the microphone.") }
             }
             guard state.advance(token) else { return fail("Could not start the microphone.") }
@@ -290,6 +315,15 @@ package final class VoiceSession: ObservableObject {
                     guard self.microphoneIsContinuous() else {
                         return self.fail("Microphone interrupted. Record again or type your request.")
                     }
+                    let rms: Float
+                    if let recorder = self.recorder {
+                        recorder.updateMeters()
+                        rms = pow(10, recorder.averagePower(forChannel: 0) / 20)
+                    } else {
+                        rms = self.streamingMicrophone?.takeLevel() ?? 0
+                    }
+                    let active = VoiceMeter.detectsSound(rms: rms, previouslyActive: self.hasSound)
+                    if active != self.hasSound { self.hasSound = active }
                 }
             }
             timeout = Task { [weak self] in
@@ -361,6 +395,7 @@ package final class VoiceSession: ObservableObject {
         guard microphoneIsContinuous(), state.advance(token) else {
             return fail("Microphone interrupted. Record again or type your request.")
         }
+        hasSound = false
         microphoneCheck?.cancel()
         microphoneCheck = nil
         continuity = nil

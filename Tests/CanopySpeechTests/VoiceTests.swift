@@ -3,6 +3,16 @@ import Testing
 @testable import CanopySpeech
 
 struct VoiceTests {
+    @Test func recordingMeterUsesHysteresisAndRejectsNonfiniteSamples() {
+        #expect(!VoiceMeter.detectsSound(rms: 0, previouslyActive: true))
+        #expect(!VoiceMeter.detectsSound(rms: 0.025, previouslyActive: false))
+        #expect(VoiceMeter.detectsSound(rms: 0.04, previouslyActive: false))
+        #expect(VoiceMeter.detectsSound(rms: 0.025, previouslyActive: true))
+        #expect(!VoiceMeter.detectsSound(rms: 0.01, previouslyActive: true))
+        #expect(!VoiceMeter.detectsSound(rms: .infinity, previouslyActive: false))
+        #expect(!VoiceMeter.detectsSound(rms: .nan, previouslyActive: true))
+    }
+
     @Test func activityFollowsActualCaptureAndTranscriptionPhases() throws {
         var state = VoiceState()
         #expect(VoiceControlActivity(phase: state.phase, stopped: .idle) == .idle)

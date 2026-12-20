@@ -32,6 +32,7 @@ struct LiveSessionRuntimeTests {
         session.setHUDVisible(true)
         session.sendCommand("Open Calculator", mode: .drive)
         #expect(session.statusLine.contains("consent"))
+        #expect(HUDActivity.resolve(companion: session.companion) == .blocked)
         defaults.set(true, forKey: "canopy.driveConsent")
         for mode in [BrainExecutionMode.drive, .guide, .background] {
             session.sendCommand("Open Calculator", mode: mode)
@@ -130,11 +131,14 @@ struct LiveSessionRuntimeTests {
             try await submit("Open Calculator")
             #expect(samples >= 2)
             #expect(session.statusLine.contains("Target changed"))
+            #expect(HUDActivity.resolve(companion: session.companion) == .blocked)
             try await submit("Explain the structure of this example project")
             #expect(session.statusLine.contains("Demo planner"))
+            #expect(HUDActivity.resolve(companion: session.companion) == .idle)
             #expect(session.usesDemoPlanner)
             try await submit("Open Calculator")
             #expect(session.statusLine.contains("Preview only"))
+            #expect(HUDActivity.resolve(companion: session.companion) == .idle)
             #expect(!session.statusLine.contains("Demo planner"))
             #expect(!session.liveEnabled)
         } catch {

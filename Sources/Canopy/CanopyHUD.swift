@@ -10,6 +10,8 @@ private final class HUDEditor: ObservableObject {
     @Published var voiceOpen = false
     @Published var optionsOpen = false
     @Published var hovering = false
+    @Published var arrived = false
+    @Published var composerVisible = false
 }
 
 /// The AppKit panel owns placement and key-window behavior. This view owns the
@@ -58,47 +60,81 @@ struct CanopyHUD: View {
     }
 
     private var sessionStatus: String? {
+        guard !phase.hidesSessionDetails else { return nil }
+        if voiceAvailable && (voice.activity == .blocked || voice.activity == .cancelled) { return nil }
         let status = liveSession.statusLine.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !status.isEmpty, status != "Ready",
               status.trimmingCharacters(in: CharacterSet(charactersIn: ".…")) != activity?.title else { return nil }
         return status
     }
 
+    private var liveMic: Bool { liveSession.micEnabled && liveSession.isLiveStreaming }
+
+    private var phase: HUDActivity {
+        HUDActivity.resolve(companion: liveSession.companion, running: liveSession.isRunning,
+                            voice: voice.activity, hasSound: voice.hasSound,
+                            reviewing: editor.transcript != nil || editor.reviewingVoice,
+                            liveMic: liveMic, sharing: liveSession.screenCaptureEnabled,
+                            requesting: liveSession.micEnabled && !liveMic,
+                            reduceMotion: reduceMotion)
+    }
+
     private var activity: (title: String, icon: String)? {
-        switch voice.activity {
-        case .preparing: return ("Checking microphone", "mic")
-        case .listening: return ("Listening", "waveform")
-        case .transcribing: return ("Transcribing", "waveform")
-        default: break
+        guard phase != .idle else { return nil }
+        let label = phase.label
+        if liveMic && phase != .listening && phase != .microphone {
+            return (label.title + " · Mic on", label.icon)
         }
-        if liveSession.isRunning {
-            switch liveSession.companion.state {
-            case .confirming: return ("Waiting for review", "hand.raised")
-            case .acting: return ("Acting", "cursorarrow")
-            default: return ("Working", "circle.dotted")
-            }
-        }
-        if liveSession.micEnabled && liveSession.isLiveStreaming { return ("Listening live", "waveform") }
-        if liveSession.screenCaptureEnabled && liveSession.isLiveStreaming { return ("Sharing screen", "rectangle.inset.filled") }
-        if liveSession.liveEnabled { return ("Live capture requested", "circle.dotted") }
-        return nil
+        return label
     }
 
     private var voiceStatus: String? {
-        if editor.transcript != nil || editor.reviewingVoice { return "Review the transcript before submitting." }
+        guard voiceAvailable else { return nil }
+        if capturingVoice { return expanded && voice.activity == .listening ? voice.status : nil }
+        if voice.activity == .cancelled && voice.status == "Stopped." { return nil }
+        if phase == .reviewing { return expanded ? "Review the transcript before submitting." : nil }
         return voice.activity == .readyForReview || voice.status.isEmpty ? nil : voice.status
     }
 
     var body: some View {
-        VStack(spacing: 5) {
+        VStack(spacing: expanded ? 5 : 2) {
             cloudButton
+                .offset(y: reduceMotion || editor.arrived ? 0 : 3)
+                .opacity(reduceMotion || editor.arrived ? 1 : 0.15)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.19), value: editor.arrived)
             if expanded {
                 composer
+                    .scaleEffect(reduceMotion || editor.composerVisible ? 1 : 0.96, anchor: .top)
+                    .opacity(reduceMotion || editor.composerVisible ? 1 : 0.6)
+                    .onAppear {
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+                            editor.composerVisible = true
+                        }
+                    }
+                    .onDisappear { editor.composerVisible = false }
             } else {
-                if let activity {
+                if let activity, canStop {
+                    HStack(spacing: 6) {
+                        Text(activity.title).font(.callout.weight(.medium))
+                        Button(role: .destructive, action: stop) {
+                            Image(systemName: "stop.fill")
+                                .font(.system(size: 10))
+                                .frame(width: 27, height: 27)
+                                .background(.primary.opacity(0.13), in: Circle())
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Stop")
+                        .help("Stop the current activity")
+                    }
+                    .padding(.leading, 11)
+                    .padding(.trailing, 2)
+                    .padding(.vertical, 2)
+                    .background(.regularMaterial, in: Capsule())
+                    .overlay { Capsule().strokeBorder(.primary.opacity(0.12)).allowsHitTesting(false) }
+                } else if let activity {
                     pill {
                         Label(activity.title, systemImage: activity.icon)
-                        if canStop { stopButton }
                     }
                 }
                 if let voiceStatus, voiceStatus != activity?.title {
@@ -110,7 +146,10 @@ struct CanopyHUD: View {
             }
         }
         .fixedSize()
-        .onAppear { focusComposer() }
+        .onAppear {
+            editor.arrived = true
+            focusComposer()
+        }
         .onChange(of: expanded) { _, _ in focusComposer() }
         .onChange(of: voiceAvailable) { _, available in
             if !available && capturingVoice { voice.stop() }
@@ -120,11 +159,7 @@ struct CanopyHUD: View {
 
     private var cloudButton: some View {
         Button { expanded.toggle() } label: {
-            CanopyHUDCloud(
-                listening: voice.activity == .listening || (liveSession.micEnabled && liveSession.isLiveStreaming),
-                working: liveSession.isRunning || voice.activity == .preparing || voice.activity == .transcribing,
-                blocked: voice.activity == .blocked
-            )
+            CanopyHUDCloud(activity: phase)
                 .scaleEffect(editor.hovering && !reduceMotion ? 1.035 : 1)
                 .contentShape(CloudOutline())
                 .frame(width: 60, height: 47)
@@ -133,6 +168,7 @@ struct CanopyHUD: View {
         .onHover { editor.hovering = $0 }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: editor.hovering)
         .accessibilityLabel(expanded ? "Collapse Canopy" : "Open Canopy")
+        .accessibilityValue(phase == .microphone ? "Listening, sound detected" : activity?.title ?? "Ready")
         .help(expanded ? "Collapse Canopy" : "Open Canopy")
     }
 
@@ -307,11 +343,13 @@ struct CanopyHUD: View {
         .accessibilityHint("Open Canopy to read the full message")
     }
 
+    private func stop() {
+        if capturingVoice { voice.stop() }
+        if liveSession.isRunning || liveSession.liveEnabled { liveSession.emergencyStop(reason: "Stopped") }
+    }
+
     private var stopButton: some View {
-        Button(role: .destructive) {
-            if capturingVoice { voice.stop() }
-            if liveSession.isRunning || liveSession.liveEnabled { liveSession.emergencyStop(reason: "Stopped") }
-        } label: {
+        Button(role: .destructive, action: stop) {
             Label("Stop", systemImage: "stop.fill").font(.caption.weight(.semibold))
         }
         .buttonStyle(.bordered)
@@ -352,11 +390,12 @@ struct CanopyHUD: View {
         let goal = editor.draft
         expanded = false
         fieldFocused = false
+        // Once explicitly submitted, show the command result even if admission fails.
+        editor.reviewingVoice = false
+        voice.reset()
         liveSession.sendCommand(goal, mode: liveSession.activeMode)
         if liveSession.isRunning {
             editor.draft = ""
-            editor.reviewingVoice = false
-            voice.reset()
             editor.voiceOpen = false
             editor.optionsOpen = false
         } else {

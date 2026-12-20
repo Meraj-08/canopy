@@ -1,10 +1,14 @@
 import SwiftUI
 
 /// Pip's face uses the 60 × 45 point cloud as its coordinate system.
-struct PipFace: View {
+package struct PipFace: View {
     let expression: PipExpression
     private let ink = Color(red: 0.22, green: 0.125, blue: 0.15)
-    var body: some View {
+    package init(expression: PipExpression) {
+        self.expression = expression
+    }
+
+    package var body: some View {
         Canvas { c, _ in
             let working = expression == .working
             let mic = expression == .micActivity

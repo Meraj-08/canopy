@@ -96,7 +96,7 @@ final class LiveSessionController: ObservableObject {
         } else {
             return true
         }
-        companion.transition(to: isLiveStreaming ? .listening : .stopped, text: statusLine)
+        companion.finishTask(status: "blocked", text: statusLine, listening: isLiveStreaming)
         return false
     }
     private var executor: DesktopActionExecutor?
@@ -373,6 +373,7 @@ final class LiveSessionController: ObservableObject {
         grant = pending
         isRunning = true
         statusLine = "Review paired client request"
+        companion.transition(to: .confirming, text: statusLine)
         reviewPanel.presentGoal(text, mode: activeMode) { [weak self] approved in
             guard let self, self.grant == pending else { return }
             guard approved else { self.declineExternal(); return }
@@ -389,6 +390,7 @@ final class LiveSessionController: ObservableObject {
         release(stopped: true)
         isRunning = false
         statusLine = "Paired client request stopped"
+        companion.finishTask(status: "stopped", text: statusLine, listening: isLiveStreaming)
     }
 
     private var grant: ExecutionBroker.Grant?
@@ -443,7 +445,10 @@ final class LiveSessionController: ObservableObject {
         let target = foreground()
         guard canStart(mode, target: target) else { return }
         selectMode(mode)
-        guard reserve(trimmed, mode: mode) else { return }
+        guard reserve(trimmed, mode: mode) else {
+            companion.finishTask(status: "blocked", text: statusLine, listening: isLiveStreaming)
+            return
+        }
         beginHandoffProgress(goal: trimmed, mode: mode)
         start(trimmed, mode: mode, target: target)
     }
@@ -477,7 +482,7 @@ final class LiveSessionController: ObservableObject {
                 guard requestedGeneration == generation else { return }
                 overlayController.clearGuidance()
                 statusLine = "Brain error: \(error.localizedDescription)"
-                companion.transition(to: .stopped, text: statusLine)
+                companion.finishTask(status: "failed", text: statusLine, listening: isLiveStreaming)
                 overlayController.update(annotations: annotationStore.items, companion: companion)
                 isRunning = taskStarted
                 if !taskStarted { release(stopped: true) }
@@ -527,6 +532,7 @@ final class LiveSessionController: ObservableObject {
                 guard current == generation, currentMedia == mediaGeneration else { return }
                 micEnabled = false
                 statusLine = "Microphone error: \(error.localizedDescription)"
+                companion.finishTask(status: "failed", text: statusLine, listening: false)
             }
         }
     }
@@ -596,6 +602,7 @@ final class LiveSessionController: ObservableObject {
         beginHandoffProgress(goal: "", mode: activeMode)
         isRunning = true
         statusLine = "Undo requested"
+        companion.transition(to: .thinking, text: statusLine)
         Task { @MainActor in
             guard connection === conn, authority?.activeRevision == turn else { return }
             do { try await conn.sendUndoRequest() }
@@ -1143,6 +1150,7 @@ final class LiveSessionController: ObservableObject {
                 isRunning = true
                 beginHandoffProgress(goal: "", mode: activeMode)
                 statusLine = "Checking voice target…"
+                companion.transition(to: .thinking, text: statusLine)
                 try await observeTarget(on: conn, target: boundTarget, voiceQuery: requestID)
             } catch {
                 if connection === conn { emergencyStop(reason: "Could not refresh the voice target") }
@@ -1208,8 +1216,10 @@ final class LiveSessionController: ObservableObject {
             isRunning = false
             if case .instantReply = event {
                 companion.displayReply(summary, listening: isLiveStreaming)
+            } else if guided {
+                companion.transition(to: .guiding, text: statusLine)
             } else {
-                companion.transition(to: guided ? .guiding : (isLiveStreaming ? .listening : .idle), text: statusLine)
+                companion.finishTask(status: status, text: statusLine, listening: isLiveStreaming)
             }
             overlayController.update(annotations: annotationStore.items, companion: companion)
 
@@ -1228,6 +1238,7 @@ final class LiveSessionController: ObservableObject {
                 try await beginCapture()
             } catch {
                 statusLine = "Live stream error: \(error.localizedDescription)"
+                companion.finishTask(status: "failed", text: statusLine, listening: false)
             }
 
         case .liveState("stopped"):
@@ -1246,7 +1257,7 @@ final class LiveSessionController: ObservableObject {
             await stopLiveMedia(notifyBrain: false)
             guard !Task.isCancelled else { return }
             statusLine = message
-            companion.transition(to: .idle, text: message)
+            companion.finishTask(status: "blocked", text: message, listening: false)
 
         case .voiceOut:
             // Live replies are text only. PCM neither plays nor drives the face.
@@ -1255,7 +1266,7 @@ final class LiveSessionController: ObservableObject {
         case .error(let msg):
             overlayController.clearGuidance()
             statusLine = "Error: \(msg)"
-            companion.transition(to: isLiveStreaming ? .listening : .stopped, text: statusLine)
+            companion.finishTask(status: "failed", text: statusLine, listening: isLiveStreaming)
             // A rejected second command or bad packet does not finish the worker.
             isRunning = taskStarted
             if !taskStarted { release(stopped: true) }
