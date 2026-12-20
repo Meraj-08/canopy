@@ -6,7 +6,8 @@ import Testing
 @MainActor
 struct CanopyHUDTests {
     @Test func fitsCompactExpandedAndLongStatusOffscreen() throws {
-        let session = LiveSessionController()
+        let defaults = try #require(UserDefaults(suiteName: UUID().uuidString))
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
         let idle = try render(session, expanded: false, name: "compact")
         #expect(idle.width == 120)
         #expect(idle.height == 94)
@@ -39,7 +40,7 @@ struct CanopyHUDTests {
         let content = CanopyHUD(liveSession: session, expanded: .constant(expanded), openWorkspace: {})
         let renderer = ImageRenderer(content: content
             .environment(\.colorScheme, scheme)
-            .environment(\.accessibilityReduceMotion, true))
+            .transaction { $0.disablesAnimations = true })
         renderer.scale = 2
         let image = try #require(renderer.cgImage)
         if let directory = ProcessInfo.processInfo.environment["CANOPY_HUD_RENDER_DIR"] {

@@ -80,6 +80,10 @@ final class LiveSessionController: ObservableObject {
         overlayController.showsCompanion = false
         if !visible {
             emergencyStop(reason: "Canopy hidden")
+        } else if statusLine == "Canopy hidden" {
+            // Keep any warning appended by emergencyStop for an unresolved write.
+            statusLine = "Ready"
+            companion.transition(to: .idle, text: statusLine)
         }
     }
 

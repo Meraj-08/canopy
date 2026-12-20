@@ -321,7 +321,7 @@ struct CanopyHUD: View {
             Image(systemName: icon)
                 .font(.system(size: 13, weight: .medium))
                 .frame(width: 28, height: 27)
-                .background(selected ? .primary.opacity(0.1) : .clear, in: RoundedRectangle(cornerRadius: 7))
+                .background(Color.primary.opacity(selected ? 0.1 : 0), in: RoundedRectangle(cornerRadius: 7))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

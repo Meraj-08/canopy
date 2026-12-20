@@ -59,6 +59,18 @@ struct LiveSessionRuntimeTests {
         #expect(await manager.ownerToken == nil)
         session.setHUDVisible(true)
         #expect(!session.isRunning && !session.liveEnabled)
+        #expect(session.statusLine == "Ready" && session.companion.state == .idle)
+        #expect(session.connectionState == .stopped)
+    }
+
+    @Test func reopeningKeepsAnUnresolvedWriteWarning() {
+        let session = LiveSessionController(defaults: settings, foreground: { nil })
+        session.setHUDVisible(false)
+        let warning = "Canopy hidden. A desktop change may have occurred. Check the target."
+        session.statusLine = warning
+        session.setHUDVisible(true)
+        #expect(session.statusLine == warning)
+        #expect(session.companion.state == .stopped)
     }
 
     @Test func rejectsSelfPrivateAppsAndWindowOrProcessSubstitution() throws {
