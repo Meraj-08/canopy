@@ -41,6 +41,7 @@ public struct CanopySettingsView: View {
     @AppStorage("canopy.autoStartBrain") private var autoStartBrain = true
 
     @StateObject private var keyEditor = SettingsKeyEditorModel()
+    @State private var showDiagnostics = false
 
     public var body: some View {
         let mode = BrainIntegrationMode(rawValue: integrationModeRaw) ?? .canopyUsesPlanner
@@ -117,6 +118,12 @@ public struct CanopySettingsView: View {
                 }
             }
 
+            Section("Privacy & Support") {
+                Button("Diagnostics & data recipients…") { showDiagnostics = true }
+                Text("See current capture, permissions, recipients, and fixed recovery steps. Copy an allowlisted report without goals, content, paths, credentials, audio, or images.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
             Section("Safety, Speed & Spend Cap") {
                 Toggle("Allow Drive mode (real mouse & keyboard)", isOn: $driveConsent)
                 Toggle("Review proposed edits before applying them", isOn: $confirmations)
@@ -144,6 +151,9 @@ public struct CanopySettingsView: View {
                 controller: liveSession.claudeExternalAgent,
                 draftGoal: ""
             )
+        }
+        .sheet(isPresented: $showDiagnostics) {
+            CanopyDiagnosticsView(liveSession: liveSession)
         }
     }
 }

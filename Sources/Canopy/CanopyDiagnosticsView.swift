@@ -1,0 +1,240 @@
+import AppKit
+import CanopyBrainClient
+import SwiftUI
+
+/// Read-only recipient and failure diagnostics for the command panel, Workspace, and Settings.
+/// Opening this view only rereads local permission state. It never requests access,
+/// probes a provider, starts capture, or opens another application.
+public struct CanopyDiagnosticsView: View {
+    @ObservedObject var liveSession: LiveSessionController
+    @Environment(\.dismiss) private var dismiss
+    @State private var permissions = PermissionManager.currentSnapshot()
+    @State private var copied = false
+
+    init(liveSession: LiveSessionController) {
+        self.liveSession = liveSession
+    }
+
+    public var body: some View {
+        let snapshot = CanopyDiagnosticsModel.snapshot(
+            liveSession: liveSession,
+            permissions: permissions
+        )
+        VStack(spacing: 0) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Label("Diagnostics & data recipients", systemImage: "stethoscope")
+                        .font(.title2.bold())
+                    Text("Current local state, fixed remedies, and a content-free support report.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+            .padding(20)
+
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    section("Current session") {
+                        stateRow("Mode", value: modeTitle(snapshot.activeMode))
+                        stateRow("Canopy Brain", value: connectionTitle(snapshot.connectionState))
+                        stateRow("App target", value: snapshot.targetTitle)
+                        stateRow("Microphone capture", value: snapshot.microphoneCaptureTitle)
+                        stateRow("Window capture", value: snapshot.windowCaptureTitle)
+                        if snapshot.unresolvedEffectCount > 0 {
+                            Label(
+                                "\(snapshot.unresolvedEffectCount) unresolved desktop effect(s) need manual inspection.",
+                                systemImage: "exclamationmark.triangle.fill"
+                            )
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+
+                    section("Who can receive data") {
+                        recipientRow(
+                            "Planner",
+                            recipient: snapshot.plannerRecipient,
+                            detail: snapshot.integrationMode == .externalAgentUsesCanopy
+                                ? "The external agent’s own planner and recipients are outside Canopy’s visibility."
+                                : "Can receive the typed goal and sanitized Accessibility labels when a request is submitted. Dry run can still use a hosted planner."
+                        )
+                        if let fallback = snapshot.plannerFallbackRecipient {
+                            stateRow("Configured planner fallback", value: fallback.title)
+                        }
+                        recipientRow(
+                            "Speech-to-text",
+                            recipient: snapshot.speechRecipient,
+                            detail: snapshot.speechRecipient == .openAI
+                                ? "With live OpenAI transcription, captured audio is sent before wake-word filtering. Nothing is sent while microphone capture is off."
+                                : "Receives microphone audio only when speech capture is active. Nothing is sent while microphone capture is off."
+                        )
+                        recipientRow(
+                            "Window images",
+                            recipientTitle: snapshot.windowRecipientTitle,
+                            detail: "Only an eligible, authorized single-window image can be shared. Ambiguous or secure scope holds the image; this panel does not inspect it."
+                        )
+                        if snapshot.localOnly {
+                            Label("Local-only privacy mode blocks cloud planner fallbacks and remote transcription in the planner path.", systemImage: "lock.shield")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+
+                    section("Permissions on this Mac") {
+                        permissionRow(.accessibility, granted: snapshot.permissions.accessibility)
+                        permissionRow(.screenRecording, granted: snapshot.permissions.screenRecording)
+                        permissionRow(.microphone, granted: snapshot.permissions.microphone)
+                        permissionRow(.inputMonitoring, granted: snapshot.permissions.inputMonitoring)
+                        permissionRow(.camera, granted: snapshot.permissions.camera)
+                        Text("Not granted can include not yet requested or restricted. Use the named macOS Privacy & Security pane yourself; this sheet has no grant or settings-launch controls.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    section("Recommended next steps") {
+                        if snapshot.issues.isEmpty {
+                            Label("No actionable issue is visible in the available state.", systemImage: "checkmark.circle")
+                                .foregroundStyle(.green)
+                            Text("Unknown route, target, or last-frame details remain unknown; Canopy does not fill those gaps with a probe.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            ForEach(snapshot.issues, id: \.self) { issue in
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(issue.title).font(.callout.weight(.semibold))
+                                    Text(issue.remedy)
+                                        .font(.callout)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                if issue != snapshot.issues.last { Divider() }
+                            }
+                        }
+                    }
+
+                    section("Support report") {
+                        Text("Allowlisted state only. Goals, replies, free-form failures, Accessibility content, paths, endpoints, app identifiers, credentials, audio, and images are never included.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(snapshot.supportReport)
+                            .font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(10)
+                            .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8))
+                        HStack {
+                            Button(copied ? "Copied" : "Copy support report") {
+                                copyReport(snapshot.supportReport)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            if copied {
+                                Text("Only the report above was copied.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+                .padding(20)
+            }
+        }
+        .frame(width: 660, height: 720)
+        .onAppear(perform: refreshPermissions)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshPermissions()
+        }
+    }
+
+    private func refreshPermissions() {
+        permissions = PermissionManager.currentSnapshot()
+    }
+
+    private func copyReport(_ report: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(report, forType: .string)
+        copied = true
+    }
+
+    private func section<Content: View>(
+        _ title: String,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title).font(.headline)
+            content()
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func stateRow(_ title: String, value: String) -> some View {
+        LabeledContent {
+            Text(value)
+                .multilineTextAlignment(.trailing)
+                .textSelection(.enabled)
+        } label: {
+            Text(title).foregroundStyle(.secondary)
+        }
+    }
+
+    private func recipientRow(
+        _ title: String,
+        recipient: CanopyDiagnosticRecipient,
+        detail: String
+    ) -> some View {
+        recipientRow(title, recipientTitle: recipient.title, detail: detail)
+    }
+
+    private func recipientRow(
+        _ title: String,
+        recipientTitle: String,
+        detail: String
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title).font(.callout.weight(.semibold))
+            Text(recipientTitle).textSelection(.enabled)
+            Text(detail)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func permissionRow(_ permission: CanopyPermission, granted: Bool) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(permission.rawValue)
+            Spacer()
+            Label(granted ? "Granted" : "Not granted", systemImage: granted ? "checkmark.circle.fill" : "xmark.circle")
+                .foregroundStyle(granted ? .green : .secondary)
+        }
+        .accessibilityLabel("\(permission.rawValue): \(granted ? "granted" : "not granted")")
+    }
+
+    private func modeTitle(_ mode: BrainExecutionMode) -> String {
+        switch mode {
+        case .dryRun: "Dry run"
+        case .guide: "Guide"
+        case .background: "Background"
+        case .drive: "Drive"
+        }
+    }
+
+    private func connectionTitle(_ state: BrainConnectionState) -> String {
+        switch state {
+        case .disconnected: "Disconnected"
+        case .connecting: "Connecting"
+        case .connected: "Connected"
+        case .stopped: "Stopped"
+        }
+    }
+}
