@@ -1,0 +1,2 @@
+{"cmd_id":"0001","command":"scroll down","mode":"drive","provider":"instant:local","ok":true,"clock_origin":"brain.monotonic","route":"instant","boundaries_ns":{"admission":1000000000,"observed_effect":1020000000},"spans_ms":{"observed_effect_ms":20.0},"end_to_end_ms":20.0}
+{"cmd_id":"0002","command":"click ok","mode":"drive","provider":"fake:demo","ok":true,"clock_origin":"client.monotonic","route":"planner:fake:demo","boundaries_ns":{"admission":500000000,"observed_effect":560000000},"spans_ms":{"observed_effect_ms":60.0},"end_to_end_ms":60.0}
