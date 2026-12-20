@@ -57,12 +57,19 @@ except ImportError:  # Standalone before runtime lead's subscription.py is merge
             self.code = code
             self.detail = detail
 
+    def image_mime_type(image: bytes) -> str | None:
+        if image.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image/png"
+        if image.startswith(b"\xff\xd8\xff"):
+            return "image/jpeg"
+        return None
 
-ROUTE_ID = "codex-app-server"
+
+ROUTE_ID = "codex-acp"
 SUPPORTED_ROUTE_IDS: tuple[str, ...] = (
+    "codex-acp",
     "codex-app-server",
     "codex-subscription",
-    "codex-acp",
 )
 
 OFFICIAL_DOCS: tuple[str, ...] = (
@@ -1248,7 +1255,7 @@ class CodexSubscriptionAdapter:
             raise SubscriptionError("model_unverified", "Choose one exact Codex model identifier.")
 
         for image in images:
-            if not isinstance(image, (bytes, bytearray)) or image_mime_type(image) is None:
+            if not isinstance(image, (bytes, bytearray)) or image_mime_type(bytes(image)) is None:
                 raise SubscriptionError(
                     "unsupported",
                     "Subscription planner images must be JPEG or PNG.",
@@ -1327,9 +1334,10 @@ class CodexSubscriptionAdapter:
 
             input_items: list[dict[str, Any]] = [{"type": "text", "text": user}]
             for idx, image_bytes in enumerate(images):
-                extension = "png" if image_mime_type(image_bytes) == "image/png" else "jpg"
+                raw_image = bytes(image_bytes)
+                extension = "png" if image_mime_type(raw_image) == "image/png" else "jpg"
                 img_path = Path(turn_dir.name) / f"frame_{idx}.{extension}"
-                img_path.write_bytes(bytes(image_bytes))
+                img_path.write_bytes(raw_image)
                 os.chmod(img_path, 0o600)
                 input_items.append({"type": "localImage", "path": str(img_path)})
 

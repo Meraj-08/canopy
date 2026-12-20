@@ -10,13 +10,14 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
 from typing import Any
+from unittest.mock import AsyncMock, patch
 
 from canopy_brain import subscription_codex as mod
 from canopy_brain.provider_routes import Billing, Capability, Identity
 
 PNG_FIXTURE = mod.PNG_SIGNATURE + b"\x00\x00\x00\rIHDRfake-png-bytes"
+JPEG_FIXTURE = b"\xff\xd8\xff\xe0\x00\x10JFIFfake-jpeg-bytes"
 
 
 class FakeCodexTransport:
@@ -548,19 +549,21 @@ class CodexSubscriptionAdapterTests(unittest.IsolatedAsyncioTestCase):
                 if item.get("type") == "localImage":
                     p = Path(item["path"])
                     observed_image_paths.append(p)
-                    observed_image_existed.append(p.is_file() and p.read_bytes() == PNG_FIXTURE)
+                    expected_bytes = PNG_FIXTURE if p.suffix == ".png" else JPEG_FIXTURE
+                    observed_image_existed.append(p.is_file() and p.read_bytes() == expected_bytes)
 
         handler, state = make_standard_handler(on_turn_start=inspect_turn)
         async def spawn(b, e, c): return FakeCodexTransport(handler)
 
         async with mod.make_adapter(binary_path="/bin/codex", transport_factory=spawn) as adapter:
+            self.assertEqual(adapter.route_id, "codex-acp")
             ev = await adapter.discover()
             self.assertTrue(ev.available)
             out1 = await adapter.complete(
                 model="gpt-5.4",
                 system="Output Canopy commands.",
                 user="Focus the search bar",
-                images=[PNG_FIXTURE],
+                images=[PNG_FIXTURE, JPEG_FIXTURE],
             )
             out2 = await adapter.complete(
                 model="gpt-5.4",
@@ -580,9 +583,11 @@ class CodexSubscriptionAdapterTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(ts["approvalPolicy"], "on-request")
             self.assertEqual(ts["config"], {"mcp_servers": {}, "web_search": "disabled"})
             self.assertIn("PLANNER-ONLY ISOLATION BOUNDARY", ts["developerInstructions"])
-        # PNG existed during turn and was cleaned up immediately afterward
-        self.assertEqual(observed_image_existed, [True])
-        self.assertFalse(observed_image_paths[0].exists())
+        # PNG and JPEG existed with matching extensions during turn and were cleaned up afterward
+        self.assertEqual(observed_image_existed, [True, True])
+        self.assertEqual([p.suffix for p in observed_image_paths], [".png", ".jpg"])
+        for p in observed_image_paths:
+            self.assertFalse(p.exists())
 
     @patch.object(mod.CodexSubscriptionAdapter, "_read_rate_limits", new=_verified_billing_fixture)
     async def test_complete_blocks_model_mismatch_bad_image_and_missing_vision(self):
@@ -765,6 +770,45 @@ class CodexSubscriptionAdapterTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(mod.SubscriptionError) as caught:
                 await adapter.complete(model="gpt-5.4", system="sys", user="u", images=[])
             self.assertEqual(caught.exception.code, "quota_exhausted")
+
+    async def test_subprocess_transport_passes_documented_isolation_flags(self):
+        fake_proc = AsyncMock()
+        fake_proc.stderr = None
+        fake_proc.stdin = None
+        fake_proc.stdout = None
+        fake_proc.returncode = 0
+        with patch("asyncio.create_subprocess_exec", return_value=fake_proc) as mock_exec:
+            transport = await mod.SubprocessCodexTransport.spawn(
+                "/usr/local/bin/codex",
+                {"PATH": "/usr/local/bin"},
+                "/tmp",
+            )
+            await transport.aclose()
+
+        called_args = mock_exec.call_args.args
+        self.assertEqual(
+            called_args,
+            (
+                "/usr/local/bin/codex",
+                "app-server",
+                "--listen",
+                "stdio://",
+                "-c",
+                "mcp_servers={}",
+                "-c",
+                'web_search="disabled"',
+                "-c",
+                "features.shell_tool=false",
+                "-c",
+                "features.view_image=false",
+                "-c",
+                "features.hooks=false",
+                "-c",
+                "features.multi_agent=false",
+                "-c",
+                "features.memories=false",
+            ),
+        )
 
 
 if __name__ == "__main__":
