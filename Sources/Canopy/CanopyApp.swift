@@ -109,7 +109,7 @@ private struct MenuBarHost: View {
             HStack {
                 Menu("Shortcut") {
                     Picker("Global assistant shortcut", selection: Binding(
-                        get: { shortcut.preferred }, set: shortcut.select
+                        get: { shortcut.preferred }, set: { shortcut.select($0) }
                     )) {
                         ForEach(AssistantShortcut.allCases, id: \.self) {
                             Text($0.title).tag($0)
