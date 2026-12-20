@@ -235,7 +235,7 @@ class TestEditReview(ReviewFixture):
         await self.read("error")
         self.approve(key)
         action = (await self.read("action.execute")).data
-        self.post("ax.elements", active_app=APP, elements=[self.field])
+        self.post("ax.elements", cmd_id=action["cmd_id"], active_app=APP, elements=[self.field])
         self.post("action.result", cmd_id=action["cmd_id"], ok=True, verified=True, evidence="AX value matched")
         second = (await self.read("confirm.request")).data
         self.assertNotEqual(second["review_id"], key)

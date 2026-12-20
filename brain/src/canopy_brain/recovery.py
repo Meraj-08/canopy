@@ -186,7 +186,14 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                         *, max_turns: int = 10, deadline: float = 90,
                         admission_ns: int | None = None) -> dict:
     # Cleanup may settle a completed stream or leave an interrupted call reserved.
-    outcome = await _run_live_plan(session, task, goal, redactions, max_turns, deadline, admission_ns)
+    # Require command-tagged observations throughout the task, including batch
+    # planners and inspections that outlive the producer.
+    tracked = session.tracked_observations
+    session.tracked_observations = True
+    try:
+        outcome = await _run_live_plan(session, task, goal, redactions, max_turns, deadline, admission_ns)
+    finally:
+        session.tracked_observations = tracked
     outcome["budget"] = session.budget.report()
     return outcome
 
@@ -258,6 +265,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     async def inspect(app, mode, scope, *, delay=0):
         """Refresh the exact authorized scope. An inspection never becomes an effect receipt."""
         revision = session.observation_id
+        window = session.bound_window_id
         if delay:
             try:
                 await asyncio.wait_for(session.observation_invalidated.wait(), delay / 1000)
@@ -272,7 +280,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 result = await session.process_command(Command(K.INSPECT, "inspect", {"app": app}), task=task)
         except TimeoutError:
             return False
-        return (result["ok"] and session.observation_id > revision
+        return (result["ok"] and session.observation_id == revision + 1
+                and (window is None or window == session.bound_window_id)
                 and not session.observation_invalidated.is_set()
                 and (session.active_app, session.mode, session.scope_id) == (app, mode, scope))
 
@@ -519,8 +528,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 fresh = (session.observation_id == revision + 1 and bool(session.active_app)
                          and not session.observation_invalidated.is_set()
                          and not session.scope_revoked and not session.capture_held)
+                window_changed = binding.window_id is not None and session.bound_window_id != binding.window_id
                 if session.target_app != target or (cmd.kind not in (K.OPEN, K.NEW_DOCUMENT)
-                                                    and session.scope_id != scope):
+                                                    and (session.scope_id != scope or window_changed)):
                     return finish("stale", "Authorized target changed after dispatch")
                 if not result["ok"]:
                     if not (fresh and result.get("status") not in ("timeout", "stopped")

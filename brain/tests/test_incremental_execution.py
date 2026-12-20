@@ -244,6 +244,25 @@ class TestIncrementalExecution(ReviewFixture):
         await self.status("stale")
         self.assertTrue(self.closed.is_set())
 
+    async def test_correlated_result_from_different_window_cannot_seed_next_turn(self):
+        async def chunks():
+            if len(self.requests) > 1:
+                yield delta('say "Wrong window"\n')
+                return
+            yield delta("focus #1\n")
+            await asyncio.Future()
+
+        scope = "11111111-1111-1111-1111-111111111111"
+        self.post("ax.elements", active_app=APP, window_id=41, scope_id=scope, elements=[self.field])
+        await self.start(chunks)
+        cmd_id = await self.action()
+        self.post("ax.elements", active_app=APP, window_id=42, scope_id=scope,
+                  elements=[self.field], cmd_id=cmd_id)
+        self.result(cmd_id)
+        await self.status("stale")
+        self.assertEqual(len(self.requests), 1)
+        self.assertTrue(self.closed.is_set())
+
     async def test_stop_during_risk_cancels_both_tasks(self):
         started, cancelled = asyncio.Event(), asyncio.Event()
 
@@ -328,12 +347,19 @@ class TestIncrementalExecution(ReviewFixture):
 class TestLegacyStream(ReviewFixture):
     options = dict(mode="drive", drive_consent=True)
 
+    async def test_batch_fallback_also_requires_correlated_observation(self):
+        self.session.router.stream_plan = AsyncMock(return_value=("local:batch", ["focus #1"], 1))
+        await self.assert_untagged_rejected()
+
     async def test_streamed_action_requires_correlated_observation_without_task_events(self):
         async def lines(**params):
             yield "test:fixture", "focus #1", 1
             await asyncio.Future()
 
         self.session.router.stream_plan_lines = lines
+        await self.assert_untagged_rejected()
+
+    async def assert_untagged_rejected(self):
         self.post("input.text.append", text="Find the draft field")
         action = (await self.read("action.execute")).data
         self.post("ax.elements", active_app=APP, elements=[self.field])

@@ -737,7 +737,7 @@ class BrainSession:
         elif not cmd.is_read_only and result.get("dispatch_certainty") != "not_sent":
             self.undo_stack.clear()
         if (cmd.kind == CommandKind.SCROLL and result["ok"] and result["status"] == "verified"
-                and (self.tracked_observations or live_turn is not None)
+                and self.tracked_observations
                 and certainty == "observed_effect" and str(result.get("evidence") or "").strip()
                 and self.observation_id == revision + 1 and self.mode == proposed_mode
                 and scroll_target and scroll_target == self._scroll_target() and scroll_scope == self.scope_id):
@@ -1470,9 +1470,9 @@ class CanopyBrainServer:
                         or (task_events and env.session is None)):
                     await emit("error", {"code": "no_session", "message": "Session mismatch"})
                     continue
-                # A streamed turn always requires a command-tagged snapshot, even
+                # Live planning always requires a command-tagged snapshot, even
                 # when the client did not subscribe to task lifecycle events.
-                bind_observation = task_events or bool(session.planner_producers)
+                bind_observation = session.tracked_observations
                 if env.type == "planner.model.switch":
                     await request_model_switch(env)
                 elif env.type == "confirm.reply":
