@@ -4,6 +4,25 @@ struct CursorPlacement: Equatable {
     let frame: CGRect
     let tip: CGPoint
 
+    func interpolated(to destination: Self, progress: CGFloat) -> Self {
+        if progress == 0 { return self }
+        if progress == 1 { return destination }
+
+        func mixCoordinate(_ start: CGFloat, _ end: CGFloat) -> CGFloat {
+            let delta = end - start
+            if delta.isFinite { return start + progress * delta }
+            // Opposite finite endpoints can overflow when subtracted.
+            return (1 - progress) * start + progress * end
+        }
+
+        func mix(_ a: CGPoint, _ b: CGPoint) -> CGPoint {
+            CGPoint(x: mixCoordinate(a.x, b.x), y: mixCoordinate(a.y, b.y))
+        }
+        return Self(
+            frame: CGRect(origin: mix(frame.origin, destination.frame.origin), size: destination.frame.size),
+            tip: mix(tip, destination.tip))
+    }
+
     // Both systems use logical points. Only the primary screen defines the Y flip.
     static func resolve(axFrame: CGRect, screens: [CGRect]) -> Self? {
         guard let primary = screens.first, !axFrame.isInfinite, axFrame.size.width > 0, axFrame.size.height > 0,
@@ -120,17 +139,13 @@ public final class CursorOverlay {
             if canMove { startArrival() }
             return
         }
+        let start = CursorPlacement(frame: previous, tip: oldTip)
         motion = Task { [weak self] in
             for step in 1...10 {
                 guard !Task.isCancelled else { return }
                 let t = CGFloat(step) / 10
                 let progress = t * t * (3 - 2 * t)
-                func mix(_ a: CGPoint, _ b: CGPoint) -> CGPoint {
-                    CGPoint(x: a.x + progress * (b.x - a.x), y: a.y + progress * (b.y - a.y))
-                }
-                self?.present(CursorPlacement(
-                    frame: CGRect(origin: mix(previous.origin, placement.frame.origin), size: placement.frame.size),
-                    tip: mix(oldTip, placement.tip)))
+                self?.present(start.interpolated(to: placement, progress: progress))
                 try? await Task.sleep(for: .milliseconds(12))
             }
             guard !Task.isCancelled else { return }

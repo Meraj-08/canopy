@@ -6,6 +6,35 @@ import CoreGraphics
 struct CursorGeometryTests {
     let primary = CGRect(x: 0, y: 0, width: 1440, height: 900)
 
+    @Test func testStationaryPathAndExactArrival() {
+        let start = CursorPlacement(frame: CGRect(x: 100, y: 200, width: 100, height: 100),
+                                    tip: CGPoint(x: 50, y: 40))
+        let destination = CursorPlacement(frame: start.frame, tip: CGPoint(x: 0.1, y: 0.2))
+        for progress: CGFloat in [0, 0.5, 1] {
+            #expect(start.interpolated(to: start, progress: progress) == start)
+            #expect(start.interpolated(to: destination, progress: progress).frame == start.frame)
+        }
+        #expect(start.interpolated(to: destination, progress: 1) == destination)
+    }
+
+    @Test func testInterpolationAcrossExtremeFiniteCoordinates() {
+        let limit = CGFloat.greatestFiniteMagnitude
+        let start = CursorPlacement(frame: CGRect(x: -limit, y: limit, width: 100, height: 100),
+                                    tip: CGPoint(x: 10, y: 20))
+        let destination = CursorPlacement(frame: CGRect(x: limit, y: -limit, width: 100, height: 100),
+                                          tip: CGPoint(x: 30, y: 40))
+        #expect(start.interpolated(to: destination, progress: 0) == start)
+        #expect(start.interpolated(to: destination, progress: 1) == destination)
+        for progress: CGFloat in [0.25, 0.5, 0.75] {
+            let sample = start.interpolated(to: destination, progress: progress)
+            #expect(sample.frame.origin.x.isFinite)
+            #expect(sample.frame.origin.y.isFinite)
+        }
+        let midpoint = start.interpolated(to: destination, progress: 0.5)
+        #expect(midpoint.frame.origin == .zero)
+        #expect(midpoint.tip == CGPoint(x: 20, y: 30))
+    }
+
     @Test func testMixedDisplayOriginsAndEdges() throws {
         let left = CGRect(x: -1280, y: -120, width: 1280, height: 1024)
         let above = CGRect(x: 0, y: 900, width: 1920, height: 1080)
