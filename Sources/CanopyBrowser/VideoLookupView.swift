@@ -11,8 +11,13 @@ private final class VideoLookupForm: ObservableObject {
 
 /// A deliberate, read-only lookup in an isolated embedded browser.
 public struct VideoLookupView: View {
-    @StateObject private var page = BrowserPage(.video, isPrivateOrIncognito: true, scopedVideoLookup: true)
+    @StateObject private var page = makePage()
     @StateObject private var form = VideoLookupForm()
+
+    // Swift 6.1 crashes lowering BrowserPage's default arguments inside the StateObject autoclosure.
+    private static func makePage() -> BrowserPage {
+        BrowserPage(.video, isPrivateOrIncognito: true, scopedVideoLookup: true)
+    }
 
     public init() {}
 
