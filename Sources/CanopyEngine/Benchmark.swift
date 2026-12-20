@@ -18,12 +18,19 @@ public enum BenchmarkScenario: String, Codable, CaseIterable, Sendable {
     }
 
     public func accepts(_ receipt: RunReceipt) -> Bool {
-        guard receipt.version == 1, receipt.phase == expectedPhase,
+        guard ReceiptSchema.accepts(receipt.version), receipt.phase == expectedPhase,
               receipt.timeline.first?.phase == .started,
               receipt.timeline.last?.phase == expectedPhase,
               receipt.timeline.first?.index == 0,
               receipt.observations >= receipt.goals.count,
               receipt.actions >= 0, receipt.observations > 0 else { return false }
+        if let certainty = receipt.dispatchCertainty {
+            guard certainty == RunReceipt.deriveCertainty(
+                actions: receipt.actions, phase: receipt.phase, timeline: receipt.timeline
+            ) else { return false }
+        } else if receipt.version >= ReceiptSchema.current {
+            return false
+        }
         var active = 0
         var verified = 0
         var actions = 0

@@ -4,24 +4,53 @@ import Foundation
 @MainActor
 public final class ReceiptArchive {
     public enum Failure: LocalizedError, Equatable {
-        case unavailable, busy, corrupt
+        case unavailable, busy, corrupt, notFound
 
         public var errorDescription: String? {
             switch self {
             case .unavailable: "Private run history storage is unavailable."
             case .busy: "Another Canopy process is updating run history. Try again."
             case .corrupt: "Run history could not be validated. The original file is unchanged."
+            case .notFound: "No matching unresolved effect."
             }
         }
     }
 
-    private struct Snapshot: Codable {
-        let version: Int
-        let receipts: [RunReceipt]
+    public struct HistoryClearReport: Equatable, Sendable {
+        public let removedReceipts: Int
+        public let preservedUnresolved: Int
+        public let warning: String?
+
+        public static func warning(for count: Int) -> String {
+            let noun = count == 1 ? "effect" : "effects"
+            return "\(count) unresolved \(noun) kept until acknowledged."
+        }
+    }
+
+    private struct SnapshotProbe: Decodable {
+        let version: Int?
+        let receipts: [RunReceipt]?
+        let unresolved: [UnresolvedEffectRecord]?
+    }
+
+    private struct Envelope: Codable {
+        var schema: Int
+        var kind: String
+        var receipt: RunReceipt?
+        var effect: UnresolvedEffectRecord?
+    }
+
+    private struct Loaded {
+        var receipts: [RunReceipt] = []
+        var effects: [UnresolvedEffectRecord] = []
+        var original: stat?
+        var badLines: [String] = []
+        var needsRewrite = false
     }
 
     public static let limit = 20
     private static let file = "receipts.json"
+    private static let quarantineFile = "receipts.quarantine"
     private static let maxBytes = 1_048_576
     private let root: URL?
     private let components: [String]
@@ -38,26 +67,122 @@ public final class ReceiptArchive {
     }
 
     public func list() throws -> [RunReceipt] {
-        try access(.read) { $0 }
+        try load().receipts
     }
 
-    /// The caller enables persistence explicitly. This API stores only fields
-    /// from RunReceipt. Commands, excerpts and application names are excluded.
+    public func unresolvedEffects() throws -> [UnresolvedEffectRecord] {
+        try load().effects.filter { !$0.reconciled }
+    }
+
+    /// The caller enables persistence explicitly. Stored fields are the sanitized
+    /// receipt projection. Prompts, secrets and URL queries are not written.
     public func append(_ receipt: RunReceipt) throws {
-        try Self.validate(receipt)
-        try access(.write) { items in
-            items.removeAll { $0.id == receipt.id }
-            items.insert(receipt, at: 0)
-            items = Array(items.prefix(Self.limit))
+        let clean = receipt.sanitized()
+        try Self.validate(clean)
+        try mutate { loaded in
+            loaded.receipts.removeAll { $0.id == clean.id }
+            loaded.receipts.insert(clean, at: 0)
+            loaded.receipts = Array(loaded.receipts.prefix(Self.limit))
         }
     }
 
-    public func clear() throws {
-        try access(.clear) { _ in () }
+    public func recordUnresolved(_ record: UnresolvedEffectRecord) throws {
+        let clean = record.sanitized()
+        guard clean.isStructurallyValid else { throw Failure.corrupt }
+        try mutate { loaded in
+            loaded.effects.removeAll { $0.effectID == clean.effectID && !$0.reconciled }
+            loaded.effects.insert(clean, at: 0)
+        }
+    }
+
+    /// Marks an open effect resolved. The record stays in the ledger until a clear
+    /// that is allowed to remove it. `possibly_sent` is not a reconciliation result.
+    public func reconcile(effectID: String, certainty: DispatchCertainty, reason: String) throws {
+        guard certainty != .possiblySent, let safeReason = LedgerRedaction.auditOrRedacted(reason),
+              LedgerRedaction.acceptsAuditToken(safeReason) else { throw Failure.corrupt }
+        var found = false
+        try mutate { loaded in
+            for index in loaded.effects.indices where loaded.effects[index].effectID == effectID
+                && !loaded.effects[index].reconciled {
+                found = true
+                let current = loaded.effects[index]
+                loaded.effects[index] = UnresolvedEffectRecord(
+                    schema: current.schema, id: current.id, effectID: current.effectID,
+                    attemptID: current.attemptID, receiptID: current.receiptID, certainty: certainty,
+                    reason: safeReason, comparison: current.comparison, route: current.route,
+                    timing: current.timing, cost: current.cost, reconciled: true
+                )
+            }
+            guard found else { throw Failure.notFound }
+        }
+    }
+
+    public func exportJSON() throws -> Data {
+        let loaded = try load()
+        return LedgerExport.json(receipts: loaded.receipts, effects: loaded.effects)
+    }
+
+    public func exportMarkdown() throws -> String {
+        let loaded = try load()
+        return LedgerExport.markdown(receipts: loaded.receipts, effects: loaded.effects)
+    }
+
+    /// Removes saved receipts. Unresolved effects stay, with a warning, until
+    /// `acknowledgeUnresolved` is true. A fully unreadable file is quarantined and removed
+    /// so a later append can recover; it contains no recoverable effect records.
+    @discardableResult
+    public func clear(acknowledgeUnresolved: Bool = false) throws -> HistoryClearReport {
+        guard let dir = try folder(create: false) else {
+            return HistoryClearReport(removedReceipts: 0, preservedUnresolved: 0, warning: nil)
+        }
+        defer { Darwin.close(dir) }
+        return try withLock(dir) {
+            let raw: (data: Data, info: stat)
+            do {
+                guard let read = try Self.readRaw(dir) else {
+                    return HistoryClearReport(removedReceipts: 0, preservedUnresolved: 0, warning: nil)
+                }
+                raw = read
+            } catch Failure.corrupt {
+                try Self.removeFile(in: dir)
+                return HistoryClearReport(removedReceipts: 0, preservedUnresolved: 0, warning: nil)
+            }
+
+            let loaded: Loaded
+            do {
+                var parsed = try Self.interpret(raw.data)
+                parsed.original = raw.info
+                loaded = parsed
+            } catch Failure.corrupt {
+                if let text = String(data: raw.data, encoding: .utf8) {
+                    try Self.appendQuarantine([text], in: dir)
+                }
+                try Self.removeFile(in: dir, matching: raw.info)
+                return HistoryClearReport(removedReceipts: 0, preservedUnresolved: 0, warning: nil)
+            }
+
+            if !loaded.badLines.isEmpty {
+                try Self.appendQuarantine(loaded.badLines, in: dir)
+            }
+            let open = loaded.effects.filter { !$0.reconciled }
+            if !open.isEmpty && !acknowledgeUnresolved {
+                let kept = Loaded(receipts: [], effects: open, original: raw.info)
+                try Self.commit(kept, in: dir, force: true)
+                return HistoryClearReport(
+                    removedReceipts: loaded.receipts.count, preservedUnresolved: open.count,
+                    warning: HistoryClearReport.warning(for: open.count)
+                )
+            }
+            var deleting = loaded
+            deleting.receipts = []
+            deleting.effects = []
+            try Self.commit(deleting, in: dir, force: true)
+            return HistoryClearReport(removedReceipts: loaded.receipts.count, preservedUnresolved: 0, warning: nil)
+        }
     }
 
     private static func validate(_ receipt: RunReceipt) throws {
-        guard receipt.version == 1, receipt.actions >= 0, receipt.observations >= 0,
+        guard ReceiptSchema.accepts(receipt.version), receipt.actions >= 0, receipt.observations >= 0,
               receipt.timeline.count <= 4096, receipt.timeline.last?.phase == receipt.phase,
               [.complete, .blocked, .stopped, .uncertain].contains(receipt.phase) else {
             throw Failure.corrupt
@@ -70,9 +195,187 @@ public final class ReceiptArchive {
             previousTime = mark.milliseconds
             previousIndex = mark.index
         }
+        let derived = RunReceipt.deriveCertainty(actions: receipt.actions, phase: receipt.phase,
+                                                 timeline: receipt.timeline)
+        if receipt.version >= ReceiptSchema.current {
+            guard receipt.dispatchCertainty == derived else { throw Failure.corrupt }
+        } else if let certainty = receipt.dispatchCertainty, certainty != derived {
+            throw Failure.corrupt
+        }
+        for identifier in [receipt.effectID, receipt.attemptID, receipt.observationID] {
+            if let identifier, !OpaqueID.valid(identifier) { throw Failure.corrupt }
+        }
+        if let comparison = receipt.comparison, !comparison.isValid { throw Failure.corrupt }
+        if let route = receipt.route, !route.isValid { throw Failure.corrupt }
+        if let timing = receipt.timing, !timing.isValid { throw Failure.corrupt }
+        if let cost = receipt.cost, !cost.isValid { throw Failure.corrupt }
+        if let reason = receipt.reason, !LedgerRedaction.acceptsAuditToken(reason) { throw Failure.corrupt }
     }
 
-    private enum Operation: Equatable { case read, write, clear }
+    private func load() throws -> Loaded {
+        guard let dir = try folder(create: false) else { return Loaded() }
+        defer { Darwin.close(dir) }
+        let loaded = try Self.readLoaded(dir)
+        guard loaded.needsRewrite || !loaded.badLines.isEmpty else { return loaded }
+        do {
+            return try withLock(dir) {
+                let fresh = try Self.readLoaded(dir)
+                if !fresh.badLines.isEmpty {
+                    try Self.appendQuarantine(fresh.badLines, in: dir)
+                }
+                if fresh.needsRewrite || !fresh.badLines.isEmpty {
+                    try Self.commit(fresh, in: dir, force: false)
+                }
+                return fresh
+            }
+        } catch Failure.busy {
+            return loaded
+        }
+    }
+
+    private func mutate(_ change: (inout Loaded) throws -> Void) throws {
+        guard let dir = try folder(create: true) else { throw Failure.unavailable }
+        defer { Darwin.close(dir) }
+        try withLock(dir) {
+            var loaded = try Self.readLoaded(dir)
+            if !loaded.badLines.isEmpty {
+                try Self.appendQuarantine(loaded.badLines, in: dir)
+            }
+            try change(&loaded)
+            try Self.commit(loaded, in: dir, force: true)
+        }
+    }
+
+    private static func readLoaded(_ dir: Int32) throws -> Loaded {
+        guard let raw = try readRaw(dir) else { return Loaded() }
+        var loaded = try interpret(raw.data)
+        loaded.original = raw.info
+        return loaded
+    }
+
+    private static func commit(_ loaded: Loaded, in dir: Int32, force: Bool) throws {
+        let empty = loaded.receipts.isEmpty && loaded.effects.isEmpty
+        if empty {
+            if loaded.original != nil {
+                try removeFile(in: dir, matching: loaded.original)
+            }
+            return
+        }
+        guard force || loaded.needsRewrite || !loaded.badLines.isEmpty else { return }
+        let data = try encodeLines(loaded)
+        try replace(data, in: dir, original: loaded.original)
+    }
+
+    private static func encodeLines(_ loaded: Loaded) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        var data = Data()
+        for receipt in loaded.receipts {
+            let line = try encoder.encode(Envelope(schema: ReceiptSchema.current, kind: "receipt",
+                                                   receipt: receipt.sanitized(), effect: nil))
+            data.append(line)
+            data.append(0x0A)
+        }
+        for effect in loaded.effects {
+            let line = try encoder.encode(Envelope(schema: ReceiptSchema.current, kind: "unresolved",
+                                                   receipt: nil, effect: effect.sanitized()))
+            data.append(line)
+            data.append(0x0A)
+        }
+        guard data.count <= maxBytes else { throw Failure.unavailable }
+        return data
+    }
+
+    private static func interpret(_ data: Data) throws -> Loaded {
+        let decoder = JSONDecoder()
+        if let probe = try? decoder.decode(SnapshotProbe.self, from: data),
+           let version = probe.version, let receipts = probe.receipts {
+            return try interpretSnapshot(version: version, receipts: receipts, effects: probe.unresolved ?? [])
+        }
+        return try interpretLines(data, decoder: decoder)
+    }
+
+    private static func interpretSnapshot(version: Int, receipts: [RunReceipt],
+                                          effects: [UnresolvedEffectRecord]) throws -> Loaded {
+        guard ReceiptSchema.accepts(version), receipts.count <= limit else { throw Failure.corrupt }
+        var loaded = Loaded()
+        var ids = Set<UUID>()
+        for item in receipts {
+            let safe = item.sanitized()
+            guard ids.insert(safe.id).inserted else { throw Failure.corrupt }
+            try validate(safe)
+            if safe != item { loaded.needsRewrite = true }
+            loaded.receipts.append(safe)
+        }
+        for item in effects {
+            let safe = item.sanitized()
+            guard safe.isStructurallyValid else { throw Failure.corrupt }
+            if safe != item { loaded.needsRewrite = true }
+            loaded.effects.append(safe)
+        }
+        return loaded
+    }
+
+    /// Valid lines are kept. A truncated or corrupt line is returned separately so the
+    /// caller can quarantine it without dropping prior receipts or unresolved effects.
+    private static func interpretLines(_ data: Data, decoder: JSONDecoder) throws -> Loaded {
+        guard let text = String(data: data, encoding: .utf8) else { throw Failure.corrupt }
+        var lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        if lines.last?.isEmpty == true { lines.removeLast() }
+        var loaded = Loaded()
+        var ids = Set<UUID>()
+        var openEffectIDs = Set<String>()
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { continue }
+            guard let envelope = try? decoder.decode(Envelope.self, from: Data(trimmed.utf8)),
+                  envelope.schema == ReceiptSchema.current else {
+                loaded.badLines.append(line)
+                continue
+            }
+            switch envelope.kind {
+            case "receipt":
+                guard loaded.receipts.count < limit, let receipt = envelope.receipt else {
+                    loaded.badLines.append(line)
+                    continue
+                }
+                let safe = receipt.sanitized()
+                do {
+                    guard ids.insert(safe.id).inserted else { throw Failure.corrupt }
+                    try validate(safe)
+                } catch {
+                    ids.remove(safe.id)
+                    loaded.badLines.append(line)
+                    continue
+                }
+                if safe != receipt { loaded.needsRewrite = true }
+                loaded.receipts.append(safe)
+            case "unresolved":
+                guard let effect = envelope.effect else {
+                    loaded.badLines.append(line)
+                    continue
+                }
+                let safe = effect.sanitized()
+                guard safe.isStructurallyValid else {
+                    loaded.badLines.append(line)
+                    continue
+                }
+                if !safe.reconciled && !openEffectIDs.insert(safe.effectID).inserted {
+                    loaded.badLines.append(line)
+                    continue
+                }
+                if safe != effect { loaded.needsRewrite = true }
+                loaded.effects.append(safe)
+            default:
+                loaded.badLines.append(line)
+            }
+        }
+        let meaningful = text.contains { !$0.isWhitespace }
+        if loaded.receipts.isEmpty && loaded.effects.isEmpty && (meaningful || !loaded.badLines.isEmpty) {
+            throw Failure.corrupt
+        }
+        return loaded
+    }
 
     private func folder(create: Bool) throws -> Int32? {
         guard let root else { throw Failure.unavailable }
@@ -116,68 +419,55 @@ public final class ReceiptArchive {
         return info
     }
 
-    /// Atomic rename allows a read through an already opened descriptor.
-    /// All modifications share a non-blocking lock across Canopy processes.
-    private func access<T>(_ operation: Operation, _ body: (inout [RunReceipt]) throws -> T) throws -> T {
-        var items: [RunReceipt] = []
-        guard let dir = try folder(create: operation == .write) else { return try body(&items) }
-        defer { Darwin.close(dir) }
-
-        if operation == .read {
-            items = try Self.read(dir).0
-            return try body(&items)
-        }
-
+    private func withLock<T>(_ dir: Int32, _ body: () throws -> T) throws -> T {
         let lock = openat(dir, ".lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
         guard lock >= 0 else { throw Failure.unavailable }
         defer { Darwin.close(lock) }
         _ = try Self.checkFile(lock)
         guard flock(lock, LOCK_EX | LOCK_NB) == 0 else { throw Failure.busy }
-
-        if operation == .clear {
-            // Allow the explicit clear action to recover from malformed data.
-            let fd = openat(dir, Self.file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-            if fd < 0 {
-                guard errno == ENOENT else { throw Failure.unavailable }
-            } else {
-                defer { Darwin.close(fd) }
-                let original = try Self.checkFile(fd)
-                guard Self.matches(original, in: dir), unlinkat(dir, Self.file, 0) == 0 else {
-                    throw Failure.unavailable
-                }
-            }
-            return try body(&items)
-        }
-
-        let snapshot = try Self.read(dir)
-        items = snapshot.0
-        let result = try body(&items)
-        let data = try JSONEncoder().encode(Snapshot(version: 1, receipts: items))
-        try Self.replace(data, in: dir, original: snapshot.1)
-        return result
+        return try body()
     }
 
-    private static func read(_ dir: Int32) throws -> ([RunReceipt], stat?) {
+    private static func readRaw(_ dir: Int32) throws -> (data: Data, info: stat)? {
         let fd = openat(dir, file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         if fd < 0 {
-            if errno == ENOENT { return ([], nil) }
+            if errno == ENOENT { return nil }
             throw Failure.unavailable
         }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? handle.close() }
         let info = try checkFile(fd)
         guard info.st_size > 0, info.st_size <= maxBytes,
-              let data = try handle.read(upToCount: maxBytes + 1), data.count == info.st_size,
-              let snapshot = try? JSONDecoder().decode(Snapshot.self, from: data),
-              snapshot.version == 1, snapshot.receipts.count <= Self.limit else { throw Failure.corrupt }
-        var ids = Set<UUID>()
-        for item in snapshot.receipts {
-            guard ids.insert(item.id).inserted else { throw Failure.corrupt }
-            do { try validate(item) } catch { throw Failure.corrupt }
-        }
-        return (snapshot.receipts, info)
+              let data = try handle.read(upToCount: maxBytes + 1), data.count == info.st_size
+        else { throw Failure.corrupt }
+        return (data, info)
     }
 
+    private static func appendQuarantine(_ lines: [String], in dir: Int32) throws {
+        let fd = openat(dir, quarantineFile, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw Failure.unavailable }
+        defer { Darwin.close(fd) }
+        _ = try checkFile(fd)
+        var payload = Data()
+        for line in lines {
+            payload.append(Data(line.utf8))
+            payload.append(0x0A)
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        try handle.write(contentsOf: payload)
+        try handle.synchronize()
+    }
+
+    private static func removeFile(in dir: Int32, matching original: stat? = nil) throws {
+        if let original {
+            guard matches(original, in: dir) else { throw Failure.unavailable }
+        }
+        if unlinkat(dir, file, 0) != 0, errno != ENOENT {
+            throw Failure.unavailable
+        }
+    }
+
+    /// Atomic rename allows a read through an already opened descriptor.
     private static func replace(_ data: Data, in dir: Int32, original: stat?) throws {
         guard data.count <= maxBytes else { throw Failure.unavailable }
         let tmp = ".pending-" + UUID().uuidString
@@ -205,5 +495,4 @@ public final class ReceiptArchive {
             && current.st_ino == original.st_ino
             && current.st_size == original.st_size
     }
-
 }

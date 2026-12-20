@@ -42,7 +42,12 @@ struct RunReceiptTests {
         let receipt = RunReceipt(sample())
         let data = try JSONEncoder().encode(receipt)
         let json = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
-        #expect(Set(json.keys) == ["version", "id", "phase", "actions", "observations", "timeline"])
+        #expect(Set(json.keys) == [
+            "version", "id", "phase", "actions", "observations", "timeline",
+            "dispatchCertainty", "timing"
+        ])
+        #expect(json["version"] as? Int == ReceiptSchema.current)
+        #expect(json["dispatchCertainty"] as? String == DispatchCertainty.observedEffect.rawValue)
         let timeline = try #require(json["timeline"] as? [[String: Any]])
         #expect(timeline.count == receipt.timeline.count)
         for event in timeline {
