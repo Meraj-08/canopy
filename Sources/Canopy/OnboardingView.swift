@@ -6,6 +6,14 @@ import SwiftUI
 // Resolve the property wrapper on toolchains without the SwiftUI State macro plugin.
 typealias SetupState<Value> = SwiftUI.State<Value>
 
+extension Color {
+    static func canopySetupBlue(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 66/255, green: 138/255, blue: 1)
+            : Color(red: 21/255, green: 87/255, blue: 216/255)
+    }
+}
+
 // Adapted from Freefall onboarding. See Resources/Freefall-LICENSE.txt.
 struct OnboardingView: View {
     @ObservedObject var model: FirstRunSetupModel
@@ -62,24 +70,26 @@ struct OnboardingView: View {
         return model
     }
 
-    private var copy: (tab: Int, title: String, subtitle: String) {
+    private var copy: (title: String, subtitle: String) {
         switch model.page {
-        case .agent: (0, "Pick a model", "Start with a local simulation or choose a provider for Canopy.")
-        case .share: (0, "What gets shared", "Review who can receive your data. Continuing sends nothing.")
-        case .permissions: (1, "Choose what to allow", "You can continue without granting access and change it later.")
-        case .voice: (2, "Type or speak", "Voice is optional input. Canopy replies in writing.")
-        case .practice: (3, "Try Canopy", "Practice is optional. Save your choices to return to the assistant.")
+        case .agent: ("Meet Pip, your Canopy guide", "Pip can show you where to click. Practice previewing, stopping and undoing a sample edit without giving access to your Mac.")
+        case .share: ("What gets shared", "Review who can receive your data. Continuing sends nothing.")
+        case .permissions: ("Choose what to allow", "You can practice without granting access and change this later.")
+        case .voice: ("Type or speak", "Voice is optional input. Canopy replies in writing.")
+        case .practice: ("Practice with Pip", "Try a sample edit here, or finish setup whenever you like.")
         }
     }
 
+    private var blue: Color { .canopySetupBlue(scheme) }
+
     var body: some View {
         VStack(spacing: 0) {
-            SetupHero(page: model.page.rawValue)
+            SetupHero(page: model.page.rawValue, practiceStep: PracticeStep(model.practiceState).heroStep)
                 .frame(maxWidth: .infinity).frame(height: 150).clipped().accessibilityHidden(true)
-            progress.padding(.horizontal, 32).padding(.vertical, 14)
+            progress.padding(.horizontal, 32).padding(.vertical, 16)
             ScrollView {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(copy.title).font(.system(size: 26, weight: .bold)).tracking(-0.5)
+                    Text(copy.title).font(.system(size: 25, weight: .bold, design: .rounded)).tracking(-0.5)
                         .accessibilityAddTraits(.isHeader)
                     Text(copy.subtitle).font(.system(size: 14)).foregroundStyle(.secondary)
                     content.padding(.top, 9)
@@ -94,7 +104,8 @@ struct OnboardingView: View {
         .ignoresSafeArea(edges: .top)
         .frame(width: 540)
         .frame(minHeight: 460, idealHeight: 690, maxHeight: 800)
-        .background(scheme == .dark ? Color(red: 0.09, green: 0.1, blue: 0.12) : .white)
+        .background(scheme == .dark ? Color(red: 0.065, green: 0.09, blue: 0.145) : Color(red: 0.97, green: 0.98, blue: 1))
+        .tint(blue)
         .alert("Settings changed during setup", isPresented: $conflict) {
             Button("Close Setup") { close() }
         } message: {
@@ -113,30 +124,22 @@ struct OnboardingView: View {
     }
 
     private var progress: some View {
-        HStack {
-            Text("Canopy").font(.title3.bold())
-            Spacer()
-            HStack(spacing: 2) {
-                ForEach(Array(["Agent", "Permissions", "Voice"].enumerated()), id: \.offset) { index, name in
-                    HStack(spacing: 5) {
-                        if index < copy.tab {
-                            Image(systemName: "checkmark").font(.caption.bold())
-                        } else {
-                            Text(String(index + 1)).bold()
-                        }
-                        Text(name)
-                    }
-                    .font(.callout.weight(.medium))
-                    .padding(.horizontal, 11).frame(height: 28)
-                    .foregroundStyle(index == copy.tab ? Color.white : Color.primary)
-                    .background(index == copy.tab ? Color(red: 0.79, green: 0.235, blue: 0.07) : .clear, in: Capsule())
+        let pages = SetupPage.allCases
+        let current = pages.firstIndex(of: model.page) ?? 0
+        return HStack(spacing: 8) {
+            ForEach(pages.indices, id: \.self) { index in
+                VStack(spacing: 7) {
+                    Text(pages[index].progressTitle)
+                        .font(.system(size: 12, weight: index == current ? .bold : .medium, design: .rounded))
+                        .foregroundStyle(index == current ? blue : .secondary)
+                    Capsule()
+                        .fill(index == current ? blue : index < current ? blue.opacity(0.42) : .secondary.opacity(0.18))
+                        .frame(height: 4)
                 }
             }
-            .padding(3).background(.primary.opacity(0.04), in: Capsule())
-            .overlay(Capsule().stroke(.primary.opacity(0.13)))
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(copy.tab == 3 ? "Optional practice" : "Step \(copy.tab + 1) of 3, \(copy.title)")
+        .accessibilityLabel("Step \(current + 1) of \(pages.count), \(copy.title)")
     }
 
     private var primary: String {
@@ -151,7 +154,7 @@ struct OnboardingView: View {
         VStack(spacing: 8) {
             if model.page == .practice {
                 Text(session.canApplySetup
-                     ? "Saving replaces the planner and fallback for the next task."
+                     ? "Saving replaces the model and backup choice for your next task."
                      : "Stop the active task or stream before saving.")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -179,6 +182,18 @@ struct OnboardingView: View {
                 .disabled(model.page == .practice && !session.canApplySetup)
             }
             .buttonStyle(.borderless)
+        }
+    }
+}
+
+private extension SetupPage {
+    var progressTitle: String {
+        switch self {
+        case .agent: "Model"
+        case .share: "Sharing"
+        case .permissions: "Access"
+        case .voice: "Voice"
+        case .practice: "Practice"
         }
     }
 }

@@ -6,7 +6,7 @@ import SwiftUI
 // every factual status and control lives in the step pages themselves.
 
 private enum CanopyHeroPalette {
-    // Coordinated brand accents (shared with Astra's onboarding shell).
+    // Canopy setup accents.
     static let primaryBlue = Color(heroHex: 0x1557D8)
     static let darkAccentBlue = Color(heroHex: 0x428AFF)
 
@@ -112,7 +112,7 @@ private struct SetupPrimaryButtonBody: View {
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isHovered = false
+    @SetupState private var isHovered = false
 
     private var shape: RoundedRectangle {
         RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -200,7 +200,7 @@ struct SetupHero: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var floatPhase = false
+    @SetupState private var floatPhase = false
 
     var body: some View {
         ZStack {
@@ -239,11 +239,11 @@ struct SetupHero: View {
         case "agent":
             AgentDesktopScene(scheme: colorScheme, floatPhase: floatPhase, reduceMotion: reduceMotion)
         case "share":
-            ShareBoundaryScene(scheme: colorScheme, floatPhase: floatPhase, reduceMotion: reduceMotion)
+            ShareBoundaryScene(scheme: colorScheme)
         case "permissions":
             PermissionsSurfaceScene(scheme: colorScheme, floatPhase: floatPhase, reduceMotion: reduceMotion)
         case "voice":
-            VoiceToReplyScene(scheme: colorScheme, floatPhase: floatPhase, reduceMotion: reduceMotion)
+            VoiceToReplyScene(scheme: colorScheme)
         case "practice":
             PracticeSandboxScene(
                 step: practiceStep,
@@ -455,8 +455,6 @@ private struct AgentDesktopScene: View {
 
 private struct ShareBoundaryScene: View {
     let scheme: ColorScheme
-    let floatPhase: Bool
-    let reduceMotion: Bool
 
     var body: some View {
         HStack(spacing: 18) {
@@ -500,23 +498,8 @@ private struct ShareBoundaryScene: View {
             }
             .padding(.leading, 10)
 
-            // Center: Real Pip cloud bridging the scoped window boundary.
-            VStack(spacing: 5) {
-                NativePipHero(activity: .sharing, scale: 1.18, scheme: scheme)
-                    .offset(y: floatOffset(-1.6, phase: floatPhase, reduceMotion: reduceMotion))
-
-                HStack(spacing: 4) {
-                    ForEach(0..<4, id: \.self) { index in
-                        Circle()
-                            .fill(Color.white.opacity(scheme == .dark ? 0.78 : 0.90))
-                            .frame(width: 4, height: 4)
-                            .opacity(reduceMotion ? 0.85 : (floatPhase && index.isMultiple(of: 2) ? 0.42 : 0.95))
-                    }
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 8.5, weight: .bold))
-                        .foregroundStyle(Color.white.opacity(0.92))
-                }
-            }
+            // Keep the review static so it never suggests an active transfer.
+            NativePipHero(activity: .idle, scale: 1.18, scheme: scheme)
 
             // Right: Abstract local/selected destination stack (no fake recipient names).
             VStack(spacing: 7) {
@@ -612,8 +595,6 @@ private struct PermissionsSurfaceScene: View {
 
 private struct VoiceToReplyScene: View {
     let scheme: ColorScheme
-    let floatPhase: Bool
-    let reduceMotion: Bool
 
     private let waveHeights: [CGFloat] = [10, 20, 32, 18, 28, 14]
 
@@ -622,12 +603,7 @@ private struct VoiceToReplyScene: View {
             // Left: Voice-in waveform bars.
             HStack(spacing: 4.5) {
                 ForEach(waveHeights.indices, id: \.self) { index in
-                    let base = waveHeights[index]
-                    let height: CGFloat = {
-                        guard !reduceMotion else { return base }
-                        let grow = index.isMultiple(of: 2) ? floatPhase : !floatPhase
-                        return grow ? base * 1.16 : base * 0.72
-                    }()
+                    let height = waveHeights[index]
                     Capsule()
                         .fill(Color.white.opacity(scheme == .dark ? 0.80 : 0.92))
                         .frame(width: 4.5, height: height)
@@ -639,9 +615,8 @@ private struct VoiceToReplyScene: View {
                 .font(.system(size: 10, weight: .bold))
                 .foregroundStyle(Color.white.opacity(0.76))
 
-            // Center: Real attentive Pip cloud listening.
-            NativePipHero(activity: .listening, scale: 1.28, scheme: scheme)
-                .offset(y: floatOffset(-1.5, phase: floatPhase, reduceMotion: reduceMotion))
+            // A static illustration, never a recording indicator.
+            NativePipHero(activity: .idle, scale: 1.28, scheme: scheme)
 
             Image(systemName: "chevron.right")
                 .font(.system(size: 10, weight: .bold))
@@ -717,7 +692,7 @@ private struct PracticeSandboxScene: View {
 
     private var accentColor: Color {
         switch step {
-        case 4: return Color(heroHex: 0xD97706)
+        case 4: return Color(heroHex: 0xD43452)
         case 5: return Color(heroHex: 0x10B981)
         default: return scheme == .dark ? CanopyHeroPalette.darkAccentBlue : CanopyHeroPalette.primaryBlue
         }
@@ -761,7 +736,7 @@ private struct PracticeSandboxScene: View {
                         } else if step == 4 {
                             Image(systemName: "stop.circle.fill")
                                 .font(.system(size: 11, weight: .bold))
-                                .foregroundStyle(Color(heroHex: 0xD97706))
+                                .foregroundStyle(Color(heroHex: 0xD43452))
                         } else if step == 6 {
                             Image(systemName: "arrow.uturn.backward.circle.fill")
                                 .font(.system(size: 11, weight: .bold))
@@ -851,7 +826,7 @@ private struct PracticeSandboxScene: View {
         switch step {
         case 1, 3: return accentColor.opacity(scheme == .dark ? 0.20 : 0.10)
         case 2: return accentColor.opacity(scheme == .dark ? 0.12 : 0.06)
-        case 4: return Color(heroHex: 0xD97706).opacity(scheme == .dark ? 0.18 : 0.10)
+        case 4: return Color(heroHex: 0xD43452).opacity(scheme == .dark ? 0.18 : 0.10)
         case 5: return Color(heroHex: 0x10B981).opacity(scheme == .dark ? 0.18 : 0.10)
         default: return CanopyHeroPalette.cardInk(scheme).opacity(scheme == .dark ? 0.10 : 0.05)
         }

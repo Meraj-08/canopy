@@ -63,10 +63,10 @@ struct SetupSharingPage: View {
                 .textSelection(.enabled)
                 .padding(14)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
+                .background(.tint.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
                 .overlay(alignment: .leading) {
                     RoundedRectangle(cornerRadius: 2)
-                        .fill(Color.accentColor)
+                        .fill(.tint)
                         .frame(width: 4)
                         .padding(.vertical, 12)
                         .accessibilityHidden(true)

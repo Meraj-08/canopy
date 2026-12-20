@@ -7,6 +7,8 @@ import SwiftUI
 @MainActor
 public struct SetupPracticePage: View {
     @ObservedObject public var model: FirstRunSetupModel
+    @Environment(\.colorScheme) private var scheme
+    private var blue: Color { .canopySetupBlue(scheme) }
     private let openSettings: (URL) -> Void
 
     public init(
@@ -73,7 +75,7 @@ public struct SetupPracticePage: View {
                     .fixedSize(horizontal: false, vertical: true)
                 Text(result.isLiveConnection || result.grantedLiveAuthority
                     ? "This result reports a live effect. Read it before continuing."
-                    : "Simulation only. The practice milestones below are unchanged.")
+                    : "Simulation only. The practice note is unchanged.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
@@ -86,6 +88,7 @@ public struct SetupPracticePage: View {
 
     private func target(_ practice: DisposablePracticeState) -> some View {
         let step = PracticeStep(practice)
+        let blocked = !step.canPerform(model)
         return SetupRowCard {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
@@ -94,21 +97,32 @@ public struct SetupPracticePage: View {
                     Text(practice.connectionKind.isLiveConnection ? practice.connectionKind.badgeLabel : "Local simulation")
                         .font(.callout).foregroundStyle(.secondary)
                 }
-                Text(practice.currentContent)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(10)
-                    .background(.background, in: RoundedRectangle(cornerRadius: 8))
-                    .overlay {
-                        if practice.practicedGuide && !practice.appliedChange && !practice.triggeredStopInterrupt {
-                            RoundedRectangle(cornerRadius: 8).stroke(Color.orange, lineWidth: 2)
-                        }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(practice.currentContent)
+                    if step == .edit {
+                        Label(practice.proposedContent, systemImage: "arrow.turn.down.right")
+                            .foregroundStyle(blue)
+                            .accessibilityLabel("Proposed text, \(practice.proposedContent)")
                     }
-                Text(step.instruction)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(10)
+                .background(blue.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
+                .overlay {
+                    if step == .consent || step == .edit {
+                        RoundedRectangle(cornerRadius: 8).stroke(blue, lineWidth: 1.5)
+                    }
+                }
+                Text(blocked ? "Practice needs a simulation. Reopen Setup to start a new sample." : step.instruction)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityAddTraits(.updatesFrequently)
                 HStack {
                     if step != .stop {
                         Button(step.action) { step.perform(model) }
+                            .buttonStyle(.bordered)
+                            .tint(blue)
+                            .disabled(blocked)
                     }
                     if step == .stop || step == .edit {
                         Button("Stop", role: .destructive) { model.triggerStopInterruptDuringPractice() }
@@ -168,7 +182,7 @@ public struct SetupPracticePage: View {
                 if let report = model.preflightReport {
                     Text(report.summaryLine)
                         .font(.caption.monospaced())
-                        .foregroundStyle(report.hasBlockers ? Color.orange : Color.green)
+                        .foregroundStyle(report.hasBlockers ? Color.red : Color.green)
                 } else {
                     Text("Not run yet")
                         .font(.caption)
@@ -195,7 +209,7 @@ public struct SetupPracticePage: View {
                         if let fix = item.actionableFix {
                             Text(fix)
                                 .font(.caption)
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(blue)
                         }
                         if let permission = item.systemSettingsPermission {
                             Button("Open Settings") {
@@ -223,7 +237,7 @@ public struct SetupPracticePage: View {
     private func color(_ status: PreflightItemStatus) -> Color {
         switch status {
         case .passed: .green
-        case .warning: .orange
+        case .warning: blue
         case .blocked: .red
         }
     }
@@ -259,16 +273,29 @@ enum PracticeStep: Int {
         }
     }
 
+    // The step names the next action. Pip reflects what has actually happened.
+    var heroStep: Int {
+        switch self {
+        case .guide: 0
+        case .consent: 1
+        case .edit: 2
+        case .stop: 3
+        case .verify, .interrupted: 4
+        case .undo: 5
+        case .complete: 6
+        }
+    }
+
     var instruction: String {
         switch self {
-        case .guide: "Try highlighting the note. Nothing outside this window will change."
-        case .consent: "The note is highlighted. Allow edits to this sample only. Your Drive setting stays the same."
-        case .edit: "Practice control is on. Try changing the text in the sample note."
-        case .stop: "The text changed. Press Stop to end practice control."
-        case .verify: "Practice control stopped. Check the result of the edit."
-        case .undo: "Edit verified. Restore the original text with Undo."
-        case .complete: "Original text restored. You can finish setup or practice again."
-        case .interrupted: "Practice stopped before the edit. The note is unchanged."
+        case .guide: "Ask Pip to point out the note without editing it."
+        case .consent: "Pip highlighted the note. Allow control of just this sample to preview an edit."
+        case .edit: "The second line is a preview. Apply it here or stop without changing the note."
+        case .stop: "Pip edited the sample. Press Stop to end practice control."
+        case .verify: "Control stopped. Check the note against the preview."
+        case .undo: "The note matches the preview. Undo to bring back the original."
+        case .complete: "Pip restored the original note. Your apps stayed untouched."
+        case .interrupted: "You stopped before the edit. The note stayed the same."
         }
     }
 
@@ -284,8 +311,19 @@ enum PracticeStep: Int {
         }
     }
 
+    @MainActor func canPerform(_ model: FirstRunSetupModel) -> Bool {
+        guard self == PracticeStep(model.practiceState) else { return false }
+        // The shared practice API can admit live authority with a verified
+        // connection. Setup only offers the simulated path, even after a route change.
+        switch self {
+        case .guide, .consent, .edit:
+            return !model.handshakeState.isVerified && !model.practiceState.connectionKind.isLiveConnection
+        default: return true
+        }
+    }
+
     @MainActor func perform(_ model: FirstRunSetupModel) {
-        guard self == PracticeStep(model.practiceState) else { return }
+        guard canPerform(model) else { return }
         switch self {
         case .guide: model.practiceGuideOnDisposableTarget()
         case .consent: model.grantDriveSeparatelyForPractice()

@@ -83,7 +83,7 @@ struct SetupAgentPage: View {
             if planning.ownership == .builtInOffline {
                 SetupRowCard {
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("Want to use your own model?").font(.headline)
+                        Text("Other ways to use Canopy").font(.headline)
                         Label("Choose Ollama or LM Studio above to use a model you run on this Mac.", systemImage: "desktopcomputer")
                         Label("For a cloud model, choose a provider and add your API key. Review sharing and costs next.", systemImage: "cloud")
                     }
@@ -130,7 +130,7 @@ struct SetupAgentPage: View {
             .accessibilityLabel("Model")
             .frame(maxWidth: .infinity)
         } else {
-            Text(planning.modelID.isEmpty ? "Choose a model" : planning.modelID.replacingOccurrences(of: "fake:demo", with: "demo"))
+            Text(planning.modelID.isEmpty ? "Choose a model" : planning.ownership == .builtInOffline ? "Offline practice" : planning.modelID)
                 .font(.body.monospaced())
                 .lineLimit(1)
                 .textSelection(.enabled)
@@ -148,7 +148,7 @@ struct SetupAgentPage: View {
 
     private var routeNote: String {
         if planning.ownership == .builtInOffline {
-            return "A scripted model for a first look. No key or network for demo planning."
+            return "Demo uses scripted replies. You can practice offline without an API key."
         }
         if planning.providerSpec.isEmpty {
             return "Choose the agent that will plan your requests."

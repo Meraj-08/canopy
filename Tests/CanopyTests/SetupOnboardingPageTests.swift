@@ -83,7 +83,7 @@ struct SetupOnboardingPageTests {
             model.practiceState,
             driveOptIn: model.inputPreferences.inputAuthorityOptIn
         )
-        #expect(lines.contains { $0.contains("Practice control is on for this note.") })
+        #expect(lines.contains { $0.contains("Practice control was allowed for this note.") })
         #expect(lines.contains { $0.contains("Live authority is inactive.") })
         #expect(lines.contains { $0.contains("separate setting") })
         #expect(lines.contains { $0.contains("Execution authority is revoked.") })
@@ -101,7 +101,13 @@ struct SetupOnboardingPageTests {
     @Test @MainActor func practiceSequenceAndEarlyStop() throws {
         let (model, defaults, suite) = try makeModel()
         defer { defaults.removePersistentDomain(forName: suite) }
-        for step in [PracticeStep.guide, .consent, .edit, .stop, .verify, .undo, .complete] {
+        for (index, step) in [PracticeStep.guide, .consent, .edit, .stop, .verify, .undo, .complete].enumerated() {
+            #expect(step.heroStep == index)
+            #expect(!model.practiceState.liveAuthorityActive)
+            #expect(!model.practiceState.connectionKind.isLiveConnection)
+            #expect(!model.inputPreferences.inputAuthorityOptIn)
+            let note = model.practiceState
+            #expect(note.currentContent == ((3...5).contains(index) ? note.proposedContent : note.initialContent))
             #expect(PracticeStep(model.practiceState) == step)
             step.perform(model)
         }
@@ -111,10 +117,30 @@ struct SetupOnboardingPageTests {
         model.triggerStopInterruptDuringPractice()
         PracticeStep.edit.perform(model)
         #expect(PracticeStep(model.practiceState) == .interrupted)
+        #expect(PracticeStep(model.practiceState).heroStep == 4)
         #expect(!model.practiceState.appliedChange)
         #expect(!model.inputPreferences.inputAuthorityOptIn)
         PracticeStep.interrupted.perform(model)
         #expect(PracticeStep(model.practiceState) == .guide)
+    }
+
+    @Test @MainActor func practiceCannotGrantControlAfterLiveHandshake() throws {
+        let (model, defaults, suite) = try makeModel()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        model.applyPreset(.localOllama)
+        PracticeStep.guide.perform(model)
+        let before = model.practiceState
+        let echo: [String: Any] = [
+            "max_spend_usd": model.maxSpendUSD, "local_only": model.noRemoteSharing,
+            "integration_mode": model.integrationMode.rawValue, "route_digest": model.currentRouteDigest(),
+            "providers": ["ollama:qwen2.5-vl"],
+        ]
+        let handshake = model.confirmRunningBrainHandshake(echoData: echo, sessionID: "offline-fixture")
+        try #require(handshake.isVerified)
+        #expect(!PracticeStep.consent.canPerform(model))
+        PracticeStep.consent.perform(model)
+        #expect(model.practiceState == before)
+        #expect(!model.practiceState.driveGrantedSeparately)
     }
 
     @Test func pagesDoNotScrollOrActOnAppear() throws {

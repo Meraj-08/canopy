@@ -154,7 +154,7 @@ enum SetupPracticeFeedback {
                 ? "Live authority is active."
                 : "Live authority is inactive."
             let optIn = driveOptIn ? "on" : "off"
-            lines.append("Practice control is on for this note. \(authority) Drive opt-in is \(optIn) and is a separate setting.")
+            lines.append("Practice control was allowed for this note. \(authority) Drive opt-in is \(optIn) and is a separate setting.")
         }
         if state.triggeredStopInterrupt {
             lines.append(state.liveAuthorityActive
@@ -185,6 +185,7 @@ enum SetupPracticeFeedback {
 
 @MainActor
 struct SetupRowCard<Content: View>: View {
+    @Environment(\.colorScheme) private var scheme
     var emphasized = false
     var granted = false
     @ViewBuilder var content: () -> Content
@@ -196,11 +197,11 @@ struct SetupRowCard<Content: View>: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 12)
-                    .fill(Color.primary.opacity(emphasized ? 0.06 : 0.04))
+                    .fill(Color.white.opacity(scheme == .dark ? 0.055 : 0.94))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 12)
-                    .stroke(granted ? Color.green : (emphasized ? Color.primary.opacity(0.45) : Color.primary.opacity(0.12)),
+                    .stroke(granted ? Color.green : Color.canopySetupBlue(scheme).opacity(emphasized ? 0.7 : 0.19),
                             lineWidth: granted || emphasized ? 1.5 : 1)
             )
     }

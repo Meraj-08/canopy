@@ -87,8 +87,8 @@ struct SetupWindowTests {
         defer { defaults.removePersistentDomain(forName: suite) }
         let session = LiveSessionController(defaults: defaults, foreground: { nil })
         let model = makeModel(defaults)
-        for page in SetupPage.allCases {
-            #expect(page == model.page)
+        func render(_ name: String) throws {
+            let before = model.practiceState
             for scheme in [ColorScheme.light, .dark] {
                 let view = OnboardingView(model: model, session: session, voiceLocales: ["en-IN", "hi-IN"], close: {})
                     .environment(\.colorScheme, scheme)
@@ -107,10 +107,25 @@ struct SetupWindowTests {
                     let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
                     host.cacheDisplay(in: host.bounds, to: bitmap)
                     let png = try #require(bitmap.representation(using: .png, properties: [:]))
-                    try png.write(to: URL(fileURLWithPath: dir).appending(path: "\(page.rawValue)-\(scheme).png"))
+                    try png.write(to: URL(fileURLWithPath: dir).appending(path: "\(name)-\(scheme).png"))
                 }
             }
+            #expect(before == model.practiceState)
+        }
+        for page in SetupPage.allCases {
+            #expect(page == model.page)
+            try render(page.rawValue)
             model.advance()
         }
+        for name in ["guiding", "preview", "working", "stopped", "verified", "undone"] {
+            PracticeStep(model.practiceState).perform(model)
+            try render("practice-\(name)")
+        }
+        #expect(model.practiceState.allMilestonesCompleted)
+        PracticeStep.complete.perform(model)
+        PracticeStep.guide.perform(model)
+        PracticeStep.consent.perform(model)
+        model.triggerStopInterruptDuringPractice()
+        try render("practice-interrupted")
     }
 }

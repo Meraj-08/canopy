@@ -94,7 +94,7 @@ public struct SetupPermissionsPage: View {
         if granted {
             return "Those three are allowed. Typed input still works if voice stays off. Continue does not grant anything else."
         }
-        return "Not now? Continue with typed input and a local Dry Run. Turn these on later. If macOS asks to quit and reopen, setup returns here."
+        return "You can type and practice without these permissions. If macOS asks you to quit and reopen, setup returns here."
     }
 
     private func foldedRow(_ permission: CanopyPermission) -> some View {
