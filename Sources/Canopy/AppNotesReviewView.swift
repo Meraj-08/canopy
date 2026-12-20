@@ -63,7 +63,7 @@ struct AppNotesReviewView: View {
                 Button("Cancel", action: reset)
                 Spacer()
                 Button("Send preview with selected notes") {
-                    session.submitDraft(notes: review, selected: editor.selected)
+                    session.submitDraftWithAppNotes(review, selected: editor.selected)
                     reset()
                 }
                 .disabled(editor.selected.isEmpty)

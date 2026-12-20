@@ -48,7 +48,9 @@ final class LiveSessionController: ObservableObject {
 
     @discardableResult
     func submitDraft() -> Bool {
-        submitDraft(notes: nil)
+        guard canSubmitDraft, sendCommand(draft.text, mode: activeMode) else { return false }
+        clearSubmittedDraft()
+        return true
     }
 
     func reviewAppNotes() -> AppNotes.Review? {
@@ -57,17 +59,17 @@ final class LiveSessionController: ObservableObject {
     }
 
     @discardableResult
-    func submitDraft(notes: AppNotes.Review, selected: Set<UUID>) -> Bool {
-        submitDraft(notes: (notes, selected))
+    func submitDraftWithAppNotes(_ review: AppNotes.Review, selected: Set<UUID>) -> Bool {
+        guard canSubmitDraft, submitCommand(draft.text, mode: activeMode, notes: (review, selected)) else { return false }
+        clearSubmittedDraft()
+        return true
     }
 
-    private func submitDraft(notes: (AppNotes.Review, Set<UUID>)?) -> Bool {
-        guard canSubmitDraft, sendCommand(draft.text, mode: activeMode, notes: notes) else { return false }
+    private func clearSubmittedDraft() {
         draft.text = ""
         draft.notice = ""
         draft.resetVoiceReview()
         reviewedVoice.reset()
-        return true
     }
 
     private func resetConversationContext() {
@@ -599,10 +601,10 @@ final class LiveSessionController: ObservableObject {
 
     @discardableResult
     func sendCommand(_ text: String, mode: BrainExecutionMode) -> Bool {
-        sendCommand(text, mode: mode, notes: nil)
+        submitCommand(text, mode: mode, notes: nil)
     }
 
-    private func sendCommand(_ text: String, mode: BrainExecutionMode,
+    private func submitCommand(_ text: String, mode: BrainExecutionMode,
                              notes: (AppNotes.Review, Set<UUID>)?) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard hudVisible != false, !trimmed.isEmpty, !isRunning, !nativeActionPending,
