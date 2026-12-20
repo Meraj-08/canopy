@@ -547,6 +547,7 @@ final class LiveSessionController: ObservableObject {
 
     private func declineExternal() {
         pendingApproval = nil
+        takeoverDetector?.setReviewWindow(nil)
         reviewPanel.dismiss()
         release(stopped: true)
         isRunning = false
@@ -1104,7 +1105,10 @@ final class LiveSessionController: ObservableObject {
             throw BrainProtocolError.invalidEnvelope("Drive consent is required")
         }
         let gate = LiveExecutionAuthority(mode: mode)
-        let detector = mode == .drive ? HumanTakeoverDetector(revoking: gate) { [weak self, weak gate] event in
+        let takeoverConfig = HumanTakeoverConfig(pointerTolerance: PointerTolerance(
+            storedValue: defaults.object(forKey: PointerTolerance.defaultsKey)
+        ))
+        let detector = mode == .drive ? HumanTakeoverDetector(revoking: gate, config: takeoverConfig) { [weak self, weak gate] event in
             guard let gate else { return }
             Task { @MainActor in
                 guard let self, self.authority === gate else { return }
@@ -1564,6 +1568,7 @@ final class LiveSessionController: ObservableObject {
                 self.frameProbe = nil
                 self.overlayController.clearGuidance()
                 self.pendingApproval = nil
+                self.takeoverDetector?.setReviewWindow(nil)
                 self.reviewPanel.dismiss()
                 do { try await conn.invalidateAXObservation() }
                 catch {
@@ -1578,10 +1583,10 @@ final class LiveSessionController: ObservableObject {
         guard let executor, let conn = connection, let gate = authority, let turn = gate.activeRevision else { return }
         overlayController.clearGuidance()
         currentTurn?.pending(id: review.command.id, review: true)
-        let reply: @MainActor (Bool) -> Void = { [weak self] approved in
+        let reply: @MainActor (Bool) -> Void = { [weak self, weak detector = takeoverDetector] approved in
+            detector?.setReviewWindow(nil)
             guard let self, self.connection === conn, gate.activeRevision == turn, self.taskStarted else { return }
             self.pendingApproval = nil
-            self.takeoverDetector?.setReviewWindow(nil)
             let enabled = self.defaults.object(forKey: "canopy.confirmations") as? Bool ?? true
             let safe = self.windowStream?.consentIsCurrent ?? true
             let fresh = approved && enabled && safe ? executor.approveReview(review, mode: self.activeMode) : nil

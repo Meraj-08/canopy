@@ -128,6 +128,7 @@ public struct CanopySettingsView: View {
             AppNotesSettings(notes: liveSession.appNotes, conversations: liveSession.conversations)
 
             Section("Safety, Speed & Spend Cap") {
+                PointerToleranceSetting()
                 Toggle("Allow Drive mode (real mouse & keyboard)", isOn: $driveConsent)
                 Toggle("Review proposed edits before applying them", isOn: $confirmations)
                 Text("Turning this off blocks edits that need approval. Complete payments, sends and deletions manually.")
