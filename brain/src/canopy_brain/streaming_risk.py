@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from .commands import Command, CommandParseError, parse_command
 from .decider import HIGH_RISK_TEXT_RE, Decision, DecisionEngine, DecisionKind
+from .goal_check import normalize_app
 from .protocol import AXElement, ExecutionMode
 from .safety import RiskAssessment, SafetyDecision, SafetyGate
 
@@ -204,9 +205,13 @@ class StreamingRiskPipeline:
 
     def final_check(self, cmd: Command, index: int = 0) -> RiskAssessment:
         if (self._closed or not self._current() or asyncio.current_task().cancelling()
-                or not 0 <= index < len(self._lines) or parse_command(self._lines[index]) != cmd
-                or self._snapshot != _Snapshot.capture(self._session)):
+                or not 0 <= index < len(self._lines) or self._snapshot != _Snapshot.capture(self._session)):
             return _DENIED
+        proposed = parse_command(self._lines[index])
+        if proposed != cmd:
+            normalize_app(proposed)
+            if proposed != cmd:
+                return _DENIED
         task = self._tasks.get(cmd.raw)
         if task is None or not task.done() or task.cancelled() or task.exception() is not None:
             return _DENIED

@@ -122,17 +122,23 @@ class _LiveTurn:
         # routes also produce a single validated batch, with task-local fallback state.
         stream = getattr(router, "stream_plan_lines", None)
         overrides = getattr(router, "__dict__", {})
-        if (not callable(stream) or getattr(router, "has_subscription", False)
-                or ("stream_plan" in overrides and "stream_plan_lines" not in overrides)):
+        if not callable(stream) or ("stream_plan" in overrides and "stream_plan_lines" not in overrides):
             name, lines, elapsed = await router.stream_plan(**params)
             audit(name)
             commands = [cmd for line in lines if (cmd := parse_command(line))]
             return name, commands[0] if commands else None, elapsed
 
-        if getattr(stream, "__func__", None) is ModelRouter.stream_plan_lines:
-            params["on_submit"] = audit
+        audited = getattr(stream, "__func__", None) is ModelRouter.stream_plan_lines
+        if audited:
+            source = await router.prepare_plan_lines(**params, on_submit=audit)
+            if router.has_subscription:
+                name, lines, elapsed = await router.collect_plan(source)
+                commands = [cmd for line in lines if (cmd := parse_command(line))]
+                return name, commands[0] if commands else None, elapsed
+        else:
+            source = stream(**params)
         self.risk = await stack.enter_async_context(StreamingRiskPipeline(self.session))
-        self.producer = asyncio.create_task(self._produce(stream(**params)))
+        self.producer = asyncio.create_task(self._produce(source))
         self.session.planner_producers.add(self.producer)
         stack.callback(self.session.planner_producers.discard, self.producer)
         stack.push_async_callback(self._stop_producer)
@@ -143,7 +149,7 @@ class _LiveTurn:
         self.check_stream()
         if self.first is None:
             raise CommandParseError("Missing planner command")
-        if "on_submit" not in params:
+        if not audited:
             audit(self.first[0])
         await self.risk.wait_for_check(0)
         self.check_stream()
@@ -281,7 +287,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
         except TimeoutError:
             return False
         return (result["ok"] and session.observation_id == revision + 1
-                and (window is None or window == session.bound_window_id)
+                and (window is None or window == session.observed_window_id)
                 and not session.observation_invalidated.is_set()
                 and (session.active_app, session.mode, session.scope_id) == (app, mode, scope))
 
@@ -513,6 +519,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 if needs_document and cmd.kind in (K.TYPE, K.AX_SET):
                     cmd.args["expect"] = "new_document"
                 previous_refs = set(session.elements)
+                control = session.elements.get(cmd.element_ref)
                 pending_dispatch = not cmd.is_read_only
                 result = await session.process_command(cmd, provider_name=used, task=task,
                                                        trace_context=active_turn_ctx,
@@ -528,9 +535,19 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 fresh = (session.observation_id == revision + 1 and bool(session.active_app)
                          and not session.observation_invalidated.is_set()
                          and not session.scope_revoked and not session.capture_held)
-                window_changed = binding.window_id is not None and session.bound_window_id != binding.window_id
+                window_changed = binding.window_id is not None and session.observed_window_id != binding.window_id
+                scope_changed = session.scope_id != scope
+                verified = (fresh and result["ok"] and result["status"] == "verified"
+                            and result.get("dispatch_certainty") == DispatchCertainty.OBSERVED_EFFECT)
+                # Minimize can reveal another window of this app. A native tab
+                # selection rotates scope but must keep the same window.
+                minimized = (verified and cmd.kind == K.MINIMIZE and result.get("evidence") == "AX minimized state matched"
+                             and (scope is None or session.scope_id) and (binding.window_id is None or session.observed_window_id))
+                selected = (verified and cmd.kind in (K.AX_PRESS, K.CLICK) and not window_changed
+                            and control and control.role in ("AXTab", "AXRadioButton")
+                            and scope and session.scope_id and result.get("evidence") == "AX tab selected")
                 if session.target_app != target or (cmd.kind not in (K.OPEN, K.NEW_DOCUMENT)
-                                                    and (session.scope_id != scope or window_changed)):
+                        and (window_changed or scope_changed) and not (minimized or selected)):
                     return finish("stale", "Authorized target changed after dispatch")
                 if not result["ok"]:
                     if not (fresh and result.get("status") not in ("timeout", "stopped")

@@ -926,10 +926,13 @@ class ModelRouter:
         role: str = "planner",
     ) -> tuple[str, list[str], float]:
         """Collect a full response for verification and other batch consumers."""
-        lines: list[str] = []
-        async with aclosing(self.stream_plan_lines(
+        return await self.collect_plan(self.stream_plan_lines(
             prompt=prompt, system=system, frame_jpeg=frame_jpeg, role=role,
-        )) as stream:
+        ))
+
+    async def collect_plan(self, source: AsyncGenerator[tuple[str, str, float], None]) -> tuple[str, list[str], float]:
+        lines: list[str] = []
+        async with aclosing(source) as stream:
             async for name, line, elapsed_ms in stream:
                 lines.append(line)
         timing = self.last_timing
@@ -952,6 +955,17 @@ class ModelRouter:
         on_submit audits each non-subscription attempt just before sending.
         Subscription attempts use the existing subscription_audit hook.
         """
+        source = await self.prepare_plan_lines(prompt=prompt, system=system, frame_jpeg=frame_jpeg,
+                                               role=role, timeout_s=timeout_s, on_submit=on_submit)
+        async with aclosing(source):
+            async for item in source:
+                yield item
+
+    async def prepare_plan_lines(
+        self, *, prompt: str, system: str, frame_jpeg: bytes | None,
+        role: str = "planner", timeout_s: float = 45.0, on_submit: Callable[[str], None] | None = None,
+    ) -> AsyncGenerator[tuple[str, str, float], None]:
+        """Resolve switches in the calling task before choosing a streaming or batch consumer."""
         self.last_timing = None
         if not math.isfinite(timeout_s) or timeout_s <= 0:
             raise ValueError("Planner timeout must be finite and positive")
@@ -961,6 +975,13 @@ class ModelRouter:
         if self.before_planner_turn:
             async with asyncio.timeout_at(deadline):
                 await self.before_planner_turn()
+        return self._prepared_lines(prompt, system, frame_jpeg, role, on_submit, deadline, snapshot, self.adapters)
+
+    async def _prepared_lines(
+        self, prompt: str, system: str, frame_jpeg: bytes | None, role: str,
+        on_submit: Callable[[str], None] | None, deadline: float, snapshot: object, adapters: list[BaseAdapter],
+    ) -> AsyncGenerator[tuple[str, str, float], None]:
+        loop = asyncio.get_running_loop()
         self.budget.check_before_call()
         now = time.monotonic()
         last_err: Exception | None = None
@@ -969,7 +990,6 @@ class ModelRouter:
         est_in = max(1, (len(prompt) + len(system)) // 4) + (256 if frame_jpeg else 0)
 
         start = self._task_route.get() or 0
-        adapters = self.adapters
         end = len(adapters)
         if self.has_subscription and not self.subscription_allow_fallback:
             end = 1

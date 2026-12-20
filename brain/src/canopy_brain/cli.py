@@ -538,7 +538,7 @@ def main(argv: list[str] | None = None) -> int:
         planner_parser.add_argument("--decider", default="local", metavar="BACKEND",
                                     help="local (default), structured:vllm:MODEL or openai:gpt-6-luna")
         planner_parser.add_argument("--decider-allow-text", action="store_true",
-                                    help="Send bounded speech transcripts, action labels, evidence and drift "
+                                    help="Send bounded command verbs and control labels for action risk checks "
                                          "to the selected decision model")
         planner_parser.add_argument("--decider-allow-paid", action="store_true",
                                     help="Authorize paid OpenAI Decisions requests using OPENAI_API_KEY")

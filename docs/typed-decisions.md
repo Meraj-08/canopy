@@ -21,14 +21,9 @@ Choose these settings at launch. With either model, `serve` requires a loopback 
 
 ## Data and authority
 
-Local checks run first. Stop, recognized date corrections, local risk flags, stale plans and missing evidence stay local. The optional model can raise a concern, reject speech, flag staleness or veto an otherwise supported result. A positive answer cannot establish an effect, grant permission or remove an approval. Canopy retains its own written replies.
+In `run` and `serve`, the optional model checks action risk. Local rules run first. A locally low-risk action can send its command verb and element label. Command arguments stay local. The choices are `routine`, `sensitive` and `uncertain`. Only `routine` leaves the local decision unchanged. No response grants permission, establishes an effect or removes an approval. Canopy retains its own written replies.
 
-The text opt-in covers only the following inputs for eligible checks.
-
-- Speech receives the transcript, which can include a partial utterance in live mode.
-- Action risk receives the command verb and element label. Command arguments stay local. The options are `routine`, `sensitive` and `uncertain`. Only `routine` leaves a locally low-risk decision unchanged.
-- Staleness receives frame drift and whether a material revision was checked.
-- Verification receives the expected and observed strings or an already verified step's evidence text.
+The decision engine also provides predicates for speech, staleness and evidence to direct library callers. The CLI voice input, recovery and goal verification paths do not use those decision predicates. The decision flags do not send speech transcripts, frame drift or evidence to a separate model for those checks. The configured planner can still receive the request and verification feedback under its own policy.
 
 The engine excludes frame and audio fields, planner history, app names from staleness checks, and arbitrary context keys. Recognized sensitive patterns, nonprintable text, fields longer than 1,024 characters and requests larger than 4,096 bytes fail closed. Pattern matching cannot identify every secret. Leave decisions local for sensitive tasks. The privacy audit records the route and character count without the content.
 

@@ -131,6 +131,7 @@ class BrainSession:
         self.capture_held: bool = False
         self.capture_hold_reason: str | None = None
         self.scope_revoked: bool = False
+        self.observed_window_id: int | None = None
         self.bound_window_id: int | None = None
         self.bound_display_id: int | None = None
         self.bound_display_scale: float | None = None
@@ -197,7 +198,8 @@ class BrainSession:
         )
 
     def _scroll_target(self) -> str:
-        if (not self.active_app or not (self.scope_id or self.bound_window_id)
+        if (not self.active_app or not (self.scope_id or self.observed_window_id)
+                or self.observed_window_id != self.bound_window_id
                 or self.scope_revoked or self.capture_held or self.observation_invalidated.is_set()):
             return ""
         return repr((self.active_app, self.target_app, self.bound_window_id, self.bound_display_id))
@@ -289,6 +291,7 @@ class BrainSession:
         self.scope_revoked = True
         self.omission_reason = reason
         self.capture_generation += 1
+        self.observed_window_id = None
         self.bound_window_id = None
         self.bound_display_id = None
         self.bound_display_scale = None
@@ -385,6 +388,9 @@ class BrainSession:
         ):
             self.capture_generation += 1
 
+        # Permit metadata may outlive the latest AX observation. It cannot prove
+        # which window actually supplied a result or a follow-up request.
+        self.observed_window_id = window_id
         if window_id is not None:
             self.bound_window_id = int(window_id)
         if display_id is not None:

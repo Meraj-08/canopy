@@ -13,7 +13,8 @@ else:
 
 from canopy_brain.decider import DecisionConfig, DecisionEngine
 from canopy_brain.protocol import make_owner_proof
-from canopy_brain.providers import ModelRouter, ProviderSpec
+from canopy_brain.providers import ModelRouter, ProviderSpec, SubscriptionPlannerAdapter, parse_provider_spec
+from canopy_brain.subscription import SubscriptionError
 from canopy_brain.recovery import run_live_plan
 from canopy_brain.server import BrainSession, CanopyBrainServer, TaskRecord
 
@@ -203,6 +204,93 @@ class TestIncrementalExecution(ReviewFixture):
         await self.read("task.started")
         await self.status("parse_error")
         self.session.router.stream_plan.assert_awaited_once()
+
+    async def start_switch(self, replies, *, invalidate=False):
+        calls = []
+        router = self.session.router
+        owners = []
+        specs = [parse_provider_spec(f"{vendor}:model") for vendor in ("codex-acp", "antigravity-acp")]
+
+        async def switch():
+            owners.append(asyncio.current_task())
+            if not router.has_subscription:
+                router.select_subscription(specs)
+                if invalidate:
+                    self.session.invalidate_observation()
+
+        async def plan(adapter, *, before_prompt, **kwargs):
+            before_prompt()
+            calls.append(adapter.spec.vendor)
+            if adapter.spec == specs[0]:
+                raise SubscriptionError("quota_exhausted", "Unavailable")
+            return replies.pop(0)
+
+        router.before_planner_turn = switch
+        self.enterContext(patch.object(SubscriptionPlannerAdapter, "plan", plan))
+        self.post("input.text.append", text="Work on the draft in the editor")
+        await self.read("task.started")
+        return calls, owners
+
+    async def test_switch_before_first_line_validates_full_subscription_batch(self):
+        calls, _ = await self.start_switch(["focus #1\nfocus #1\nnot_a_command"])
+        await self.status("parse_error")
+        self.assertEqual(calls, ["codex-acp", "antigravity-acp"])
+
+    async def test_switch_preserves_quota_fallback_on_next_observation(self):
+        calls, owners = await self.start_switch(["focus #1", 'say "Ready"'])
+        cmd_id = await self.action()
+        self.post("ax.elements", cmd_id=cmd_id, active_app=APP, elements=[self.field])
+        self.result(cmd_id)
+        await self.status("handoff")
+        self.assertEqual(calls, ["codex-acp", "antigravity-acp", "antigravity-acp"])
+        self.assertEqual(len(owners), 2)
+        self.assertIs(owners[0], owners[1])
+
+    async def test_switch_rechecks_observation_before_prompt(self):
+        calls, _ = await self.start_switch(["focus #1"], invalidate=True)
+        await self.status("failed")
+        self.assertEqual(calls, [])
+
+    async def test_lowercase_app_normalized_before_authorization(self):
+        async def chunks():
+            yield delta('open "safari"\n')
+            await asyncio.Future()
+
+        await self.start(chunks)
+        action = (await self.read("action.execute")).data
+        self.assertEqual(action["args"]["target"], "Safari")
+        self.post("task.dismiss")
+        await self.status("stopped")
+
+    async def assert_scope_transition(self, line, kind, evidence, window, *, expected="handoff"):
+        async def chunks():
+            yield delta((line if len(self.requests) == 1 else 'say "Ready"') + "\n")
+            await asyncio.Future()
+
+        tab = dict(self.field, role="AXTab", label="Appearance", value="false")
+        self.post("ax.elements", active_app=APP, window_id=41, scope_id="1"*36, elements=[tab])
+        await self.start(chunks)
+        cmd_id = await self.action(kind)
+        self.post("ax.elements", active_app=APP, window_id=window, scope_id="2"*36,
+                  elements=[dict(tab, ref=2, value="true")], cmd_id=cmd_id)
+        self.post("action.result", cmd_id=cmd_id, ok=True, verified=True, evidence=evidence,
+                  dispatch_certainty="observed_effect")
+        outcome = (await self.read("task.updated")).data
+        self.assertEqual(outcome["task"]["status"], expected)
+        self.assertEqual(outcome["task"]["commands_verified"], int(expected == "handoff"))
+        self.assertEqual(len(self.requests), 2 if expected == "handoff" else 1)
+
+    async def test_minimize_can_reveal_a_new_same_app_window(self):
+        await self.assert_scope_transition('minimize "com.apple.TextEdit"', "minimize", "AX minimized state matched", 42)
+
+    async def test_tab_selection_may_rotate_scope(self):
+        await self.assert_scope_transition("ax_press #1", "ax_press", "AX tab selected", 41)
+
+    async def test_tab_selection_cannot_change_window(self):
+        await self.assert_scope_transition("ax_press #1", "ax_press", "AX tab selected", 42, expected="stale")
+
+    async def test_minimize_cannot_change_window_without_native_proof(self):
+        await self.assert_scope_transition('minimize "TextEdit"', "minimize", "Unknown", 42, expected="stale")
 
     async def test_producer_advances_during_check_but_neither_line_bypasses_risk(self):
         started, second = asyncio.Event(), asyncio.Event()
@@ -400,6 +488,22 @@ class TestVerifiedFollowup(ReviewFixture):
         self.assertIn("scroll", outcome["task"]["summary"].lower())
         self.assertEqual(outcome["task"]["commands_dispatched"], 0)
         self.assertEqual(outcome["budget"]["calls"], 0)
+
+    async def test_cached_window_id_cannot_authorize_repeat(self):
+        self.post("ax.elements", active_app=APP, elements=[self.field], window_id=41)
+        self.post("input.text.append", text="scroll down")
+        await self.read("task.started")
+        action = (await self.read("action.execute")).data
+        self.post("ax.elements", active_app=APP, elements=[self.field], cmd_id=action["cmd_id"], window_id=41)
+        self.post("action.result", cmd_id=action["cmd_id"], ok=True, verified=True,
+                  evidence="AX scroll changed", dispatch_certainty="observed_effect")
+        await self.status("completed")
+        self.assertIsNotNone(self.session.scroll_memory.receipt)
+        await self.read("budget.update")
+        await self.request_scroll("again", None)
+        await self.status("response")
+        self.assertEqual(self.session.bound_window_id, 41)
+        self.assertIsNone(self.session.observed_window_id)
 
     async def test_unobserved_scroll_cannot_seed_followup(self):
         await self.request_scroll("scroll up a bit", self.scope)
