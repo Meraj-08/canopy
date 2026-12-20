@@ -1,81 +1,93 @@
 import SwiftUI
 
-// Decorative sky-band illustrations and primary button styling for Canopy onboarding.
-// All hero art is hidden from VoiceOver and non-interactive; every fact it depicts
-// is presented as real text and controls inside each step page.
+// Original Canopy onboarding hero band and primary button styling.
+// Inspired by Canopy's luminous blue Dock icon and warm dimensional Pip cloud.
+// All hero art is decorative, non-interactive, and hidden from VoiceOver;
+// every factual status and control lives in the step pages themselves.
 
-private enum SetupHeroPalette {
-    // Light mode echoes the reference sky band (blue -> soft periwinkle -> warm peach).
+private enum CanopyHeroPalette {
+    // Coordinated brand accents (shared with Astra's onboarding shell).
+    static let primaryBlue = Color(heroHex: 0x1557D8)
+    static let darkAccentBlue = Color(heroHex: 0x428AFF)
+
+    // Primary button stops verified against #FFFFFF text for WCAG AA (>= 4.5:1):
+    // #1F63E8 -> 5.24:1, #1B5CE0 -> 5.75:1, #1557D8 -> 6.20:1,
+    // #0F46B5 -> 8.19:1, #0D3C9B -> 9.83:1.
+    static let buttonTopLight = Color(heroHex: 0x1F63E8)
+    static let buttonTopDark = Color(heroHex: 0x1B5CE0)
+    static let buttonMid = Color(heroHex: 0x1557D8)
+    static let buttonBottom = Color(heroHex: 0x0F46B5)
+    static let buttonPressedBottom = Color(heroHex: 0x0D3C9B)
+
+    // Luminous blue Dock-inspired sky depth (no peach sunset, no orange glow).
     static let skyLight: [Color] = [
-        Color(setupHex: 0x8EB5F0),
-        Color(setupHex: 0xC6D6F0),
-        Color(setupHex: 0xF7D7BE),
-        Color(setupHex: 0xF4B48F),
+        Color(heroHex: 0x1342B8),
+        Color(heroHex: 0x1D5CE0),
+        Color(heroHex: 0x3578F0),
+        Color(heroHex: 0x5B9BFF),
     ]
 
-    // Dark mode shifts smoothly to deep twilight blue -> indigo -> dusky peach.
     static let skyDark: [Color] = [
-        Color(setupHex: 0x121A33),
-        Color(setupHex: 0x1E2747),
-        Color(setupHex: 0x3B2E4A),
-        Color(setupHex: 0x5A3542),
+        Color(heroHex: 0x081330),
+        Color(heroHex: 0x0E2052),
+        Color(heroHex: 0x142F75),
+        Color(heroHex: 0x1C4196),
     ]
-
-    // Button fills verified against #FFFFFF text for WCAG AA (>= 4.5:1):
-    // #D44215 -> 4.58:1, #C93C12 -> 5.07:1, #B8330D -> 5.97:1.
-    static let actionTop = Color(setupHex: 0xD44215)
-    static let actionBase = Color(setupHex: 0xC93C12)
-    static let actionBottom = Color(setupHex: 0xB8330D)
-    static let actionGlow = Color(setupHex: 0xF2642A)
-
-    static let lightInk = Color(setupHex: 0x15171C)
-    static let darkInk = Color(setupHex: 0xF3F4F7)
-    static let mutedLight = Color(setupHex: 0x50555F)
-    static let mutedDark = Color(setupHex: 0xB4B9C4)
 
     static func sky(_ scheme: ColorScheme) -> LinearGradient {
         LinearGradient(
             colors: scheme == .dark ? skyDark : skyLight,
-            startPoint: .top,
-            endPoint: .bottom
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
         )
     }
 
-    static func pillFill(_ scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(setupHex: 0x222634).opacity(0.84)
-            : Color.white.opacity(0.86)
+    static func glassSurface(_ scheme: ColorScheme, opacity: Double? = nil) -> Color {
+        if let opacity {
+            return scheme == .dark
+                ? Color(heroHex: 0x142246).opacity(opacity)
+                : Color.white.opacity(opacity)
+        }
+        return scheme == .dark
+            ? Color(heroHex: 0x15254D).opacity(0.68)
+            : Color.white.opacity(0.24)
     }
 
-    static func pillBorder(_ scheme: ColorScheme) -> Color {
+    static func cardSurface(_ scheme: ColorScheme) -> Color {
         scheme == .dark
-            ? Color.white.opacity(0.20)
+            ? Color(heroHex: 0x111E3D).opacity(0.86)
             : Color.white.opacity(0.92)
     }
 
-    static func ink(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? darkInk : lightInk
-    }
-
-    static func mutedInk(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? mutedDark : mutedLight
-    }
-
-    static func cardFill(_ scheme: ColorScheme) -> Color {
+    static func glassStroke(_ scheme: ColorScheme) -> Color {
         scheme == .dark
-            ? Color(setupHex: 0x1C202C).opacity(0.92)
-            : Color.white.opacity(0.95)
+            ? Color(heroHex: 0x80B3FF).opacity(0.28)
+            : Color.white.opacity(0.46)
     }
 
-    static func cardLine(_ scheme: ColorScheme) -> Color {
+    static func cardStroke(_ scheme: ColorScheme) -> Color {
         scheme == .dark
-            ? Color.white.opacity(0.14)
-            : Color(setupHex: 0xD5D8DE)
+            ? Color(heroHex: 0x80B3FF).opacity(0.24)
+            : Color.white.opacity(0.85)
+    }
+
+    static func cardInk(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color(heroHex: 0xEDF3FF) : Color(heroHex: 0x10203E)
+    }
+
+    static func cardMutedInk(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color(heroHex: 0x9CB4DC) : Color(heroHex: 0x526586)
+    }
+
+    static func pipShadow(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(heroHex: 0x040B1F).opacity(0.50)
+            : Color(heroHex: 0x0A2463).opacity(0.32)
     }
 }
 
 private extension Color {
-    init(setupHex rgb: UInt32) {
+    init(heroHex rgb: UInt32) {
         self.init(
             .sRGB,
             red: Double((rgb >> 16) & 0xFF) / 255.0,
@@ -87,8 +99,8 @@ private extension Color {
 
 // MARK: - Primary Button Style
 
-/// Glowing warm-orange primary button with WCAG AA white-on-orange contrast,
-/// subtle hover bloom, pressed feedback, disabled state, and Reduce Motion support.
+/// Deep Canopy blue primary button with WCAG AA white text contrast,
+/// subtle luminous hover bloom, pressed feedback, disabled state, and Reduce Motion support.
 struct SetupPrimaryStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         SetupPrimaryButtonBody(configuration: configuration)
@@ -100,41 +112,54 @@ private struct SetupPrimaryButtonBody: View {
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @SetupState private var isHovered = false
+    @State private var isHovered = false
 
     private var shape: RoundedRectangle {
         RoundedRectangle(cornerRadius: 10, style: .continuous)
     }
 
     private var fillGradient: LinearGradient {
-        let topColor = (isHovered && isEnabled && !configuration.isPressed)
-            ? SetupHeroPalette.actionTop
-            : (configuration.isPressed ? SetupHeroPalette.actionBase : SetupHeroPalette.actionTop)
-        let bottomColor = configuration.isPressed
-            ? SetupHeroPalette.actionBottom
-            : SetupHeroPalette.actionBase
+        let top = colorScheme == .dark
+            ? CanopyHeroPalette.buttonTopDark
+            : CanopyHeroPalette.buttonTopLight
+        let bottom = configuration.isPressed
+            ? CanopyHeroPalette.buttonPressedBottom
+            : CanopyHeroPalette.buttonBottom
         return LinearGradient(
-            colors: [topColor, bottomColor],
+            colors: [
+                configuration.isPressed ? CanopyHeroPalette.buttonMid : top,
+                bottom,
+            ],
             startPoint: .top,
             endPoint: .bottom
         )
     }
 
-    private var glowOpacity: Double {
+    private var rimColor: Color {
+        guard isEnabled else { return Color.white.opacity(0.08) }
+        if colorScheme == .dark {
+            return CanopyHeroPalette.darkAccentBlue.opacity(isHovered ? 0.72 : 0.48)
+        }
+        return Color.white.opacity(isHovered ? 0.34 : 0.22)
+    }
+
+    private var shadowColor: Color {
+        colorScheme == .dark
+            ? CanopyHeroPalette.darkAccentBlue
+            : CanopyHeroPalette.primaryBlue
+    }
+
+    private var shadowOpacity: Double {
         guard isEnabled else { return 0 }
-        if configuration.isPressed { return colorScheme == .dark ? 0.34 : 0.24 }
-        if isHovered { return colorScheme == .dark ? 0.56 : 0.44 }
-        return colorScheme == .dark ? 0.42 : 0.30
+        if configuration.isPressed { return colorScheme == .dark ? 0.24 : 0.18 }
+        if isHovered { return colorScheme == .dark ? 0.44 : 0.32 }
+        return colorScheme == .dark ? 0.30 : 0.22
     }
 
-    private var glowRadius: CGFloat {
-        if configuration.isPressed { return 6 }
-        if isHovered { return 14 }
-        return 10
-    }
-
-    private var glowYOffset: CGFloat {
-        configuration.isPressed ? 2 : 5
+    private var shadowRadius: CGFloat {
+        if configuration.isPressed { return 4 }
+        if isHovered { return 11 }
+        return 7
     }
 
     var body: some View {
@@ -144,21 +169,16 @@ private struct SetupPrimaryButtonBody: View {
             .padding(.horizontal, 20)
             .frame(minHeight: 38)
             .background(shape.fill(fillGradient))
-            .overlay(
-                shape.stroke(
-                    Color.white.opacity(isEnabled ? (colorScheme == .dark ? 0.26 : 0.22) : 0.08),
-                    lineWidth: 0.75
-                )
-            )
+            .overlay(shape.stroke(rimColor, lineWidth: 0.9))
             .shadow(
-                color: SetupHeroPalette.actionGlow.opacity(glowOpacity),
-                radius: glowRadius,
+                color: shadowColor.opacity(shadowOpacity),
+                radius: shadowRadius,
                 x: 0,
-                y: glowYOffset
+                y: configuration.isPressed ? 1 : 4
             )
             .scaleEffect(!reduceMotion && configuration.isPressed && isEnabled ? 0.985 : 1.0)
             .offset(y: (!reduceMotion && isHovered && isEnabled && !configuration.isPressed) ? -0.5 : 0)
-            .opacity(isEnabled ? (configuration.isPressed ? 0.94 : 1.0) : 0.45)
+            .opacity(isEnabled ? (configuration.isPressed ? 0.94 : 1.0) : 0.42)
             .contentShape(shape)
             .onHover { hovering in
                 isHovered = hovering
@@ -170,44 +190,39 @@ private struct SetupPrimaryButtonBody: View {
 
 // MARK: - Hero Band
 
-/// Full-width decorative header illustration for Canopy's onboarding flow.
+/// Full-width 150pt decorative desktop scene for Canopy's onboarding flow.
 /// Expected `page` values: "agent", "share", "permissions", "voice", "practice".
+/// `practiceStep` reflects real local practice progress:
+/// 0 idle, 1 guiding, 2 preview, 3 working, 4 stopped, 5 verified, 6 undone.
 struct SetupHero: View {
     let page: String
+    var practiceStep: Int = 0
+
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @SetupState private var floatPhase = false
+    @State private var floatPhase = false
 
     var body: some View {
         ZStack {
-            SetupHeroPalette.sky(colorScheme)
-
-            // Soft warm halo behind the centered illustration, matching the sky warmth.
-            RadialGradient(
-                colors: [
-                    Color(setupHex: colorScheme == .dark ? 0xD97757 : 0xFFF3E4)
-                        .opacity(colorScheme == .dark ? 0.26 : 0.55),
-                    Color.clear,
-                ],
-                center: UnitPoint(x: 0.5, y: 0.86),
-                startRadius: 8,
-                endRadius: 145
-            )
-
-            heroIllustration
+            CanopyHeroBackdrop(scheme: colorScheme)
+            heroScene
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipped()
         .overlay(alignment: .bottom) {
             Rectangle()
-                .fill(colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.06))
+                .fill(
+                    colorScheme == .dark
+                        ? Color(heroHex: 0x80B3FF).opacity(0.18)
+                        : Color.white.opacity(0.28)
+                )
                 .frame(height: 0.5)
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
         .onAppear {
             guard !reduceMotion else { return }
-            withAnimation(.easeInOut(duration: 3.4).repeatForever(autoreverses: true)) {
+            withAnimation(.easeInOut(duration: 3.6).repeatForever(autoreverses: true)) {
                 floatPhase = true
             }
         }
@@ -219,537 +234,640 @@ struct SetupHero: View {
     }
 
     @ViewBuilder
-    private var heroIllustration: some View {
+    private var heroScene: some View {
         switch page {
         case "agent":
-            AgentHeroArt(scheme: colorScheme, floatPhase: floatPhase, reduceMotion: reduceMotion)
+            AgentDesktopScene(scheme: colorScheme, floatPhase: floatPhase, reduceMotion: reduceMotion)
         case "share":
-            ShareHeroArt(scheme: colorScheme, floatPhase: floatPhase, reduceMotion: reduceMotion)
+            ShareBoundaryScene(scheme: colorScheme, floatPhase: floatPhase, reduceMotion: reduceMotion)
         case "permissions":
-            PermissionsHeroArt(scheme: colorScheme, floatPhase: floatPhase, reduceMotion: reduceMotion)
+            PermissionsSurfaceScene(scheme: colorScheme, floatPhase: floatPhase, reduceMotion: reduceMotion)
         case "voice":
-            VoiceHeroArt(scheme: colorScheme, floatPhase: floatPhase, reduceMotion: reduceMotion)
+            VoiceToReplyScene(scheme: colorScheme, floatPhase: floatPhase, reduceMotion: reduceMotion)
         case "practice":
-            PracticeHeroArt(scheme: colorScheme, floatPhase: floatPhase, reduceMotion: reduceMotion)
+            PracticeSandboxScene(
+                step: practiceStep,
+                scheme: colorScheme,
+                floatPhase: floatPhase,
+                reduceMotion: reduceMotion
+            )
         default:
-            PipHeroCloud(expression: .calm, width: 66)
-                .offset(y: 18)
+            NativePipHero(activity: .idle, scale: 1.32, scheme: colorScheme)
         }
     }
 }
 
-// MARK: - Shared Hero Primitives
+// MARK: - Backdrop & Native Pip Wrapper
 
-private struct HeroPill: View {
-    let text: String
-    var icon: String? = nil
+private struct CanopyHeroBackdrop: View {
     let scheme: ColorScheme
-    var compact = false
 
     var body: some View {
-        HStack(spacing: compact ? 4 : 5) {
-            if let icon {
-                Image(systemName: icon)
-                    .font(.system(size: compact ? 9.5 : 10.5, weight: .semibold))
-                    .foregroundStyle(SetupHeroPalette.ink(scheme).opacity(0.80))
+        ZStack {
+            CanopyHeroPalette.sky(scheme)
+
+            // Crisp luminous upper-left bloom echoing the blue Dock icon lighting.
+            RadialGradient(
+                colors: [
+                    Color(heroHex: scheme == .dark ? 0x428AFF : 0x9BC4FF)
+                        .opacity(scheme == .dark ? 0.30 : 0.42),
+                    Color.clear,
+                ],
+                center: UnitPoint(x: 0.22, y: 0.10),
+                startRadius: 10,
+                endRadius: 280
+            )
+
+            // Subtle lower-center atmospheric lift beneath Pip.
+            RadialGradient(
+                colors: [
+                    Color(heroHex: scheme == .dark ? 0x2F6BFF : 0xDCEBFF)
+                        .opacity(scheme == .dark ? 0.26 : 0.38),
+                    Color.clear,
+                ],
+                center: UnitPoint(x: 0.50, y: 0.88),
+                startRadius: 8,
+                endRadius: 210
+            )
+
+            // Faint curved horizon depth arcs for clean original desktop atmosphere.
+            Canvas { context, size in
+                let lineColor = Color.white.opacity(scheme == .dark ? 0.065 : 0.11)
+                let arc1 = Path(ellipseIn: CGRect(
+                    x: -size.width * 0.18,
+                    y: size.height * 0.62,
+                    width: size.width * 1.36,
+                    height: size.height * 1.5
+                ))
+                context.stroke(arc1, with: .color(lineColor), lineWidth: 1)
+
+                let arc2 = Path(ellipseIn: CGRect(
+                    x: -size.width * 0.06,
+                    y: size.height * 0.76,
+                    width: size.width * 1.12,
+                    height: size.height * 1.25
+                ))
+                context.stroke(arc2, with: .color(lineColor.opacity(0.75)), lineWidth: 0.75)
+
+                // Soft vertical perspective ticks suggesting a subtle desktop plane.
+                let gridColor = Color.white.opacity(scheme == .dark ? 0.03 : 0.05)
+                let columns = 8
+                for i in 1..<columns {
+                    let x = size.width * CGFloat(i) / CGFloat(columns)
+                    var path = Path()
+                    path.move(to: CGPoint(x: x, y: size.height * 0.78))
+                    path.addLine(to: CGPoint(x: x, y: size.height))
+                    context.stroke(path, with: .color(gridColor), lineWidth: 0.6)
+                }
             }
-            Text(text)
-                .font(.system(size: compact ? 11 : 12, weight: .semibold))
-                .foregroundStyle(SetupHeroPalette.ink(scheme))
         }
-        .padding(.horizontal, compact ? 10 : 12)
-        .frame(height: compact ? 24 : 28)
-        .background(Capsule().fill(SetupHeroPalette.pillFill(scheme)))
-        .overlay(Capsule().stroke(SetupHeroPalette.pillBorder(scheme), lineWidth: 1))
-        .shadow(
-            color: Color.black.opacity(scheme == .dark ? 0.28 : 0.11),
-            radius: 7,
-            x: 0,
-            y: 3
-        )
-        .fixedSize()
     }
 }
 
-private struct MiniTrafficDots: View {
-    var size: CGFloat = 6.5
+/// Hosts Canopy's real native `CanopyHUDCloud` with consistent soft blue-tinted depth.
+/// No face restyling or hard sticker outline.
+private struct NativePipHero: View {
+    let activity: HUDActivity
+    var scale: CGFloat = 1.32
+    let scheme: ColorScheme
+
+    var body: some View {
+        CanopyHUDCloud(activity: activity)
+            .scaleEffect(scale)
+            .frame(width: 67.2 * scale, height: 50.4 * scale)
+            .shadow(color: CanopyHeroPalette.pipShadow(scheme), radius: 14, x: 0, y: 7)
+    }
+}
+
+private struct WindowChromeDots: View {
+    var size: CGFloat = 5.5
 
     var body: some View {
         HStack(spacing: 4) {
-            Circle().fill(Color(setupHex: 0xFF5F57)).frame(width: size, height: size)
-            Circle().fill(Color(setupHex: 0xFEBC2E)).frame(width: size, height: size)
-            Circle().fill(Color(setupHex: 0x28C840)).frame(width: size, height: size)
+            Circle().fill(Color(heroHex: 0xFF5F57)).frame(width: size, height: size)
+            Circle().fill(Color(heroHex: 0xFEBC2E)).frame(width: size, height: size)
+            Circle().fill(Color(heroHex: 0x28C840)).frame(width: size, height: size)
         }
     }
 }
 
-private struct PipHeroCloud: View {
-    enum Expression {
-        case calm
-        case listening
-        case smiling
-    }
+private func floatOffset(_ delta: CGFloat, phase: Bool, reduceMotion: Bool) -> CGFloat {
+    reduceMotion ? 0 : (phase ? delta : -delta)
+}
 
-    var expression: Expression = .calm
-    var width: CGFloat = 64
-    var showRim = true
+// MARK: - 1. Agent Scene (Clean Luminous Desktop + Prominent Pip)
 
-    private var height: CGFloat { width * (42.0 / 56.0) }
+private struct AgentDesktopScene: View {
+    let scheme: ColorScheme
+    let floatPhase: Bool
+    let reduceMotion: Bool
 
     var body: some View {
-        let scale = width / 56.0
         ZStack {
-            // Soft shaded cloud body reusing Canopy's exact CloudOutline proportions.
-            Canvas { context, size in
-                let rect = CGRect(origin: .zero, size: size)
-                let silhouette = CloudOutline().path(in: rect)
-                context.clip(to: silhouette)
-                context.scaleBy(x: size.width / 56, y: size.height / 42)
-                let bounds = Path(CGRect(x: 0, y: 0, width: 56, height: 42))
+            // Soft concentric depth rings behind Pip.
+            Circle()
+                .stroke(Color.white.opacity(scheme == .dark ? 0.08 : 0.16), lineWidth: 1)
+                .frame(width: 170, height: 170)
+                .offset(y: 6)
+            Circle()
+                .stroke(Color.white.opacity(scheme == .dark ? 0.05 : 0.10), lineWidth: 0.75)
+                .frame(width: 248, height: 248)
+                .offset(y: 6)
 
-                // Base peach-to-coral warmth.
-                context.fill(bounds, with: .linearGradient(Gradient(colors: [
-                    Color(setupHex: 0xFFD9B9),
-                    Color(setupHex: 0xFFBD96),
-                    Color(setupHex: 0xFDAE89),
-                    Color(setupHex: 0xFF9B87),
-                    Color(setupHex: 0xFA777E),
-                ]), startPoint: CGPoint(x: 0, y: 10), endPoint: CGPoint(x: 56, y: 31)))
-
-                // Soft shoulder reflections.
-                context.fill(bounds, with: .linearGradient(Gradient(colors: [
-                    Color(setupHex: 0xFFEEE1),
-                    Color(setupHex: 0xFFDFC6).opacity(0),
-                ]), startPoint: CGPoint(x: 6, y: 14), endPoint: CGPoint(x: 15, y: 20)))
-                context.fill(bounds, with: .linearGradient(Gradient(colors: [
-                    Color(setupHex: 0xFFCFC6),
-                    Color(setupHex: 0xFFAAA4).opacity(0),
-                ]), startPoint: CGPoint(x: 51, y: 12), endPoint: CGPoint(x: 42, y: 21)))
-
-                // Upper crown highlight.
-                let crown = Path(ellipseIn: CGRect(x: 11.6, y: 0, width: 32.5, height: 39))
-                context.fill(crown, with: .linearGradient(Gradient(stops: [
-                    .init(color: Color(setupHex: 0xFFE3DD), location: 0),
-                    .init(color: Color(setupHex: 0xFFBB91), location: 0.51),
-                    .init(color: Color(setupHex: 0xFFB78C).opacity(0), location: 1),
-                ]), startPoint: .zero, endPoint: CGPoint(x: 0, y: 20)))
-                context.fill(crown, with: .radialGradient(Gradient(colors: [
-                    Color(setupHex: 0xFFFCF7),
-                    Color(setupHex: 0xFFEDCE).opacity(0.84),
-                    Color(setupHex: 0xFFDAAA).opacity(0),
-                ]), center: CGPoint(x: 18, y: 4), startRadius: 1, endRadius: 13))
-                context.fill(crown, with: .radialGradient(Gradient(colors: [
-                    Color(setupHex: 0xFF927F).opacity(0.75),
-                    Color(setupHex: 0xFF9A81).opacity(0),
-                ]), center: CGPoint(x: 39, y: 13), startRadius: 1, endRadius: 13))
-
-                // Cool diffuse lavender bounce across the base.
-                context.fill(bounds, with: .linearGradient(Gradient(stops: [
-                    .init(color: Color(setupHex: 0xFF8889).opacity(0), location: 0),
-                    .init(color: Color(setupHex: 0xF78086).opacity(0.32), location: 0.48),
-                    .init(color: Color(setupHex: 0xD476A1).opacity(0.66), location: 0.8),
-                    .init(color: Color(setupHex: 0x9D7FC1), location: 1),
-                ]), startPoint: CGPoint(x: 0, y: 25), endPoint: CGPoint(x: 0, y: 42)))
-                context.fill(bounds, with: .radialGradient(Gradient(colors: [
-                    Color(setupHex: 0xFF686F).opacity(0.68),
-                    Color(setupHex: 0xFF6076).opacity(0),
-                ]), center: CGPoint(x: 48, y: 35), startRadius: 1, endRadius: 19))
-
-                // Subtle bottom contact shading.
-                context.translateBy(x: 27, y: 42.5)
-                context.scaleBy(x: 1, y: 0.20)
-                context.fill(
-                    Path(ellipseIn: CGRect(x: -24, y: -24, width: 48, height: 48)),
-                    with: .radialGradient(
-                        Gradient(colors: [
-                            Color(setupHex: 0x606AC9),
-                            Color(setupHex: 0x9070BC).opacity(0),
-                        ]),
-                        center: .zero,
-                        startRadius: 1,
-                        endRadius: 24
-                    )
+            // Recessed translucent desktop window cards flanking Pip for depth.
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(CanopyHeroPalette.glassSurface(scheme, opacity: scheme == .dark ? 0.42 : 0.16))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(CanopyHeroPalette.glassStroke(scheme).opacity(0.65), lineWidth: 0.75)
                 )
-            }
-            .frame(width: width, height: height)
-            .overlay {
-                if showRim {
-                    CloudOutline()
-                        .stroke(Color.white.opacity(0.88), lineWidth: max(1.4, 1.8 * scale))
-                }
-            }
-            .shadow(color: Color(setupHex: 0x8F4A38).opacity(0.26), radius: 10 * scale, x: 0, y: 5 * scale)
-            .shadow(color: Color.black.opacity(0.14), radius: 3 * scale, x: 0, y: 2 * scale)
-
-            // Face positioned to match CanopyHUDCloud gaze.
-            let eyeHeight: CGFloat = (expression == .listening ? 8.1 : 7.0) * scale
-            let eyeWidth: CGFloat = 4.0 * scale
-            let eyeSpacing: CGFloat = 5.5 * scale
-            let eyeYOffset: CGFloat = (expression == .listening ? 1.8 : 2.8) * scale
-
-            VStack(spacing: 2.2 * scale) {
-                HStack(spacing: eyeSpacing) {
-                    eyeCapsule(width: eyeWidth, height: eyeHeight)
-                    eyeCapsule(width: eyeWidth, height: eyeHeight)
-                }
-                if expression == .smiling {
-                    Path { path in
-                        let w = 7.6 * scale
-                        let h = 2.8 * scale
-                        path.move(to: CGPoint(x: 0, y: 0))
-                        path.addQuadCurve(to: CGPoint(x: w, y: 0), control: CGPoint(x: w / 2, y: h))
+                .frame(width: 132, height: 76)
+                .overlay(alignment: .topLeading) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 3.5) {
+                            ForEach(0..<3, id: \.self) { _ in
+                                Circle().fill(Color.white.opacity(0.35)).frame(width: 4.5, height: 4.5)
+                            }
+                        }
+                        Capsule().fill(Color.white.opacity(0.26)).frame(width: 72, height: 4)
+                        Capsule().fill(Color.white.opacity(0.18)).frame(width: 56, height: 4)
+                        Capsule().fill(Color.white.opacity(0.14)).frame(width: 64, height: 4)
                     }
-                    .stroke(
-                        Color(setupHex: 0x262222),
-                        style: StrokeStyle(lineWidth: 1.5 * scale, lineCap: .round)
-                    )
-                    .frame(width: 7.6 * scale, height: 2.8 * scale)
+                    .padding(10)
+                }
+                .offset(x: -146, y: 12 + floatOffset(1.4, phase: floatPhase, reduceMotion: reduceMotion))
+
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(CanopyHeroPalette.glassSurface(scheme, opacity: scheme == .dark ? 0.42 : 0.16))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(CanopyHeroPalette.glassStroke(scheme).opacity(0.65), lineWidth: 0.75)
+                )
+                .frame(width: 132, height: 76)
+                .overlay(alignment: .topLeading) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 3.5) {
+                            ForEach(0..<3, id: \.self) { _ in
+                                Circle().fill(Color.white.opacity(0.35)).frame(width: 4.5, height: 4.5)
+                            }
+                        }
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(Color.white.opacity(0.18))
+                            .frame(width: 108, height: 22)
+                        Capsule().fill(Color.white.opacity(0.20)).frame(width: 60, height: 4)
+                    }
+                    .padding(10)
+                }
+                .offset(x: 146, y: 12 + floatOffset(-1.4, phase: floatPhase, reduceMotion: reduceMotion))
+
+            // Subtle miniature Dock strip along the bottom edge of the scene.
+            HStack(spacing: 7) {
+                ForEach(0..<5, id: \.self) { index in
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(
+                            index == 2
+                                ? Color.white.opacity(scheme == .dark ? 0.48 : 0.65)
+                                : Color.white.opacity(scheme == .dark ? 0.18 : 0.28)
+                        )
+                        .frame(width: 14, height: 14)
                 }
             }
-            .offset(x: 0.7 * scale, y: eyeYOffset)
-        }
-        .frame(width: width, height: height)
-    }
-
-    private func eyeCapsule(width: CGFloat, height: CGFloat) -> some View {
-        Capsule()
-            .fill(
-                LinearGradient(
-                    colors: [
-                        Color(setupHex: 0x262222),
-                        Color(setupHex: 0x373333),
-                        Color(setupHex: 0x1E1C1C),
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottomTrailing
-                )
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(
+                Capsule()
+                    .fill(CanopyHeroPalette.glassSurface(scheme, opacity: scheme == .dark ? 0.50 : 0.20))
             )
-            .frame(width: width, height: height)
-            .shadow(color: .white.opacity(0.45), radius: 0.3, y: 0.35)
+            .overlay(
+                Capsule()
+                    .stroke(CanopyHeroPalette.glassStroke(scheme).opacity(0.75), lineWidth: 0.75)
+            )
+            .offset(y: 48)
+
+            // Prominent real Canopy Pip cloud centerpiece.
+            NativePipHero(activity: .idle, scale: 1.42, scheme: scheme)
+                .offset(y: -8 + floatOffset(-2.0, phase: floatPhase, reduceMotion: reduceMotion))
+        }
     }
 }
 
-// MARK: - 1. Agent Hero (Freefall Screenshot Reference Layout)
+// MARK: - 2. Share Scene (Scoped Foreground Window -> Boundary Conduit)
 
-private struct AgentHeroArt: View {
+private struct ShareBoundaryScene: View {
     let scheme: ColorScheme
     let floatPhase: Bool
     let reduceMotion: Bool
-
-    private func bob(_ delta: CGFloat) -> CGFloat {
-        reduceMotion ? 0 : (floatPhase ? delta : -delta)
-    }
 
     var body: some View {
-        GeometryReader { proxy in
-            let w = proxy.size.width
-            let h = proxy.size.height
-            let cx = w * 0.5
-            let spread = min(max(w * 0.30, 118), 178)
-
+        HStack(spacing: 18) {
+            // Left: Background windows softly veiled behind one focused foreground window.
             ZStack {
-                // Staggered translucent pills echoing Freefall's onboarding header.
-                HeroPill(text: "Local", scheme: scheme)
-                    .position(x: cx, y: h * 0.21 + bob(2.0))
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(Color(heroHex: 0x061028).opacity(scheme == .dark ? 0.56 : 0.26))
+                    .frame(width: 118, height: 74)
+                    .offset(x: -24, y: -12)
 
-                HeroPill(text: "OpenRouter", scheme: scheme)
-                    .position(x: cx - spread * 0.88, y: h * 0.38 + bob(-2.2))
+                VStack(alignment: .leading, spacing: 0) {
+                    WindowChromeDots(size: 5)
+                        .padding(.leading, 9)
+                        .padding(.top, 8)
+                    HStack(alignment: .top, spacing: 7) {
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(CanopyHeroPalette.cardInk(scheme).opacity(0.08))
+                            .frame(width: 34, height: 42)
+                        VStack(alignment: .leading, spacing: 5) {
+                            Capsule().fill(CanopyHeroPalette.cardInk(scheme).opacity(0.18)).frame(width: 72, height: 4)
+                            Capsule().fill(CanopyHeroPalette.cardInk(scheme).opacity(0.12)).frame(width: 58, height: 4)
+                            Capsule().fill(CanopyHeroPalette.cardInk(scheme).opacity(0.12)).frame(width: 66, height: 4)
+                            Capsule().fill(CanopyHeroPalette.cardInk(scheme).opacity(0.09)).frame(width: 44, height: 4)
+                        }
+                    }
+                    .padding(9)
+                }
+                .frame(width: 142, height: 80, alignment: .topLeading)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(CanopyHeroPalette.cardSurface(scheme))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(
+                            scheme == .dark ? CanopyHeroPalette.darkAccentBlue.opacity(0.75) : Color.white,
+                            lineWidth: 1.5
+                        )
+                )
+                .shadow(color: Color.black.opacity(scheme == .dark ? 0.34 : 0.16), radius: 12, y: 5)
+            }
+            .padding(.leading, 10)
 
-                HeroPill(text: "Anthropic", scheme: scheme)
-                    .position(x: cx + spread * 0.62, y: h * 0.37 + bob(1.8))
+            // Center: Real Pip cloud bridging the scoped window boundary.
+            VStack(spacing: 5) {
+                NativePipHero(activity: .sharing, scale: 1.18, scheme: scheme)
+                    .offset(y: floatOffset(-1.6, phase: floatPhase, reduceMotion: reduceMotion))
 
-                HeroPill(text: "OpenAI", scheme: scheme)
-                    .position(x: cx - spread * 0.51, y: h * 0.62 + bob(1.6))
+                HStack(spacing: 4) {
+                    ForEach(0..<4, id: \.self) { index in
+                        Circle()
+                            .fill(Color.white.opacity(scheme == .dark ? 0.78 : 0.90))
+                            .frame(width: 4, height: 4)
+                            .opacity(reduceMotion ? 0.85 : (floatPhase && index.isMultiple(of: 2) ? 0.42 : 0.95))
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundStyle(Color.white.opacity(0.92))
+                }
+            }
 
-                HeroPill(text: "Gemini", scheme: scheme)
-                    .position(x: cx + spread * 0.96, y: h * 0.61 + bob(-1.9))
-
-                // Centered shaded Canopy Pip cloud in place of Freefall's orange drop.
-                PipHeroCloud(expression: .calm, width: 66)
-                    .position(x: cx, y: h * 0.77 + bob(-1.4))
+            // Right: Abstract local/selected destination stack (no fake recipient names).
+            VStack(spacing: 7) {
+                destinationSlot(icon: "desktopcomputer", highlighted: true)
+                destinationSlot(icon: "lock.shield.fill", highlighted: false)
             }
         }
     }
+
+    private func destinationSlot(icon: String, highlighted: Bool) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Color.white.opacity(highlighted ? 0.96 : 0.82))
+            VStack(alignment: .leading, spacing: 4) {
+                Capsule()
+                    .fill(Color.white.opacity(highlighted ? 0.56 : 0.34))
+                    .frame(width: highlighted ? 48 : 36, height: 4)
+                Capsule()
+                    .fill(Color.white.opacity(highlighted ? 0.30 : 0.20))
+                    .frame(width: highlighted ? 32 : 28, height: 3.5)
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(width: 106, height: 38, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(CanopyHeroPalette.glassSurface(scheme, opacity: highlighted ? (scheme == .dark ? 0.65 : 0.28) : (scheme == .dark ? 0.40 : 0.16)))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(CanopyHeroPalette.glassStroke(scheme).opacity(highlighted ? 0.95 : 0.60), lineWidth: 0.9)
+        )
+    }
 }
 
-// MARK: - 2. Share Hero (Active Window -> Flow -> Destination Pills)
+// MARK: - 3. Permissions Scene (Status-Neutral macOS Control Plates)
 
-private struct ShareHeroArt: View {
+private struct PermissionsSurfaceScene: View {
     let scheme: ColorScheme
     let floatPhase: Bool
     let reduceMotion: Bool
 
-    private func bob(_ delta: CGFloat) -> CGFloat {
-        reduceMotion ? 0 : (floatPhase ? delta : -delta)
+    var body: some View {
+        ZStack {
+            // Subtle frosted tray anchoring the three capability plates.
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(CanopyHeroPalette.glassSurface(scheme, opacity: scheme == .dark ? 0.34 : 0.14))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .stroke(CanopyHeroPalette.glassStroke(scheme).opacity(0.65), lineWidth: 0.85)
+                )
+                .frame(width: 266, height: 74)
+                .offset(y: 18)
+
+            // Three status-neutral macOS capability tiles (no fake granted checkmarks).
+            HStack(spacing: 18) {
+                capabilityPlate(icon: "hand.tap.fill")
+                    .offset(y: 18 + floatOffset(1.0, phase: floatPhase, reduceMotion: reduceMotion))
+                capabilityPlate(icon: "rectangle.dashed")
+                    .offset(y: 18 + floatOffset(-1.0, phase: floatPhase, reduceMotion: reduceMotion))
+                capabilityPlate(icon: "mic.fill")
+                    .offset(y: 18 + floatOffset(1.0, phase: floatPhase, reduceMotion: reduceMotion))
+            }
+
+            // Prominent real Pip cloud overseeing the three macOS controls.
+            NativePipHero(activity: .idle, scale: 1.12, scheme: scheme)
+                .offset(y: -38 + floatOffset(-1.6, phase: floatPhase, reduceMotion: reduceMotion))
+        }
     }
+
+    private func capabilityPlate(icon: String) -> some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(CanopyHeroPalette.cardSurface(scheme))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(CanopyHeroPalette.cardStroke(scheme), lineWidth: 0.9)
+                )
+                .shadow(color: Color.black.opacity(scheme == .dark ? 0.30 : 0.14), radius: 8, y: 4)
+
+            Image(systemName: icon)
+                .font(.system(size: 21, weight: .semibold))
+                .foregroundStyle(
+                    scheme == .dark ? CanopyHeroPalette.darkAccentBlue : CanopyHeroPalette.primaryBlue
+                )
+        }
+        .frame(width: 58, height: 50)
+    }
+}
+
+// MARK: - 4. Voice Scene (Input-Only Waveform -> Pip -> Written Reply Card)
+
+private struct VoiceToReplyScene: View {
+    let scheme: ColorScheme
+    let floatPhase: Bool
+    let reduceMotion: Bool
+
+    private let waveHeights: [CGFloat] = [10, 20, 32, 18, 28, 14]
 
     var body: some View {
         HStack(spacing: 16) {
-            ZStack {
-                // Subtle veiled background rectangle symbolizing unshared apps staying private.
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.black.opacity(scheme == .dark ? 0.48 : 0.24))
-                    .frame(width: 112, height: 68)
-                    .offset(x: -24, y: -12)
-
-                // Mini active window card.
-                VStack(alignment: .leading, spacing: 0) {
-                    MiniTrafficDots(size: 5.5)
-                        .padding(.leading, 8)
-                        .padding(.top, 7)
-                    HStack(alignment: .top, spacing: 6) {
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .fill(SetupHeroPalette.ink(scheme).opacity(0.08))
-                            .frame(width: 34, height: 42)
-                        VStack(alignment: .leading, spacing: 5) {
-                            Capsule().fill(SetupHeroPalette.ink(scheme).opacity(0.14)).frame(width: 68, height: 4)
-                            Capsule().fill(SetupHeroPalette.ink(scheme).opacity(0.11)).frame(width: 54, height: 4)
-                            Capsule().fill(SetupHeroPalette.ink(scheme).opacity(0.11)).frame(width: 62, height: 4)
-                            Capsule().fill(SetupHeroPalette.ink(scheme).opacity(0.09)).frame(width: 40, height: 4)
-                        }
-                    }
-                    .padding(8)
+            // Left: Voice-in waveform bars.
+            HStack(spacing: 4.5) {
+                ForEach(waveHeights.indices, id: \.self) { index in
+                    let base = waveHeights[index]
+                    let height: CGFloat = {
+                        guard !reduceMotion else { return base }
+                        let grow = index.isMultiple(of: 2) ? floatPhase : !floatPhase
+                        return grow ? base * 1.16 : base * 0.72
+                    }()
+                    Capsule()
+                        .fill(Color.white.opacity(scheme == .dark ? 0.80 : 0.92))
+                        .frame(width: 4.5, height: height)
                 }
-                .frame(width: 132, height: 78, alignment: .topLeading)
-                .background(
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .fill(SetupHeroPalette.cardFill(scheme))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .stroke(SetupHeroPalette.cardLine(scheme), lineWidth: 1)
-                )
-                .shadow(color: Color.black.opacity(scheme == .dark ? 0.34 : 0.14), radius: 10, y: 5)
-
-                HeroPill(text: "Active app", scheme: scheme, compact: true)
-                    .offset(y: 42)
-
-                PipHeroCloud(expression: .calm, width: 38, showRim: true)
-                    .offset(x: -64, y: 24 + bob(-1.5))
             }
-            .padding(.leading, 18)
+            .frame(width: 68, height: 42)
 
-            // Dotted directional flow arrow.
-            HStack(spacing: 4) {
-                ForEach(0..<4, id: \.self) { index in
-                    Circle()
-                        .fill(Color.white.opacity(scheme == .dark ? 0.72 : 0.92))
-                        .frame(width: 4.5, height: 4.5)
-                        .opacity(reduceMotion ? 0.9 : (floatPhase && index.isMultiple(of: 2) ? 0.45 : 0.95))
-                }
-                Image(systemName: "arrowtriangle.right.fill")
-                    .font(.system(size: 10))
-                    .foregroundStyle(Color.white.opacity(scheme == .dark ? 0.85 : 0.96))
-            }
+            Image(systemName: "chevron.right")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(Color.white.opacity(0.76))
 
-            // Stacked destination pills.
+            // Center: Real attentive Pip cloud listening.
+            NativePipHero(activity: .listening, scale: 1.28, scheme: scheme)
+                .offset(y: floatOffset(-1.5, phase: floatPhase, reduceMotion: reduceMotion))
+
+            Image(systemName: "chevron.right")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(Color.white.opacity(0.76))
+
+            // Right: Written reply card (reinforcing text-out, never spoken audio out).
             VStack(alignment: .leading, spacing: 6) {
-                HeroPill(text: "This Mac", icon: "desktopcomputer", scheme: scheme, compact: true)
-                    .offset(y: bob(1.2))
-                HeroPill(text: "Selected AI", icon: "sparkles", scheme: scheme, compact: true)
-                    .offset(x: 10, y: bob(-1.0))
-                HeroPill(text: "Consent first", icon: "hand.raised.fill", scheme: scheme, compact: true)
-                    .offset(y: bob(1.0))
-            }
-        }
-        .offset(y: -2)
-    }
-}
-
-// MARK: - 3. Permissions Hero (Status-Neutral Capability Tiles)
-
-private struct PermissionsHeroArt: View {
-    let scheme: ColorScheme
-    let floatPhase: Bool
-    let reduceMotion: Bool
-
-    private func bob(_ delta: CGFloat) -> CGFloat {
-        reduceMotion ? 0 : (floatPhase ? delta : -delta)
-    }
-
-    var body: some View {
-        ZStack {
-            // Soft peeking Pip cloud anchors the brand behind the three tiles.
-            PipHeroCloud(expression: .calm, width: 48)
-                .offset(y: 44 + bob(-1.2))
-                .opacity(0.92)
-
-            HStack(spacing: 22) {
-                capabilityTile(icon: "hand.tap.fill", word: "Act")
-                    .offset(y: -4 + bob(1.6))
-                capabilityTile(icon: "rectangle.dashed.badge.record", word: "See")
-                    .offset(y: -12 + bob(-1.8))
-                capabilityTile(icon: "mic.fill", word: "Hear")
-                    .offset(y: -4 + bob(1.4))
-            }
-        }
-    }
-
-    private func capabilityTile(icon: String, word: String) -> some View {
-        VStack(spacing: 6) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 15, style: .continuous)
-                    .fill(SetupHeroPalette.cardFill(scheme))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 15, style: .continuous)
-                            .stroke(SetupHeroPalette.pillBorder(scheme), lineWidth: 1)
-                    )
-                    .shadow(color: Color.black.opacity(scheme == .dark ? 0.30 : 0.13), radius: 9, y: 4)
-                Image(systemName: icon)
-                    .font(.system(size: 22, weight: .semibold))
-                    .foregroundStyle(SetupHeroPalette.ink(scheme))
-            }
-            .frame(width: 58, height: 58)
-
-            HeroPill(text: word, scheme: scheme, compact: true)
-        }
-    }
-}
-
-// MARK: - 4. Voice Hero (Input-Only Voice & Written Replies)
-
-private struct VoiceHeroArt: View {
-    let scheme: ColorScheme
-    let floatPhase: Bool
-    let reduceMotion: Bool
-
-    private let leftHeights: [CGFloat] = [10, 18, 28, 16, 24]
-    private let rightHeights: [CGFloat] = [24, 16, 28, 18, 10]
-
-    private func bob(_ delta: CGFloat) -> CGFloat {
-        reduceMotion ? 0 : (floatPhase ? delta : -delta)
-    }
-
-    var body: some View {
-        GeometryReader { proxy in
-            let w = proxy.size.width
-            let h = proxy.size.height
-            let cx = w * 0.5
-            let spread = min(max(w * 0.29, 114), 174)
-
-            ZStack {
-                // Floating pills highlighting input-only voice & written replies.
-                HeroPill(text: "Voice in", icon: "mic.fill", scheme: scheme, compact: true)
-                    .position(x: cx - spread * 0.88, y: h * 0.26 + bob(-1.8))
-
-                HeroPill(text: "Written replies", icon: "text.bubble.fill", scheme: scheme, compact: true)
-                    .position(x: cx + spread * 0.86, y: h * 0.26 + bob(1.8))
-
-                HeroPill(text: "Review text", scheme: scheme, compact: true)
-                    .position(x: cx - spread * 0.82, y: h * 0.72 + bob(1.4))
-
-                HeroPill(text: "No auto-listen", scheme: scheme, compact: true)
-                    .position(x: cx + spread * 0.84, y: h * 0.72 + bob(-1.4))
-
-                // Centered attentive Pip cloud flanked by decorative waveform bars.
-                HStack(spacing: 14) {
-                    waveform(heights: leftHeights, phaseFlip: false)
-                    PipHeroCloud(expression: .listening, width: 62)
-                        .offset(y: bob(-1.2))
-                    waveform(heights: rightHeights, phaseFlip: true)
-                }
-                .position(x: cx, y: h * 0.52)
-            }
-        }
-    }
-
-    private func waveform(heights: [CGFloat], phaseFlip: Bool) -> some View {
-        HStack(spacing: 4) {
-            ForEach(heights.indices, id: \.self) { index in
-                let base = heights[index]
-                let animated: CGFloat = {
-                    guard !reduceMotion else { return base }
-                    let even = index.isMultiple(of: 2)
-                    let expand = phaseFlip ? (floatPhase ? !even : even) : (floatPhase ? even : !even)
-                    return expand ? base * 1.18 : base * 0.72
-                }()
-                Capsule()
-                    .fill(
-                        scheme == .dark
-                            ? Color.white.opacity(0.68)
-                            : Color.white.opacity(0.90)
-                    )
-                    .frame(width: 4, height: animated)
-                    .shadow(color: Color.black.opacity(scheme == .dark ? 0.25 : 0.08), radius: 2, y: 1)
-            }
-        }
-    }
-}
-
-// MARK: - 5. Practice Hero (Safe Disposable Sandbox Window + Pip)
-
-private struct PracticeHeroArt: View {
-    let scheme: ColorScheme
-    let floatPhase: Bool
-    let reduceMotion: Bool
-
-    private func bob(_ delta: CGFloat) -> CGFloat {
-        reduceMotion ? 0 : (floatPhase ? delta : -delta)
-    }
-
-    var body: some View {
-        ZStack {
-            // Compact mini sandbox window card.
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 6) {
-                    MiniTrafficDots(size: 6.5)
-                    Text("Practice: Sandbox")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(SetupHeroPalette.ink(scheme))
-                        .padding(.leading, 4)
-                    Spacer()
-                }
-
-                // Decorative read-only command preview bar.
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(SetupHeroPalette.mutedInk(scheme))
-                    Text("Find sample note")
-                        .font(.system(size: 11))
-                        .foregroundStyle(SetupHeroPalette.mutedInk(scheme))
-                    Spacer()
-                }
-                .padding(.horizontal, 8)
-                .frame(height: 24)
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(scheme == .dark ? Color.white.opacity(0.06) : Color(setupHex: 0xF4F6F9))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .stroke(SetupHeroPalette.cardLine(scheme), lineWidth: 1)
-                )
-
                 HStack(spacing: 5) {
-                    Circle()
-                        .fill(SetupHeroPalette.actionBase.opacity(0.75))
-                        .frame(width: 5, height: 5)
-                    Text("Safe disposable target")
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(SetupHeroPalette.mutedInk(scheme))
+                    Image(systemName: "text.bubble.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(
+                            scheme == .dark ? CanopyHeroPalette.darkAccentBlue : CanopyHeroPalette.primaryBlue
+                        )
+                    Capsule()
+                        .fill(CanopyHeroPalette.cardInk(scheme).opacity(0.24))
+                        .frame(width: 42, height: 4)
                 }
+                Capsule()
+                    .fill(CanopyHeroPalette.cardInk(scheme).opacity(0.16))
+                    .frame(width: 78, height: 4.5)
+                Capsule()
+                    .fill(CanopyHeroPalette.cardInk(scheme).opacity(0.12))
+                    .frame(width: 60, height: 4.5)
+                Capsule()
+                    .fill(CanopyHeroPalette.cardInk(scheme).opacity(0.10))
+                    .frame(width: 44, height: 4.5)
             }
-            .padding(.horizontal, 13)
-            .padding(.vertical, 11)
-            .frame(width: 268)
+            .padding(11)
+            .frame(width: 106, height: 68, alignment: .topLeading)
             .background(
                 RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .fill(SetupHeroPalette.cardFill(scheme))
+                    .fill(CanopyHeroPalette.cardSurface(scheme))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .stroke(SetupHeroPalette.cardLine(scheme), lineWidth: 1)
+                    .stroke(CanopyHeroPalette.cardStroke(scheme), lineWidth: 0.9)
             )
-            .shadow(color: Color.black.opacity(scheme == .dark ? 0.34 : 0.14), radius: 14, y: 7)
-            .offset(x: -24, y: 4)
-
-            // Floating speech pill and smiling Pip cloud beside the sandbox window.
-            HeroPill(text: "Dry run", icon: "play.fill", scheme: scheme, compact: true)
-                .offset(x: 132, y: -28 + bob(1.5))
-
-            PipHeroCloud(expression: .smiling, width: 58)
-                .offset(x: 132, y: 20 + bob(-1.8))
+            .shadow(color: Color.black.opacity(scheme == .dark ? 0.30 : 0.14), radius: 10, y: 4)
         }
+    }
+}
+
+// MARK: - 5. Practice Scene (Live Progress-Driven Sandbox + Native Pip)
+
+private struct PracticeSandboxScene: View {
+    /// 0 idle, 1 guiding, 2 preview, 3 working, 4 stopped, 5 verified, 6 undone.
+    let step: Int
+    let scheme: ColorScheme
+    let floatPhase: Bool
+    let reduceMotion: Bool
+
+    private var pipActivity: HUDActivity {
+        switch step {
+        case 1: return .guiding
+        case 2: return .reviewing
+        case 3: return .working
+        case 4: return .stopped
+        case 5: return .finished
+        default: return .idle
+        }
+    }
+
+    private var pipOffsetX: CGFloat {
+        switch step {
+        case 1, 3: return 118
+        case 2: return 124
+        case 4: return 138
+        case 5: return 122
+        case 6: return 132
+        default: return 130
+        }
+    }
+
+    private var accentColor: Color {
+        switch step {
+        case 4: return Color(heroHex: 0xD97706)
+        case 5: return Color(heroHex: 0x10B981)
+        default: return scheme == .dark ? CanopyHeroPalette.darkAccentBlue : CanopyHeroPalette.primaryBlue
+        }
+    }
+
+    var body: some View {
+        ZStack {
+            // Miniature sample-note desktop card responding to real practiceStep.
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    WindowChromeDots(size: 5.5)
+                    Spacer()
+                    statusSymbol
+                }
+
+                // Target line inside the sample note.
+                ZStack(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(rowBackground)
+                        .frame(height: 24)
+
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(
+                            rowBorderColor,
+                            style: StrokeStyle(
+                                lineWidth: step == 1 || step == 2 || step == 3 ? 1.5 : 0.8,
+                                dash: step == 2 ? [4, 3] : []
+                            )
+                        )
+                        .frame(height: 24)
+
+                    HStack(spacing: 6) {
+                        Capsule()
+                            .fill(accentColor.opacity(step == 0 || step == 6 ? 0.30 : 0.90))
+                            .frame(width: step == 3 && !reduceMotion && floatPhase ? 76 : (step == 5 ? 112 : 68), height: 4.5)
+                        Spacer()
+                        if step == 5 {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(Color(heroHex: 0x10B981))
+                        } else if step == 4 {
+                            Image(systemName: "stop.circle.fill")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(Color(heroHex: 0xD97706))
+                        } else if step == 6 {
+                            Image(systemName: "arrow.uturn.backward.circle.fill")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(CanopyHeroPalette.cardMutedInk(scheme))
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                }
+
+                // Secondary calm note lines.
+                HStack(spacing: 6) {
+                    Capsule().fill(CanopyHeroPalette.cardInk(scheme).opacity(0.14)).frame(width: 96, height: 4)
+                    Capsule().fill(CanopyHeroPalette.cardInk(scheme).opacity(0.10)).frame(width: 48, height: 4)
+                }
+                Capsule().fill(CanopyHeroPalette.cardInk(scheme).opacity(0.09)).frame(width: 122, height: 4)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(width: 220, height: 84, alignment: .topLeading)
+            .background(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(CanopyHeroPalette.cardSurface(scheme))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .stroke(cardOuterBorder, lineWidth: step == 5 ? 1.4 : 0.9)
+            )
+            .shadow(color: Color.black.opacity(scheme == .dark ? 0.34 : 0.16), radius: 12, y: 5)
+            .offset(x: -28, y: 2)
+
+            // Guiding arrow (step 1) or Undo return arc (step 6).
+            if step == 1 {
+                Image(systemName: "arrow.left")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(Color.white.opacity(0.92))
+                    .offset(x: 92 + floatOffset(-2.0, phase: floatPhase, reduceMotion: reduceMotion), y: 2)
+            } else if step == 6 {
+                Image(systemName: "arrow.uturn.left")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(Color.white.opacity(0.90))
+                    .offset(x: 94, y: -12)
+            }
+
+            // Real expressive Pip cloud reflecting live practice progress.
+            NativePipHero(activity: pipActivity, scale: 1.24, scheme: scheme)
+                .offset(
+                    x: pipOffsetX,
+                    y: (step == 3 ? -4 : 4) + floatOffset(-1.5, phase: floatPhase, reduceMotion: reduceMotion)
+                )
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: step)
+    }
+
+    @ViewBuilder
+    private var statusSymbol: some View {
+        switch step {
+        case 1:
+            Image(systemName: "hand.point.up.left.fill")
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(accentColor)
+        case 2:
+            Image(systemName: "eye.fill")
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(accentColor)
+        case 3:
+            Image(systemName: "ellipsis")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(accentColor)
+        case 4:
+            Image(systemName: "pause.fill")
+                .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(accentColor)
+        case 5:
+            Image(systemName: "checkmark")
+                .font(.system(size: 9.5, weight: .bold))
+                .foregroundStyle(accentColor)
+        case 6:
+            Image(systemName: "arrow.uturn.backward")
+                .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(CanopyHeroPalette.cardMutedInk(scheme))
+        default:
+            EmptyView()
+        }
+    }
+
+    private var rowBackground: Color {
+        switch step {
+        case 1, 3: return accentColor.opacity(scheme == .dark ? 0.20 : 0.10)
+        case 2: return accentColor.opacity(scheme == .dark ? 0.12 : 0.06)
+        case 4: return Color(heroHex: 0xD97706).opacity(scheme == .dark ? 0.18 : 0.10)
+        case 5: return Color(heroHex: 0x10B981).opacity(scheme == .dark ? 0.18 : 0.10)
+        default: return CanopyHeroPalette.cardInk(scheme).opacity(scheme == .dark ? 0.10 : 0.05)
+        }
+    }
+
+    private var rowBorderColor: Color {
+        switch step {
+        case 1, 2, 3, 4, 5: return accentColor.opacity(0.65)
+        default: return CanopyHeroPalette.cardInk(scheme).opacity(0.12)
+        }
+    }
+
+    private var cardOuterBorder: Color {
+        if step == 5 {
+            return Color(heroHex: 0x10B981).opacity(0.55)
+        }
+        return CanopyHeroPalette.cardStroke(scheme)
     }
 }
