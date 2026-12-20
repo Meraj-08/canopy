@@ -1,0 +1,365 @@
+import Combine
+import Foundation
+
+struct Conversation: Codable, Equatable, Identifiable {
+    let id: UUID
+    var title: String
+    let createdAt: Date
+    var updatedAt: Date
+    var entries: [ConversationEntry]
+}
+
+struct ConversationEntry: Codable, Equatable, Identifiable {
+    enum Status: String, Codable {
+        case running, completed, preview, refused, failed, stopped, interrupted
+    }
+
+    let id: UUID
+    fileprivate let requestID: UUID
+    let goal: String
+    let createdAt: Date
+    var updatedAt: Date
+    var reply: String?
+    var status: Status
+    let target: String?
+    let mode: String
+    var receiptID: String?
+    var steps: [ConversationStep]
+}
+
+struct ConversationStep: Codable, Equatable, Identifiable {
+    enum Verification: String, Codable {
+        case pending, refused, verified, uncertain
+    }
+
+    let id: String
+    let summary: String
+    let verification: Verification
+    let timestamp: Date
+
+    init(id: String, summary: String, verification: Verification, timestamp: Date = Date()) {
+        self.id = id
+        self.summary = summary
+        self.verification = verification
+        self.timestamp = timestamp
+    }
+}
+
+/// Local UI history. Callers supply only user-facing goal/reply text and
+/// content-minimized outcome summaries. The store has no execution or network API.
+@MainActor
+final class ConversationStore: ObservableObject {
+    private struct History: Codable {
+        var version = 1
+        var conversations: [Conversation] = []
+        var selectedID: UUID?
+    }
+
+    private static let conversationLimit = 30
+    private static let entryLimit = 100
+    private static let stepLimit = 24
+    private static let requestLimit = 512
+
+    @Published private var saved = History()
+    @Published private var transient = History()
+    @Published private(set) var isPrivate = false
+    @Published private(set) var storageError: String?
+
+    private let file: ConversationHistoryFile?
+    private let now: () -> Date
+    private var active = Set<UUID>()
+    private var recentRequests: [UUID] = []
+    private var unreadable = false
+
+    private var history: History { isPrivate ? transient : saved }
+    var conversations: [Conversation] { history.conversations }
+    var selectedID: UUID? { history.selectedID }
+    var selectedConversation: Conversation? { conversations.first { $0.id == selectedID } }
+
+    init(fileURL: URL? = nil, inMemory: Bool = false, now: @escaping () -> Date = { Date() }) {
+        self.now = now
+        file = inMemory ? nil : ConversationHistoryFile(url: fileURL ?? ConversationHistoryFile.defaultURL)
+        do {
+            guard let data = try file?.read() else { return }
+            let loaded = try JSONDecoder().decode(History.self, from: data)
+            guard loaded.version == 1 else { throw ConversationHistoryFile.Failure.invalidFile }
+            saved = loaded
+            var recovered = loaded
+            if interruptRunning(in: &recovered) {
+                _ = save(recovered)
+                // Recovery in this window is final even if disk is temporarily unavailable.
+                saved = recovered
+            }
+        } catch {
+            unreadable = true
+            storageError = "Saved history couldn’t be opened. Clear history to start again."
+        }
+    }
+
+    @discardableResult
+    func newConversation() -> UUID {
+        var next = history
+        let conversation = makeConversation()
+        next.conversations.insert(conversation, at: 0)
+        next.selectedID = conversation.id
+        _ = commit(next)
+        return conversation.id
+    }
+
+    func select(_ id: UUID) {
+        var next = history
+        guard next.selectedID != id, next.conversations.contains(where: { $0.id == id }) else { return }
+        next.selectedID = id
+        _ = commit(next)
+    }
+
+    func search(_ query: String) -> [Conversation] {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty else { return conversations }
+        return conversations.filter { conversation in
+            conversation.title.localizedStandardContains(term) || conversation.entries.contains { entry in
+                entry.goal.localizedStandardContains(term) ||
+                    entry.reply?.localizedStandardContains(term) == true ||
+                    entry.target?.localizedStandardContains(term) == true ||
+                    entry.receiptID?.localizedStandardContains(term) == true ||
+                    entry.steps.contains { $0.summary.localizedStandardContains(term) }
+            }
+        }
+    }
+
+    func rename(_ id: UUID, to title: String) {
+        let cleaned = Self.text(title, limit: 160)
+        var next = history
+        guard !cleaned.isEmpty, let index = next.conversations.firstIndex(where: { $0.id == id }) else { return }
+        next.conversations[index].title = cleaned
+        _ = commit(next)
+    }
+
+    func delete(_ id: UUID) {
+        var next = history
+        guard let index = next.conversations.firstIndex(where: { $0.id == id }) else { return }
+        let removed = next.conversations.remove(at: index)
+        if next.selectedID == id { next.selectedID = next.conversations.first?.id }
+        if commit(next) { active.subtract(removed.entries.map(\.id)) }
+    }
+
+    func clear() {
+        if isPrivate {
+            transient = History()
+        } else {
+            do {
+                try file?.remove()
+                saved = History()
+                unreadable = false
+                storageError = nil
+            } catch {
+                storageError = "Couldn’t clear saved history."
+                return
+            }
+        }
+        active.removeAll()
+    }
+
+    func setPrivate(_ enabled: Bool) {
+        guard enabled != isPrivate else { return }
+        if enabled {
+            var next = saved
+            if interruptRunning(in: &next) {
+                _ = save(next)
+                saved = next
+            }
+        }
+        active.removeAll()
+        transient = History()
+        isPrivate = enabled
+    }
+
+    /// This text is for a new draft the user can edit and submit explicitly.
+    func reviewForReuse(entryID: UUID, includeReply: Bool = false) -> String? {
+        guard let entry = conversations.lazy.flatMap(\.entries).first(where: { $0.id == entryID }),
+              entry.status != .running else { return nil }
+        guard includeReply, let reply = entry.reply else { return entry.goal }
+        return "Previous request\n\(entry.goal)\n\nPrevious written reply\n\(reply)\n\nFollow-up\n"
+    }
+
+    @discardableResult
+    func begin(goal: String, target: String? = nil, mode: String, requestID: UUID = UUID()) -> UUID? {
+        let cleaned = Self.text(goal, limit: 4_096)
+        var next = history
+        guard !cleaned.isEmpty, !recentRequests.contains(requestID),
+              !saved.conversations.contains(where: { $0.entries.contains { $0.requestID == requestID } }),
+              !transient.conversations.contains(where: { $0.entries.contains { $0.requestID == requestID } })
+        else { return nil }
+        if next.selectedID == nil {
+            let conversation = makeConversation()
+            next.conversations.insert(conversation, at: 0)
+            next.selectedID = conversation.id
+        }
+        guard let index = next.conversations.firstIndex(where: { $0.id == next.selectedID }) else { return nil }
+        let time = now()
+        let id = UUID()
+        var conversation = next.conversations.remove(at: index)
+        if conversation.entries.isEmpty && conversation.title == "New conversation" {
+            conversation.title = Self.text(cleaned.components(separatedBy: .newlines)[0], limit: 80)
+        }
+        conversation.updatedAt = time
+        conversation.entries.append(ConversationEntry(
+            id: id, requestID: requestID, goal: cleaned, createdAt: time, updatedAt: time,
+            reply: nil, status: .running, target: target.map { Self.text($0, limit: 256) },
+            mode: Self.text(mode, limit: 80), receiptID: nil, steps: []
+        ))
+        next.conversations.insert(conversation, at: 0)
+        guard commit(next) else { return nil }
+        active.insert(id)
+        recentRequests.append(requestID)
+        if recentRequests.count > Self.requestLimit { recentRequests.removeFirst() }
+        return id
+    }
+
+    func recordReply(_ reply: String, for id: UUID) {
+        let cleaned = Self.text(reply, limit: 8_192)
+        guard !cleaned.isEmpty else { return }
+        _ = update(id) { entry in
+            guard entry.reply == nil else { return false }
+            entry.reply = cleaned
+            return true
+        }
+    }
+
+    func recordStep(_ step: ConversationStep, for id: UUID) {
+        let key = Self.text(step.id, limit: 128)
+        let summary = Self.text(step.summary, limit: 384)
+        guard !key.isEmpty, !summary.isEmpty else { return }
+        _ = update(id) { entry in
+            let cleaned = ConversationStep(
+                id: key, summary: summary, verification: step.verification, timestamp: step.timestamp
+            )
+            if let index = entry.steps.firstIndex(where: { $0.id == key }) {
+                let previous = entry.steps[index].verification
+                guard previous == .pending && step.verification != .pending ||
+                        previous == .uncertain && step.verification == .verified else { return false }
+                entry.steps[index] = cleaned
+            } else {
+                guard entry.steps.count < Self.stepLimit else { return false }
+                entry.steps.append(cleaned)
+            }
+            return true
+        }
+    }
+
+    func finish(_ id: UUID, status: ConversationEntry.Status, receiptID: String? = nil) {
+        guard status != .running else { return }
+        if update(id, change: { entry in
+            entry.status = status
+            entry.receiptID = receiptID.map { Self.text($0, limit: 160) }
+            Self.resolvePendingSteps(in: &entry)
+            return true
+        }) {
+            active.remove(id)
+        }
+    }
+
+    private func makeConversation() -> Conversation {
+        let time = now()
+        return Conversation(id: UUID(), title: "New conversation", createdAt: time, updatedAt: time, entries: [])
+    }
+
+    private func update(_ id: UUID, change: (inout ConversationEntry) -> Bool) -> Bool {
+        guard active.contains(id) else { return false }
+        var next = history
+        for index in next.conversations.indices {
+            var conversation = next.conversations[index]
+            guard let entryIndex = conversation.entries.firstIndex(where: { $0.id == id && $0.status == .running })
+            else { continue }
+            guard change(&conversation.entries[entryIndex]) else { return false }
+            let time = now()
+            conversation.updatedAt = time
+            conversation.entries[entryIndex].updatedAt = time
+            next.conversations.remove(at: index)
+            next.conversations.insert(conversation, at: 0)
+            return commit(next)
+        }
+        return false
+    }
+
+    private func interruptRunning(in history: inout History) -> Bool {
+        var changed = false
+        let time = now()
+        for index in history.conversations.indices {
+            for entry in history.conversations[index].entries.indices
+                where history.conversations[index].entries[entry].status == .running {
+                history.conversations[index].entries[entry].status = .interrupted
+                history.conversations[index].entries[entry].updatedAt = time
+                Self.resolvePendingSteps(in: &history.conversations[index].entries[entry])
+                history.conversations[index].updatedAt = time
+                changed = true
+            }
+        }
+        return changed
+    }
+
+    private func commit(_ proposed: History) -> Bool {
+        var next = proposed
+        // One extra slot allows an empty draft even when saved history is full.
+        while next.conversations.count > Self.conversationLimit ||
+                next.conversations.filter({ !$0.entries.isEmpty }).count > Self.conversationLimit {
+            if let empty = next.conversations.lastIndex(where: { $0.id != next.selectedID && $0.entries.isEmpty }) {
+                next.conversations.remove(at: empty)
+                continue
+            }
+            if next.conversations.count == Self.conversationLimit + 1,
+               next.conversations.contains(where: { $0.id == next.selectedID && $0.entries.isEmpty }) { break }
+            guard let index = next.conversations.lastIndex(where: {
+                $0.id != next.selectedID && !$0.entries.contains { $0.status == .running }
+            }) else {
+                return false
+            }
+            next.conversations.remove(at: index)
+        }
+
+        var count = next.conversations.reduce(0) { $0 + $1.entries.count }
+        while count > Self.entryLimit {
+            guard let index = next.conversations.lastIndex(where: { $0.entries.contains { $0.status != .running } }),
+                  let entry = next.conversations[index].entries.firstIndex(where: { $0.status != .running })
+            else { return false }
+            next.conversations[index].entries.remove(at: entry)
+            count -= 1
+        }
+
+        if isPrivate {
+            transient = next
+            return true
+        }
+        return save(next)
+    }
+
+    private func save(_ next: History) -> Bool {
+        guard !unreadable else { return false }
+        do {
+            if let file { try file.write(JSONEncoder().encode(next)) }
+            saved = next
+            storageError = nil
+            return true
+        } catch {
+            storageError = "Couldn’t save conversation history."
+            return false
+        }
+    }
+
+    private static func resolvePendingSteps(in entry: inout ConversationEntry) {
+        entry.steps = entry.steps.map { step in
+            guard step.verification == .pending else { return step }
+            return ConversationStep(id: step.id, summary: step.summary, verification: .uncertain, timestamp: step.timestamp)
+        }
+    }
+
+    private static func text(_ input: String, limit: Int) -> String {
+        // Defense in depth for common credential shapes. Call sites must still
+        // exclude raw observations, credentials and protocol payloads.
+        let sample = String(decoding: input.utf8.prefix(limit * 2), as: UTF8.self)
+        let pattern = #"(?i)(?:bearer[ \t]+[^\s,;]+|\b(?:api[_ -]?key|token|password|secret)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)|\b(?:sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9_]{8,}|AIza[a-z0-9_-]{20,}))"#
+        let redacted = sample.replacingOccurrences(of: pattern, with: "[redacted]", options: .regularExpression)
+        let bounded = String(decoding: redacted.utf8.prefix(limit), as: UTF8.self)
+        return bounded.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
