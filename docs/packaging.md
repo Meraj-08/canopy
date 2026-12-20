@@ -93,6 +93,31 @@ passes `--options runtime --timestamp`. Ad-hoc signing (`-`) is allowed only for
 local development builds and triggers warnings because rebuilds change CDHash
 and break TCC permission persistence across upgrades.
 
+### Opt-in local development identity plan
+
+`make local-dev-sign` is not part of `make app` or `make test`. It does not
+sign a bundle, read or write the Keychain, create a certificate, change trust
+settings, or install anything. Production Developer ID signing and notarization
+stay on `CANOPY_SIGN_IDENTITY` and `scripts/bundle.sh`.
+
+The target requires both of these explicit values:
+
+- `CANOPY_LOCAL_DEV_IDENTITY`: the full identity string the operator chooses.
+- `CANOPY_LOCAL_DEV_IDENTITIES_FILE`: a regular text file the operator supplies,
+  with one existing identity per line. Blank lines and `#` comments are ignored.
+  The file is not looked up from the login Keychain.
+
+`scripts/local-dev-identity.py --plan` accepts the identity only when that exact
+line appears once and is not a proper prefix of another catalog line. It fails
+closed when the identity is missing or ambiguous. It rejects ad-hoc names
+(`-`, `adhoc`, `ad-hoc`, `ad hoc`) and any `Developer ID Application:` or
+`Developer ID Installer:` name, and it never substitutes an ad-hoc identity.
+
+The JSON plan reports `executed: false`. It does not grant Accessibility,
+Screen Recording, Microphone, or Camera, and it does not promise that those
+permissions survive a rebuild. Using one stable identity for a later signing
+step is a separate action this target does not perform.
+
 ## 5. Manual Upgrade & Rollback Procedure
 
 Automatic updating is **not** shipped yet. Perform upgrades manually:
