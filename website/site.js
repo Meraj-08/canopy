@@ -155,17 +155,6 @@
   };
   showStory(0);
 
-  // A narrow comparison repeats column names visually. Table headers remain for screen readers.
-  const products = [...document.querySelectorAll('#compare thead th')];
-  for (const row of document.querySelectorAll('#compare tbody tr')) {
-    row.querySelectorAll('td').forEach((cell, i) => {
-      const tag = document.createElement('span');
-      tag.setAttribute('aria-hidden', 'true');
-      tag.textContent = products[i].textContent;
-      cell.prepend(tag);
-    });
-  }
-
   const scenes = [
     ['“Open TextEdit left and Safari right.”', 'Put your packing list beside the trail guide.', 'Arrange windows', 'TextEdit and Safari now sit side by side.'],
     ['“Scroll down.”', 'Find the weather advice further down the trail guide.', 'Scroll down', 'The guide moved down to the lookout and weather tips.'],
@@ -209,13 +198,17 @@
   const selectMode = mode => {
     for (const button of modes) button.setAttribute('aria-pressed', String(button === mode));
   };
+  let lastPointer;
   for (const mode of modes) {
     mode.onclick = () => selectMode(mode);
     // Scrolling or resizing can send pointerenter under a stationary mouse.
     // Only deliberate movement should replace a keyboard or touch selection.
     mode.onpointermove = event => {
-      if (event.pointerType === 'mouse' && (event.movementX || event.movementY) &&
-          mode.getAttribute('aria-pressed') !== 'true' && matchMedia('(min-width: 901px)').matches) {
+      if (event.pointerType !== 'mouse') return;
+      const {clientX:x, clientY:y} = event;
+      if (lastPointer?.x === x && lastPointer.y === y && !event.movementX && !event.movementY) return;
+      lastPointer = {x, y};
+      if (mode.getAttribute('aria-pressed') !== 'true' && matchMedia('(min-width: 901px)').matches) {
         selectMode(mode);
       }
     };

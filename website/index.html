@@ -69,13 +69,13 @@
   <section id="people" aria-labelledby="people-title" aria-roledescription="carousel">
     <div class="wide">
       <p class="overline">Who it’s for</p>
-      <h2 id="people-title">A hand with your Mac,<br><em>whatever’s in yours.</em></h2>
+      <h2 id="people-title">Your work, <em>at your pace.</em></h2>
       <div class="album">
         <button class="peek" id="back-story" aria-label="Previous story"><span></span></button>
         <div class="portraits" aria-live="polite" aria-atomic="true">
           <article>
             <div>
-              <small>At the wheel</small>
+              <small>In the studio</small>
               <h3>Keep the clay off your keys.</h3>
               <p>Halfway through a bowl? Ask Pip to scroll down a tutorial while you keep shaping the rim.</p>
               <em>“Canopy, scroll down.”</em>
@@ -114,7 +114,7 @@
       </div>
       <div class="pager" role="group" aria-label="Choose a story">
         <button aria-label="Previous example">←</button>
-        <button aria-label="At the wheel" aria-pressed="true"></button>
+        <button aria-label="In the studio" aria-pressed="true"></button>
         <button aria-label="Learning a new app" aria-pressed="false"></button>
         <button aria-label="Writing at home" aria-pressed="false"></button>
         <button aria-label="In the library" aria-pressed="false"></button>
@@ -326,43 +326,46 @@
   <section id="compare" aria-labelledby="compare-title">
     <div class="wide">
       <p class="overline">Compare</p>
-      <h2 id="compare-title">Three ways to ask <em>your Mac.</em></h2>
-      <p class="lead">Build Canopy yourself, download Freefall, or open Skydive in ChatGPT. Here’s how each fits into your day.</p>
-      <table aria-label="Canopy, Freefall and OpenAI Skydive on Mac">
-        <thead>
-          <tr><td></td><th scope="col"><img src="assets/pip.png" alt="">Canopy</th><th scope="col">Freefall</th><th scope="col">OpenAI Skydive</th></tr>
-        </thead>
-        <tbody>
-          <tr><th scope="row">Getting started</th>
-            <td>Build from source on macOS 14 or later.</td>
-            <td>Download the app for Apple silicon, macOS 14 or later.</td>
-            <td>Open ChatGPT on macOS 26 or later. Access varies by plan and region.</td>
-          </tr>
-          <tr><th scope="row">Making a request</th>
-            <td>Type or review an English or Hindi transcript. Pip replies in writing.</td>
-            <td>Type, hold to talk, or turn on Live.</td>
-            <td>Type in the Skydive panel or speak while it listens.</td>
-          </tr>
-          <tr><th scope="row">Taking action</th>
-            <td>Preview a plan, get a pointer with Guide, or choose Background or Drive.</td>
-            <td>Preview with Dry-run, use Background, or hand over input with Drive.</td>
-            <td>Ask for on-screen guidance or let Skydive use the cursor.</td>
-          </tr>
-          <tr><th scope="row">Model access</th>
-            <td>Practice offline. Connect a local or hosted planner for open-ended requests.</td>
-            <td>Choose a local model or connect a hosted provider.</td>
-            <td>Usage comes from your ChatGPT plan.</td>
-          </tr>
-          <tr><th scope="row">Stopping a task</th>
-            <td>Choose Stop, or press Esc twice with input monitoring enabled.</td>
-            <td>Press Esc twice within a second. Your own input also stops Drive.</td>
-            <td>Choose Stop, or press Esc twice outside the text field.</td>
-          </tr>
-        </tbody>
-      </table>
+      <h2 id="compare-title">Canopy, <em>side by side.</em></h2>
+      <div class="matrix">
+        <table aria-label="Canopy, Freefall and OpenAI Skydive on Mac">
+          <thead>
+            <tr>
+              <th scope="col">On your Mac</th>
+              <th scope="col"><img src="assets/pip.png" alt="">Canopy</th>
+              <th scope="col">Freefall</th>
+              <th scope="col"><small>OpenAI</small> Skydive</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><th scope="row">Get started</th>
+              <td>Build from source</td><td>Download the Mac app</td><td>Open in ChatGPT</td>
+            </tr>
+            <tr><th scope="row">Mac requirements</th>
+              <td>macOS 14+</td><td>macOS 14+<br>Apple silicon</td><td>macOS 26+</td>
+            </tr>
+            <tr><th scope="row">Input</th>
+              <td>Type or speak in English or Hindi</td><td>Type, hold to talk or go live</td><td>Type or speak</td>
+            </tr>
+            <tr><th scope="row">Model access</th>
+              <td>Local or hosted planner</td><td>Local or hosted model</td><td>ChatGPT plan</td>
+            </tr>
+            <tr><th scope="row">Before acting</th>
+              <td>Dry run or Guide</td><td>Dry-run preview</td><td>On-screen guidance</td>
+            </tr>
+            <tr><th scope="row">Taking action</th>
+              <td>Background or Drive</td><td>Background or Drive</td><td>Cursor control</td>
+            </tr>
+            <tr><th scope="row">Stop a task</th>
+              <td>Choose Stop</td><td>Press Esc twice in 1 second</td><td>Choose Stop</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="comparison-note">Skydive access depends on your ChatGPT plan and region. Hosted models may have separate fees.</p>
       <div class="sources">Product guides
         <a href="https://github.com/Meraj-08/canopy#how-canopy-helps">Canopy</a>
-        <a href="https://freefall.run/">Freefall</a>
+        <a href="https://github.com/walidboulanouar/freefall">Freefall</a>
         <a href="https://github.com/walidboulanouar/freefall/releases/tag/v0.3.0">Freefall for Mac</a>
         <a href="https://help.openai.com/en/articles/20001745-using-skydive-on-mac-and-windows">Skydive</a>
       </div>
