@@ -1,0 +1,160 @@
+import CanopyBrainClient
+import Foundation
+import Testing
+@testable import Canopy
+
+@Suite("Setup onboarding pages")
+struct SetupOnboardingPageTests {
+    @Test func permissionRowsFoldTheFirstGap() {
+        #expect(SetupPermissionFocus.rows([true, false, false]) == [.done, .current, .waiting])
+        #expect(SetupPermissionFocus.rows([false, true, false]) == [.current, .done, .waiting])
+        #expect(SetupPermissionFocus.rows([true, true, true]) == [.done, .done, .done])
+        let permissions = PermissionSnapshot(
+            screenRecording: true,
+            accessibility: false,
+            microphone: false,
+            inputMonitoring: true,
+            camera: true
+        )
+        #expect(SetupPermissionActions.allowedCount(permissions) == 1)
+    }
+
+    @Test func permissionButtonsDoNotPromptWhenAlreadyDecided() {
+        #expect(SetupPermissionActions.button(permission: .accessibility, granted: true, microphone: .notDetermined, canPromptMicrophone: true) == nil)
+        #expect(SetupPermissionActions.button(permission: .accessibility, granted: false, microphone: .notDetermined, canPromptMicrophone: true) == .openSettings)
+        #expect(SetupPermissionActions.button(permission: .microphone, granted: false, microphone: .notDetermined, canPromptMicrophone: true) == .allowMicrophone)
+        #expect(SetupPermissionActions.button(permission: .microphone, granted: false, microphone: .notDetermined, canPromptMicrophone: false) == .openSettings)
+        #expect(SetupPermissionActions.button(permission: .microphone, granted: false, microphone: .denied, canPromptMicrophone: true) == .openSettings)
+        #expect(SetupPermissionActions.button(permission: .microphone, granted: false, microphone: .authorized, canPromptMicrophone: true) == .recheck)
+        #expect(SetupPermissionActions.microphoneNote(granted: false, access: .restricted)?.contains("restricts") == true)
+        #expect(SetupPermissionActions.microphoneNote(granted: true, access: .denied) == nil)
+    }
+
+    @Test func voiceLanguagesMatchAppleIdentifiers() {
+        let supported = ["en_IN", "hi-IN"]
+        #expect(SetupVoiceLanguages.listed("en-IN", in: supported))
+        #expect(!SetupVoiceLanguages.listed("en-US", in: supported))
+        #expect(SetupVoiceLanguages.listed("hi-IN", in: supported))
+        #expect(SetupVoiceChoice.hindiNote(appleListed: true, whisperTool: false, whisperModel: false).contains("lists Hindi"))
+        #expect(SetupVoiceChoice.hindiNote(appleListed: false, whisperTool: false, whisperModel: false).contains("does not list Hindi"))
+        #expect(SetupVoiceChoice.hindiNote(appleListed: false, whisperTool: true, whisperModel: false).contains("Nothing is downloaded"))
+    }
+
+    @Test @MainActor func textOnlyKeepsTypedInputAndDropsTheMicrophoneOptIn() throws {
+        let (model, defaults, suite) = try makeModel()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        model.inputPreferences.microphoneOptIn = true
+        model.inputPreferences.screenImagesOptIn = true
+        SetupVoiceChoice.useTextOnly(model)
+        #expect(model.inputPreferences.typedInputEnabled)
+        #expect(!model.inputPreferences.microphoneOptIn)
+        #expect(model.inputPreferences.screenImagesOptIn)
+        SetupVoiceChoice.optInToMicrophone(model)
+        #expect(model.inputPreferences.microphoneOptIn)
+        #expect(model.inputPreferences.typedInputEnabled)
+    }
+
+    @Test @MainActor func practicePreviewAndMilestonesStayTruthful() throws {
+        let (model, defaults, suite) = try makeModel()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        #expect(model.preflightReport == nil)
+        let preview = model.runLocalDryRun()
+        #expect(preview.isSimulation)
+        #expect(!preview.isLiveConnection)
+        #expect(!preview.grantedLiveAuthority)
+        #expect(!model.practiceState.practicedGuide)
+
+        let original = model.practiceState.currentContent
+        model.practiceGuideOnDisposableTarget()
+        #expect(model.practiceState.currentContent == original)
+        model.grantDriveSeparatelyForPractice()
+        #expect(model.practiceState.driveGrantedSeparately)
+        #expect(!model.practiceState.liveAuthorityActive)
+        model.beginAndApplyDisposableChange()
+        #expect(model.practiceState.currentContent == model.practiceState.proposedContent)
+        model.triggerStopInterruptDuringPractice()
+        #expect(model.practiceState.triggeredStopInterrupt)
+        #expect(!model.practiceState.liveAuthorityActive)
+        #expect(model.verifyDisposableChange())
+        #expect(model.trySupportedUndoOnDisposableTarget())
+        #expect(model.practiceState.currentContent == model.practiceState.initialContent)
+
+        let lines = SetupPracticeFeedback.lines(model.practiceState)
+        #expect(lines.contains { $0.contains("Live authority is inactive.") })
+        #expect(lines.contains { $0.contains("Execution authority is revoked.") })
+        #expect(lines.contains { $0.contains("Undo restored the original practice note.") })
+        #expect(!SetupPracticeFeedback.mentionsApproval(lines))
+        let summary = model.generateWrittenReadinessSummary()
+        #expect(summary.contains("Simulation (Dry Run)"))
+        #expect(!summary.localizedCaseInsensitiveContains("approved"))
+
+        let report = model.runPreflightChecks()
+        #expect(!report.isMutating)
+        #expect(report.items.contains { $0.actionableFix != nil })
+    }
+
+    @Test func pagesDoNotScrollOrActOnAppear() throws {
+        let permissions = try source("SetupPermissionsPage.swift")
+        let voice = try source("SetupVoicePage.swift")
+        let practice = try source("SetupPracticePage.swift")
+        for page in [permissions, voice, practice] {
+            #expect(!page.contains("ScrollView"))
+            #expect(!page.contains("onAppear"))
+            #expect(!page.contains("CGRequest"))
+            #expect(!page.contains("AXIsProcessTrustedWithOptions"))
+            #expect(page.contains("set: {"))
+        }
+        #expect(permissions.contains("didBecomeActiveNotification"))
+        #expect(permissions.contains("refreshPermissions()"))
+        #expect(permissions.contains("requestAccess"))
+        #expect(!voice.contains("requestAccess"))
+        #expect(!voice.contains("VoiceControls("))
+        #expect(voice.contains("useTextOnly"))
+        #expect(voice.contains("hi-IN"))
+        #expect(practice.contains("runLocalDryRun()"))
+        #expect(practice.contains("triggerStopInterruptDuringPractice()"))
+        #expect(practice.contains("trySupportedUndoOnDisposableTarget()"))
+        #expect(practice.contains("generateWrittenReadinessSummary()"))
+        #expect(practice.contains("runPreflightChecks()"))
+        #expect(practice.contains("Preflight and troubleshooting"))
+    }
+
+    @MainActor
+    private func makeModel() throws -> (FirstRunSetupModel, UserDefaults, String) {
+        let suite = "canopy.setup-pages.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defaults.removePersistentDomain(forName: suite)
+        let dependencies = FirstRunDependencies(
+            permissionProvider: {
+                PermissionSnapshot(
+                    screenRecording: false,
+                    accessibility: false,
+                    microphone: false,
+                    inputMonitoring: false,
+                    camera: false
+                )
+            },
+            desktopPreflightProvider: {
+                [NonmutatingDesktopProbeFinding(targetName: "Practice note", message: "Readable.", blocked: false)]
+            },
+            now: { Date(timeIntervalSince1970: 1_766_200_000) }
+        )
+        return (
+            FirstRunSetupModel(
+                defaults: defaults,
+                secretStore: InMemorySecretStore(),
+                dependencies: dependencies
+            ),
+            defaults,
+            suite
+        )
+    }
+
+    private func source(_ name: String) throws -> String {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        return try String(contentsOf: root.appending(path: "Sources/Canopy/\(name)"), encoding: .utf8)
+    }
+}
