@@ -11,7 +11,7 @@ struct Conversation: Codable, Equatable, Identifiable {
 
 struct ConversationEntry: Codable, Equatable, Identifiable {
     enum Status: String, Codable {
-        case running, completed, preview, refused, failed, stopped, interrupted
+        case running, completed, preview, refused, blocked, failed, stopped, interrupted, uncertain
     }
 
     let id: UUID
@@ -65,6 +65,9 @@ final class ConversationStore: ObservableObject {
     @Published private(set) var isPrivate = false
     @Published private(set) var storageError: String?
 
+    /// Explicit navigation and privacy changes invalidate the controller's draft context.
+    var onSelectionChange: (() -> Void)?
+
     private let file: ConversationHistoryFile?
     private let now: () -> Date
     private var active = Set<UUID>()
@@ -102,7 +105,7 @@ final class ConversationStore: ObservableObject {
         let conversation = makeConversation()
         next.conversations.insert(conversation, at: 0)
         next.selectedID = conversation.id
-        _ = commit(next)
+        if commit(next) { onSelectionChange?() }
         return conversation.id
     }
 
@@ -110,7 +113,7 @@ final class ConversationStore: ObservableObject {
         var next = history
         guard next.selectedID != id, next.conversations.contains(where: { $0.id == id }) else { return }
         next.selectedID = id
-        _ = commit(next)
+        if commit(next) { onSelectionChange?() }
     }
 
     func search(_ query: String) -> [Conversation] {
@@ -139,8 +142,12 @@ final class ConversationStore: ObservableObject {
         var next = history
         guard let index = next.conversations.firstIndex(where: { $0.id == id }) else { return }
         let removed = next.conversations.remove(at: index)
-        if next.selectedID == id { next.selectedID = next.conversations.first?.id }
-        if commit(next) { active.subtract(removed.entries.map(\.id)) }
+        let removedSelection = next.selectedID == id
+        if removedSelection { next.selectedID = next.conversations.first?.id }
+        if commit(next) {
+            active.subtract(removed.entries.map(\.id))
+            if removedSelection { onSelectionChange?() }
+        }
     }
 
     func clear() {
@@ -158,6 +165,7 @@ final class ConversationStore: ObservableObject {
             }
         }
         active.removeAll()
+        onSelectionChange?()
     }
 
     func setPrivate(_ enabled: Bool) {
@@ -172,6 +180,7 @@ final class ConversationStore: ObservableObject {
         active.removeAll()
         transient = History()
         isPrivate = enabled
+        onSelectionChange?()
     }
 
     /// This text is for a new draft the user can edit and submit explicitly.

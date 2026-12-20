@@ -122,4 +122,43 @@ struct ConversationStoreTests {
         #expect(!FileManager.default.fileExists(atPath: staging.path))
         #expect(store.begin(goal: "Replacement", mode: "Guide") != nil)
     }
+
+    @Test func selectionCallbackSeesCommittedExplicitChanges() throws {
+        let store = ConversationStore(inMemory: true)
+        var selections: [UUID?] = []
+        var privateStates: [Bool] = []
+        store.onSelectionChange = { [weak store] in
+            guard let store else { return }
+            selections.append(store.selectedID)
+            privateStates.append(store.isPrivate)
+        }
+
+        let id = try #require(store.begin(goal: "Implicit selection", mode: "Guide"))
+        let first = try #require(store.selectedID)
+        store.finish(id, status: .blocked)
+        #expect(selections.isEmpty)
+        let second = store.newConversation()
+        store.select(second)
+        store.select(first)
+        store.delete(second)
+        store.delete(first)
+        store.setPrivate(true)
+        store.clear()
+        store.setPrivate(false)
+        #expect(selections == [second, first, nil, nil, nil, nil])
+        #expect(privateStates == [false, false, false, true, true, false])
+    }
+
+    @Test func blockedUncertainAndPreviewOutcomesSurviveRelaunch() throws {
+        let url = location()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let store = ConversationStore(fileURL: url)
+        let statuses: [ConversationEntry.Status] = [.blocked, .uncertain, .preview, .completed]
+        for status in statuses {
+            let id = try #require(store.begin(goal: status.rawValue, mode: "Guide"))
+            store.finish(id, status: status)
+        }
+        let reopened = ConversationStore(fileURL: url)
+        #expect(reopened.selectedConversation?.entries.map(\.status) == statuses)
+    }
 }
