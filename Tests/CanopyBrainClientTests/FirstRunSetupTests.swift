@@ -524,5 +524,7 @@ struct FirstRunSetupTests {
         model.refreshPermissions()
         model.advance()
         #expect(model.roleRoutes[.planning]?.readiness.reason.contains("not checked") == true)
+        let report = model.runPreflightChecks()
+        #expect(report.items.first { $0.category == .brokerOwnership }?.status == .warning)
     }
 }

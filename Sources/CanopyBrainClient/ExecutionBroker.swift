@@ -21,7 +21,18 @@ public final class ExecutionBroker {
     public enum Admission { case existing(Receipt), accepted(Grant) }
 
     public static let directory = URL.applicationSupportDirectory.appending(path: "Canopy/Writer")
-    public static let shared = try? ExecutionBroker(directory: directory)
+    private static var attemptedInitialization = false
+    public static let shared: ExecutionBroker? = {
+        attemptedInitialization = true
+        return try? ExecutionBroker(directory: directory)
+    }()
+
+    /// A preflight must not acquire the writer lock or create its journal.
+    public static var sharedAvailability: Bool? {
+        guard attemptedInitialization else { return nil }
+        return shared?.healthy ?? false
+    }
+
     private let lock: FileHandle
     private let journal: URL
     private let key: SymmetricKey

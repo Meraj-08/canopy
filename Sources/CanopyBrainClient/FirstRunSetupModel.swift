@@ -313,7 +313,7 @@ public struct FirstRunDependencies: Sendable {
     public let permissionProvider: @Sendable () -> PermissionSnapshot
     public let desktopPreflightProvider: @MainActor @Sendable () -> [NonmutatingDesktopProbeFinding]
     public let helperCheckProvider: @Sendable () -> (passed: Bool, detail: String, fix: String?)
-    public let brokerCheckProvider: @MainActor @Sendable () -> (passed: Bool, detail: String, fix: String?)
+    public let brokerCheckProvider: @MainActor @Sendable () -> (passed: Bool?, detail: String, fix: String?)
     public let routeProbeProvider: @Sendable (RoleRouteConfiguration) -> RouteProbeResult?
     public let now: @Sendable () -> Date
 
@@ -323,8 +323,8 @@ public struct FirstRunDependencies: Sendable {
         helperCheckProvider: @escaping @Sendable () -> (passed: Bool, detail: String, fix: String?) = {
             FirstRunDependencies.defaultHelperCheck()
         },
-        brokerCheckProvider: @escaping @MainActor @Sendable () -> (passed: Bool, detail: String, fix: String?) = {
-            (true, "Single-writer execution broker verified (no grant admitted during preflight).", nil)
+        brokerCheckProvider: @escaping @MainActor @Sendable () -> (passed: Bool?, detail: String, fix: String?) = {
+            (nil, "Writer ownership has not been checked.", nil)
         },
         routeProbeProvider: @escaping @Sendable (RoleRouteConfiguration) -> RouteProbeResult? = { _ in nil },
         now: @escaping @Sendable () -> Date = { Date() }
@@ -343,13 +343,13 @@ public struct FirstRunDependencies: Sendable {
         if !executable.isEmpty, fm.isExecutableFile(atPath: executable) {
             return (
                 true,
-                "App binary present at \(URL(fileURLWithPath: executable).lastPathComponent); recheck after any code-signature change.",
+                "App binary present at \(URL(fileURLWithPath: executable).lastPathComponent); signature not checked.",
                 nil
             )
         }
         return (
-            true,
-            "Helper binary check completed without executing helper processes.",
+            false,
+            "App executable could not be verified.",
             "If permissions reset after a rebuild, re-sign the app and click Recheck All."
         )
     }
@@ -795,7 +795,7 @@ public final class FirstRunSetupModel: ObservableObject {
             PreflightCheckResultItem(
                 id: "signed-helper",
                 category: .signedHelper,
-                title: "Signed helper & binary identity",
+                title: "App binary availability",
                 status: helper.passed ? .passed : .blocked,
                 detail: helper.detail,
                 actionableFix: helper.fix
@@ -873,7 +873,7 @@ public final class FirstRunSetupModel: ObservableObject {
                 id: "broker-ownership",
                 category: .brokerOwnership,
                 title: "Single-writer execution broker ownership",
-                status: broker.passed ? .passed : .blocked,
+                status: broker.passed.map { $0 ? .passed : .blocked } ?? .warning,
                 detail: broker.detail,
                 actionableFix: broker.fix
             )
