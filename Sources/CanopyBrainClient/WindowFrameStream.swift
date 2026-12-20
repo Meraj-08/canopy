@@ -56,6 +56,20 @@ final class WindowFrameCache: Sendable {
         }
     }
 
+    /// A verification still advances the same watermark as the stream.
+    /// Never restore a pre-write JPEG on a subsequent turn with no cutoff.
+    func publishStill(_ frame: CapturedObservationFrame) {
+        state.withLock {
+            guard !$0.stopped, frame.scope == scope, frame.captureGeneration == generation,
+                  frame.seq != 0, !frame.jpeg.isEmpty, frame.sample.count == 256,
+                  frame.timestamp.isFinite, frame.timestamp > ($0.latest?.timestamp ?? -.infinity),
+                  frame.timestamp > $0.newest || $0.sample == frame.sample else { return }
+            $0.newest = max($0.newest, frame.timestamp)
+            $0.sample = frame.sample
+            $0.latest = frame
+        }
+    }
+
     func latest(now: Double, since: Double = 0) -> CapturedObservationFrame? {
         state.withLock {
             guard let frame = $0.latest, frame.timestamp >= since, frame.timestamp <= now,
@@ -318,8 +332,12 @@ package final class WindowFrameStream {
               let jpeg = await encoder.encode(image, config: config),
               request == generation, !Task.isCancelled else { return nil }
         if let frame = latest(since: max(since, timestamp)) { return frame }
-        return CapturedObservationFrame(seq: nextSequence(), jpeg: jpeg, captureGeneration: request,
-                                        scope: resolved, sample: ScreenFramePipeline.lumaSample16x16(image),
-                                        timestamp: timestamp)
+        guard timestamp >= since else { return nil }
+        let still = CapturedObservationFrame(seq: nextSequence(), jpeg: jpeg, captureGeneration: request,
+                                             scope: resolved, sample: ScreenFramePipeline.lumaSample16x16(image),
+                                             timestamp: timestamp)
+        guard let cache = output?.cache else { return still }
+        cache.publishStill(still)
+        return latest(since: timestamp)
     }
 }

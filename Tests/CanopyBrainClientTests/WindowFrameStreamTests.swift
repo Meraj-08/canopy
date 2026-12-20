@@ -149,6 +149,31 @@ struct WindowFrameStreamTests {
         #expect(authority.lastWriteTimestamp == cutoff)
     }
 
+    @Test func verificationStillRetiresPreWritePixelsForImmediateFollowUp() {
+        let buffer = cache
+        let original = frame(1, luma: 40)
+        #expect(buffer.admit(timestamp: 1, sample: original.sample, now: 1))
+        buffer.publish(original)
+        #expect(buffer.latest(now: 2, since: 1.5) == nil)
+        let still = frame(2, luma: 190)
+        buffer.publishStill(still)
+        #expect(buffer.latest(now: 2) == still)
+        #expect(!buffer.admit(timestamp: 1.4, sample: original.sample, now: 2.1))
+        buffer.publish(original)
+        #expect(buffer.latest(now: 2.2) == still)
+
+        // An older still finishing during a newer stream encode cannot win.
+        let next = frame(4, luma: 70)
+        #expect(buffer.admit(timestamp: 4, sample: next.sample, now: 4))
+        buffer.publishStill(frame(3, luma: 120))
+        #expect(buffer.latest(now: 4) == nil)
+        buffer.publish(next)
+        #expect(buffer.latest(now: 4) == next)
+        buffer.stop()
+        buffer.publishStill(frame(5, luma: 100))
+        #expect(buffer.latest(now: 5) == nil)
+    }
+
     @Test func shutdownRejectsLateCallbacksAndReplacementWindows() {
         let buffer = cache
         let first = frame(1, luma: 32)
