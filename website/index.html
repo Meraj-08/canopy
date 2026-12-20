@@ -78,7 +78,7 @@
             <div>
               <small>In the studio</small>
               <h3>Keep the clay off your keys.</h3>
-              <p>Follow a tutorial while you shape a bowl. Ask Pip to scroll to the next step without touching your Mac.</p>
+              <p>With continuous listening on, ask Pip to scroll to the next step of a tutorial while you shape a bowl.</p>
               <em>“Canopy, scroll down.”</em>
             </div>
             <span class="portrait" role="img" aria-label="A potter speaks to her laptop with both hands shaping a clay bowl"></span>
@@ -105,7 +105,7 @@
             <div>
               <small>In the library</small>
               <h3>Keep your sources in sight.</h3>
-              <p>Ask in writing to put an article beside your notes. Read on one side and write on the other.</p>
+              <p>Type a request to put an article beside your notes. Read on one side and write on the other.</p>
               <em>“TextEdit left, Safari right.”</em>
             </div>
             <span class="portrait" role="img" aria-label="A student works with two documents side by side under a reading lamp"></span>
@@ -366,7 +366,7 @@
             </tr>
             <tr>
               <th scope="row"><span class="key"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><rect x="9" y="9" width="6" height="6" rx="1"/></svg>Stop a task</span></th>
-              <td>Choose Stop</td><td>Press Esc twice in one second</td><td>Choose Stop</td>
+              <td>Stop, or Esc twice if enabled</td><td>Press Esc twice in one second</td><td>Choose Stop</td>
             </tr>
           </tbody>
         </table>
@@ -390,7 +390,7 @@
     <div class="questions">
       <details open>
         <summary>What can I try without an account?</summary>
-        <p>Build the Mac app and choose Practice with Pip in Setup. Try a dry run or use built-in commands like “scroll down” on supported controls. The demo planner only simulates plans. For open-ended requests, connect a planner in Settings.</p>
+        <p>Try the <a href="#demo">sample note on this page</a> without installing anything. In the Mac app, choose Practice with Pip in Setup for a dry run. Built-in commands like “scroll down” can act on supported controls in Background or Drive. For open-ended requests, connect a planner in Settings.</p>
       </details>
       <details>
         <summary>Where do I find my past requests?</summary>
@@ -526,12 +526,18 @@ open dist/Canopy.app</code></pre>
     <button id="copy">Copy commands</button>
   </div>
   <h3>2. Try a dry run</h3>
-  <p>Leave Canopy in <strong>Dry run</strong>. Click Pip, type <strong>scroll down</strong> and select <strong>Preview goal</strong>. Keep the app inside the checkout’s <code>dist</code> folder so it can find the local service.</p>
+  <p>Keep the app in the checkout’s <code>dist</code> folder so it can find the local service. Click Pip, choose <strong>Dry run</strong>, type <strong>scroll down</strong> and select <strong>Preview goal</strong>. You’ll see a plan while the page stays still.</p>
   <a href="https://github.com/Meraj-08/canopy/blob/main/docs/setup.md#use-the-floating-assistant">Read the setup notes ↗</a>
 </dialog>
-<dialog id="zoom" aria-label="Native design preview">
-  <button class="dismiss" aria-label="Close preview" autofocus>×</button>
-  <img alt="">
+<dialog id="zoom" aria-labelledby="preview-title">
+  <div class="preview-bar">
+    <h2 id="preview-title"></h2>
+    <button id="magnify" aria-controls="preview-area">Zoom in</button>
+    <button class="dismiss" aria-label="Close preview" autofocus>×</button>
+  </div>
+  <div id="preview-area" tabindex="0" role="region" aria-label="Screenshot">
+    <img alt="">
+  </div>
 </dialog>
 </body>
 </html>

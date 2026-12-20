@@ -4,6 +4,15 @@
   const handbook = $('#handbook');
   const guides = [...handbook.querySelectorAll('article')];
   const homeTitle = document.title;
+  // The short guide replaces the long page, so native history can lose the
+  // scroll position. Remember the link and its place in the viewport.
+  const guideLinks = [...document.querySelectorAll('a[href$="-guide"]')];
+  guideLinks.forEach((link, index) => link.addEventListener('click', event => {
+    if (home.hidden || event.defaultPrevented || event.metaKey || event.ctrlKey ||
+        event.altKey || event.shiftKey || event.button !== 0) return;
+    const guideReturn = { index, top: link.getBoundingClientRect().top };
+    history.replaceState({ ...history.state, guideReturn }, '');
+  }));
   function showPage() {
     const id = location.hash.slice(1);
     const page = guides.find(article => article.id === id);
@@ -18,6 +27,14 @@
       window.scrollTo({top:0, behavior:'instant'});
     } else {
       document.title = homeTitle;
+      const saved = history.state?.guideReturn;
+      const link = guideLinks[saved?.index];
+      if (link?.getClientRects().length) {
+        link.focus({preventScroll:true});
+        const top = Math.min(saved.top, innerHeight - link.offsetHeight - 12);
+        window.scrollBy({top:link.getBoundingClientRect().top - top, behavior:'instant'});
+        return;
+      }
       // The section was hidden when the browser tried to follow this anchor.
       const target = document.getElementById(id);
       const section = home.contains(target) ? target : $('#top');
@@ -130,11 +147,27 @@
     shot.setAttribute('aria-label', 'Enlarge '+button.textContent+' preview');
     $('figcaption span').textContent = captions[index];
   });
+  const area = $('#preview-area');
+  const magnify = $('#magnify');
+  const enlarged = area.querySelector('img');
+  function setMagnification(active) {
+    enlarged.style.width = active ? Math.max(enlarged.clientWidth * 2, enlarged.naturalWidth / 2) + 'px' : '';
+    area.classList.toggle('magnified', active);
+    magnify.textContent = active ? 'Fit to screen' : 'Zoom in';
+    area.tabIndex = active ? 0 : -1;
+    if (active) {
+      area.scrollLeft = (area.scrollWidth - area.clientWidth) / 2;
+      area.scrollTop = (area.scrollHeight - area.clientHeight) / 2;
+      area.focus({preventScroll:true});
+    }
+  }
+  magnify.onclick = () => setMagnification(!area.classList.contains('magnified'));
   shot.addEventListener('click', () => {
     const img = shots.find(item => !item.hidden);
-    const enlarged = zoom.querySelector('img');
+    $('#preview-title').textContent = $('.choices [aria-pressed=true]').textContent;
     enlarged.src = img.src;
     enlarged.alt = img.alt;
+    setMagnification(false);
     zoom.showModal();
   });
 
