@@ -307,6 +307,21 @@ class DecisionCLI(unittest.TestCase):
                     session.assert_not_called()
                     server.assert_not_called()
 
+    def test_opted_in_listener_requires_loopback_and_strong_owner(self):
+        for config in (STRUCTURED, CLOUD):
+            args = ["serve", "--decider", config.backend, "--decider-allow-text"]
+            if config.allow_paid:
+                args.append("--decider-allow-paid")
+            for host, token in (("0.0.0.0", "t"*32), ("localhost", ""), ("127.0.0.1", "x"*31),
+                                ("::1", "t"*16 + " " + "t"*16)):
+                with (self.subTest(host=host, backend=config.backend),
+                      patch.dict(os.environ, {"CANOPY_OWNER_TOKEN": token}, clear=True),
+                      patch("canopy_brain.cli.CanopyBrainServer") as server, redirect_stderr(io.StringIO())):
+                    with self.assertRaises(SystemExit) as err:
+                        main([*args, "--host", host])
+                    self.assertEqual(err.exception.code, 2)
+                    server.assert_not_called()
+
     def test_config_passed_to_session_and_server(self):
         with (patch.dict(os.environ, {"CANOPY_OWNER_TOKEN": "t"*32}, clear=True),
               patch("canopy_brain.cli.BrainSession") as session, patch("canopy_brain.cli.CanopyBrainServer") as server,

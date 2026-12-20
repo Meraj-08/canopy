@@ -698,12 +698,19 @@ def main(argv: list[str] | None = None) -> int:
         try:
             specs = [parse_provider_spec(p) for p in args.provider.split(",")]
             decider = _decision_config(args)
+            owner_token = os.getenv("CANOPY_OWNER_TOKEN")
+            if decider.allow_text:
+                if args.host not in LOOPBACK_HOSTS:
+                    raise ValueError("Decision models require a loopback server")
+                if (not owner_token or len(owner_token) < MIN_OWNER_TOKEN_LENGTH
+                        or any(c.isspace() for c in owner_token)):
+                    raise ValueError("Decision models require a per-launch CANOPY_OWNER_TOKEN")
             server = CanopyBrainServer(
                 host=args.host,
                 port=args.port,
                 providers=specs,
                 **({"decider_backend": decider} if decider.allow_text else {}),
-                owner_token=os.getenv("CANOPY_OWNER_TOKEN"),
+                owner_token=owner_token,
                 max_cost_usd=args.max_cost,
                 local_only=args.local_only,
                 subscription_allow_cloud=args.subscription_allow_cloud,

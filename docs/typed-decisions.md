@@ -17,7 +17,7 @@ For [OpenAI Decisions](https://developers.openai.com/api/docs/guides/decisions),
 `--decider openai:gpt-6-luna --decider-allow-text --decider-allow-paid`.
 This permits **billable** calls with the process's `OPENAI_API_KEY` to `https://api.openai.com/v1/decisions`. The adapter sends one named predicate or choice per request. It validates the returned name, answer type, probability or choice distribution, model and token usage against the [API reference](https://developers.openai.com/api/reference/typescript/resources/decisions/methods/create). Local-only mode blocks this route. There is no fallback chain, endpoint override, environment proxy, redirect or retry.
 
-Choose these settings at launch. Use an authenticated loopback listener for `serve`. An enabled decision model changes the session route digest. These flags grant no capture, microphone, desktop control, approval or planner permissions.
+Choose these settings at launch. With either model, `serve` requires a loopback host and a fresh `CANOPY_OWNER_TOKEN` of at least 32 characters without whitespace. An enabled decision model changes the session route digest. These flags grant no capture, microphone, desktop control, approval or planner permissions.
 
 ## Data and authority
 
