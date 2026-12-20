@@ -5,7 +5,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from typing import AsyncIterator, Protocol
 
-from .provider_routes import Identity, RouteEvidence, discover_routes
+from .provider_routes import Billing, Identity, RouteEvidence, discover_routes
 
 SUBSCRIPTION_ROUTES = frozenset(
     route.id for route in discover_routes() if route.identity is Identity.SUBSCRIPTION
@@ -97,11 +97,13 @@ async def bridge(action: str, route_id: str, *, allow_cloud: bool) -> tuple[dict
             raise SubscriptionError("auth_required", "Sign in with the provider's subscription account.")
         if action == "models":
             report["detail"] = "Model discovery completed."
-        elif not evidence.no_paid_fallback:
+        elif evidence.billing is not Billing.INCLUDED or not evidence.no_paid_fallback:
             raise SubscriptionError("billing_unverified", "Provider could not verify that overages are disabled.")
         elif evidence.quota_available is not True:
             code = "quota_exhausted" if evidence.quota_available is False else "quota_unknown"
             raise SubscriptionError(code, "Provider did not report available included quota.")
+        elif not evidence.exact_routing:
+            raise SubscriptionError("model_pin_unverified", "Provider could not verify exact model routing.")
         else:
             report["detail"] = "Provider reported available included quota."
         return report, 0

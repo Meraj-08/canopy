@@ -66,6 +66,18 @@ class SubscriptionRuntime(unittest.IsolatedAsyncioTestCase):
                 first.aclose.assert_awaited_once()
                 self.assertEqual(router.budget.report()["spent_usd"], 0)
 
+    async def test_quota_fallback_is_sticky_only_within_each_task(self):
+        exhausted = adapter(PRIMARY, quota_available=False)
+        first = adapter(PRIMARY)
+        second = adapter(SECONDARY)
+        router = ModelRouter(SPECS, subscription_allow_cloud=True, subscription_allow_fallback=True)
+        with patch("canopy_brain.subscription.make_adapter", side_effect=[exhausted, second, second, first]):
+            with router.task_scope():
+                self.assertEqual((await router.stream_plan(prompt="start"))[0], f"{SECONDARY}:model")
+                self.assertEqual((await router.stream_plan(prompt="resume"))[0], f"{SECONDARY}:model")
+            with router.task_scope():
+                self.assertEqual((await router.stream_plan(prompt="new task"))[0], f"{PRIMARY}:model")
+
     async def test_observation_change_during_discovery_never_sends_prompt(self):
         first = adapter(PRIMARY)
         second = adapter(SECONDARY)
@@ -119,7 +131,7 @@ class SubscriptionRuntime(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([row["provider"] for row in session.privacy.audit_log()],
                          [f"{PRIMARY}:model", f"{PRIMARY}:model", f"{SECONDARY}:model"])
 
-    async def test_bridge_version_discovery_and_string_free_billing_status(self):
+    async def test_bridge_reports_models_and_unknown_billing_separately(self):
         first = adapter(PRIMARY, quota_available=None, no_paid_fallback=False)
         with patch("canopy_brain.subscription.make_adapter", return_value=first):
             blocked, result = await bridge("models", PRIMARY, allow_cloud=False)
