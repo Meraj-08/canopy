@@ -29,6 +29,16 @@ public struct DesktopTarget: Equatable {
     }
 }
 
+extension WindowCaptureScope {
+    /// AX does not report ScreenCaptureKit IDs. Retain one only after a
+    /// fresh native observation independently matches the original target.
+    func revalidatedAXScope(previous: Self?, sameWindow: Bool, sameSurface: Bool) -> Self {
+        guard sameWindow, sameSurface, windowID == 0, let previous, previous.windowID != 0,
+              previous.invalidationReason(comparedTo: self) == nil else { return self }
+        return Self(pid: pid, bundle: bundle, windowID: previous.windowID, bounds: bounds, display: display)
+    }
+}
+
 public struct DesktopObservation: Sendable {
     public let bundleID: String
     public let elements: [AXElementSnapshot]
@@ -264,6 +274,9 @@ public final class DesktopActionExecutor {
         let previousHandles = handles
         let previousLayer = activeLayer
         let previousScope = surface
+        let previousScopeID = scopeID
+        let previousCapture = mediaRequirement == .axSufficient && !captureHeld && !scopeRevoked
+            && !hasSecureControl && !visualHold && !allowWindowChange ? boundScope : nil
         let previousTabs = selectedTabs
         invalidated = false
         activeLayer = nil
@@ -404,17 +417,25 @@ public final class DesktopActionExecutor {
                 if !name.isEmpty {
                     presentationStates[ref] = AXPresentationControls.state(element, role: role)
                 }
-                if role == kAXCheckBoxRole || (role == kAXRadioButtonRole && element.string(kAXSubroleAttribute) != "AXTabButton") {
+                let radioTab = role == kAXRadioButtonRole && element.string(kAXSubroleAttribute) == "AXTabButton"
+                if role == kAXCheckBoxRole || (role == kAXRadioButtonRole && !radioTab) {
                     states[ref] = element.binaryState
                 }
-                elements.append(presentationStates[ref]?.shortcutObservation(snapshot) ?? snapshot)
+                // Unreadable or unsupported tabs still separate their neighbors.
+                let wire = radioTab ? snapshot.asTab : snapshot
+                elements.append(presentationStates[ref]?.shortcutObservation(wire) ?? wire)
             }
         }
         if !hasSecureControl, WindowCaptureScope.containsSecureControl(in: elements) {
             hasSecureControl = true
         }
         if !requiresHuman, !hasSecureControl {
-            boundScope = WindowCaptureScope.focused(pid: target.processIdentifier, bundle: bundle, observedWindow: win)
+            let fresh = WindowCaptureScope.focused(pid: target.processIdentifier, bundle: bundle, observedWindow: win)
+            boundScope = fresh?.revalidatedAXScope(
+                previous: previousCapture,
+                sameWindow: expected?.window == win && previousScope?.window == win,
+                sameSurface: scopeID == previousScopeID && previousScope == current && previousTabs == selectedTabs
+            )
         }
         return .init(bundleID: bundle, elements: visualHold ? [] : elements, scopeID: scopeID,
                      scanStatus: (visualHold ? AXScanStatus.unavailable : status).rawValue, layer: layerRole)

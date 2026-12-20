@@ -40,6 +40,13 @@ struct AXPresentationPolicyTests {
         #expect(try wire("AXPopUpButton", "Zoom", .choice("Fit")).value == nil)
     }
 
+    @Test func unsupportedRadioTabStaysInWireOrderWithoutItsValue() {
+        let tab = AXElementSnapshot(ref: 8, role: "AXRadioButton", label: "Privacy", frame: [80,0,60,20])
+        let wire = AXPresentationControls.State.section(.tab, false).shortcutObservation(tab.asTab)
+        #expect(wire.role == "AXTab" && wire.value == nil)
+        #expect(wire.frame == tab.frame && wire.ref == tab.ref)
+    }
+
     @Test func disclosureReadsBothDirections() throws {
         #expect(try sectionTarget("Details") == true)
         #expect(try sectionTarget("Options", observed: true, current: true, kind: "click") == false)

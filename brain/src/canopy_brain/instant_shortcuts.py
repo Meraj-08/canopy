@@ -302,32 +302,36 @@ def _zoom(language: str, step: int, elements: Mapping[int, AXElement]):
 
 
 def _tab(language: str, step: int, elements: Mapping[int, AXElement]):
-    rows: list[tuple[tuple[float, float, int], AXElement, bool]] = []
-    for element in elements.values():
-        if (
-            element.role != "AXTab"
-            or element.label not in _TAB_LABELS
-            or not element.enabled
-            or element.secure
-            or element.ambiguous
-            or not isinstance(element.value_preview, str)
-        ):
-            continue
-        selected = element.value_preview.casefold()
-        if selected not in _SELECTED and selected not in _UNSELECTED:
-            continue
-        frame = _frame(element)
-        if frame is None:
-            return None
-        rows.append(((*frame, element.ref), element, selected in _SELECTED))
-    chosen = [row for row in rows if row[2]]
-    if len(rows) < 2 or len(chosen) != 1:
+    # A hidden value or unsupported tab still occupies its place in the strip.
+    tabs = [el for el in elements.values() if el.role == "AXTab"]
+    if len(tabs) < 2:
         return None
-    ordered = [row[1] for row in sorted(rows, key=lambda row: row[0])]
-    index = ordered.index(chosen[0][1]) + step
+    frames = [_frame(el) for el in tabs]
+    if any(frame is None for frame in frames):
+        return None
+    xs, ys = zip(*frames)
+    if len(set(ys)) == 1 and len(set(xs)) == len(tabs):
+        positions = xs
+    elif len(set(xs)) == 1 and len(set(ys)) == len(tabs):
+        positions = ys
+    else:
+        return None
+    ordered = [tab for _, tab in sorted(zip(positions, tabs), key=lambda pair: pair[0])]
+    selected = [i for i, el in enumerate(ordered)
+                if isinstance(el.value_preview, str) and el.value_preview.casefold() in _SELECTED]
+    if len(selected) != 1:
+        return None
+    current = selected[0]
+    index = current + step
     if not 0 <= index < len(ordered):
         return None
     target = ordered[index]
+    for el in (ordered[current], target):
+        if (el.label not in _TAB_LABELS or not el.enabled or el.secure or el.ambiguous
+                or elements.get(el.ref) is not el or sum(t.label == el.label for t in tabs) != 1):
+            return None
+    if not isinstance(target.value_preview, str) or target.value_preview.casefold() not in _UNSELECTED:
+        return None
     command = parse_command(f"ax_press #{target.ref}")
     if command is None or command.kind != CommandKind.AX_PRESS or command.element_ref != target.ref:
         return None
@@ -350,12 +354,11 @@ def _frame(element: AXElement) -> tuple[float, float] | None:
     frame = element.frame
     if len(frame) != 4:
         return None
-    x, y = frame[0], frame[1]
-    if isinstance(x, bool) or isinstance(y, bool) or not isinstance(x, (int, float)) or not isinstance(y, (int, float)):
+    if not all(type(n) in (float, int) and -1e7 < n < 1e7 for n in frame):
         return None
-    if not math.isfinite(float(x)) or not math.isfinite(float(y)):
+    if frame[2] <= 0 or frame[3] <= 0:
         return None
-    return (float(x), float(y))
+    return float(frame[0]), float(frame[1])
 
 
 def _scroll(x: int, y: int, dy: int) -> Command:

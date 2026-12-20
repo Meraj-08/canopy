@@ -11,6 +11,19 @@ struct WindowCaptureScopeTests {
         .init(pid: 11, bundle: bundle, bounds: frame, layer: 0)
     }
 
+    @Test func axOnlyRefreshRequiresTheSameNativeWindowAndSurface() {
+        let captured = WindowCaptureScope(pid: 11, bundle: bundle, windowID: 41, bounds: frame)
+        #expect(scope.revalidatedAXScope(previous: captured, sameWindow: true, sameSurface: true) == captured)
+        #expect(scope.revalidatedAXScope(previous: captured, sameWindow: false, sameSurface: true) == scope)
+        #expect(scope.revalidatedAXScope(previous: captured, sameWindow: true, sameSurface: false) == scope)
+        #expect(scope.revalidatedAXScope(previous: nil, sameWindow: true, sameSurface: true) == scope)
+        for fresh in [WindowCaptureScope(pid: 12, bundle: bundle, bounds: frame),
+                      WindowCaptureScope(pid: 11, bundle: bundle, bounds: frame.offsetBy(dx: 45, dy: 0)),
+                      WindowCaptureScope(pid: 11, bundle: bundle, windowID: 42, bounds: frame)] {
+            #expect(fresh.revalidatedAXScope(previous: captured, sameWindow: true, sameSurface: true) == fresh)
+        }
+    }
+
     @Test func uniqueWindowRequiresOwnerBoundsAndLayer() {
         let unrelated: [WindowCaptureScope.Candidate] = [
             .init(pid: 10, bundle: bundle, bounds: frame, layer: 0),

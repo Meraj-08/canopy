@@ -208,6 +208,20 @@ class SupportedShortcutTests(unittest.TestCase):
                                  active_app="com.apple.TextEdit")
         self.assertEqual(decision.decision, SafetyDecision.ALLOW)
 
+    def test_tab_adjacency_never_skips_a_hidden_or_ineligible_neighbor(self):
+        for neighbor in (
+            _element(2, "AXTab", "Privacy", x=80),
+            _element(2, "AXTab", "Appearance", value="false", enabled=False, x=80),
+            _element(2, "AXTab", "Appearance", value="false", ambiguous=True, x=80),
+            _element(2, "AXTab", "Appearance", value="false", x=0),
+            _element(2, "AXTab", "Appearance", value="unknown", x=80),
+        ):
+            for phrase, selected in (("next tab", 1), ("previous tab", 3)):
+                tabs = {1: _element(1, "AXTab", "General", value=str(selected == 1), x=0),
+                        2: neighbor,
+                        3: _element(3, "AXTab", "Advanced", value=str(selected == 3), x=160)}
+                self.assertIsNone(match_instant_command(phrase, elements=tabs))
+
     def test_unsupported_chords_and_urls_stay_unmatched(self):
         for phrase in (
             "press cmd+t", "press return", "press control+tab", "press cmd+=",

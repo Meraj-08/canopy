@@ -1,6 +1,13 @@
 import ApplicationServices
 import Foundation
 
+extension AXElementSnapshot {
+    var asTab: Self {
+        Self(ref: ref, role: "AXTab", label: label, frame: frame, enabled: enabled,
+             focused: focused, secure: secure, ambiguous: ambiguous)
+    }
+}
+
 enum AXScanStatus: String, Sendable {
     case complete, truncated, unavailable, ambiguous
 }
