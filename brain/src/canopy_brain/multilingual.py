@@ -13,7 +13,8 @@ HINGLISH_MARKERS = frozenset(
     {
         "kholo", "khol", "band", "karo", "kar", "ruko", "rok", "dikhao", "dikha",
         "batao", "bata", "likho", "likh", "jao", "pichla", "wapas", "mera", "meri",
-        "isme", "pe", "mein", "aur", "se", "ko", "nahi", "haan", "theek",
+        "isme", "pe", "mein", "aur", "se", "ko", "nahi", "nahin", "haan", "theek",
+        "abhi", "mat", "kal", "neeche", "upar", "kijiye", "sambhal",
     }
 )
 
@@ -36,9 +37,33 @@ class MultilingualIntent:
     confirmation_reply: str
 
 
-STOP_PATTERNS = (
-    re.compile(r"^(?:stop|cancel|abort|halt|ruko|ruk jao|band karo|रोको|रुको|बंद करो)(?:$|\s|[.,!?।])", re.I),
+_WAKE_PREFIX = re.compile(
+    r"^(?:(?:hey|ok|okay|हे|अरे)\s+)?(?:canopy|कैनोपी|कैनेपी)(?:[,.:!?।\s]+|$)", re.I,
 )
+_URGENT_STOP = re.compile(
+    r"(?:(?:please|कृपया) )?"
+    r"(?:stop(?: listening| recording| the (?:current )?task)?|"
+    r"cancel(?: (?:it|that|recording|the (?:current )?task))?|"
+    r"abort|halt|take ?over|(?:i'll|i will|let me) take over|"
+    r"ruko|ruk jao|rok do|band karo|cancel karo|main sambhal lunga|main sambhal lungi|"
+    r"रोको|रुको|रुक जाओ|रोक दो|बंद करो|रद्द करो|मैं संभाल लूँगा|मैं संभाल लूँगी)"
+    r"(?:[ ,]+(?:now|please|अभी|abhi))?",
+    re.I,
+)
+
+
+def split_wake_prefix(text: str) -> tuple[str, bool]:
+    command, count = _WAKE_PREFIX.subn("", text.strip(), count=1)
+    return command, bool(count)
+
+
+def is_urgent_stop(text: str) -> bool:
+    """A standalone interrupt, including when recognized on a partial transcript."""
+    command, _ = split_wake_prefix(text)
+    cleaned = " ".join(command.replace("’", "'").split()).rstrip(" .,!?:।")
+    return _URGENT_STOP.fullmatch(cleaned) is not None
+
+
 UNDO_PATTERNS = (
     re.compile(r"(?:^|\s)(?:undo|pichla undo|wapas karo|revert|अनडू|वापस करो)(?:$|\s|[.,!?।])", re.I),
 )
@@ -57,7 +82,7 @@ OPEN_APP_PATTERNS = (
 )
 
 
-def _reply(lang: str, en: str, hi: str, hinglish: str) -> str:
+def written_reply(lang: str, en: str, hi: str, hinglish: str) -> str:
     if lang == "hi":
         return hi
     if lang == "hinglish":
@@ -76,7 +101,7 @@ _WEEKDAYS = {
     for alias in (day.lower(), hindi, roman, roman.replace("var", "war"))
 }
 _DATE_CHANGE = re.compile(
-    r"(?:(?:actually|instead|नहीं|nahi)[, ]+)?"
+    r"(?:(?:actually|instead|नहीं|nahi|nahin)[, ]+)?"
     r"(?:(?P<use>use|make it|change (?:it|the date) to) )?"
     r"(?P<day>[^ ]+)"
     r"(?P<suffix> instead| (?:का |को |के लिए |ka |ko |ke liye )?"
@@ -98,19 +123,18 @@ def route_multilingual_command(text: str) -> MultilingualIntent:
     cleaned = " ".join(text.strip().split())
     lang = detect_language(cleaned)
 
-    for pat in STOP_PATTERNS:
-        if pat.search(cleaned):
-            return MultilingualIntent(
-                action="stop",
-                target=None,
-                language=lang,
-                confirmation_reply=_reply(lang, "Stopped immediately.", "तुरंत रोक दिया गया है।", "Turant rok diya gaya hai."),
-            )
+    if is_urgent_stop(cleaned):
+        return MultilingualIntent(
+            action="stop",
+            target=None,
+            language=lang,
+            confirmation_reply=written_reply(lang, "Stopped immediately.", "तुरंत रोक दिया गया है।", "Turant rok diya gaya hai."),
+        )
 
     if day := correction_date(cleaned):
         return MultilingualIntent(
             "correct_date", day, lang,
-            _reply(lang, "Checking the remaining steps.", "बाकी चरण जाँच रहा हूँ।",
+            written_reply(lang, "Checking the remaining steps.", "बाकी चरण जाँच रहा हूँ।",
                    "Baaki steps check kar raha hoon."),
         )
 
@@ -120,7 +144,7 @@ def route_multilingual_command(text: str) -> MultilingualIntent:
                 action="undo",
                 target=None,
                 language=lang,
-                confirmation_reply=_reply(lang, "Undoing the last action.", "पिछला कदम वापस किया जा रहा है।", "Pichla step undo kar raha hoon."),
+                confirmation_reply=written_reply(lang, "Undoing the last action.", "पिछला कदम वापस किया जा रहा है।", "Pichla step undo kar raha hoon."),
             )
 
     for pat in CLEAR_OVERLAY_PATTERNS:
@@ -129,7 +153,7 @@ def route_multilingual_command(text: str) -> MultilingualIntent:
                 action="clear_overlay",
                 target=None,
                 language=lang,
-                confirmation_reply=_reply(lang, "Cleared on-screen annotations.", "स्क्रीन के निशान हटा दिए गए हैं।", "Screen se saare annotations hata diye hain."),
+                confirmation_reply=written_reply(lang, "Cleared on-screen annotations.", "स्क्रीन के निशान हटा दिए गए हैं।", "Screen se saare annotations hata diye hain."),
             )
 
     for pat in SAVE_PATTERNS:
@@ -138,7 +162,7 @@ def route_multilingual_command(text: str) -> MultilingualIntent:
                 action="save",
                 target=None,
                 language=lang,
-                confirmation_reply=_reply(lang, "Saving the current document.", "फ़ाइल सेव की जा रही है।", "Current file save kar raha hoon."),
+                confirmation_reply=written_reply(lang, "Saving the current document.", "फ़ाइल सेव की जा रही है।", "Current file save kar raha hoon."),
             )
 
     for pat in OPEN_APP_PATTERNS:
@@ -149,7 +173,7 @@ def route_multilingual_command(text: str) -> MultilingualIntent:
                 action="open_app",
                 target=app,
                 language=lang,
-                confirmation_reply=_reply(
+                confirmation_reply=written_reply(
                     lang,
                     f"Opening {app}.",
                     f"{app} खोला जा रहा है।",
@@ -163,7 +187,7 @@ def route_multilingual_command(text: str) -> MultilingualIntent:
                 action="guide",
                 target=cleaned,
                 language=lang,
-                confirmation_reply=_reply(
+                confirmation_reply=written_reply(
                     lang,
                     "Highlighting it on your screen.",
                     "स्क्रीन पर निशान लगाकर दिखा रहा हूँ।",
@@ -175,7 +199,7 @@ def route_multilingual_command(text: str) -> MultilingualIntent:
         action="plan",
         target=cleaned,
         language=lang,
-        confirmation_reply=_reply(
+        confirmation_reply=written_reply(
             lang,
             "Planning the next steps.",
             "अगले कदम तैयार किए जा रहे हैं।",

@@ -9,6 +9,28 @@ import unicodedata
 from dataclasses import dataclass, field
 from typing import Sequence
 
+
+@dataclass(frozen=True, slots=True)
+class VoiceEvidence:
+    """Recognition confidence and normalized PCM RMS from the same utterance."""
+
+    confidence: float | None = None
+    speech_rms: float | None = None
+    noise_floor_rms: float | None = None
+
+    def rejection_reason(self) -> str | None:
+        confidence, speech, noise = self.confidence, self.speech_rms, self.noise_floor_rms
+        if confidence is None or speech is None or noise is None:
+            return "missing_voice_evidence"
+        if not all(0 <= value <= 1 for value in (confidence, speech, noise)):
+            return "invalid_voice_evidence"
+        if confidence < 0.85:
+            return "low_confidence"
+        if speech < 0.012 or noise > 0.06 or speech < 3 * noise:
+            return "noise_floor"
+        return None
+
+
 ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\u00ad]")
 
 HOMOGLYPH_MAP = str.maketrans(

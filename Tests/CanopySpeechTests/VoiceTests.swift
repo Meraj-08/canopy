@@ -73,6 +73,86 @@ struct VoiceTests {
         #expect(state.id == nil)
     }
 
+    @Test func stopInvalidatesPermissionCaptureAndTranscriptionCallbacks() throws {
+        for phase in [VoiceState.Phase.authorizing, .recording, .transcribing] {
+            var state = VoiceState()
+            let request = state.begin()
+            let token = try #require(request)
+            if phase == .recording || phase == .transcribing {
+                let started = state.advance(token)
+                #expect(started)
+            }
+            if phase == .transcribing {
+                let released = state.advance(token)
+                #expect(released)
+            }
+            #expect(state.phase == phase)
+            state.cancel()
+            let lateStart = state.advance(token)
+            let lateTranscript = state.finish(token, final: "Open Mail")
+            #expect(!lateStart)
+            #expect(lateTranscript == nil)
+            #expect(VoiceControlActivity(phase: state.phase, stopped: .cancelled) == .cancelled)
+        }
+    }
+
+    @Test func stoppedMicrophoneAndSkippedCaptureTimeAreGaps() {
+        var capture = MicrophoneContinuity(startedAt: 100)
+        let first = capture.isContinuous(recording: true, position: 0.1, now: 100.1)
+        let shortDelay = capture.isContinuous(recording: true, position: 0.2, now: 100.3)
+        let stalled = capture.isContinuous(recording: true, position: 0.2, now: 100.7)
+        let stopped = capture.isContinuous(recording: false, position: 0.7, now: 100.7)
+        let restarted = capture.isContinuous(recording: true, position: 0.1, now: 100.8)
+        #expect(first)
+        #expect(shortDelay)
+        #expect(!stalled)
+        #expect(!stopped)
+        #expect(!restarted)
+    }
+
+    @Test func microphoneGapInvalidatesTheCaptureBeforeReview() throws {
+        var state = VoiceState()
+        let request = state.begin()
+        let token = try #require(request)
+        let started = state.advance(token)
+        #expect(started)
+        var capture = MicrophoneContinuity(startedAt: 100)
+        if !capture.isContinuous(recording: true, position: 0.1, now: 101) { state.cancel() }
+        let staleRelease = state.advance(token)
+        #expect(!staleRelease)
+        let nextRequest = state.begin()
+        let nextToken = try #require(nextRequest)
+        let staleTranscript = state.finish(token, final: "कैलकुलेटर खोलो")
+        #expect(staleTranscript == nil)
+        #expect(state.id == nextToken)
+    }
+
+    @Test(arguments: [
+        "Please stop now!", "Hey Canopy, cancel the current task.", "I’ll take over.",
+        "कैनोपी, कृपया रुको।", "रद्द करो।", "मैं संभाल लूँगी।",
+        "Canopy, ruko abhi!", "Cancel karo", "main sambhal lunga."
+    ])
+    func standaloneMultilingualInterrupts(_ transcript: String) {
+        #expect(SpokenInterrupt.matches(transcript))
+    }
+
+    @Test(arguments: [
+        "Stop by the store.", "Do not stop.", "She said stop.", "Dictate stop.",
+        "रुको मत।", "लिखो रुको।", "Ruko mat.", "Canopy", "Open Safari"
+    ])
+    func surroundingSpeechDoesNotBecomeAnInterrupt(_ transcript: String) {
+        #expect(!SpokenInterrupt.matches(transcript))
+    }
+
+    @Test func wakeAddressMustStartTheRequestAndPreservesThePayload() {
+        #expect(SpokenInterrupt.addressedText("Hey Canopy, Open Mail.") == "Open Mail.")
+        #expect(SpokenInterrupt.addressedText("कैनोपी, सफ़ारी खोलो।") == "सफ़ारी खोलो।")
+        #expect(SpokenInterrupt.addressedText("Canopy, Safari kholo.") == "Safari kholo.")
+        #expect(SpokenInterrupt.addressedText("Canopy,") == nil)
+        #expect(SpokenInterrupt.addressedText("We can ask Canopy, open Mail.") == nil)
+        #expect(SpokenInterrupt.addressedText("Canopying is a word.") == nil)
+    }
+
     @Test func hindiPrefersLocalWhisper() {
         let language = VoiceLanguage.hindi
         #expect(language.backend(appleListed: true, localReady: true, allowNetwork: false) == .whisper)
@@ -80,6 +160,13 @@ struct VoiceTests {
         #expect(language.backend(appleListed: false, localReady: true, allowNetwork: false) == .whisper)
         #expect(language.backend(appleListed: false, localReady: false, allowNetwork: false) == .unavailable)
         #expect(VoiceLanguage.english.backend(appleListed: true, localReady: true, allowNetwork: false) == .apple)
+    }
+
+    @Test func hinglishUsesLocalLanguageDetection() {
+        let language = VoiceLanguage.hinglish
+        #expect(language.whisperCode == "auto")
+        #expect(language.backend(appleListed: false, localReady: true, allowNetwork: false) == .whisper)
+        #expect(language.backend(appleListed: false, localReady: false, allowNetwork: false) == .unavailable)
     }
 
     @Test func localeProbe() {

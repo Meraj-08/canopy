@@ -1,21 +1,24 @@
 import AVFoundation
+import os
 import Speech
 import SwiftUI
 import UniformTypeIdentifiers
 
 enum VoiceLanguage: String, CaseIterable {
-    case english = "en-IN", hindi = "hi-IN", usEnglish = "en-US"
+    case english = "en-IN", hindi = "hi-IN", hinglish = "auto", usEnglish = "en-US"
 
     var name: String {
         switch self {
         case .english: "English (India)"
         case .usEnglish: "English (US)"
         case .hindi: "हिन्दी"
+        case .hinglish: "Hinglish"
         }
     }
 
     var supported: Bool {
-        SFSpeechRecognizer.supportedLocales().contains {
+        guard self != .hinglish else { return false }
+        return SFSpeechRecognizer.supportedLocales().contains {
             $0.identifier.replacingOccurrences(of: "_", with: "-") == rawValue
         }
     }
@@ -23,12 +26,13 @@ enum VoiceLanguage: String, CaseIterable {
     enum Backend { case apple, whisper, unavailable }
 
     func backend(appleListed: Bool, localReady: Bool, allowNetwork: Bool) -> Backend {
+        if self == .hinglish { return localReady ? .whisper : .unavailable }
         if self == .hindi && localReady && !allowNetwork { return .whisper }
         if appleListed { return .apple }
         return localReady ? .whisper : .unavailable
     }
 
-    var whisperCode: String { String(rawValue.prefix(2)) }
+    var whisperCode: String { self == .hinglish ? rawValue : String(rawValue.prefix(2)) }
 }
 
 // Every callback is tied to one recording, including permission prompts and timeouts.
@@ -68,6 +72,60 @@ struct VoiceState {
     }
 }
 
+struct MicrophoneContinuity {
+    let startedAt: TimeInterval
+    private(set) var lastPosition: TimeInterval = 0
+
+    mutating func isContinuous(recording: Bool, position: TimeInterval, now: TimeInterval) -> Bool {
+        guard recording, position.isFinite, now.isFinite, now >= startedAt,
+              position >= lastPosition, now - startedAt - position <= 0.35 else { return false }
+        lastPosition = position
+        return true
+    }
+}
+
+private final class StreamingMicrophone: Sendable {
+    private let position = OSAllocatedUnfairLock(initialState: TimeInterval.zero)
+
+    var elapsed: TimeInterval { position.withLock { $0 } }
+
+    func tap(for request: SFSpeechAudioBufferRecognitionRequest) -> AVAudioNodeTapBlock {
+        { [self] buffer, _ in
+            request.append(buffer)
+            let duration = Double(buffer.frameLength) / buffer.format.sampleRate
+            position.withLock { $0 += duration }
+        }
+    }
+}
+
+enum SpokenInterrupt {
+    private static let phrases: Set<String> = [
+        "stop", "stop listening", "stop recording", "stop the task", "stop the current task",
+        "cancel", "cancel it", "cancel that", "cancel recording", "cancel the task", "cancel the current task",
+        "abort", "halt", "take over", "takeover", "i'll take over", "i will take over", "let me take over",
+        "ruko", "ruk jao", "rok do", "band karo", "cancel karo", "main sambhal lunga", "main sambhal lungi",
+        "रोको", "रुको", "रुक जाओ", "रोक दो", "बंद करो", "रद्द करो", "मैं संभाल लूँगा", "मैं संभाल लूँगी"
+    ]
+
+    static func addressedText(_ transcript: String) -> String? {
+        let text = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = /^(?:(?:hey|ok|okay|हे|अरे)\s+)?(?:canopy|कैनोपी|कैनेपी)[,.:!?।\s]+/.ignoresCase()
+        guard let match = text.firstMatch(of: prefix) else { return nil }
+        let request = text[match.range.upperBound...]
+        return request.isEmpty ? nil : String(request)
+    }
+
+    static func matches(_ transcript: String) -> Bool {
+        let command = addressedText(transcript) ?? transcript
+        let words = command.lowercased().replacingOccurrences(of: "’", with: "'")
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let phrase = words.trimmingCharacters(in: CharacterSet(charactersIn: " .,!?:।"))
+            .replacing(/^(?:please|कृपया)[ ]/, with: "")
+            .replacing(/[ ,]+(?:now|please|अभी|abhi)$/, with: "")
+        return phrases.contains(phrase)
+    }
+}
+
 /// Reports what the existing recording flow is doing; no audio or transcript is exposed.
 public enum VoiceControlActivity: Equatable, Sendable {
     case idle, preparing, listening, transcribing, readyForReview, blocked, cancelled
@@ -91,16 +149,24 @@ private final class VoiceSession: ObservableObject {
     @Published var choosingModel = false
     @Published private(set) var state = VoiceState()
     @Published private var stoppedActivity: VoiceControlActivity = .idle
+    @Published private var pressToken: UUID?
 
     var activity: VoiceControlActivity {
         VoiceControlActivity(phase: state.phase, stopped: stoppedActivity)
     }
+    var holdingToTalk: Bool { pressToken != nil }
     private var recorder: AVAudioRecorder?
+    private var engine: AVAudioEngine?
+    private var streamingMicrophone: StreamingMicrophone?
+    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var directory: URL?
     private var recognition: SFSpeechRecognitionTask?
     private var recognizer: SFSpeechRecognizer?
     private var worker: Process?
     private var timeout: Task<Void, Never>?
+    private var microphoneCheck: Task<Void, Never>?
+    private var continuity: MicrophoneContinuity?
+    private var requiresWake = false
     private var deliver: (@MainActor (String) -> Void)?
     private var audio: URL? { directory?.appendingPathComponent("command.wav") }
 
@@ -119,11 +185,18 @@ private final class VoiceSession: ObservableObject {
     func cancel(_ message: String = "", activity: VoiceControlActivity = .idle) {
         stoppedActivity = activity
         state.cancel()
+        pressToken = nil
         timeout?.cancel()
+        microphoneCheck?.cancel()
+        microphoneCheck = nil
+        continuity = nil
+        requiresWake = false
         recorder?.stop()
         recorder = nil
+        stopStreamingCapture()
         recognition?.cancel()
         recognition = nil
+        recognitionRequest = nil
         recognizer = nil
         if let worker, worker.isRunning { worker.terminate() }
         worker = nil
@@ -135,10 +208,29 @@ private final class VoiceSession: ObservableObject {
 
     private func fail(_ message: String) { cancel(message, activity: .blocked) }
 
-    func start(_ deliver: @escaping @MainActor (String) -> Void) async {
-        guard let token = state.begin() else { return }
+    func stop() { cancel("Stopped.", activity: .cancelled) }
+
+    func pressChanged(_ pressing: Bool, deliver: @escaping @MainActor (String) -> Void) {
+        if pressing {
+            if state.phase == .idle { pressToken = start(requiresWake: false, deliver) }
+        } else if let token = pressToken {
+            pressToken = nil
+            requestReview(token)
+        }
+    }
+
+    @discardableResult
+    func start(requiresWake: Bool, _ deliver: @escaping @MainActor (String) -> Void) -> UUID? {
+        guard let token = state.begin() else { return nil }
         status = "Checking permissions…"
         self.deliver = deliver
+        self.requiresWake = requiresWake
+        Task { await prepareRecording(token) }
+        return token
+    }
+
+    private func prepareRecording(_ token: UUID) async {
+        guard state.id == token else { return }
         guard Bundle.main.object(forInfoDictionaryKey: "NSMicrophoneUsageDescription") != nil else {
             return fail("Use the bundled Canopy app for voice commands.")
         }
@@ -167,29 +259,107 @@ private final class VoiceSession: ObservableObject {
         guard state.id == token else { return }
         guard authorized else { return fail("Enable Microphone in Privacy & Security.") }
         do {
-            let dir = FileManager.default.temporaryDirectory.appendingPathComponent(token.uuidString)
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false,
-                                                    attributes: [.posixPermissions: 0o700])
-            directory = dir
-            let recorder = try AVAudioRecorder(url: dir.appendingPathComponent("command.wav"), settings: [
-                AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16000,
-                AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16,
-                AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false
-            ])
-            self.recorder = recorder
-            guard recorder.record(forDuration: 30), state.advance(token) else {
-                return fail("Could not start the microphone.")
+            if let recognizer {
+                try beginStreaming(recognizer, token: token)
+            } else {
+                let dir = FileManager.default.temporaryDirectory.appendingPathComponent(token.uuidString)
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false,
+                                                        attributes: [.posixPermissions: 0o700])
+                directory = dir
+                let recorder = try AVAudioRecorder(url: dir.appendingPathComponent("command.wav"), settings: [
+                    AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16000,
+                    AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16,
+                    AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false
+                ])
+                self.recorder = recorder
+                guard recorder.record(forDuration: 30) else { return fail("Could not start the microphone.") }
             }
-            status = "Recording up to 30 seconds. Stop to review the transcript."
+            guard state.advance(token) else { return fail("Could not start the microphone.") }
+            continuity = MicrophoneContinuity(startedAt: ProcessInfo.processInfo.systemUptime)
+            status = requiresWake
+                ? "Listening. Say “Canopy” followed by your request, then choose Review transcript."
+                : "Listening. Release to review the transcript."
+            microphoneCheck = Task { [weak self] in
+                while !Task.isCancelled {
+                    do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+                    guard let self, self.state.id == token, self.state.phase == .recording else { return }
+                    guard self.microphoneIsContinuous() else {
+                        return self.fail("Microphone interrupted. Record again or type your request.")
+                    }
+                }
+            }
             timeout = Task { [weak self] in
                 do { try await Task.sleep(for: .seconds(30)) } catch { return }
-                if self?.state.id == token { self?.stop() }
+                if self?.state.id == token { self?.fail("Recording limit reached. Try a shorter request.") }
             }
         } catch { fail("Unable to record. Check the input device.") }
     }
 
-    func stop() {
-        guard let token = state.id, state.phase == .recording, state.advance(token) else { return }
+    private func beginStreaming(_ recognizer: SFSpeechRecognizer, token: UUID) throws {
+        let engine = AVAudioEngine()
+        let input = engine.inputNode
+        let format = input.outputFormat(forBus: 0)
+        guard format.channelCount > 0, format.sampleRate > 0 else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.requiresOnDeviceRecognition = !allowNetwork
+        request.shouldReportPartialResults = true
+        request.taskHint = .dictation
+        let microphone = StreamingMicrophone()
+        input.installTap(onBus: 0, bufferSize: 1024, format: format, block: microphone.tap(for: request))
+        self.engine = engine
+        streamingMicrophone = microphone
+        recognitionRequest = request
+        recognition = recognizer.recognitionTask(with: request) { @Sendable [weak self] result, error in
+            let text = error == nil ? result?.bestTranscription.formattedString : nil
+            if let text, SpokenInterrupt.matches(text) {
+                Task { @MainActor in
+                    if self?.state.id == token { self?.stop() }
+                }
+            } else if result?.isFinal == true || error != nil {
+                Task { @MainActor in
+                    guard let self, self.state.id == token else { return }
+                    if self.state.phase == .transcribing {
+                        self.complete(token, text)
+                    } else {
+                        self.fail("Speech recognition ended early. Record again or type your request.")
+                    }
+                }
+            }
+        }
+        try engine.start()
+    }
+
+    private func stopStreamingCapture() {
+        if let engine {
+            engine.stop()
+            engine.inputNode.removeTap(onBus: 0)
+        }
+        engine = nil
+        streamingMicrophone = nil
+    }
+
+    private func microphoneIsContinuous() -> Bool {
+        let recording = recorder?.isRecording ?? engine?.isRunning ?? false
+        let position = recorder?.currentTime ?? streamingMicrophone?.elapsed ?? 0
+        return continuity?.isContinuous(recording: recording, position: position,
+                                        now: ProcessInfo.processInfo.systemUptime) == true
+    }
+
+    func requestReview(_ token: UUID) {
+        guard state.id == token else { return }
+        if state.phase == .authorizing {
+            return cancel("Hold to talk once microphone access is ready.",
+                          activity: .cancelled)
+        }
+        guard state.phase == .recording else { return }
+        guard microphoneIsContinuous(), state.advance(token) else {
+            return fail("Microphone interrupted. Record again or type your request.")
+        }
+        microphoneCheck?.cancel()
+        microphoneCheck = nil
+        continuity = nil
         recorder?.stop()
         recorder = nil
         timeout?.cancel()
@@ -198,29 +368,15 @@ private final class VoiceSession: ObservableObject {
             do { try await Task.sleep(for: .seconds(45)) } catch { return }
             if self?.state.id == token { self?.fail("Speech recognition timed out.") }
         }
-        guard let audio else { return fail("Recording unavailable.") }
-        if let recognizer {
-            let request = SFSpeechURLRecognitionRequest(url: audio)
-            request.requiresOnDeviceRecognition = !allowNetwork
-            request.shouldReportPartialResults = false
-            request.taskHint = .confirmation
-            recognition = recognizer.recognitionTask(with: request) { @Sendable [weak self] result, error in
-                guard result?.isFinal == true || error != nil else { return }
-                let text = error == nil ? result?.bestTranscription.formattedString : nil
-                Task { @MainActor in self?.complete(token, text) }
-            }
-        } else if let whisper, let model, let directory {
+        if let recognitionRequest {
+            stopStreamingCapture()
+            recognitionRequest.endAudio()
+        } else if let whisper, let model, let directory, let audio {
             let process = Process()
             process.executableURL = whisper
             let output = directory.appendingPathComponent("transcript")
             process.arguments = ["-m", model.path, "-l", language.whisperCode, "-f", audio.path,
                                  "-otxt", "-of", output.path, "-nt", "-np"]
-            if language == .hindi, let grammar = Bundle.main.url(forResource: "hindi", withExtension: "gbnf") {
-                process.arguments = (process.arguments ?? []) + [
-                    "--grammar", grammar.path, "--grammar-rule", "root",
-                    "--prompt", "कैलकुलेटर, सफारी, क्रोम, गेम, पोस्टर, नोट्स, खोलो, बनाओ।"
-                ]
-            }
             process.standardOutput = FileHandle.nullDevice
             process.standardError = FileHandle.nullDevice
             process.terminationHandler = { [weak self] process in
@@ -235,11 +391,17 @@ private final class VoiceSession: ObservableObject {
 
     private func complete(_ token: UUID, _ text: String?) {
         guard state.id == token else { return }
-        guard let text, let command = state.finish(token, final: text) else {
+        if let text, SpokenInterrupt.matches(text) { return stop() }
+        guard let text else { return fail("No transcript available. Retry or type your command.") }
+        let request = requiresWake ? SpokenInterrupt.addressedText(text) : text
+        if requiresWake && request == nil {
+            return fail("Start with “Canopy” or confirm your request in writing.")
+        }
+        guard let request, let command = state.finish(token, final: request) else {
             return fail("No transcript available. Retry or type your command.")
         }
         let callback = deliver
-        cancel("Check the suggested app and action before running. Edit any incorrect words.", activity: .readyForReview)
+        cancel("Review the written transcript before submitting.", activity: .readyForReview)
         callback?(command)
     }
 }
@@ -262,13 +424,24 @@ public struct VoiceControls: View {
                 Picker("Voice", selection: $voice.language) {
                     ForEach(VoiceLanguage.allCases, id: \.self) { Text($0.name).tag($0) }
                 }.disabled(voice.state.phase != .idle)
+                if voice.state.phase == .idle || voice.holdingToTalk {
+                    Label("Hold to talk", systemImage: "mic")
+                        .padding(5)
+                        .contentShape(Rectangle())
+                        .onLongPressGesture(minimumDuration: 60, perform: {}) { pressing in
+                            voice.pressChanged(pressing, deliver: onCommand)
+                        }
+                        .disabled(voice.backend == .unavailable)
+                }
                 if voice.state.phase == .idle {
-                    Button { Task { await voice.start(onCommand) } } label: {
+                    Button { voice.start(requiresWake: true, onCommand) } label: {
                         Label("Record", systemImage: "mic")
                     }.disabled(voice.backend == .unavailable)
                 } else {
-                    if voice.state.phase == .recording { Button("Stop") { voice.stop() } }
-                    Button("Cancel") { voice.cancel(activity: .cancelled) }
+                    if voice.state.phase == .recording, !voice.holdingToTalk, let token = voice.state.id {
+                        Button("Review transcript") { voice.requestReview(token) }
+                    }
+                    Button("Stop", role: .destructive) { voice.stop() }.keyboardShortcut(.cancelAction)
                 }
             }
             if voice.language.supported {
