@@ -44,6 +44,8 @@ struct CanopyHUD: View {
     @ObservedObject private var voice: VoiceSession
     @ObservedObject var editor: HUDEditor
     @ObservedObject private var draft: GoalDraft
+    @ObservedObject private var appNotes: AppNotes
+    @StateObject private var appNotesEditor = AppNotesReviewEditor()
 
     init(liveSession: LiveSessionController, expanded: Binding<Bool>, openWorkspace: @escaping () -> Void,
          openSettings: @escaping () -> Void, editor: HUDEditor, hideAssistant: @escaping () -> Void,
@@ -59,6 +61,7 @@ struct CanopyHUD: View {
         self.hideAssistant = hideAssistant
         self.maximumExpandedSize = maximumExpandedSize
         self.draft = liveSession.draft
+        self.appNotes = liveSession.appNotes
         self.voice = liveSession.reviewedVoice
         self.openHistory = openHistory
     }
@@ -180,17 +183,36 @@ struct CanopyHUD: View {
         .onHover { editor.hoveringPanel = $0 }
         .onAppear {
             editor.arrived = true
+            updateAppNotesTarget()
             focusComposer()
         }
-        .onChange(of: expanded) { _, _ in focusComposer() }
+        .onDisappear { appNotesEditor.reset() }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didActivateApplicationNotification)) { _ in
+            appNotesEditor.reset()
+            updateAppNotesTarget()
+        }
+        .onChange(of: appNotes.library) { _, _ in appNotesEditor.reset() }
+        .onChange(of: draft.text) { _, _ in appNotesEditor.reset() }
+        .onChange(of: canStop) { _, _ in appNotesEditor.reset() }
+        .onChange(of: liveSession.activeMode) { _, _ in appNotesEditor.reset() }
+        .onChange(of: expanded) { _, expanded in
+            if !expanded { appNotesEditor.reset() }
+            focusComposer()
+        }
         .onChange(of: voiceAvailable) { _, available in
             if !available && capturingVoice { voice.stop() }
         }
         .onChange(of: liveSession.activeEntryID) { _, _ in editor.showsRunDetails = false }
         .onChange(of: liveSession.contextRevision) { _, _ in
+            appNotesEditor.reset()
             editor.voiceOpen = false
             editor.showsRunDetails = false
         }
+    }
+
+    private func updateAppNotesTarget() {
+        let app = NSWorkspace.shared.frontmostApplication
+        appNotesEditor.updateActiveBundle(app?.isActive == true ? app?.bundleIdentifier : nil)
     }
 
     private var cloudButton: some View {
@@ -252,8 +274,8 @@ struct CanopyHUD: View {
                 showsDetails: editor.showsRunDetails
             )
             if !canStop {
-                AppNotesReviewView(session: liveSession, notes: liveSession.appNotes,
-                                   conversations: liveSession.conversations, draft: draft)
+                AppNotesReviewView(session: liveSession, notes: appNotes,
+                                   conversations: liveSession.conversations, draft: draft, editor: appNotesEditor)
                 if !draft.notice.isEmpty {
                     Text(draft.notice).foregroundStyle(Color.commandDetail(scheme)).font(.caption)
                 }

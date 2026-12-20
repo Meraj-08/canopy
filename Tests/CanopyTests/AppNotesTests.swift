@@ -110,6 +110,29 @@ struct AppNotesTests {
         #expect(session.appNotes.library?.notes.first?.text == note)
     }
 
+    @Test func panelLayoutsShareReviewStateAndAppChangesClearIt() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let hud = try String(contentsOf: root.appending(path: "Sources/Canopy/CanopyHUD.swift"), encoding: .utf8)
+        let panel = try String(contentsOf: root.appending(path: "Sources/Canopy/AppNotesReviewView.swift"), encoding: .utf8)
+        #expect(hud.contains("@StateObject private var appNotesEditor = AppNotesReviewEditor()"))
+        #expect(hud.contains("draft: draft, editor: appNotesEditor)"))
+        #expect(panel.contains("@ObservedObject var editor: AppNotesReviewEditor"))
+        #expect(!panel.contains(".onAppear") && !panel.contains("@StateObject"))
+
+        let notes = AppNotes(storage: InMemorySecretStore())
+        try populate(notes)
+        let editor = AppNotesReviewEditor()
+        editor.updateActiveBundle(bundle)
+        let review = try #require(notes.review(target: target(), goal: goal, isPrivate: false))
+        editor.review = review
+        editor.selected.insert(review.notes[0].id)
+        editor.updateActiveBundle(bundle)
+        #expect(editor.review?.target == review.target && editor.selected == [review.notes[0].id])
+        editor.updateActiveBundle("example.other")
+        #expect(editor.review == nil && editor.selected.isEmpty)
+    }
+
     @Test func noteEchoIsExcludedFromSavedHistoryAndReuse() throws {
         let store = ConversationStore(inMemory: true)
         let turn = try #require(ConversationTurn(store: store, requestID: UUID(), goal: goal, target: bundle,

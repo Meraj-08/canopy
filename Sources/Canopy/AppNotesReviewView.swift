@@ -2,10 +2,21 @@ import AppKit
 import SwiftUI
 
 @MainActor
-private final class AppNotesReviewEditor: ObservableObject {
+final class AppNotesReviewEditor: ObservableObject {
     @Published var activeBundle: String?
     @Published var review: AppNotes.Review?
     @Published var selected: Set<UUID> = []
+
+    func updateActiveBundle(_ bundle: String?) {
+        guard activeBundle != bundle else { return }
+        activeBundle = bundle
+        reset()
+    }
+
+    func reset() {
+        review = nil
+        selected = []
+    }
 }
 
 struct AppNotesReviewView: View {
@@ -13,7 +24,7 @@ struct AppNotesReviewView: View {
     @ObservedObject var notes: AppNotes
     @ObservedObject var conversations: ConversationStore
     @ObservedObject var draft: GoalDraft
-    @StateObject private var editor = AppNotesReviewEditor()
+    @ObservedObject var editor: AppNotesReviewEditor
 
     var body: some View {
         Group {
@@ -32,15 +43,6 @@ struct AppNotesReviewView: View {
                 }
             }
         }
-        .onAppear(perform: updateApp)
-        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didActivateApplicationNotification)) { _ in
-            updateApp()
-        }
-        .onChange(of: notes.library) { _, _ in reset() }
-        .onChange(of: draft.text) { _, _ in reset() }
-        .onChange(of: session.canSubmitDraft) { _, _ in reset() }
-        .onChange(of: session.activeMode) { _, _ in reset() }
-        .onChange(of: conversations.isPrivate) { _, _ in reset() }
     }
 
     private func reviewEditor(_ review: AppNotes.Review, appName: String) -> some View {
@@ -60,26 +62,15 @@ struct AppNotesReviewView: View {
             }
             .frame(maxHeight: 120)
             HStack {
-                Button("Cancel", action: reset)
+                Button("Cancel", action: editor.reset)
                 Spacer()
                 Button("Send preview with selected notes") {
                     session.submitDraftWithAppNotes(review, selected: editor.selected)
-                    reset()
+                    editor.reset()
                 }
                 .disabled(editor.selected.isEmpty)
             }
         }
         .font(.caption)
-    }
-
-    private func updateApp() {
-        let app = NSWorkspace.shared.frontmostApplication
-        editor.activeBundle = app?.isActive == true ? app?.bundleIdentifier : nil
-        reset()
-    }
-
-    private func reset() {
-        editor.review = nil
-        editor.selected = []
     }
 }
