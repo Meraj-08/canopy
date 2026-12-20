@@ -2,15 +2,20 @@ import AppKit
 import CanopyBrainClient
 import SwiftUI
 
+@MainActor
+private final class AppNotesSettingsEditor: ObservableObject {
+    @Published var apps: [NSRunningApplication] = []
+    @Published var bundle = ""
+    @Published var text = ""
+    @Published var editing: UUID?
+    @Published var message = ""
+    @Published var confirmClear = false
+}
+
 struct AppNotesSettings: View {
     @ObservedObject var notes: AppNotes
     @ObservedObject var conversations: ConversationStore
-    @State private var apps: [NSRunningApplication] = []
-    @State private var bundle = ""
-    @State private var text = ""
-    @State private var editing: UUID?
-    @State private var message = ""
-    @State private var confirmClear = false
+    @StateObject private var editor = AppNotesSettingsEditor()
 
     var body: some View {
         Section("App Notes") {
@@ -30,20 +35,20 @@ struct AppNotesSettings: View {
                             VStack(alignment: .leading) {
                                 Text(verbatim: note.text)
                                 HStack {
-                                    Button("Edit") { editing = note.id; text = note.text }
+                                    Button("Edit") { editor.editing = note.id; editor.text = note.text }
                                     Button("Remove", role: .destructive) {
                                         perform {
                                             try notes.remove(note.id)
-                                            if editing == note.id { resetEditor() }
+                                            if editor.editing == note.id { resetEditor() }
                                         }
                                     }
                                 }
                             }
                         }
                     } else if !notes.storageUnavailable {
-                        Picker("Running app", selection: $bundle) {
+                        Picker("Running app", selection: $editor.bundle) {
                             Text("Choose an app").tag("")
-                            ForEach(apps, id: \.processIdentifier) { app in
+                            ForEach(editor.apps, id: \.processIdentifier) { app in
                                 if let id = app.bundleIdentifier {
                                     Text(verbatim: "\(app.localizedName ?? id) (\(id))").tag(id)
                                 }
@@ -52,32 +57,32 @@ struct AppNotesSettings: View {
                         Button("Refresh running apps", action: refreshApps)
                     }
                     if !notes.storageUnavailable {
-                        TextField("App note", text: $text, axis: .vertical).lineLimit(2...5)
+                        TextField("App note", text: $editor.text, axis: .vertical).lineLimit(2...5)
                         HStack {
-                            Button(editing == nil ? "Add Note" : "Save Edit", action: save)
-                                .disabled((notes.library == nil && bundle.isEmpty) ||
-                                          text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                            if editing != nil { Button("Cancel Edit", action: resetEditor) }
+                            Button(editor.editing == nil ? "Add Note" : "Save Edit", action: save)
+                                .disabled((notes.library == nil && editor.bundle.isEmpty) ||
+                                          editor.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            if editor.editing != nil { Button("Cancel Edit", action: resetEditor) }
                         }
                     }
                     if notes.library != nil || notes.storageUnavailable {
-                        Button("Clear App Notes…", role: .destructive) { confirmClear = true }
+                        Button("Clear App Notes…", role: .destructive) { editor.confirmClear = true }
                     }
                     if notes.storageUnavailable { Text("App notes storage is unavailable.") }
-                    if !message.isEmpty { Text(verbatim: message) }
+                    if !editor.message.isEmpty { Text(verbatim: editor.message) }
                 }
             }
         }
         .onAppear(perform: refreshApps)
         .onChange(of: conversations.isPrivate) { _, _ in
             resetEditor()
-            confirmClear = false
-            message = ""
+            editor.confirmClear = false
+            editor.message = ""
         }
-        .confirmationDialog("Clear all app notes from this Mac?", isPresented: $confirmClear, titleVisibility: .visible) {
+        .confirmationDialog("Clear all app notes from this Mac?", isPresented: $editor.confirmClear, titleVisibility: .visible) {
             Button("Clear App Notes", role: .destructive) {
                 guard !conversations.isPrivate else { return }
-                perform { try notes.clear(); resetEditor(); bundle = "" }
+                perform { try notes.clear(); resetEditor(); editor.bundle = "" }
             }
         }
     }
@@ -87,29 +92,29 @@ struct AppNotesSettings: View {
             guard app.activationPolicy == .regular, !app.isTerminated, let id = app.bundleIdentifier else { return false }
             return DesktopTarget(pid: app.processIdentifier, bundle: id, window: nil) != nil
         }
-        apps = candidates.filter { app in
+        editor.apps = candidates.filter { app in
             candidates.filter { $0.bundleIdentifier == app.bundleIdentifier }.count == 1
         }.sorted { ($0.localizedName ?? "") < ($1.localizedName ?? "") }
-        if !apps.contains(where: { $0.bundleIdentifier == bundle }) { bundle = "" }
+        if !editor.apps.contains(where: { $0.bundleIdentifier == editor.bundle }) { editor.bundle = "" }
     }
 
     private func save() {
-        let id = notes.library?.bundle ?? bundle
-        let name = notes.library?.name ?? apps.first(where: { $0.bundleIdentifier == id })?.localizedName ?? id
+        let id = notes.library?.bundle ?? editor.bundle
+        let name = notes.library?.name ?? editor.apps.first(where: { $0.bundleIdentifier == id })?.localizedName ?? id
         perform {
-            try notes.save(text, id: editing, bundle: id, name: name)
+            try notes.save(editor.text, id: editor.editing, bundle: id, name: name)
             resetEditor()
         }
     }
 
     private func perform(_ operation: () throws -> Void) {
         guard !conversations.isPrivate else { return }
-        do { try operation(); message = "" }
-        catch { message = error.localizedDescription }
+        do { try operation(); editor.message = "" }
+        catch { editor.message = error.localizedDescription }
     }
 
     private func resetEditor() {
-        text = ""
-        editing = nil
+        editor.text = ""
+        editor.editing = nil
     }
 }

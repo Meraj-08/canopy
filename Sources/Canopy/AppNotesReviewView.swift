@@ -1,25 +1,30 @@
 import AppKit
 import SwiftUI
 
+@MainActor
+private final class AppNotesReviewEditor: ObservableObject {
+    @Published var activeBundle: String?
+    @Published var review: AppNotes.Review?
+    @Published var selected: Set<UUID> = []
+}
+
 struct AppNotesReviewView: View {
     @ObservedObject var session: LiveSessionController
     @ObservedObject var notes: AppNotes
     @ObservedObject var conversations: ConversationStore
     @ObservedObject var draft: GoalDraft
-    @State private var activeBundle: String?
-    @State private var review: AppNotes.Review?
-    @State private var selected: Set<UUID> = []
+    @StateObject private var editor = AppNotesReviewEditor()
 
     var body: some View {
         Group {
             if !conversations.isPrivate, session.activeMode == .dryRun, session.canSubmitDraft,
-               let library = notes.library, library.enabled, library.bundle == activeBundle {
-                if let review {
+               let library = notes.library, library.enabled, library.bundle == editor.activeBundle {
+                if let review = editor.review {
                     reviewEditor(review, appName: library.name)
                 } else {
                     Button("Review app notes…") {
-                        review = session.reviewAppNotes()
-                        if review == nil {
+                        editor.review = session.reviewAppNotes()
+                        if editor.review == nil {
                             draft.notice = "Focus one accessible window in the app to review its notes."
                         }
                     }
@@ -47,8 +52,8 @@ struct AppNotesReviewView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(review.notes) { note in
                         Toggle(isOn: Binding(
-                            get: { selected.contains(note.id) },
-                            set: { if $0 { selected.insert(note.id) } else { selected.remove(note.id) } }
+                            get: { editor.selected.contains(note.id) },
+                            set: { if $0 { editor.selected.insert(note.id) } else { editor.selected.remove(note.id) } }
                         )) { Text(verbatim: note.text) }
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
@@ -58,10 +63,10 @@ struct AppNotesReviewView: View {
                 Button("Cancel", action: reset)
                 Spacer()
                 Button("Send preview with selected notes") {
-                    session.submitDraft(notes: review, selected: selected)
+                    session.submitDraft(notes: review, selected: editor.selected)
                     reset()
                 }
-                .disabled(selected.isEmpty)
+                .disabled(editor.selected.isEmpty)
             }
         }
         .font(.caption)
@@ -69,12 +74,12 @@ struct AppNotesReviewView: View {
 
     private func updateApp() {
         let app = NSWorkspace.shared.frontmostApplication
-        activeBundle = app?.isActive == true ? app?.bundleIdentifier : nil
+        editor.activeBundle = app?.isActive == true ? app?.bundleIdentifier : nil
         reset()
     }
 
     private func reset() {
-        review = nil
-        selected = []
+        editor.review = nil
+        editor.selected = []
     }
 }
