@@ -539,7 +539,7 @@ final class LiveSessionController: ObservableObject {
             let target = self.foreground()
             self.targetBundle = target?.bundle
             guard self.canStart(self.activeMode, target: target) else { self.declineExternal(); return }
-            self.start(text, mode: self.activeMode, target: target)
+            self.start(text, mode: self.activeMode, target: target, notes: nil)
         }
     }
 
