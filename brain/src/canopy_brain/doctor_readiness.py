@@ -19,8 +19,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -29,6 +31,11 @@ from .cli import _format_doctor_report, collect_doctor_report
 
 READINESS_SCHEMA_VERSION = 1
 DEFAULT_STALE_SECONDS = 300.0
+
+ALLOWED_BUNDLE_IDENTIFIERS = frozenset({
+    "dev.canopy.Canopy",
+})
+_NUMERIC_VERSION_RE = re.compile(r"^[0-9]+(?:\.[0-9]+){0,3}$")
 
 ALLOWED_RECIPIENTS = frozenset({
     "unavailable", "external", "demo", "local_runtime", "local_whisper",
@@ -105,20 +112,33 @@ def _safe_identifier(value: Any, default: str = "unknown") -> str:
     if not isinstance(value, str):
         return default
     trimmed = value.strip()
-    if not trimmed or len(trimmed) > 160 or "." not in trimmed:
-        return default
-    allowed_chars = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_")
-    return trimmed if all(ch in allowed_chars for ch in trimmed) else default
+    return trimmed if trimmed in ALLOWED_BUNDLE_IDENTIFIERS else default
 
 
 def _safe_version(value: Any, default: str = "unknown") -> str:
     if not isinstance(value, str):
         return default
     trimmed = value.strip()
-    if not trimmed or len(trimmed) > 64:
-        return default
-    allowed_chars = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_+")
-    return trimmed if all(ch in allowed_chars for ch in trimmed) else default
+    return trimmed if _NUMERIC_VERSION_RE.fullmatch(trimmed) else default
+
+
+class _NamesOnlyEnvView(Mapping[str, str]):
+    """Exposes environment variable key existence only; never returns or reads secret values."""
+
+    def __init__(self, key_names: frozenset[str]) -> None:
+        # Exclude CANOPY_OWNER_TOKEN so cli.collect_doctor_report cannot inspect its length/value.
+        self._visible_keys = frozenset(k for k in key_names if k != "CANOPY_OWNER_TOKEN")
+
+    def __getitem__(self, key: str) -> str:
+        if key in self._visible_keys:
+            return "1"
+        raise KeyError(key)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._visible_keys)
+
+    def __len__(self) -> int:
+        return len(self._visible_keys)
 
 
 def _parse_iso_utc(raw: Any) -> datetime | None:
@@ -198,6 +218,16 @@ def load_app_readiness(
         base["error"] = "readiness_schema_or_privacy_mismatch"
         return base
 
+    local_only_raw = payload.get("local_only")
+    drive_consent_raw = payload.get("drive_consent")
+    if not isinstance(local_only_raw, bool) or not isinstance(drive_consent_raw, bool):
+        base["present"] = True
+        base["status"] = "invalid"
+        base["error"] = "readiness_boolean_field_invalid"
+        return base
+    local_only = local_only_raw
+    drive_consent = drive_consent_raw
+
     updated_dt = _parse_iso_utc(payload.get("updated_at"))
     if updated_dt is None:
         age_seconds: float | None = None
@@ -270,7 +300,7 @@ def load_app_readiness(
         "schema_version": READINESS_SCHEMA_VERSION,
         "privacy": "allowlist_only",
         "pid": pid,
-        "bundle_identifier": _safe_identifier(payload.get("bundle_identifier"), "dev.canopy.Canopy"),
+        "bundle_identifier": _safe_identifier(payload.get("bundle_identifier"), "unknown"),
         "app_version": _safe_version(payload.get("app_version"), "unknown"),
         "integration": _safe_token(payload.get("integration"), ALLOWED_INTEGRATIONS),
         "mode": _safe_token(payload.get("mode"), ALLOWED_MODES),
@@ -283,8 +313,8 @@ def load_app_readiness(
         "window_capture": _safe_token(payload.get("window_capture"), ALLOWED_CAPTURE_STATES),
         "app_target": _safe_token(payload.get("app_target"), ALLOWED_TARGETS),
         "permissions": perms,
-        "local_only": bool(payload.get("local_only", False)),
-        "drive_consent": bool(payload.get("drive_consent", False)),
+        "local_only": local_only,
+        "drive_consent": drive_consent,
         "shortcut": shortcut,
         "unresolved_effects": unresolved_effects,
         "issues": issues,
@@ -514,17 +544,32 @@ def collect_combined_doctor_report(
     signing_probe: Callable[[Path], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Combine app-owned readiness.json with existing terminal/brain doctor checks."""
+    # Check key-name existence only; never access secret values from os.environ or caller mappings.
+    source_env = os.environ if environ is None else environ
+    key_names = frozenset(source_env.keys())
+    owner_token_present = "CANOPY_OWNER_TOKEN" in key_names
+    names_only_env = _NamesOnlyEnvView(key_names)
+
     terminal_report = collect_doctor_report(
         host=host,
         port=port,
         app_bundle=app_bundle,
-        environ=environ,
+        environ=names_only_env,
         python_version=python_version,
         python_executable=python_executable,
         in_virtualenv=in_virtualenv,
         module_probe=module_probe,
         signing_probe=signing_probe,
     )
+    if owner_token_present:
+        for check in terminal_report.get("checks") or []:
+            if check.get("id") == "owner_token":
+                check["status"] = "warning"
+                check["message"] = (
+                    "CANOPY_OWNER_TOKEN is set (value not read; length/format unchecked)."
+                )
+                check.pop("remediation", None)
+                break
     app_readiness = load_app_readiness(
         path=readiness_path,
         now=now,

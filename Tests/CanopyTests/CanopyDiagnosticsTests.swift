@@ -406,5 +406,15 @@ struct CanopyDiagnosticsTests {
         #expect(decoded.shortcut.status == "unavailable")
         #expect(decoded.issues.contains("accessibility"))
         #expect(decoded.issues.contains("shortcut_unavailable"))
+
+        let untrustedMeta = CanopyAppReadiness(
+            snapshot: snapshot,
+            now: fixedNow,
+            pid: 4242,
+            bundleIdentifier: "evil.example.com",
+            appVersion: secret
+        )
+        #expect(untrustedMeta.bundleIdentifier == "dev.canopy.Canopy")
+        #expect(untrustedMeta.appVersion == "unknown")
     }
 }

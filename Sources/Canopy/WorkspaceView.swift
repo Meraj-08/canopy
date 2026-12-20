@@ -36,12 +36,13 @@ final class GoalDraft: ObservableObject {
 
 struct WorkspaceView: View {
     @ObservedObject var liveSession: LiveSessionController
+    var shortcut: AssistantShortcutController? = nil
     var openAssistant: (() -> Void)? = nil
     var openSettings: (() -> Void)? = nil
 
     var body: some View {
         ConversationWorkspace(session: liveSession, store: liveSession.conversations, draft: liveSession.draft, voice: liveSession.reviewedVoice,
-                              openAssistant: openAssistant, openSettings: openSettings)
+                              shortcut: shortcut, openAssistant: openAssistant, openSettings: openSettings)
             .frame(minWidth: 740, idealWidth: 1080, minHeight: 560, idealHeight: 760)
     }
 }
@@ -75,6 +76,7 @@ private struct ConversationWorkspace: View {
     @ObservedObject var store: ConversationStore
     @ObservedObject var draft: GoalDraft
     @ObservedObject var voice: VoiceSession
+    var shortcut: AssistantShortcutController? = nil
     var openAssistant: (() -> Void)?
     var openSettings: (() -> Void)?
 
@@ -377,14 +379,14 @@ private struct ConversationWorkspace: View {
         case .browser:
             BrowserTaskView()
         case .diagnostics:
-            CanopyDiagnosticsView(liveSession: session)
+            CanopyDiagnosticsView(liveSession: session, shortcut: shortcut)
         case .model:
             WorkspaceSheetFrame(title: "Planner model") {
                 PlannerModelPicker(session: session)
                     .padding(20).frame(minWidth: 340, alignment: .leading)
             }
         case .settings:
-            WorkspaceSheetFrame(title: "Settings") { CanopySettingsView(liveSession: session) }
+            WorkspaceSheetFrame(title: "Settings") { CanopySettingsView(liveSession: session, shortcut: shortcut) }
         }
     }
 }

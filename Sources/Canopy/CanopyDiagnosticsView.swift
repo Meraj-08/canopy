@@ -8,20 +8,64 @@ private final class DiagnosticsPresentation: ObservableObject {
     @Published var copied = false
 }
 
+@MainActor
+private struct ObservedShortcutDiagnosticsView: View {
+    @ObservedObject var liveSession: LiveSessionController
+    @ObservedObject var shortcut: AssistantShortcutController
+    @ObservedObject var local: DiagnosticsPresentation
+    let dismiss: DismissAction
+
+    var body: some View {
+        CanopyDiagnosticsContent(
+            liveSession: liveSession,
+            shortcutReadiness: shortcut.readiness,
+            local: local,
+            dismiss: dismiss
+        )
+    }
+}
+
 /// Read-only recipient and failure diagnostics for the command panel, Workspace, and Settings.
 /// Opening this view only rereads local permission state. It never requests access,
 /// probes a provider, starts capture, or opens another application.
 public struct CanopyDiagnosticsView: View {
     @ObservedObject var liveSession: LiveSessionController
+    var shortcut: AssistantShortcutController? = nil
     @Environment(\.dismiss) private var dismiss
     @StateObject private var local = DiagnosticsPresentation()
 
-    init(liveSession: LiveSessionController) {
+    init(liveSession: LiveSessionController, shortcut: AssistantShortcutController? = nil) {
         self.liveSession = liveSession
+        self.shortcut = shortcut
     }
 
     public var body: some View {
-        let shortcutReadiness = (NSApp.delegate as? CanopyAppDelegate)?.shortcut.readiness
+        if let shortcut {
+            ObservedShortcutDiagnosticsView(
+                liveSession: liveSession,
+                shortcut: shortcut,
+                local: local,
+                dismiss: dismiss
+            )
+        } else {
+            CanopyDiagnosticsContent(
+                liveSession: liveSession,
+                shortcutReadiness: nil,
+                local: local,
+                dismiss: dismiss
+            )
+        }
+    }
+}
+
+@MainActor
+private struct CanopyDiagnosticsContent: View {
+    @ObservedObject var liveSession: LiveSessionController
+    let shortcutReadiness: CanopyShortcutReadiness?
+    @ObservedObject var local: DiagnosticsPresentation
+    let dismiss: DismissAction
+
+    var body: some View {
         let snapshot = CanopyDiagnosticsModel.snapshot(
             liveSession: liveSession,
             permissions: local.permissions,

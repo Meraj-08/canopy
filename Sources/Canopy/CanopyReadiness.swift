@@ -151,18 +151,21 @@ struct CanopyAppReadiness: Codable, Equatable, Sendable {
         excluded = Self.excludedFields
     }
 
+    private static let allowedBundleIdentifiers: Set<String> = ["dev.canopy.Canopy"]
+
     private static func safeIdentifier(_ raw: String, fallback: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.count <= 160, trimmed.contains(".") else { return fallback }
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: ".-_"))
-        return trimmed.unicodeScalars.allSatisfy(allowed.contains) ? trimmed : fallback
+        return allowedBundleIdentifiers.contains(trimmed) ? trimmed : fallback
     }
 
     private static func safeVersion(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.count <= 64 else { return "unknown" }
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: ".-_+"))
-        return trimmed.unicodeScalars.allSatisfy(allowed.contains) ? trimmed : "unknown"
+        let parts = trimmed.split(separator: ".", omittingEmptySubsequences: false)
+        guard (1...4).contains(parts.count),
+              parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isNumber) }) else {
+            return "unknown"
+        }
+        return trimmed
     }
 }
 

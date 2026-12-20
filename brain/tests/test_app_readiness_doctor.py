@@ -219,6 +219,76 @@ class TestAppReadinessDoctor(unittest.TestCase):
             fix = next(f for f in report["actionable_fixes"] if f["id"] == "unresolved_effects")
             self.assertIn("Do not retry automatically", fix["fix"])
 
+    def test_metadata_filters_reject_secrets_and_unknown_bundle_ids(self) -> None:
+        now = datetime(2026, 12, 20, 15, 30, 0, tzinfo=timezone.utc)
+        secret = "sk-live-never-print-007"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "readiness.json"
+            payload = _sample_readiness(now)
+            payload["app_version"] = secret
+            payload["bundle_identifier"] = "evil.example.com"
+            path.write_text(json.dumps(payload), encoding="utf-8")
+
+            report = doctor_readiness.collect_combined_doctor_report(
+                readiness_path=path,
+                now=now,
+                **_healthy_terminal_kwargs(),
+            )
+            rendered = doctor_readiness.format_combined_doctor_report(report)
+            serialized = json.dumps(report)
+            self.assertEqual(report["app_readiness"]["app_version"], "unknown")
+            self.assertEqual(report["app_readiness"]["bundle_identifier"], "unknown")
+            self.assertNotIn(secret, rendered)
+            self.assertNotIn(secret, serialized)
+            self.assertNotIn("evil.example.com", rendered)
+            self.assertNotIn("evil.example.com", serialized)
+
+    def test_non_boolean_consent_fields_are_rejected_as_invalid(self) -> None:
+        now = datetime(2026, 12, 20, 15, 30, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            for field in ("local_only", "drive_consent"):
+                path = Path(tmp) / f"{field}.json"
+                payload = _sample_readiness(now)
+                payload[field] = "false"
+                path.write_text(json.dumps(payload), encoding="utf-8")
+                loaded = doctor_readiness.load_app_readiness(path, now=now)
+                self.assertEqual(loaded["status"], "invalid", msg=f"{field}='false' must be rejected")
+                self.assertEqual(loaded["error"], "readiness_boolean_field_invalid")
+
+    def test_names_only_env_never_reads_secret_values(self) -> None:
+        from collections.abc import Iterator, Mapping
+
+        class TrapEnv(Mapping[str, str]):
+            def __init__(self, keys: list[str]) -> None:
+                self._keys = keys
+
+            def __getitem__(self, key: str) -> str:
+                raise AssertionError(f"Must not read env value for {key}")
+
+            def __iter__(self) -> Iterator[str]:
+                return iter(self._keys)
+
+            def __len__(self) -> int:
+                return len(self._keys)
+
+        now = datetime(2026, 12, 20, 15, 30, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "readiness.json"
+            path.write_text(json.dumps(_sample_readiness(now)), encoding="utf-8")
+            kwargs = _healthy_terminal_kwargs()
+            kwargs["environ"] = TrapEnv(["OPENAI_API_KEY", "CANOPY_OWNER_TOKEN"])
+            report = doctor_readiness.collect_combined_doctor_report(
+                readiness_path=path,
+                now=now,
+                **kwargs,
+            )
+            self.assertTrue(report["terminal_report"]["provider_keys_present"]["openai"])
+            token_check = next(
+                c for c in report["terminal_report"]["checks"] if c["id"] == "owner_token"
+            )
+            self.assertIn("unchecked", token_check["message"])
+            self.assertEqual(token_check["status"], "warning")
+
     def test_cli_json_and_text_exit_codes(self) -> None:
         now = datetime.now(timezone.utc)
         with tempfile.TemporaryDirectory() as tmp:

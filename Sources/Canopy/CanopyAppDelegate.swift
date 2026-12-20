@@ -99,6 +99,7 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         if let workspaceWindow { return workspaceWindow }
         let window = makeWindow("Canopy", content: WorkspaceView(
             liveSession: liveSession,
+            shortcut: shortcut,
             openAssistant: { [weak self] in self?.openCommandPanel() },
             openSettings: { [weak self] in self?.openSettings() }
         ))
@@ -162,7 +163,7 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     func settingsWindowForPresentation() -> NSWindow {
         if let settingsWindow { return settingsWindow }
-        let window = makeWindow("Canopy Settings", content: CanopySettingsView(liveSession: liveSession))
+        let window = makeWindow("Canopy Settings", content: CanopySettingsView(liveSession: liveSession, shortcut: shortcut))
         window.styleMask.remove(.resizable)
         settingsWindow = window
         return window
