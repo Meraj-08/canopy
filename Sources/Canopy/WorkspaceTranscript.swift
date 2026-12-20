@@ -38,13 +38,22 @@ struct WorkspaceTranscript: View {
         } else {
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 29) {
-                        ForEach(entries) { entry in
+                    LazyVStack(alignment: .leading, spacing: 15) {
+                        ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
+                            if index > 0, WorkspaceMessageGrouping.startsNewGroup(at: entry.createdAt, after: entries[index - 1].updatedAt) {
+                                Text(entry.createdAt, format: .dateTime.month(.abbreviated).day().hour().minute())
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 8)
+                            }
                             WorkspaceTurn(entry: entry, reuse: reuse, openDiagnostics: openDiagnostics,
                                           canReuse: !session.isRunning && !session.liveEnabled,
                                           liveActivity: entry.id == session.activeEntryID && session.isRunning ? activity : nil,
                                           liveStatus: entry.id == session.activeEntryID && session.isRunning ? session.statusLine : nil,
-                                          liveTarget: entry.id == session.activeEntryID && session.isRunning ? session.targetBundle : nil)
+                                          liveTarget: entry.id == session.activeEntryID && session.isRunning ? session.targetBundle : nil,
+                                          stop: session.isRunning || session.liveEnabled ? { session.emergencyStop(reason: "Stopped") } : nil,
+                                          review: session.pendingApproval != nil ? session.bringPendingReviewForward : nil)
                                 .id(entry.id)
                         }
                         Color.clear.frame(height: 1).id(end).background {
@@ -54,10 +63,10 @@ struct WorkspaceTranscript: View {
                             }
                         }
                     }
-                    .padding(.horizontal, 23)
-                    .padding(.top, 27)
-                    .padding(.bottom, 9)
-                    .frame(maxWidth: 680)
+                    .frame(maxWidth: WorkspaceColors.columnWidth)
+                    .padding(.horizontal, 22)
+                    .padding(.top, 13)
+                    .padding(.bottom, 10)
                     .frame(maxWidth: .infinity)
                 }
                 .coordinateSpace(name: "workspace-transcript")
@@ -68,15 +77,21 @@ struct WorkspaceTranscript: View {
                             .onChange(of: geometry.size.height) { _, height in position.viewportHeight = height }
                     }
                 }
-                .overlay(alignment: .bottomTrailing) {
+                .overlay(alignment: .bottom) {
                     if !position.atEnd {
                         Button {
-                            jump(proxy, to: entries.last(where: { $0.status == .running })?.id)
+                            jump(proxy, to: nil)
                         } label: {
-                            Label("Jump to latest", systemImage: "arrow.down.circle")
+                            Image(systemName: "arrow.down")
+                                .font(.system(size: 14, weight: .medium))
+                                .frame(width: 31, height: 31)
+                                .background(.regularMaterial, in: Circle())
+                                .overlay { Circle().strokeBorder(.primary.opacity(0.12)) }
+                                .contentShape(Circle())
                         }
-                        .buttonStyle(.bordered)
-                        .padding(.trailing, 19)
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Jump to latest")
+                        .help("Jump to latest")
                         .padding(.bottom, 8)
                     }
                 }
@@ -99,12 +114,9 @@ struct WorkspaceTranscript: View {
 
     private var emptyState: some View {
         VStack(spacing: 15) {
-            CanopyHUDCloud(activity: .idle)
-                .scaleEffect(1.25)
-                .frame(width: 88, height: 68)
             VStack(spacing: 7) {
                 Text("What would you like to do?")
-                    .font(.system(size: 31, weight: .semibold))
+                    .font(.system(size: 26, weight: .semibold))
                     .accessibilityAddTraits(.isHeader)
                 Text("Give Canopy a goal for the app you’re working in.")
                     .font(.system(size: 14))
@@ -114,12 +126,12 @@ struct WorkspaceTranscript: View {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 9) {
                     starter("Preview a scroll", goal: "Scroll down", icon: "arrow.down")
-                    starter("Open Calculator", goal: "Open Calculator", icon: "calculator")
+                    starter("Open Calculator", goal: "Open Calculator", icon: "plus.forwardslash.minus")
                     starter("Try Hindi", goal: "कैलकुलेटर खोलो", icon: "text.bubble")
                 }.fixedSize(horizontal: true, vertical: false)
                 VStack(spacing: 8) {
                     starter("Preview a scroll", goal: "Scroll down", icon: "arrow.down")
-                    starter("Open Calculator", goal: "Open Calculator", icon: "calculator")
+                    starter("Open Calculator", goal: "Open Calculator", icon: "plus.forwardslash.minus")
                     starter("Try Hindi", goal: "कैलकुलेटर खोलो", icon: "text.bubble")
                 }
             }
@@ -150,6 +162,12 @@ struct WorkspaceTranscript: View {
     }
 }
 
+@MainActor
+private final class WorkspaceMessagePresentation: ObservableObject {
+    @Published var hovering = false
+    @Published var details = false
+}
+
 private struct WorkspaceTurn: View {
     let entry: ConversationEntry
     let reuse: (UUID, Bool, Bool) -> Void
@@ -158,62 +176,120 @@ private struct WorkspaceTurn: View {
     let liveActivity: HUDActivity?
     let liveStatus: String?
     let liveTarget: String?
+    let stop: (() -> Void)?
+    let review: (() -> Void)?
+
+    @Environment(\.colorScheme) private var scheme
+    @StateObject private var presentation = WorkspaceMessagePresentation()
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Spacer(minLength: 24)
-                Text(verbatim: entry.goal)
-                    .font(.system(size: 14))
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 15)
-                    .padding(.vertical, 10)
-                    .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 17))
-                    .frame(maxWidth: 468, alignment: .trailing)
-                    .accessibilityLabel("You")
-                    .accessibilityValue(entry.goal)
-            }
-            HStack(alignment: .top, spacing: 10) {
-                CanopyHUDCloud(activity: liveActivity ?? (entry.reply == nil ? .idle : .reply))
-                    .scaleEffect(0.49)
-                    .frame(width: 37, height: 30)
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Canopy").font(.subheadline.weight(.semibold))
-                        .accessibilityAddTraits(.isHeader)
+        VStack(alignment: .leading, spacing: 7) {
+            bubble(entry.goal, fromUser: true)
+                .frame(maxWidth: 490, alignment: .trailing)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .accessibilityLabel("You")
+                .accessibilityValue(entry.goal)
+                .contextMenu { messageActions }
+
+            HStack(alignment: .center, spacing: 6) {
+                VStack(alignment: .leading, spacing: 4) {
                     if let reply = entry.reply, !reply.isEmpty {
-                        Text(verbatim: reply)
-                            .font(.system(size: 15))
-                            .lineSpacing(3)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    if let liveActivity, let liveStatus, !liveStatus.isEmpty, liveStatus != entry.reply {
-                        Label(liveStatus, systemImage: liveActivity.label.icon)
-                            .font(.callout)
-                            .foregroundStyle(liveActivity == .waiting ? Color.orange : Color.primary.opacity(0.8))
+                        bubble(reply, fromUser: false)
+                    } else if let liveStatus, !liveStatus.isEmpty {
+                        bubble(liveStatus, fromUser: false)
                             .accessibilityAddTraits(.updatesFrequently)
+                    } else {
+                        bubble(entry.messageOutcome ?? entry.workspaceStatus, fromUser: false)
                     }
-                    WorkspaceReceipt(entry: entry, liveTarget: liveTarget)
-                    if canReuse && entry.status != .running {
-                        Menu("Follow up…") {
-                            Button("Include previous goal") { reuse(entry.id, false, true) }
-                            if entry.reply?.isEmpty == false {
-                                Button("Include goal and written reply") { reuse(entry.id, true, true) }
-                            }
-                            Button("Edit previous goal") { reuse(entry.id, false, false) }
-                        }
-                        .menuStyle(.borderlessButton)
-                        .fixedSize()
-                        .controlSize(.small)
-                    }
-                    if [.failed, .refused, .blocked, .interrupted, .stopped, .uncertain].contains(entry.status) || entry.hasUncertainEffect {
-                        Button("Open diagnostics…", action: openDiagnostics)
-                            .buttonStyle(.link)
+                    if let liveStatus, let reply = entry.reply, !reply.isEmpty, liveStatus != reply {
+                        Label(liveStatus, systemImage: liveActivity?.label.icon ?? "circle.dotted")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .accessibilityAddTraits(.updatesFrequently)
+                            .padding(.leading, 10)
+                    } else if let reply = entry.reply, !reply.isEmpty, let outcome = entry.messageOutcome {
+                        Label(outcome, systemImage: entry.hasUncertainEffect ? "exclamationmark.triangle" : entry.workspaceIcon)
+                            .font(.caption)
+                            .foregroundStyle(entry.hasUncertainEffect ? Color.orange : Color.secondary)
+                            .padding(.leading, 10)
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: 580, alignment: .leading)
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("Canopy")
+                .accessibilityAction(named: Text("Task details")) { presentation.details = true }
+                .contextMenu { messageActions }
+
+                Menu {
+                    messageActions
+                } label: {
+                    Image(systemName: "ellipsis").frame(width: 24, height: 28)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .foregroundStyle(.secondary)
+                .opacity(presentation.hovering ? 1 : 0)
+                .accessibilityLabel("Message actions")
+                .help("Message actions")
+                Spacer(minLength: 0)
             }
         }
+        .onHover { presentation.hovering = $0 }
+        .sheet(isPresented: $presentation.details) {
+            WorkspaceMessageDetails(entry: entry, liveTarget: liveTarget, stop: stop, review: review)
+        }
+    }
+
+    private func bubble(_ text: String, fromUser: Bool) -> some View {
+        Text(verbatim: text)
+            .font(.system(size: 14))
+            .lineSpacing(3)
+            .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background(fromUser ? WorkspaceColors.user(scheme) : WorkspaceColors.assistant(scheme),
+                        in: RoundedRectangle(cornerRadius: 18))
+    }
+
+    @ViewBuilder private var messageActions: some View {
+        Button("Task details…") { presentation.details = true }
+        if canReuse && entry.status != .running {
+            Button("Edit previous goal") { reuse(entry.id, false, false) }
+            Button("Include goal in follow-up") { reuse(entry.id, false, true) }
+            if entry.reply?.isEmpty == false {
+                Button("Include goal and reply in follow-up") { reuse(entry.id, true, true) }
+            }
+        }
+        if entry.messageOutcome != nil || entry.hasUncertainEffect {
+            Button("Open diagnostics…", action: openDiagnostics)
+        }
+    }
+}
+
+private struct WorkspaceMessageDetails: View {
+    let entry: ConversationEntry
+    let liveTarget: String?
+    let stop: (() -> Void)?
+    let review: (() -> Void)?
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            HStack {
+                Text("Task details").font(.title3.bold())
+                Spacer()
+                if let review { Button("Show review", action: review) }
+                if let stop { Button("Stop", role: .destructive, action: stop) }
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            ScrollView {
+                WorkspaceReceipt(entry: entry, liveTarget: liveTarget)
+            }
+            .frame(maxHeight: 260)
+        }
+        .padding(20)
+        .frame(width: 480, height: 360)
     }
 }
 

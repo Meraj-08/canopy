@@ -48,7 +48,7 @@ struct WorkspaceView: View {
 
 @MainActor
 private final class WorkspacePresentation: ObservableObject {
-    @Published var sidebarVisible = true
+    @Published var sidebarVisible = false
     @Published var sheet: WorkspaceSheet?
     @Published var clearHistory = false
     @Published var privacyConfirmation = false
@@ -66,7 +66,7 @@ private enum WorkspaceNavigation {
 }
 
 private enum WorkspaceSheet: String, Identifiable {
-    case prompts, claude, history, receipts, browser, diagnostics, settings
+    case prompts, claude, history, receipts, browser, diagnostics, settings, model
     var id: Self { self }
 }
 
@@ -80,6 +80,8 @@ private struct ConversationWorkspace: View {
 
     @StateObject private var presentation = WorkspacePresentation()
     @FocusState private var composerFocused: Bool
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var capturing: Bool { voice.isActive }
 
@@ -103,11 +105,10 @@ private struct ConversationWorkspace: View {
                                  changePrivacy: { presentation.privacyConfirmation = true })
                     .id(store.isPrivate)
                     .frame(width: 228)
-                Divider()
+                Rectangle().fill(.primary.opacity(0.10)).frame(width: 1)
             }
             VStack(spacing: 0) {
                 header
-                Divider()
                 if let error = store.storageError {
                     Label(error, systemImage: "exclamationmark.circle")
                         .font(.callout)
@@ -125,9 +126,10 @@ private struct ConversationWorkspace: View {
                 composerArea
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(.background)
+            .background(WorkspaceColors.canvas(scheme))
         }
-        .tint(Color(red: 0.22, green: 0.43, blue: 0.88))
+        .background(WorkspaceColors.canvas(scheme))
+        .tint(WorkspaceColors.accent(scheme))
         .onOpenURL { draft.openURL($0) }
         .onAppear(perform: showRequestedHistory)
         .onChange(of: draft.history) { _, _ in showRequestedHistory() }
@@ -176,85 +178,107 @@ private struct ConversationWorkspace: View {
     }
 
     private var header: some View {
-        HStack(spacing: 12) {
-            Button {
-                presentation.sidebarVisible.toggle()
-            } label: {
-                Image(systemName: "sidebar.left").frame(width: 24, height: 25)
-            }
-            .accessibilityLabel(presentation.sidebarVisible ? "Hide sidebar" : "Show sidebar")
-            .help(presentation.sidebarVisible ? "Hide sidebar" : "Show sidebar")
-            if !presentation.sidebarVisible {
-                Button { navigate(.newChat) } label: { Image(systemName: "square.and.pencil") }
-                    .accessibilityLabel("New Chat")
-                    .keyboardShortcut("n", modifiers: .command)
-                    .disabled(locked)
-            }
-            VStack(alignment: .leading, spacing: 2) {
-                Text(verbatim: store.selectedConversation?.title ?? "New Chat")
-                    .font(.headline)
-                    .lineLimit(1)
-                if store.isPrivate {
-                    Label("Private chat", systemImage: "lock").font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            Spacer(minLength: 6)
-            if let activeChat, activeChat.id == store.selectedID {
-                Button {
-                    jumpToEntry(session.activeEntryID)
-                } label: {
-                    Label("Active task", systemImage: "arrow.turn.down.right")
-                }
-                .help("Jump to active task")
-            }
-            if let openAssistant {
-                Button(action: openAssistant) { Image(systemName: "rectangle.topthird.inset.filled") }
-                    .accessibilityLabel("Open live command panel")
-                    .help("Open live command panel")
-            }
+        ZStack {
             Menu {
-                Button("Browser lookup…", systemImage: "safari") { presentation.sheet = .browser }
-                Button("Saved prompts…", systemImage: "bookmark") { presentation.sheet = .prompts }
-                    .disabled(locked)
-                Button("Claude Code…", systemImage: "terminal") { presentation.sheet = .claude }
-                Divider()
-                Button("Task history", systemImage: "clock") { presentation.sheet = .history }
-                Button("Saved receipts…", systemImage: "doc.text") { presentation.sheet = .receipts }
-                Button("Diagnostics…", systemImage: "stethoscope") { presentation.sheet = .diagnostics }
-                Button("Settings…", systemImage: "gear") {
-                    if let openSettings { openSettings() } else { presentation.sheet = .settings }
-                }
-                Divider()
-                Button(store.isPrivate ? "Leave private mode…" : "Start private mode…", systemImage: "lock") {
-                    presentation.privacyConfirmation = true
-                }
-                .disabled(locked)
-                Button("Clear saved conversations…", role: .destructive) { presentation.clearHistory = true }
-                    .disabled(store.isPrivate || (store.conversations.isEmpty && store.storageError == nil) || locked)
+                Button("New Chat") { navigate(.newChat) }.disabled(locked)
+                Button("Task history") { presentation.sheet = .history }
+                Button(presentation.sidebarVisible ? "Hide conversations" : "Show conversations", action: toggleSidebar)
             } label: {
-                Image(systemName: "ellipsis.circle").font(.system(size: 19))
+                VStack(spacing: 2) {
+                    CanopyHUDCloud(activity: .idle)
+                        .scaleEffect(0.62)
+                        .frame(width: 46, height: 34)
+                    HStack(spacing: 5) {
+                        if store.isPrivate { Image(systemName: "lock") }
+                        Text(verbatim: store.selectedConversation?.title ?? "New Chat")
+                            .lineLimit(1)
+                        Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .font(.system(size: 13, weight: .semibold))
+                }
+                .frame(maxWidth: 220)
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
-            .fixedSize()
-            .accessibilityLabel("Workspace options")
-            .help("Workspace options")
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityLabel(store.selectedConversation?.title ?? "New Chat")
+            .accessibilityHint(store.isPrivate ? "Private conversation. Opens conversation actions." : "Opens conversation actions.")
+
+            HStack(spacing: 13) {
+                Button(action: toggleSidebar) {
+                    Image(systemName: "sidebar.left").frame(width: 29, height: 27)
+                }
+                .accessibilityLabel(presentation.sidebarVisible ? "Hide sidebar" : "Show sidebar")
+                .help(presentation.sidebarVisible ? "Hide sidebar" : "Show sidebar")
+                if !presentation.sidebarVisible {
+                    Button { navigate(.newChat) } label: { Image(systemName: "square.and.pencil").frame(width: 24, height: 27) }
+                        .accessibilityLabel("New Chat")
+                        .help("New Chat")
+                        .keyboardShortcut("n", modifiers: .command)
+                        .disabled(locked)
+                }
+                Spacer(minLength: 0)
+                if let activeChat, activeChat.id == store.selectedID {
+                    Button { jumpToEntry(session.activeEntryID) } label: {
+                        Image(systemName: "scope").frame(width: 24, height: 27)
+                    }
+                    .accessibilityLabel("Jump to active task")
+                    .help("Jump to active task")
+                }
+                if let openAssistant {
+                    Button(action: openAssistant) { Image(systemName: "rectangle.topthird.inset.filled").frame(width: 24, height: 27) }
+                        .accessibilityLabel("Open live command panel")
+                        .help("Open live command panel")
+                }
+                optionsMenu
+            }
+            .foregroundStyle(.secondary)
+            .buttonStyle(.plain)
         }
-        .buttonStyle(.plain)
-        .padding(.horizontal, 20)
-        .frame(height: 53)
+        .padding(.horizontal, 18)
+        .frame(height: 68)
+    }
+
+    private func toggleSidebar() {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+            presentation.sidebarVisible.toggle()
+        }
+    }
+
+    private var optionsMenu: some View {
+        Menu {
+            Button("Task history", systemImage: "clock") { presentation.sheet = .history }
+            Button("Saved receipts…", systemImage: "doc.text") { presentation.sheet = .receipts }
+            Button("Diagnostics…", systemImage: "stethoscope") { presentation.sheet = .diagnostics }
+            Button("Settings…", systemImage: "gear", action: showSettings)
+            Divider()
+            Button(store.isPrivate ? "Leave private mode…" : "Start private mode…", systemImage: "lock") {
+                presentation.privacyConfirmation = true
+            }
+            .disabled(locked)
+            Button("Clear saved conversations…", role: .destructive) { presentation.clearHistory = true }
+                .disabled(store.isPrivate || (store.conversations.isEmpty && store.storageError == nil) || locked)
+        } label: {
+            Image(systemName: "ellipsis").frame(width: 24, height: 27)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel("Workspace options")
+        .help("Workspace options")
     }
 
     private var composerArea: some View {
         WorkspaceComposer(session: session, store: store, draft: draft, voice: voice, presentation: presentation,
                           focused: $composerFocused, openSettings: showSettings, submitGoal: submitGoal)
             .id(session.contextRevision)
-            .frame(maxWidth: 680)
+            .frame(maxWidth: WorkspaceColors.columnWidth)
             .padding(.horizontal, 22)
             .padding(.top, 10)
             .padding(.bottom, 15)
             .frame(maxWidth: .infinity)
-            .background(.background)
+            .background(WorkspaceColors.canvas(scheme))
     }
 
     private func submitGoal() {
@@ -346,6 +370,11 @@ private struct ConversationWorkspace: View {
             BrowserTaskView()
         case .diagnostics:
             CanopyDiagnosticsView(liveSession: session)
+        case .model:
+            WorkspaceSheetFrame(title: "Planner model") {
+                PlannerModelPicker(session: session)
+                    .padding(20).frame(minWidth: 340, alignment: .leading)
+            }
         case .settings:
             WorkspaceSheetFrame(title: "Settings") { CanopySettingsView(liveSession: session) }
         }
@@ -382,6 +411,8 @@ private struct WorkspaceComposer: View {
     var submitGoal: () -> Void
 
     @AppStorage("canopy.driveConsent") private var driveConsent = false
+    @AppStorage("canopy.integrationMode") private var integrationMode = BrainIntegrationMode.canopyUsesPlanner.rawValue
+    @Environment(\.colorScheme) private var scheme
 
     private var capturing: Bool { voice.isActive }
     private var voiceAvailable: Bool { session.canRecord || capturing }
@@ -426,7 +457,7 @@ private struct WorkspaceComposer: View {
                 }.font(.caption)
             }
             if !session.isRunning && !session.statusLine.isEmpty && session.statusLine != "Ready"
-                && session.statusLine != store.selectedConversation?.entries.last?.reply {
+                && (session.activeEntryID == nil || store.selectedConversation?.entries.last?.status == .running) {
                 Text(verbatim: session.statusLine).font(.caption).foregroundStyle(.secondary)
                     .lineLimit(2).textSelection(.enabled)
             }
@@ -436,75 +467,122 @@ private struct WorkspaceComposer: View {
             if !draft.notice.isEmpty {
                 Text(verbatim: draft.notice).font(.caption).foregroundStyle(.secondary)
             }
-            TextField("Describe a goal", text: $draft.text, axis: .vertical)
-                .textFieldStyle(.plain)
-                .font(.system(size: 15))
-                .lineLimit(2...5)
-                .focused(focused)
-                .accessibilityLabel("Describe a goal")
-                .disabled(session.isRunning || capturing)
-            HStack(spacing: 8) {
-                Picker("Mode", selection: Binding(get: { session.activeMode }, set: session.selectMode)) {
-                    Text("Dry run").tag(BrainExecutionMode.dryRun)
-                    Text("Guide").tag(BrainExecutionMode.guide)
-                    Text("Background").tag(BrainExecutionMode.background)
-                    Text("Drive").tag(BrainExecutionMode.drive)
-                }
-                .labelsHidden()
-                .accessibilityLabel("Mode")
-                .fixedSize()
-                .disabled(session.isRunning || session.liveEnabled || capturing)
-                PlannerModelPicker(session: session)
-                    .lineLimit(1)
-                    .layoutPriority(-1)
-                Spacer(minLength: 2)
+            HStack(alignment: .bottom, spacing: 8) {
+                addMenu
+                TextField("Send a message", text: $draft.text, axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 14))
+                    .lineLimit(1...5)
+                    .padding(.vertical, 7)
+                    .focused(focused)
+                    .accessibilityLabel("Send a message")
+                    .disabled(session.isRunning || capturing)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Button {
                     presentation.voiceOpen.toggle()
                     if presentation.voiceOpen { focused.wrappedValue = false }
                 } label: {
-                    Image(systemName: presentation.voiceOpen ? "mic.circle.fill" : "mic")
-                        .frame(minWidth: 18)
+                    Image(systemName: presentation.voiceOpen ? "mic.fill" : "mic")
+                        .frame(width: 28, height: 31)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
                 .accessibilityLabel("Voice input")
                 .help("Voice input")
                 .disabled(!voiceAvailable || capturing)
-                if capturing || session.isRunning || session.liveEnabled {
-                    Button("Stop", role: .destructive) {
-                        if capturing { voice.stop() }
-                        if session.isRunning || session.liveEnabled { session.emergencyStop(reason: "Stopped") }
-                    }
-                    .keyboardShortcut(.cancelAction)
-                } else {
-                    if session.canRequestUndo {
-                        Button {
-                            session.requestUndo()
-                        } label: { Image(systemName: "arrow.uturn.backward") }
-                            .accessibilityLabel("Request undo")
-                            .help("Request undo for an eligible window change")
-                    }
-                    Button(preview ? "Preview goal" : "Run goal", action: submitGoal)
-                        .buttonStyle(SubmitGoalStyle())
-                        .keyboardShortcut(.return, modifiers: .command)
-                        .disabled(!session.canSubmitDraft || draft.pendingTranscript != nil || needsDriveConsent)
-                        .help("Submit with Command–Return")
+                primaryAction
+            }
+            .padding(5)
+            .padding(.leading, 4)
+            .background(WorkspaceColors.composer(scheme), in: RoundedRectangle(cornerRadius: 22))
+            .overlay {
+                RoundedRectangle(cornerRadius: 22).strokeBorder(.primary.opacity(0.09)).allowsHitTesting(false)
+            }
+            HStack(spacing: 7) {
+                modePicker
+                if session.activeMode != .dryRun && !session.isRunning {
+                    Text("For a desktop target, focus its window and open the command panel there.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
-            if !session.isRunning && session.activeMode != .dryRun {
-                Text("For a desktop target, focus its window and open the command panel from there.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
+            .padding(.leading, 9)
             if needsDriveConsent {
                 Button("Enable Drive in Settings…", action: openSettings).font(.caption)
             }
         }
-        .padding(13)
-        .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 15))
-        .overlay {
-            RoundedRectangle(cornerRadius: 15).strokeBorder(.primary.opacity(0.13)).allowsHitTesting(false)
-        }
         .onChange(of: voice.isActive) { _, active in
             if !active { session.workspaceRecording = false }
         }
+    }
+
+    private var addMenu: some View {
+        Menu {
+            Button("Browser lookup…", systemImage: "safari") { presentation.sheet = .browser }
+            Button("Saved prompts…", systemImage: "bookmark") { presentation.sheet = .prompts }
+                .disabled(session.isRunning || session.liveEnabled || capturing)
+            Button("Claude Code…", systemImage: "terminal") { presentation.sheet = .claude }
+            if integrationMode == BrainIntegrationMode.canopyUsesPlanner.rawValue {
+                Button("Planner model…", systemImage: "cpu") { presentation.sheet = .model }
+            }
+            if session.canRequestUndo {
+                Button("Request undo", systemImage: "arrow.uturn.backward", action: session.requestUndo)
+            }
+        } label: {
+            Image(systemName: "plus").font(.system(size: 16, weight: .medium))
+                .frame(width: 28, height: 31)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel("Add tools")
+        .help("Browser lookup, saved prompts, and more")
+    }
+
+    private var modePicker: some View {
+        Picker("Mode", selection: Binding(get: { session.activeMode }, set: session.selectMode)) {
+            Text("Dry run").tag(BrainExecutionMode.dryRun)
+            Text("Guide").tag(BrainExecutionMode.guide)
+            Text("Background").tag(BrainExecutionMode.background)
+            Text("Drive").tag(BrainExecutionMode.drive)
+        }
+        .labelsHidden()
+        .pickerStyle(.menu)
+        .buttonStyle(.borderless)
+        .controlSize(.small)
+        .fixedSize()
+        .accessibilityLabel("Mode")
+        .disabled(session.isRunning || session.liveEnabled || capturing)
+    }
+
+    @ViewBuilder private var primaryAction: some View {
+        if capturing || session.isRunning || session.liveEnabled {
+            Button(role: .destructive) {
+                if capturing { voice.stop() }
+                if session.isRunning || session.liveEnabled { session.emergencyStop(reason: "Stopped") }
+            } label: { actionCircle("stop.fill", enabled: true) }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Stop")
+            .help("Stop current activity")
+            .keyboardShortcut(.cancelAction)
+        } else {
+            let enabled = session.canSubmitDraft && draft.pendingTranscript == nil && !needsDriveConsent
+            let title = preview ? "Preview goal" : "Run goal"
+            Button(action: submitGoal) { actionCircle("arrow.up", enabled: enabled) }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.return, modifiers: .command)
+                .disabled(!enabled)
+                .accessibilityLabel(title)
+                .help(title + " (⌘↩)")
+        }
+    }
+
+    private func actionCircle(_ symbol: String, enabled: Bool) -> some View {
+        Image(systemName: symbol)
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(enabled ? Color.white : Color.secondary)
+            .frame(width: 31, height: 31)
+            .background(enabled ? WorkspaceColors.send : Color.primary.opacity(0.09), in: Circle())
+            .contentShape(Circle())
     }
 
     private func stageTranscript(_ text: String) {
@@ -521,5 +599,33 @@ private struct WorkspaceComposer: View {
         draft.reviewingVoice = true
         presentation.voiceOpen = false
         focused.wrappedValue = true
+    }
+}
+
+enum WorkspaceColors {
+    static let columnWidth: CGFloat = 660
+    static let send = Color(red: 0.02, green: 0.42, blue: 0.60)
+
+    static func canvas(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color(red: 15.0 / 255, green: 15.0 / 255, blue: 17.0 / 255)
+                        : Color(red: 0.98, green: 0.98, blue: 0.985)
+    }
+
+    static func assistant(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color(red: 33.0 / 255, green: 33.0 / 255, blue: 35.0 / 255)
+                        : Color(red: 0.92, green: 0.925, blue: 0.94)
+    }
+
+    static func user(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color(red: 0.06, green: 0.29, blue: 0.38)
+                        : Color(red: 0.82, green: 0.91, blue: 0.97)
+    }
+
+    static func composer(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color(red: 0.15, green: 0.15, blue: 0.16) : .white
+    }
+
+    static func accent(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color(red: 0.39, green: 0.75, blue: 0.94) : send
     }
 }

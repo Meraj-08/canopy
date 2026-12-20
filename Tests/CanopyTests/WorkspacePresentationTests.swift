@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import Canopy
 
@@ -15,7 +16,17 @@ struct WorkspacePresentationTests {
         #expect(entries.map(\.workspaceStatus) == ["Preview complete", "Uncertain"])
         #expect(entries.map(\.workspaceMode) == ["Dry run", "Drive"])
         #expect(entries.map(\.hasUncertainEffect) == [false, true])
+        #expect(entries.map(\.messageOutcome) == ["Preview complete", "Possible changes · inspect the target"])
         #expect(entries.last?.steps.first?.verification.workspaceLabel == "Uncertain")
+    }
+
+    @Test func separatesMessagesOnlyAfterMeaningfulGaps() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let beforeMidnight = Date(timeIntervalSince1970: 86_400 - 60)
+        #expect(!WorkspaceMessageGrouping.startsNewGroup(at: beforeMidnight, after: beforeMidnight.addingTimeInterval(-7), calendar: calendar))
+        #expect(WorkspaceMessageGrouping.startsNewGroup(at: beforeMidnight, after: beforeMidnight.addingTimeInterval(-1_800), calendar: calendar))
+        #expect(WorkspaceMessageGrouping.startsNewGroup(at: beforeMidnight.addingTimeInterval(90), after: beforeMidnight, calendar: calendar))
     }
 
     @Test func restoresPriorContextOnlyWhenExplicitlyStagedForReview() throws {

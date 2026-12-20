@@ -3,6 +3,16 @@ import AppKit
 extension ConversationEntry {
     var hasUncertainEffect: Bool { status == .uncertain || steps.contains { $0.verification == .uncertain } }
 
+    var messageOutcome: String? {
+        if hasUncertainEffect { return "Possible changes · inspect the target" }
+        switch status {
+        case .preview, .refused, .blocked, .failed, .stopped, .interrupted:
+            return workspaceStatus
+        case .running, .completed, .uncertain:
+            return nil
+        }
+    }
+
     var workspaceStatus: String {
         switch status {
         case .running: "In progress"
@@ -70,5 +80,11 @@ extension ConversationStep {
         guard summary.hasPrefix(prefix), summary.count > prefix.count else { return summary }
         let detail = summary.dropFirst(prefix.count)
         return detail.prefix(1).uppercased() + detail.dropFirst()
+    }
+}
+
+enum WorkspaceMessageGrouping {
+    static func startsNewGroup(at date: Date, after previous: Date, calendar: Calendar = .current) -> Bool {
+        date > previous && (!calendar.isDate(date, inSameDayAs: previous) || date.timeIntervalSince(previous) >= 30 * 60)
     }
 }
