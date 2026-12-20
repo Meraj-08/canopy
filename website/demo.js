@@ -137,6 +137,12 @@
     });
 
     show("ask", false);
+    window.canopyDemo = Object.freeze({
+      play() {
+        show("review");
+        panel.scrollIntoView({ block: "nearest", behavior: "instant" });
+      },
+    });
   }
 
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", mount, { once: true });
