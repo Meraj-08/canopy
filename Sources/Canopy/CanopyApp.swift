@@ -66,7 +66,11 @@ private struct MenuBarHost: View {
                 spentUSD: liveSession.spentUSD,
                 maxUSD: liveSession.maxUSD,
                 redactionCount: liveSession.redactionCount,
-                onRun: { liveSession.submitDraft() },
+                onRun: {
+                    guard liveSession.canSubmitDraft,
+                          draft.readyToSubmit(isPrivate: liveSession.conversations.isPrivate) else { return }
+                    liveSession.submitDraft()
+                },
                 onUndo: { liveSession.requestUndo() },
                 onStop: { liveSession.emergencyStop() },
                 onOpenMain: openWorkspace,
@@ -77,7 +81,12 @@ private struct MenuBarHost: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 14)
                 .padding(.bottom, 6)
-            if !liveSession.statusLine.isEmpty {
+            if !draft.notice.isEmpty {
+                Text(verbatim: draft.notice)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 14)
+            } else if !liveSession.statusLine.isEmpty {
                 Text(liveSession.statusLine)
                     .font(.caption2)
                     .foregroundStyle(.secondary)

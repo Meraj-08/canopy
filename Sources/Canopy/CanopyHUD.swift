@@ -508,7 +508,7 @@ struct CanopyHUD: View {
     }
 
     private func submit() {
-        guard canSubmit else { return }
+        guard canSubmit, draft.readyToSubmit(isPrivate: liveSession.conversations.isPrivate) else { return }
         expanded = false
         fieldFocused = false
         // Once explicitly submitted, show the command result even if admission fails.
