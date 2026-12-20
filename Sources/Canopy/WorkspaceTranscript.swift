@@ -26,6 +26,16 @@ struct WorkspaceTranscript: View {
     private var entries: [ConversationEntry] { conversation?.entries ?? [] }
     private var end: String { "canopy-workspace-end" }
 
+    private var stopAction: (() -> Void)? {
+        guard session.isRunning || session.liveEnabled else { return nil }
+        return { session.emergencyStop(reason: "Stopped") }
+    }
+
+    private var reviewAction: (() -> Void)? {
+        guard session.pendingApproval != nil else { return nil }
+        return { session.bringPendingReviewForward() }
+    }
+
     var body: some View {
         if entries.isEmpty {
             ScrollView {
@@ -52,8 +62,7 @@ struct WorkspaceTranscript: View {
                                           liveActivity: entry.id == session.activeEntryID && session.isRunning ? activity : nil,
                                           liveStatus: entry.id == session.activeEntryID && session.isRunning ? session.statusLine : nil,
                                           liveTarget: entry.id == session.activeEntryID && session.isRunning ? session.targetBundle : nil,
-                                          stop: session.isRunning || session.liveEnabled ? { session.emergencyStop(reason: "Stopped") } : nil,
-                                          review: session.pendingApproval != nil ? session.bringPendingReviewForward : nil)
+                                          stop: stopAction, review: entry.id == session.activeEntryID ? reviewAction : nil)
                                 .id(entry.id)
                         }
                         Color.clear.frame(height: 1).id(end).background {

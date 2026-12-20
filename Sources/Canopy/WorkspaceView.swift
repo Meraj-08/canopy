@@ -184,10 +184,10 @@ private struct ConversationWorkspace: View {
                 Button("Task history") { presentation.sheet = .history }
                 Button(presentation.sidebarVisible ? "Hide conversations" : "Show conversations", action: toggleSidebar)
             } label: {
-                VStack(spacing: 2) {
+                VStack(spacing: 3) {
                     CanopyHUDCloud(activity: .idle)
-                        .scaleEffect(0.62)
-                        .frame(width: 46, height: 34)
+                        .scaleEffect(0.5)
+                        .frame(width: 34, height: 26)
                     HStack(spacing: 5) {
                         if store.isPrivate { Image(systemName: "lock") }
                         Text(verbatim: store.selectedConversation?.title ?? "New Chat")
@@ -196,10 +196,18 @@ private struct ConversationWorkspace: View {
                             .foregroundStyle(.secondary)
                     }
                     .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(.primary.opacity(0.045), in: Capsule())
+                    .overlay { Capsule().strokeBorder(.primary.opacity(0.07)) }
                 }
-                .frame(maxWidth: 220)
+                .frame(maxWidth: 210)
+                .contentShape(Rectangle())
             }
-            .menuStyle(.borderlessButton)
+            // Native borderless menus flatten the label to a title and one symbol.
+            .menuStyle(.button)
+            .buttonStyle(.plain)
             .menuIndicator(.hidden)
             .fixedSize(horizontal: false, vertical: true)
             .accessibilityLabel(store.selectedConversation?.title ?? "New Chat")
@@ -446,15 +454,8 @@ private struct WorkspaceComposer: View {
                 Divider()
             }
             if session.isRunning && session.activeEntryID == nil {
-                Label("Canopy is working", systemImage: "circle.dotted")
+                Label(session.pendingApproval ?? "Canopy is working", systemImage: "circle.dotted")
                     .font(.caption).foregroundStyle(.secondary)
-            }
-            if let approval = session.pendingApproval {
-                HStack {
-                    Label(approval, systemImage: "checkmark.shield").foregroundStyle(.orange)
-                    Spacer()
-                    Button("Show review", action: session.bringPendingReviewForward)
-                }.font(.caption)
             }
             if !session.isRunning && !session.statusLine.isEmpty && session.statusLine != "Ready"
                 && (session.activeEntryID == nil || store.selectedConversation?.entries.last?.status == .running) {
@@ -478,18 +479,26 @@ private struct WorkspaceComposer: View {
                     .accessibilityLabel("Send a message")
                     .disabled(session.isRunning || capturing)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                Button {
-                    presentation.voiceOpen.toggle()
-                    if presentation.voiceOpen { focused.wrappedValue = false }
-                } label: {
-                    Image(systemName: presentation.voiceOpen ? "mic.fill" : "mic")
-                        .frame(width: 28, height: 31)
-                        .contentShape(Rectangle())
+                modePicker
+                if session.pendingApproval != nil {
+                    Button("Review", action: session.bringPendingReviewForward)
+                        .buttonStyle(SubmitGoalStyle())
+                        .frame(height: 31)
+                        .help("Open the native approval window")
+                } else {
+                    Button {
+                        presentation.voiceOpen.toggle()
+                        if presentation.voiceOpen { focused.wrappedValue = false }
+                    } label: {
+                        Image(systemName: presentation.voiceOpen ? "mic.fill" : "mic")
+                            .frame(width: 28, height: 31)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Voice input")
+                    .help("Voice input")
+                    .disabled(!voiceAvailable || capturing)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Voice input")
-                .help("Voice input")
-                .disabled(!voiceAvailable || capturing)
                 primaryAction
             }
             .padding(5)
@@ -498,14 +507,6 @@ private struct WorkspaceComposer: View {
             .overlay {
                 RoundedRectangle(cornerRadius: 22).strokeBorder(.primary.opacity(0.09)).allowsHitTesting(false)
             }
-            HStack(spacing: 7) {
-                modePicker
-                if session.activeMode != .dryRun && !session.isRunning {
-                    Text("For a desktop target, focus its window and open the command panel there.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            .padding(.leading, 9)
             if needsDriveConsent {
                 Button("Enable Drive in Settings…", action: openSettings).font(.caption)
             }
@@ -530,27 +531,43 @@ private struct WorkspaceComposer: View {
         } label: {
             Image(systemName: "plus").font(.system(size: 16, weight: .medium))
                 .frame(width: 28, height: 31)
+                .contentShape(Rectangle())
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
         .menuIndicator(.hidden)
-        .fixedSize()
         .accessibilityLabel("Add tools")
         .help("Browser lookup, saved prompts, and more")
     }
 
     private var modePicker: some View {
-        Picker("Mode", selection: Binding(get: { session.activeMode }, set: session.selectMode)) {
-            Text("Dry run").tag(BrainExecutionMode.dryRun)
-            Text("Guide").tag(BrainExecutionMode.guide)
-            Text("Background").tag(BrainExecutionMode.background)
-            Text("Drive").tag(BrainExecutionMode.drive)
+        Menu {
+            Picker("Mode", selection: Binding(get: { session.activeMode }, set: session.selectMode)) {
+                Text("Preview · Dry run").tag(BrainExecutionMode.dryRun)
+                Text("Guide · No edits").tag(BrainExecutionMode.guide)
+                Text("Background · Act in target").tag(BrainExecutionMode.background)
+                Text("Drive · Allow focus changes").tag(BrainExecutionMode.drive)
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(session.activeMode == .dryRun ? "Preview" : session.activeMode.rawValue.capitalized)
+                Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
+            }
+            .font(.callout.weight(.medium))
+            .foregroundStyle(.primary.opacity(0.76))
+            .padding(.horizontal, 8)
+            .frame(height: 23)
+            .background(.primary.opacity(0.055), in: Capsule())
+            .frame(height: 31)
+            .contentShape(Rectangle())
         }
-        .labelsHidden()
-        .pickerStyle(.menu)
-        .buttonStyle(.borderless)
-        .controlSize(.small)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
         .fixedSize()
         .accessibilityLabel("Mode")
+        .accessibilityValue(session.activeMode == .dryRun ? "Preview, dry run" : session.activeMode.rawValue.capitalized)
+        .help(preview ? "No desktop edits" : "Focus the intended window and open the command panel there.")
         .disabled(session.isRunning || session.liveEnabled || capturing)
     }
 
