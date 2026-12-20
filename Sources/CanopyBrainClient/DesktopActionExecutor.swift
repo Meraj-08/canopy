@@ -242,6 +242,13 @@ public final class DesktopActionExecutor {
         return DesktopTarget(pid: app.processIdentifier, bundle: bundle, window: window)
     }
 
+    /// Passive identity only. Opening Diagnostics must not query AX or renew an invalidated observation.
+    package func diagnosticObservation(background: Bool) -> DesktopTarget? {
+        guard !invalidated, !visualHold, !scopeRevoked, window != nil,
+              let app, background || app.isActive else { return nil }
+        return observedTarget
+    }
+
     public func targetAfter(_ action: DesktopAction, result: DesktopResult) -> DesktopTarget? {
         guard action.kind == "open", result.verified else { return observedTarget }
         guard let name = action.args.target, let next = DesktopTarget.foreground(),

@@ -1,3 +1,4 @@
+import ApplicationServices
 import CanopyBrainClient
 import Foundation
 import Testing
@@ -114,7 +115,7 @@ struct CanopyDiagnosticsTests {
     @Test func unresolvedEffectsTakePriorityAndWarnAgainstAutomaticRetry() {
         var input = CanopyDiagnosticInput()
         input.unresolvedEffectCount = 2
-        input.targetApp = "com.example.TextEdit"
+        input.target = .bound("com.example.TextEdit")
         input.statusText = "Stopped. A desktop change may have occurred. Check the target."
 
         let snapshot = CanopyDiagnosticsModel.snapshot(input: input)
@@ -147,7 +148,7 @@ struct CanopyDiagnosticsTests {
         var externalInput = CanopyDiagnosticInput()
         externalInput.integrationMode = .externalAgentUsesCanopy
         externalInput.plannerRecipient = .external
-        externalInput.targetApp = "com.example.ShouldNotBeClaimed"
+        externalInput.target = .bound("com.example.ShouldNotBeClaimed")
         let external = CanopyDiagnosticsModel.snapshot(input: externalInput)
         #expect(external.targetApp == nil)
         #expect(external.targetTitle.contains("external-agent"))
@@ -180,7 +181,7 @@ struct CanopyDiagnosticsTests {
         let goal = "Delete the production folder named Meraj Private"
         let privatePath = "/Users/meraj/Library/Private/goal.txt"
         var input = CanopyDiagnosticInput()
-        input.targetApp = "com.example.SecretEditor"
+        input.target = .bound("com.example.SecretEditor")
         input.plannerRecipient = .unknown
         input.speechRecipient = .unknown
         input.statusText = "Brain error: \(goal) at \(privatePath) with \(secret)"
@@ -208,7 +209,7 @@ struct CanopyDiagnosticsTests {
 
     @Test func unsafeAppTargetTextIsTreatedAsUnknownAndExcluded() {
         var input = CanopyDiagnosticInput()
-        input.targetApp = "/Users/meraj/Private Goal — delete production"
+        input.target = .bound("/Users/meraj/Private Goal — delete production")
 
         let snapshot = CanopyDiagnosticsModel.snapshot(input: input)
 
@@ -216,6 +217,81 @@ struct CanopyDiagnosticsTests {
         #expect(snapshot.supportReport.contains("app_target=unknown"))
         #expect(!snapshot.supportReport.contains("meraj"))
         #expect(!snapshot.supportReport.contains("production"))
+    }
+
+    @Test func submissionIsUnconfirmedAndOldTargetsDisappearOnStopOrRefusal() throws {
+        let domain = "CanopyDiagnosticsTests." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: domain)!
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let app = try #require(DesktopTarget(pid: 999999, bundle: "com.example.Draft", window: nil))
+        var samples = 0
+        let session = LiveSessionController(defaults: defaults, foreground: { samples += 1; return app })
+        session.setHUDVisible(true)
+        func read() -> CanopyDiagnosticSnapshot {
+            CanopyDiagnosticsModel.snapshot(liveSession: session, defaults: defaults, permissions: permissions())
+        }
+        // Synchronous on the main actor. Stop retires the queued task before any connection.
+        #expect(session.sendCommand("Sensitive draft", mode: .dryRun))
+        let pending = read()
+        #expect(pending.target == .submitted(app.bundle))
+        #expect(pending.targetTitle.contains("unconfirmed"))
+        #expect(pending.targetApp == nil)
+        #expect(pending.supportReport.contains("app_target=unknown"))
+        #expect(!pending.supportReport.contains(app.bundle))
+        #expect(!pending.supportReport.contains("Sensitive draft"))
+        #expect(samples == 1)
+        session.emergencyStop(reason: "Stopped")
+        #expect(session.targetBundle == app.bundle)
+        #expect(read().target == .unknown)
+        #expect(!session.sendCommand("No consent", mode: .drive))
+        #expect(read().target == .unknown)
+        session.conversations.setPrivate(true)
+        #expect(read().target == .unknown)
+        #expect(session.targetBundle == nil)
+    }
+
+    @Test func currentBindingBeforeFirstActionAndAfterSwitchRequiresExactWindow() throws {
+        // Opaque identity handles only. No AX reads, real apps or actions.
+        let a = AXUIElementCreateApplication(999998)
+        let b = AXUIElementCreateApplication(999999)
+        let first = try #require(DesktopTarget(pid: 999998, bundle: "com.example.Editor", window: a))
+        let second = try #require(DesktopTarget(pid: 999999, bundle: "com.example.Notes", window: b))
+        var input = CanopyDiagnosticInput()
+        input.isRunning = true
+        input.connectionState = .connected
+        func read(_ bound: DesktopTarget?, _ observed: DesktopTarget?) -> CanopyDiagnosticSnapshot {
+            input.target = .current(bound: bound, observed: observed)
+            return CanopyDiagnosticsModel.snapshot(input: input)
+        }
+        let before = read(first, first)
+        #expect(before.targetApp == first.bundle)
+        #expect(before.targetTitle == "Bound · " + first.bundle)
+        #expect(read(first, second).target == .unknown)
+        #expect(read(first, DesktopTarget(pid: first.pid, bundle: first.bundle, window: b)).target == .unknown)
+        #expect(read(first, DesktopTarget(pid: second.pid, bundle: first.bundle, window: a)).target == .unknown)
+        let after = read(second, second)
+        #expect(after.targetApp == second.bundle)
+        #expect(!after.targetTitle.contains(first.bundle))
+        #expect(before.supportReport == after.supportReport)
+        #expect(after.supportReport.contains("app_target=known"))
+        #expect(!after.supportReport.contains(second.bundle))
+        #expect(read(second, nil).target == .unknown)
+        #expect(read(nil, second).target == .unknown)
+        let noWindow = DesktopTarget(pid: first.pid, bundle: first.bundle, window: nil)
+        #expect(read(noWindow, noWindow).target == .unknown)
+    }
+
+    @Test func submittedTargetsAreSanitizedAndSuppressedForExternalSessions() {
+        var input = CanopyDiagnosticInput()
+        input.target = .submitted("/Users/private/draft.txt")
+        #expect(CanopyDiagnosticsModel.snapshot(input: input).target == .unknown)
+        input.target = .submitted("com.example.Private")
+        input.integrationMode = .externalAgentUsesCanopy
+        let snapshot = CanopyDiagnosticsModel.snapshot(input: input)
+        #expect(snapshot.target == .external)
+        #expect(!snapshot.targetTitle.contains("Private"))
+        #expect(snapshot.supportReport.contains("app_target=external"))
+        #expect(!snapshot.supportReport.contains("Private"))
     }
 
     @Test func liveSessionRouteMappingNamesRecipientsWithoutLeakingModelOrKeyMaterial() {

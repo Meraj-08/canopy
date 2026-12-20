@@ -187,8 +187,20 @@ final class LiveSessionController: ObservableObject {
     private var executor: DesktopActionExecutor?
     private var authority: LiveExecutionAuthority?
     private var takeoverDetector: HumanTakeoverDetector?
-    private var boundTarget: DesktopTarget?
+    @Published private var boundTarget: DesktopTarget?
     private var observedBundle: String? { boundTarget?.bundle }
+
+    /// A connection can retain the previous window for Undo. Only the brain's
+    /// accepted task owns a current binding. A submitted app is intent only.
+    var diagnosticTarget: CanopyDiagnosticTarget {
+        guard isRunning else { return .unknown }
+        if external || (grant != nil && currentTurn == nil) { return .external }
+        guard currentTurn != nil, !nativeActionPending else { return .unknown }
+        guard taskStarted else { return targetBundle.map(CanopyDiagnosticTarget.submitted) ?? .unknown }
+        guard connectionState == .connected, authority?.isActive == true else { return .unknown }
+        return .current(bound: boundTarget, observed: executor?.diagnosticObservation(background: activeMode == .background))
+    }
+
     private var targetIsCurrent: Bool {
         guard let boundTarget else { return activeMode == .dryRun }
         return executor?.observedTarget == boundTarget &&
@@ -197,7 +209,7 @@ final class LiveSessionController: ObservableObject {
     private var connectedMode: BrainExecutionMode?
     private var connectionAttempt: Task<Void, Error>?
     private var generation = 0
-    private var taskStarted = false
+    @Published private var taskStarted = false
     private var mediaGeneration = 0
     private var screenGeneration = 0
     private var observationGeneration = 0

@@ -135,6 +135,15 @@ enum CanopyDiagnosticIssue: String, Equatable, Hashable, Sendable {
     }
 }
 
+enum CanopyDiagnosticTarget: Equatable, Sendable {
+    case unknown, external, submitted(String), bound(String)
+
+    static func current(bound: DesktopTarget?, observed: DesktopTarget?) -> Self {
+        guard let bound, bound.window != nil, bound == observed else { return .unknown }
+        return .bound(bound.bundle)
+    }
+}
+
 struct CanopyDiagnosticSnapshot: Equatable, Sendable {
     let integrationMode: BrainIntegrationMode
     let activeMode: BrainExecutionMode
@@ -146,17 +155,23 @@ struct CanopyDiagnosticSnapshot: Equatable, Sendable {
     let speechRecipient: CanopyDiagnosticRecipient
     let microphoneCapture: CanopyDiagnosticCapture
     let windowCapture: CanopyDiagnosticCapture
-    let targetApp: String?
+    let target: CanopyDiagnosticTarget
+    var targetApp: String? {
+        if case .bound(let bundle) = target { return bundle }
+        return nil
+    }
     let localOnly: Bool
     let driveConsent: Bool
     let unresolvedEffectCount: Int
     let issues: [CanopyDiagnosticIssue]
 
     var targetTitle: String {
-        if integrationMode == .externalAgentUsesCanopy {
-            return "Not exposed for an external-agent session"
+        switch target {
+        case .external: "Not exposed for an external-agent session"
+        case .submitted(let bundle): "Submitted · \(bundle) (unconfirmed)"
+        case .bound(let bundle): "Bound · \(bundle)"
+        case .unknown: "Unknown · no confirmed app target"
         }
-        return targetApp ?? "Unknown · no privacy-safe bound app identity is available"
     }
 
     var microphoneCaptureTitle: String {
@@ -243,7 +258,7 @@ struct CanopyDiagnosticInput {
     var microphoneEnabled = false
     var microphoneStreaming = false
     var windowSharingEnabled = false
-    var targetApp: String?
+    var target: CanopyDiagnosticTarget = .unknown
     var localOnly = false
     var driveConsent = false
     var unresolvedEffectCount = 0
@@ -259,7 +274,9 @@ enum CanopyDiagnosticsModel {
         permissions: PermissionSnapshot
     ) -> CanopyDiagnosticSnapshot {
         let integrationRaw = defaults.string(forKey: "canopy.integrationMode")
-        let integration = integrationRaw.flatMap(BrainIntegrationMode.init(rawValue:)) ?? .canopyUsesPlanner
+        let target = liveSession.diagnosticTarget
+        let integration = target == .external ? BrainIntegrationMode.externalAgentUsesCanopy :
+            (integrationRaw.flatMap(BrainIntegrationMode.init(rawValue:)) ?? .canopyUsesPlanner)
         let planner: CanopyDiagnosticRecipient
         if integration == .externalAgentUsesCanopy {
             planner = .external
@@ -273,18 +290,6 @@ enum CanopyDiagnosticsModel {
         }
         let fallback = liveSession.plannerFallback.map {
             recipient(routeID: $0.routeID, role: .planning)
-        }
-        let recordedTarget = liveSession.unresolvedActions.last?.target.nonEmpty
-            ?? liveSession.verifiedActions.last?.target.nonEmpty
-        let handoffTarget: String?
-        if integration == .canopyUsesPlanner, !liveSession.lastGoalText.isEmpty {
-            handoffTarget = liveSession.buildHandoffPackage(
-                draftGoal: liveSession.lastGoalText,
-                mcpAttached: false,
-                mcpStatus: nil
-            )?.targetApp
-        } else {
-            handoffTarget = nil
         }
         let plannerStatus = liveSession.plannerModelStatus.flatMap { status in
             ["Active:", "Selected:", "Last used:", "Switch pending:"].contains {
@@ -303,7 +308,7 @@ enum CanopyDiagnosticsModel {
             microphoneEnabled: liveSession.micEnabled,
             microphoneStreaming: liveSession.isLiveStreaming,
             windowSharingEnabled: liveSession.screenCaptureEnabled,
-            targetApp: recordedTarget ?? handoffTarget,
+            target: target,
             localOnly: defaults.bool(forKey: "canopy.localOnly"),
             driveConsent: defaults.bool(forKey: "canopy.driveConsent"),
             unresolvedEffectCount: liveSession.unresolvedActions.count,
@@ -315,8 +320,16 @@ enum CanopyDiagnosticsModel {
 
     static func snapshot(input: CanopyDiagnosticInput) -> CanopyDiagnosticSnapshot {
         let status = (input.statusText + "\n" + input.plannerStatusText).lowercased()
-        let target = input.integrationMode == .canopyUsesPlanner
-            ? safeBundleIdentifier(input.targetApp) : nil
+        let target: CanopyDiagnosticTarget
+        if input.integrationMode == .externalAgentUsesCanopy {
+            target = .external
+        } else {
+            switch input.target {
+            case .bound(let id): target = safeBundleIdentifier(id).map(CanopyDiagnosticTarget.bound) ?? .unknown
+            case .submitted(let id): target = safeBundleIdentifier(id).map(CanopyDiagnosticTarget.submitted) ?? .unknown
+            case .unknown, .external: target = .unknown
+            }
+        }
         let captureHeld = input.windowSharingEnabled && containsAny(status, [
             "ambiguous", "secure control", "capture held", "observation held",
             "target changed", "target unavailable", "window missing"
@@ -412,7 +425,7 @@ enum CanopyDiagnosticsModel {
             speechRecipient: input.speechRecipient,
             microphoneCapture: microphoneCapture,
             windowCapture: windowCapture,
-            targetApp: target,
+            target: target,
             localOnly: input.localOnly,
             driveConsent: input.driveConsent,
             unresolvedEffectCount: max(0, input.unresolvedEffectCount),
@@ -463,8 +476,4 @@ enum CanopyDiagnosticsModel {
     private static func containsAny(_ text: String, _ needles: [String]) -> Bool {
         needles.contains { text.contains($0) }
     }
-}
-
-private extension String {
-    var nonEmpty: String? { isEmpty ? nil : self }
 }
