@@ -73,6 +73,8 @@ struct OpenGoalReviewTests {
     @Test func preservesPunctuatedInstantAndMultiStepGoals() {
         for text in ["Open Notes!", "open Chrome?", "Open नोट्स।",
                      "Open TextEdit. Then type Hello World",
+                     "Open a new blank TextEdit document.",
+                     "Open a new document in TextEdit, then write “Hello!”",
                      #"Open TextEdit and type "create a new document""#,
                      "Open TextEdit, create a new blank document, and type Canopy test.",
                      "Open Safari, then open Notes. End with Notes active."] {
@@ -86,11 +88,15 @@ struct OpenGoalReviewTests {
 
     @Test func quotedDictationIsDataButOtherDestinationsAreStillChecked() {
         for text in [#"Open TextEdit and type "Hello!""#,
+                     "Open TextEdit, then insert ‘Hello, world!’",
+                     "Open TextEdit फिर लिखो “नमस्ते, दुनिया!”",
+                     "Open TextEdit phir likho 'नमस्ते!'",
                      #"Open TextEdit then type "first - second!" and append “नमस्ते.”"#,
                      "Open TextEdit, then type ‘then open example.com’"] {
             #expect(OpenGoalReview.check(text, isPrivate: false) == .unchanged)
         }
         for text in [#"Open TextEdit and type "Hello!" then open example.com"#,
+                     "Open a new document at https://example.com",
                      #"Open Safari and open "mailto:user@example.com""#,
                      #"Open TextEdit --args and type "Hello!""#] {
             #expect(OpenGoalReview.check(text, isPrivate: false) == .refused)

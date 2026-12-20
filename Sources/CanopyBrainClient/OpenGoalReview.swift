@@ -48,10 +48,15 @@ public enum OpenGoalReview: Sendable, Equatable {
             // Mask dictated literals before checking clause boundaries. Only
             // the validation copy changes, never the submitted goal or lookup.
             let masked = key.replacingOccurrences(
-                of: #" (type|append|लिखो|likho) +("[^"]*"|“[^”]*”|‘[^’]*’|'[^']*')"#,
+                of: #" (type|insert|enter|write|append|replace|fill|edit|लिखो|likho) +("[^"]*"|“[^”]*”|‘[^’]*’|'[^']*')"#,
                 with: " $1 literal", options: .regularExpression)
             let clauses = masked.replacingOccurrences(of: #"[.,!?।] +"#, with: " ", options: .regularExpression)
-            if applications.keys.contains(where: { clauses.hasPrefix($0 + " ") })
+            // "Open a new blank document" is a document goal in goal_check,
+            // even when no application is named in its first clause.
+            let document = clauses.range(
+                of: #"^(me )?(an? )?((new|blank|empty|untitled|fresh) )+(textedit |text )?(document|doc|file|draft)\b"#,
+                options: .regularExpression) != nil
+            if document || applications.keys.contains(where: { clauses.hasPrefix($0 + " ") })
                 || instantAliases.contains(where: { clauses.hasPrefix($0 + " ") }) {
                 return safeName(clauses) ? .unchanged : .refused
             }
