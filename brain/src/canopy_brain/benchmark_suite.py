@@ -77,17 +77,18 @@ def run_microbenchmark(
     p50 = _percentile(samples_ms, 50.0)
     p95 = _percentile(samples_ms, 95.0)
     p99 = _percentile(samples_ms, 99.0)
-    ops = (iterations / (total_ms / 1000.0)) if total_ms > 0 else 0.0
+    completed_iterations = len(samples_ms)
+    ops = (completed_iterations / (total_ms / 1000.0)) if total_ms > 0 else 0.0
     return BenchmarkMetric(
         name=name,
-        iterations=iterations,
+        iterations=completed_iterations,
         total_ms=round(total_ms, 3),
         p50_ms=round(p50, 4),
         p95_ms=round(p95, 4),
         p99_ms=round(p99, 4),
         ops_per_sec=round(ops, 1),
         budget_p95_ms=budget_p95_ms,
-        passed=p95 <= budget_p95_ms,
+        passed=completed_iterations > 0 and p95 <= budget_p95_ms,
     )
 
 
