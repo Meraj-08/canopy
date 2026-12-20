@@ -55,7 +55,12 @@ struct SetupAgentSharingTests {
         setup.noRemoteSharing = false
         let destinations = SetupSharingDestinations(model: setup)
         #expect(destinations.chain == ["openrouter:openai/gpt-4.1-mini", "gemini:gemini-2.5-flash"])
-        #expect(destinations.remoteRecipients == ["OpenRouter and its upstream model hosts", "Google (Gemini)"])
+        #expect(destinations.remoteRecipients == [
+            "OpenRouter", "OpenAI (selected model)", "OpenRouter’s upstream hosting providers", "Google (Gemini)",
+        ])
+
+        setup.selectRoute(RouteCatalog.ollamaQwenVL(for: .verification), for: .verification)
+        #expect(SetupSharingDestinations(model: setup).chain.last == "ollama:qwen2.5-vl")
 
         SetupAgentProvider.select(RouteCatalog.fakeDemo(for: .planning), in: setup)
         #expect(setup.noRemoteSharing)

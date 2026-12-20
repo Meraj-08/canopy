@@ -20,20 +20,24 @@ struct SetupSharingDestinations {
 
     var remoteRecipients: [String] {
         var result: [String] = []
-        for route in remoteRoutes {
-            let recipient = Self.recipient(for: route)
+        for recipient in remoteRoutes.flatMap(Self.recipients(for:)) {
             if !result.contains(recipient) { result.append(recipient) }
         }
         return result
     }
 
-    private static func recipient(for route: RoleRouteConfiguration) -> String {
+    private static func recipients(for route: RoleRouteConfiguration) -> [String] {
         switch SetupAgentProvider.forRoute(route) {
-        case .gemini: "Google (Gemini)"
-        case .openrouter: "OpenRouter and its upstream model hosts"
-        case .openai: "OpenAI"
-        case .anthropic: "Anthropic"
-        default: URLComponents(string: route.endpoint)?.host ?? route.displayName
+        case .gemini: ["Google (Gemini)"]
+        case .openrouter:
+            if route.modelID.hasPrefix("openai/") {
+                ["OpenRouter", "OpenAI (selected model)", "OpenRouter’s upstream hosting providers"]
+            } else {
+                ["OpenRouter", "OpenRouter’s upstream hosting providers"]
+            }
+        case .openai: ["OpenAI"]
+        case .anthropic: ["Anthropic"]
+        default: [URLComponents(string: route.endpoint)?.host ?? route.displayName]
         }
     }
 }
@@ -59,7 +63,16 @@ struct SetupSharingPage: View {
                         .accessibilityHidden(true)
                 }
 
-            Text("Voice is input only. The managed brain uses local speech recognition by default. With cloud sharing enabled, a brain explicitly configured for OpenAI speech can send microphone audio to OpenAI. A transcript can go to the planner as request text.")
+            VStack(alignment: .leading, spacing: 3) {
+                Text(destinations.chain.count > 1 ? "Planner and fallbacks, in order" : "Planner")
+                    .font(.caption.weight(.semibold))
+                Text(destinations.chain.joined(separator: " → "))
+                    .font(.caption.monospaced())
+                    .textSelection(.enabled)
+            }
+            .accessibilityElement(children: .combine)
+
+            Text(voiceDisclosure)
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -83,30 +96,33 @@ struct SetupSharingPage: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    private var voiceDisclosure: String {
+        let input = "Voice is input only. A transcript can go to the planner as request text."
+        if model.noRemoteSharing {
+            return "\(input) The managed brain blocks cloud transcription in local-only mode."
+        }
+        return "\(input) Speech recognition is local by default. If the brain is explicitly configured for OpenAI speech, microphone audio can go to OpenAI."
+    }
+
     private func disclosure(_ destinations: SetupSharingDestinations) -> String {
         let scope = "Task requests can include approved-window images and redacted app text when those inputs are enabled."
-        if model.integrationMode == .externalAgentUsesCanopy {
-            return "An external agent can receive task context through Canopy. Check that agent’s provider and sharing settings. \(scope)"
-        }
+        let external = model.integrationMode == .externalAgentUsesCanopy
+            ? " An external agent can receive task context through Canopy. Its provider is configured outside setup."
+            : ""
         if !destinations.remoteRecipients.isEmpty {
             let recipients = destinations.remoteRecipients.formatted(.list(type: .and))
-            return "When you run a task, requests can go to \(recipients). \(scope)"
+            return "When you run a task, requests can go to \(recipients). \(scope)\(external)"
         }
         if model.noRemoteSharing {
-            return "Canopy’s managed brain blocks remote routes in local-only mode. \(scope)"
+            return "Canopy’s managed brain blocks remote routes in local-only mode. \(scope)\(external)"
         }
-        return "The configured planner chain has no cloud destinations. \(scope)"
+        return "The configured planner chain has no cloud destinations. \(scope)\(external)"
     }
 
     private func connectionDetails(_ destinations: SetupSharingDestinations) -> some View {
         VStack(alignment: .leading, spacing: 7) {
             Label(model.handshakeState.summary, systemImage: "arrow.triangle.2.circlepath")
 
-            Text("Managed planner chain")
-                .font(.caption.weight(.semibold))
-            Text(destinations.chain.joined(separator: " → "))
-                .font(.caption.monospaced())
-                .textSelection(.enabled)
             ForEach(destinations.remoteRoutes, id: \.providerSpec) { route in
                 Text("\(route.endpoint) · \(route.readiness.reason)")
                     .fixedSize(horizontal: false, vertical: true)
