@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Canopy — Your Mac, in your words.</title>
+  <meta name="description" content="Meet Pip, the little cloud that puts Canopy within reach. Preview a Mac task in English or Hindi and decide when to run it.">
+  <link rel="icon" href="assets/pip.png">
+  <link rel="stylesheet" href="demo.css">
+  <link rel="stylesheet" href="site.css">
+  <script defer src="demo.js"></script>
+  <script defer src="site.js"></script>
+</head>
+<body>
+<svg xmlns="http://www.w3.org/2000/svg" aria-hidden="true" class="symbols">
+  <symbol id="apple" viewBox="0 0 24 24">
+    <path d="M17.05 12.54c-.03-2.84 2.32-4.22 2.43-4.28a5.24 5.24 0 0 0-4.11-2.22c-1.73-.18-3.4 1.04-4.28 1.04-.9 0-2.25-1.02-3.71-.99a5.48 5.48 0 0 0-4.64 2.83c-2.01 3.48-.52 8.6 1.41 11.4.96 1.36 2.08 2.87 3.54 2.81 1.42-.06 1.96-.9 3.68-.9 1.71 0 2.2.9 3.69.87 1.54-.03 2.5-1.37 3.42-2.75a11.3 11.3 0 0 0 1.57-3.21 4.95 4.95 0 0 1-3-4.6ZM14.34 4.2A5.1 5.1 0 0 0 15.52.48a5.2 5.2 0 0 0-3.42 1.76 4.84 4.84 0 0 0-1.22 3.6c1.3.1 2.61-.65 3.46-1.64Z" transform="translate(.5)"/>
+  </symbol>
+  <symbol id="git" viewBox="0 0 24 24"><path d="M12 .7A11.6 11.6 0 0 0 8.33 23.3c.58.11.79-.25.79-.56v-2.17c-3.24.7-3.92-1.38-3.92-1.38-.53-1.34-1.29-1.7-1.29-1.7-1.06-.72.08-.71.08-.71 1.17.08 1.79 1.2 1.79 1.2 1.04 1.78 2.72 1.27 3.38.97.1-.75.41-1.27.74-1.56-2.58-.29-5.3-1.29-5.3-5.74 0-1.27.46-2.3 1.2-3.12-.12-.3-.51-1.48.12-3.08 0 0 .98-.32 3.2 1.18a11.1 11.1 0 0 1 5.82 0c2.22-1.5 3.19-1.18 3.19-1.18.64 1.6.24 2.78.12 3.08a4.5 4.5 0 0 1 1.2 3.12c0 4.46-2.72 5.44-5.31 5.73.42.36.8 1.07.8 2.16v3.2c0 .31.21.68.8.56A11.6 11.6 0 0 0 12 .7Z"/></symbol>
+  <symbol id="up" viewBox="0 0 20 20"><path d="M5 15 15 5M5 5h10v10" stroke="currentColor" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+</svg>
+<a class="skip" href="#overview">Skip to the tour</a>
+<main>
+  <section class="sky" id="top" aria-label="Canopy for Mac">
+    <header class="mast">
+      <a class="brand" href="#top"><img src="assets/pip.png" alt="">Canopy</a>
+      <nav id="navigation" aria-label="Page"><a href="#demo">Demo</a><a href="#overview">How it works</a><a href="#voice">Voice</a><a href="#faq">FAQ</a></nav>
+      <div class="tools">
+        <a class="repo" href="https://github.com/Meraj-08/canopy" aria-label="Canopy on GitHub" title="Canopy on GitHub"><svg aria-hidden="true"><use href="#git"/></svg></a>
+        <button class="pill small" data-install>Get started <svg aria-hidden="true"><use href="#up"/></svg></button>
+        <button class="burger" aria-label="Navigation menu" aria-controls="navigation" aria-expanded="false"><span></span><span></span></button>
+      </div>
+    </header>
+    <div class="intro">
+      <h1>Your Mac, <em>in your words.</em></h1>
+      <p>Ask Canopy to open apps, move windows or edit text. <br>Type or speak in English or Hindi. Preview before you run.</p>
+      <div class="hero-actions">
+        <button class="pill" data-install><svg aria-hidden="true"><use href="#apple"/></svg>Build for Mac</button>
+        <button class="pill play" id="play-demo"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 4.6c0-1.4 1-2.1 2.2-1.4l9.1 5.5c1.1.65 1.1 1.95 0 2.6l-9.1 5.5C6 17.5 5 16.8 5 15.4Z"/></svg>Play demo</button>
+      </div>
+    </div>
+    <div id="demo" tabindex="-1" role="region" aria-label="Interactive Mac demo">
+      <div id="canopy-demo"></div>
+    </div>
+  </section>
+
+  <section id="overview" class="wrap tour">
+    <div class="chapter">
+      <p class="overline">Meet Pip</p>
+      <h2>One little cloud.<br><em>Right where you are.</em></h2>
+      <p>Canopy is a Mac assistant that lives in Pip, the little cloud above your work. Click Pip or press <span class="shortcut"><kbd>Control</kbd> + <kbd>Space</kbd></span> to ask for help in the app you’re using.</p>
+      <div class="choices" role="group" aria-label="Explore the preview">
+        <button data-view="0" aria-pressed="true">Command panel</button>
+        <button data-view="1" aria-pressed="false">Workspace</button>
+        <button data-view="2" aria-pressed="false">Task history</button>
+      </div>
+    </div>
+    <figure id="tour-display">
+      <button class="shot" aria-label="Enlarge command panel preview">
+        <img alt="Pip asking for review before adding a rain plan to a note" src="assets/tour/panel-approval-dark.png">
+        <img hidden alt="Canopy chat with a saved conversation about planning a twilight walk" src="assets/tour/workspace-sidebar-dark.png">
+        <img hidden alt="Task history showing completed dry runs for the garden walk invitation" src="assets/tour/history-light.png">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <figcaption aria-live="polite"><b>Design preview</b><span>Check a proposed edit before it goes through. Stop is always within reach during a run.</span></figcaption>
+    </figure>
+  </section>
+
+  <section id="voice">
+    <div class="wrap voice-body">
+      <div class="sound">
+        <div id="wave" aria-hidden="true"></div>
+        <p id="phrase" aria-live="polite">“Canopy, scroll down.”</p>
+        <div class="lang" role="group" aria-label="Example language">
+          <button aria-pressed="true">English</button><button aria-pressed="false" lang="hi">हिन्दी</button>
+        </div>
+      </div>
+      <div>
+        <p class="overline">Voice input</p>
+        <h2>Say it <em>your way.</em></h2>
+        <p>Reading a long article? Ask Canopy to scroll down in English or Hindi. Choose Record, say “Canopy” and your request, then check the transcript before you submit.</p>
+        <p class="aside">These are sample transcripts. This page never uses your microphone.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="wrap answers" id="faq">
+    <div>
+      <p class="overline">FAQ</p>
+      <h2>Before you <em>begin.</em></h2>
+    </div>
+    <div class="questions">
+      <details open>
+        <summary>What can I use today?</summary>
+        <p>Build the Mac app from the public source to try Pip, voice input and built-in commands like “scroll down” and “open Calculator.” The demo and tour show a newer panel, chat Workspace and conversation history that aren’t in the public build yet.</p>
+      </details>
+      <details>
+        <summary>When can Canopy change my Mac?</summary>
+        <p>Dry run previews a request. Guide points things out without operating them. Background can act in the selected app. Drive can also switch focus and requires extra consent. Stop interrupts a run but won’t reverse a change already made.</p>
+      </details>
+      <details>
+        <summary>What permissions does it need?</summary>
+        <p>Start with a typed dry run. Grant Accessibility for supported controls, Microphone for voice, and Screen Recording for window sharing when you choose those features. Some speech options also need Speech Recognition permission.</p>
+      </details>
+      <details>
+        <summary>Does anything leave my Mac?</summary>
+        <p>The default demo planner runs locally. A connected provider can receive requests and app context, and may charge for use. Network speech recognition can send audio off your Mac. Review your provider and sharing settings before using sensitive content.</p>
+      </details>
+      <details>
+        <summary>Do I need an AI account?</summary>
+        <p>No account is needed for the local demo or built-in commands. The demo planner only shows sample plans. To handle open-ended requests, you’ll need to configure a planner in Settings.</p>
+      </details>
+      <details>
+        <summary>What if Control + Space is taken?</summary>
+        <p>Click Pip instead, or open Shortcut in Canopy’s leaf menu to see the active key combination and choose another.</p>
+      </details>
+      <details>
+        <summary>How do I set up speech?</summary>
+        <p>Choose a supported English or Hindi voice recognition language. Apple Speech availability varies by Mac and locale. Local Whisper requires <code>whisper-cli</code> and a multilingual model. You can always type instead.</p>
+      </details>
+    </div>
+  </section>
+  <section class="closing">
+    <img src="assets/pip.png" alt="">
+    <h2>Start with <em>a few words.</em></h2>
+    <button class="pill" data-install><svg aria-hidden="true"><use href="#apple"/></svg>Build for Mac</button>
+    <footer class="wrap">
+      <a class="brand" href="#top"><img src="assets/pip.png" alt="">Canopy</a>
+      <a href="https://github.com/Meraj-08/canopy#quick-start">Quick start <svg aria-hidden="true"><use href="#up"/></svg></a>
+      <a href="https://github.com/Meraj-08/canopy">GitHub <svg aria-hidden="true"><use href="#up"/></svg></a>
+    </footer>
+  </section>
+</main>
+<dialog id="install" aria-labelledby="install-title">
+  <button class="dismiss" aria-label="Close guide" autofocus>×</button>
+  <p class="overline">From source</p>
+  <h2 id="install-title">Build for Mac</h2>
+  <p>You’ll need macOS 14 or later, Git, Swift 6 and Python 3.11 or later. The <a href="https://github.com/Meraj-08/canopy">public repository</a> includes Pip. The new chat and history designs shown here are in preview.</p>
+  <h3>1. Build in Terminal</h3>
+  <p>Start in a folder without an existing canopy checkout. The first build needs internet access.</p>
+  <div class="terminal">
+    <pre><code id="cmd">git clone https://github.com/Meraj-08/canopy.git
+cd canopy
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install httpx websockets
+make demo
+./scripts/bundle.sh
+open dist/Canopy.app</code></pre>
+    <button id="copy">Copy commands</button>
+  </div>
+  <h3>2. Try a dry run</h3>
+  <p>Leave Canopy in <strong>Dry run</strong>. Click Pip, type <strong>scroll down</strong> and select <strong>Preview goal</strong>. Keep the app inside the checkout’s <code>dist</code> folder so it can find the local service.</p>
+  <a href="https://github.com/Meraj-08/canopy#use-the-floating-assistant">Read the setup notes ↗</a>
+</dialog>
+<dialog id="zoom" aria-label="Native design preview">
+  <button class="dismiss" aria-label="Close preview" autofocus>×</button>
+  <img alt="">
+</dialog>
+</body>
+</html>
