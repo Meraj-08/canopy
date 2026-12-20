@@ -1,5 +1,5 @@
-import CoreImage
 import Foundation
+import VideoToolbox
 import os
 @preconcurrency import ScreenCaptureKit
 
@@ -79,7 +79,6 @@ struct WindowSample: Sendable {
 final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, Sendable {
     let cache: WindowFrameCache
     let channel = AsyncStream.makeStream(of: WindowSample.self, bufferingPolicy: .bufferingNewest(1))
-    private let context = CIContext(options: [.cacheIntermediates: false])
 
     init(cache: WindowFrameCache) { self.cache = cache }
 
@@ -106,8 +105,9 @@ final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, Send
     func receive(status: SCFrameStatus, pixels: CVPixelBuffer?, age: Double, now: Double) {
         guard !cache.stopped, status != .idle, status != .started else { return }
         guard status == .complete, let pixels, age.isFinite, age >= 0 else { finish(); return }
-        let source = CIImage(cvPixelBuffer: pixels)
-        guard let image = context.createCGImage(source, from: source.extent) else { finish(); return }
+        var converted: CGImage?
+        guard VTCreateCGImageFromCVPixelBuffer(pixels, options: nil, imageOut: &converted) == noErr,
+              let image = converted else { finish(); return }
         let sample = ScreenFramePipeline.lumaSample16x16(image)
         let timestamp = now - age
         guard cache.admit(timestamp: timestamp, sample: sample, now: now) else { return }
@@ -205,6 +205,7 @@ package final class WindowFrameStream {
         let cache = WindowFrameCache(scope: scope, generation: generation)
         let sink = WindowStreamOutput(cache: cache)
         let settings = LiveScreenCapturer.configuration(scope: scope, maxDimension: config.maxDimensionPx)
+        settings.pixelFormat = kCVPixelFormatType_32BGRA
         settings.queueDepth = 3
         settings.minimumFrameInterval = CMTime(seconds: config.minIntervalSeconds, preferredTimescale: 600)
         let source = SCStream(filter: SCContentFilter(desktopIndependentWindow: window),
