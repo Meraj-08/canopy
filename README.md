@@ -30,6 +30,24 @@ make test-swift
 open dist/Canopy.app
 ```
 
+### Use the floating assistant
+
+Canopy opens as a peach cloud at the top center of the display under the pointer. Click the cloud or press **Control–Space** to expand it. If macOS reserves that combination, check **Shortcut** in the leaf menu for the active shortcut. You can select another combination or turn it off.
+
+1. Leave **Dry run** selected. Type `scroll down` in **Describe a goal** and choose **Preview goal**. The panel collapses while the request runs. A preview leaves the desktop unchanged.
+2. For voice input, choose **Voice input** and **Record**, then review the transcript before submitting. Opening the assistant does not start recording.
+3. **Stop** interrupts a run. Check the target if an action was already underway. Escape collapses the editor. **Hide Assistant** in the leaf menu hides the cloud. Click Canopy in the Dock to bring it back. Choose **Open Workspace** from the Dock menu for saved prompts and history.
+
+**Guide** can point out controls without operating them. For real computer use, bring the intended app forward first, expand the cloud and check the mode before choosing **Run goal**. **Background** stays with the selected app. **Drive** can change focus and requires consent in Settings and a working input monitor. macOS Accessibility access is needed for controls such as scrollbars. A rebuild signed ad hoc can require renewed permission.
+
+The default `fake:demo` planner cannot operate the desktop through generated plans. Built-in commands such as `scroll down` can still perform real actions in Background or Drive when a supported control is available. Free-form planning needs a configured provider. Keep **Start local Canopy Brain automatically** enabled and the app in this checkout's `dist` directory so it can find `brain/src` and `.venv`.
+
+To check local dispatch without controlling another app, run the following from the repository root. The test uses an authenticated loopback connection to the Python brain and a windowless AppKit scrollbar. It checks both preview and signed Background dispatch without using desktop permissions, audio, or an account.
+
+```sh
+CANOPY_TEST_BRAIN_PYTHON="$PWD/.venv/bin/python3" swift test --jobs 1 --filter AssistantDispatchTests
+```
+
 ### Use Canopy from Claude Code, Codex, or Cursor (MCP)
 
 ```sh
