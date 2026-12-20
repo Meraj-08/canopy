@@ -3,6 +3,7 @@
 
 use crate::backend::{ActionOutcome, CursorSpeedPreset, DesktopAction, PlatformBackend};
 use crate::frame_gate::{compute_luma_grid, FrameDecision, FrameGate};
+use crate::recipients::{FrameAccess, FrameRoute, RecipientStore};
 use crate::safety::{BudgetEnforcer, DoubleEscKillSwitch, PermitReplayGuard, PrivacyFilter, UndoStack};
 use canopy_overlay::raster::{rasterize_canvas, PixelFormat};
 use canopy_overlay::{AddAnnotationOutcome, AnnotationItem, CompanionState, OverlayCanvas};
@@ -13,6 +14,7 @@ pub struct SessionRunner<B: PlatformBackend> {
     pub mode: ExecutionMode,
     pub speed: CursorSpeedPreset,
     pub frame_gate: FrameGate,
+    frame_access: Option<FrameAccess>,
     pub kill_switch: DoubleEscKillSwitch,
     pub permit_guard: PermitReplayGuard,
     pub privacy: PrivacyFilter,
@@ -33,6 +35,7 @@ impl<B: PlatformBackend> SessionRunner<B> {
             mode,
             speed: CursorSpeedPreset::Normal,
             frame_gate: FrameGate::new(6, 5000),
+            frame_access: None,
             kill_switch: DoubleEscKillSwitch::new(1000),
             permit_guard: PermitReplayGuard::new(permit_secret),
             privacy: PrivacyFilter::default(),
@@ -42,8 +45,30 @@ impl<B: PlatformBackend> SessionRunner<B> {
         }
     }
 
-    /// Captures a screen frame only if Privacy Shield allows the foreground app and FrameGate sees a change.
+    /// Bind a verified route and a fresh lookup for each poll. The caller must
+    /// return None on disconnect or whenever the current route is uncertain.
+    /// Binding a route never grants recipient consent.
+    pub fn bind_frame_route(
+        &mut self,
+        expected: FrameRoute,
+        store: RecipientStore,
+        current: impl Fn() -> Option<FrameRoute> + Send + Sync + 'static,
+    ) {
+        self.frame_gate.reset_baseline();
+        self.frame_access = Some(FrameAccess { expected, current: Box::new(current), store });
+    }
+
+    /// Check the route and all acknowledgments before any desktop read.
+    /// A failed check disarms polling until a fresh binding is supplied.
     pub fn poll_frame(&mut self, now_ms: u64) -> Result<Option<FrameDecision>, String> {
+        if self.kill_switch.tripped {
+            return Err("Emergency stop active (Esc x2)".into());
+        }
+        let access = self.frame_access.as_ref().ok_or("No verified frame route")?;
+        if let Err(error) = access.check() {
+            self.frame_access = None;
+            return Err(error);
+        }
         let win = self.backend.active_window();
         self.privacy.is_app_allowed(&win.app_id, &win.title)?;
         let nodes = self.backend.accessibility_tree();

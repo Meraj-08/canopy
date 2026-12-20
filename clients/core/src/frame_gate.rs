@@ -57,6 +57,11 @@ impl FrameGate {
         }
     }
 
+    pub(crate) fn reset_baseline(&mut self) {
+        self.last_grid = None;
+        self.last_sent_ms = 0;
+    }
+
     pub fn evaluate(&mut self, grid: [u8; GRID_CELLS], now_ms: u64) -> FrameDecision {
         let prev = match self.last_grid {
             None => {
