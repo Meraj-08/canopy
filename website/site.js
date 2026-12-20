@@ -109,38 +109,62 @@
     zoom.showModal();
   });
 
-  // A synthetic waveform only. No microphone, media or network APIs.
-  const wave = $('#wave');
-  const phrases = [
-    ['Canopy, scroll down.', 'कैनोपी, नीचे स्क्रॉल करो।'],
-    ['Canopy, open Calculator.', 'कैनोपी, कैलकुलेटर खोलो।'],
-    ['Canopy, zoom out.', 'कैनोपी, ज़ूम आउट।']
-  ];
-  let phrase = 0, language = 0;
-  function drawVoice() {
-    $('#phrase').lang = language ? 'hi' : 'en';
-    $('#phrase').textContent = '“' + phrases[phrase][language] + '”';
-    const seed = phrase * 3 + language;
-    const bars = document.createDocumentFragment();
-    for (let i = -92; i <= 92; i++) {
-      const bar = document.createElement('i');
-      const x = Math.abs(i) / 92;
-      const volume = Math.abs(Math.sin(i * 2.12 + seed) * Math.cos(i * .22 - seed));
-      bar.style.height = (3 + (1 - x) * (12 + volume * 91)) + '%';
-      bar.style.background = 'hsl(' + (22 - x * 175) + ' 92% ' + (76 + 10 * x) + '%)';
-      bar.style.animationDelay = (x * .44) + 's';
-      bars.append(bar);
+  const people = $('#people');
+  const stories = [...people.querySelectorAll('article')];
+  const pages = [...people.querySelectorAll('.pager [aria-pressed]')];
+  let current = 0;
+  const wrap = index => (index + stories.length) % stories.length;
+  function showStory(index) {
+    if (index !== current) people.style.setProperty('--slide', index > current ? '28px' : '-28px');
+    current = wrap(index);
+    stories.forEach((story, i) => {
+      story.hidden = i !== current;
+      pages[i].setAttribute('aria-pressed', String(i === current));
+    });
+    for (const delta of [-1, 1]) {
+      const preview = delta < 0 ? $('#back-story') : $('#forward-story');
+      const target = wrap(current + delta);
+      preview.dataset.photo = target;
+      preview.setAttribute('aria-label', 'Read ' + pages[target].getAttribute('aria-label'));
     }
-    wave.replaceChildren(bars);
   }
-  selector('.lang', index => { language = index; drawVoice(); });
-  function step(delta) {
-    phrase = (phrase + delta + phrases.length) % phrases.length;
-    drawVoice();
+  pages.forEach((page, index) => page.onclick = () => showStory(index));
+  $('#back-story').onclick = $('.pager button:first-child').onclick = () => showStory(current - 1);
+  $('#forward-story').onclick = $('.pager button:last-child').onclick = () => showStory(current + 1);
+  people.addEventListener('keydown', event => {
+    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+    event.preventDefault();
+    showStory(current + (event.key === 'ArrowLeft' ? -1 : 1));
+    if (pages.includes(event.target)) pages[current].focus({preventScroll:true});
+  });
+  const album = $('.portraits');
+  let swipeStart;
+  album.onpointerdown = event => {
+    if (!event.isPrimary || event.button !== 0) return;
+    album.setPointerCapture(event.pointerId);
+    swipeStart = { x: event.clientX, y: event.clientY };
+  };
+  album.onpointercancel = () => { swipeStart = null; };
+  album.onpointerup = event => {
+    if (!swipeStart || !event.isPrimary) return;
+    const dx = event.clientX - swipeStart.x;
+    if (Math.abs(dx) > Math.max(36, Math.abs(event.clientY - swipeStart.y))) {
+      showStory(current + (dx > 0 ? -1 : 1));
+    }
+    swipeStart = null;
+  };
+  showStory(0);
+
+  // A narrow comparison repeats column names visually. Table headers remain for screen readers.
+  const products = [...document.querySelectorAll('#compare thead th')];
+  for (const row of document.querySelectorAll('#compare tbody tr')) {
+    row.querySelectorAll('td').forEach((cell, i) => {
+      const tag = document.createElement('span');
+      tag.setAttribute('aria-hidden', 'true');
+      tag.textContent = products[i].textContent;
+      cell.prepend(tag);
+    });
   }
-  $('#previous').onclick = () => step(-1);
-  $('#next').onclick = () => step(1);
-  drawVoice();
 
   const scenes = [
     ['“Open TextEdit left and Safari right.”', 'Put your packing list beside the trail guide.', 'Arrange windows', 'TextEdit and Safari now sit side by side.'],
@@ -181,17 +205,29 @@
   reset.onclick = () => { scene(Number(desk.dataset.scene)); run.focus({preventScroll:true}); };
   decline.onclick = () => { scene(2, 'declined'); run.focus({preventScroll:true}); };
 
-  const effects = [
-    'Pip previews a scroll. The article stays where you left it.',
-    'Pip points out the scrollbar in the active window. You move it yourself.',
-    'Canopy scrolls the selected article through Accessibility if the app supports it. Focus stays put.',
-    'Canopy can focus the window and scroll using input. Drive requires explicit consent and a working input monitor.'
-  ];
-  selector('.modes', (index, button) => {
-    const label = document.createElement('b');
-    label.textContent = button.querySelector('strong').textContent + '.';
-    $('#effect').replaceChildren(label, ' ' + effects[index]);
-  });
+  const modes = [...document.querySelectorAll('.modes button')];
+  const selectMode = mode => {
+    for (const button of modes) button.setAttribute('aria-pressed', String(button === mode));
+  };
+  for (const mode of modes) {
+    mode.onclick = () => selectMode(mode);
+    // Scrolling or resizing can send pointerenter under a stationary mouse.
+    // Only deliberate movement should replace a keyboard or touch selection.
+    mode.onpointermove = event => {
+      if (event.pointerType === 'mouse' && (event.movementX || event.movementY) &&
+          mode.getAttribute('aria-pressed') !== 'true' && matchMedia('(min-width: 901px)').matches) {
+        selectMode(mode);
+      }
+    };
+    mode.onkeydown = event => {
+      const step = {ArrowLeft:-1, ArrowRight:1, ArrowUp:-1, ArrowDown:1}[event.key];
+      if (!step) return;
+      event.preventDefault();
+      const next = modes[(modes.indexOf(mode) + step + modes.length) % modes.length];
+      next.focus();
+      selectMode(next);
+    };
+  }
   const local = $('#local'), share = $('#share');
   const on = toggle => toggle.getAttribute('aria-checked') === 'true';
   for (const toggle of [local, share]) {
@@ -206,4 +242,22 @@
           : ' It may also receive an image of the shared window.');
     };
   }
+})();
+
+(() => {
+  const guide = document.querySelector('#guide');
+  const frame = guide.querySelector('.gd-frame');
+  const range = frame.querySelector('input');
+  function reveal() {
+    frame.style.setProperty('--reveal', range.value + '%');
+    range.setAttribute('aria-valuetext', range.value === '0' ? 'Before, no guidance' : range.value + '% with Guide');
+  }
+  range.addEventListener('input', reveal);
+  guide.querySelectorAll('[data-reveal]').forEach(button => {
+    button.addEventListener('click', () => {
+      range.value = button.dataset.reveal;
+      reveal();
+    });
+  });
+  reveal();
 })();
