@@ -69,6 +69,7 @@ def _cmd_replay(args: argparse.Namespace) -> int:
             "allow_mixed_providers": not args.strict_provider,
             "reject_anomalies": args.reject_anomalies,
             "redact_secrets": True,
+            "include_raw_text": args.include_command,
         }
         if args.output_format == "json":
             print(json.dumps(rec.replay_report(**kwargs), indent=2, ensure_ascii=False))
@@ -150,6 +151,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-missing-clock",
         action="store_true",
         help="Allow legacy samples without clock_origin (still rejects conflicting clock origins)",
+    )
+    p_replay.add_argument(
+        "--include-command",
+        action="store_true",
+        help="Include redacted command/error text in output (omitted by default)",
     )
 
     p_cmp = sub.add_parser("compare", help="Compare two JSONL files or directories on the same clock origin")

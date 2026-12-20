@@ -91,7 +91,7 @@ Canopy records **8 monotonic boundaries** on a single `clock_origin` (default `b
 
 - **Missing is never zero**: unmeasured or inverted spans remain `None`, print as `-`, and are counted in `missing_count` rather than `sample_count`. Explicit measured `0.0` values are preserved.
 - **No mixed clocks**: `validate_comparability()` rejects mixed or (in strict mode) missing `clock_origin` values with `ComparabilityError` (CLI exit code `2`). Optional flags enforce single mode, route, provider, or zero timing anomalies.
-- **No secret leakage**: API keys, bearer tokens, and credential assignments in command/error text are masked as `[REDACTED]` before printing tables or JSON.
+- **No secret leakage**: raw command, error, and external-interval detail text is omitted (`[omitted]`) by default in replay output. Passing `--include-command` (or `include_raw_text=True`) still redacts API keys, bearer tokens, and single-/double-quoted or unquoted credential assignments as `[REDACTED]`.
 - **No invented timings**: empty runs return `No measurements` and `None` percentiles. Offline benchmarks reuse `fake:directory` in `DRY_RUN` mode with Canopy's written replies, Stop, approval, and cost controls unchanged.
 
 ### CLI usage (offline, no keys or network)

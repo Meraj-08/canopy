@@ -69,7 +69,9 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"),
     re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{12,}"),
-    re.compile(r"(?i)\b([A-Z_]*(?:API_KEY|TOKEN|SECRET|PASSWORD)[A-Z_]*\s*[=:]\s*)([^\s\"',;]+)"),
+    re.compile(
+        r"""(?i)\b([A-Z_]*(?:API_KEY|TOKEN|SECRET|PASSWORD)[A-Z_]*\s*[=:]\s*)(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s"',;]+)"""
+    ),
 )
 
 
@@ -569,12 +571,19 @@ def _sample_from_dict(obj: dict[str, Any]) -> ClockSample:
     """Build a `ClockSample` from a parsed JSONL object, preserving `None` vs `0.0`."""
     known = {f.name for f in fields(ClockSample)}
     filtered = {k: v for k, v in obj.items() if k in known}
-    if "intervals_ms" in filtered and isinstance(filtered["intervals_ms"], list):
-        filtered["intervals_ms"] = [
-            (float(pair[0]), float(pair[1]))
-            for pair in filtered["intervals_ms"]
-            if isinstance(pair, (list, tuple)) and len(pair) == 2
-        ]
+    for mapping_field in ("boundaries_ns", "spans_ms", "external_intervals_ms"):
+        if mapping_field in filtered and not isinstance(filtered[mapping_field], dict):
+            raise ValueError(f"field '{mapping_field}' must be an object/dict")
+    for list_field in ("anomalies", "intervals_ms"):
+        if list_field in filtered and not isinstance(filtered[list_field], list):
+            raise ValueError(f"field '{list_field}' must be a list")
+    if "intervals_ms" in filtered:
+        parsed_intervals: list[tuple[float, float]] = []
+        for pair in filtered["intervals_ms"]:
+            if not (isinstance(pair, (list, tuple)) and len(pair) == 2):
+                raise ValueError("each entry in 'intervals_ms' must be a 2-element array")
+            parsed_intervals.append((float(pair[0]), float(pair[1])))
+        filtered["intervals_ms"] = parsed_intervals
     return ClockSample(**filtered)
 
 
@@ -785,7 +794,7 @@ class TelemetryRecorder:
                     raise ValueError(f"Expected JSON object in {fp}:{lineno}")
                 try:
                     sample = _sample_from_dict(obj)
-                except TypeError as exc:
+                except (TypeError, ValueError) as exc:
                     raise ValueError(f"Malformed telemetry sample in {fp}:{lineno}: {exc}") from exc
                 rec.samples.append(sample)
                 rec._seen_routes.add((sample.route, sample.provider))
@@ -800,6 +809,7 @@ class TelemetryRecorder:
         allow_mixed_providers: bool = True,
         reject_anomalies: bool = False,
         redact_secrets: bool = True,
+        include_raw_text: bool = False,
     ) -> dict[str, Any]:
         """Build a comparability-checked replay report with milestones, stages, and p50/p95."""
         issues = validate_comparability(
@@ -810,13 +820,7 @@ class TelemetryRecorder:
             allow_mixed_providers=allow_mixed_providers,
             reject_anomalies=reject_anomalies,
         )
-        if issues and (
-            strict_clocks
-            or not allow_mixed_modes
-            or not allow_mixed_routes
-            or not allow_mixed_providers
-            or reject_anomalies
-        ):
+        if issues:
             raise ComparabilityError("; ".join(issues))
 
         origins = sorted({s.clock_origin for s in self.samples if s.clock_origin})
@@ -854,15 +858,40 @@ class TelemetryRecorder:
         samples_out: list[dict[str, Any]] = []
         for s in self.samples:
             row = asdict(s)
-            if redact_secrets:
+            if not include_raw_text:
+                row["command"] = "[omitted]" if row.get("command") else ""
+                if row.get("failed_reason"):
+                    row["failed_reason"] = "[omitted]"
+                if isinstance(row.get("external_intervals_ms"), dict):
+                    row["external_intervals_ms"] = {
+                        k: (
+                            {**v, "detail": "[omitted]" if v.get("detail") else ""}
+                            if isinstance(v, dict)
+                            else v
+                        )
+                        for k, v in row["external_intervals_ms"].items()
+                    }
+            elif redact_secrets:
                 row["command"] = redact_text(row.get("command", ""))
                 if row.get("failed_reason"):
                     row["failed_reason"] = redact_text(row["failed_reason"])
+                if isinstance(row.get("external_intervals_ms"), dict):
+                    row["external_intervals_ms"] = {
+                        k: (
+                            {**v, "detail": redact_text(str(v.get("detail", "")))}
+                            if isinstance(v, dict) and v.get("detail")
+                            else v
+                        )
+                        for k, v in row["external_intervals_ms"].items()
+                    }
             row["milestones_ms"] = {
                 name: compute_milestone_ms(s, name) for name in MILESTONE_DEFINITIONS
             }
             row["total_ms"] = s.total_ms
             samples_out.append(row)
+
+        summary = self.summary()
+        summary["clock_origin"] = effective_origin
 
         return {
             "schema_version": 3,
@@ -875,7 +904,7 @@ class TelemetryRecorder:
                 "routes": routes,
                 "providers": sorted({s.provider for s in self.samples if s.provider}),
             },
-            "summary": self.summary(),
+            "summary": summary,
             "milestones": milestones,
             "spans": spans,
             "by_route": by_route,
@@ -891,6 +920,7 @@ class TelemetryRecorder:
         allow_mixed_providers: bool = True,
         reject_anomalies: bool = False,
         redact_secrets: bool = True,
+        include_raw_text: bool = False,
     ) -> str:
         """Format milestones (first model output vs ack action vs visible response), stages, and p50/p95."""
         if not self.samples:
@@ -902,6 +932,7 @@ class TelemetryRecorder:
             allow_mixed_providers=allow_mixed_providers,
             reject_anomalies=reject_anomalies,
             redact_secrets=redact_secrets,
+            include_raw_text=include_raw_text,
         )
         summ = report["summary"]
         lines = [

@@ -96,18 +96,40 @@ class TestLatencyReplayCore(unittest.TestCase):
         with self.assertRaises(ComparabilityError):
             legacy.replay_report(strict_clocks=True)
 
-    def test_secrets_are_redacted_in_output(self) -> None:
-        raw = "Authorization: Bearer abcdef1234567890 key=sk-proj-secretvalue1234567890 OPENAI_API_KEY=mysecret99"
+    def test_secrets_are_redacted_and_raw_text_omitted_by_default(self) -> None:
+        raw = (
+            "Authorization: Bearer abcdef1234567890 key=sk-proj-secretvalue1234567890 "
+            'OPENAI_API_KEY=mysecret99 PASSWORD="example value" TOKEN=\'abc 123\''
+        )
         cleaned = redact_text(raw)
         self.assertNotIn("abcdef1234567890", cleaned)
         self.assertNotIn("sk-proj-secretvalue1234567890", cleaned)
         self.assertNotIn("mysecret99", cleaned)
+        self.assertNotIn("example value", cleaned)
+        self.assertNotIn("abc 123", cleaned)
         self.assertIn("[REDACTED]", cleaned)
 
         rec = TelemetryRecorder.load_path(FIXTURES / "valid_run.jsonl", strict=True)
-        table = rec.format_latency_report(strict_clocks=True, redact_secrets=True)
+        # Default: raw command text omitted entirely
+        default_table = rec.format_latency_report(strict_clocks=True)
+        self.assertNotIn("sk-proj-secretvalue1234567890", default_table)
+        self.assertNotIn("scroll down", default_table)
+        self.assertIn("[omitted]", default_table)
+
+        # Opt-in include_raw_text=True: still redacts secrets
+        table = rec.format_latency_report(strict_clocks=True, redact_secrets=True, include_raw_text=True)
         self.assertNotIn("sk-proj-secretvalue1234567890", table)
         self.assertIn("[REDACTED]", table)
+
+    def test_summary_clock_origin_matches_sample_origin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "client_only.jsonl"
+            lines = (FIXTURES / "mixed_clocks.jsonl").read_text(encoding="utf-8").splitlines()
+            p.write_text(lines[1] + "\n", encoding="utf-8")
+            rec = TelemetryRecorder.load_path(p, strict=True)
+            report = rec.replay_report(strict_clocks=True)
+            self.assertEqual(report["clock_origin"], "client.monotonic")
+            self.assertEqual(report["summary"]["clock_origin"], "client.monotonic")
 
     def test_compare_reports_computes_deltas_and_rejects_mixed_clocks(self) -> None:
         base = TelemetryRecorder.load_path(FIXTURES / "valid_run.jsonl", strict=True).replay_report()
@@ -138,6 +160,24 @@ class TestLatencyReplayCore(unittest.TestCase):
             with self.assertRaises(ValueError):
                 TelemetryRecorder.load_path(bad, strict=True)
 
+            null_spans = d / "null_spans.jsonl"
+            null_spans.write_text(
+                json.dumps({"cmd_id": "n1", "command": "x", "mode": "drive", "provider": "local", "ok": True,
+                            "clock_origin": "brain.monotonic", "spans_ms": None}) + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "null_spans.jsonl:1.*spans_ms"):
+                TelemetryRecorder.load_path(null_spans, strict=True)
+
+            bad_interval = d / "bad_interval.jsonl"
+            bad_interval.write_text(
+                json.dumps({"cmd_id": "n2", "command": "x", "mode": "drive", "provider": "local", "ok": True,
+                            "clock_origin": "brain.monotonic", "intervals_ms": [[1.0]]}) + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "bad_interval.jsonl:1.*intervals_ms"):
+                TelemetryRecorder.load_path(bad_interval, strict=True)
+
 
 class TestLatencyReplayCLI(unittest.TestCase):
     def _run(self, *args: str) -> subprocess.CompletedProcess[str]:
@@ -165,6 +205,44 @@ class TestLatencyReplayCLI(unittest.TestCase):
         bad_proc = self._run("replay", str(FIXTURES / "mixed_clocks.jsonl"))
         self.assertEqual(bad_proc.returncode, 2)
         self.assertIn("mixed_clock_origins", bad_proc.stderr)
+
+        # --allow-missing-clock must STILL reject mixed clock origins
+        still_bad = self._run("replay", str(FIXTURES / "mixed_clocks.jsonl"), "--allow-missing-clock")
+        self.assertEqual(still_bad.returncode, 2)
+        self.assertIn("mixed_clock_origins", still_bad.stderr)
+
+        # Opt-in --include-command still redacts quoted secrets
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "quoted.jsonl"
+            p.write_text(
+                json.dumps({
+                    "cmd_id": "q1",
+                    "command": 'login PASSWORD="example value" TOKEN=\'abc 123\'',
+                    "mode": "drive",
+                    "provider": "fake:demo",
+                    "ok": False,
+                    "failed_reason": 'TOKEN="secret phrase"',
+                    "clock_origin": "brain.monotonic",
+                }) + "\n",
+                encoding="utf-8",
+            )
+            opt_in = self._run("replay", str(p), "--include-command", "--format", "json")
+            self.assertEqual(opt_in.returncode, 0, opt_in.stderr)
+            self.assertNotIn("example value", opt_in.stdout)
+            self.assertNotIn("abc 123", opt_in.stdout)
+            self.assertNotIn("secret phrase", opt_in.stdout)
+            self.assertIn("[REDACTED]", opt_in.stdout)
+
+            # Malformed null spans exits 2 with file:line instead of AttributeError
+            bad_spans = Path(tmp) / "null_spans.jsonl"
+            bad_spans.write_text(
+                json.dumps({"cmd_id": "s1", "command": "x", "mode": "drive", "provider": "local", "ok": True,
+                            "clock_origin": "brain.monotonic", "spans_ms": None}) + "\n",
+                encoding="utf-8",
+            )
+            bad_spans_proc = self._run("replay", str(bad_spans))
+            self.assertEqual(bad_spans_proc.returncode, 2)
+            self.assertIn("null_spans.jsonl:1", bad_spans_proc.stderr)
 
     def test_compare_and_offline_bench_cli(self) -> None:
         cmp_proc = self._run(
