@@ -120,7 +120,10 @@ final class LiveSessionController: ObservableObject {
     }
 
     func canSelectPlannerModel(_ model: PlannerModelSelection) -> Bool {
-        canSelectPlannerModel && (!isRunning || isSubscriptionModel(model))
+        if let provider = PlannerModelCatalog.subscriptionProviders.first(where: { $0.id == model.routeID }) {
+            return canSelectPlannerModel && provider.canSignIn
+        }
+        return canSelectPlannerModel && !isRunning
     }
 
     func isSelectedPlannerModel(_ model: PlannerModelSelection) -> Bool {
@@ -151,7 +154,7 @@ final class LiveSessionController: ObservableObject {
     }
 
     func selectPlannerFallback(_ model: PlannerModelSelection?) {
-        guard !isRunning, !liveEnabled else { return }
+        guard !isRunning, !liveEnabled, model.map(isSupportedSubscriptionModel(_:)) ?? true else { return }
         plannerFallback = model
         UserDefaults.standard.set(model?.providerSpec, forKey: "canopy.plannerFallback")
         UserDefaults.standard.removeObject(forKey: "canopy.savedRouteDigest")
@@ -193,9 +196,13 @@ final class LiveSessionController: ObservableObject {
         PlannerModelCatalog.subscriptionProviders.contains { $0.id == model.routeID }
     }
 
+    private func isSupportedSubscriptionModel(_ model: PlannerModelSelection) -> Bool {
+        PlannerModelCatalog.subscriptionProviders.contains { $0.id == model.routeID && $0.canSignIn }
+    }
+
     private func effectiveFallback(for model: PlannerModelSelection) -> PlannerModelSelection? {
-        guard !plannerLocalOnly, plannerCloudConsent, isSubscriptionModel(model),
-              let fallback = plannerFallback, fallback != model, isSubscriptionModel(fallback) else { return nil }
+        guard !plannerLocalOnly, plannerCloudConsent, isSupportedSubscriptionModel(model),
+              let fallback = plannerFallback, fallback != model, isSupportedSubscriptionModel(fallback) else { return nil }
         return fallback
     }
 
@@ -684,6 +691,9 @@ final class LiveSessionController: ObservableObject {
         let expectedDigest = (savedRouteDigest?.isEmpty == false) ? savedRouteDigest : nil
         let preferred = integrationMode == .canopyUsesPlanner && !external ? preferredPlannerModel : nil
         let subscription = preferred.map(isSubscriptionModel) ?? false
+        if let preferred, subscription, !isSupportedSubscriptionModel(preferred) {
+            throw BrainProtocolError.invalidEnvelope("The selected subscription route is unavailable.")
+        }
         if subscription && (!plannerCloudConsent || localOnly) {
             throw BrainProtocolError.invalidEnvelope("Enable subscription planner access or choose a model available in local-only mode")
         }

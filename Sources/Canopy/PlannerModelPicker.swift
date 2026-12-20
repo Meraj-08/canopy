@@ -70,6 +70,11 @@ struct PlannerModelPicker: View {
 
     private var catalog: some View {
         let query = presentation.query
+        let matchingProviders = providers.filter { provider in
+            guard !localOnly || provider.isLocal else { return false }
+            return query.isEmpty || provider.title.localizedCaseInsensitiveContains(query)
+                || provider.models.contains { $0.title.localizedCaseInsensitiveContains(query) }
+        }
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 TextField("Search models", text: $presentation.query)
@@ -95,15 +100,15 @@ struct PlannerModelPicker: View {
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    ForEach(providers.filter { !localOnly || $0.isLocal }) { provider in
+                    ForEach(matchingProviders) { provider in
                         let matches = provider.models.filter {
                             query.isEmpty || $0.title.localizedCaseInsensitiveContains(query)
                                 || provider.title.localizedCaseInsensitiveContains(query)
                         }
-                        if !matches.isEmpty || (query.isEmpty && provider.canSignIn) {
+                        if !matches.isEmpty || provider.canSignIn || provider.unavailableReason != nil {
                             VStack(alignment: .leading, spacing: 6) {
                                 Text(provider.title).font(.headline).accessibilityAddTraits(.isHeader)
-                                if provider.canSignIn, let status = modelCatalog.status(for: provider.id) {
+                                if (provider.canSignIn || provider.unavailableReason != nil), let status = modelCatalog.status(for: provider.id) {
                                     Text(status).font(.caption).accessibilityAddTraits(.updatesFrequently)
                                 }
                                 if provider.canSignIn && !localOnly {
@@ -138,11 +143,7 @@ struct PlannerModelPicker: View {
                 .padding(.vertical, 2)
             }
             .frame(maxHeight: 300)
-            if !query.isEmpty && !providers.contains(where: { provider in
-                (!localOnly || provider.isLocal) && provider.models.contains {
-                    $0.title.localizedCaseInsensitiveContains(query) || provider.title.localizedCaseInsensitiveContains(query)
-                }
-            }) {
+            if !query.isEmpty && matchingProviders.isEmpty {
                 Text("No matching models").foregroundStyle(.secondary)
             }
             Divider()

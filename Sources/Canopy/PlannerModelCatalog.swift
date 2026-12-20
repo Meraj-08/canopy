@@ -15,6 +15,7 @@ struct PlannerCatalogProvider: Identifiable {
     let isLocal: Bool
     let canSignIn: Bool
     var models: [PlannerCatalogModel] = []
+    var unavailableReason: String? = nil
 }
 
 @MainActor
@@ -22,6 +23,11 @@ final class PlannerModelCatalog: ObservableObject {
     static let subscriptionProviders: [PlannerCatalogProvider] = [
         .init(id: "codex-acp", title: "Codex", isLocal: false, canSignIn: true),
         .init(id: "antigravity-acp", title: "Antigravity", isLocal: false, canSignIn: true),
+        .init(id: "grok-acp", title: "Grok", isLocal: false, canSignIn: true),
+        .init(
+            id: "claude-code", title: "Claude Code", isLocal: false, canSignIn: false,
+            unavailableReason: "Subscription unavailable under Anthropic’s policy. Use a Claude Console API key in Settings, or connect Claude Code as an external agent over MCP."
+        ),
     ]
 
     @Published private(set) var reports: [String: PlannerProviderReport] = [:]
@@ -32,7 +38,7 @@ final class PlannerModelCatalog: ObservableObject {
     var providers: [PlannerCatalogProvider] {
         Self.subscriptionProviders.map { item in
             var provider = item
-            if let report = reports[item.id] {
+            if item.canSignIn, let report = reports[item.id] {
                 var seen = Set<String>()
                 provider.models = report.models.compactMap { model in
                     guard seen.insert(model.id).inserted, !model.id.isEmpty,
@@ -50,6 +56,9 @@ final class PlannerModelCatalog: ObservableObject {
     }
 
     func status(for id: String) -> String? {
+        if let reason = Self.subscriptionProviders.first(where: { $0.id == id })?.unavailableReason {
+            return reason
+        }
         if loggingIn.contains(id) { return "Waiting for provider sign-in in your browser…" }
         if let error = errors[id] { return error }
         guard let report = reports[id] else { return "Refresh to check sign-in and model availability." }
@@ -69,14 +78,14 @@ final class PlannerModelCatalog: ObservableObject {
         isRefreshing = true
         defer { isRefreshing = false }
         await withTaskGroup(of: Void.self) { group in
-            for item in Self.subscriptionProviders where !loggingIn.contains(item.id) {
+            for item in Self.subscriptionProviders where item.canSignIn && !loggingIn.contains(item.id) {
                 group.addTask { await self.check(item.id, repoRoot: repoRoot) }
             }
         }
     }
 
     func login(_ id: String, repoRoot: URL) async {
-        guard !isRefreshing, Self.subscriptionProviders.contains(where: { $0.id == id }),
+        guard !isRefreshing, Self.subscriptionProviders.contains(where: { $0.id == id && $0.canSignIn }),
               loggingIn.insert(id).inserted else { return }
         defer { loggingIn.remove(id) }
         errors[id] = nil
