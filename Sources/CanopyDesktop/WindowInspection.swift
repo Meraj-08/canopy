@@ -35,6 +35,7 @@ public enum WindowInspection {
 
     @MainActor
     public static func inspect(_ app: MacApp) async throws -> String {
+        try Task.checkCancellation()
         if !AXIsProcessTrusted() { return try await target(app).description }
         let workspace = NSWorkspace.shared
         guard let process = workspace.frontmostApplication,
@@ -61,7 +62,7 @@ public enum WindowInspection {
         try Task.checkCancellation()
         guard !process.isTerminated, workspace.frontmostApplication == process,
               process.bundleIdentifier == app.bundle,
-              try visibleWindow(pid: pid) == visible else { throw Failure.changed }
+              bounds == visible.bounds, try visibleWindow(pid: pid) == visible else { throw Failure.changed }
         return Target(app: app, pid: pid, bounds: bounds, focused: focused, windowID: visible.number)
     }
 
@@ -144,6 +145,23 @@ public enum WindowInspection {
         bounds.minX.isFinite && bounds.minY.isFinite && bounds.maxX.isFinite && bounds.maxY.isFinite
     }
 
+    static func frame(position: CFTypeRef, size: CFTypeRef) -> CGRect? {
+        var origin = CGPoint.zero
+        var extent = CGSize.zero
+        guard CFGetTypeID(position) == AXValueGetTypeID(),
+              CFGetTypeID(size) == AXValueGetTypeID(),
+              AXValueGetValue(position as! AXValue, .cgPoint, &origin),
+              AXValueGetValue(size as! AXValue, .cgSize, &extent) else { return nil }
+        let result = CGRect(origin: origin, size: extent)
+        return valid(result) ? result : nil
+    }
+
+    static func visiblePortion(of frame: CGRect, within viewports: [CGRect]) -> CGRect? {
+        guard valid(frame), viewports.allSatisfy(valid) else { return nil }
+        let clipped = viewports.reduce(frame) { $0.intersection($1) }
+        return valid(clipped) ? clipped : nil
+    }
+
     private static func focusedBounds(pid: pid_t) throws -> CGRect {
         let application = AXUIElementCreateApplication(pid)
         guard AXUIElementSetMessagingTimeout(application, 0.35) == .success else {
@@ -170,14 +188,7 @@ public enum WindowInspection {
         func frame() throws -> CGRect {
             let position = try read(window, kAXPositionAttribute)
             let size = try read(window, kAXSizeAttribute)
-            var origin = CGPoint.zero
-            var extent = CGSize.zero
-            guard CFGetTypeID(position) == AXValueGetTypeID(),
-                  CFGetTypeID(size) == AXValueGetTypeID(),
-                  AXValueGetValue(position as! AXValue, .cgPoint, &origin),
-                  AXValueGetValue(size as! AXValue, .cgSize, &extent) else { throw Failure.unavailable }
-            let result = CGRect(origin: origin, size: extent)
-            guard valid(result) else { throw Failure.unavailable }
+            guard let result = WindowInspection.frame(position: position, size: size) else { throw Failure.unavailable }
             return result
         }
         let before = try frame()

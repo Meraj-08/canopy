@@ -22,6 +22,19 @@ public enum WindowReader {
 
     static let limit = 2_048
     static let nodeLimit = 160
+    static let depthLimit = 32
+
+    static func childRange(count: Int, offset: Int, remaining: Int) throws -> Range<Int>? {
+        guard offset >= 0, count >= offset else { throw Failure.changed }
+        guard offset < count else { return nil }
+        guard remaining > 0 else { throw Failure.exhausted }
+        return offset..<(offset + min(16, remaining, count - offset))
+    }
+
+    static func sensitive(_ labels: String...) -> Bool {
+        let text = labels.joined(separator: " ").lowercased()
+        return ["secure", "password", "passcode", "private", "protected", "incognito"].contains(where: text.contains)
+    }
 
     @MainActor
     public static func read(_ app: MacApp) async throws -> String {
@@ -50,9 +63,9 @@ public enum WindowReader {
     static func policy(app: MacApp, role: String, subrole: String?, inScrollArea: Bool,
                        protected: Bool) -> Visit {
         guard app == .textEdit || app == .preview, !protected,
-              subrole != kAXSecureTextFieldSubrole else { return .skip }
+              !sensitive(role, subrole ?? "") else { return .skip }
         switch role {
-        case kAXScrollAreaRole, kAXGroupRole, kAXSplitGroupRole: return .descend
+        case kAXScrollAreaRole, kAXGroupRole, kAXSplitGroupRole, kAXTabGroupRole: return .descend
         case "AXPDFPage" where app == .preview: return .descend
         case kAXTextAreaRole where inScrollArea: return .read
         case kAXStaticTextRole where app == .preview && inScrollArea: return .read
@@ -116,25 +129,39 @@ public enum WindowReader {
             return child
         }
 
+        private func protected(_ item: AXUIElement, rolesChecked: Bool = false) throws -> Bool {
+            for name in ["AXProtectedContent", "AXPrivate"] {
+                if let flag = try attribute(item, name), flag as? Bool != false { return true }
+            }
+            if !rolesChecked {
+                guard let role = try attribute(item, kAXRoleAttribute) as? String,
+                      !sensitive(role, try attribute(item, kAXSubroleAttribute) as? String ?? "") else { return true }
+            }
+            for name in [kAXIdentifierAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXPlaceholderValueAttribute] {
+                if let text = try attribute(item, name) as? String, sensitive(text) { return true }
+            }
+            return false
+        }
+
         private func focusedWindow(_ application: AXUIElement) throws -> AXUIElement {
             guard try attribute(application, kAXFrontmostAttribute) as? Bool == true else { throw Failure.inactive }
             let window = try linked(application, kAXFocusedWindowAttribute)
             guard try attribute(window, kAXRoleAttribute) as? String == kAXWindowRole,
                   try attribute(window, kAXSubroleAttribute) as? String == kAXStandardWindowSubrole,
                   try attribute(window, kAXModalAttribute) as? Bool == false,
-                  try attribute(window, kAXMinimizedAttribute) as? Bool == false else { throw Failure.unsafe }
+                  try attribute(window, kAXMinimizedAttribute) as? Bool == false,
+                  try !protected(window) else { throw Failure.unsafe }
             if let sheets = try attribute(window, "AXSheets"),
                (sheets as? [AXUIElement])?.isEmpty != true { throw Failure.unsafe }
             if let raw = try attribute(application, kAXFocusedUIElementAttribute) {
                 guard CFGetTypeID(raw) == AXUIElementGetTypeID() else { throw Failure.changed }
                 let focused = raw as! AXUIElement
-                guard try attribute(focused, kAXSubroleAttribute) as? String != kAXSecureTextFieldSubrole,
-                      try attribute(focused, "AXProtectedContent") as? Bool != true else { throw Failure.unsafe }
+                guard try !protected(focused) else { throw Failure.unsafe }
             }
             return window
         }
 
-        private func children(_ element: AXUIElement, remaining: Int) throws -> [AXUIElement] {
+        private func children(_ element: AXUIElement, offset: Int, remaining: Int) throws -> [AXUIElement] {
             try check(element)
             var count = 0
             switch AXUIElementGetAttributeValueCount(element, kAXChildrenAttribute as CFString, &count) {
@@ -142,21 +169,28 @@ public enum WindowReader {
             case .attributeUnsupported, .noValue: return []
             default: throw Failure.changed
             }
-            guard count > 0 else { return [] }
-            guard count <= remaining else { throw Failure.exhausted }
+            guard let range = try childRange(count: count, offset: offset, remaining: remaining) else { return [] }
             var values: CFArray?
-            guard AXUIElementCopyAttributeValues(element, kAXChildrenAttribute as CFString, 0, count, &values) == .success,
-                  let nodes = values as? [AXUIElement], nodes.count == count else { throw Failure.changed }
+            guard AXUIElementCopyAttributeValues(element, kAXChildrenAttribute as CFString, offset, range.count, &values) == .success,
+                  let nodes = values as? [AXUIElement], nodes.count == range.count else { throw Failure.changed }
             return nodes
         }
 
         private func visit(_ item: AXUIElement, inScrollArea: Bool) throws -> (Visit, Bool) {
             let role = try attribute(item, kAXRoleAttribute) as? String ?? ""
             let subrole = try attribute(item, kAXSubroleAttribute) as? String
-            let protected = try attribute(item, "AXProtectedContent") as? Bool == true
             let decision = policy(app: app, role: role, subrole: subrole,
-                                  inScrollArea: inScrollArea, protected: protected)
+                                  inScrollArea: inScrollArea, protected: false)
+            guard decision != .skip, try !protected(item, rolesChecked: true),
+                  try attribute(item, "AXHidden") as? Bool != true,
+                  try attribute(item, "AXVisible") as? Bool != false else { return (.skip, false) }
             return (decision, inScrollArea || role == kAXScrollAreaRole)
+        }
+
+        private func frame(_ item: AXUIElement) throws -> CGRect? {
+            guard let position = try attribute(item, kAXPositionAttribute),
+                  let size = try attribute(item, kAXSizeAttribute) else { return nil }
+            return WindowInspection.frame(position: position, size: size)
         }
 
         // Rewalk the actual parent chain on each read. Preview sidebars and
@@ -164,14 +198,21 @@ public enum WindowReader {
         private func isDocument(_ item: AXUIElement, in window: AXUIElement) throws -> Bool {
             var current = item
             var roles = [String]()
-            for _ in 0..<16 {
+            guard let content = try frame(item), let bounds = try frame(window) else { return false }
+            var clips = [bounds]
+            for _ in 0..<depthLimit {
                 current = try linked(current, kAXParentAttribute)
                 if CFEqual(current, window) {
-                    return validDocumentPath(app: app, roles: roles)
+                    return validDocumentPath(app: app, roles: roles) &&
+                        WindowInspection.visiblePortion(of: content, within: clips) != nil
                 }
                 guard let role = try attribute(current, kAXRoleAttribute) as? String,
                       try visit(current, inScrollArea: false).0 == .descend else { return false }
                 roles.append(role)
+                if role == kAXScrollAreaRole {
+                    guard let viewport = try frame(current) else { return false }
+                    clips.append(viewport)
+                }
             }
             return false
         }
@@ -206,28 +247,36 @@ public enum WindowReader {
                       try attribute(window, kAXDocumentAttribute) as? String == document else { throw Failure.changed }
             }
 
-            var stack = try children(window, remaining: nodeLimit).reversed().map { ($0, false, 1) }
-            var budget = nodeLimit - stack.count
-            while let (item, inScrollArea, depth) = stack.popLast() {
-                let (decision, scroll) = try visit(item, inScrollArea: inScrollArea)
-                switch decision {
-                case .skip: continue
-                case .descend:
-                    guard depth < 16 else { throw Failure.exhausted }
-                    let nodes = try children(item, remaining: budget)
-                    budget -= nodes.count
-                    stack.append(contentsOf: nodes.reversed().map { ($0, scroll, depth + 1) })
-                case .read:
-                    try validate()
-                    guard let first = try readRange(item, window: window) else { continue }
-                    try validate()
-                    guard try readRange(item, window: window) == first else { throw Failure.changed }
-                    try validate()
-                    try check(item)
-                    return first
+            var budget = nodeLimit
+            func search(_ parent: AXUIElement, scroll: Bool, depth: Int) throws -> String? {
+                var offset = 0
+                while true {
+                    let page = try children(parent, offset: offset, remaining: budget)
+                    guard !page.isEmpty else { return nil }
+                    offset += page.count
+                    for item in page {
+                        guard budget > 0 else { throw Failure.exhausted }
+                        budget -= 1
+                        let (decision, nested) = try visit(item, inScrollArea: scroll)
+                        switch decision {
+                        case .skip: continue
+                        case .descend:
+                            guard depth < depthLimit else { throw Failure.exhausted }
+                            if let text = try search(item, scroll: nested, depth: depth + 1) { return text }
+                        case .read:
+                            try validate()
+                            guard let first = try readRange(item, window: window) else { continue }
+                            try validate()
+                            guard try readRange(item, window: window) == first else { throw Failure.changed }
+                            try validate()
+                            try check(item)
+                            return first
+                        }
+                    }
                 }
             }
-            throw Failure.unavailable
+            guard let text = try search(window, scroll: false, depth: 1) else { throw Failure.unavailable }
+            return text
         }
     }
 }
