@@ -84,6 +84,19 @@ struct OpenGoalReviewTests {
         }
     }
 
+    @Test func quotedDictationIsDataButOtherDestinationsAreStillChecked() {
+        for text in [#"Open TextEdit and type "Hello!""#,
+                     #"Open TextEdit then type "first - second!" and append “नमस्ते.”"#,
+                     "Open TextEdit, then type ‘then open example.com’"] {
+            #expect(OpenGoalReview.check(text, isPrivate: false) == .unchanged)
+        }
+        for text in [#"Open TextEdit and type "Hello!" then open example.com"#,
+                     #"Open Safari and open "mailto:user@example.com""#,
+                     #"Open TextEdit --args and type "Hello!""#] {
+            #expect(OpenGoalReview.check(text, isPrivate: false) == .refused)
+        }
+    }
+
     @Test func unsupportedDestinationsNeverFallThrough() {
         for name in ["example.com.", "github.com/trending", "https://example.com", "http://127.0.0.1",
                      "user:pass@example.com", "host.local", "localhost", "127.1", "[::1]", "mailto:a@example.com?subject=Hello%20there",

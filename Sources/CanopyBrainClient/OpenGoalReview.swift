@@ -34,8 +34,8 @@ public enum OpenGoalReview: Sendable, Equatable {
         let key = name.lowercased()
         // The native permit covers applications only. There is no reviewed web
         // or mail destination, including in preview. Do not fall back to a planner.
-        guard !isPrivate, name.utf8.count <= 512, name.first?.isLetter == true,
-              key != "localhost", key != "terminal", !name.contains(" -"),
+        guard !isPrivate, name.first?.isLetter == true,
+              key != "localhost", key != "terminal",
               name.rangeOfCharacter(from: .controlCharacters) == nil else { return .refused }
         if let bundle = applications.values.first(where: { $0.lowercased() == key }) {
             return .lookup(bundle)
@@ -45,21 +45,22 @@ public enum OpenGoalReview: Sendable, Equatable {
         }
         if !quoted {
             if applications[key] != nil && key != "adobe photoshop" { return .unchanged }
-            // Only ignore clause separators followed by spaces, never a dot in
-            // a destination. Pass the original goal through without rewriting it.
-            let clauses = key.replacingOccurrences(of: #"[.,!?।] +"#, with: " ", options: .regularExpression)
+            // Mask dictated literals before checking clause boundaries. Only
+            // the validation copy changes, never the submitted goal or lookup.
+            let masked = key.replacingOccurrences(
+                of: #" (type|append|लिखो|likho) +("[^"]*"|“[^”]*”|‘[^’]*’|'[^']*')"#,
+                with: " $1 literal", options: .regularExpression)
+            let clauses = masked.replacingOccurrences(of: #"[.,!?।] +"#, with: " ", options: .regularExpression)
             if applications.keys.contains(where: { clauses.hasPrefix($0 + " ") })
                 || instantAliases.contains(where: { clauses.hasPrefix($0 + " ") }) {
-                let continuation = clauses.replacingOccurrences(
-                    of: #" type ["“‘]([^"”’]+)["”’]$"#, with: " type $1", options: .regularExpression)
-                return safeName(continuation) ? .unchanged : .refused
+                return safeName(clauses) ? .unchanged : .refused
             }
         }
-        return safeName(name) ? .lookup(name) : .refused
+        return name.utf8.count <= 512 && safeName(name) ? .lookup(name) : .refused
     }
 
     private static func safeName(_ name: String) -> Bool {
-        name.unicodeScalars.allSatisfy {
+        !name.contains(" -") && name.unicodeScalars.allSatisfy {
             CharacterSet.letters.contains($0) || CharacterSet.nonBaseCharacters.contains($0)
                 || CharacterSet.decimalDigits.contains($0) || " -".unicodeScalars.contains($0)
         }
