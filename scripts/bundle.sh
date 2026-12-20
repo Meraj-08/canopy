@@ -305,7 +305,7 @@ validate_source_layout() {
 
     if [[ -n "$py_bin" ]]; then
         local py_ver=""
-        py_ver="$("$py_bin" -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}")' 2>/dev/null || true)"
+        py_ver="$("$py_bin" -I -B -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}")' 2>/dev/null || true)"
         if [[ -n "$py_ver" ]] && version_at_least "$py_ver" 3 11; then
             record_check "python_runtime" "pass" \
                 "Found explicit Python runtime at $py_bin (version $py_ver >= 3.11)."
@@ -755,7 +755,7 @@ PLIST
         plutil -insert NSMicrophoneUsageDescription -string "Record a voice command or listen for commands while Live mode is on." "$plist"
         plutil -insert NSSpeechRecognitionUsageDescription -string "Transcribe recorded commands using Apple Speech." "$plist"
         if [[ "$STAGE_BRAIN" -eq 1 ]]; then
-            local stage_args=(
+            stage_args=(
                 --repo-root "$REPO_ROOT"
                 --dest "$bundle/Contents/Resources"
                 --bundle-id "${BUNDLE_ID_PREFIX}.Canopy"
@@ -775,7 +775,7 @@ PLIST
             fi
             "$SCRIPT_DIR/bundle-stage-runtime.sh" "${stage_args[@]}"
             sign_nested_runtime_binaries "$bundle/Contents/Resources/python"
-            local refresh_args=(--dest "$bundle/Contents/Resources" --refresh-checksums)
+            refresh_args=(--dest "$bundle/Contents/Resources" --refresh-checksums)
             if [[ "$ALLOW_DEV_PATHS" -eq 1 ]]; then
                 refresh_args+=(--allow-dev-paths)
             fi
