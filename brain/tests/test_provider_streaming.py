@@ -1,0 +1,305 @@
+"""Offline planner stream tests. All HTTP traffic ends at a synthetic byte stream."""
+
+import asyncio
+import json
+import os
+import unittest
+from contextlib import aclosing
+from unittest.mock import AsyncMock, patch
+
+import httpx
+
+from canopy_brain.egress.policy import EgressViolation
+from canopy_brain.providers import (
+    BudgetExceededError, BudgetGuard, ModelRouter, UnexpectedToolCallError, parse_provider_spec,
+)
+
+
+def event(payload):
+    data = json.dumps(payload, ensure_ascii=False, indent=1)
+    return ("".join("data: " + part + "\r\n" for part in data.split("\n")) + "\r\n").encode()
+
+
+def delta(text, vendor="openai"):
+    if vendor == "anthropic":
+        return event({"type": "content_block_delta", "delta": {"type": "text_delta", "text": text}})
+    if vendor == "gemini":
+        return event({"candidates": [{"content": {"parts": [{"text": text}]}}]})
+    return event({"choices": [{"delta": {"content": text}}]})
+
+
+DONE = b"data: [DONE]\n\n"
+
+
+class Body(httpx.AsyncByteStream):
+    def __init__(self, *packets):
+        self.packets = packets
+        self.closed = 0
+
+    async def __aiter__(self):
+        for packet in self.packets:
+            if isinstance(packet, asyncio.Event):
+                await packet.wait()
+            elif isinstance(packet, Exception):
+                raise packet
+            else:
+                yield packet
+
+    async def aclose(self):
+        self.closed += 1
+
+
+class PlannerStreaming(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, {
+            "ANTHROPIC_API_KEY": "fixture", "GEMINI_API_KEY": "fixture",
+        }, clear=True))
+        self.requests = []
+
+    def router(self, body, vendor="openai", **kwargs):
+        def handle(request):
+            self.requests.append(request)
+            return httpx.Response(200, stream=body, headers={"Content-Type": "text/event-stream"})
+
+        return ModelRouter(
+            [parse_provider_spec(vendor + ":test"), parse_provider_spec("fake:demo")],
+            transport=httpx.MockTransport(handle), **kwargs,
+        )
+
+    async def test_first_line_while_provider_blocked_then_immediate_close(self):
+        for vendor in ("openai", "openrouter", "ollama", "lmstudio", "vllm", "anthropic", "gemini"):
+            with self.subTest(vendor=vendor):
+                gate = asyncio.Event()
+                wire = (b"\xef\xbb\xbf: comment\r\n\r\n" + delta('answer "ह', vendor)
+                        + delta('é💡"\r', vendor) + delta('\nclick #', vendor))
+                body = Body(*(bytes([b]) for b in wire), gate, delta("1\n", vendor))
+                router = self.router(body, vendor)
+                router.on_planner_success = AsyncMock()
+                async with aclosing(router.stream_plan_lines(prompt="test")) as stream:
+                    async with asyncio.timeout(1):
+                        provider, line, ms = await anext(stream)
+                    self.assertEqual((provider, line), (vendor + ":test", 'answer "हé💡"'))
+                    self.assertFalse(gate.is_set())
+                    self.assertFalse(body.closed)
+                    timing = router.last_timing
+                    self.assertLessEqual(timing["started_ns"], timing["first_output_ns"])
+                    self.assertLess(timing["first_output_ns"], timing["first_line_ns"])
+                    self.assertEqual(ms, (timing["first_line_ns"] - timing["started_ns"]) / 1e6)
+                    self.assertIsNone(timing["completed_ns"])
+                    router.on_planner_success.assert_awaited_once_with(provider)
+                self.assertEqual(body.closed, 1)
+                self.assertGreaterEqual(timing["completed_ns"], timing["first_line_ns"])
+                self.assertEqual(router.budget.calls, 1)
+                self.assertEqual(router.budget.reserved_tokens, 0)
+                self.assertEqual(router.budget.output_tokens, 512)
+                self.assertEqual(router.budget.reservations[0].status, "settled")
+
+    async def test_batch_order_and_final_line_require_positive_completion(self):
+        for vendor, end in (
+            ("openai", DONE),
+            ("anthropic", event({"type": "message_stop"})),
+            ("gemini", event({"candidates": [{"finishReason": "STOP"}]})),
+        ):
+            with self.subTest(vendor=vendor):
+                body = Body(delta('answer "ok"\n\ndon', vendor), delta('e "ready"', vendor), end, asyncio.Event())
+                router = self.router(body, vendor)
+                async with asyncio.timeout(1):
+                    provider, lines, ms = await router.stream_plan(prompt="test", role="verification")
+                self.assertEqual(provider, vendor + ":test")
+                self.assertEqual(lines, ['answer "ok"', 'done "ready"'])
+                self.assertEqual(body.closed, 1)
+                self.assertEqual(router.budget.reservations[0].role, "verification")
+                self.assertEqual(router.budget.calls, 1)
+                timing = router.last_timing
+                self.assertEqual(ms, (timing["completed_ns"] - timing["started_ns"]) / 1e6)
+
+    async def test_never_retry_after_fragment_line_or_callback(self):
+        for prefix in ("click #", "click #1\n"):
+            with self.subTest(prefix=prefix):
+                body = Body(delta(prefix), httpx.ReadError("sensitive payload"))
+                router = self.router(body)
+                stream = router.stream_plan_lines(prompt="test")
+                if prefix.endswith("\n"):
+                    self.assertEqual((await anext(stream))[1], "click #1")
+                with self.assertRaises(RuntimeError) as error:
+                    await anext(stream)
+                self.assertNotIn("sensitive", str(error.exception))
+                self.assertEqual(body.closed, 1)
+                self.assertEqual(router.budget.calls, 1)
+                self.assertEqual(router.budget.failed_attempts, 1)
+                self.assertIsNotNone(router.last_timing["first_output_ns"])
+                self.assertEqual(router.last_timing["first_line_ns"] is None, not prefix.endswith("\n"))
+                self.assertFalse(router.last_timing["ok"])
+        body = Body(delta("click #1\n"), DONE)
+        router = self.router(body)
+        router.on_planner_success = AsyncMock(side_effect=RuntimeError("lost connection"))
+        with self.assertRaises(RuntimeError):
+            await router.stream_plan(prompt="test")
+        self.assertEqual(body.closed, 1)
+        self.assertEqual(router.budget.calls, 1)
+
+    async def test_reject_incomplete_malformed_and_oversize_data(self):
+        for packet in (
+            delta("click #1"), delta("click #1") + DONE[:-1], b"data: {\xff}\n\n",
+            b"data: {}\n\ndata: broken\n\n", b"data: " + b"x" * 65536,
+            b"data: x\n" * 10000, b":\n\n" * 350000, delta("x" * 2049),
+            delta("click #1") + event({"choices": [{"finish_reason": "length"}]}),
+            delta("click #1") + event({"error": {"message": "sensitive"}}),
+        ):
+            with self.subTest(size=len(packet)):
+                body = Body(packet)
+                router = self.router(body)
+                with self.assertRaises(RuntimeError):
+                    await anext(router.stream_plan_lines(prompt="test"))
+                self.assertEqual(body.closed, 1)
+                self.assertEqual(router.budget.calls, 1)
+                self.assertEqual(router.budget.reservations[0].status, "failed_pending")
+
+    async def test_tool_blocks_before_yield(self):
+        for vendor, wire in (
+            ("openai", delta("canopy_") + delta('act "foo"\n')),
+            ("openai", event({"choices": [{"delta": {"tool_calls": [{}], "content": "click #1\n"}}]})),
+            ("anthropic", event({"type": "content_block_start", "content_block": {"type": "tool_use"}})),
+            ("gemini", event({"candidates": [{"content": {"parts": [{"functionCall": {}}]}}]})),
+        ):
+            with self.subTest(vendor=vendor):
+                body = Body(wire)
+                router = self.router(body, vendor)
+                with self.assertRaises(UnexpectedToolCallError):
+                    await anext(router.stream_plan_lines(prompt="test"))
+                self.assertEqual(body.closed, 1)
+                self.assertEqual(router.budget.calls, 1)
+
+    async def test_timeout_and_cancel_close_and_hold_reservation(self):
+        for cancel in (True, False):
+            with self.subTest(cancel=cancel):
+                body = Body(delta("click #1\n"), asyncio.Event())
+                router = self.router(body)
+                stream = router.stream_plan_lines(prompt="test", timeout_s=1 if cancel else 0.05)
+                await anext(stream)
+                task = asyncio.create_task(anext(stream))
+                await asyncio.sleep(0)
+                if cancel:
+                    task.cancel()
+                with self.assertRaises(asyncio.CancelledError if cancel else TimeoutError):
+                    await task
+                await stream.aclose()
+                self.assertEqual(body.closed, 1)
+                self.assertEqual(router.budget.failed_attempts, 1)
+                self.assertGreater(router.budget.reserved_usd, 0)
+                self.assertIsNotNone(router.last_timing["completed_ns"])
+                self.assertFalse(router.last_timing["ok"])
+
+    async def test_no_cap_or_route_escape(self):
+        budget = BudgetGuard(max_tokens=513)
+        router = self.router(Body(delta("click #1\n"), asyncio.Event()), budget=budget)
+        async with aclosing(router.stream_plan_lines(prompt="x", system="")) as stream:
+            await anext(stream)
+        with self.assertRaises(BudgetExceededError):
+            await anext(router.stream_plan_lines(prompt="x", system=""))
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(budget.input_tokens + budget.output_tokens, 513)
+        router = self.router(Body(), subscription_snapshot=iter([1, 2]).__next__)
+        with self.assertRaises(EgressViolation):
+            await anext(router.stream_plan_lines(prompt="private"))
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(router.budget.calls, 0)
+        self.assertEqual(router.budget.reserved_tokens, 0)
+
+    async def test_route_switch_during_discovery_cannot_submit_old_prompt(self):
+        router = ModelRouter([parse_provider_spec("codex-acp:test")], subscription_allow_cloud=True)
+        sent = []
+
+        async def plan(**kwargs):
+            router.select_subscription([parse_provider_spec("grok-acp:next")])
+            kwargs["before_prompt"]()
+            sent.append(kwargs["prompt"])
+            return 'answer "late"'
+
+        with patch.object(router.adapters[0], "plan", plan):
+            with self.assertRaises(EgressViolation):
+                await anext(router.stream_plan_lines(prompt="private"))
+        self.assertFalse(sent)
+        self.assertEqual(router.budget.calls, 0)
+        self.assertEqual(router.budget.reserved_tokens, 0)
+
+    async def test_cancel_even_if_transport_returns_late_text(self):
+        reading = asyncio.Event()
+
+        class Late(Body):
+            async def __aiter__(self):
+                reading.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    yield delta("click #1\n")
+
+        body = Late()
+        router = self.router(body)
+        stream = router.stream_plan_lines(prompt="test")
+        task = asyncio.create_task(anext(stream))
+        await asyncio.wait_for(reading.wait(), 1)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(body.closed, 1)
+        self.assertEqual(router.budget.failed_attempts, 1)
+        self.assertIsNone(router.last_timing["first_line_ns"])
+
+    async def test_deadline_never_cancels_consumer_or_delivers_buffered_suffix(self):
+        body = Body(delta("click #1\nclick #2\n"), DONE)
+        router = self.router(body)
+        stream = router.stream_plan_lines(prompt="test", timeout_s=0.05)
+        self.assertEqual((await anext(stream))[1], "click #1")
+        await asyncio.sleep(0.06)
+        with self.assertRaises(TimeoutError):
+            await anext(stream)
+        self.assertEqual(body.closed, 1)
+        self.assertEqual(router.budget.failed_attempts, 1)
+
+    async def test_stalled_close_is_bounded_and_cannot_retry(self):
+        class StalledClose(Body):
+            async def aclose(self):
+                self.closed += 1
+                await asyncio.Event().wait()
+
+        body = StalledClose(delta("click #1\n"), DONE)
+        router = self.router(body)
+        stream = router.stream_plan_lines(prompt="test")
+        await anext(stream)
+        with patch("canopy_brain.providers._CLOSE_TIMEOUT_S", 0.02):
+            async with asyncio.timeout(1):
+                with self.assertRaises(TimeoutError):
+                    await stream.aclose()
+        self.assertEqual(body.closed, 1)
+        self.assertEqual(router.budget.calls, 1)
+        self.assertEqual(router.budget.reservations[0].status, "failed_pending")
+
+    async def test_buffered_stream_still_observes_stop_before_first_command(self):
+        body = Body(b": keepalive\n\n" * 8192 + delta("click #1\n") + DONE)
+        router = self.router(body)
+        task = asyncio.create_task(anext(router.stream_plan_lines(prompt="test")))
+        await asyncio.sleep(0)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(body.closed, 1)
+        self.assertEqual(router.budget.failed_attempts, 1)
+        self.assertIsNone(router.last_timing["first_line_ns"])
+
+    async def test_subscription_checks_full_nonstream_result_before_yield(self):
+        router = ModelRouter([parse_provider_spec("codex-acp:test")], subscription_allow_cloud=True)
+
+        async def plan(**kwargs):
+            kwargs["before_prompt"]()
+            return output
+
+        with patch.object(router.adapters[0], "plan", plan):
+            output = 'answer "text"\ncanopy_act "foo"'
+            with self.assertRaises(UnexpectedToolCallError):
+                await anext(router.stream_plan_lines(prompt="test"))
+            output = 'answer "text"\ndone "ok"'
+            async with aclosing(router.stream_plan_lines(prompt="test")) as stream:
+                self.assertEqual((await anext(stream))[:2], ("codex-acp:test", 'answer "text"'))
+            self.assertEqual(router.budget.output_tokens, (len(output) + 3) // 4)
+            self.assertEqual(router.budget.calls, 2)
