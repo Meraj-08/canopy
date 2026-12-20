@@ -1,11 +1,13 @@
 """Subscription routing with synthetic provider and desktop boundaries."""
+import asyncio
 import json
+import uuid
 import unittest
 from dataclasses import replace
 from unittest.mock import AsyncMock, patch
 
 from canopy_brain.egress.policy import EgressViolation
-from canopy_brain.protocol import AXElement, ExecutionMode
+from canopy_brain.protocol import AXElement, Envelope, ExecutionMode, make_owner_proof
 from canopy_brain.provider_routes import AcpSession, Billing, Capability, Identity, ModelOffer, RouteEvidence
 from canopy_brain.providers import ModelRouter, parse_provider_spec
 from canopy_brain.server import BrainSession, CanopyBrainServer
@@ -146,3 +148,70 @@ class SubscriptionRuntime(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((status["code"], result), ("billing_unverified", 1))
             self.assertIsNone(status["quota_available"])
             self.assertIs(status["no_paid_fallback"], False)
+
+
+    async def test_wire_switch_queues_during_work_and_changes_only_at_planner_boundary(self):
+        token = "t" * 32
+        nonce = "fixture"
+        request_id = str(uuid.uuid4())
+        server = CanopyBrainServer(owner_token=token)
+        received = asyncio.Queue()
+        sent = asyncio.Queue()
+        waiting = asyncio.Event()
+        release = asyncio.Event()
+        sub = adapter(SECONDARY)
+
+        class Socket:
+            async def __aiter__(self):
+                while (message := await received.get()) is not None:
+                    yield message
+
+            async def send(self, wire):
+                sent.put_nowait(Envelope.from_json(wire))
+
+        def submit(kind, session=None, **data):
+            received.put_nowait(Envelope(kind, data, session=session).to_json())
+
+        async def read(kind):
+            event = await asyncio.wait_for(sent.get(), 2)
+            self.assertEqual(event.type, kind)
+            return event
+
+        async def run_task(session, text):
+            waiting.set()
+            await release.wait()
+            with session.router.task_scope():
+                provider, _, _ = await session.router.stream_plan(prompt=text)
+            self.assertIs(session.router.budget, session.budget)
+            return {"task": {"status": "completed", "provider": provider}}
+
+        with patch.object(BrainSession, "run_task", new=run_task), patch(
+            "canopy_brain.subscription.make_adapter", return_value=sub
+        ) as create:
+            connection = asyncio.create_task(server.handle_connection(Socket()))
+            try:
+                submit("session.create", owner_nonce=nonce, owner_proof=make_owner_proof(token, nonce),
+                       capabilities=["planner.model.switch", "task.started"])
+                created = await read("session.created")
+                sid = created.session
+                self.assertIn("planner.model.switch", created.data["capabilities"])
+                submit("input.text.append", sid, text="Continue from verified feedback")
+                await read("task.started")
+                await asyncio.wait_for(waiting.wait(), 2)
+                submit("planner.model.switch", sid, request_id=request_id,
+                       provider=f"{SECONDARY}:model", subscription_allow_cloud=True)
+                pending = await read("planner.model.switch.result")
+                self.assertEqual(pending.data, {"request_id": request_id, "status": "pending"})
+                create.assert_not_called()
+                release.set()
+                applied = await read("planner.model.switch.result")
+                self.assertEqual(applied.data["status"], "applied")
+                active = await read("planner.model.active")
+                self.assertEqual(active.data["provider"], f"{SECONDARY}:model")
+                outcome = await read("task.updated")
+                self.assertEqual(outcome.data["task"]["provider"], f"{SECONDARY}:model")
+                sub.complete.assert_awaited_once()
+                self.assertEqual(sub.complete.await_args.kwargs["user"], "Continue from verified feedback")
+            finally:
+                received.put_nowait(None)
+                await asyncio.wait_for(connection, 2)

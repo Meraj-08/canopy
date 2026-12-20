@@ -38,7 +38,7 @@ from .protocol import (
     verify_owner_proof,
 )
 from .providers import (BudgetGuard, ModelRouter, ProviderSpec, compute_route_digest,
-                        parse_provider_spec, validate_subscription_chain)
+                        parse_provider_spec, SubscriptionPlannerAdapter, validate_subscription_chain)
 from .recovery import run_live_plan, challenge_visible, describe
 from .routines import RoutineEngine
 from .review import PendingReview, review_edit
@@ -146,9 +146,6 @@ class BrainSession:
             else "canopy_uses_planner"
         )
         self.budget = BudgetGuard(max_usd=max_cost_usd, strict_cap=True)
-        self.subscription_enabled = validate_subscription_chain(specs)
-        self.subscription_allow_cloud = subscription_allow_cloud
-        self.subscription_allow_fallback = subscription_allow_fallback
         self.router = ModelRouter(
             specs, budget=self.budget, egress=self.egress, local_only=self.local_only,
             subscription_allow_cloud=subscription_allow_cloud,
@@ -200,8 +197,8 @@ class BrainSession:
             stt_backend=stt_backend,
             integration_mode=self.integration_mode,
             strict_cap=self.budget.strict_cap,
-            subscription_allow_cloud=self.subscription_allow_cloud,
-            subscription_allow_fallback=self.subscription_allow_fallback,
+            subscription_allow_cloud=self.router.subscription_allow_cloud,
+            subscription_allow_fallback=self.router.subscription_allow_fallback,
         )
 
     def stop_all(self) -> None:
@@ -750,10 +747,8 @@ class BrainSession:
 
     async def run_task(self, text: str, *, routine_param: str = "") -> dict[str, Any]:
         """Run an end-to-end user request through instant, routine, and planner paths."""
-        if self.subscription_enabled:
-            with self.router.task_scope():
-                return await self._run_task(text, routine_param=routine_param)
-        return await self._run_task(text, routine_param=routine_param)
+        with self.router.task_scope():
+            return await self._run_task(text, routine_param=routine_param)
 
     async def _run_task(self, text: str, *, routine_param: str) -> dict[str, Any]:
         admission_ns = now_monotonic_ns()
@@ -1068,6 +1063,9 @@ class CanopyBrainServer:
             if self.owner_token and "voice.observe" in requested:
                 reply["capabilities"].append("voice.observe")
         if self.owner_token:
+            if (len(self.owner_token) >= 32 and self.host in LOOPBACK_HOSTS
+                    and isinstance(requested, list) and "planner.model.switch" in requested):
+                reply["capabilities"].append("planner.model.switch")
             key = self.owner_token.encode()
             session.permits = PermitIssuer(secret=key)
             session.desktop = DesktopDispatch(session.session_id, websocket.send, self.action_timeout)
@@ -1090,10 +1088,85 @@ class CanopyBrainServer:
         last_observed_command = None
         accept_screen = False
         accept_screen_gen: int | None = None
+        switch_enabled = False
+        pending_model: tuple[str, list[ProviderSpec]] | None = None
+        idle_switch: asyncio.Task | None = None
+        last_active_model: str | None = None
 
         async def emit(kind: str, data: dict[str, Any]) -> None:
             sid = session.session_id if session else None
             await websocket.send(Envelope(kind, data, session=sid).to_json())
+
+        async def switch_result(request_id: str, status: str, **data: str) -> None:
+            await emit("planner.model.switch.result", {"request_id": request_id, "status": status, **data})
+
+        async def apply_model_switch() -> None:
+            nonlocal pending_model
+            if idle_switch and idle_switch is not asyncio.current_task() and not idle_switch.done():
+                await asyncio.shield(idle_switch)
+                return
+            if pending_model is None:
+                return
+            request_id, specs = pending_model
+            try:
+                await SubscriptionPlannerAdapter(specs[0]).probe()
+                if session.stopped or session.egress.local_only_mode:
+                    raise SubscriptionError("privacy_blocked", "Session disallows subscription access.")
+                session.router.select_subscription(specs)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                code = exc.code if isinstance(exc, SubscriptionError) else "unavailable"
+                await switch_result(request_id, "failed", code=code)
+            else:
+                await switch_result(request_id, "applied", provider=specs[0].full_name)
+            finally:
+                pending_model = None
+
+        async def planner_active(provider: str) -> None:
+            nonlocal last_active_model
+            if provider != last_active_model:
+                await emit("planner.model.active", {"provider": provider})
+                last_active_model = provider
+
+        async def request_model_switch(env: Envelope) -> None:
+            nonlocal idle_switch, pending_model
+            try:
+                request_id = str(uuid.UUID(env.data.get("request_id", "")))
+            except (AttributeError, TypeError, ValueError):
+                await emit("error", {"code": "bad_model_switch", "message": "Invalid model switch request."})
+                return
+            if not switch_enabled or env.session != session.session_id:
+                await switch_result(request_id, "failed", code="unauthorized")
+                return
+            if (env.data.get("subscription_allow_cloud") is not True or session.stopped
+                    or session.egress.local_only_mode):
+                await switch_result(request_id, "failed", code="privacy_blocked")
+                return
+            if pending_model is not None:
+                await switch_result(request_id, "failed", code="busy")
+                return
+            primary = env.data.get("provider")
+            fallback = env.data.get("fallback_provider")
+            raw_specs = [primary] if fallback is None else [primary, fallback]
+            try:
+                if any(
+                    not isinstance(spec, str) or "," in spec or len(spec) > 256
+                    or any(ord(c) < 32 for c in spec)
+                    for spec in raw_specs
+                ):
+                    raise ValueError
+                specs = [parse_provider_spec(spec) for spec in raw_specs]
+                if (any(spec.vendor not in SUBSCRIPTION_ROUTES for spec in specs)
+                        or len(set(specs)) != len(specs)):
+                    raise ValueError
+            except ValueError:
+                await switch_result(request_id, "failed", code="unsupported")
+                return
+            await switch_result(request_id, "pending")
+            pending_model = (request_id, specs)
+            if worker is None or worker.done():
+                idle_switch = asyncio.create_task(apply_model_switch())
 
         async def run(text: str | None) -> None:
             if task_events:
@@ -1119,9 +1192,11 @@ class CanopyBrainServer:
             except Exception:
                 # Avoid leaking provider error bodies, credentials or raw desktop text.
                 if not task_events:
+                    await apply_model_switch()
                     await emit("error", {"code": "task_failed", "message": "Planning or dispatch failed"})
                     return
                 outcome = {"task": {"status": "failed", "summary": "Planning or dispatch failed"}}
+            await apply_model_switch()
             await emit("task.updated", outcome)
             await emit("budget.update", session.budget.report())
 
@@ -1170,15 +1245,21 @@ class CanopyBrainServer:
             return worker
 
         async def interrupt() -> None:
+            model = pending_model
             if pending := cancel_worker():
                 await emit("task.updated", {"task": {"status": "stopped", "summary": "Interrupted"}})
                 await asyncio.gather(pending, return_exceptions=True)
+                if model is not None and pending_model is None:
+                    await switch_result(model[0], "failed", code="cancelled")
 
         async def voice_error(message: str) -> None:
             await emit("error", {"code": "voice_error", "message": message})
 
         async def shutdown(reason: str) -> None:
-            nonlocal voice
+            nonlocal voice, pending_model
+            model, pending_model = pending_model, None
+            if idle_switch and not idle_switch.done():
+                idle_switch.cancel()
             # No yield until input, review, planning and transcription are revoked.
             session.mic_authorized = False
             pending = cancel_worker()
@@ -1192,7 +1273,11 @@ class CanopyBrainServer:
                 session.stop_all()
             if pending:
                 jobs.add(pending)
+            if idle_switch and not idle_switch.done():
+                jobs.add(idle_switch)
             try:
+                if model and reason != "disconnect":
+                    await switch_result(model[0], "failed", code="cancelled")
                 if reason == "live.stop":
                     if pending:
                         await emit("task.updated", {"task": {"status": "stopped", "summary": "Interrupted"}})
@@ -1235,13 +1320,19 @@ class CanopyBrainServer:
                     self.sessions[session.session_id] = session
                     task_events = "task.started" in reply["capabilities"]
                     refresh_voice = "voice.observe" in reply["capabilities"]
+                    switch_enabled = "planner.model.switch" in reply["capabilities"]
+                    if switch_enabled:
+                        session.router.before_planner_turn = apply_model_switch
+                        session.router.on_planner_success = planner_active
                     await emit("session.created", reply)
                     continue
                 if (session is None or env.session not in (None, session.session_id)
                         or (task_events and env.session is None)):
                     await emit("error", {"code": "no_session", "message": "Session mismatch"})
                     continue
-                if env.type == "confirm.reply":
+                if env.type == "planner.model.switch":
+                    await request_model_switch(env)
+                elif env.type == "confirm.reply":
                     if (env.session != session.session_id or not session.review
                             or not session.review.resolve(env)):
                         await emit("error", {"code": "unexpected_review", "message": "No matching review"})

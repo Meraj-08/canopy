@@ -14,7 +14,7 @@ import json
 import os
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -656,6 +656,30 @@ class GeminiAdapter(BaseAdapter):
 class SubscriptionPlannerAdapter(BaseAdapter):
     """Bridge one complete planner response into Canopy's command stream."""
 
+    async def _check(
+        self, adapter: subscription.SubscriptionAdapter, *, image: bool, allow_cloud: bool,
+    ) -> None:
+        required = {Capability.TEXT}
+        if image:
+            required.add(Capability.IMAGE_INPUT)
+        route = self.spec.vendor
+        request = RouteRequest(
+            route, self.spec.model, Billing.INCLUDED,
+            required=frozenset(required), allow_cloud=allow_cloud,
+        )
+        evidence = await adapter.discover()
+        readiness = select_route(request, evidence)
+        if readiness.code == "quota_unavailable":
+            code = "quota_exhausted" if evidence.quota_available is False else "quota_unknown"
+            raise subscription.SubscriptionError(code, readiness.detail)
+        if not readiness.ready and readiness.acp_config is None:
+            raise subscription.SubscriptionError(readiness.code, readiness.detail)
+
+    async def probe(self) -> None:
+        async with asyncio.timeout(20):
+            async with subscription.open_adapter(self.spec.vendor) as adapter:
+                await self._check(adapter, image=False, allow_cloud=True)
+
     async def plan(
         self,
         *,
@@ -665,23 +689,9 @@ class SubscriptionPlannerAdapter(BaseAdapter):
         before_prompt: Callable[[], None],
         allow_cloud: bool,
     ) -> str:
-        required = {Capability.TEXT}
-        if frame is not None:
-            required.add(Capability.IMAGE_INPUT)
-        route = self.spec.vendor
-        request = RouteRequest(
-            route, self.spec.model, Billing.INCLUDED,
-            required=frozenset(required), allow_cloud=allow_cloud,
-        )
         async with asyncio.timeout(30):
-            async with subscription.open_adapter(route) as adapter:
-                evidence = await adapter.discover()
-                readiness = select_route(request, evidence)
-                if readiness.code == "quota_unavailable":
-                    code = "quota_exhausted" if evidence.quota_available is False else "quota_unknown"
-                    raise subscription.SubscriptionError(code, readiness.detail)
-                if not readiness.ready and readiness.acp_config is None:
-                    raise subscription.SubscriptionError(readiness.code, readiness.detail)
+            async with subscription.open_adapter(self.spec.vendor) as adapter:
+                await self._check(adapter, image=frame is not None, allow_cloud=allow_cloud)
                 if frame is not None and not frame.startswith(b"\x89PNG\r\n\x1a\n"):
                     raise subscription.SubscriptionError("unsupported", "This subscription adapter requires a PNG image.")
                 before_prompt()
@@ -761,6 +771,18 @@ class ModelRouter:
         self.cooldown_s = cooldown_s
         self._circuits: dict[str, _CircuitState] = {s.full_name: _CircuitState() for s in specs}
         self.last_timing: dict[str, Any] | None = None
+        self.before_planner_turn: Callable[[], Awaitable[None]] | None = None
+        self.on_planner_success: Callable[[str], Awaitable[None]] | None = None
+
+    def select_subscription(self, specs: list[ProviderSpec]) -> None:
+        self.has_subscription = validate_subscription_chain(specs)
+        self.specs = specs
+        self.adapters = [build_adapter(spec, egress=self.egress) for spec in specs]
+        self._circuits = {spec.full_name: _CircuitState() for spec in specs}
+        self.subscription_allow_cloud = True
+        self.subscription_allow_fallback = len(specs) > 1
+        if self._task_route.get() is not None:
+            self._task_route.set(0)
 
     @contextmanager
     def task_scope(self):
@@ -794,6 +816,9 @@ class ModelRouter:
     ) -> tuple[str, list[str], float]:
         """Stream lines from the first healthy, policy-approved provider within pre-flight budget."""
         self.last_timing = None
+        snapshot = self.subscription_snapshot() if self.subscription_snapshot else None
+        if self.before_planner_turn:
+            await self.before_planner_turn()
         self.budget.check_before_call()
         now = time.monotonic()
         last_err: Exception | None = None
@@ -805,7 +830,6 @@ class ModelRouter:
         end = len(self.adapters)
         if self.has_subscription and not self.subscription_allow_fallback:
             end = 1
-        snapshot = self.subscription_snapshot() if self.has_subscription and self.subscription_snapshot else None
 
         for index in range(start, end):
             adapter = self.adapters[index]
@@ -882,6 +906,8 @@ class ModelRouter:
                 self._circuits[name] = _CircuitState()  # reset on success
                 est_out = max(1, sum(len(l) for l in lines) // 4)
                 self.budget.settle(res, est_in, est_out)
+                if self.on_planner_success:
+                    await self.on_planner_success(name)
                 return name, lines, latency_ms
             except asyncio.CancelledError:
                 if isinstance(adapter, SubscriptionPlannerAdapter) and not submitted:
