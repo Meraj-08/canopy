@@ -259,6 +259,67 @@ class TranscriptionTests(_TransportCase):
             self.assertEqual(result.text, "Canopy, open Calculator")
             self.assertIsNone(result.confidence)
 
+    async def test_hindi_vowel_marks_distinguish_open_from_play(self) -> None:
+        phrase = "कैनोपी, कैलकुलेटर खोलो"
+
+        async def swapped(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json=_verbose(
+                phrase, "hindi", 0.99,
+                words=[
+                    {"word": " कैनोपी", "probability": 0.99},
+                    {"word": " कैलकुलेटर", "probability": 0.99},
+                    {"word": " खेलो", "probability": 0.99},
+                ],
+            ))
+
+        async def swapped_tokens(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={
+                "text": phrase,
+                "language": "hindi",
+                "segments": [{"text": phrase, "tokens": [
+                    {"text": " कैनोपी", "p": 0.99},
+                    {"text": " कैलकुलेटर", "p": 0.99},
+                    {"text": " खेलो", "p": 0.99},
+                ]}],
+            })
+
+        async def matched(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json=_verbose(
+                phrase, "hindi", 0.99,
+                words=[
+                    {"word": "कैनोपी,", "probability": 0.99},
+                    {"word": " कैलकुलेटर", "probability": 0.99},
+                    {"word": " खोलो", "probability": 0.97},
+                ],
+            ))
+
+        for handler in (swapped, swapped_tokens):
+            result = await self.client(handler).transcribe(_pcm(), sample_rate=16_000, language_hint="hi")
+            self.assertEqual(result.text, phrase)
+            self.assertIsNone(result.confidence)
+        matched_result = await self.client(matched).transcribe(_pcm(), sample_rate=16_000, language_hint="hi")
+        self.assertEqual(matched_result.confidence, 0.97)
+
+    async def test_internal_newline_reaches_classification(self) -> None:
+        spoken = "Canopy, open Calculator\nclose Safari"
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json=_verbose(
+                spoken, "english", 0.99,
+                words=[
+                    {"word": " Canopy", "probability": 0.99},
+                    {"word": " open", "probability": 0.99},
+                    {"word": " Calculator", "probability": 0.99},
+                    {"word": " close", "probability": 0.99},
+                    {"word": " Safari", "probability": 0.99},
+                ],
+            ))
+
+        result = await self.client(handler).transcribe(_pcm(), sample_rate=16_000, language_hint="en")
+        self.assertEqual(result.text, spoken)
+        self.assertEqual(result.confidence, 0.99)
+        self.assertIn("\n", result.text)
+
     async def test_token_probability_objects_are_evidence_and_ids_are_not(self) -> None:
         async def objects(request: httpx.Request) -> httpx.Response:
             return httpx.Response(200, json={
@@ -431,7 +492,9 @@ class TranscriptionTests(_TransportCase):
 
 
 class PipelineTests(unittest.IsolatedAsyncioTestCase):
-    async def _run(self, payload: dict) -> tuple[asyncio.Queue, asyncio.Queue, LiveSession]:
+    async def _run(
+        self, payload: dict, *, language_hint: str = "hi",
+    ) -> tuple[asyncio.Queue, asyncio.Queue, LiveSession]:
         requests: list[str] = []
 
         async def handler(request: httpx.Request) -> httpx.Response:
@@ -450,7 +513,7 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         )
         self.addAsyncCleanup(voice.stop)
         live.start()
-        self.assertTrue(voice.start("hi"))
+        self.assertTrue(voice.start(language_hint))
         self.assertEqual(voice.provider, "whisper.cpp-server")
         voice.feed(1, SENTENCE)
         for _ in range(100):
@@ -491,6 +554,39 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         ))
         self.assertTrue(commands.empty())
         self.assertEqual(await asyncio.wait_for(errors.get(), 1), "कृपया अपना अनुरोध लिखकर पुष्टि करें।")
+
+    async def test_different_hindi_verb_is_not_evidence_for_open(self) -> None:
+        commands, errors, _live = await self._run(_verbose(
+            "कैनोपी, कैलकुलेटर खोलो",
+            "hindi",
+            0.99,
+            words=[
+                {"word": " कैनोपी", "probability": 0.99},
+                {"word": " कैलकुलेटर", "probability": 0.99},
+                {"word": " खेलो", "probability": 0.99},
+            ],
+        ))
+        self.assertTrue(commands.empty())
+        self.assertEqual(await asyncio.wait_for(errors.get(), 1), "कृपया अपना अनुरोध लिखकर पुष्टि करें।")
+
+    async def test_newline_compound_command_stays_written(self) -> None:
+        commands, errors, _live = await self._run(_verbose(
+            "Canopy, open Calculator\nclose Safari",
+            "english",
+            0.99,
+            words=[
+                {"word": " Canopy", "probability": 0.99},
+                {"word": " open", "probability": 0.99},
+                {"word": " Calculator", "probability": 0.99},
+                {"word": " close", "probability": 0.99},
+                {"word": " Safari", "probability": 0.99},
+            ],
+        ), language_hint="en")
+        self.assertTrue(commands.empty())
+        self.assertEqual(
+            await asyncio.wait_for(errors.get(), 1),
+            "Please confirm your request in writing.",
+        )
 
     async def test_low_probability_does_not_dispatch(self) -> None:
         commands, errors, _live = await self._run(

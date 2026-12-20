@@ -12,6 +12,7 @@ import asyncio
 import json
 import math
 import re
+import unicodedata
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -147,8 +148,16 @@ def _has_word_entries(segments: object) -> bool:
 
 
 def _compact_label(text: str) -> str:
-    """Letters and digits only, so punctuation and spacing cannot hide a missing word."""
-    return "".join(ch.lower() for ch in text if ch.isalnum())
+    """Compare letters, numbers, and combining marks. Punctuation and spaces are ignored.
+
+    Devanagari vowel signs are marks, not alphanumeric characters. Dropping them
+    makes खेलो and खोलो look identical.
+    """
+    normalized = unicodedata.normalize("NFC", text).casefold()
+    return "".join(
+        ch for ch in normalized
+        if unicodedata.category(ch)[0] in {"L", "M", "N"}
+    )
 
 
 def _covers_transcript(transcript: str, labels: list[str]) -> bool:
@@ -281,7 +290,9 @@ def _validate_transcript(body: object, *, selected: str | None) -> tuple[str, st
         raise WhisperServerError("whisper-server transcript failed validation")
     if "[_" in raw_text or "<|" in raw_text:
         raise WhisperServerError("whisper-server transcript failed validation")
-    text = " ".join(raw_text.split())
+    # Keep line breaks so a second command on the next line stays a compound request.
+    text = "\n".join(" ".join(line.split()) for line in raw_text.replace("\r\n", "\n").replace("\r", "\n").split("\n"))
+    text = text.strip("\n")
     if len(text) > _MAX_TRANSCRIPT_CHARS:
         raise WhisperServerError("whisper-server transcript failed validation")
     segments = body.get("segments")
