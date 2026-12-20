@@ -26,6 +26,7 @@ from canopy_brain.subscription_grok import (
 )
 
 PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+JPEG_BYTES = b"\xff\xd8\xff\xe0" + b"\x00" * 16
 
 
 class _FakeStdin:
@@ -438,12 +439,12 @@ class GrokSubscriptionTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertIn('done "Completed"', out1)
 
-                # Second turn must open fresh session/new on same connection.
+                # Second turn must open fresh session/new on same connection and accept JPEG frames.
                 out2 = await adapter.complete(
                     model="grok-4.7",
                     system="You are Canopy",
                     user="Second turn",
-                    images=[],
+                    images=[JPEG_BYTES],
                 )
                 self.assertIn('say "Grok planned"', out2)
 
@@ -451,6 +452,9 @@ class GrokSubscriptionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(methods.count("initialize"), 1)
                 self.assertEqual(methods.count("authenticate"), 1)
                 self.assertEqual(methods.count("session/new"), 2)
+                prompt_msgs = [m for m in proc.received if m.get("method") == "session/prompt"]
+                self.assertEqual(prompt_msgs[0]["params"]["prompt"][1]["mimeType"], "image/png")
+                self.assertEqual(prompt_msgs[1]["params"]["prompt"][1]["mimeType"], "image/jpeg")
 
                 # Third-party model refused even if called directly.
                 with self.assertRaises(SubscriptionError) as tp_err:

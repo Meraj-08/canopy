@@ -97,10 +97,11 @@ GROK_ACP_ROUTE = Route(
         "ensure Grok reports available weekly included quota, and disable paid "
         "additional usage / auto top-up at grok.com/dashboard/billing."
     ),
-    acp_command=("grok", "agent", "stdio"),
+    acp_command=("grok", "agent", "--no-leader", "stdio"),
 )
 
 _RPC_LINE_LIMIT = 4 * 1024 * 1024
+
 
 # Metered API-key and endpoint override variables stripped from every child
 # process so Grok Build cannot silently route through metered XAI_API_KEY.
@@ -971,9 +972,15 @@ class GrokSubscriptionAdapter:
         if self._closed:
             raise SubscriptionError("unavailable", "Grok Build subscription adapter is closed.")
 
+        encoded_images: list[tuple[str, bytes]] = []
         for img in images:
-            if not isinstance(img, (bytes, bytearray)) or image_mime_type(img) is None:
+            if not isinstance(img, (bytes, bytearray)):
                 raise SubscriptionError("unsupported", "Subscription planner images must be JPEG or PNG.")
+            raw_img = bytes(img)
+            mime = image_mime_type(raw_img)
+            if mime is None:
+                raise SubscriptionError("unsupported", "Subscription planner images must be JPEG or PNG.")
+            encoded_images.append((mime, raw_img))
 
         if self._evidence is None:
             await self.discover()
@@ -1026,12 +1033,12 @@ class GrokSubscriptionAdapter:
         prompt_blocks: list[dict[str, Any]] = [
             {"type": "text", "text": _format_planner_prompt(system, user)},
         ]
-        for img in images:
+        for mime, raw_img in encoded_images:
             prompt_blocks.append(
                 {
                     "type": "image",
-                    "data": base64.b64encode(bytes(img)).decode("ascii"),
-                    "mimeType": image_mime_type(img),
+                    "data": base64.b64encode(raw_img).decode("ascii"),
+                    "mimeType": mime,
                 }
             )
 

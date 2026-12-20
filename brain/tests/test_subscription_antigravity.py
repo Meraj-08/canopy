@@ -30,6 +30,7 @@ from canopy_brain.subscription_antigravity import (
 )
 
 PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+JPEG_BYTES = b"\xff\xd8\xff\xe0" + b"\x00" * 16
 
 
 class _FakeStdin:
@@ -376,6 +377,7 @@ class AntigravitySubscriptionTests(unittest.IsolatedAsyncioTestCase):
                         json.dumps(
                             {
                                 "plan": "Google AI Pro",
+                                "useG1Credits": False,
                                 "quotas": [
                                     {"group": "Gemini models", "remainingPercent": 72},
                                     {"group": "Claude models", "remainingPercent": 0},
@@ -448,12 +450,13 @@ class AntigravitySubscriptionTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertIn('done "Planned"', out1)
 
-                # Second turn must open a fresh session/new on the SAME connection (no 2nd initialize).
+                # Second turn must open a fresh session/new on the SAME connection (no 2nd initialize)
+                # and accept JPEG frames matching canopy_brain.subscription.image_mime_type.
                 out2 = await adapter.complete(
                     model="gemini-4-neon-medium",
                     system="You are Canopy",
                     user="Second isolated turn",
-                    images=[],
+                    images=[JPEG_BYTES],
                 )
                 self.assertIn('say "Ready"', out2)
 
@@ -461,6 +464,9 @@ class AntigravitySubscriptionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(methods.count("initialize"), 1)
                 self.assertEqual(methods.count("session/new"), 2)
                 self.assertEqual(methods.count("session/set_config_option"), 2)
+                prompt_msgs = [m for m in proc.received if m.get("method") == "session/prompt"]
+                self.assertEqual(prompt_msgs[0]["params"]["prompt"][1]["mimeType"], "image/png")
+                self.assertEqual(prompt_msgs[1]["params"]["prompt"][1]["mimeType"], "image/jpeg")
 
                 # Verify clientCapabilities explicitly disabled fs and terminal.
                 init_msg = next(m for m in proc.received if m.get("method") == "initialize")
@@ -479,13 +485,15 @@ class AntigravitySubscriptionTests(unittest.IsolatedAsyncioTestCase):
                     )
                 self.assertEqual(claude_err.exception.code, "quota_exhausted")
 
-                jpeg_turn = await adapter.complete(
-                    model="gemini-4-neon-medium", system="sys", user="usr",
-                    images=[b"\xff\xd8\xff\xe0jpeg"],
-                )
-                self.assertTrue(jpeg_turn)
-                jpeg_prompt = [r for r in proc.received if r.get("method") == "session/prompt"][-1]
-                self.assertEqual(jpeg_prompt["params"]["prompt"][-1]["mimeType"], "image/jpeg")
+                # Verify unsupported image bytes rejected.
+                with self.assertRaises(SubscriptionError) as img_err:
+                    await adapter.complete(
+                        model="gemini-4-neon-medium",
+                        system="sys",
+                        user="usr",
+                        images=[b"GIF89a-unsupported"],
+                    )
+                self.assertEqual(img_err.exception.code, "unsupported")
             finally:
                 await adapter.aclose()
                 await adapter.aclose()  # idempotent
@@ -526,6 +534,33 @@ class AntigravitySubscriptionTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await adapter.aclose()
 
+            # Also fail closed when settings.json has useG1Credits=false but
+            # `agy usage --json` omits explicit overage-disabled fields.
+            settings.write_text(json.dumps({"useG1Credits": False}), encoding="utf-8")
+            proc2 = _FakeAcpProcess(_standard_agy_handler())
+
+            async def process_factory2(argv, cwd, env):
+                return proc2
+
+            adapter2 = AntigravitySubscriptionAdapter(
+                binary=binary,
+                settings_path=settings,
+                command_runner=cmd_runner,
+                process_factory=process_factory2,
+            )
+            try:
+                evidence2 = await adapter2.discover()
+                self.assertTrue(evidence2.available)
+                self.assertIs(evidence2.quota_available, True)
+                self.assertFalse(evidence2.no_paid_fallback)
+                req = RouteRequest(ROUTE_ID, "gemini-4-neon-medium", Billing.INCLUDED, allow_cloud=True)
+                self.assertEqual(select_route(req, evidence2).code, "billing_unverified")
+                with self.assertRaises(SubscriptionError) as err2:
+                    await adapter2.complete(model="gemini-4-neon-medium", system="s", user="u", images=[])
+                self.assertEqual(err2.exception.code, "billing_unverified")
+            finally:
+                await adapter2.aclose()
+
     async def test_permission_request_tool_call_and_nested_tool_output_denied(self):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -536,7 +571,7 @@ class AntigravitySubscriptionTests(unittest.IsolatedAsyncioTestCase):
             async def cmd_runner(argv, env, timeout):
                 if argv[1:] == ("login", "--status"):
                     return 0, "", ""
-                return 0, json.dumps({"quotas": [{"group": "Gemini", "remainingPercent": 90}]}), ""
+                return 0, json.dumps({"useG1Credits": False, "quotas": [{"group": "Gemini", "remainingPercent": 90}]}), ""
 
             cases = [
                 (
@@ -631,7 +666,7 @@ class AntigravitySubscriptionTests(unittest.IsolatedAsyncioTestCase):
             async def cmd_runner(argv, env, timeout):
                 if argv[1:] == ("login", "--status"):
                     return 0, "", ""
-                return 0, json.dumps({"quotas": [{"group": "Gemini", "remainingPercent": 40}]}), ""
+                return 0, json.dumps({"useG1Credits": False, "quotas": [{"group": "Gemini", "remainingPercent": 40}]}), ""
 
             adapter = AntigravitySubscriptionAdapter(
                 binary=binary,
@@ -667,7 +702,7 @@ class AntigravitySubscriptionTests(unittest.IsolatedAsyncioTestCase):
             async def cmd_runner(argv, env, timeout):
                 if argv[1:] == ("login", "--status"):
                     return 0, "", ""
-                return 0, json.dumps({"quotas": [{"group": "Gemini", "remainingPercent": 80}]}), ""
+                return 0, json.dumps({"useG1Credits": False, "quotas": [{"group": "Gemini", "remainingPercent": 80}]}), ""
 
             # Auth required on session/new (-32000) -> discover returns available=False, identity=None.
             auth_proc = _FakeAcpProcess(_standard_agy_handler(auth_error_on_session_new=True))

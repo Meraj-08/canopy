@@ -88,6 +88,7 @@ ANTIGRAVITY_ACP_ROUTE = Route(
 
 _RPC_LINE_LIMIT = 4 * 1024 * 1024
 
+
 # Metered API-key / Vertex / ADC variables stripped from every child process so
 # Antigravity CLI can never silently route through paid API-key or Cloud billing.
 _STRIPPED_ENV_VARS: frozenset[str] = frozenset({
@@ -915,14 +916,17 @@ class AntigravitySubscriptionAdapter:
         )
 
         # Fail closed on paid-overage protection:
-        # Requires readable settings with AI-credit overages off, no GCP project
-        # billing override, and successful `agy usage --json` without PAYG flags.
+        # `--help` confirms `agy usage --json` exists, not that every release
+        # exposes overage/AI-credit JSON fields. Require BOTH clean CLI settings
+        # (overages off, no GCP project billing) AND explicit non-overage proof
+        # in the `agy usage --json` payload before setting no_paid_fallback=True.
         no_paid_fallback = (
             settings.readable
             and settings.overage_enabled is False
             and not settings.gcp_configured
             and usage is not None
             and not usage.overage_or_payg
+            and usage.overage_explicitly_disabled
         )
 
         exact_routing = bool(config_id and offers)
@@ -965,9 +969,15 @@ class AntigravitySubscriptionAdapter:
         if self._closed:
             raise SubscriptionError("unavailable", "Antigravity subscription adapter is closed.")
 
+        encoded_images: list[tuple[str, bytes]] = []
         for img in images:
-            if not isinstance(img, (bytes, bytearray)) or image_mime_type(img) is None:
+            if not isinstance(img, (bytes, bytearray)):
                 raise SubscriptionError("unsupported", "Subscription planner images must be JPEG or PNG.")
+            raw_img = bytes(img)
+            mime = image_mime_type(raw_img)
+            if mime is None:
+                raise SubscriptionError("unsupported", "Subscription planner images must be JPEG or PNG.")
+            encoded_images.append((mime, raw_img))
 
         if self._evidence is None:
             await self.discover()
@@ -1024,12 +1034,12 @@ class AntigravitySubscriptionAdapter:
         prompt_blocks: list[dict[str, Any]] = [
             {"type": "text", "text": _format_planner_prompt(system, user)},
         ]
-        for img in images:
+        for mime, raw_img in encoded_images:
             prompt_blocks.append(
                 {
                     "type": "image",
-                    "data": base64.b64encode(bytes(img)).decode("ascii"),
-                    "mimeType": image_mime_type(img),
+                    "data": base64.b64encode(raw_img).decode("ascii"),
+                    "mimeType": mime,
                 }
             )
 
