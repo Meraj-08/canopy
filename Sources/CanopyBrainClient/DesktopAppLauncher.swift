@@ -4,16 +4,7 @@ import AppKit
 /// filesystem path, AppleScript, or command-line arguments.
 @MainActor
 enum DesktopAppLauncher {
-    static let applications = [
-        "calculator": "com.apple.calculator", "textedit": "com.apple.TextEdit",
-        "safari": "com.apple.Safari", "google chrome": "com.google.Chrome",
-        "finder": "com.apple.finder", "notes": "com.apple.Notes",
-        "preview": "com.apple.Preview", "calendar": "com.apple.iCal",
-        "photos": "com.apple.Photos", "maps": "com.apple.Maps",
-        "music": "com.apple.Music", "freeform": "com.apple.freeform",
-        "photo booth": "com.apple.PhotoBooth", "adobe photoshop": "com.adobe.Photoshop",
-        "chatgpt": "com.openai.chat", "codex": "com.openai.codex"
-    ]
+    static let applications = OpenGoalReview.applications
 
     struct Sample {
         let pid: pid_t
@@ -71,7 +62,7 @@ enum DesktopAppLauncher {
         let workspace = NSWorkspace.shared
         guard action.kind == "open", let name = action.args.target,
               let bundle = applications[name.lowercased()],
-              let url = workspace.urlForApplication(withBundleIdentifier: bundle),
+              let url = OpenGoalReview.uniqueApplication(for: bundle),
               !Task.isCancelled else { return .refused("Unsupported or unavailable application") }
         guard Bundle(url: url)?.bundleIdentifier == bundle else {
             return .refused("Resolved application bundle identity mismatch for \(bundle)")

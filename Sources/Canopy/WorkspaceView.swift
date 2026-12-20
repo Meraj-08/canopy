@@ -10,11 +10,43 @@ final class GoalDraft: ObservableObject {
     @Published var prompts = false
     @Published var claudeExternalAgent = false
     @Published var voice = MascotExpression.VoiceActivity.idle
-    @Published var text = ""
+    @Published var text = "" {
+        didSet {
+            if openLookup != nil {
+                openLookup?.cancel()
+                openLookup = nil
+                notice = ""
+            }
+        }
+    }
+    private(set) var openLookup: Task<Void, Never>?
     @Published var notice = ""
 
     @Published var pendingTranscript: String?
     @Published var reviewingVoice = false
+
+    /// A resolved alias replaces the draft for review. Only a further explicit
+    /// submission of the canonical goal can enter the normal execution path.
+    func readyToSubmit(isPrivate: Bool, resolve: @escaping @Sendable (String) async -> String? = OpenGoalReview.resolve) -> Bool {
+        openLookup?.cancel()
+        openLookup = nil
+        let refusal = "Canopy needs one supported app. Web links and mail drafts are unavailable. Nothing was sent."
+        switch OpenGoalReview.check(text, isPrivate: isPrivate) {
+        case .unchanged:
+            return true
+        case .refused:
+            notice = isPrivate ? "Open is unavailable in private mode. Nothing was sent." : refusal
+        case .lookup(let name):
+            notice = "Checking application names on this Mac…"
+            openLookup = Task { [weak self] in
+                let goal = await resolve(name)
+                guard !Task.isCancelled, let self else { return }
+                openLookup = nil
+                if let goal { load(goal) } else { notice = refusal }
+            }
+        }
+        return false
+    }
 
     func resetVoiceReview() {
         pendingTranscript = nil
@@ -292,7 +324,8 @@ private struct ConversationWorkspace: View {
     }
 
     private func submitGoal() {
-        guard session.canSubmitDraft, !capturing, draft.pendingTranscript == nil else { return }
+        guard session.canSubmitDraft, !capturing, draft.pendingTranscript == nil,
+              draft.readyToSubmit(isPrivate: store.isPrivate) else { return }
         if session.submitDraft() {
             presentation.voiceOpen = false
             jumpToEntry(session.activeEntryID)
