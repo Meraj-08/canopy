@@ -32,6 +32,12 @@ struct CanopyHUDTests {
         #expect(LiveCommandTimeline.presentation(for: .uncertain).title == "Uncertain")
     }
 
+    @Test func durableBlockedAndUncertainOutcomesGiveDistinctFallbacks() {
+        #expect(LiveCommandTimeline.outcomePresentation(for: .blocked)?.title == "Blocked")
+        #expect(LiveCommandTimeline.outcomePresentation(for: .uncertain)?.title == "Uncertain outcome")
+        #expect(LiveCommandTimeline.outcomePresentation(for: .running) == nil)
+    }
+
     @Test func settingsNeedsAnExplicitRequestAndCannotRestore() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()

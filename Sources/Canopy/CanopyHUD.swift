@@ -269,8 +269,15 @@ struct CanopyHUD: View {
                         .font(.caption)
                 }
                 if voiceAvailable && (editor.voiceOpen || capturingVoice) {
-                    VoiceControls(session: voice, beforeRecording: { fieldFocused = false },
-                                  canRecord: { liveSession.canRecord }, onCommand: reviewTranscript)
+                    VoiceControls(
+                        session: voice,
+                        beforeRecording: {
+                            liveSession.workspaceRecording = false
+                            fieldFocused = false
+                        },
+                        canRecord: { liveSession.canRecord },
+                        onCommand: reviewTranscript
+                    )
                 }
                 if let transcript = editor.transcript {
                     transcriptReview(transcript)

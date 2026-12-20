@@ -84,15 +84,16 @@ struct LiveCommandTimeline: View {
 
     var body: some View {
         let message = pendingReview ?? detail ?? entry?.reply
-        if activity != nil || message != nil || entry?.steps.isEmpty == false {
+        let heading = activity ?? entry.flatMap { Self.outcomePresentation(for: $0.status) }
+        if heading != nil || message != nil || entry?.steps.isEmpty == false {
             VStack(alignment: .leading, spacing: 7) {
                 if pendingReview != nil {
                     Button(action: openReview) {
                         Label("Open pending review", systemImage: "checkmark.shield")
                     }
                     .buttonStyle(.bordered)
-                } else if let activity {
-                    Label(activity.title, systemImage: activity.icon)
+                } else if let heading {
+                    Label(heading.title, systemImage: heading.icon)
                         .font(.callout.weight(.semibold))
                 }
                 if let message {
@@ -127,6 +128,14 @@ struct LiveCommandTimeline: View {
         }
         .font(.caption)
         .accessibilityElement(children: .combine)
+    }
+
+    static func outcomePresentation(for status: ConversationEntry.Status) -> (title: String, icon: String)? {
+        switch status {
+        case .blocked: ("Blocked", "exclamationmark.triangle")
+        case .uncertain: ("Uncertain outcome", "questionmark.circle")
+        case .running, .completed, .preview, .refused, .failed, .stopped, .interrupted: nil
+        }
     }
 
     static func presentation(for verification: ConversationStep.Verification) -> (title: String, icon: String) {
