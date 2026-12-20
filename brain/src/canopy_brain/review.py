@@ -73,14 +73,22 @@ def matches_snapshot(reply: dict, editor: AXElement) -> bool:
                                  editor.enabled, editor.focused, editor.secure)
 
 
-async def review_edit(session: BrainSession, task: TaskRecord, cmd: Command, target: str) -> tuple[str, str]:
-    """Never issue a permit before approval, never accept replacement command arguments."""
+def reviewable_editor(session: BrainSession, cmd: Command, target: str) -> AXElement | None:
+    """Check the exact edit before requesting a decision and again before prompting."""
     editor = editor_for(session, cmd)
     value = cmd.args.get("value") if cmd.kind == CommandKind.AX_SET else cmd.args.get("text")
     if (not editor or not isinstance(value, str) or not value or len(value) > 2048
             or session.active_app != target or session.review is not None
             or session.privacy.scrub_text(value)[1] or "[REDACTED" in value
             or any(unicodedata.category(ch) in ("Cc", "Cf") for ch in value + editor.label)):
+        return None
+    return editor
+
+
+async def review_edit(session: BrainSession, task: TaskRecord, cmd: Command, target: str) -> tuple[str, str]:
+    """Never issue a permit before approval, never accept replacement command arguments."""
+    editor = reviewable_editor(session, cmd, target)
+    if editor is None:
         return "blocked", "No safe, unambiguous editor available for review"
     mode = session.mode
     review = PendingReview(secrets.token_hex(16), session.observation_id,

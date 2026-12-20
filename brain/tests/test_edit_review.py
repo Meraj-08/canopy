@@ -14,15 +14,18 @@ APP = "com.apple.TextEdit"
 
 
 class ReviewFixture(unittest.IsolatedAsyncioTestCase):
+    owner_token = "test-token"
+    server_options = {}
+
     async def asyncSetUp(self):
         self.incoming = asyncio.Queue()
         self.outgoing = asyncio.Queue()
-        self.server = CanopyBrainServer(owner_token="test-token")
+        self.server = CanopyBrainServer(owner_token=self.owner_token, **self.server_options)
         self.handle = asyncio.create_task(self.server.handle_connection(self))
         self.addAsyncCleanup(self.close)
         self.sid = None
         self.post("session.create", owner_nonce="nonce",
-                  owner_proof=make_owner_proof("test-token", "nonce"),
+                  owner_proof=make_owner_proof(self.owner_token, "nonce"),
                   **self.options)
         self.sid = (await self.read("session.created")).session
         self.session = self.server.sessions[self.sid]
@@ -235,7 +238,7 @@ class TestEditReview(ReviewFixture):
         await self.read("error")
         self.approve(key)
         action = (await self.read("action.execute")).data
-        self.post("ax.elements", active_app=APP, elements=[self.field])
+        self.post("ax.elements", cmd_id=action["cmd_id"], active_app=APP, elements=[self.field])
         self.post("action.result", cmd_id=action["cmd_id"], ok=True, verified=True, evidence="AX value matched")
         second = (await self.read("confirm.request")).data
         self.assertNotEqual(second["review_id"], key)

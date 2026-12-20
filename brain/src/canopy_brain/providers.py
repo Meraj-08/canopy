@@ -1,6 +1,6 @@
 """Model-agnostic streaming provider adapters, SmartModelRouter, and BudgetGuard.
 
-Supports OpenAI Responses, Anthropic Messages, Google Gemini, OpenRouter, Ollama,
+Supports OpenAI Chat Completions, Anthropic Messages, Google Gemini, OpenRouter, Ollama,
 LM Studio, vLLM, any OpenAI-compatible endpoint, and deterministic Fake scripts —
 with automatic circuit-breaker failover and live USD/token spend caps.
 """
@@ -15,8 +15,8 @@ import math
 import os
 import re
 import time
-from collections.abc import Awaitable, Callable
-from contextlib import contextmanager
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator
@@ -122,7 +122,7 @@ def _check_no_nested_tool_line(line: str) -> None:
     if not stripped:
         return
     if _FORBIDDEN_TOOL_RE.match(stripped):
-        raise UnexpectedToolCallError(f"Blocked nested tool invocation from planner: {stripped.split()[0]!r}")
+        raise UnexpectedToolCallError("Blocked nested tool invocation from planner")
     if stripped.startswith("{") and stripped.endswith("}"):
         try:
             obj = json.loads(stripped)
@@ -478,11 +478,77 @@ class FakeAdapter(BaseAdapter):
             yield line
 
 
-class OpenAICompatibleAdapter(BaseAdapter):
-    """Thin SSE streaming adapter for OpenAI, OpenRouter, Ollama, LM Studio, and vLLM."""
+# One bounded turn. Count wire bytes (including comments and framing) separately
+# from planner text, which uses the same estimate as the budget reservation.
+_MAX_STREAM_BYTES = 1 << 20
+_MAX_EVENT_BYTES = 64 << 10
+_MAX_OUTPUT_TOKENS = 512
+_MAX_OUTPUT_CHARS = 4 * _MAX_OUTPUT_TOKENS
+_MAX_LINES = 128
+_CLOSE_TIMEOUT_S = 1.0
 
-    def endpoint_url(self) -> str:
-        return f"{(self.spec.base_url or '').rstrip('/')}/chat/completions"
+
+async def _sse_data(response: httpx.Response) -> AsyncGenerator[str, None]:
+    """Decode complete SSE events only. Bound input before decoding or JSON parsing."""
+    total = event_size = 0
+    line = bytearray()
+    data: list[str] = []
+    after_cr = False
+    first = True
+    async for packet in response.aiter_bytes():
+        total += len(packet)
+        if total > _MAX_STREAM_BYTES:
+            raise ValueError("Planner stream too large")
+        for offset, byte in enumerate(packet, total - len(packet) + 1):
+            # A buffered transport can deliver many events without suspending.
+            if offset % 8192 == 0:
+                await asyncio.sleep(0)
+            if after_cr and byte == 10:
+                after_cr = False
+                continue
+            after_cr = byte == 13
+            if byte not in (10, 13):
+                line.append(byte)
+                if len(line) + event_size > _MAX_EVENT_BYTES:
+                    raise ValueError("Planner event too large")
+                continue
+            field = line.decode("utf-8-sig" if first else "utf-8")
+            first = False
+            event_size += len(line) + 1
+            line.clear()
+            if not field:
+                event_size = 0
+                if data:
+                    yield "\n".join(data)
+                    data.clear()
+            elif field.startswith("data:") or field == "data":
+                data.append(field[5:].removeprefix(" "))
+            elif field.startswith("event:") and field[6:].strip() == "error":
+                raise ValueError("Planner stream error")
+    if line or data:
+        raise ValueError("Incomplete planner event")
+
+
+@asynccontextmanager
+async def _http_stream():
+    """Give response and client cleanup their own deadline, including after Stop."""
+    stack = AsyncExitStack()
+    try:
+        yield stack
+    finally:
+        async with asyncio.timeout(_CLOSE_TIMEOUT_S):
+            await stack.aclose()
+
+
+class _SSEAdapter(BaseAdapter):
+    done_marker: str | None = None
+
+    def _request(self, prompt: str, system: str, frame_jpeg: bytes | None) -> tuple[dict, dict]:
+        raise NotImplementedError
+
+    def _decode(self, chunk: dict) -> tuple[str, bool]:
+        """Return a text fragment and whether the provider completed the message."""
+        raise NotImplementedError
 
     async def stream_lines(
         self,
@@ -490,9 +556,67 @@ class OpenAICompatibleAdapter(BaseAdapter):
         prompt: str,
         system: str = CANOPY_PLANNER_SYSTEM_PROMPT,
         frame_jpeg: bytes | None = None,
-    ) -> AsyncIterator[str]:
+        on_fragment: Callable[[str], None] | None = None,
+        before_send: Callable[[], None] | None = None,
+    ) -> AsyncGenerator[str, None]:
         url = self.endpoint_url()
         self._validate_destination(url)
+        headers, payload = self._request(prompt, system, frame_jpeg)
+        headers["Accept-Encoding"] = "identity"
+        tail = ""
+        size = 0
+        async with _http_stream() as stack:
+            client = await stack.enter_async_context(httpx.AsyncClient(
+                timeout=45.0, follow_redirects=False, transport=self.transport, trust_env=False,
+            ))
+            if before_send:
+                before_send()
+            resp = await stack.enter_async_context(client.stream("POST", url, headers=headers, json=payload))
+            self._check_redirect(url, resp)
+            resp.raise_for_status()
+            if resp.headers.get("content-encoding", "identity").lower() != "identity":
+                raise ValueError("Unsupported planner stream encoding")
+            async with aclosing(_sse_data(resp)) as events:
+                async for data in events:
+                    if data.strip() == self.done_marker:
+                        break
+                    chunk = json.loads(data)
+                    if not isinstance(chunk, dict):
+                        raise ValueError("Invalid planner event")
+                    _check_no_nested_tool_payload(chunk)
+                    if "error" in chunk or chunk.get("type") == "error":
+                        raise ValueError("Planner stream error")
+                    delta, done = self._decode(chunk)
+                    if delta:
+                        delta.encode("utf-8")  # reject escaped lone surrogates
+                        if on_fragment:
+                            on_fragment(delta)
+                        size += len(delta)
+                        if size > _MAX_OUTPUT_CHARS:
+                            raise ValueError("Planner output too large")
+                        *lines, tail = (tail + delta).split("\n")
+                        for line in lines:
+                            if line.strip():
+                                _check_no_nested_tool_line(line)
+                                yield line.strip()
+                    if done:
+                        break
+                else:
+                    raise ValueError("Planner disconnected before completion")
+        if tail.strip():
+            _check_no_nested_tool_line(tail)
+            yield tail.strip()
+
+
+class OpenAICompatibleAdapter(_SSEAdapter):
+    """Thin SSE streaming adapter for OpenAI, OpenRouter, Ollama, LM Studio, and vLLM."""
+
+    done_marker = "[DONE]"
+
+    def endpoint_url(self) -> str:
+        return f"{(self.spec.base_url or '').rstrip('/')}/chat/completions"
+
+    def _request(self, prompt: str, system: str, frame_jpeg: bytes | None) -> tuple[dict, dict]:
         headers: dict[str, str] = {"Content-Type": "application/json"}
         if key := self.api_key():
             headers["Authorization"] = f"Bearer {key}"
@@ -511,54 +635,34 @@ class OpenAICompatibleAdapter(BaseAdapter):
             "model": self.spec.model,
             "stream": True,
             "temperature": 0.0,
-            "max_tokens": 512,
+            "max_tokens": _MAX_OUTPUT_TOKENS,
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user_content},
             ],
         }
-        buf = ""
-        async with httpx.AsyncClient(timeout=45.0, follow_redirects=False, transport=self.transport) as client:
-            async with client.stream("POST", url, headers=headers, json=payload) as resp:
-                self._check_redirect(url, resp)
-                resp.raise_for_status()
-                async for raw_line in resp.aiter_lines():
-                    if not raw_line.startswith("data:"):
-                        continue
-                    data = raw_line[5:].strip()
-                    if data == "[DONE]":
-                        break
-                    chunk = json.loads(data)
-                    _check_no_nested_tool_payload(chunk)
-                    delta = (chunk.get("choices") or [{}])[0].get("delta", {}).get("content", "")
-                    if not isinstance(delta, str) or not delta:
-                        continue
-                    buf += delta
-                    while "\n" in buf:
-                        line, buf = buf.split("\n", 1)
-                        if line.strip():
-                            _check_no_nested_tool_line(line.strip())
-                            yield line.strip()
-        if buf.strip():
-            _check_no_nested_tool_line(buf.strip())
-            yield buf.strip()
+        return headers, payload
+
+    def _decode(self, chunk: dict) -> tuple[str, bool]:
+        choices = chunk.get("choices") or []
+        if not choices:
+            return "", False
+        choice, = choices
+        if choice.get("index", 0) != 0:
+            raise ValueError("Unexpected planner choice")
+        reason = choice.get("finish_reason")
+        if reason not in (None, "stop"):
+            raise ValueError("Incomplete planner response")
+        return (choice.get("delta") or {}).get("content") or "", reason == "stop"
 
 
-class AnthropicAdapter(BaseAdapter):
+class AnthropicAdapter(_SSEAdapter):
     """Thin SSE streaming adapter for Anthropic Messages API."""
 
     def endpoint_url(self) -> str:
         return f"{(self.spec.base_url or 'https://api.anthropic.com/v1').rstrip('/')}/messages"
 
-    async def stream_lines(
-        self,
-        *,
-        prompt: str,
-        system: str = CANOPY_PLANNER_SYSTEM_PROMPT,
-        frame_jpeg: bytes | None = None,
-    ) -> AsyncIterator[str]:
-        url = self.endpoint_url()
-        self._validate_destination(url)
+    def _request(self, prompt: str, system: str, frame_jpeg: bytes | None) -> tuple[dict, dict]:
         key = self.api_key()
         if not key:
             raise RuntimeError("Missing ANTHROPIC_API_KEY")
@@ -582,52 +686,33 @@ class AnthropicAdapter(BaseAdapter):
         content.append({"type": "text", "text": prompt})
         payload = {
             "model": self.spec.model,
-            "max_tokens": 512,
+            "max_tokens": _MAX_OUTPUT_TOKENS,
             "temperature": 0.0,
             "stream": True,
             "system": system,
             "messages": [{"role": "user", "content": content}],
         }
-        buf = ""
-        async with httpx.AsyncClient(timeout=45.0, follow_redirects=False, transport=self.transport) as client:
-            async with client.stream("POST", url, headers=headers, json=payload) as resp:
-                self._check_redirect(url, resp)
-                resp.raise_for_status()
-                async for raw_line in resp.aiter_lines():
-                    if not raw_line.startswith("data:"):
-                        continue
-                    event = json.loads(raw_line[5:].strip())
-                    _check_no_nested_tool_payload(event)
-                    if event.get("type") == "content_block_delta":
-                        delta = event.get("delta", {}).get("text", "")
-                        if delta:
-                            buf += delta
-                            while "\n" in buf:
-                                line, buf = buf.split("\n", 1)
-                                if line.strip():
-                                    _check_no_nested_tool_line(line.strip())
-                                    yield line.strip()
-        if buf.strip():
-            _check_no_nested_tool_line(buf.strip())
-            yield buf.strip()
+        return headers, payload
+
+    def _decode(self, chunk: dict) -> tuple[str, bool]:
+        kind = chunk.get("type")
+        if kind == "content_block_start":
+            return chunk["content_block"].get("text", ""), False
+        if kind == "content_block_delta":
+            return chunk["delta"].get("text", ""), False
+        if kind == "message_delta" and chunk["delta"].get("stop_reason") not in (None, "end_turn", "stop_sequence"):
+            raise ValueError("Incomplete planner response")
+        return "", kind == "message_stop"
 
 
-class GeminiAdapter(BaseAdapter):
+class GeminiAdapter(_SSEAdapter):
     """Thin SSE streaming adapter for Google Gemini API."""
 
     def endpoint_url(self) -> str:
         base = (self.spec.base_url or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
         return f"{base}/models/{self.spec.model}:streamGenerateContent?alt=sse"
 
-    async def stream_lines(
-        self,
-        *,
-        prompt: str,
-        system: str = CANOPY_PLANNER_SYSTEM_PROMPT,
-        frame_jpeg: bytes | None = None,
-    ) -> AsyncIterator[str]:
-        url = self.endpoint_url()
-        self._validate_destination(url)
+    def _request(self, prompt: str, system: str, frame_jpeg: bytes | None) -> tuple[dict, dict]:
         key = self.api_key()
         if not key:
             raise RuntimeError("Missing GEMINI_API_KEY")
@@ -644,33 +729,22 @@ class GeminiAdapter(BaseAdapter):
         payload = {
             "system_instruction": {"parts": [{"text": system}]},
             "contents": [{"role": "user", "parts": parts}],
-            "generationConfig": {"temperature": 0.0, "maxOutputTokens": 512},
+            "generationConfig": {"temperature": 0.0, "maxOutputTokens": _MAX_OUTPUT_TOKENS},
         }
-        buf = ""
-        async with httpx.AsyncClient(timeout=45.0, follow_redirects=False, transport=self.transport) as client:
-            async with client.stream("POST", url, headers={"x-goog-api-key": key}, json=payload) as resp:
-                self._check_redirect(url, resp)
-                resp.raise_for_status()
-                async for raw_line in resp.aiter_lines():
-                    if not raw_line.startswith("data:"):
-                        continue
-                    chunk = json.loads(raw_line[5:].strip())
-                    _check_no_nested_tool_payload(chunk)
-                    cands = chunk.get("candidates", [])
-                    if not cands:
-                        continue
-                    for part in cands[0].get("content", {}).get("parts", []):
-                        delta = part.get("text", "")
-                        if delta:
-                            buf += delta
-                            while "\n" in buf:
-                                line, buf = buf.split("\n", 1)
-                                if line.strip():
-                                    _check_no_nested_tool_line(line.strip())
-                                    yield line.strip()
-        if buf.strip():
-            _check_no_nested_tool_line(buf.strip())
-            yield buf.strip()
+        return {"x-goog-api-key": key}, payload
+
+    def _decode(self, chunk: dict) -> tuple[str, bool]:
+        candidates = chunk.get("candidates") or []
+        if not candidates:
+            return "", False
+        candidate, = candidates
+        if candidate.get("index", 0) != 0:
+            raise ValueError("Unexpected planner candidate")
+        reason = candidate.get("finishReason")
+        if reason not in (None, "STOP"):
+            raise ValueError("Incomplete planner response")
+        parts = candidate.get("content", {}).get("parts", [])
+        return "".join(p.get("text", "") for p in parts if not p.get("thought")), reason == "STOP"
 
 
 class SubscriptionPlannerAdapter(BaseAdapter):
@@ -757,6 +831,11 @@ def build_adapter(
 class _CircuitState:
     failures: int = 0
     open_until: float = 0.0
+
+
+async def _batch_lines(lines: list[str]) -> AsyncGenerator[str, None]:
+    for line in lines:
+        yield line
 
 
 class ModelRouter:
@@ -846,11 +925,63 @@ class ModelRouter:
         frame_jpeg: bytes | None = None,
         role: str = "planner",
     ) -> tuple[str, list[str], float]:
-        """Stream lines from the first healthy, policy-approved provider within pre-flight budget."""
+        """Collect a full response for verification and other batch consumers."""
+        return await self.collect_plan(self.stream_plan_lines(
+            prompt=prompt, system=system, frame_jpeg=frame_jpeg, role=role,
+        ))
+
+    async def collect_plan(self, source: AsyncGenerator[tuple[str, str, float], None]) -> tuple[str, list[str], float]:
+        lines: list[str] = []
+        async with aclosing(source) as stream:
+            async for name, line, elapsed_ms in stream:
+                lines.append(line)
+        timing = self.last_timing
+        if timing:
+            elapsed_ms = (timing["completed_ns"] - timing["started_ns"]) / 1e6
+        return name, lines, elapsed_ms
+
+    async def stream_plan_lines(
+        self,
+        *,
+        prompt: str,
+        system: str = CANOPY_PLANNER_SYSTEM_PROMPT,
+        frame_jpeg: bytes | None = None,
+        role: str = "planner",
+        timeout_s: float = 45.0,
+        on_submit: Callable[[str], None] | None = None,
+    ) -> AsyncGenerator[tuple[str, str, float], None]:
+        """Yield (provider, complete line, elapsed ms). Use aclosing when stopping early.
+
+        on_submit audits each non-subscription attempt just before sending.
+        Subscription attempts use the existing subscription_audit hook.
+        """
+        source = await self.prepare_plan_lines(prompt=prompt, system=system, frame_jpeg=frame_jpeg,
+                                               role=role, timeout_s=timeout_s, on_submit=on_submit)
+        async with aclosing(source):
+            async for item in source:
+                yield item
+
+    async def prepare_plan_lines(
+        self, *, prompt: str, system: str, frame_jpeg: bytes | None,
+        role: str = "planner", timeout_s: float = 45.0, on_submit: Callable[[str], None] | None = None,
+    ) -> AsyncGenerator[tuple[str, str, float], None]:
+        """Resolve switches in the calling task before choosing a streaming or batch consumer."""
         self.last_timing = None
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise ValueError("Planner timeout must be finite and positive")
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_s
         snapshot = self.subscription_snapshot() if self.subscription_snapshot else None
         if self.before_planner_turn:
-            await self.before_planner_turn()
+            async with asyncio.timeout_at(deadline):
+                await self.before_planner_turn()
+        return self._prepared_lines(prompt, system, frame_jpeg, role, on_submit, deadline, snapshot, self.adapters)
+
+    async def _prepared_lines(
+        self, prompt: str, system: str, frame_jpeg: bytes | None, role: str,
+        on_submit: Callable[[str], None] | None, deadline: float, snapshot: object, adapters: list[BaseAdapter],
+    ) -> AsyncGenerator[tuple[str, str, float], None]:
+        loop = asyncio.get_running_loop()
         self.budget.check_before_call()
         now = time.monotonic()
         last_err: Exception | None = None
@@ -859,12 +990,21 @@ class ModelRouter:
         est_in = max(1, (len(prompt) + len(system)) // 4) + (256 if frame_jpeg else 0)
 
         start = self._task_route.get() or 0
-        end = len(self.adapters)
+        end = len(adapters)
         if self.has_subscription and not self.subscription_allow_fallback:
             end = 1
 
+        def check_turn() -> None:
+            if self.adapters is not adapters:
+                raise EgressViolation("Planner route changed during inference")
+            if loop.time() >= deadline:
+                raise TimeoutError
+            if (task := asyncio.current_task()) and task.cancelling():
+                raise asyncio.CancelledError
+
         for index in range(start, end):
-            adapter = self.adapters[index]
+            check_turn()
+            adapter = adapters[index]
             name = adapter.spec.full_name
             if not self.has_subscription and self._is_open(name, now):
                 continue
@@ -883,118 +1023,163 @@ class ModelRouter:
                 raise EgressViolation("Explicit provider cloud consent is required for subscription inference.")
 
             # 2. Reserve upper-bound spend before any bytes leave.
-            est_max_out = 0 if adapter.spec.vendor == "fake" else 512
             res = self.budget.reserve(
                 adapter.spec.vendor,
                 est_in,
-                est_max_out,
+                _MAX_OUTPUT_TOKENS,
                 model=adapter.spec.model,
                 role=role,
             )
 
             started_ns = time.monotonic_ns()
-            first_output_ns: int | None = None
-            t0 = time.perf_counter()
-            lines: list[str] = []
+            timing = self.last_timing = {
+                "clock_origin": "brain.monotonic",
+                "provider": name,
+                "started_ns": started_ns,
+                "first_output_ns": None,
+                "first_line_ns": None,
+                "completed_ns": None,
+                "ok": False,
+                "error": None,
+            }
+            is_subscription = isinstance(adapter, SubscriptionPlannerAdapter)
+            is_sse = isinstance(adapter, _SSEAdapter)
             submitted = False
+            output_chars = 0
+            count = 0
             managed_billing = index == 0 and self.subscription_provider_billing == adapter.spec.vendor
 
             def before_prompt() -> None:
                 nonlocal submitted
+                check_turn()
                 self._validate_adapter(adapter)
                 if self.subscription_snapshot and self.subscription_snapshot() != snapshot:
                     raise EgressViolation("The authorized observation changed during provider discovery.")
-                if self.subscription_audit:
+                if is_subscription and self.subscription_audit:
                     self.subscription_audit(name, prompt, frame_jpeg is not None)
+                if not is_subscription and on_submit is not None:
+                    try:
+                        on_submit(name)
+                    except Exception:
+                        raise EgressViolation("Planner submission audit failed") from None
                 submitted = True
                 if managed_billing:
                     self.budget.provider_managed_attempts += 1
 
+            def fail(exc: BaseException, reason: str) -> None:
+                timing["error"] = type(exc).__name__
+                if submitted:
+                    self.budget.mark_pending(res, reason=reason)
+                else:
+                    self.budget.release(res, reason=reason)
+
+            def fragment(text: str) -> None:
+                nonlocal output_chars
+                if text and timing["first_output_ns"] is None:
+                    timing["first_output_ns"] = time.monotonic_ns()
+                output_chars += len(text)
+                if output_chars > _MAX_OUTPUT_CHARS:
+                    raise ValueError("Planner output too large")
+
             try:
-                if isinstance(adapter, SubscriptionPlannerAdapter):
-                    output = await adapter.plan(
-                        prompt=prompt, system=system, frame=frame_jpeg,
-                        before_prompt=before_prompt, allow_cloud=self.subscription_allow_cloud,
-                        managed_billing=managed_billing,
-                    )
+                if is_subscription:
+                    async with asyncio.timeout_at(deadline):
+                        output = await adapter.plan(
+                            prompt=prompt, system=system, frame=frame_jpeg,
+                            before_prompt=before_prompt, allow_cloud=self.subscription_allow_cloud,
+                            managed_billing=managed_billing,
+                        )
+                    fragment(output)
                     lines = [line.strip() for line in output.splitlines() if line.strip()]
+                    if len(lines) > _MAX_LINES:
+                        raise ValueError("Too many planner lines")
                     for line in lines:
                         _check_no_nested_tool_line(line)
+                    source = _batch_lines(lines)
+                elif is_sse:
+                    source = adapter.stream_lines(
+                        prompt=prompt, system=system, frame_jpeg=frame_jpeg,
+                        before_send=before_prompt, on_fragment=fragment,
+                    )
                 else:
-                    async for line in adapter.stream_lines(prompt=prompt, system=system, frame_jpeg=frame_jpeg):
+                    before_prompt()
+                    source = adapter.stream_lines(prompt=prompt, system=system, frame_jpeg=frame_jpeg)
+
+                async with aclosing(source):
+                    while True:
+                        # Never leave a timeout armed on the caller during a yield.
+                        check_turn()
+                        async with asyncio.timeout_at(deadline):
+                            line = await anext(source, None)
+                        check_turn()
+                        if line is None:
+                            break
+                        if not (is_sse or is_subscription):
+                            fragment(line)
+                        count += 1
+                        if count > _MAX_LINES or line.splitlines() != [line]:
+                            raise ValueError("Invalid planner line")
                         _check_no_nested_tool_line(line)
-                        if first_output_ns is None:
-                            first_output_ns = time.monotonic_ns()
-                        lines.append(line)
-                if not lines:
+                        ready_ns = time.monotonic_ns()
+                        if count == 1:
+                            timing["first_line_ns"] = ready_ns
+                            if self.on_planner_success:
+                                async with asyncio.timeout_at(deadline):
+                                    await self.on_planner_success(name)
+                                check_turn()
+                        self.last_timing = timing
+                        yield name, line, (ready_ns - started_ns) / 1e6
+                if not count:
                     raise RuntimeError("Provider returned no command")
-                completed_ns = time.monotonic_ns()
-                latency_ms = (time.perf_counter() - t0) * 1000.0
-                self.last_timing = {
-                    "clock_origin": "brain.monotonic",
-                    "provider": name,
-                    "started_ns": started_ns,
-                    "first_output_ns": first_output_ns,
-                    "completed_ns": completed_ns,
-                    "ok": True,
-                    "error": None,
-                }
-                self._circuits[name] = _CircuitState()  # reset on success
-                est_out = max(1, sum(len(l) for l in lines) // 4)
-                self.budget.settle(res, est_in, est_out)
-                if self.on_planner_success:
-                    await self.on_planner_success(name)
-                return name, lines, latency_ms
-            except asyncio.CancelledError:
-                if isinstance(adapter, SubscriptionPlannerAdapter) and not submitted:
-                    self.budget.release(res, reason="cancelled_before_prompt")
-                else:
-                    self.budget.mark_pending(res, reason="cancelled")
+                self.budget.settle(res, est_in, max(1, (output_chars + 3) // 4))
+                timing["ok"] = True
+                self._circuits[name] = _CircuitState()
+                return
+            except GeneratorExit:
+                # A consumer intentionally took a prefix. The server may already
+                # have generated the suffix, so account for the entire reservation.
+                out = (output_chars + 3) // 4 if is_subscription else _MAX_OUTPUT_TOKENS
+                self.budget.settle(res, est_in, out)
+                timing["ok"] = True
+                self._circuits[name] = _CircuitState()
+                raise
+            except (asyncio.CancelledError, TimeoutError) as exc:
+                reason = "cancelled" if isinstance(exc, asyncio.CancelledError) else "timeout"
+                fail(exc, reason if submitted else reason + "_before_prompt")
                 raise
             except subscription.SubscriptionError as exc:
-                if submitted:
-                    self.budget.settle(res, est_in, 0)
-                else:
-                    self.budget.release(res, reason=exc.code)
-                if exc.code != "quota_exhausted" or index + 1 >= end:
+                fail(exc, exc.code)
+                # Only an explicitly authorized, known quota refusal before any
+                # planner output may advance the task-local subscription route.
+                if (not is_subscription or count or output_chars
+                        or exc.code != "quota_exhausted" or index + 1 >= end):
                     raise
                 if self._task_route.get() is not None:
                     self._task_route.set(index + 1)
                 continue
-            except EgressViolation as exc:
-                self.budget.release(res, reason="egress_blocked")
-                egress_err = exc
-                last_err = exc
-                if self.has_subscription or self.egress.local_only_mode:
-                    raise
-                continue
-            except UnexpectedToolCallError:
-                self.budget.mark_pending(res, reason="unexpected_tool_call")
+            except (BudgetExceededError, EgressViolation, UnexpectedToolCallError) as exc:
+                fail(exc, type(exc).__name__)
                 raise
             except Exception as exc:  # noqa: BLE001
-                if isinstance(adapter, SubscriptionPlannerAdapter):
-                    if submitted:
-                        self.budget.mark_pending(res, reason="inference_failed")
-                    else:
-                        self.budget.release(res, reason="discovery_failed")
+                fail(exc, type(exc).__name__ if submitted else "discovery_failed")
+                if is_subscription:
                     raise subscription.SubscriptionError(
                         "inference_failed", "Subscription planner did not complete the request."
                     ) from None
-                self.budget.mark_pending(res, reason=type(exc).__name__)
                 last_err = exc
-                self.last_timing = {
-                    "clock_origin": "brain.monotonic",
-                    "provider": name,
-                    "started_ns": started_ns,
-                    "first_output_ns": first_output_ns,
-                    "completed_ns": time.monotonic_ns(),
-                    "ok": False,
-                    "error": type(exc).__name__,
-                }
+                check_turn()
                 st = self._circuits[name]
                 st.failures += 1
                 if st.failures >= self.failure_threshold:
                     st.open_until = time.monotonic() + self.cooldown_s
+                # A rejected request can fail over. Never replay a text prefix
+                # or an ambiguous failure while reading a successful response.
+                rejected = isinstance(exc, (httpx.HTTPStatusError, httpx.ConnectError))
+                if count or output_chars or (is_sse and submitted and not rejected):
+                    raise RuntimeError(f"Planner failed ({type(exc).__name__})") from None
+            finally:
+                timing["completed_ns"] = time.monotonic_ns()
+                self.last_timing = timing
 
         if egress_err is not None and self.egress.local_only_mode:
             raise egress_err

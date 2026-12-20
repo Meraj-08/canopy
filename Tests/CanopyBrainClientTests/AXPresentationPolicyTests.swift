@@ -20,6 +20,33 @@ struct AXPresentationPolicyTests {
         )
     }
 
+    @Test func shortcutObservationExposesOnlyKnownPresentationValues() throws {
+        typealias State = AXPresentationControls.State
+        func wire(_ role: String, _ label: String, _ state: State, secure: Bool = false) throws -> AXElementSnapshot {
+            let control = AXElementSnapshot(ref: 7, role: role, label: label, frame: [0,0,28,20], secure: secure)
+            let data = try JSONEncoder().encode(state.shortcutObservation(control))
+            return try JSONDecoder().decode(AXElementSnapshot.self, from: data)
+        }
+        #expect(try wire("AXPopUpButton", "Zoom", .choice("100%")).value == "100%")
+        #expect(try wire("AXTab", "General", .section(.tab, false)).value == "false")
+        let radioTab = try wire("AXRadioButton", "Appearance", .section(.tab, true))
+        #expect(radioTab.role == "AXTab" && radioTab.value == "true" && radioTab.ref == 7)
+        #expect(try wire("AXRadioButton", "Appearance", .choice("true")).value == nil)
+        #expect(try wire("AXTab", "Inbox", .section(.tab, true)).value == nil)
+        #expect(try wire("AXTab", "General", .section(.tab, true), secure: true).value == nil)
+        #expect(try wire("AXTextField", "Zoom", .choice("100%")).value == nil)
+        #expect(try wire("AXPopUpButton", "Zoom", .choice("private")).value == nil)
+        #expect(try wire("AXPopUpButton", "Appearance", .choice("Dark")).value == nil)
+        #expect(try wire("AXPopUpButton", "Zoom", .choice("Fit")).value == nil)
+    }
+
+    @Test func unsupportedRadioTabStaysInWireOrderWithoutItsValue() {
+        let tab = AXElementSnapshot(ref: 8, role: "AXRadioButton", label: "Privacy", frame: [80,0,60,20])
+        let wire = AXPresentationControls.State.section(.tab, false).shortcutObservation(tab.asTab)
+        #expect(wire.role == "AXTab" && wire.value == nil)
+        #expect(wire.frame == tab.frame && wire.ref == tab.ref)
+    }
+
     @Test func disclosureReadsBothDirections() throws {
         #expect(try sectionTarget("Details") == true)
         #expect(try sectionTarget("Options", observed: true, current: true, kind: "click") == false)

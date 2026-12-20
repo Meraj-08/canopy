@@ -58,6 +58,7 @@ class LiveSession:
         self.utterance = UtteranceTracker()
         self.goal: LiveGoal | None = None
         self._epoch = 0
+        self._transcript_revision = 0
         self._last_frame_ts = -float("inf")
         self._last_partial = ""
         self._speaking_interrupted = False
@@ -149,8 +150,10 @@ class LiveSession:
         if (self.state == LiveState.SPEAKING or active) and text.strip():
             self.on_user_barge_in()
 
-        self._last_partial = text.strip()
-        self._emit("transcript", {"text": self._last_partial, "final": is_final})
+        self._transcript_revision += 1
+        revision = self._transcript_revision
+        transcript = self._last_partial = text.strip()
+        self._emit("transcript", {"text": transcript, "final": is_final})
 
         if not is_final:
             self.utterance.on_partial(text)
@@ -167,20 +170,20 @@ class LiveSession:
             if active:
                 return self._emit("clarify", {"reason": "confirm_remaining_work"})
 
-        words = self._last_partial.split()
+        words = transcript.split()
         if not is_final and len(words) < self.config.early_start_min_words:
             return self.events[-1]
 
         epoch = self._epoch
-        decision = await self.decider.decide(DecisionKind.IS_FOR_ME, {"transcript": self._last_partial})
+        decision = await self.decider.decide(DecisionKind.IS_FOR_ME, {"transcript": transcript})
         if self.state in {LiveState.IDLE, LiveState.STOPPED}:
             return self._emit("state", {"state": self.state.value})
-        if epoch != self._epoch:
+        if epoch != self._epoch or revision != self._transcript_revision:
             return self._emit("state", {"state": self.state.value})
         if not decision.answer:
             return self._emit("state", {"state": self.state.value, "ignored_reason": decision.reason})
 
-        instant = match_instant_command(self._last_partial)
+        instant = match_instant_command(transcript)
         if instant is not None:
             if is_final:
                 self.state = LiveState.ACTING
@@ -197,7 +200,7 @@ class LiveSession:
 
         if is_final:
             self.state = LiveState.THINKING
-            return self._emit("state", {"state": self.state.value, "handoff_to_planner": self._last_partial})
+            return self._emit("state", {"state": self.state.value, "handoff_to_planner": transcript})
 
         return self.events[-1]
 

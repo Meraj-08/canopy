@@ -22,10 +22,11 @@ from .audio.stream import VoiceInput
 from .audio.utterance import VoiceContext, VoiceIntentKind, classify_utterance
 from .dispatch import DesktopDispatch
 from .commands import Command, CommandKind, CommandStreamGuard, CommandParseError, parse_command
-from .decider import DecisionEngine, DecisionKind
+from .decider import DecisionConfig, DecisionEngine, DecisionKind
 from .egress.policy import EgressPolicy, LOOPBACK_HOSTS
 from .goal_check import APP_NAMES, normalize_app
 from .instant import match_instant_command
+from .instant_shortcuts import ScrollFollowupContext, ScrollFollowupMemory
 from .live import LiveConfig, LiveSession, LiveState
 from .protocol import (
     AXElement,
@@ -40,9 +41,10 @@ from .protocol import (
 )
 from .providers import (BudgetGuard, ModelRouter, ProviderSpec, compute_route_digest,
                         parse_provider_spec, SubscriptionPlannerAdapter, validate_subscription_chain)
-from .recovery import run_live_plan, challenge_visible, describe
+from .recovery import _LiveTurn, run_live_plan, challenge_visible, describe
+from .streaming_risk import escalate
 from .routines import RoutineEngine
-from .review import PendingReview, editor_for, review_edit
+from .review import PendingReview, editor_for, review_edit, reviewable_editor
 from .safety import PermitIssuer, PrivacyShield, SafetyDecision, SafetyGate
 from .subscription import SUBSCRIPTION_ROUTES, SubscriptionError
 from .telemetry import (
@@ -93,7 +95,7 @@ class BrainSession:
         self,
         *,
         providers: list[ProviderSpec] | None = None,
-        decider_backend: str = "local",
+        decider_backend: str | DecisionConfig = "local",
         mode: ExecutionMode = ExecutionMode.DRY_RUN,
         target_app: str | None = None,
         drive_consent: bool = False,
@@ -111,6 +113,7 @@ class BrainSession:
         self.target_app = target_app
         self.active_app: str | None = target_app
         self.last_app: str | None = target_app
+        self.scroll_memory = ScrollFollowupMemory()
         self.displays: list[DisplayInfo] = []
         self.elements: dict[int, AXElement] = {}
         self.observation_id = 0
@@ -128,6 +131,7 @@ class BrainSession:
         self.capture_held: bool = False
         self.capture_hold_reason: str | None = None
         self.scope_revoked: bool = False
+        self.observed_window_id: int | None = None
         self.bound_window_id: int | None = None
         self.bound_display_id: int | None = None
         self.bound_display_scale: float | None = None
@@ -136,6 +140,8 @@ class BrainSession:
         self.omission_reason: str | None = None
         self.memory_text: str = ""
         self.stopped: bool = False
+        self.planner_producers: set[asyncio.Task] = set()
+        self.tracked_observations = False
 
         specs = providers or [parse_provider_spec("fake:demo")]
         self.egress = egress if egress is not None else EgressPolicy(local_only_mode=local_only)
@@ -156,7 +162,11 @@ class BrainSession:
             subscription_snapshot=self._subscription_snapshot,
             subscription_audit=self._subscription_audit,
         )
-        self.decider = DecisionEngine(backend=decider_backend)
+        self.privacy = PrivacyShield()
+        self.decider = DecisionEngine(backend=decider_backend, budget=self.budget, egress=self.egress,
+                                      privacy=self.privacy)
+        if self.local_only and self.decider.config.allow_paid:
+            raise ValueError("Local-only mode blocks cloud decisions")
         self.stream_guard = CommandStreamGuard()
         self.review_enabled = confirmations
         self.safety = SafetyGate(
@@ -164,7 +174,6 @@ class BrainSession:
             drive_consent=drive_consent,
             target_app=target_app,
         )
-        self.privacy = PrivacyShield()
         self.permits = PermitIssuer()
         self.desktop: DesktopDispatch | None = None
         self.routines = RoutineEngine()
@@ -188,12 +197,19 @@ class BrainSession:
             target_app=self.active_app, char_count=len(prompt),
         )
 
+    def _scroll_target(self) -> str:
+        if (not self.active_app or not (self.scope_id or self.observed_window_id)
+                or self.observed_window_id != self.bound_window_id
+                or self.scope_revoked or self.capture_held or self.observation_invalidated.is_set()):
+            return ""
+        return repr((self.active_app, self.target_app, self.bound_window_id, self.bound_display_id))
+
     def next_cmd_id(self) -> str:
         self._cmd_counter += 1
         return f"{self._cmd_counter:04d}"
 
     def route_digest(self, *, stt_backend: str = "local") -> str:
-        return compute_route_digest(
+        base = compute_route_digest(
             self.router.specs,
             local_only=self.local_only,
             max_usd=self.budget.max_usd,
@@ -204,10 +220,13 @@ class BrainSession:
             subscription_allow_fallback=self.router.subscription_allow_fallback,
             subscription_provider_billing=self.router.subscription_provider_billing,
         )
+        return self.decider.config.route_digest(base)
 
     def stop_all(self) -> None:
         """Immediate Esc x2 kill-switch: revokes all outstanding permits and halts live session."""
         self.stopped = True
+        for producer in self.planner_producers:
+            producer.cancel()
         self.mic_authorized = False
         self.screen_authorized = False
         self.revoke_capture_scope("session_stopped")
@@ -222,11 +241,13 @@ class BrainSession:
     def set_mode(self, mode: ExecutionMode, *, drive_consent: bool | None = None) -> None:
         if self.review:
             self.review.invalidate()
+        self.scroll_memory = ScrollFollowupMemory()
         self.mode = mode
         if drive_consent is not None:
             self.safety.drive_consent = drive_consent
 
     def invalidate_observation(self) -> None:
+        self.scroll_memory = ScrollFollowupMemory()
         self.observation_invalidated.set()
         self.guidance_revision = None
         self.latest_frame_jpeg = None
@@ -266,9 +287,11 @@ class BrainSession:
         return self.capture_generation
 
     def revoke_capture_scope(self, reason: str = "scope_revoked") -> int:
+        self.scroll_memory = ScrollFollowupMemory()
         self.scope_revoked = True
         self.omission_reason = reason
         self.capture_generation += 1
+        self.observed_window_id = None
         self.bound_window_id = None
         self.bound_display_id = None
         self.bound_display_scale = None
@@ -365,6 +388,9 @@ class BrainSession:
         ):
             self.capture_generation += 1
 
+        # Permit metadata may outlive the latest AX observation. It cannot prove
+        # which window actually supplied a result or a follow-up request.
+        self.observed_window_id = window_id
         if window_id is not None:
             self.bound_window_id = int(window_id)
         if display_id is not None:
@@ -485,10 +511,14 @@ class BrainSession:
 
     async def process_command(self, cmd: Command, *, provider_name: str = "direct",
                               task: TaskRecord | None = None, literal_input: bool = False,
-                              trace_context: dict[str, Any] | None = None) -> dict[str, Any]:
+                              trace_context: dict[str, Any] | None = None,
+                              live_turn: _LiveTurn | None = None) -> dict[str, Any]:
         """Run a single Command through StreamGuard -> SafetyGate -> PermitIssuer -> Telemetry."""
         admission_ns = now_monotonic_ns()
         entry_revision = self.observation_id
+        scroll_target, scroll_scope = self._scroll_target(), self.scope_id
+        if not cmd.is_read_only:
+            self.scroll_memory = ScrollFollowupMemory()
         pending_id = f"{self._cmd_counter + 1:04d}"
         trace = self._make_trace(
             cmd_id=pending_id,
@@ -521,7 +551,9 @@ class BrainSession:
         if not cmd.is_read_only and self.observation_invalidated.is_set():
             record_outcome(pending_id, False, failed_reason="stale")
             return {"ok": False, "status": "stale", "reason": "Observation needs inspection"}
-        proposed_revision = (self.observation_id, self.active_app, self.mode, self.scope_id)
+        proposed_mode = self.mode
+        proposed_revision = (self.observation_id, self.active_app, proposed_mode, self.scope_id, self.target_app)
+        binding = self.current_capture_binding()
         if "snapshot_readiness" not in trace.events and (self.active_app or self.elements):
             trace.mark("snapshot_readiness")
         allowed_stream, stream_reason = self.stream_guard.check(cmd)
@@ -542,13 +574,49 @@ class BrainSession:
             record_outcome(pending_id, False, failed_reason="blocked")
             return {"ok": False, "status": "blocked", "reason": "Request undo explicitly"}
 
-        # Tier-1 deterministic safety gate
-        assessment = self.safety.evaluate(
+        mandatory_edit = cmd.kind == CommandKind.AX_SET or (cmd.kind == CommandKind.TYPE and not literal_input)
+
+        def review_exclusion() -> dict[str, Any] | None:
+            if cmd.kind not in (CommandKind.AX_SET, CommandKind.TYPE):
+                record_outcome(pending_id, False, failed_reason="blocked")
+                return {"ok": False, "status": "blocked", "reason": "Complete this high-impact action manually"}
+            if task is None or not self.review_enabled:
+                record_outcome(pending_id, False, failed_reason="confirm_required")
+                return {"ok": False, "status": "confirm_required", "reason": "Manual edit review required"}
+            return None
+
+        # Include the local risk heuristic before spending budget on an age vote.
+        check_age = live_turn is not None and self.decider.config.allow_plan_age and not cmd.is_read_only
+        assessment = live_turn.risk.local_check(cmd) if check_age else self.safety.evaluate(
             cmd,
             mode=self.mode,
             elements=self.elements,
             active_app=self.active_app,
         )
+        if live_turn is not None:
+            if check_age and assessment.decision != SafetyDecision.DENY:
+                if mandatory_edit or assessment.decision == SafetyDecision.CONFIRM:
+                    if exclusion := review_exclusion():
+                        return exclusion
+                    if reviewable_editor(self, cmd, self.target_app or self.active_app) is None:
+                        record_outcome(pending_id, False, failed_reason="blocked")
+                        return {"ok": False, "status": "blocked",
+                                "reason": "No safe, unambiguous editor available for review"}
+                fresh = await live_turn.risk.check_plan_age(live_turn.snapshot_ready_ns)
+                live_turn.check_stream()
+                if self.stopped or asyncio.current_task().cancelling():
+                    record_outcome(pending_id, False, failed_reason="stopped")
+                    return {"ok": False, "status": "stopped"}
+                if (not fresh or self.observation_invalidated.is_set() or self.current_capture_binding() != binding
+                        or proposed_revision != (self.observation_id, self.active_app, self.mode, self.scope_id, self.target_app)):
+                    record_outcome(pending_id, False, failed_reason="stale")
+                    return {"ok": False, "status": "stale", "reason": "Could not establish plan freshness"}
+            # The precheck is bound to the parsed model line. Only the internal
+            # new-document constraint may have been added by recovery.
+            proposal = cmd
+            if cmd.kind in (CommandKind.TYPE, CommandKind.AX_SET) and cmd.args.get("expect") == "new_document":
+                proposal = replace(cmd, args={k: v for k, v in cmd.args.items() if k != "expect"})
+            assessment = escalate(assessment, live_turn.risk.final_check(proposal))
         if assessment.decision == SafetyDecision.DENY:
             record_outcome(pending_id, False, failed_reason="denied")
             return {
@@ -559,7 +627,7 @@ class BrainSession:
             }
 
         # Tier-2 fast decision check for mutating actions
-        if not cmd.is_read_only and assessment.decision == SafetyDecision.ALLOW:
+        if live_turn is None and not cmd.is_read_only and assessment.decision == SafetyDecision.ALLOW:
             el_label = self.elements[cmd.element_ref].label if cmd.element_ref in self.elements else ""
             tier2 = await self.decider.decide(
                 DecisionKind.IS_RISKY,
@@ -600,15 +668,10 @@ class BrainSession:
         # Direct low-risk dictation is already a literal user instruction.
         # Planner/routine writes always require review. Other risky actions
         # remain blocked even when the user disables interactive prompts.
-        review = (assessment.decision == SafetyDecision.CONFIRM or cmd.kind == CommandKind.AX_SET
-                  or (cmd.kind == CommandKind.TYPE and not literal_input))
+        review = mandatory_edit or assessment.decision == SafetyDecision.CONFIRM
         if review:
-            if cmd.kind not in (CommandKind.AX_SET, CommandKind.TYPE):
-                record_outcome(pending_id, False, failed_reason="blocked")
-                return {"ok": False, "status": "blocked", "reason": "Complete this high-impact action manually"}
-            if task is None or not self.review_enabled:
-                record_outcome(pending_id, False, failed_reason="confirm_required")
-                return {"ok": False, "status": "confirm_required", "reason": "Manual edit review required"}
+            if exclusion := review_exclusion():
+                return exclusion
             frozen = cmd.to_wire("")
             frozen["args"] = dict(cmd.args)
             decision, detail = await review_edit(self, task, cmd, target)
@@ -635,8 +698,15 @@ class BrainSession:
         if self.stopped or asyncio.current_task().cancelling():
             record_outcome(cmd_id, False, failed_reason="stopped")
             return {"ok": False, "status": "stopped"}
-        if not cmd.is_read_only and (self.observation_invalidated.is_set() or proposed_revision != (
-                self.observation_id, self.active_app, self.mode, self.scope_id)):
+        if live_turn is not None:
+            live_turn.check_stream()
+        # Review intentionally holds and releases capture, advancing generation.
+        # The actual window, display, target and observation must still match.
+        if review:
+            binding = replace(binding, capture_generation=self.capture_generation)
+        if (not cmd.is_read_only or live_turn is not None) and (
+                self.observation_invalidated.is_set() or binding != self.current_capture_binding()
+                or proposed_revision != (self.observation_id, self.active_app, self.mode, self.scope_id, self.target_app)):
             record_outcome(cmd_id, False, failed_reason="stale")
             return {"ok": False, "status": "stale", "reason": "Observation changed before dispatch"}
         command = cmd.to_wire(cmd_id)
@@ -696,6 +766,14 @@ class BrainSession:
                 self.undo_stack.clear()
         elif not cmd.is_read_only and result.get("dispatch_certainty") != "not_sent":
             self.undo_stack.clear()
+        if (cmd.kind == CommandKind.SCROLL and result["ok"] and result["status"] == "verified"
+                and self.tracked_observations
+                and certainty == "observed_effect" and str(result.get("evidence") or "").strip()
+                and self.observation_id == revision + 1 and self.mode == proposed_mode
+                and scroll_target and scroll_target == self._scroll_target() and scroll_scope == self.scope_id):
+            self.scroll_memory.note(cmd, session_id=self.session_id, mode=self.mode.value,
+                                    target=scroll_target, status="verified", now_s=time.monotonic(),
+                                    scope_id=scroll_scope)
         if destination and result["ok"] and result["status"] == "verified":
             self.last_app = APP_NAMES[destination]
         return {**result, "dispatch_certainty": certainty, "cmd_id": cmd_id, "dispatched": True}
@@ -746,7 +824,7 @@ class BrainSession:
             task.summary = f"Preview only: {len(results)} command(s)"
         else:
             task.status = "response"
-            task.summary = "No desktop action executed"
+            task.summary = summary or "No desktop action executed"
         return results
 
     async def run_task(self, text: str, *, routine_param: str = "") -> dict[str, Any]:
@@ -767,7 +845,14 @@ class BrainSession:
 
 
         # 2. Try 0ms multilingual instant fast-path
-        instant = match_instant_command(scrubbed_text, last_app=self.last_app)
+        instant = match_instant_command(
+            scrubbed_text, last_app=self.last_app,
+            elements=self.elements if self.scan_status == "complete" else None,
+            followup=self.scroll_memory.receipt,
+            followup_context=ScrollFollowupContext(self.session_id, self.mode.value,
+                                                   self._scroll_target(), time.monotonic(), self.scope_id),
+        )
+        self.scroll_memory = ScrollFollowupMemory()
         if instant is not None:
             ctx = {
                 "goal_id": task_id,
@@ -979,6 +1064,7 @@ class CanopyBrainServer:
         host: str = "127.0.0.1",
         port: int = 8765,
         providers: list[ProviderSpec] | None = None,
+        decider_backend: str | DecisionConfig = "local",
         owner_token: str | None = None,
         action_timeout: float = 12.0,
         max_cost_usd: float = 2.00,
@@ -996,6 +1082,14 @@ class CanopyBrainServer:
                 raise ValueError("Subscription server routes require a loopback host.")
             if not owner_token or len(owner_token) < 32 or any(c.isspace() for c in owner_token):
                 raise ValueError("Subscription server routes require a per-launch CANOPY_OWNER_TOKEN.")
+        self.decider_backend = (decider_backend if isinstance(decider_backend, DecisionConfig)
+                                else DecisionConfig(decider_backend))
+        if self.decider_backend.allow_text and (
+                host not in LOOPBACK_HOSTS or not owner_token or len(owner_token) < 32
+                or any(c.isspace() for c in owner_token)):
+            raise ValueError("Decision models require an authenticated loopback server")
+        if self.decider_backend.allow_paid and local_only:
+            raise ValueError("Local-only mode blocks cloud decisions")
         self.owner_token = owner_token
         self.subscription_allow_cloud = subscription_allow_cloud
         self.subscription_allow_fallback = subscription_allow_fallback
@@ -1038,6 +1132,7 @@ class CanopyBrainServer:
         )
         session = BrainSession(
             providers=self.providers, mode=mode, target_app=data.get("target_app"),
+            decider_backend=self.decider_backend,
             drive_consent=data.get("drive_consent") is True,
             confirmations=data.get("confirmations") is not False,
             max_cost_usd=max_cost,
@@ -1332,6 +1427,7 @@ class CanopyBrainServer:
                 idle_switch.cancel()
             # No yield until input, review, planning and transcription are revoked.
             session.mic_authorized = False
+            session.scroll_memory = ScrollFollowupMemory()
             pending = cancel_worker()
             jobs = voice.cancel() if voice else set()
             voice = None
@@ -1393,6 +1489,7 @@ class CanopyBrainServer:
                         return
                     self.sessions[session.session_id] = session
                     task_events = "task.started" in reply["capabilities"]
+                    session.tracked_observations = task_events
                     refresh_voice = "voice.observe" in reply["capabilities"]
                     switch_enabled = "planner.model.switch" in reply["capabilities"]
                     if switch_enabled:
@@ -1404,6 +1501,9 @@ class CanopyBrainServer:
                         or (task_events and env.session is None)):
                     await emit("error", {"code": "no_session", "message": "Session mismatch"})
                     continue
+                # Live planning always requires a command-tagged snapshot, even
+                # when the client did not subscribe to task lifecycle events.
+                bind_observation = session.tracked_observations
                 if env.type == "planner.model.switch":
                     await request_model_switch(env)
                 elif env.type == "confirm.reply":
@@ -1431,7 +1531,7 @@ class CanopyBrainServer:
                         # carry no proof they belong to this command.
                         env.data.update(partial_change=False, retryable=False, verified=False,
                                         ok=False, message="No correlated window observation")
-                    if task_events and env.data.get("ok") is True and (
+                    if bind_observation and env.data.get("ok") is True and (
                         env.data.get("cmd_id") != last_observed_command or not session.active_app
                     ):
                         # A success acknowledgement cannot substitute for the
@@ -1440,7 +1540,7 @@ class CanopyBrainServer:
                     if not session.desktop or not session.desktop.receive(env):
                         await emit("error", {"code": "unexpected_result", "message": "No matching action"})
                 elif env.type == "ax.invalidated":
-                    if task_events and self.owner_token and env.session == session.session_id:
+                    if bind_observation and self.owner_token and env.session == session.session_id:
                         accept_screen = False
                         session.invalidate_observation()
                 elif env.type in ("ax.elements", "ax.result"):
@@ -1492,7 +1592,7 @@ class CanopyBrainServer:
                             continue
                         voice_frame = seq
                         voice_frame_gen = obs_gen
-                    elif task_events and (busy or cmd_id is not None):
+                    elif bind_observation and (busy or cmd_id is not None):
                         pending = session.desktop.pending if session.desktop else None
                         if (not busy or not pending or pending[1].done() or env.session != session.session_id
                                 or cmd_id != pending[0] or cmd_id == last_observed_command):
@@ -1521,7 +1621,7 @@ class CanopyBrainServer:
                     win_id = env.data.get("window_id")
                     disp_id = env.data.get("display_id")
                     disp_scale = env.data.get("display_scale")
-                    session.active_app = observed if task_events else observed or session.target_app
+                    session.active_app = observed if bind_observation else observed or session.target_app
                     scope_id = env.data.get("scope_id")
                     session.scope_id = scope_id if isinstance(scope_id, str) and len(scope_id) == 36 else None
                     scan = env.data.get("scan_status")

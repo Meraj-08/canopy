@@ -1,6 +1,13 @@
 import ApplicationServices
 import Foundation
 
+extension AXElementSnapshot {
+    var asTab: Self {
+        Self(ref: ref, role: "AXTab", label: label, frame: frame, enabled: enabled,
+             focused: focused, secure: secure, ambiguous: ambiguous)
+    }
+}
+
 enum AXScanStatus: String, Sendable {
     case complete, truncated, unavailable, ambiguous
 }
@@ -57,6 +64,29 @@ struct AXPresentationControls {
         case slider(AXPresentationPolicy.Slider)
         case choice(String)
         case section(AXPresentationPolicy.Section, Bool)
+
+        /// Project only allowlisted presentation state onto the wire. Native
+        /// checks keep the original role, including AXRadioButton/AXTabButton.
+        func shortcutObservation(_ control: AXElementSnapshot) -> AXElementSnapshot {
+            guard control.enabled, !control.secure, control.ambiguous != true else { return control }
+            let role: String
+            let value: String
+            switch self {
+            case .section(.tab, let selected) where ["AXTab", "AXRadioButton"].contains(control.role)
+                    && AXPresentationPolicy.tabLabels.contains(control.label):
+                role = "AXTab"
+                value = String(selected)
+            case .choice(let choice) where control.role == "AXPopUpButton" && control.label == "Zoom"
+                    && AXPresentationPolicy.isZoomPercentage(choice):
+                role = control.role
+                value = choice
+            default:
+                return control
+            }
+            return AXElementSnapshot(ref: control.ref, role: role, label: control.label, frame: control.frame,
+                                     enabled: control.enabled, focused: control.focused, value: value,
+                                     ambiguous: control.ambiguous)
+        }
     }
 
     static func state(_ control: AXUIElement, role: String) -> State? {

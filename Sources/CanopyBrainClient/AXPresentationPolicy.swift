@@ -40,6 +40,12 @@ enum AXPresentationPolicy {
         return true
     }
 
+    static let tabLabels: Set<String> = [
+        "General", "Appearance", "View", "Layout", "Display", "Preview", "Editor",
+        "Text", "Formatting", "Fonts", "Colors", "Style", "Inspector", "Sidebar",
+        "Advanced", "New Document", "Open and Save"
+    ]
+
     enum Section: Equatable {
         case disclosure, tab
 
@@ -63,9 +69,7 @@ enum AXPresentationPolicy {
                 return !current
             case .tab:
                 guard !current, ["AXTab", "AXRadioButton"].contains(snapshot.role),
-                      ["General", "Appearance", "View", "Layout", "Display", "Preview", "Editor",
-                       "Text", "Formatting", "Fonts", "Colors", "Style", "Inspector", "Sidebar",
-                       "Advanced", "New Document", "Open and Save"].contains(snapshot.label) else { return nil }
+                      AXPresentationPolicy.tabLabels.contains(snapshot.label) else { return nil }
                 return true
             }
         }
@@ -82,6 +86,10 @@ enum AXPresentationPolicy {
         "Sort By": ["Name", "Size", "Kind", "Date Modified", "Date Created", "Date Added"],
         "Alignment": ["Left", "Center", "Right", "Justified"]
     ]
+
+    static func isZoomPercentage(_ value: String) -> Bool {
+        value.hasSuffix("%") && choices["Zoom"]?.contains(value) == true
+    }
 
     static func acceptsSelection(label: String, current: String, requested: String) -> Bool {
         guard let allowed = choices[label], current != requested else { return false }

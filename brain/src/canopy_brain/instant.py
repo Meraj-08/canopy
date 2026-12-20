@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import re
 import shlex
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from .commands import Command, CommandParseError, is_selection_shortcut, parse_command, parse_commands
+from .protocol import AXElement
+from .instant_shortcuts import ScrollFollowupContext, VerifiedScrollReceipt, match_scoped_instant
 
 
 @dataclass(slots=True, frozen=True)
@@ -97,7 +100,14 @@ def _detect_lang(text: str) -> str:
     return "en"
 
 
-def match_instant_command(text: str, last_app: str | None = None) -> InstantMatch | None:
+def match_instant_command(
+    text: str,
+    last_app: str | None = None,
+    *,
+    followup: VerifiedScrollReceipt | None = None,
+    followup_context: ScrollFollowupContext | None = None,
+    elements: Mapping[int, AXElement] | None = None,
+) -> InstantMatch | None:
     """Attempt a 0ms local parse. Returns None if the request needs an LLM planner."""
     raw = text.strip()
     if not raw or len(raw) > 200 or len(raw.splitlines()) != 1:
@@ -356,4 +366,9 @@ def match_instant_command(text: str, last_app: str | None = None) -> InstantMatc
                 spoken_reply=f"Moved {app} to {pos}.",
             )
 
-    return None
+    return match_scoped_instant(
+        raw,
+        followup=followup,
+        followup_context=followup_context,
+        elements=elements,
+    )
