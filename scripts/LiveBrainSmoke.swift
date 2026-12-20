@@ -56,30 +56,32 @@ struct Draft {
     private var window: AXUIElement? {
         guard editor.bundleIdentifier == bundle, !editor.isTerminated,
               let window = child(app, kAXFocusedWindowAttribute),
-              let document = attribute(window, kAXDocumentAttribute) as? String,
-              let actual = URL(string: document), actual.isFileURL,
-              actual.resolvingSymlinksInPath().path == file.resolvingSymlinksInPath().path
+              AXEditorEvidence.matchesDocument(attribute(window, kAXDocumentAttribute), required: file)
         else { return nil }
         return window
     }
 
-    // Independent readback, separate from the executor's own evidence.
-    var text: String? {
-        guard let window, let field = child(app, kAXFocusedUIElementAttribute),
-              let owner = child(field, kAXWindowAttribute), CFEqual(window, owner),
-              attribute(field, kAXRoleAttribute) as? String == kAXTextAreaRole
-        else { return nil }
-        return attribute(field, kAXValueAttribute) as? String
+    struct Sample {
+        let window, field: AXUIElement
+        let text: String
+        let selection: NSRange?
     }
 
-    var selection: NSRange? {
-        guard text != nil, let field = child(app, kAXFocusedUIElementAttribute),
-              let object = attribute(field, kAXSelectedTextRangeAttribute),
-              CFGetTypeID(object) == AXValueGetTypeID() else { return nil }
-        var value = CFRange()
-        guard AXValueGetValue(object as! AXValue, .cfRange, &value) else { return nil }
-        return NSRange(location: value.location, length: value.length)
+    // Independently resolve and re-read the focused draft. Never combine one
+    // editor's text with a second editor's selection during a focus transition.
+    var sample: Sample? {
+        guard let window, let field = child(app, kAXFocusedUIElementAttribute),
+              child(field, kAXWindowAttribute) == window,
+              attribute(field, kAXRoleAttribute) as? String == kAXTextAreaRole,
+              let text = field.editorText else { return nil }
+        let selection = field.selectedRange
+        guard self.window == window, child(app, kAXFocusedUIElementAttribute) == field,
+              child(field, kAXWindowAttribute) == window else { return nil }
+        return Sample(window: window, field: field, text: text, selection: selection)
     }
+
+    var text: String? { sample?.text }
+    var selection: NSRange? { sample?.selection }
 
     func close(expected: String) async {
         // Never close an unrelated window, send global shortcuts, or answer dialogs.

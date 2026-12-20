@@ -1,5 +1,4 @@
 import AppKit
-import CryptoKit
 import ApplicationServices
 
 /// A submission binds to a process and an AX window, never just a bundle name.
@@ -550,22 +549,15 @@ public final class DesktopActionExecutor {
 
     private func documentMatches(_ win: AXUIElement) -> Bool {
         guard let requiredDocument else { return true }
-        let path = win.string(kAXDocumentAttribute)
-        guard let url = URL(string: path), url.isFileURL else { return false }
-        return url.resolvingSymlinksInPath().path == requiredDocument.resolvingSymlinksInPath().path
+        return AXEditorEvidence.matchesDocument(win.read(kAXDocumentAttribute), required: requiredDocument)
     }
 
-    // AX handles, prior value digest, selection and window identity never leave the Mac.
-    private struct EditLease {
-        let review: EditReview
-        let pid: pid_t
-        let window: AXUIElement
-        let field: AXUIElement
-        let selection: NSRange?
-        let value: SHA256.Digest
-        let expires: ContinuousClock.Instant
-        var approved = false
+    func ownsFocusedEditor(_ field: AXUIElement, in win: AXUIElement, ref: Int) -> Bool {
+        window == win && focused == field && handles[ref] == field &&
+            snapshots[ref]?.focused == true && snapshots[ref]?.ambiguous != true
     }
+
+    private typealias EditLease = AXEditLease<AXUIElement>
     private var editLease: EditLease?
 
     public func clearReview() {
@@ -576,47 +568,43 @@ public final class DesktopActionExecutor {
     }
 
     public func beginReview(_ request: EditReview, mode: BrainExecutionMode) -> Bool {
-        editLease = nil
-        guard !invalidated, !visualHold, request.valid, request.mode == mode, let app, let window,
-              let field = handles[request.editorRef], field.editable,
-              let value = field.read(kAXValueAttribute) as? String else { return false }
-        let lease = EditLease(review: request, pid: app.processIdentifier, window: window,
-                              field: field, selection: field.selectedRange,
-                              value: SHA256.hash(data: Data(value.utf8)), expires: .now + .seconds(30))
-        guard leaseMatches(lease) else { return false }
+        clearReview()
+        guard request.valid, request.mode == mode, let identity = editorIdentity(request) else { return false }
         _ = holdCapture()
-        editLease = lease
+        editLease = EditLease(review: request, identity: identity, expires: .now + .seconds(30))
         return true
     }
 
-    private func leaseMatches(_ lease: EditLease) -> Bool {
-        let request = lease.review
-        guard !invalidated, let app, app.processIdentifier == lease.pid, !app.isTerminated,
+    private func editorIdentity(_ request: EditReview) -> AXEditorIdentity<AXUIElement>? {
+        guard authority?.isActive == true, !invalidated, !visualHold, !scopeRevoked,
+              !requiresHuman, !hasSecureControl, let app, !app.isTerminated,
               app.bundleIdentifier == request.targetApp, request.mode == .background || app.isActive,
-              lease.window == window,
-              bindingMatches(root: AXUIElementCreateApplication(lease.pid), window: lease.window),
-              lease.window.bool(kAXModalAttribute) != true,
-              let el = handles[request.editorRef], el == lease.field, el.editable,
-              el.element(kAXWindowAttribute) == lease.window, el.string(kAXRoleAttribute) == request.editorRole,
-              el.rawLabel.utf8.elementsEqual(request.editorLabel.utf8),
-              let value = el.read(kAXValueAttribute) as? String,
-              SHA256.hash(data: Data(value.utf8)) == lease.value, lease.selection == el.selectedRange,
-              lease.expires > .now else { return false }
+              let window, window.bool(kAXModalAttribute) != true,
+              let field = handles[request.editorRef], field.editable,
+              snapshots[request.editorRef]?.ambiguous != true,
+              field.element(kAXWindowAttribute) == window, field.string(kAXRoleAttribute) == request.editorRole,
+              field.rawLabel.utf8.elementsEqual(request.editorLabel.utf8),
+              field.accepts(request.command.kind == "type" ? kAXSelectedTextAttribute : kAXValueAttribute),
+              let value = field.editorText else { return nil }
+        let selection = field.selectedRange
         if request.command.kind == "type" {
-            return lease.selection != nil && focused == el &&
-                AXUIElementCreateApplication(lease.pid).element(kAXFocusedUIElementAttribute) == el
+            guard focused == field, let selection, AXPresentationPolicy.editorRange(selection, in: value) != nil
+            else { return nil }
         }
-        return true
+        let root = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(root, 0.04)
+        guard bindingMatches(root: root, window: window) else { return nil }
+        return .init(pid: app.processIdentifier, scope: scopeID, window: window, field: field,
+                     focus: focused, selection: selection, text: value)
     }
 
     public func approveReview(_ request: EditReview, mode: BrainExecutionMode) -> DesktopObservation? {
         guard var lease = editLease, !lease.approved, request.mode == mode,
-              request == lease.review, leaseMatches(lease), let fresh = observe(bundleID: request.targetApp),
+              request == lease.review, lease.identity == editorIdentity(request),
+              let target = observedTarget, let fresh = observe(matching: target),
               request.command.kind != "type" || fresh.focusedEditor?.ref == request.editorRef,
-              leaseMatches(lease) else { clearReview(); return nil }
-        captureHeld = false
-        captureGeneration &+= 1
-        lease.approved = true
+              lease.approve(request, current: editorIdentity(request)) else { clearReview(); return nil }
+        _ = releaseCaptureHold()
         editLease = lease
         return fresh
     }
@@ -667,8 +655,10 @@ public final class DesktopActionExecutor {
             return .refused("Permit rejected")
         }
         if lease != nil || action.id.hasPrefix("review-") || action.kind == "ax_set" {
-            guard let lease, lease.approved, lease.review.matches(action, mode: mode, bundle: bundle),
-                  leaseMatches(lease) else { return .refused("Edit approval expired or target changed") }
+            guard let lease, lease.permits(action, mode: mode, bundle: bundle,
+                                          current: editorIdentity(lease.review)) else {
+                return .refused("Edit approval expired or target changed")
+            }
         }
         let root = AXUIElementCreateApplication(target.processIdentifier)
         AXUIElementSetMessagingTimeout(root, 0.04)
@@ -740,7 +730,7 @@ public final class DesktopActionExecutor {
                       NewDocumentAction.blankDocument(window, field: created.field, root: root,
                                                       pid: target.processIdentifier),
                       !Task.isCancelled, target.isActive else {
-                    return .failure("New blank document changed before editing")
+                    return .refused("New blank document changed before editing")
                 }
             }
         }
@@ -835,31 +825,44 @@ public final class DesktopActionExecutor {
                 return .refused("Cannot change this window")
             }
             return await WindowPlacement.apply(action, to: window, bundle: bundle, history: windowHistory, authority: authority)
-        case "type":
-            guard let text = action.args.text, !text.isEmpty, text.utf16.count <= 8192,
-                  let field = focused, isObservedEditor(field), field == root.element(kAXFocusedUIElementAttribute),
-                  field.element(kAXWindowAttribute) == window, field.editable,
-                  let value = field.read(kAXValueAttribute) as? String,
-                  let selection = field.selectedRange,
-                  let expected = Self.inserting(text, into: value, selection: selection)
-            else { return .failure("A focused, readable, non-secure editor is required") }
-            guard stillCurrent() else { return .refused("Editor target changed", refresh: true) }
-            guard field.set(kAXSelectedTextAttribute, text as CFString, authority: authority) else {
-                return .failure("The editor rejected insertion")
+        case "type", "ax_set":
+            let inserting = action.kind == "type"
+            let attribute = inserting ? kAXSelectedTextAttribute : kAXValueAttribute
+            guard let field = inserting ? focused : referenced,
+                  !inserting || isObservedEditor(field),
+                  let replacement = inserting ? action.args.text : action.args.value,
+                  !replacement.isEmpty, replacement.utf16.count <= 8192,
+                  field.element(kAXWindowAttribute) == window, field.accepts(attribute),
+                  let prior = field.editorText else {
+                return .refused("A readable, writable, non-secure editor is required")
             }
-            return await verify("AX selection replacement matched") {
-                sameWindow() && field.element(kAXWindowAttribute) == window
-                    && (field.read(kAXValueAttribute) as? String) == expected
+            let selection = field.selectedRange
+            let expected: String
+            if inserting {
+                guard let selection, let text = Self.inserting(replacement, into: prior, selection: selection)
+                else { return .refused("A valid selection in the intended editor is required") }
+                expected = text
+            } else {
+                expected = replacement
             }
-        case "ax_set":
-            guard let field = referenced, field.editable, let value = action.args.value,
-                  value.utf16.count <= 8192, stillCurrent()
-            else { return .refused("Cannot set field") }
-            guard field.set(kAXValueAttribute, value as CFString, authority: authority) else { return .failure("Field change unverified") }
-            return await verify("AX field value matched") {
-                sameWindow() && path(field, through: activeLayer ?? window) != nil
-                    && (field.read(kAXValueAttribute) as? String) == value
-            }
+            guard !prior.utf8.elementsEqual(expected.utf8) else { return .refused("Editor already matches") }
+            return await AXDesktopEffect.apply(action, authority: authority,
+                evidence: inserting ? "AX selection replacement matched" : "AX field value matched",
+                current: {
+                    stillCurrent() && field.editable && field.element(kAXWindowAttribute) == window &&
+                        path(field, through: activeLayer ?? window) != nil
+                }, ready: {
+                    if let lease {
+                        let baseline = AXEditorIdentity(pid: target.processIdentifier, scope: scopeID,
+                            window: window, field: field, focus: focused, selection: selection, text: prior)
+                        return baseline == lease.identity && lease.permits(action, mode: mode, bundle: bundle,
+                            current: editorIdentity(lease.review))
+                    }
+                    return field.editorText?.utf8.elementsEqual(prior.utf8) == true &&
+                        field.selectedRange == selection && root.element(kAXFocusedUIElementAttribute) == field
+                }, write: {
+                    AXUIElementSetAttributeValue(field, attribute as CFString, replacement as CFString) == .success
+                }, readback: { field.editorText?.utf8.elementsEqual(expected.utf8) == true })
         case "focus":
             guard let el = referenced, stillCurrent()
             else { return .refused("Cannot focus element") }
@@ -868,25 +871,25 @@ public final class DesktopActionExecutor {
                 sameWindow() && root.element(kAXFocusedUIElementAttribute) == el
             }
         case "scroll":
-            guard let dy = action.args.dy, dy != 0, (-4000...4000).contains(dy), action.args.dx == 0 else {
-                return .failure("Unsupported scroll direction or distance")
+            let bars = handles.filter { _, element in
+                element.string(kAXRoleAttribute) == kAXScrollBarRole &&
+                    element.string(kAXOrientationAttribute) == kAXVerticalOrientationValue
             }
-            let bars = handles.values.filter {
-                $0.string(kAXRoleAttribute) == kAXScrollBarRole && $0.string(kAXOrientationAttribute) == kAXVerticalOrientationValue
+            guard scanStatus == .complete, bars.count == 1, let (ref, bar) = bars.first,
+                  action.element == nil || action.element == ref, let chain = ancestry[ref],
+                  bar.accepts(kAXValueAttribute) else {
+                return .refused("No unambiguous, writable vertical AX scrollbar")
             }
-            guard bars.count == 1, let bar = bars.first,
-                  let old = (bar.read(kAXValueAttribute) as? NSNumber)?.doubleValue else {
-                return .failure("No unambiguous vertical AX scrollbar")
-            }
-            let value = min(1, max(0, old - Double(dy) / 2000))
-            guard old != value, stillCurrent() else { return .refused("Scrollbar is unchanged or stale") }
-            guard bar.set(kAXValueAttribute, NSNumber(value: value), authority: authority) else {
-                return .failure("Scrollbar did not accept movement")
-            }
-            return await verify("AX scrollbar moved in requested direction") {
-                guard sameWindow(), let current = (bar.read(kAXValueAttribute) as? NSNumber)?.doubleValue else { return false }
-                return dy > 0 ? current < old : current > old
-            }
+            return await AXDesktopEffect.scroll(action, authority: authority, current: {
+                stillCurrent() && bar.element(kAXWindowAttribute) == window &&
+                    path(bar, through: activeLayer ?? window) == chain && !bar.sensitive &&
+                    bar.bool(kAXEnabledAttribute) != false &&
+                    bar.string(kAXOrientationAttribute) == kAXVerticalOrientationValue
+            }, read: {
+                (bar.read(kAXValueAttribute) as? NSNumber)?.doubleValue
+            }, write: {
+                AXUIElementSetAttributeValue(bar, kAXValueAttribute as CFString, NSNumber(value: $0)) == .success
+            })
         default:
             return .failure("Unsupported desktop action: \(action.kind)")
         }

@@ -35,19 +35,18 @@ enum ReviewSmoke {
                                              requiredDocument: draft.file, authority: client.authority)
         // TextEdit can expose the blank value before focus, selection and layout settle.
         // Retry only observation, never the request or mutation.
-        func readyDraft() async throws -> DesktopObservation {
-            var previous: AXElementSnapshot?
+        func readyDraft() async throws -> (DesktopObservation, Draft.Sample) {
+            var probe = AXBlankDraftProbe<AXUIElement>()
             for _ in 0..<30 {
                 try Task.checkCancellation()
-                if let text = draft.text, !text.isEmpty { throw Failure.wrongTarget }
-                if let observation = executor.observe(bundleID: bundle),
-                   let field = observation.focusedEditor, field.role == kAXTextAreaRole,
-                   draft.text == "", draft.selection == NSRange(location: 0, length: 0) {
-                    if previous == field { return observation }
-                    previous = field
-                } else {
-                    previous = nil
-                }
+                let observation = executor.observe(bundleID: bundle)
+                let sample = draft.sample
+                if let sample, !sample.text.isEmpty { throw Failure.wrongTarget }
+                if probe.observe(observation, window: sample?.window, field: sample?.field,
+                                 text: sample?.text, selection: sample?.selection,
+                                 writable: sample?.field.accepts(kAXSelectedTextAttribute) == true,
+                                 owns: executor.ownsFocusedEditor),
+                   let observation, let sample { return (observation, sample) }
                 try await Task.sleep(for: .milliseconds(100))
             }
             throw Failure.wrongTarget
@@ -57,34 +56,49 @@ enum ReviewSmoke {
         let stream = await client.eventStream()
         var events = stream.makeAsyncIterator()
         guard case .sessionCreated(let sessionID) = await events.next() else { throw Failure.disconnected }
-        let observed = try await readyDraft()
-        try await client.sendAXElements(observed.elements, activeApp: bundle)
-        try await client.sendTextRequest("type " + expected)
+        let (observed, original) = try await readyDraft()
+        func matches(_ text: String) -> Bool {
+            guard let sample = draft.sample, sample.field == original.field,
+                  sample.window == original.window, sample.text.utf8.elementsEqual(text.utf8) else { return false }
+            return !text.isEmpty || sample.selection == original.selection
+        }
+        let goal = "type " + expected
+        let grant = try ExecutionBroker.local(goal)
+        var completed = false
+        defer { ExecutionBroker.shared?.finish(grant, stopped: !completed) }
+        try await client.sendAXElements(observed.elements, activeApp: bundle,
+                                        binding: executor.currentCaptureBinding, observation: observed)
+        try await client.sendTextRequest(goal)
         guard case .taskStarted(.background, let target) = await events.next(), target == bundle,
               case .review(let request) = await events.next(),
               request.editorRef == observed.focusedEditor?.ref,
               request.command.kind == "type", request.text == expected,
               request.mode == .background, request.targetApp == bundle,
-              draft.text == "", executor.beginReview(request, mode: .background)
+              matches(""), executor.beginReview(request, mode: .background)
         else { throw Failure.unexpectedCommand }
 
         defer { panel.dismiss() }
         let decision = await withCheckedContinuation { continuation in
             panel.present(request) { continuation.resume(returning: $0) }
         }
-        let approval = decision == true && draft.text == "" ? executor.approveReview(request, mode: .background) : nil
-        try await client.replyToReview(request, approval: approval)
+        let approval = decision == true && matches("") ? executor.approveReview(request, mode: .background) : nil
+        try await client.replyToReview(request, approval: approval,
+                                       binding: approval == nil ? nil : executor.currentCaptureBinding)
         guard approval != nil else { throw Failure.noApproval }
         guard case .execute(let action) = await events.next(),
               request.matches(action, mode: .background, bundle: bundle),
-              action.permit?.targetApp == bundle, draft.text == "" else { throw Failure.unexpectedCommand }
-        let result = await executor.execute(action, sessionID: sessionID, mode: .background)
-        guard result.verified, result.ok, draft.text == expected, let after = executor.observe(bundleID: bundle)
+              action.permit?.targetApp == bundle, matches("") else { throw Failure.unexpectedCommand }
+        let result = await executor.execute(action, sessionID: sessionID, mode: .background, grant: grant)
+        guard result.verified, result.ok, matches(expected), let after = executor.observe(bundleID: bundle),
+              after.focusedEditor?.ref == request.editorRef,
+              executor.ownsFocusedEditor(original.field, in: original.window, ref: request.editorRef)
         else { throw Failure.unverified }
-        try await client.sendAXElements(after.elements, activeApp: bundle, after: action.id)
+        try await client.sendAXElements(after.elements, activeApp: bundle, after: action.id,
+                                        binding: executor.currentCaptureBinding, observation: after)
         try await client.sendActionResult(id: action.id, result: result)
-        guard case .taskUpdated("completed", _) = await events.next()?.lifecycleEvent, draft.text == expected
+        guard case .taskUpdated("completed", _) = await events.next()?.lifecycleEvent, matches(expected)
         else { throw Failure.unverified }
+        completed = true
         print("PASS: TextEdit approved edit")
     }
 }

@@ -173,7 +173,7 @@ enum NewDocumentAction {
         return NewDocumentPolicy.blankEditor(
             role: field.string(kAXRoleAttribute), enabled: field.bool(kAXEnabledAttribute),
             sensitive: field.sensitive, writable: writable.boolValue,
-            text: field.read(kAXValueAttribute) as? String, selection: field.selectedRange
+            text: field.editorText, selection: field.selectedRange
         ) && root.element(kAXFocusedUIElementAttribute) == field
     }
 }

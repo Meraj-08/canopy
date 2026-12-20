@@ -67,12 +67,18 @@ struct AssistantDispatchTests {
     }
 
     private enum Scenario: String, CaseIterable {
-        case preview, completed, unverified
+        case preview, completed, unverified, approved, declined
     }
 
     private func exercise(_ scenario: Scenario, client: BrainConnection,
                           gate: LiveExecutionAuthority, token: String) async throws {
+        if scenario == .approved || scenario == .declined {
+            try await reviewEdit(approve: scenario == .approved, client: client, gate: gate, token: token)
+            return
+        }
         let target = "dev.canopy.test.ScrollFixture"
+        let binding = CaptureGrantBinding(captureGeneration: 1, windowID: 7, displayID: 2, displayScale: 2)
+        var writes = 0
         let control = NSScroller(frame: NSRect(x: 0, y: 0, width: 16, height: 400))
         control.doubleValue = 0
         func snapshot() -> AXElementSnapshot {
@@ -84,7 +90,7 @@ struct AssistantDispatchTests {
         try await client.connect(mode: gate.mode, reportTaskStarts: true, localOnly: true)
         let session = try #require(await client.sessionID)
         let events = await client.eventStream()
-        try await client.sendAXElements([snapshot()], activeApp: target)
+        try await client.sendAXElements([snapshot()], activeApp: target, binding: binding)
         try await client.sendTextRequest("scroll down")
         for await event in events {
             switch event.lifecycleEvent {
@@ -96,21 +102,31 @@ struct AssistantDispatchTests {
                 try #require(action.kind == "scroll" && action.args.dx == 0)
                 let dy = try #require(action.args.dy)
                 try #require(dy < 0)
-                let authorized = permits.authorize(action, ownerToken: token, sessionID: session,
-                    bundleID: target, now: Date().timeIntervalSince1970, authority: gate)
-                try #require(authorized && gate.commitWrite())
-                control.doubleValue = -Double(dy) / 2000
-                try #require(control.doubleValue > 0)
+                func authorize(_ scope: CaptureGrantBinding) -> Bool {
+                    permits.authorize(action, ownerToken: token, sessionID: session,
+                        bundleID: target, now: Date().timeIntervalSince1970, binding: scope, authority: gate)
+                }
+                #expect(!authorize(.init(captureGeneration: 1, windowID: 8)))
+                try #require(authorize(binding))
+                #expect(!authorize(binding))
+                let result = await AXDesktopEffect.scroll(action, authority: gate, current: { true },
+                    read: { control.doubleValue }, write: { value in
+                        writes += 1
+                        control.doubleValue = value
+                        return true
+                    })
+                try #require(result.verified && control.doubleValue > 0)
                 gate.verified()
                 // An acknowledgment alone must not count as verified progress.
                 if scenario == .completed {
                     try await client.sendAXElements([snapshot()], activeApp: target, after: action.id)
                 }
-                try await client.sendActionResult(id: action.id, result: .success("Fixture scrolled down"))
+                try await client.sendActionResult(id: action.id, result: result)
             case .taskUpdated(let status, _):
                 #expect(started)
                 #expect(status == scenario.rawValue)
                 #expect((control.doubleValue > 0) == (gate.mode == .background))
+                #expect(writes == (scenario == .preview ? 0 : 1))
                 return
             case .sessionCreated, .budgetUpdate, .statusUpdate: continue
             default:
@@ -119,5 +135,72 @@ struct AssistantDispatchTests {
             }
         }
         Issue.record("Connection closed before task result")
+    }
+
+    private func reviewEdit(approve: Bool, client: BrainConnection,
+                            gate: LiveExecutionAuthority, token: String) async throws {
+        let app = "com.apple.TextEdit"
+        let editor = AXElementSnapshot(ref: 1, role: "AXTextArea", label: "",
+                                       frame: [0, 0, 600, 400], focused: true)
+        let observation = DesktopObservation(bundleID: app, elements: [editor])
+        let binding = CaptureGrantBinding(captureGeneration: 4, windowID: 7)
+        var fields = ["", "Decoy"]
+        var writes = 0
+        func identity() -> AXEditorIdentity<Int> {
+            .init(pid: 20, scope: observation.scopeID, window: 7, field: 1,
+                  focus: 1, selection: NSRange(location: 0, length: 0), text: fields[0])
+        }
+        try await client.connect(mode: .background, reportTaskStarts: true, localOnly: true)
+        let session = try #require(await client.sessionID)
+        let stream = await client.eventStream()
+        var events = stream.makeAsyncIterator()
+        _ = await events.next() // session.created
+        try await client.sendAXElements([editor], activeApp: app, binding: .init(captureGeneration: 1, windowID: 7),
+                                        observation: observation)
+        try await client.sendTextRequest("type send email")
+        guard case .taskStarted(.background, app) = await events.next(),
+              case .review(let review) = await events.next() else {
+            Issue.record("No review for the focused blank editor")
+            return
+        }
+        var lease = AXEditLease(review: review, identity: identity(), expires: .now + .seconds(30))
+        if approve {
+            let accepted = lease.approve(review, current: identity())
+            try #require(accepted)
+        }
+        try await client.replyToReview(review, approval: approve ? observation : nil,
+                                       binding: approve ? binding : nil)
+        if approve {
+            guard case .execute(let action) = await events.next() else {
+                Issue.record("Approved edit did not dispatch")
+                return
+            }
+            var permits = LocalPermitGuard()
+            let authorized = permits.authorize(action, ownerToken: token, sessionID: session,
+                                               bundleID: app, now: Date().timeIntervalSince1970,
+                                               binding: binding, authority: gate)
+            try #require(authorized)
+            try #require(action.id == review.command.id && action.args.text == "send email")
+            let result = await AXDesktopEffect.apply(action, authority: gate, evidence: "Editor matched",
+                current: { identity().field == review.editorRef },
+                ready: { lease.permits(action, mode: gate.mode, bundle: app, current: identity()) },
+                write: {
+                    fields[review.editorRef - 1] = review.text
+                    writes += 1
+                    return true
+                }, readback: { fields[0] == review.text })
+            try #require(result.verified)
+            gate.verified()
+            try await client.sendAXElements([editor], activeApp: app, after: action.id,
+                                            binding: .init(captureGeneration: 5, windowID: 7), observation: observation)
+            try await client.sendActionResult(id: action.id, result: result)
+        }
+        guard case .taskUpdated(let status, _) = await events.next()?.lifecycleEvent else {
+            Issue.record("Expected the final task result")
+            return
+        }
+        #expect(status == (approve ? "completed" : "declined"))
+        #expect(writes == (approve ? 1 : 0))
+        #expect(fields == [approve ? "send email" : "", "Decoy"])
     }
 }
