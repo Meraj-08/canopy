@@ -27,7 +27,7 @@ from .external_claude import (
 )
 from .mcp_server import CanopyMCPServer
 from .protocol import ExecutionMode
-from .providers import DEFAULT_KEY_ENVS, parse_provider_spec
+from .providers import BudgetGuard, DEFAULT_KEY_ENVS, parse_provider_spec
 from .egress.policy import EgressViolation
 from .subscription import bridge
 from .qualification import (
@@ -492,6 +492,13 @@ def _cmd_qualify(
     return 0 if report.overall_status == "pass" else 1
 
 
+def _max_cost(value: str) -> float:
+    try:
+        return BudgetGuard.validate_max_usd(float(value))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("Cost must be finite and nonnegative") from exc
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="canopy-brain", description="Canopy v2.0 Brain Engine CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -507,13 +514,13 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--text", required=True, help="Request in English, Hindi, or Hinglish")
     p_run.add_argument("--provider", default="fake:demo", help="Comma-separated fallback chain, e.g. gemini:gemini-2.5-flash,ollama:qwen2.5")
     p_run.add_argument("--mode", default="dry-run", choices=["dry-run", "guide", "background", "drive"])
-    p_run.add_argument("--max-cost", type=float, default=2.0, help="Hard USD spend cap for this run")
+    p_run.add_argument("--max-cost", type=_max_cost, default=2.0, help="Hard USD spend cap for this run")
 
     p_serve = sub.add_parser("serve", help="Start the local WebSocket brain server")
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", type=int, default=8765)
     p_serve.add_argument("--provider", default="fake:demo")
-    p_serve.add_argument("--max-cost", type=float, default=2.0, help="Hard USD spend cap for this server")
+    p_serve.add_argument("--max-cost", type=_max_cost, default=2.0, help="Hard USD spend cap for this server")
     p_serve.add_argument("--local-only", action="store_true", help="Block all remote outbound destinations")
 
     p_run.add_argument("--local-only", action="store_true", help="Block all remote outbound destinations")

@@ -11,6 +11,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import math
 import os
 import re
 import time
@@ -243,6 +244,20 @@ class BudgetGuard:
     provider_managed_attempts: int = 0
     reservations: list[BudgetReservation] = field(default_factory=list)
     _seq: int = 0
+
+    @staticmethod
+    def validate_max_usd(value: float) -> float:
+        if type(value) not in (int, float) or not 0 <= value < math.inf:
+            raise ValueError("USD budget must be finite and nonnegative")
+        try:
+            return float(value)
+        except OverflowError as exc:
+            raise ValueError("USD budget exceeds the supported range") from exc
+
+    def __post_init__(self) -> None:
+        self.max_usd = self.validate_max_usd(self.max_usd)
+        if type(self.max_tokens) is not int or self.max_tokens < 0:
+            raise ValueError("Token budget must be a nonnegative integer")
 
     def estimate_usd(self, vendor: str, in_tok: int, out_tok: int, *, strict_cap: bool | None = None) -> float:
         strict = self.strict_cap if strict_cap is None else strict_cap

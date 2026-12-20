@@ -1001,7 +1001,7 @@ class CanopyBrainServer:
         self.subscription_allow_fallback = subscription_allow_fallback
         self.subscription_provider_billing = subscription_provider_billing
         self.action_timeout = action_timeout
-        self.max_cost_usd = max_cost_usd
+        self.max_cost_usd = BudgetGuard.validate_max_usd(max_cost_usd)
         self.local_only = local_only
         self.integration_mode = integration_mode
         self.nonces: set[str] = set()
@@ -1025,9 +1025,10 @@ class CanopyBrainServer:
         max_cost = self.max_cost_usd
         if "max_spend_usd" in data and data["max_spend_usd"] is not None:
             raw_cap = data["max_spend_usd"]
-            if type(raw_cap) not in (int, float) or not math.isfinite(raw_cap) or raw_cap <= 0:
+            requested_cap = BudgetGuard.validate_max_usd(raw_cap)
+            if requested_cap <= 0:
                 raise ValueError("max_spend_usd must be a finite positive number")
-            max_cost = min(float(raw_cap), float(self.max_cost_usd)) if self.max_cost_usd > 0 else float(raw_cap)
+            max_cost = min(requested_cap, self.max_cost_usd)
         local_only = bool(self.local_only or data.get("local_only") is True)
         raw_integration = data.get("integration_mode")
         integration_mode = (
