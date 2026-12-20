@@ -296,6 +296,12 @@ public final class OverlayWindowController {
         panel.capabilities
     }
 
+    /// The interactive HUD can own the face independently of the passive guide layer.
+    public var showsCompanion: Bool {
+        get { state.showsCompanion }
+        set { state.showsCompanion = newValue }
+    }
+
     public var activeDisplayID: UInt32? {
         state.placement.display?.id
     }
@@ -899,6 +905,7 @@ final class OverlayRenderState: ObservableObject {
     @Published var pointer: ClickThroughPointer?
     @Published var topInset: CGFloat = 0
     @Published var companion = CompanionModel()
+    @Published var showsCompanion = true
     @Published var pipCaption = PipAccessibleCaption(state: .waiting)
     @Published var showAccessibleCaptionBanner = false
     @Published var lastClearReason: GuidanceClearReason?
@@ -917,8 +924,10 @@ struct OverlayRootView: View {
                 pipCaption: state.pipCaption,
                 showAccessibleCaptionBanner: state.showAccessibleCaptionBanner
             )
-            CompanionBuddyView(model: state.companion)
-                .padding(.top, state.topInset)
+            if state.showsCompanion {
+                CompanionBuddyView(model: state.companion)
+                    .padding(.top, state.topInset)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .ignoresSafeArea()

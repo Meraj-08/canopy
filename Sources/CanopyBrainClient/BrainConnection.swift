@@ -148,6 +148,12 @@ public enum BrainServerEvent: Sendable, Equatable {
             let task = (data["task"] as? [String: Any]) ?? data
             guard let status = task["status"] as? String else { return nil }
             let summary = task["summary"] as? String
+            if data["route"] as? String == "planner",
+               (data["provider"] as? String)?.hasPrefix("fake:") == true,
+               ["completed", "preview", "response"].contains(status) {
+                return .taskUpdated(status: "preview",
+                    summary: "Demo planner · Sample preview only. Choose a planner for custom requests.")
+            }
             // Only a verified instant command uses the localized reply as its summary.
             let isReply = data["route"] as? String == "instant" && status == "completed"
                 && summary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
@@ -284,6 +290,13 @@ public actor BrainConnection {
         let ws = session.webSocketTask(with: url)
         self.task = ws
         ws.resume()
+        // A listening socket is not readiness. Bound both the initial send and
+        // the authenticated session acknowledgement, without timing out live turns.
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(5))
+            ws.cancel(with: .goingAway, reason: nil)
+        }
+        defer { timeout.cancel() }
 
         var payload: [String: Any] = [
             "client": "Canopy.app/2.0",
@@ -319,8 +332,8 @@ public actor BrainConnection {
             payload["owner_proof"] = OwnerProof.sign(token: ownerToken, nonce: nonce)
         }
 
-        try await sendEnvelope(type: "session.create", data: payload)
         do {
+            try await sendEnvelope(type: "session.create", data: payload)
             guard case .string(let response) = try await ws.receive(),
                   let object = try JSONSerialization.jsonObject(with: Data(response.utf8)) as? [String: Any],
                   let data = object["data"] as? [String: Any],

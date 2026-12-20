@@ -1,0 +1,138 @@
+import ApplicationServices
+import CanopyBrainClient
+import CanopyOverlay
+import Foundation
+import Testing
+@testable import Canopy
+
+@MainActor
+struct LiveSessionRuntimeTests {
+    private let domain = "CanopyRuntimeTests." + UUID().uuidString
+    private var settings: UserDefaults { UserDefaults(suiteName: domain)! }
+
+    @Test func demoReflectsSelectedPlannerWithoutPromotingTheMode() {
+        let defaults = settings
+        defer { defaults.removePersistentDomain(forName: domain) }
+        defaults.set("fake:demo", forKey: "canopy.providerChain")
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        #expect(session.usesDemoPlanner)
+        session.selectPlannerModel(PlannerModelSelection(providerSpec: "ollama:local"))
+        #expect(!session.usesDemoPlanner)
+        #expect(session.activeMode == .dryRun)
+        session.selectPlannerModel(nil)
+        #expect(session.usesDemoPlanner)
+        #expect(!session.liveEnabled && !session.isRunning)
+    }
+
+    @Test func consentAndTargetAreRequiredBeforeReservingOrConnecting() {
+        let defaults = settings
+        defer { defaults.removePersistentDomain(forName: domain) }
+        defaults.set(false, forKey: "canopy.driveConsent")
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        session.setHUDVisible(true)
+        session.sendCommand("Open Calculator", mode: .drive)
+        #expect(session.statusLine.contains("consent"))
+        defaults.set(true, forKey: "canopy.driveConsent")
+        for mode in [BrainExecutionMode.drive, .guide, .background] {
+            session.sendCommand("Open Calculator", mode: mode)
+            #expect(session.statusLine.contains("outside Canopy"))
+            #expect(session.connectionState == .disconnected && !session.isRunning)
+            #expect(session.lastGoalText.isEmpty)
+        }
+    }
+
+    @Test func hideRevokesQueuedWorkAndPreventsLateRestarts() async {
+        let manager = BrainProcessManager()
+        let session = LiveSessionController(defaults: settings, foreground: { nil }, processManager: manager)
+        session.setHUDVisible(true)
+        session.sendCommand("  draft  ", mode: .dryRun)
+        #expect(session.companion.state == .thinking && session.isRunning)
+        session.setHUDVisible(false)
+        session.setMicrophoneEnabled(true)
+        session.setScreenCaptureEnabled(true)
+        session.sendCommand("hidden command", mode: .dryRun)
+        await Task.yield()
+        #expect(session.lastGoalText == "draft")
+        #expect(session.companion.state == .stopped)
+        #expect(session.connectionState == .stopped)
+        #expect(!session.isRunning && !session.liveEnabled)
+        #expect(await manager.ownerToken == nil)
+        session.setHUDVisible(true)
+        #expect(!session.isRunning && !session.liveEnabled)
+    }
+
+    @Test func rejectsSelfPrivateAppsAndWindowOrProcessSubstitution() throws {
+        #expect(DesktopTarget(pid: getpid(), bundle: "example.app", window: nil) == nil)
+        #expect(DesktopTarget(pid: 101, bundle: "dev.canopy.Canopy", window: nil) == nil)
+        #expect(DesktopTarget(pid: 101, bundle: "com.apple.Passwords", window: nil) == nil)
+        let a = AXUIElementCreateApplication(101)
+        let b = AXUIElementCreateSystemWide()
+        let submitted = try #require(DesktopTarget(pid: 101, bundle: "example.app", window: a))
+        #expect(submitted != DesktopTarget(pid: 102, bundle: "example.app", window: a))
+        #expect(submitted != DesktopTarget(pid: 101, bundle: "example.app", window: b))
+        #expect(submitted != DesktopTarget(pid: 101, bundle: "other.app", window: a))
+    }
+
+    @Test func fakePlannerReceiptCannotMasqueradeAsVerifiedWork() {
+        let fake = #"{"type":"task.updated","data":{"route":"planner","provider":"fake:demo","task":{"status":"completed","summary":"Sent!"}}}"#
+        guard case .taskUpdated(let status, let summary) = BrainServerEvent.parse(jsonString: fake) else {
+            Issue.record("Missing demo preview")
+            return
+        }
+        #expect(status == "preview" && summary.contains("Demo planner") && !summary.contains("Sent!"))
+        let live = fake.replacingOccurrences(of: "fake:demo", with: "ollama:local")
+        #expect(BrainServerEvent.parse(jsonString: live) == .taskUpdated(status: "completed", summary: "Sent!"))
+    }
+
+    // Opt in with an explicit Python 3.11+ venv containing the brain dependencies.
+    // The real local server runs the worktree's sources. No AX, media or writer grant.
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["CANOPY_TEST_BRAIN_PYTHON"] != nil))
+    func authenticatedOfflineHUDRoundTrip() async throws {
+        let defaults = settings
+        defer { defaults.removePersistentDomain(forName: domain) }
+        defaults.set("fake:demo", forKey: "canopy.providerChain")
+        defaults.set(true, forKey: "canopy.localOnly")
+        defaults.set(true, forKey: "canopy.autoStartBrain")
+        let manager = BrainProcessManager()
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        var samples = 0
+        let session = LiveSessionController(defaults: defaults, foreground: {
+            samples += 1
+            return samples == 1 ? DesktopTarget(pid: 999999, bundle: "example.app", window: nil) : nil
+        }, processManager: manager,
+            brainRoot: root, pythonExecutable: ProcessInfo.processInfo.environment["CANOPY_TEST_BRAIN_PYTHON"],
+            port: Int.random(in: 49152...65535))
+        session.setHUDVisible(true)
+        func submit(_ text: String) async throws {
+            session.sendCommand(text, mode: .dryRun)
+            let deadline = ContinuousClock.now + .seconds(15)
+            while session.isRunning && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            try #require(!session.isRunning && session.connectionState == .connected, "\(session.statusLine)")
+            #expect(session.companion.statusText == session.statusLine)
+            #expect(session.verifiedActions.isEmpty && session.unresolvedActions.isEmpty)
+        }
+        do {
+            try await submit("Open Calculator")
+            #expect(samples >= 2)
+            #expect(session.statusLine.contains("Target changed"))
+            try await submit("Explain the structure of this example project")
+            #expect(session.statusLine.contains("Demo planner"))
+            #expect(session.usesDemoPlanner)
+            try await submit("Open Calculator")
+            #expect(session.statusLine.contains("Preview only"))
+            #expect(!session.statusLine.contains("Demo planner"))
+            #expect(!session.liveEnabled)
+        } catch {
+            session.emergencyStop()
+            await manager.stop()
+            throw error
+        }
+        session.emergencyStop()
+        await manager.stop()
+        #expect(session.connectionState == .stopped && session.companion.state == .stopped)
+        #expect(await manager.isRunning == false)
+    }
+}

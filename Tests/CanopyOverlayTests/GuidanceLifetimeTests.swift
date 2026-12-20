@@ -205,3 +205,17 @@ struct GuidanceLifetimeTests {
         }
     }
 }
+
+extension GuidanceLifetimeTests {
+    @Test func interactiveHUDOwnsOnlyFaceWhileGuideRemainsClickThrough() throws {
+        let fixture = Fixture()
+        fixture.controller.showsCompanion = false
+        _ = try fixture.bindAndDraw()
+        #expect(fixture.panel.state?.showsCompanion == false)
+        #expect(fixture.panel.state?.annotations.count == 1)
+        #expect(fixture.controller.panelCapabilities.isStrictlyNonFocusStealingClickThrough)
+        fixture.controller.handleTakeover()
+        #expect(fixture.panel.state?.annotations.isEmpty == true)
+        #expect(fixture.panel.state?.showsCompanion == false)
+    }
+}

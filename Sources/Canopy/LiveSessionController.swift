@@ -27,17 +27,29 @@ final class LiveSessionController: ObservableObject {
     @Published private(set) var lastGoalText: String = ""
     @Published private(set) var verifiedActions: [ClaudeHandoffActionRecord] = []
     @Published private(set) var unresolvedActions: [ClaudeHandoffActionRecord] = []
-    @Published private(set) var preferredPlannerModel = UserDefaults.standard.string(forKey: "canopy.preferredPlannerModel")
-        .flatMap(PlannerModelSelection.init(providerSpec:))
-    @Published private(set) var plannerFallback = UserDefaults.standard.string(forKey: "canopy.plannerFallback")
-        .flatMap(PlannerModelSelection.init(providerSpec:))
+    @Published private(set) var preferredPlannerModel: PlannerModelSelection?
+    @Published private(set) var plannerFallback: PlannerModelSelection?
+    @Published private var connectedProviders: [String] = []
+
+    var usesDemoPlanner: Bool {
+        if let first = connectedProviders.first { return first.hasPrefix("fake:") }
+        if !external, defaults.string(forKey: "canopy.integrationMode") != BrainIntegrationMode.externalAgentUsesCanopy.rawValue,
+           let preferredPlannerModel { return preferredPlannerModel.routeID == "fake" }
+        let chain = defaults.string(forKey: "canopy.providerChain") ?? "fake:demo"
+        return chain.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("fake:")
+    }
     @Published private var plannerSwitch = PlannerSwitchState()
     @Published private var plannerSelectionError: String?
     @Published private(set) var plannerCatalogStatus: String?
     private var plannerSwitchSupported = false
 
     private let reviewPanel = EditReviewPanel()
-    private let processManager = BrainProcessManager()
+    private let defaults: UserDefaults
+    private let processManager: BrainProcessManager
+    private let foreground: @MainActor () -> DesktopTarget?
+    private let brainRoot: URL?
+    private let pythonExecutable: String?
+    private let port: Int
     private var connection: BrainConnection?
     private let capturer = LiveScreenCapturer()
     private let audio = AudioCaptureStreamer()
@@ -55,19 +67,50 @@ final class LiveSessionController: ObservableObject {
         invalidateGuidance: { [weak self] in self?.invalidateGuidance() }
     )
     private let inputDriver = LiveCGEventDriver()
-    private let keychain = KeychainStore()
+    private let keychain: any SecretStoring
 
     private var annotationStore = AnnotationStore()
-    private var companion = CompanionModel()
+    @Published private(set) var companion = CompanionModel()
+    // nil retains the legacy standalone overlay until a HUD host takes ownership.
+    private var hudVisible: Bool?
+
+    func setHUDVisible(_ visible: Bool) {
+        guard hudVisible != visible else { return }
+        hudVisible = visible
+        overlayController.showsCompanion = false
+        if !visible {
+            emergencyStop(reason: "Canopy hidden")
+        }
+    }
+
+    private func canStart(_ mode: BrainExecutionMode, target: DesktopTarget?) -> Bool {
+        guard hudVisible != false else { return false }
+        if mode == .drive && !defaults.bool(forKey: "canopy.driveConsent") {
+            statusLine = "Drive consent is required in Settings"
+        } else if mode != .dryRun && target == nil {
+            statusLine = "Focus a supported app outside Canopy and try again"
+        } else {
+            return true
+        }
+        companion.transition(to: isLiveStreaming ? .listening : .stopped, text: statusLine)
+        return false
+    }
     private var executor: DesktopActionExecutor?
     private var authority: LiveExecutionAuthority?
     private var takeoverDetector: HumanTakeoverDetector?
-    private var observedBundle: String?
+    private var boundTarget: DesktopTarget?
+    private var observedBundle: String? { boundTarget?.bundle }
+    private var targetIsCurrent: Bool {
+        guard let boundTarget else { return activeMode == .dryRun }
+        return executor?.observedTarget == boundTarget &&
+            (activeMode == .background || foreground() == boundTarget)
+    }
     private var connectedMode: BrainExecutionMode?
     private var connectionAttempt: Task<Void, Error>?
     private var generation = 0
     private var taskStarted = false
     private var mediaGeneration = 0
+    private var screenGeneration = 0
     private var observationGeneration = 0
     private var observationWatch: Task<Void, Never>?
     @Published private var nativeActionPending = false
@@ -95,11 +138,25 @@ final class LiveSessionController: ObservableObject {
     private var goalPort: LocalGoalPort?
     private let staticMCPPairs: Set<String>
 
-    init() {
-        let savedCap = UserDefaults.standard.double(forKey: "canopy.maxSpendUSD")
+    init(defaults: UserDefaults = .standard,
+         foreground: @escaping @MainActor () -> DesktopTarget? = DesktopTarget.foreground,
+         processManager: BrainProcessManager = BrainProcessManager(),
+         brainRoot: URL? = nil, pythonExecutable: String? = nil, port: Int = 8765) {
+        self.defaults = defaults
+        self.foreground = foreground
+        self.processManager = processManager
+        self.brainRoot = brainRoot
+        self.pythonExecutable = pythonExecutable
+        self.port = port
+        self.keychain = defaults === UserDefaults.standard ? KeychainStore() : InMemorySecretStore()
+        preferredPlannerModel = defaults.string(forKey: "canopy.preferredPlannerModel")
+            .flatMap(PlannerModelSelection.init(providerSpec:))
+        plannerFallback = defaults.string(forKey: "canopy.plannerFallback")
+            .flatMap(PlannerModelSelection.init(providerSpec:))
+        let savedCap = defaults.double(forKey: "canopy.maxSpendUSD")
         if savedCap > 0 { self.maxUSD = savedCap }
-        let configuredPairs = ProcessInfo.processInfo.environment["CANOPY_MCP_PAIRS"]
-            .map { Set($0.split(separator: ",").map(String.init)) } ?? []
+        let configuredPairs = defaults === UserDefaults.standard ? ProcessInfo.processInfo.environment["CANOPY_MCP_PAIRS"]
+            .map { Set($0.split(separator: ",").map(String.init)) } ?? [] : []
         self.staticMCPPairs = configuredPairs
         if !configuredPairs.isEmpty {
             do {
@@ -119,7 +176,7 @@ final class LiveSessionController: ObservableObject {
             pairs: staticMCPPairs,
             available: { [weak self] in
                 guard let self else { return false }
-                return !self.isRunning && !self.liveEnabled && !self.nativeActionPending
+                return self.hudVisible != false && !self.isRunning && !self.liveEnabled && !self.nativeActionPending
             },
             submit: { [weak self] grant, text in
                 guard let self else {
@@ -216,8 +273,8 @@ final class LiveSessionController: ObservableObject {
         (plannerSwitch.pending?.model ?? preferredPlannerModel) == model
     }
 
-    private var plannerLocalOnly: Bool { UserDefaults.standard.bool(forKey: "canopy.localOnly") }
-    private var plannerCloudConsent: Bool { UserDefaults.standard.bool(forKey: "canopy.subscriptionAllowCloud") }
+    private var plannerLocalOnly: Bool { defaults.bool(forKey: "canopy.localOnly") }
+    private var plannerCloudConsent: Bool { defaults.bool(forKey: "canopy.subscriptionAllowCloud") }
 
     func refreshPlannerModels() async {
         guard !plannerLocalOnly, !external else { return }
@@ -242,8 +299,8 @@ final class LiveSessionController: ObservableObject {
     func selectPlannerFallback(_ model: PlannerModelSelection?) {
         guard !isRunning, !liveEnabled, model.map(isSupportedSubscriptionModel(_:)) ?? true else { return }
         plannerFallback = model
-        UserDefaults.standard.set(model?.providerSpec, forKey: "canopy.plannerFallback")
-        UserDefaults.standard.removeObject(forKey: "canopy.savedRouteDigest")
+        defaults.set(model?.providerSpec, forKey: "canopy.plannerFallback")
+        defaults.removeObject(forKey: "canopy.savedRouteDigest")
         if connection != nil { detachSession() }
     }
 
@@ -283,10 +340,10 @@ final class LiveSessionController: ObservableObject {
 
     private func persistPlannerModel(_ model: PlannerModelSelection?, allowProviderManagedBilling: Bool = false) {
         preferredPlannerModel = model
-        UserDefaults.standard.set(model?.providerSpec, forKey: "canopy.preferredPlannerModel")
-        UserDefaults.standard.set(allowProviderManagedBilling ? model?.providerSpec : nil,
+        defaults.set(model?.providerSpec, forKey: "canopy.preferredPlannerModel")
+        defaults.set(allowProviderManagedBilling ? model?.providerSpec : nil,
                                   forKey: "canopy.providerManagedPlannerModel")
-        UserDefaults.standard.removeObject(forKey: "canopy.savedRouteDigest")
+        defaults.removeObject(forKey: "canopy.savedRouteDigest")
     }
 
     private func isSubscriptionModel(_ model: PlannerModelSelection) -> Bool {
@@ -317,7 +374,9 @@ final class LiveSessionController: ObservableObject {
             guard approved else { self.declineExternal(); return }
             self.detachSession()
             self.external = true
-            self.start(text, mode: self.activeMode)
+            let target = self.foreground()
+            guard self.canStart(self.activeMode, target: target) else { self.declineExternal(); return }
+            self.start(text, mode: self.activeMode, target: target)
         }
     }
 
@@ -349,8 +408,9 @@ final class LiveSessionController: ObservableObject {
         plannerSwitch.disconnect()
         plannerSwitchSupported = false
         connectedMode = nil
+        connectedProviders = []
         executor = nil
-        observedBundle = nil
+        boundTarget = nil
         inputDriver.removeEscapeMonitors()
         connectionState = .disconnected
         Task { await old?.stopAndDisconnect() }
@@ -374,32 +434,39 @@ final class LiveSessionController: ObservableObject {
 
     func sendCommand(_ text: String, mode: BrainExecutionMode) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard hudVisible != false, !trimmed.isEmpty else { return }
         guard !isRunning else { statusLine = "Busy"; return }
+        let target = foreground()
+        guard canStart(mode, target: target) else { return }
         selectMode(mode)
         guard reserve(trimmed, mode: mode) else { return }
         beginHandoffProgress(goal: trimmed, mode: mode)
-        start(trimmed, mode: mode)
+        start(trimmed, mode: mode, target: target)
     }
 
-    private func start(_ trimmed: String, mode: BrainExecutionMode) {
+    private func start(_ trimmed: String, mode: BrainExecutionMode, target: DesktopTarget?) {
         isRunning = true
         statusLine = "Connecting to Canopy Brain…"
+        companion.transition(to: .thinking, text: statusLine)
 
         let requestedGeneration = generation
         Task { @MainActor in
+            guard requestedGeneration == generation, isRunning else { return }
             do {
                 try await ensureConnected(mode: mode)
                 guard requestedGeneration == generation, let conn = connection,
                       let turn = authority?.activeRevision else { return }
                 companion.transition(to: .thinking, text: trimmed)
-                overlayController.show()
+                if hudVisible != true || mode == .guide { overlayController.show() }
                 overlayController.update(annotations: annotationStore.items, companion: companion)
 
                 guard !taskStarted else { return }
-                try await observeTarget(on: conn, refresh: liveEnabled && activeMode == .background)
+                try await observeTarget(on: conn, target: target)
                 guard requestedGeneration == generation, connection === conn, !taskStarted,
                       authority?.activeRevision == turn else { return }
+                guard hudVisible != false, boundTarget == target, target == nil || foreground() == target else {
+                    throw BrainProtocolError.invalidEnvelope("Target changed before submission")
+                }
                 statusLine = "Sent (\(mode.rawValue))"
                 try await conn.sendTextRequest(trimmed)
             } catch {
@@ -428,16 +495,19 @@ final class LiveSessionController: ObservableObject {
             isLiveStreaming = false
             audio.stop()
             let activeConn = connection
+            let current = mediaGeneration
             Task { @MainActor in
                 try? await activeConn?.setLive(false)
-                if !self.screenCaptureEnabled {
+                if self.connection === activeConn, current == self.mediaGeneration, !self.micEnabled, !self.isRunning {
                     self.companion.transition(to: .idle, text: "Microphone stopped")
                     self.overlayController.update(annotations: self.annotationStore.items, companion: self.companion)
                 }
             }
             return
         }
-        guard !isRunning else { return }
+        guard hudVisible != false, !isRunning else { return }
+        let target = foreground()
+        guard canStart(activeMode, target: target) else { return }
         micEnabled = true
         let current = generation
         let currentMedia = mediaGeneration
@@ -446,7 +516,7 @@ final class LiveSessionController: ObservableObject {
             do {
                 try await ensureConnected(mode: activeMode)
                 guard current == generation, currentMedia == mediaGeneration, let conn = connection else { return }
-                try await observeTarget(on: conn)
+                try await observeTarget(on: conn, target: target)
                 guard current == generation, currentMedia == mediaGeneration else { return }
                 try await conn.setLive(true)
             } catch {
@@ -461,7 +531,8 @@ final class LiveSessionController: ObservableObject {
         guard enabled != screenCaptureEnabled else { return }
         guard enabled else {
             screenCaptureEnabled = false
-            mediaGeneration += 1
+            screenGeneration += 1
+            observationGeneration += 1
             frameProbe = nil
             let gen = executor?.revokeCaptureScope() ?? 0
             let activeConn = connection
@@ -475,21 +546,30 @@ final class LiveSessionController: ObservableObject {
             }
             return
         }
+        guard hudVisible != false, !isRunning else { return }
+        let target = foreground()
+        guard canStart(activeMode, target: target) else { return }
+        guard target?.window != nil else {
+            statusLine = "Focus an accessible window outside Canopy to share it"
+            return
+        }
         guard PermissionManager.currentSnapshot().screenRecording else {
             statusLine = "Grant Screen Recording permission in Setup to share a window"
             return
         }
         screenCaptureEnabled = true
         let current = generation
-        let currentMedia = mediaGeneration
+        let currentScreen = screenGeneration
         Task { @MainActor in
-            guard current == generation, currentMedia == mediaGeneration else { return }
+            guard current == generation, currentScreen == screenGeneration else { return }
             do {
                 try await ensureConnected(mode: activeMode)
-                guard current == generation, currentMedia == mediaGeneration, let conn = connection else { return }
-                try await observeTarget(on: conn)
+                guard current == generation, currentScreen == screenGeneration, let conn = connection else { return }
+                // A concurrent mic start or submission already requests a visual observation.
+                guard !isRunning, !micEnabled || isLiveStreaming else { return }
+                try await observeTarget(on: conn, target: target)
             } catch {
-                guard current == generation, currentMedia == mediaGeneration else { return }
+                guard current == generation, currentScreen == screenGeneration else { return }
                 screenCaptureEnabled = false
                 statusLine = "Screen capture error: \(error.localizedDescription)"
             }
@@ -506,7 +586,8 @@ final class LiveSessionController: ObservableObject {
     }
 
     func requestUndo() {
-        guard !isRunning, let conn = connection, let turn = authority?.activeRevision,
+        guard !isRunning, let target = boundTarget, canStart(activeMode, target: target), targetIsCurrent,
+              let conn = connection, let turn = authority?.activeRevision,
               reserve("undo", mode: activeMode) else { return }
         beginHandoffProgress(goal: "", mode: activeMode)
         isRunning = true
@@ -541,10 +622,11 @@ final class LiveSessionController: ObservableObject {
         connectionAttempt?.cancel()
         connectionAttempt = nil
         connectedMode = nil
+        connectedProviders = []
         reviewPanel.dismiss()
         executor?.revokeCaptureScope()
         executor = nil
-        observedBundle = nil
+        boundTarget = nil
         eventLoopTask?.cancel()
         eventLoopTask = nil
         let activeConn = connection
@@ -586,39 +668,38 @@ final class LiveSessionController: ObservableObject {
         overlayController.update(annotations: [], companion: companion)
     }
 
-    private func observeTarget(on conn: BrainConnection, refresh: Bool = false,
+    private func observeTarget(on conn: BrainConnection, target: DesktopTarget?, allowWindowChange: Bool = false,
                                after actionID: String? = nil, voiceQuery: String? = nil,
                                capture: Bool = true) async throws {
-        guard let executor, let gate = conn.authority, let turn = gate.activeRevision else { return }
+        guard hudVisible != false, connection === conn, let executor,
+              let gate = conn.authority, let turn = gate.activeRevision else { throw CancellationError() }
         if actionID == nil { executor.resetVisualHold() }
         frameProbe = nil
         observationGeneration &+= 1
         let observationID = observationGeneration
         let mediaID = mediaGeneration
         overlayController.clearGuidance()
-        let target = refresh ? observedBundle : nil
-        if refresh && activeMode == .background && target == nil {
-            throw BrainProtocolError.invalidEnvelope("Background target unavailable")
-        }
+        let pinnedBackground = activeMode == .background && actionID != nil
         let mediaRequirement: MediaRequirement = screenCaptureEnabled && capture ? .imageRequired : .axSufficient
-        guard let observation = executor.observe(bundleID: target, mediaRequirement: mediaRequirement),
-              activeMode != .drive || NSWorkspace.shared.frontmostApplication?.bundleIdentifier == observation.bundleID
+        guard let target, pinnedBackground || allowWindowChange || foreground() == target,
+              let observation = executor.observe(mediaRequirement: mediaRequirement, matching: target,
+                                                 allowWindowChange: allowWindowChange),
+              let observed = executor.observedTarget, pinnedBackground || foreground() == observed
         else {
-            overlayController.refreshTarget()
-            guard gate.activeRevision == turn else { return }
+            boundTarget = nil
+            guard gate.activeRevision == turn else { throw CancellationError() }
             if let voiceQuery {
                 try await conn.replyToVoiceQuery(voiceQuery, observation: nil)
                 return
             }
-            observedBundle = nil
             try await conn.sendAXElements([], after: actionID)
-            if actionID == nil && (activeMode == .drive || activeMode == .background) {
-                throw BrainProtocolError.invalidEnvelope("Focus a supported application and enable Accessibility")
+            if actionID == nil && (activeMode != .dryRun || target != nil || screenCaptureEnabled) {
+                throw BrainProtocolError.invalidEnvelope("Target changed or unavailable. Focus the intended window and try again.")
             }
             return
         }
-        guard gate.activeRevision == turn else { return }
-        observedBundle = observation.bundleID
+        guard gate.activeRevision == turn else { throw CancellationError() }
+        boundTarget = observed
         let revision: UUID?
         if isRunning || voiceQuery != nil {
             revision = overlayController.beginGuidance()
@@ -657,9 +738,9 @@ final class LiveSessionController: ObservableObject {
         func captureIsCurrent() -> Bool {
             connection === conn && screenCaptureEnabled && !Task.isCancelled &&
                 gate.activeRevision == turn && mediaID == mediaGeneration &&
-                observationID == observationGeneration
+                observationID == observationGeneration && (pinnedBackground || foreground() == observed)
         }
-        guard captureIsCurrent() else { return }
+        guard captureIsCurrent() else { throw CancellationError() }
 
         // Visual turn: resolve single-window capture scope; never fall back to full display
         // or silently downgrade a blocked visual turn to AX-only.
@@ -667,7 +748,7 @@ final class LiveSessionController: ObservableObject {
         let captureOutcome: CaptureOutcome
         if let scope {
             _ = await capturer.authorizeScope(scope)
-            guard captureIsCurrent() else { return }
+            guard captureIsCurrent() else { throw CancellationError() }
             captureOutcome = (try? await capturer.captureIfAuthorized(scope: scope, elements: observation.elements))
                 ?? .blocked(.windowAmbiguousOrMissing)
         } else {
@@ -678,7 +759,7 @@ final class LiveSessionController: ObservableObject {
             captureOutcome = .blocked(reason)
         }
 
-        guard captureIsCurrent() else { return }
+        guard captureIsCurrent() else { throw CancellationError() }
 
         let currentScope = executor.captureScope()
         let sameWindow = scope != nil && currentScope == scope
@@ -697,18 +778,16 @@ final class LiveSessionController: ObservableObject {
         switch finalOutcome {
         case .captured(let frame):
             guard captureIsCurrent(), frame.captureGeneration == (await capturer.generation),
-                  captureIsCurrent(), executor.captureScope() == scope else { return }
+                  captureIsCurrent(), executor.captureScope() == scope else { throw CancellationError() }
             executor.bindObservationScope(frame.scope, mediaRequirement: .imageRequired)
             let binding = executor.currentCaptureBinding
             frameProbe = FrameChangeProbe(baseline: frame.sample)
             if let voiceQuery {
-                let sameTarget = activeMode == .background ||
-                    NSWorkspace.shared.frontmostApplication?.bundleIdentifier == observation.bundleID
                 try await conn.replyToVoiceQuery(
                     voiceQuery,
-                    observation: sameTarget ? observation : nil,
-                    frame: sameTarget ? (frame.seq, frame.jpeg) : nil,
-                    guidanceRevision: sameTarget ? revision : nil,
+                    observation: observation,
+                    frame: (frame.seq, frame.jpeg),
+                    guidanceRevision: revision,
                     binding: binding,
                     micAuthorized: micEnabled,
                     screenAuthorized: true
@@ -724,15 +803,15 @@ final class LiveSessionController: ObservableObject {
                     screenAuthorized: true,
                     observation: observation
                 )
-                guard captureIsCurrent(), executor.captureScope() == scope else { return }
+                guard captureIsCurrent(), executor.captureScope() == scope else { throw CancellationError() }
                 try await conn.sendScreenFrame(jpeg: frame.jpeg, seq: frame.seq)
             }
         case .blocked(let reason):
-            guard captureIsCurrent() else { return }
+            guard captureIsCurrent() else { throw CancellationError() }
             executor.holdCapture()
             let blockedBinding = executor.currentCaptureBinding
             overlayController.clearGuidance()
-            guard captureIsCurrent() else { return }
+            guard captureIsCurrent() else { throw CancellationError() }
             if let voiceQuery {
                 try await conn.replyToVoiceQuery(
                     voiceQuery,
@@ -771,23 +850,29 @@ final class LiveSessionController: ObservableObject {
             return
         }
         if let pending = connectionAttempt { return try await pending.value }
+        connectionState = .connecting
         let current = generation
         let pending = Task { try await self.connect(mode: mode) }
         connectionAttempt = pending
-        defer { if generation == current { connectionAttempt = nil } }
+        defer {
+            if generation == current {
+                connectionAttempt = nil
+                if connection == nil { connectionState = .disconnected }
+            }
+        }
         try await pending.value
     }
 
     private func connect(mode: BrainExecutionMode) async throws {
         try Task.checkCancellation()
-        let autoStart = UserDefaults.standard.object(forKey: "canopy.autoStartBrain") as? Bool ?? true
-        let legacyChain = UserDefaults.standard.string(forKey: "canopy.providerChain") ?? "fake:demo"
-        let savedCap = UserDefaults.standard.double(forKey: "canopy.maxSpendUSD")
+        let autoStart = defaults.object(forKey: "canopy.autoStartBrain") as? Bool ?? true
+        let legacyChain = defaults.string(forKey: "canopy.providerChain") ?? "fake:demo"
+        let savedCap = defaults.double(forKey: "canopy.maxSpendUSD")
         let maxSpendUSD = savedCap > 0 ? savedCap : self.maxUSD
-        let localOnly = UserDefaults.standard.bool(forKey: "canopy.localOnly")
-        let integrationRaw = UserDefaults.standard.string(forKey: "canopy.integrationMode") ?? ""
+        let localOnly = defaults.bool(forKey: "canopy.localOnly")
+        let integrationRaw = defaults.string(forKey: "canopy.integrationMode") ?? ""
         let integrationMode = BrainIntegrationMode(rawValue: integrationRaw) ?? .canopyUsesPlanner
-        let savedRouteDigest = UserDefaults.standard.string(forKey: "canopy.savedRouteDigest")
+        let savedRouteDigest = defaults.string(forKey: "canopy.savedRouteDigest")
         let expectedDigest = (savedRouteDigest?.isEmpty == false) ? savedRouteDigest : nil
         let preferred = integrationMode == .canopyUsesPlanner && !external ? preferredPlannerModel : nil
         let subscription = preferred.map(isSubscriptionModel) ?? false
@@ -800,8 +885,8 @@ final class LiveSessionController: ObservableObject {
         let fallback = preferred.flatMap(effectiveFallback(for:))
         let selectedProviders = preferred.map { [$0.providerSpec, fallback?.providerSpec].compactMap { $0 } }
         let providerChain = selectedProviders?.joined(separator: ",") ?? legacyChain
-        let driveConsent = UserDefaults.standard.bool(forKey: "canopy.driveConsent")
-        let confirmations = UserDefaults.standard.object(forKey: "canopy.confirmations") as? Bool ?? true
+        let driveConsent = defaults.bool(forKey: "canopy.driveConsent")
+        let confirmations = defaults.object(forKey: "canopy.confirmations") as? Bool ?? true
 
         if mode == .drive && !driveConsent {
             throw BrainProtocolError.invalidEnvelope("Drive consent is required")
@@ -831,18 +916,20 @@ final class LiveSessionController: ObservableObject {
             }
         }
 
-        if autoStart, let repoRoot = Self.locateRepoRoot() {
+        if autoStart, let repoRoot = brainRoot ?? Self.locateRepoRoot() {
+            let bundledPython = repoRoot.appending(path: "python/bin/python3")
             let plan = try BrainProcessManager.makeLaunchPlan(
                 repoRoot: repoRoot,
                 host: "127.0.0.1",
-                port: 8765,
+                port: port,
                 providerChain: providerChain,
                 maxSpendUSD: maxSpendUSD,
                 localOnly: localOnly,
+                pythonExecutable: pythonExecutable ?? (repoRoot == Bundle.main.resourceURL ? bundledPython.path : nil),
                 subscriptionAllowCloud: subscription,
                 subscriptionAllowFallback: fallback != nil,
                 subscriptionProviderBilling: subscription && preferred?.providerSpec ==
-                    UserDefaults.standard.string(forKey: "canopy.providerManagedPlannerModel")
+                    defaults.string(forKey: "canopy.providerManagedPlannerModel")
                     ? preferred?.routeID : nil
             )
             let brainAlreadyRunning = await processManager.isRunning
@@ -850,31 +937,42 @@ final class LiveSessionController: ObservableObject {
             if !brainAlreadyRunning || activePlan != plan {
                 try Task.checkCancellation()
                 try await processManager.start(plan: plan, secrets: keychain)
-                try await Task.sleep(for: .milliseconds(350))
             }
         }
         let ownerToken = await processManager.ownerToken
 
         try Task.checkCancellation()
-        guard let ownerToken, !ownerToken.isEmpty else {
+        guard let ownerToken, !ownerToken.isEmpty, let plan = await processManager.activePlan,
+              plan.providerChain == providerChain, plan.localOnly == localOnly else {
             throw BrainProtocolError.invalidEnvelope("Start Canopy's authenticated local brain")
         }
         guard gate.isActive else { throw CancellationError() }
-        let conn = BrainConnection(ownerToken: ownerToken, authority: gate)
-        try await conn.connect(
-            mode: mode,
-            driveConsent: driveConsent,
-            confirmations: confirmations,
-            reportTaskStarts: true,
-            refreshVoice: true,
-            micAuthorized: micEnabled,
-            screenAuthorized: screenCaptureEnabled,
-            maxSpendUSD: maxSpendUSD,
-            localOnly: localOnly,
-            integrationMode: integrationMode,
-            expectedRouteDigest: expectedDigest,
-            expectedProviders: selectedProviders
-        )
+        let conn = BrainConnection(url: plan.websocketURL, ownerToken: ownerToken, authority: gate)
+        let deadline = ContinuousClock.now + .seconds(6)
+        while true {
+            try Task.checkCancellation()
+            guard gate.isActive, await processManager.isRunning else {
+                throw BrainProtocolError.invalidEnvelope("Local brain stopped before it was ready")
+            }
+            do {
+                try await conn.connect(
+                    mode: mode, driveConsent: driveConsent, confirmations: confirmations,
+                    reportTaskStarts: true, refreshVoice: true, micAuthorized: micEnabled,
+                    screenAuthorized: screenCaptureEnabled, maxSpendUSD: maxSpendUSD,
+                    localOnly: localOnly, integrationMode: integrationMode,
+                    expectedRouteDigest: expectedDigest, expectedProviders: selectedProviders
+                )
+                break
+            } catch {
+                let failure = error as NSError
+                let warmingUp = (failure.domain == NSURLErrorDomain &&
+                    [NSURLErrorCannotConnectToHost, NSURLErrorNetworkConnectionLost].contains(failure.code)) ||
+                    (failure.domain == NSPOSIXErrorDomain &&
+                     [Int(ECONNREFUSED), Int(ENOTCONN)].contains(failure.code))
+                guard warmingUp, ContinuousClock.now < deadline else { throw error }
+                try await Task.sleep(for: .milliseconds(120))
+            }
+        }
         let handshake = await conn.routeHandshake
         let supportsSwitch = await conn.supportsPlannerSwitch
         guard gate.isActive, !Task.isCancelled else {
@@ -882,11 +980,12 @@ final class LiveSessionController: ObservableObject {
             throw CancellationError()
         }
         if let handshake {
+            connectedProviders = handshake.providers
             if let echoedCap = handshake.maxSpendUSD, echoedCap > 0 {
                 self.maxUSD = echoedCap
             }
             if expectedDigest == nil, let digest = handshake.routeDigest, !digest.isEmpty {
-                UserDefaults.standard.set(digest, forKey: "canopy.savedRouteDigest")
+                defaults.set(digest, forKey: "canopy.savedRouteDigest")
             }
         }
         executor = DesktopActionExecutor(ownerToken: ownerToken, authority: gate)
@@ -895,7 +994,7 @@ final class LiveSessionController: ObservableObject {
         plannerSwitchSupported = supportsSwitch && !external && integrationMode == .canopyUsesPlanner
         self.connectionState = .connected
 
-        if mode != .drive {
+        if mode != .drive && defaults === UserDefaults.standard {
             inputDriver.installDoubleEscapeMonitor { [weak self] in
                 self?.emergencyStop(reason: "Emergency Stop (Esc×2)")
             }
@@ -922,7 +1021,7 @@ final class LiveSessionController: ObservableObject {
         overlayController.update(annotations: [], companion: companion)
 
         do {
-            try await observeTarget(on: conn, refresh: true)
+            try await observeTarget(on: conn, target: boundTarget)
             guard connection === conn, current == mediaGeneration, micEnabled, !Task.isCancelled else { return }
             try overlayController.startWhileListening {
                 try audio.startMicrophone { [weak self] pcm, seq, rms in
@@ -973,6 +1072,7 @@ final class LiveSessionController: ObservableObject {
                     return
                 }
                 plannerSwitch.finish(id: id)
+                connectedProviders = [pending.model.providerSpec]
                 persistPlannerModel(pending.model, allowProviderManagedBilling: pendingProviderManagedBilling)
             case "failed":
                 let message = switch code {
@@ -991,6 +1091,7 @@ final class LiveSessionController: ObservableObject {
 
         case .plannerModelActive(let model):
             plannerSwitch.confirmActive(model)
+            connectedProviders = [model.providerSpec]
 
         case .instantReply: return // Normalized by lifecycleEvent above.
         case .assistantText(let text):
@@ -1038,26 +1139,33 @@ final class LiveSessionController: ObservableObject {
                 isRunning = true
                 beginHandoffProgress(goal: "", mode: activeMode)
                 statusLine = "Checking voice target…"
-                try await observeTarget(on: conn, refresh: activeMode == .background, voiceQuery: requestID)
+                try await observeTarget(on: conn, target: boundTarget, voiceQuery: requestID)
             } catch {
                 if connection === conn { emergencyStop(reason: "Could not refresh the voice target") }
             }
 
         case .review(let review):
             guard authority?.isActive == true else { return }
-            guard taskStarted else { emergencyStop(reason: "Unexpected review request"); return }
+            guard taskStarted, boundTarget != nil, targetIsCurrent else {
+                emergencyStop(reason: "Review target unavailable or changed")
+                return
+            }
             presentReview(review)
 
         case .execute(let action):
             guard authority?.isActive == true else { return }
-            guard taskStarted else { emergencyStop(reason: "Unexpected desktop action"); return }
+            guard taskStarted, boundTarget != nil, targetIsCurrent else {
+                emergencyStop(reason: "Desktop action target unavailable or changed")
+                return
+            }
             takeoverDetector?.setReviewWindow(nil)
             reviewPanel.dismiss()
             await executeServerAction(action)
 
         case .taskStarted(let mode, let target):
-            guard isRunning, !taskStarted, mode == activeMode, mode != .background || (target != nil && target == observedBundle) else {
-                emergencyStop(reason: "Execution mode or background target changed")
+            guard hudVisible != false, isRunning, !taskStarted, mode == activeMode,
+                  target == observedBundle, targetIsCurrent else {
+                emergencyStop(reason: "Execution mode or target changed")
                 return
             }
             taskStarted = true
@@ -1097,7 +1205,7 @@ final class LiveSessionController: ObservableObject {
             if case .instantReply = event {
                 companion.displayReply(summary, listening: isLiveStreaming)
             } else {
-                companion.transition(to: isLiveStreaming ? .listening : .idle, text: statusLine)
+                companion.transition(to: guided ? .guiding : (isLiveStreaming ? .listening : .idle), text: statusLine)
             }
             overlayController.update(annotations: annotationStore.items, companion: companion)
 
@@ -1132,7 +1240,9 @@ final class LiveSessionController: ObservableObject {
 
         case .voiceUnavailable(let message):
             await stopLiveMedia(notifyBrain: false)
+            guard !Task.isCancelled else { return }
             statusLine = message
+            companion.transition(to: .idle, text: message)
 
         case .voiceOut:
             // Live replies are text only. PCM neither plays nor drives the face.
@@ -1141,6 +1251,7 @@ final class LiveSessionController: ObservableObject {
         case .error(let msg):
             overlayController.clearGuidance()
             statusLine = "Error: \(msg)"
+            companion.transition(to: isLiveStreaming ? .listening : .stopped, text: statusLine)
             // A rejected second command or bad packet does not finish the worker.
             isRunning = taskStarted
             if !taskStarted { release(stopped: true) }
@@ -1194,7 +1305,7 @@ final class LiveSessionController: ObservableObject {
         let reply: @MainActor (Bool) -> Void = { [weak self] approved in
             guard let self, self.connection === conn, gate.activeRevision == turn else { return }
             self.takeoverDetector?.setReviewWindow(nil)
-            let enabled = UserDefaults.standard.object(forKey: "canopy.confirmations") as? Bool ?? true
+            let enabled = self.defaults.object(forKey: "canopy.confirmations") as? Bool ?? true
             let fresh = approved && enabled ? executor.approveReview(review, mode: self.activeMode) : nil
             if fresh == nil { executor.clearReview() }
             let binding = executor.currentCaptureBinding
@@ -1221,6 +1332,7 @@ final class LiveSessionController: ObservableObject {
             await capturer.beginHold(reason: .captureHeld)
         }
         statusLine = "Waiting for your review"
+        companion.transition(to: .confirming, text: statusLine)
         isRunning = true
         reviewPanel.present(review, reply: reply)
         takeoverDetector?.setReviewWindow(reviewPanel.windowNumber)
@@ -1232,7 +1344,7 @@ final class LiveSessionController: ObservableObject {
         overlayController.clearGuidance()
         companion.transition(to: .acting, text: action.kind)
         overlayController.update(annotations: annotationStore.items, companion: companion)
-        if activeMode == .drive && !UserDefaults.standard.bool(forKey: "canopy.driveConsent") {
+        if activeMode == .drive && !defaults.bool(forKey: "canopy.driveConsent") {
             emergencyStop(reason: "Drive consent withdrawn")
             return
         }
@@ -1244,7 +1356,8 @@ final class LiveSessionController: ObservableObject {
         if localGoal && handoffRunID == runID { recordExecutedAction(action, result: result) }
         guard connection === conn, authority?.isActive == true, !Task.isCancelled else { return }
         do {
-            try await observeTarget(on: conn, refresh: !(action.kind == "open" && result.verified),
+            try await observeTarget(on: conn, target: executor.targetAfter(action, result: result),
+                                    allowWindowChange: result.verified && ["new_document", "minimize"].contains(action.kind),
                                     after: action.id, capture: action.kind != "inspect" && result.ok)
             guard connection === conn, authority?.isActive == true, !Task.isCancelled else { return }
             try await conn.sendActionResult(id: action.id, result: result)
@@ -1295,13 +1408,11 @@ final class LiveSessionController: ObservableObject {
     }
 
     static func locateRepoRoot() -> URL? {
-        let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-        if FileManager.default.fileExists(atPath: cwd.appendingPathComponent("brain/src/canopy_brain").path) {
-            return cwd
-        }
         let parent = Bundle.main.bundleURL.deletingLastPathComponent()
-        for root in [parent, parent.deletingLastPathComponent()] {
-            if FileManager.default.fileExists(atPath: root.appendingPathComponent("brain/src/canopy_brain").path) {
+        let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        let roots = [Bundle.main.resourceURL, parent, parent.deletingLastPathComponent(), cwd]
+        for root in roots.compactMap({ $0 }) {
+            if FileManager.default.fileExists(atPath: root.appendingPathComponent("brain/src/canopy_brain/cli.py").path) {
                 return root
             }
         }

@@ -2,6 +2,34 @@ import AppKit
 import CryptoKit
 import ApplicationServices
 
+/// A submission binds to a process and an AX window, never just a bundle name.
+/// A missing window can identify an app for Open but cannot authorize field edits.
+public struct DesktopTarget: Equatable {
+    public let pid: pid_t
+    public let bundle: String
+    public let window: AXUIElement?
+
+    public init?(pid: pid_t, bundle: String, window: AXUIElement?) {
+        guard pid > 0, pid != getpid(), bundle != Bundle.main.bundleIdentifier,
+              bundle.caseInsensitiveCompare("dev.canopy.Canopy") != .orderedSame,
+              CapturePrivacyFilter().allowsWindow(bundleID: bundle) else { return nil }
+        self.pid = pid
+        self.bundle = bundle
+        self.window = window
+    }
+
+    @MainActor public static func foreground() -> Self? {
+        guard let app = NSWorkspace.shared.frontmostApplication, app.isActive, !app.isTerminated,
+              let bundle = app.bundleIdentifier,
+              let identity = Self(pid: app.processIdentifier, bundle: bundle, window: nil) else { return nil }
+        guard AXIsProcessTrusted() else { return identity }
+        let root = AXUIElementCreateApplication(identity.pid)
+        guard AXUIElementSetMessagingTimeout(root, 0.2) == .success else { return nil }
+        return Self(pid: identity.pid, bundle: bundle,
+                    window: root.element(kAXFocusedWindowAttribute) ?? root.element(kAXMainWindowAttribute))
+    }
+}
+
 public struct DesktopObservation: Sendable {
     public let bundleID: String
     public let elements: [AXElementSnapshot]
@@ -210,7 +238,20 @@ public final class DesktopActionExecutor {
         return frame
     }
 
-    public func observe(bundleID: String? = nil, mediaRequirement: MediaRequirement = .axSufficient) -> DesktopObservation? {
+    public var observedTarget: DesktopTarget? {
+        guard let app, !app.isTerminated, let bundle = app.bundleIdentifier else { return nil }
+        return DesktopTarget(pid: app.processIdentifier, bundle: bundle, window: window)
+    }
+
+    public func targetAfter(_ action: DesktopAction, result: DesktopResult) -> DesktopTarget? {
+        guard action.kind == "open", result.verified else { return observedTarget }
+        guard let name = action.args.target, let next = DesktopTarget.foreground(),
+              DesktopAppLauncher.applications[name.lowercased()] == next.bundle else { return nil }
+        return next
+    }
+
+    public func observe(bundleID: String? = nil, mediaRequirement: MediaRequirement = .axSufficient,
+                        matching expected: DesktopTarget? = nil, allowWindowChange: Bool = false) -> DesktopObservation? {
         self.mediaRequirement = mediaRequirement
         binding = UUID()
         captureGeneration &+= 1
@@ -239,24 +280,33 @@ public final class DesktopActionExecutor {
         window = nil
         focused = nil
         let target: NSRunningApplication?
-        if let bundleID {
+        if let expected {
+            target = NSRunningApplication(processIdentifier: expected.pid)
+        } else if let bundleID {
             let matches = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
                 .filter { requiredPID == nil || requiredPID == $0.processIdentifier }
             target = matches.count == 1 ? matches.first : nil
         } else {
             target = NSWorkspace.shared.frontmostApplication
         }
-        guard let target, let bundle = target.bundleIdentifier,
-              CapturePrivacyFilter().allowsWindow(bundleID: bundle),
+        guard let target, !target.isTerminated, let bundle = target.bundleIdentifier,
+              DesktopTarget(pid: target.processIdentifier, bundle: bundle, window: nil) != nil,
+              expected == nil || expected?.bundle == bundle, bundleID == nil || bundleID == bundle,
               requiredPID == nil || target.processIdentifier == requiredPID else { return nil }
         let identity = DesktopObservation(bundleID: bundle, elements: [], scopeID: UUID(),
                                           scanStatus: AXScanStatus.unavailable.rawValue, layer: nil)
         app = target
-        guard target.processIdentifier != ProcessInfo.processInfo.processIdentifier,
-              AXIsProcessTrusted() else { return requiredDocument == nil ? identity : nil }
+        guard AXIsProcessTrusted() else {
+            return requiredDocument == nil && expected?.window == nil ? identity : nil
+        }
         let root = AXUIElementCreateApplication(target.processIdentifier)
         AXUIElementSetMessagingTimeout(root, 0.25)
-        guard let win = root.element(kAXFocusedWindowAttribute) ?? root.element(kAXMainWindowAttribute) else {
+        let currentWindow = root.element(kAXFocusedWindowAttribute) ?? root.element(kAXMainWindowAttribute)
+        guard expected == nil || allowWindowChange || currentWindow == expected?.window else {
+            app = nil
+            return nil
+        }
+        guard let win = currentWindow else {
             return requiredDocument == nil ? identity : nil
         }
         guard documentMatches(win) else { return nil }
@@ -603,8 +653,9 @@ public final class DesktopActionExecutor {
         guard !hasSecureControl else {
             return .refused("Secure control detected; action blocked")
         }
-        guard let target = app, !target.isTerminated, let bundle = target.bundleIdentifier,
-              mode == .background || target.isActive else { return .refused("Application no longer targeted") }
+        guard let target = app, let observedTarget, let bundle = target.bundleIdentifier,
+              mode == .background || (target.isActive && observedTarget == DesktopTarget.foreground())
+        else { return .refused("Application no longer targeted") }
         guard !visualHold || action.kind == "inspect" else {
             return .refused("Visual change has no independently bound AX target")
         }
