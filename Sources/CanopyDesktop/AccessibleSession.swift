@@ -22,6 +22,26 @@ public enum ControlOperation: Equatable, Sendable {
     case search(String), press, scrollDown, scrollUp
 }
 
+/// A one-use binding to a resolved operation, not permission to start a run.
+public struct NativeActionApproval: Equatable, Sendable {
+    public let control: Control
+
+    fileprivate init(control: Control) {
+        self.control = control
+    }
+}
+
+struct ObservedNativeTarget {
+    let control: Control
+    let document: String?
+
+    func matches(_ current: Self, sameElement: Bool) -> Bool {
+        sameElement && control.label == current.control.label && control.role == current.control.role &&
+            control.enabled && current.control.enabled && control.frame == current.control.frame &&
+            document == current.document
+    }
+}
+
 public enum ControlError: LocalizedError {
     case missing, ambiguous, stale, blocked, incomplete, uncertain
 
@@ -68,12 +88,12 @@ struct ScrollRange: Equatable {
 }
 
 /// A short-lived, foreground-only AX binding. Call off the main thread.
-/// A successful dispatch consumes all controls in its observation, even if the OS times out.
+/// A dispatch attempt consumes its matching approval before rechecking the target.
 public final class AccessibleSession: @unchecked Sendable {
     private enum Evidence: Equatable {
         case search(Int)
         case scroll(ScrollRange)
-        case document(Int)
+        case document(String)
     }
 
     private struct Candidate {
@@ -82,12 +102,19 @@ public final class AccessibleSession: @unchecked Sendable {
         let before: Evidence
     }
 
+    private struct Review {
+        let approval: NativeActionApproval
+        let operation: ControlOperation
+        let candidate: Candidate
+        let target: ObservedNativeTarget
+    }
+
     private let lock = NSLock()
     private let application: AXUIElement
     private let process: NSRunningApplication
     private let window: AXUIElement
-    private var observation = [String: Candidate]()
-    private var pending: (ControlOperation, Candidate)?
+    private var reviewed: Review?
+    private var pending: Review?
     private static let navigation = ["Back", "Forward", "Go Back", "Go Forward", "Previous Page", "Next Page"]
 
     public init(app: MacApp) throws {
@@ -141,25 +168,39 @@ public final class AccessibleSession: @unchecked Sendable {
         return result
     }
 
-    public func observe() throws -> [Control] {
+    public func approve(_ operation: ControlOperation, label: String) throws -> NativeActionApproval {
         try lock.withLock {
-            observation.removeAll()
-            let results = try scan()
-            for candidate in results { observation[candidate.control.id] = candidate }
-            return results.map(\.control)
+            reviewed = nil
+            pending = nil
+            try validate()
+            let document = try documentIdentity()
+            let fresh = try resolveCandidate(operation, label: label)
+            guard try documentIdentity() == document else { throw ControlError.stale }
+            try validate()
+            let approval = NativeActionApproval(control: fresh.control)
+            let target = ObservedNativeTarget(control: fresh.control, document: document)
+            reviewed = Review(approval: approval, operation: operation, candidate: fresh, target: target)
+            return approval
         }
     }
 
-    public func dispatch(_ operation: ControlOperation, to control: Control) throws {
+    private func resolveCandidate(_ operation: ControlOperation, label: String) throws -> Candidate {
+        let fresh = try scan()
+        let resolved = try Self.resolve(operation, label: label, in: fresh.map(\.control))
+        guard let candidate = fresh.first(where: { $0.control.id == resolved.id }) else { throw ControlError.stale }
+        return candidate
+    }
+
+    public func dispatch(_ approval: NativeActionApproval) throws {
         try lock.withLock {
-            guard let old = observation[control.id], old.control == control else { throw ControlError.stale }
-            observation.removeAll()
-            pending = nil
-            let fresh = try scan()
-            let resolved = try Self.resolve(operation, label: control.label, in: fresh.map(\.control))
-            guard let current = fresh.first(where: { $0.control.id == resolved.id }),
-                  CFEqual(old.item, current.item), current.control.frame == control.frame,
-                  current.before == old.before else { throw ControlError.stale }
+            guard let review = reviewed, review.approval == approval else { throw ControlError.stale }
+            reviewed = nil
+            let operation = review.operation
+            let old = review.candidate
+            try validate()
+            guard try documentIdentity() == review.target.document else { throw ControlError.stale }
+            let current = try resolveCandidate(operation, label: approval.control.label)
+            guard current.before == old.before else { throw ControlError.stale }
             let write: CFTypeRef?
             switch (operation, old.before) {
             case (.search(let query), .search): write = query as CFString
@@ -168,6 +209,9 @@ public final class AccessibleSession: @unchecked Sendable {
             case (.press, .document): write = nil
             default: throw ControlError.blocked
             }
+            let target = ObservedNativeTarget(control: current.control, document: try documentIdentity())
+            guard review.target.matches(target, sameElement: CFEqual(old.item, current.item)),
+                  try current.item.belongs(to: window) else { throw ControlError.stale }
             try validate()
             let result: AXError
             if let write {
@@ -176,17 +220,19 @@ public final class AccessibleSession: @unchecked Sendable {
                 result = AXUIElementPerformAction(current.item, kAXPressAction as CFString)
             }
             guard result == .success else { throw ControlError.uncertain }
-            pending = (operation, old)
+            pending = review
         }
     }
 
     /// Verification proves a field value, scroll direction or changed document identity.
     /// It does not assert that search results loaded or navigation reached any particular URL.
-    public func verified(_ operation: ControlOperation, on control: Control) throws -> Bool {
+    public func verified(_ approval: NativeActionApproval) throws -> Bool {
         try lock.withLock {
-            guard let (sent, original) = pending, sent == operation, original.control == control
-            else { throw ControlError.stale }
+            guard let review = pending, review.approval == approval else { throw ControlError.stale }
+            let operation = review.operation
+            let original = review.candidate
             try validate()
+            if operation != .press, try documentIdentity() != review.target.document { throw ControlError.stale }
             let result: Bool
             switch (operation, original.before) {
             case (.press, .document(let previous)):
@@ -202,14 +248,16 @@ public final class AccessibleSession: @unchecked Sendable {
                 result = baseline.moved(to: current, operation: operation)
             default: throw ControlError.stale
             }
+            if operation != .press, try documentIdentity() != review.target.document { throw ControlError.stale }
             try validate()
             return result
         }
     }
 
-    private func documentIdentity() throws -> Int? {
-        guard let value = try window.attribute(kAXDocumentAttribute) as? String, !value.isEmpty else { return nil }
-        return value.hashValue
+    private func documentIdentity() throws -> String? {
+        guard let raw = try window.attribute(kAXDocumentAttribute) else { return nil }
+        guard let value = raw as? String else { throw ControlError.stale }
+        return value.isEmpty ? nil : value
     }
 
     private func scan() throws -> [Candidate] {

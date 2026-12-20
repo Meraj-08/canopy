@@ -12,7 +12,7 @@ final class AutonomousGoal: Goal {
     private var delivered = false
     private var payload: String?
     private var activated = false
-    private var target: (AccessibleSession, Control)?
+    private var target: (AccessibleSession, NativeActionApproval)?
     private let document = DocumentSession()
     private let pdf = PDFSession()
     private weak var prior: AutonomousGoal?
@@ -119,8 +119,8 @@ final class AutonomousGoal: Goal {
                 guard !activated && target == nil else { throw DesktopError.focus }
                 return .ready(id: "activate", label: "Activate " + app.rawValue)
             }
-            if let (session, control) = target {
-                if try await background({ try session.verified(operation, on: control) }) {
+            if let (session, approval) = target {
+                if try await background({ try session.verified(approval) }) {
                     workspace.previousApp = app
                     return .satisfied("Verified control change · " + title)
                 }
@@ -128,7 +128,7 @@ final class AutonomousGoal: Goal {
             }
             target = try await background {
                 let session = try AccessibleSession(app: app)
-                return (session, try AccessibleSession.resolve(operation, label: label, in: session.observe()))
+                return (session, try session.approve(operation, label: label))
             }
         }
         return .ready(id: "perform", label: title)
@@ -177,18 +177,18 @@ final class AutonomousGoal: Goal {
         case .draft, .saveResult:
             if id == "create", let payload { try document.prepare(text: payload) }
             else { try await document.open(); delivered = true }
-        case .native(let app, let operation, _):
+        case .native(let app, _, _):
             if id == "activate" {
                 _ = try await Desktop.perform(app, placement: nil)
                 activated = true
                 try await Task.sleep(for: .milliseconds(250))
                 return
             }
-            guard let (session, control) = target else { throw ControlError.stale }
-            workspace.cursor.show(axFrame: control.frame, label: app.rawValue)
+            guard let (session, approval) = target else { throw ControlError.stale }
+            workspace.cursor.show(axFrame: approval.control.frame, label: app.rawValue)
             defer { workspace.cursor.hide() }
             try await Task.sleep(for: .milliseconds(350))
-            try await background { try session.dispatch(operation, to: control) }
+            try await background { try session.dispatch(approval) }
         default:
             if activated, let job {
                 try web.start(job)
