@@ -99,8 +99,9 @@ def describe(session: BrainSession, feedback: list[dict], goal: str) -> str:
 class _LiveTurn:
     """Own the provider and checks for exactly one observation and one possible action."""
 
-    def __init__(self, session: BrainSession):
+    def __init__(self, session: BrainSession, snapshot_ready_ns: int):
         self.session = session
+        self.snapshot_ready_ns = snapshot_ready_ns
         self.risk: StreamingRiskPipeline | None = None
         self.producer: asyncio.Task | None = None
         self.ready = asyncio.Event()
@@ -151,8 +152,10 @@ class _LiveTurn:
             raise CommandParseError("Missing planner command")
         if not audited:
             audit(self.first[0])
-        await self.risk.wait_for_check(0)
-        self.check_stream()
+        # The opted-in gate joins both votes after local eligibility checks.
+        if not self.session.decider.config.allow_plan_age or self.first[1].is_read_only:
+            await self.risk.wait_for_check(0)
+            self.check_stream()
         return self.first
 
     async def _produce(self, stream):
@@ -339,7 +342,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 active_turn_ctx["snapshot_ready_ns"] = snapshot_ready_ns
                 if hasattr(session.router, "last_timing"):
                     session.router.last_timing = None
-                turn = _LiveTurn(session)
+                turn = _LiveTurn(session, snapshot_ready_ns)
                 try:
                     used, cmd, latency = await turn.propose(cleanup, prompt, frame, redactions)
                 except Exception:
@@ -516,6 +519,13 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                                         app=app, evidence="No input sent. Use only listed, enabled controls."))
                     continue
                 turn.check_stream()
+                if turn.risk is None and session.decider.config.allow_plan_age and not cmd.is_read_only:
+                    # Fully validated batch. Only its eligible head may incur checks.
+                    turn.risk = await cleanup.enter_async_context(StreamingRiskPipeline(session))
+                    await turn.risk.submit(parse_command(cmd.raw))
+                    if (session._subscription_snapshot() != snapshot or session.current_capture_binding() != binding
+                            or session.target_app != target):
+                        return finish("stale", "Target changed before risk checks")
                 if needs_document and cmd.kind in (K.TYPE, K.AX_SET):
                     cmd.args["expect"] = "new_document"
                 previous_refs = set(session.elements)

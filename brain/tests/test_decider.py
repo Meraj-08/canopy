@@ -122,6 +122,22 @@ class Decisions(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([o["value"] for o in q["choices"]], list(RiskChoice))
         self.assertTrue(all(o["description"] for o in q["choices"]))
 
+    async def test_plan_age_consent_bounds_and_hard_local_veto(self):
+        enabled = DecisionConfig(CLOUD.backend, True, True, allow_plan_age=True)
+        age = dict(plan_revision=4, current_revision=4, plan_age_ms=125)
+        self.response = predicate("is_plan_stale", .01)
+        self.assertTrue((await self.engine().decide(K.IS_PLAN_STALE, age)).answer)
+        for override in (dict(current_revision=5), dict(plan_age_ms=-1), dict(plan_age_ms=90_001),
+                         dict(plan_age_ms=True), dict(plan_age_ms=None)):
+            self.assertTrue((await self.engine(enabled).decide(K.IS_PLAN_STALE, age | override)).answer)
+        self.assertEqual(self.requests, [])
+        result = await self.engine(enabled).decide(K.IS_PLAN_STALE, age | {"extra": "private"})
+        self.assertFalse(result.answer)
+        [request] = self.requests
+        body = json.loads(request.content)
+        self.assertEqual(json.loads(body["input"]), {"plan_age_ms": 125})
+        self.assertEqual(body["questions"][0]["type"], "predicate")
+
     async def test_stale_projection_and_evidence_veto(self):
         self.response = predicate("is_plan_stale")
         decision = await self.engine().decide(K.IS_PLAN_STALE, dict(plan_app="Private", current_app="Private",
@@ -246,6 +262,25 @@ class Decisions(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.budget.failed_attempts, 2)
         self.assertTrue(all(r.status == "failed_pending" for r in self.budget.reservations))
 
+    async def test_partial_supersedes_delayed_final_even_below_start_threshold(self):
+        for original in ("open Notes", "Canopy find my travel plans"):
+            started, release = asyncio.Event(), asyncio.Event()
+
+            async def delayed(request):
+                started.set()
+                await release.wait()
+                return self.respond(request)
+
+            live = LiveSession(decider=self.engine(handler=delayed))
+            live.start()
+            task = asyncio.create_task(live.on_partial_transcript(original, is_final=True))
+            await asyncio.wait_for(started.wait(), 1)
+            await live.on_partial_transcript("open Safari")
+            release.set()
+            await task
+            self.assertEqual(live.state, LiveState.LISTENING)
+            self.assertFalse(any(e.kind == "early_action" or "handoff_to_planner" in e.data for e in live.events))
+
     async def test_late_positive_cannot_resume_stopped_live_session(self):
         started = asyncio.Event()
         release = asyncio.Event()
@@ -291,6 +326,18 @@ class DecisionCLI(unittest.TestCase):
         self.assertNotEqual(CLOUD.route_digest("base"), CLOUD.route_digest("changed"))
         with self.assertRaises(ValueError):
             DecisionConfig(CLOUD.backend, allow_text=1, allow_paid=True)
+
+    def test_plan_age_needs_separate_server_opt_in(self):
+        with self.assertRaises(ValueError):
+            DecisionConfig(allow_plan_age=True)
+        opted = DecisionConfig(STRUCTURED.backend, allow_text=True, allow_plan_age=True)
+        self.assertNotEqual(opted.route_digest("base"), STRUCTURED.route_digest("base"))
+        with (patch.dict(os.environ, {"CANOPY_OWNER_TOKEN": "t"*32}, clear=True),
+              patch("canopy_brain.cli.CanopyBrainServer") as server, redirect_stdout(io.StringIO())):
+            server.return_value.serve_forever = AsyncMock()
+            self.assertEqual(main(["serve", "--decider", STRUCTURED.backend, "--decider-allow-text",
+                                   "--decider-allow-plan-age"]), 0)
+            self.assertEqual(server.call_args.kwargs["decider_backend"], opted)
 
     def test_denied_config_before_run_or_serve(self):
         for cmd in (["serve"], ["run", "--text", "fixture"]):

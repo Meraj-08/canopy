@@ -60,8 +60,9 @@ _QUESTIONS = {
     DecisionKind.IS_FOR_ME: Question("is_for_me", "Is this speech a request directed at Canopy, not side talk?"),
     DecisionKind.IS_RISKY: Question("is_risky", "Classify the potential impact of this action.", risk_choice=True),
     DecisionKind.IS_PLAN_STALE: Question(
-        "is_plan_stale", "Does frame drift suggest a stale plan despite matching context? "
-        "Prefer material revision checks over raw frame counts."
+        "is_plan_stale", "Is the plan too old to act on safely despite matching local checks? "
+        "plan_age_ms is elapsed time since the planner snapshot was ready. "
+        "For frame drift prefer material revision checks over raw frame counts."
     ),
     DecisionKind.IS_STEP_DONE: Question(
         "is_step_done", "Does this observation support a completed effect, without a failure or contradiction?"
@@ -96,6 +97,13 @@ def _drift(context: dict) -> int:
 def _projection(kind: DecisionKind, context: dict, privacy: PrivacyShield) -> str:
     """Explicit projection only. Never serialize the caller's context or command arguments."""
     if kind == DecisionKind.IS_PLAN_STALE:
+        if "plan_age_ms" in context:
+            age = context["plan_age_ms"]
+            if type(age) is not int or not 0 <= age <= 90_000:
+                raise ValueError("Missing or invalid planner age")
+            return json.dumps({"plan_age_ms": age})
+        if "plan_frame_seq" not in context:
+            raise ValueError("Missing frame sequence")
         return json.dumps(dict(frame_drift=_drift(context), material_checked="plan_material_revision" in context))
     if kind == DecisionKind.IS_RISKY:
         action = CommandKind(_text(context, "line").split(maxsplit=1)[0].lower()).value
@@ -154,6 +162,9 @@ class DecisionEngine:
         if (self.backend == "local" or local == caution
                 or reason in {"urgent_stop", "date_correction"}):
             return result(local, confidence, reason)
+
+        if kind == DecisionKind.IS_PLAN_STALE and "plan_age_ms" in context and not self.config.allow_plan_age:
+            return result(True, 1.0, "plan_age_not_authorized")
 
         # Never create an independent budget or silently bypass the session's egress policy.
         if self.budget is None or self.egress is None:

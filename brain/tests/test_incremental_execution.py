@@ -35,7 +35,7 @@ class Body(httpx.AsyncByteStream):
         await self.chunks.aclose()
 
 
-class TestIncrementalExecution(ReviewFixture):
+class IncrementalFixture(ReviewFixture):
     options = dict(mode="drive", drive_consent=True, capabilities=["task.started"])
 
     def provider(self, chunks):
@@ -76,6 +76,8 @@ class TestIncrementalExecution(ReviewFixture):
         self.post("action.result", cmd_id=cmd_id, ok=True, verified=True,
                   evidence="Matched editor", dispatch_certainty="observed_effect")
 
+
+class TestIncrementalExecution(IncrementalFixture):
     async def test_dispatch_before_eof_and_discard_speculation(self):
         release = asyncio.Event()
         waiting = asyncio.Event()
@@ -351,6 +353,31 @@ class TestIncrementalExecution(ReviewFixture):
         self.assertEqual(len(self.requests), 1)
         self.assertTrue(self.closed.is_set())
 
+    async def check_ax_refresh(self, first, window, expected):
+        async def chunks():
+            yield delta((first if len(self.requests) == 1 else 'say "Ready"') + "\n")
+            await asyncio.Future()
+
+        self.post("ax.elements", active_app=APP, window_id=41, scope_id="1"*36, elements=[self.field])
+        await self.start(chunks)
+        inspect = first.startswith("wait")
+        cmd_id = await self.action("inspect" if inspect else "focus")
+        self.post("ax.elements", active_app=APP, window_id=window, scope_id="1"*36, elements=[self.field],
+                  media_requirement="ax_sufficient", cmd_id=cmd_id)
+        self.post("action.result", cmd_id=cmd_id, ok=inspect, verified=inspect, retryable=not inspect,
+                  dispatch_certainty="not_sent", evidence="Selected window inspected" if inspect else "")
+        await self.status(expected)
+        self.assertEqual(len(self.requests), 2 if expected == "handoff" else 1)
+
+    async def test_wait_accepts_current_ax_window_identity(self):
+        await self.check_ax_refresh("wait 50", 41, "handoff")
+
+    async def test_retryable_rejection_accepts_current_ax_window_identity(self):
+        await self.check_ax_refresh("focus #1", 41, "handoff")
+
+    async def test_wait_refuses_missing_ax_window_identity(self):
+        await self.check_ax_refresh("wait 50", None, "unverified")
+
     async def test_stop_during_risk_cancels_both_tasks(self):
         started, cancelled = asyncio.Event(), asyncio.Event()
 
@@ -430,6 +457,150 @@ class TestIncrementalExecution(ReviewFixture):
             await self.status("failed")
             grants.assert_not_called()
         self.assertEqual(len(self.requests), 1)
+
+
+class DecisionFixture(IncrementalFixture):
+    owner_token = "fixture-" * 5
+    options = dict(IncrementalFixture.options, decider_allow_plan_age=True)
+
+    async def setup_votes(self, *, stale=False, stall=False, barrier=False, suffix=False, line="focus #1"):
+        self.votes = {}
+        self.age_started = asyncio.Event()
+        self.risk_started = asyncio.Event()
+        self.age_closed = asyncio.Event()
+        self.release_age = asyncio.Event()
+
+        async def respond(request):
+            payload = json.loads(request.content)
+            schema = payload["response_format"]["json_schema"]
+            name = schema["name"]
+            self.assertNotIn(name, self.votes)
+            self.votes[name] = json.loads(payload["messages"][1]["content"])
+            if name == "is_plan_stale":
+                self.assertEqual(schema["schema"]["properties"]["answer"], {"type": "boolean"})
+                self.age_started.set()
+                try:
+                    if barrier:
+                        await self.risk_started.wait()
+                    if stall:
+                        await self.release_age.wait()
+                finally:
+                    self.age_closed.set()
+                answer = stale
+            else:
+                self.assertEqual(name, "is_risky")
+                self.risk_started.set()
+                if barrier:
+                    await self.age_started.wait()
+                answer = "routine"
+            content = json.dumps(dict(answer=answer, confidence=.99))
+            return httpx.Response(200, json=dict(
+                model="fixture", usage=dict(prompt_tokens=15, completion_tokens=5, total_tokens=20),
+                choices=[dict(finish_reason="stop", message=dict(role="assistant", content=content))]))
+
+        async def chunks():
+            yield delta(line + "\n")
+            if suffix:
+                yield delta("focus #2\n")
+            await asyncio.Future()
+
+        self.session.decider.transport = httpx.MockTransport(respond)
+        await self.start(chunks)
+
+
+class TestPlanAgeDisabled(DecisionFixture):
+    server_options = dict(decider_backend=DecisionConfig("structured:vllm:fixture", allow_text=True))
+
+    async def test_client_cannot_opt_in_and_risk_still_dispatches_before_eof(self):
+        await self.setup_votes()
+        await self.action()
+        self.assertFalse(self.closed.is_set())
+        self.assertEqual(set(self.votes), {"is_risky"})
+        self.post("task.dismiss")
+        await self.status("stopped")
+
+
+class TestPlanAge(DecisionFixture):
+    server_options = dict(decider_backend=DecisionConfig(
+        "structured:vllm:fixture", allow_text=True, allow_plan_age=True, timeout_s=.4))
+
+    async def test_parallel_yes_no_and_choice_release_first_action_before_eof(self):
+        await self.setup_votes(barrier=True)
+        await self.action()
+        self.assertFalse(self.closed.is_set())
+        self.assertEqual(self.votes["is_risky"], {"action": "focus", "element_label": "Draft"})
+        age = self.votes["is_plan_stale"]
+        self.assertEqual(set(age), {"plan_age_ms"})
+        self.assertIs(type(age["plan_age_ms"]), int)
+        self.assertLessEqual(0, age["plan_age_ms"])
+        self.assertLessEqual(age["plan_age_ms"], 90_000)
+        self.assertEqual([r.status for r in self.session.budget.reservations if r.role == "decider"],
+                         ["settled", "settled"])
+        self.post("task.dismiss")
+        await self.status("stopped")
+
+    async def test_yes_veto_cannot_replan_or_send_second_decision_for_suffix(self):
+        await self.setup_votes(stale=True, suffix=True)
+        await self.status("stale")
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(set(self.votes), {"is_risky", "is_plan_stale"})
+        self.assertEqual(sum(r.role == "decider" for r in self.session.budget.reservations), 2)
+
+    async def test_no_vote_cannot_replace_edit_review(self):
+        await self.setup_votes(line='ax_set #1 "private draft"')
+        request = (await self.read("confirm.request")).data
+        self.assertIn("is_plan_stale", self.votes)
+        self.assertNotIn("private draft", repr(self.votes))
+        self.approve(request["review_id"], approved=False)
+        await self.status("declined")
+
+    async def test_target_rechecked_after_negative_vote(self):
+        await self.setup_votes(stall=True)
+        await asyncio.wait_for(self.age_started.wait(), 1)
+        self.session.bound_window_id = 999
+        self.release_age.set()
+        await self.status("stale")
+
+    async def test_stop_cancels_both_model_and_pending_age_check(self):
+        await self.setup_votes(stall=True)
+        await asyncio.wait_for(self.age_started.wait(), 1)
+        self.post("task.dismiss")
+        await self.status("stopped")
+        await asyncio.wait_for(self.age_closed.wait(), 1)
+        await asyncio.wait_for(self.closed.wait(), 1)
+        self.assertTrue(any(r.role == "decider" and r.status == "failed_pending"
+                            for r in self.session.budget.reservations))
+
+    async def test_malformed_decision_fails_closed(self):
+        await self.setup_votes(stale="false")
+        await self.status("stale")
+        self.assertTrue(self.closed.is_set())
+        self.assertEqual(len(self.requests), 1)
+        self.assertTrue(any(r.role == "decider" and r.status == "failed_pending"
+                            for r in self.session.budget.reservations))
+
+    async def test_timeout_fails_closed(self):
+        await self.setup_votes(stall=True)
+        await self.status("stale")
+        self.assertTrue(self.age_closed.is_set())
+        self.assertTrue(self.closed.is_set())
+
+    async def test_shared_budget_blocks_extra_call(self):
+        reserve = self.session.budget.reserve
+        def limit(*args, **kwargs):
+            reservation = reserve(*args, **kwargs)
+            if reservation.role == "decider":
+                self.session.budget.max_tokens = 1
+            return reservation
+        with patch.object(type(self.session.budget), "reserve", side_effect=limit):
+            await self.setup_votes()
+            await self.status("stale")
+        self.assertEqual(set(self.votes), {"is_risky"})
+
+    async def test_no_model_questions_for_written_reply(self):
+        await self.setup_votes(line='say "Please check the editor"')
+        await self.status("handoff")
+        self.assertEqual(self.votes, {})
 
 
 class TestLegacyStream(ReviewFixture):

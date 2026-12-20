@@ -416,7 +416,8 @@ async def _cmd_demo() -> int:
 
 def _decision_config(args: argparse.Namespace) -> DecisionConfig:
     config = DecisionConfig(backend=args.decider, allow_text=args.decider_allow_text,
-                            allow_paid=args.decider_allow_paid, timeout_s=args.decider_timeout)
+                            allow_paid=args.decider_allow_paid, timeout_s=args.decider_timeout,
+                            allow_plan_age=getattr(args, "decider_allow_plan_age", False))
     if args.local_only and config.allow_paid:
         raise ValueError("--local-only blocks OpenAI Decisions")
     return config
@@ -534,6 +535,8 @@ def main(argv: list[str] | None = None) -> int:
     p_serve.add_argument("--local-only", action="store_true", help="Block all remote outbound destinations")
 
     p_run.add_argument("--local-only", action="store_true", help="Block all remote outbound destinations")
+    p_serve.add_argument("--decider-allow-plan-age", action="store_true",
+                         help="Allow an additional yes/no staleness check using elapsed planner milliseconds only")
     for planner_parser in (p_run, p_serve):
         planner_parser.add_argument("--decider", default="local", metavar="BACKEND",
                                     help="local (default), structured:vllm:MODEL or openai:gpt-6-luna")

@@ -10,6 +10,7 @@ from .decider import HIGH_RISK_TEXT_RE, Decision, DecisionEngine, DecisionKind
 from .goal_check import normalize_app
 from .protocol import AXElement, ExecutionMode
 from .safety import RiskAssessment, SafetyDecision, SafetyGate
+from .telemetry import now_monotonic_ns
 
 
 def escalate(fresh: RiskAssessment, early: RiskAssessment | None) -> RiskAssessment:
@@ -105,6 +106,7 @@ class StreamingRiskPipeline:
         self._tasks: dict[str, asyncio.Task[RiskAssessment]] = {}
         self._lines: list[str] = []
         self._watcher = None
+        self._age_check: asyncio.Task[Decision] | None = None
         self._finished = False
         self._closed = False
         self._invalid = False
@@ -129,6 +131,8 @@ class StreamingRiskPipeline:
     def cancel(self) -> None:
         """Revoke this plan immediately, including on provider failure."""
         self._invalid = True
+        if self._age_check and not self._age_check.done():
+            self._age_check.cancel()
         for task in self._tasks.values():
             if not task.done():
                 task.cancel()
@@ -193,6 +197,25 @@ class StreamingRiskPipeline:
             return _DENIED
         return task.result()
 
+    async def check_plan_age(self, snapshot_ready_ns: int) -> bool:
+        """Join the head risk check and optional age veto under the same cancellation scope."""
+        decider = self._session.decider
+        if (not decider.config.allow_plan_age or not self._current() or self._age_check is not None
+                or not self._lines or type(snapshot_ready_ns) is not int or asyncio.current_task().cancelling()):
+            return False
+        age_ms = (now_monotonic_ns() - snapshot_ready_ns) // 1_000_000
+        self._age_check = asyncio.create_task(decider.decide(DecisionKind.IS_PLAN_STALE, {
+            "plan_revision": self._scope[0], "current_revision": self._session.observation_id,
+            "plan_age_ms": age_ms,
+        }))
+        await asyncio.wait([self._age_check, self._tasks[self._lines[0]]])
+        if not self._current() or self._age_check.cancelled() or self._age_check.exception() is not None:
+            return False
+        vote = self._age_check.result()
+        return (isinstance(vote, Decision) and vote.kind is DecisionKind.IS_PLAN_STALE
+                and vote.answer is False and vote.backend == decider.config.backend
+                and type(vote.confidence) in (float, int) and 0.8 <= vote.confidence <= 1)
+
     async def finish(self) -> list[RiskAssessment]:
         if self._closed:
             raise RuntimeError("Plan already closed")
@@ -229,6 +252,8 @@ class StreamingRiskPipeline:
         self._closed = True
         self.cancel()
         tasks = list(self._tasks.values())
+        if self._age_check:
+            tasks.append(self._age_check)
         if self._watcher:
             self._watcher.cancel()
             tasks.append(self._watcher)

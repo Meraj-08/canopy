@@ -582,6 +582,17 @@ class BrainSession:
             active_app=self.active_app,
         )
         if live_turn is not None:
+            if (self.decider.config.allow_plan_age and not cmd.is_read_only
+                    and assessment.decision != SafetyDecision.DENY):
+                fresh = await live_turn.risk.check_plan_age(live_turn.snapshot_ready_ns)
+                live_turn.check_stream()
+                if self.stopped or asyncio.current_task().cancelling():
+                    record_outcome(pending_id, False, failed_reason="stopped")
+                    return {"ok": False, "status": "stopped"}
+                if (not fresh or self.observation_invalidated.is_set() or self.current_capture_binding() != binding
+                        or proposed_revision != (self.observation_id, self.active_app, self.mode, self.scope_id, self.target_app)):
+                    record_outcome(pending_id, False, failed_reason="stale")
+                    return {"ok": False, "status": "stale", "reason": "Could not establish plan freshness"}
             # The precheck is bound to the parsed model line. Only the internal
             # new-document constraint may have been added by recovery.
             proposal = cmd
@@ -822,7 +833,8 @@ class BrainSession:
 
         # 2. Try 0ms multilingual instant fast-path
         instant = match_instant_command(
-            scrubbed_text, last_app=self.last_app, elements=self.elements,
+            scrubbed_text, last_app=self.last_app,
+            elements=self.elements if self.scan_status == "complete" else None,
             followup=self.scroll_memory.receipt,
             followup_context=ScrollFollowupContext(self.session_id, self.mode.value,
                                                    self._scroll_target(), time.monotonic(), self.scope_id),

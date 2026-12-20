@@ -28,6 +28,7 @@ class DecisionConfig:
     allow_text: bool = False
     allow_paid: bool = False
     timeout_s: float = 2.0
+    allow_plan_age: bool = False
 
     def __post_init__(self) -> None:
         if type(self.timeout_s) not in (float, int) or not 0 < self.timeout_s <= 30:
@@ -40,6 +41,8 @@ class DecisionConfig:
             raise ValueError("Choose local, openai:gpt-6-luna or structured:vllm:MODEL")
         if self.allow_text != (self.backend != "local"):
             raise ValueError("--decider-allow-text is required for decision models and invalid with local")
+        if type(self.allow_plan_age) is not bool or (self.allow_plan_age and not self.allow_text):
+            raise ValueError("--decider-allow-plan-age requires an explicitly enabled decision model")
         if self.allow_paid != (self.backend == OPENAI):
             raise ValueError("--decider-allow-paid is required for OpenAI Decisions and invalid otherwise")
 
