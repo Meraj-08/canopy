@@ -3,7 +3,7 @@
 import asyncio
 import math
 import struct
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 if __package__:
     from .test_voice_session import CLIP, VoiceSessionFixture
@@ -11,6 +11,7 @@ else:
     from test_voice_session import CLIP, VoiceSessionFixture
 
 from canopy_brain.audio import STTResult
+from canopy_brain.audio.stream import VoiceInput
 from canopy_brain.live import Subgoal
 
 
@@ -149,15 +150,21 @@ class TestContinuousVoiceSafety(VoiceSessionFixture):
         await self.assert_no_action()
 
     async def test_partial_stop_bypasses_confidence_and_revokes_capture(self):
-        self.recognition("Canopy, ruko abhi", confidence=None, partial=True)
-        await self.listen()
-        self.feed(1)
-        stop = await self.read("live.state")
-        self.assertEqual(stop.data, {"state": "stopped", "reason": "voice_stop", "message": "Rok diya gaya hai."})
-        self.assertFalse(self.session.mic_authorized)
-        self.feed(2)
-        await self.assert_no_action()
-        self.stt.transcribe.assert_awaited_once()
+        for text, reply in [
+            ("Stop now", "Stopped."),
+            ("कैनोपी, रुको", "रोक दिया गया है।"),
+            ("Canopy, ruko abhi", "Rok diya gaya hai."),
+        ]:
+            with self.subTest(text=text):
+                self.recognition(text, confidence=None, partial=True)
+                await self.listen()
+                self.feed(1)
+                stop = await self.read("live.state")
+                self.assertEqual(stop.data, {"state": "stopped", "reason": "voice_stop", "message": reply})
+                self.assertFalse(self.session.mic_authorized)
+                self.feed(2)
+                await self.assert_no_action()
+        self.assertEqual(self.stt.transcribe.await_count, 3)
 
     async def test_spoken_stop_does_not_wait_for_cancelled_planner_cleanup(self):
         planning, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
@@ -222,3 +229,69 @@ class TestContinuousVoiceSafety(VoiceSessionFixture):
         self.feed(3, bytes(26 * 960))
         await asyncio.wait_for(cancelled.wait(), 1)
         await self.assert_no_action()
+
+    async def test_missing_capture_fails_closed_and_replays_do_not_extend_the_deadline(self):
+        with patch.object(VoiceInput, "INITIAL_AUDIO_TIMEOUT", 0.1):
+            await self.listen()
+            self.feed(1, b"x")  # Bad media must not count as capture.
+            self.assertEqual((await self.read("live.state")).data["state"], "stopped")
+        self.assertFalse(self.session.mic_authorized)
+        self.feed(2)
+        await self.assert_no_action()
+        self.stt.transcribe.assert_not_called()
+
+        with patch.object(VoiceInput, "AUDIO_GAP_TIMEOUT", 0.1), patch.object(
+            VoiceInput, "_arm_audio_deadline", autospec=True, side_effect=VoiceInput._arm_audio_deadline,
+        ) as arm:
+            await self.listen()
+            self.feed(3, bytes(960))
+            self.feed(3, CLIP)
+            notice = (await self.read("live.state")).data
+            self.assertEqual(notice["state"], "stopped")
+            self.assertIn("Microphone audio stopped", notice["message"])
+            self.assertEqual([call.args[1] for call in arm.call_args_list], [VoiceInput.INITIAL_AUDIO_TIMEOUT, 0.1])
+        await self.assert_no_action()
+        self.stt.transcribe.assert_not_called()
+
+    async def test_capture_gap_retires_pending_dictation_review(self):
+        self.recognition("Canopy, dictate Meeting at noon.")
+        with patch.object(VoiceInput, "AUDIO_GAP_TIMEOUT", 0.3):
+            await self.listen()
+            self.feed(1)
+            key = (await self.read("ax.query")).data["request_id"]
+            self.observe(key)
+            await self.read("task.started")
+            review = (await self.read("confirm.request")).data
+            self.assertEqual((await self.read("task.updated")).data["task"]["status"], "stopped")
+            stopped = (await self.read("live.state")).data
+            self.assertEqual(stopped["state"], "stopped")
+            self.assertIn("Microphone audio stopped", stopped["message"])
+        self.submit("confirm.reply", review_id=review["review_id"], approved=True,
+                    target_app=self.app, elements=[self.editor])
+        self.assertEqual((await self.read("error")).data["code"], "unexpected_review")
+        self.feed(2)
+        await self.assert_no_action()
+        self.assertFalse(self.session.mic_authorized)
+        self.stt.transcribe.assert_awaited_once()
+
+    async def test_empty_transcript_has_written_feedback_and_keeps_listening(self):
+        self.recognition(" \n ")
+        self.submit("live.start", language_hint="en")
+        await self.read("live.state")
+        self.feed(1)
+        self.assertIn("No speech was recognized", (await self.read("error")).data["message"])
+        self.assertTrue(self.session.mic_authorized)
+        await self.assert_no_action()
+
+    async def test_provider_failure_stops_capture_with_private_written_feedback(self):
+        self.stt.transcribe.side_effect = RuntimeError("private provider response")
+        await self.listen()
+        self.feed(1)
+        stopped = (await self.read("live.state")).data
+        self.assertEqual(stopped["state"], "stopped")
+        self.assertIn("Speech recognition failed", stopped["message"])
+        self.assertNotIn("private", stopped["message"])
+        self.assertFalse(self.session.mic_authorized)
+        self.feed(2)
+        await self.assert_no_action()
+        self.stt.transcribe.assert_awaited_once()

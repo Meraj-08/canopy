@@ -148,6 +148,21 @@ enum SpokenInterrupt {
     }
 }
 
+enum ReviewedTranscript: Equatable {
+    case stop, empty, needsWake, draft(String)
+
+    static func interpret(_ transcript: String, requiresWake: Bool) -> Self {
+        let text = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        if SpokenInterrupt.matches(text) { return .stop }
+        guard !text.isEmpty else { return .empty }
+        if requiresWake {
+            guard let addressed = SpokenInterrupt.addressedText(text) else { return .needsWake }
+            return .draft(addressed)
+        }
+        return .draft(text)
+    }
+}
+
 /// Reports what the existing recording flow is doing; no audio or transcript is exposed.
 public enum VoiceControlActivity: Equatable, Sendable {
     case idle, preparing, listening, transcribing, readyForReview, blocked, cancelled
@@ -179,7 +194,9 @@ package final class VoiceSession: ObservableObject {
     package var activity: VoiceControlActivity {
         VoiceControlActivity(phase: state.phase, stopped: stoppedActivity)
     }
+    package var isActive: Bool { state.phase != .idle }
     var holdingToTalk: Bool { pressToken != nil }
+    private let inputDevice = VoiceInputDeviceMonitor()
     private var recorder: AVAudioRecorder?
     private var engine: AVAudioEngine?
     private var streamingMicrophone: StreamingMicrophone?
@@ -215,6 +232,7 @@ package final class VoiceSession: ObservableObject {
         timeout?.cancel()
         microphoneCheck?.cancel()
         microphoneCheck = nil
+        inputDevice.stop()
         continuity = nil
         requiresWake = false
         recorder?.stop()
@@ -286,6 +304,10 @@ package final class VoiceSession: ObservableObject {
         let authorized = await AVCaptureDevice.requestAccess(for: .audio)
         guard state.id == token else { return }
         guard authorized else { return fail("Enable Microphone in Privacy & Security.") }
+        guard inputDevice.start(onInterruption: { [weak self] in
+            guard let self, self.state.id == token else { return }
+            self.fail(VoiceInputDeviceMonitor.interruptionMessage)
+        }) else { return fail("No microphone available. Connect a microphone or type your request.") }
         do {
             if let recognizer {
                 try beginStreaming(recognizer, token: token)
@@ -350,15 +372,18 @@ package final class VoiceSession: ObservableObject {
         streamingMicrophone = microphone
         recognitionRequest = request
         recognition = recognizer.recognitionTask(with: request) { @Sendable [weak self] result, error in
-            let text = error == nil ? result?.bestTranscription.formattedString : nil
+            let failed = error != nil
+            let text = failed ? nil : result?.bestTranscription.formattedString
             if let text, SpokenInterrupt.matches(text) {
                 Task { @MainActor in
                     if self?.state.id == token { self?.stop() }
                 }
-            } else if result?.isFinal == true || error != nil {
+            } else if result?.isFinal == true || failed {
                 Task { @MainActor in
                     guard let self, self.state.id == token else { return }
-                    if self.state.phase == .transcribing {
+                    if failed {
+                        self.fail("Speech recognition failed. Try again or type your request.")
+                    } else if self.state.phase == .transcribing {
                         self.complete(token, text)
                     } else {
                         self.fail("Speech recognition ended early. Record again or type your request.")
@@ -392,9 +417,10 @@ package final class VoiceSession: ObservableObject {
                           activity: .cancelled)
         }
         guard state.phase == .recording else { return }
-        guard microphoneIsContinuous(), state.advance(token) else {
+        guard inputDevice.isCurrent, microphoneIsContinuous(), state.advance(token) else {
             return fail("Microphone interrupted. Record again or type your request.")
         }
+        inputDevice.stop()
         hasSound = false
         microphoneCheck?.cancel()
         microphoneCheck = nil
@@ -416,6 +442,9 @@ package final class VoiceSession: ObservableObject {
             let output = directory.appendingPathComponent("transcript")
             process.arguments = ["-m", model.path, "-l", language.whisperCode, "-f", audio.path,
                                  "-otxt", "-of", output.path, "-nt", "-np"]
+            process.environment = ProcessInfo.processInfo.environment.filter {
+                ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL"].contains($0.key)
+            }
             process.standardOutput = FileHandle.nullDevice
             process.standardError = FileHandle.nullDevice
             process.terminationHandler = { [weak self] process in
@@ -429,19 +458,21 @@ package final class VoiceSession: ObservableObject {
     }
 
     private func complete(_ token: UUID, _ text: String?) {
-        guard state.id == token else { return }
-        if let text, SpokenInterrupt.matches(text) { return stop() }
-        guard let text else { return fail("No transcript available. Retry or type your command.") }
-        let request = requiresWake ? SpokenInterrupt.addressedText(text) : text
-        if requiresWake && request == nil {
-            return fail("Start with “Canopy” or confirm your request in writing.")
+        guard state.id == token, state.phase == .transcribing else { return }
+        guard let text else { return fail("Speech recognition failed. Try again or type your request.") }
+        switch ReviewedTranscript.interpret(text, requiresWake: requiresWake) {
+        case .stop:
+            stop()
+        case .empty:
+            fail("No speech was recognized. Record again or type your request.")
+        case .needsWake:
+            fail("Start with “Canopy” or confirm your request in writing.")
+        case .draft(let request):
+            guard let command = state.finish(token, final: request) else { return }
+            let callback = deliver
+            cancel("Review the written transcript before submitting.", activity: .readyForReview)
+            callback?(command)
         }
-        guard let request, let command = state.finish(token, final: request) else {
-            return fail("No transcript available. Retry or type your command.")
-        }
-        let callback = deliver
-        cancel("Review the written transcript before submitting.", activity: .readyForReview)
-        callback?(command)
     }
 }
 
@@ -449,6 +480,7 @@ public struct VoiceControls: View {
     @StateObject private var voice: VoiceSession
     private let shared: Bool
     private let beforeRecording: @MainActor () -> Void
+    private let canRecord: @MainActor () -> Bool
     private let onCommand: @MainActor (String) -> Void
 
     private let onActivityChange: @MainActor (VoiceControlActivity) -> Void
@@ -458,15 +490,18 @@ public struct VoiceControls: View {
         _voice = StateObject(wrappedValue: VoiceSession())
         shared = false
         beforeRecording = {}
+        canRecord = { true }
         self.onActivityChange = onActivityChange
         self.onCommand = onCommand
     }
 
     package init(session: VoiceSession, beforeRecording: @escaping @MainActor () -> Void,
+                 canRecord: @escaping @MainActor () -> Bool = { true },
                  onCommand: @escaping @MainActor (String) -> Void) {
         _voice = StateObject(wrappedValue: session)
         shared = true
         self.beforeRecording = beforeRecording
+        self.canRecord = canRecord
         self.onActivityChange = { _ in }
         self.onCommand = onCommand
     }
@@ -488,11 +523,12 @@ public struct VoiceControls: View {
                 }
                 if voice.state.phase == .idle {
                     Button {
+                        guard canRecord() else { return }
                         beforeRecording()
                         voice.start(requiresWake: true, onCommand)
                     } label: {
                         Label("Record", systemImage: "mic")
-                    }.disabled(voice.backend == .unavailable)
+                    }.disabled(voice.backend == .unavailable || !canRecord())
                 } else {
                     if voice.state.phase == .recording, !voice.holdingToTalk, let token = voice.state.id {
                         Button("Review transcript") { voice.requestReview(token) }

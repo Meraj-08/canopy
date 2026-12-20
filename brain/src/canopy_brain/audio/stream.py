@@ -18,6 +18,7 @@ from typing import Any, Protocol
 from ..egress.policy import EgressPolicy
 from ..guardrails import VoiceEvidence
 from ..live import LiveSession, LiveState
+from ..multilingual import written_reply
 from ..providers import BudgetGuard
 from .stt import MAX_CLIP_SECONDS, LocalWhisperSTT, OpenAIWhisperSTT, STTResult
 from .utterance import VoiceContext, VoiceIntentKind, classify_utterance
@@ -63,6 +64,9 @@ class VoiceInput:
     utterance aborts stale transcription, never the WebSocket receive loop.
     """
 
+    INITIAL_AUDIO_TIMEOUT = 15.0
+    AUDIO_GAP_TIMEOUT = 1.5
+
     def __init__(
         self,
         live: LiveSession,
@@ -104,6 +108,7 @@ class VoiceInput:
         self._jobs: set[asyncio.Task[None]] = set()
         self._recognition: asyncio.Task[None] | None = None
         self._interrupt: asyncio.Task[None] | None = None
+        self._audio_deadline: asyncio.TimerHandle | None = None
 
     @property
     def provider(self) -> str:
@@ -120,7 +125,36 @@ class VoiceInput:
             self._language = language_hint if language_hint in ("auto", "hi", "en") else "auto"
             self._dictating = dictation
             self._enabled = True
+            # The client starts hardware after receiving the listening acknowledgement.
+            self._arm_audio_deadline(self.INITIAL_AUDIO_TIMEOUT)
         return True
+
+    def _arm_audio_deadline(self, delay: float) -> None:
+        if self._audio_deadline is not None:
+            self._audio_deadline.cancel()
+        self._audio_deadline = asyncio.get_running_loop().call_later(delay, self._audio_timed_out)
+
+    def _audio_timed_out(self) -> None:
+        if self._audio_deadline is not None:
+            self._audio_deadline.cancel()
+        self._audio_deadline = None
+        if self._enabled:
+            # Close admission now, before the shutdown callback can yield.
+            self._enabled = False
+            self._schedule(self._halt(
+                "Microphone audio stopped. Check the input device and start listening again.",
+                reason="microphone_stalled",
+            ))
+
+    async def _halt(self, message: str, *, reason: str) -> None:
+        self._enabled = False
+        if self.on_stop:
+            await self.on_stop(message)
+        else:
+            self.live.stop(reason)
+            await self.stop()
+            if reason != "voice_stop":
+                await self.on_error(message)
 
     def _reset_buffers(self) -> None:
         self._partial.clear()
@@ -140,6 +174,9 @@ class VoiceInput:
         """Invalidate callbacks and signal every job before joining any of them."""
         self._enabled = False
         self._epoch += 1
+        if self._audio_deadline is not None:
+            self._audio_deadline.cancel()
+            self._audio_deadline = None
         self._reset_buffers()
         self._last_seq = None
         jobs = self._jobs.difference({asyncio.current_task()})
@@ -160,6 +197,9 @@ class VoiceInput:
     def feed(self, seq: int, pcm_bytes: bytes) -> None:
         if not self._enabled or self.live.state in {LiveState.IDLE, LiveState.STOPPED}:
             return
+        if self._audio_deadline is not None and asyncio.get_running_loop().time() >= self._audio_deadline.when():
+            self._audio_timed_out()
+            return
         if self._last_seq is not None:
             distance = (seq - self._last_seq) & 0xFFFFFFFF
             if not 0 < distance < 0x80000000:
@@ -170,6 +210,7 @@ class VoiceInput:
         if not pcm_bytes or len(pcm_bytes) % 2 or len(pcm_bytes) > _RATE * 2:
             self._gap()
             return
+        self._arm_audio_deadline(self.AUDIO_GAP_TIMEOUT)
         self._partial.extend(pcm_bytes)
         end = len(self._partial) // _WINDOW_BYTES * _WINDOW_BYTES
         for pos in range(0, end, _WINDOW_BYTES):
@@ -216,8 +257,11 @@ class VoiceInput:
         try:
             await self.on_interrupt()
         except Exception:
-            self._enabled = False
-            await self.on_error("Voice paused because cancellation failed.")
+            if self._enabled:
+                await self._halt(
+                    "Voice stopped because cancellation failed. Start listening again or type your request.",
+                    reason="cancellation_failed",
+                )
 
     def _current(self, epoch: int) -> bool:
         return (self._enabled and self._epoch == epoch
@@ -235,7 +279,10 @@ class VoiceInput:
         except Exception:
             # Neither raw provider errors nor user speech belong in logs.
             if self._current(epoch):
-                await self.on_error("Speech recognition failed. Check the transcription configuration.")
+                await self._halt(
+                    "Speech recognition failed. Check the transcription configuration or type your request.",
+                    reason="recognition_failed",
+                )
             return
         if not self._current(epoch):
             return
@@ -247,11 +294,7 @@ class VoiceInput:
         )
         intent = classify_utterance(result.text, context, is_final=not result.partial)
         if intent.kind == VoiceIntentKind.URGENT_STOP:
-            if self.on_stop:
-                await self.on_stop(intent.written_reply)
-            else:
-                self.live.stop("voice_stop")
-                await self.stop()
+            await self._halt(intent.written_reply, reason="voice_stop")
             return
         if result.partial:
             return
@@ -260,7 +303,13 @@ class VoiceInput:
         if not self._current(epoch):
             return
         try:
-            if intent.kind == VoiceIntentKind.DESKTOP_COMMAND and intent.payload:
+            if not result.text.strip():
+                await self.on_error(written_reply(
+                    self._language, "No speech was recognized. Try again or type your request.",
+                    "आवाज़ पहचानी नहीं गई। फिर कोशिश करें या अपना अनुरोध लिखें।",
+                    "Speech samajh nahi aayi. Phir se boliye ya apni request likhiye.",
+                ))
+            elif intent.kind == VoiceIntentKind.DESKTOP_COMMAND and intent.payload:
                 await self.on_command(intent.payload)
             elif intent.kind == VoiceIntentKind.GOAL_CORRECTION and intent.payload and goal is self.live.goal and goal:
                 goal.correct_date(intent.payload)

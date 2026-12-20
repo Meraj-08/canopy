@@ -163,6 +163,50 @@ struct VoiceTests {
         #expect(SpokenInterrupt.addressedText("Canopying is a word.") == nil)
     }
 
+    @Test func reviewedTranscriptsYieldOnlyWrittenDraftsAfterTheWakeGate() {
+        #expect(ReviewedTranscript.interpret(" \n ", requiresWake: true) == .empty)
+        #expect(ReviewedTranscript.interpret("Open Mail.", requiresWake: true) == .needsWake)
+        #expect(ReviewedTranscript.interpret("Canopy", requiresWake: true) == .needsWake)
+        #expect(ReviewedTranscript.interpret("कैनोपी, सफ़ारी खोलो।", requiresWake: true) == .draft("सफ़ारी खोलो।"))
+        #expect(ReviewedTranscript.interpret("  Safari kholo. ", requiresWake: false) == .draft("Safari kholo."))
+        #expect(ReviewedTranscript.interpret("Canopy, dictate stop.", requiresWake: true) == .draft("dictate stop."))
+        for phrase in ["Stop!", "कैनोपी, रुको।", "Canopy, ruko abhi."] {
+            #expect(ReviewedTranscript.interpret(phrase, requiresWake: true) == .stop)
+        }
+    }
+
+    @Test @MainActor func deviceMonitorRejectsMissingAndReplacementInput() {
+        var current: UInt32?
+        let monitor = VoiceInputDeviceMonitor(currentInput: { current })
+        let missing = monitor.start { Issue.record("Missing hardware must not start a watch.") }
+        #expect(!missing)
+        current = 4
+        let started = monitor.start { Issue.record("A stopped watch must not interrupt.") }
+        #expect(started)
+        #expect(monitor.isCurrent)
+        current = 5
+        #expect(!monitor.isCurrent)
+        current = nil
+        #expect(!monitor.isCurrent)
+        monitor.stop()
+        current = 4
+        #expect(!monitor.isCurrent)
+    }
+
+    @Test @MainActor func deviceMonitorStopsOnUnplugAndRequiresASeparateStart() async {
+        var current: UInt32? = 4
+        let monitor = VoiceInputDeviceMonitor(currentInput: { current })
+        await confirmation("One interruption") { interrupted in
+            let started = monitor.start { interrupted() }
+            #expect(started)
+            current = nil
+            try? await Task.sleep(for: .milliseconds(250))
+            current = 5
+            #expect(!monitor.isCurrent)
+        }
+        monitor.stop()
+    }
+
     @Test func hindiPrefersLocalWhisper() {
         let language = VoiceLanguage.hindi
         #expect(language.backend(appleListed: true, localReady: true, allowNetwork: false) == .whisper)
@@ -179,10 +223,9 @@ struct VoiceTests {
         #expect(language.backend(appleListed: false, localReady: false, allowNetwork: false) == .unavailable)
     }
 
-    @Test func localeProbe() {
-        for language in VoiceLanguage.allCases {
-            print("Apple Speech", language.rawValue, language.supported ? "listed" : "not listed")
-        }
+    @Test func codesUsedByLocalRecognition() {
+        #expect(VoiceLanguage.english.whisperCode == "en")
         #expect(VoiceLanguage.hindi.whisperCode == "hi")
+        #expect(VoiceLanguage.hinglish.whisperCode == "auto")
     }
 }
