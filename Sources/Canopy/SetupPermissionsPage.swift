@@ -43,10 +43,15 @@ public struct SetupPermissionsPage: View {
         let focus = SetupPermissionFocus.rows(grants)
         let access = microphoneAccess
         VStack(alignment: .leading, spacing: 10) {
-            Text("\(SetupPermissionActions.allowedCount(model.permissions)) of 3 allowed")
-                .font(.callout.weight(.medium))
-                .foregroundStyle(.secondary)
-                .accessibilityLabel("\(SetupPermissionActions.allowedCount(model.permissions)) of 3 system permissions allowed")
+            HStack {
+                Text("\(SetupPermissionActions.allowedCount(model.permissions)) of 3 allowed")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel("\(SetupPermissionActions.allowedCount(model.permissions)) of 3 system permissions allowed")
+                Spacer()
+                Button("Recheck") { model.refreshPermissions() }
+                    .accessibilityHint("Refreshes permission status without requesting access.")
+            }
 
             ForEach(Array(SetupPermissionActions.primaryOrder.enumerated()), id: \.element.id) { index, permission in
                 if focus[index] == .done {
@@ -146,8 +151,7 @@ public struct SetupPermissionsPage: View {
                     Button(SetupPermissionActions.title(for: action)) {
                         perform(action, permission: permission)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(current ? .green : .secondary)
+                    .buttonStyle(.bordered)
                     .accessibilityHint(SetupPermissionActions.hint(for: action, permission: permission))
                 }
             }
