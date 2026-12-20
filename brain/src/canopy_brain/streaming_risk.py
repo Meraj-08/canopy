@@ -1,0 +1,210 @@
+"""Per-plan speculative risk checks. An early result is never authorization."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+
+from .commands import Command, CommandParseError, parse_command
+from .decider import HIGH_RISK_TEXT_RE, Decision, DecisionEngine, DecisionKind
+from .protocol import AXElement, ExecutionMode
+from .safety import RiskAssessment, SafetyDecision, SafetyGate
+
+
+def escalate(fresh: RiskAssessment, early: RiskAssessment | None) -> RiskAssessment:
+    """Keep the fresh policy's explanation on ties."""
+    if early is None or fresh.decision is SafetyDecision.DENY:
+        return fresh
+    if early.decision is SafetyDecision.DENY or fresh.decision is SafetyDecision.ALLOW:
+        return early if early.decision is not SafetyDecision.ALLOW else fresh
+    return fresh
+
+
+def risk_verdict(decision: Decision) -> RiskAssessment:
+    if (not isinstance(decision, Decision) or decision.kind is not DecisionKind.IS_RISKY
+            or type(decision.answer) is not bool
+            or type(decision.confidence) not in (int, float)
+            or not 0 <= decision.confidence <= 1):
+        return RiskAssessment(SafetyDecision.DENY, "invalid_risk_decision", tier=2)
+    if decision.answer:
+        return RiskAssessment(SafetyDecision.CONFIRM, "tier2_risk_escalation", tier=2,
+                              risk_score=decision.confidence, countdown_s=15)
+    return RiskAssessment(SafetyDecision.ALLOW, "low_risk", tier=2)
+
+
+@dataclass(frozen=True, slots=True)
+class _Control:
+    ref: int
+    role: str
+    label: str
+    enabled: bool
+    focused: bool
+    secure: bool
+    ambiguous: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _Snapshot:
+    mode: ExecutionMode
+    app: str | None
+    target: str | None
+    consent: bool
+    confirmations: bool
+    excluded: frozenset[str]
+    controls: tuple[_Control, ...]
+
+    @classmethod
+    def capture(cls, session):
+        gate = session.safety
+        controls = tuple(
+            _Control(ref, el.role, "" if el.secure else el.label, el.enabled,
+                     el.focused, el.secure, el.ambiguous)
+            for ref, el in session.elements.items()
+        )
+        return cls(session.mode, session.active_app, gate.target_app, gate.drive_consent,
+                   gate.confirmations_enabled, frozenset(gate.excluded_apps), controls)
+
+
+_DENIED = RiskAssessment(SafetyDecision.DENY, "stale_or_invalid_plan")
+
+
+async def _assess(snapshot: _Snapshot, cmd: Command, decider: DecisionEngine) -> RiskAssessment:
+    gate = SafetyGate(confirmations_enabled=snapshot.confirmations, drive_consent=snapshot.consent,
+                      target_app=snapshot.target, excluded_apps=set(snapshot.excluded))
+    elements = {
+        c.ref: AXElement(c.ref, c.role, c.label, (0, 0, 0, 0), c.enabled, c.focused,
+                         c.secure, ambiguous=c.ambiguous)
+        for c in snapshot.controls
+    }
+    result = gate.evaluate(cmd, mode=snapshot.mode, elements=elements, active_app=snapshot.app)
+    if result.decision is not SafetyDecision.ALLOW:
+        # Gate explanations may contain AX labels. Avoid carrying those into telemetry.
+        return RiskAssessment(result.decision, "stream_policy", risk_score=result.risk_score,
+                              countdown_s=result.countdown_s)
+    if cmd.is_read_only:
+        return result
+    element = elements.get(cmd.element_ref)
+    decision = await decider.decide(DecisionKind.IS_RISKY, {
+        "line": cmd.raw, "element_label": element.label if element else "",
+    })
+    return escalate(result, risk_verdict(decision))
+
+
+class StreamingRiskPipeline:
+    """One serial producer. The context owns all in-flight work for one plan."""
+
+    def __init__(self, session, *, capacity: int = 2):
+        if capacity < 1:
+            raise ValueError("Expected positive capacity")
+        self._session = session
+        self._scope = self._identity()
+        self._snapshot = _Snapshot.capture(session)
+        self._capacity = capacity
+        self._tasks: dict[str, asyncio.Task[RiskAssessment]] = {}
+        self._lines: list[str] = []
+        self._watcher = None
+        self._finished = False
+        self._closed = False
+        self._invalid = False
+
+    def _identity(self):
+        s = self._session
+        return (s.observation_id, s.active_app, s.target_app, s.mode, s.scope_id,
+                s.safety.target_app, s.safety.drive_consent, s.capture_generation)
+
+    def _current(self):
+        s = self._session
+        return (not self._invalid and not s.stopped and not s.scope_revoked
+                and not s.observation_invalidated.is_set() and self._scope == self._identity())
+
+    async def __aenter__(self):
+        self._watcher = asyncio.create_task(self._watch())
+        return self
+
+    async def __aexit__(self, *exc):
+        await self.close()
+
+    def _invalidate(self):
+        self._invalid = True
+        for task in self._tasks.values():
+            if not task.done():
+                task.cancel()
+
+    async def _watch(self):
+        # Target replacement can advance the revision and clear the event in one tick.
+        while self._current():
+            try:
+                await asyncio.wait_for(self._session.observation_invalidated.wait(), 0.05)
+            except TimeoutError:
+                continue
+            break
+        self._invalidate()
+
+    def _completed(self, task):
+        if task.cancelled() or task.exception() is not None:
+            self._invalidate()
+
+    async def submit(self, cmd: Command) -> None:
+        if self._closed or self._finished:
+            raise RuntimeError("Plan already closed")
+        if (not isinstance(cmd, Command) or not isinstance(cmd.raw, str)
+                or len(cmd.raw) > 16384 or len(self._lines) >= 128
+                or len(cmd.raw.splitlines()) != 1 or "\x00" in cmd.raw):
+            self._invalidate()
+            raise CommandParseError("Invalid streaming command")
+        try:
+            parsed = parse_command(cmd.raw)
+        except CommandParseError:
+            self._invalidate()
+            raise
+        if parsed != cmd:
+            self._invalidate()
+            raise CommandParseError("Inconsistent streaming command")
+        self._lines.append(cmd.raw)
+        if cmd.raw in self._tasks:
+            return
+        pending = [task for task in self._tasks.values() if not task.done()]
+        if len(pending) >= self._capacity:
+            await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+        if not self._current():
+            self._invalidate()
+            return
+        self._tasks[cmd.raw] = asyncio.create_task(
+            _assess(self._snapshot, parsed, self._session.decider))
+        self._tasks[cmd.raw].add_done_callback(self._completed)
+        # Start the check before a buffered provider delivers another line.
+        await asyncio.sleep(0)
+
+    async def finish(self) -> list[RiskAssessment]:
+        if self._closed:
+            raise RuntimeError("Plan already closed")
+        results = await asyncio.gather(*self._tasks.values(), return_exceptions=True)
+        if not self._current() or any(isinstance(r, BaseException) for r in results):
+            self._invalidate()
+            return [_DENIED] * len(self._lines)
+        self._finished = True
+        return [self._tasks[line].result() for line in self._lines]
+
+    def final_check(self, cmd: Command, index: int = 0) -> RiskAssessment:
+        if (not self._finished or self._closed or not self._current()
+                or not 0 <= index < len(self._lines) or parse_command(self._lines[index]) != cmd
+                or self._snapshot != _Snapshot.capture(self._session)):
+            return _DENIED
+        s = self._session
+        fresh = s.safety.evaluate(cmd, mode=s.mode, elements=s.elements, active_app=s.active_app)
+        if not cmd.is_read_only and fresh.decision is SafetyDecision.ALLOW:
+            element = s.elements.get(cmd.element_ref)
+            label = element.label if element else ""
+            if HIGH_RISK_TEXT_RE.search(f"{cmd.raw} {label}"):
+                fresh = RiskAssessment(SafetyDecision.CONFIRM, "local_risk", tier=2,
+                                       risk_score=0.93, countdown_s=15)
+        return escalate(fresh, self._tasks[cmd.raw].result())
+
+    async def close(self):
+        self._closed = True
+        self._invalidate()
+        tasks = list(self._tasks.values())
+        if self._watcher:
+            self._watcher.cancel()
+            tasks.append(self._watcher)
+        await asyncio.gather(*tasks, return_exceptions=True)
