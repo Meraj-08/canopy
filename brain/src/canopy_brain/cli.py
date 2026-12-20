@@ -20,7 +20,8 @@ from . import __version__
 from .mcp_server import CanopyMCPServer
 from .protocol import ExecutionMode
 from .providers import DEFAULT_KEY_ENVS, parse_provider_spec
-from .subscription import SUBSCRIPTION_ROUTES, bridge
+from .egress.policy import EgressViolation
+from .subscription import bridge
 from .qualification import (
     evaluate_qualification_payload,
     format_qualification_markdown,
@@ -414,9 +415,13 @@ async def _cmd_run(args: argparse.Namespace) -> int:
         subscription_allow_cloud=args.subscription_allow_cloud,
         subscription_allow_fallback=args.subscription_allow_fallback,
     )
-    out = await session.run_task(args.text)
+    try:
+        out = await session.run_task(args.text)
+    except EgressViolation as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     print(json.dumps(out, indent=2, ensure_ascii=False))
-    return 0
+    return int("provider_error" in out)
 
 
 async def _cmd_bench(args: argparse.Namespace) -> int:
@@ -497,7 +502,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_subscription = sub.add_parser("subscription", help="Inspect or sign in to a subscription provider")
     p_subscription.add_argument("action", choices=["status", "models", "login"])
-    p_subscription.add_argument("--route", required=True, choices=sorted(SUBSCRIPTION_ROUTES))
+    p_subscription.add_argument("--route", required=True, help="Subscription route ID")
     p_subscription.add_argument("--allow-cloud", action="store_true")
 
     sub.add_parser("mcp", help="Start Canopy JSON-RPC 2.0 MCP server on stdio")
@@ -541,19 +546,25 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report))
         return status
     if args.cmd == "run":
-        return asyncio.run(_cmd_run(args))
+        try:
+            return asyncio.run(_cmd_run(args))
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.cmd == "serve":
-        specs = [parse_provider_spec(p) for p in args.provider.split(",")]
-        server = CanopyBrainServer(
-            host=args.host,
-            port=args.port,
-            providers=specs,
-            owner_token=os.getenv("CANOPY_OWNER_TOKEN"),
-            max_cost_usd=args.max_cost,
-            local_only=args.local_only,
-            subscription_allow_cloud=args.subscription_allow_cloud,
-            subscription_allow_fallback=args.subscription_allow_fallback,
-        )
+        try:
+            specs = [parse_provider_spec(p) for p in args.provider.split(",")]
+            server = CanopyBrainServer(
+                host=args.host,
+                port=args.port,
+                providers=specs,
+                owner_token=os.getenv("CANOPY_OWNER_TOKEN"),
+                max_cost_usd=args.max_cost,
+                local_only=args.local_only,
+                subscription_allow_cloud=args.subscription_allow_cloud,
+                subscription_allow_fallback=args.subscription_allow_fallback,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
         print(f"Canopy Brain listening on ws://{args.host}:{args.port}/v1/session", file=sys.stderr)
         asyncio.run(server.serve_forever())
         return 0

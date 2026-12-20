@@ -40,6 +40,8 @@ class SubscriptionRuntime(unittest.IsolatedAsyncioTestCase):
             ModelRouter([*SPECS, parse_provider_spec("openai:gpt")])
         with self.assertRaises(ValueError):
             CanopyBrainServer(providers=SPECS)
+        with self.assertRaisesRegex(ValueError, "loopback"):
+            CanopyBrainServer(providers=SPECS, host="0.0.0.0", owner_token="t" * 32)
 
     async def test_only_explicit_fallback_on_known_quota_exhaustion(self):
         for opt_in, quota, safe, expected in (

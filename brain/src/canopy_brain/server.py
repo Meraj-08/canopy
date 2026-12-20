@@ -22,7 +22,7 @@ from .audio.stream import VoiceInput
 from .dispatch import DesktopDispatch
 from .commands import Command, CommandKind, CommandStreamGuard, CommandParseError, parse_command
 from .decider import DecisionEngine, DecisionKind
-from .egress.policy import EgressPolicy
+from .egress.policy import EgressPolicy, LOOPBACK_HOSTS
 from .goal_check import APP_NAMES, normalize_app
 from .instant import match_instant_command
 from .live import LiveConfig, LiveSession, LiveState
@@ -179,7 +179,8 @@ class BrainSession:
 
     def _subscription_snapshot(self) -> tuple:
         return (self.observation_id, self.capture_generation, self.capture_held,
-                self.scope_id, self.scope_revoked, self.stopped, self.active_app, self.mode)
+                self.scope_id, self.scope_revoked, self.observation_invalidated.is_set(),
+                self.stopped, self.active_app, self.mode)
 
     def _subscription_audit(self, provider: str, prompt: str, has_frame: bool) -> None:
         self.privacy.record_egress(
@@ -990,10 +991,11 @@ class CanopyBrainServer:
         self.host = host
         self.port = port
         self.providers = providers or [parse_provider_spec("fake:demo")]
-        if validate_subscription_chain(self.providers) and (
-            not owner_token or len(owner_token.strip()) < 32
-        ):
-            raise ValueError("Subscription server routes require a per-launch CANOPY_OWNER_TOKEN.")
+        if validate_subscription_chain(self.providers):
+            if host not in LOOPBACK_HOSTS:
+                raise ValueError("Subscription server routes require a loopback host.")
+            if not owner_token or len(owner_token) < 32 or any(c.isspace() for c in owner_token):
+                raise ValueError("Subscription server routes require a per-launch CANOPY_OWNER_TOKEN.")
         self.owner_token = owner_token
         self.subscription_allow_cloud = subscription_allow_cloud
         self.subscription_allow_fallback = subscription_allow_fallback
