@@ -152,3 +152,43 @@ class StreamingRiskTests(unittest.IsolatedAsyncioTestCase):
                     raise failure()
             self.assertTrue(cancelled.is_set())
             self.assertEqual(pipeline.final_check(self.cmd).decision, D.DENY)
+
+    async def test_first_check_before_eof_and_cancel_pending_suffix(self):
+        async def decide(kind, context):
+            if context["line"] != "click #1":
+                await asyncio.Event().wait()
+            return answer()
+
+        self.s.decider.decide.side_effect = decide
+        async with asyncio.timeout(2), StreamingRiskPipeline(self.s) as pipeline:
+            await pipeline.submit(self.cmd)
+            suffix = parse_command("type hello")
+            await pipeline.submit(suffix)
+            self.assertEqual((await pipeline.wait_for_check(0)).decision, D.ALLOW)
+            self.assertEqual(pipeline.final_check(self.cmd).decision, D.ALLOW)
+            self.assertEqual(pipeline.final_check(suffix, 1).decision, D.DENY)
+            waiter = asyncio.create_task(pipeline.wait_for_check(1))
+            await asyncio.sleep(0)
+            pipeline.cancel()
+            self.assertEqual((await waiter).decision, D.DENY)
+            self.assertEqual(pipeline.final_check(self.cmd).decision, D.DENY)
+
+    async def test_backpressured_command_is_detached_before_wait(self):
+        release = asyncio.Event()
+
+        async def decide(kind, context):
+            await release.wait()
+            return answer()
+
+        self.s.decider.decide.side_effect = decide
+        async with asyncio.timeout(2), StreamingRiskPipeline(self.s, capacity=1) as pipeline:
+            await pipeline.submit(self.cmd)
+            suffix = parse_command("type hello")
+            blocked = asyncio.create_task(pipeline.submit(suffix))
+            await asyncio.sleep(0)
+            suffix.raw = "click #1"
+            release.set()
+            await blocked
+            self.assertEqual(len(await pipeline.finish()), 2)
+            self.assertEqual(pipeline.final_check(suffix, 1).decision, D.DENY)
+            self.assertEqual(pipeline.final_check(parse_command("type hello"), 1).decision, D.ALLOW)

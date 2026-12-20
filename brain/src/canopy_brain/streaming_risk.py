@@ -114,7 +114,7 @@ class StreamingRiskPipeline:
 
     def _current(self):
         s = self._session
-        return (not self._invalid and not s.stopped and not s.scope_revoked
+        return (not self._invalid and not s.stopped and not s.scope_revoked and not s.capture_held
                 and not s.observation_invalidated.is_set() and self._scope == self._identity())
 
     async def __aenter__(self):
@@ -124,7 +124,8 @@ class StreamingRiskPipeline:
     async def __aexit__(self, *exc):
         await self.close()
 
-    def _invalidate(self):
+    def cancel(self) -> None:
+        """Revoke this plan immediately, including on provider failure."""
         self._invalid = True
         for task in self._tasks.values():
             if not task.done():
@@ -138,11 +139,11 @@ class StreamingRiskPipeline:
             except TimeoutError:
                 continue
             break
-        self._invalidate()
+        self.cancel()
 
     def _completed(self, task):
         if task.cancelled() or task.exception() is not None:
-            self._invalidate()
+            self.cancel()
 
     async def submit(self, cmd: Command) -> None:
         if self._closed or self._finished:
@@ -150,45 +151,61 @@ class StreamingRiskPipeline:
         if (not isinstance(cmd, Command) or not isinstance(cmd.raw, str)
                 or len(cmd.raw) > 16384 or len(self._lines) >= 128
                 or len(cmd.raw.splitlines()) != 1 or "\x00" in cmd.raw):
-            self._invalidate()
+            self.cancel()
             raise CommandParseError("Invalid streaming command")
         try:
             parsed = parse_command(cmd.raw)
         except CommandParseError:
-            self._invalidate()
+            self.cancel()
             raise
         if parsed != cmd:
-            self._invalidate()
+            self.cancel()
             raise CommandParseError("Inconsistent streaming command")
-        self._lines.append(cmd.raw)
-        if cmd.raw in self._tasks:
+        self._lines.append(parsed.raw)
+        if parsed.raw in self._tasks:
             return
         pending = [task for task in self._tasks.values() if not task.done()]
         if len(pending) >= self._capacity:
             await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
         if not self._current():
-            self._invalidate()
+            self.cancel()
             return
-        self._tasks[cmd.raw] = asyncio.create_task(
+        self._tasks[parsed.raw] = asyncio.create_task(
             _assess(self._snapshot, parsed, self._session.decider))
-        self._tasks[cmd.raw].add_done_callback(self._completed)
+        self._tasks[parsed.raw].add_done_callback(self._completed)
         # Start the check before a buffered provider delivers another line.
         await asyncio.sleep(0)
+
+    async def wait_for_check(self, index: int) -> RiskAssessment:
+        """Wait only for a submitted line, leaving the producer and suffix running."""
+        if not self._current() or not 0 <= index < len(self._lines):
+            return _DENIED
+        task = self._tasks.get(self._lines[index])
+        if task is None:
+            return _DENIED
+        await asyncio.wait([task])
+        if task.cancelled() or task.exception() is not None or not self._current():
+            self.cancel()
+            return _DENIED
+        return task.result()
 
     async def finish(self) -> list[RiskAssessment]:
         if self._closed:
             raise RuntimeError("Plan already closed")
         results = await asyncio.gather(*self._tasks.values(), return_exceptions=True)
         if not self._current() or any(isinstance(r, BaseException) for r in results):
-            self._invalidate()
+            self.cancel()
             return [_DENIED] * len(self._lines)
         self._finished = True
         return [self._tasks[line].result() for line in self._lines]
 
     def final_check(self, cmd: Command, index: int = 0) -> RiskAssessment:
-        if (not self._finished or self._closed or not self._current()
+        if (self._closed or not self._current() or asyncio.current_task().cancelling()
                 or not 0 <= index < len(self._lines) or parse_command(self._lines[index]) != cmd
                 or self._snapshot != _Snapshot.capture(self._session)):
+            return _DENIED
+        task = self._tasks.get(cmd.raw)
+        if task is None or not task.done() or task.cancelled() or task.exception() is not None:
             return _DENIED
         s = self._session
         fresh = s.safety.evaluate(cmd, mode=s.mode, elements=s.elements, active_app=s.active_app)
@@ -198,11 +215,11 @@ class StreamingRiskPipeline:
             if HIGH_RISK_TEXT_RE.search(f"{cmd.raw} {label}"):
                 fresh = RiskAssessment(SafetyDecision.CONFIRM, "local_risk", tier=2,
                                        risk_score=0.93, countdown_s=15)
-        return escalate(fresh, self._tasks[cmd.raw].result())
+        return escalate(fresh, task.result())
 
     async def close(self):
         self._closed = True
-        self._invalidate()
+        self.cancel()
         tasks = list(self._tasks.values())
         if self._watcher:
             self._watcher.cancel()
