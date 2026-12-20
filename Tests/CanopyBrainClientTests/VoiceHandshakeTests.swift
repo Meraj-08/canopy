@@ -40,6 +40,34 @@ struct VoiceHandshakeTests {
         #expect(BrainServerEvent.parse(jsonString: #"{"type":"error","data":{"message":"Test"}}"#) == .error("Test"))
     }
 
+    @Test func stoppedVoicePreservesWrittenFeedbackAndRevokesBeforeUIHandling() throws {
+        let wire = #"{"type":"live.state","session":"active","data":{"state":"stopped","message":" रोक दिया गया है। "}}"#
+        let parsed = BrainServerEvent.parse(jsonString: wire, expectedSession: "active")
+        let event = try #require(parsed)
+        #expect(event.lifecycleEvent == .voiceStopped(message: "रोक दिया गया है।"))
+        #expect(BrainServerEvent.parse(jsonString: wire, expectedSession: "old") == nil)
+
+        let authority = LiveExecutionAuthority(mode: .background)
+        #expect(authority.admit(detector: nil))
+        #expect(authority.isActive)
+        authority.received(event)
+        #expect(!authority.isActive)
+        #expect(!authority.commitWrite())
+        authority.finishInterruption()
+        #expect(!authority.isActive)
+    }
+
+    @Test func missingStopMessageRetainsLegacyShutdownAndListeningNeverBecomesStop() {
+        for message in ["null", "123", #"" ""#] {
+            let wire = #"{"type":"live.state","data":{"state":"stopped","message":\#(message)}}"#
+            #expect(BrainServerEvent.parse(jsonString: wire) == .liveState("stopped"))
+        }
+        let legacy = #"{"type":"live.state","data":{"state":"stopped"}}"#
+        let listening = #"{"type":"live.state","data":{"state":"listening","message":"Listening"}}"#
+        #expect(BrainServerEvent.parse(jsonString: legacy) == .liveState("stopped"))
+        #expect(BrainServerEvent.parse(jsonString: listening) == .liveState("listening"))
+    }
+
     @Test func bundledLocalRecognizerRequiresMatchedPairAndPreservesExplicitConfiguration() throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)

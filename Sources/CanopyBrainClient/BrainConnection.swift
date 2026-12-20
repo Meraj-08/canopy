@@ -55,6 +55,7 @@ public enum BrainServerEvent: Sendable, Equatable {
     case budgetUpdate(BudgetReport)
     case privacyRedacted(count: Int)
     case liveState(String)
+    case voiceStopped(message: String)
     case voiceUnavailable(String)
     case voiceOut(pcm16: Data, seq: UInt32)
     case observationHeld(generation: UInt64, reason: String)
@@ -173,6 +174,11 @@ public enum BrainServerEvent: Sendable, Equatable {
 
         case "live.state":
             guard let state = data["state"] as? String else { return nil }
+            if state == "stopped",
+               let message = (data["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !message.isEmpty {
+                return .voiceStopped(message: message)
+            }
             return .liveState(state)
         case "observation.held":
             let gen = (data["capture_generation"] as? NSNumber)?.uint64Value ?? 0
