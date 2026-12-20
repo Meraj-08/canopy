@@ -5,7 +5,7 @@ import Testing
 
 @MainActor
 struct CanopyHUDTests {
-    @Test func hideIsReachableFromCompactPanelAndPreservesDraftOnlyInMemory() {
+    @Test func hideIsReachableFromCompactPanelAndPreservesTranscriptReview() {
         let editor = HUDEditor()
         #expect(!editor.showsHideButton(expanded: false))
         editor.hoveringPanel = true
@@ -13,13 +13,23 @@ struct CanopyHUDTests {
         #expect(!editor.showsHideButton(expanded: true))
         editor.hovering = true
         #expect(editor.showsHideButton(expanded: true))
-        editor.draft = "Unsent draft"
         editor.transcript = "Awaiting review"
         editor.voiceOpen = true
         editor.panelDidHide()
         #expect(!editor.showsHideButton(expanded: false))
-        #expect(!editor.voiceOpen && editor.draft == "Unsent draft")
+        #expect(!editor.voiceOpen)
         #expect(editor.transcript == "Awaiting review")
+
+        editor.reviewingVoice = true
+        editor.resetVoiceReview()
+        #expect(editor.transcript == nil && !editor.reviewingVoice && !editor.voiceOpen)
+    }
+
+    @Test func commandTimelineKeepsPendingAndUncertainDistinctFromVerification() {
+        #expect(LiveCommandTimeline.presentation(for: .pending).title == "Pending")
+        #expect(LiveCommandTimeline.presentation(for: .refused).title == "Refused")
+        #expect(LiveCommandTimeline.presentation(for: .verified).title == "Verified")
+        #expect(LiveCommandTimeline.presentation(for: .uncertain).title == "Uncertain")
     }
 
     @Test func settingsNeedsAnExplicitRequestAndCannotRestore() throws {
@@ -69,7 +79,7 @@ struct CanopyHUDTests {
         let composer = try render(session, expanded: true, name: "expanded")
         #expect(composer.width == 892)
         #expect(composer.height > idle.height)
-        #expect(composer.height < 400)
+        #expect(composer.height < 480)
         let light = try render(session, expanded: true, name: "expanded-light", scheme: .light)
         #expect(light.width == composer.width)
 
@@ -89,13 +99,20 @@ struct CanopyHUDTests {
         #expect(reply.width < composer.width)
         let expandedReply = try render(session, expanded: true, name: "expanded-reply")
         #expect(expandedReply.height > composer.height)
-        #expect(expandedReply.height < 650)
+        #expect(expandedReply.height <= 1200)
+
+        let constrained = try render(session, expanded: true, name: "expanded-constrained",
+                                     maximumSize: CGSize(width: 320, height: 240))
+        #expect(constrained.width == 640)
+        #expect(constrained.height <= 480)
     }
 
     private func render(_ session: LiveSessionController, expanded: Bool, name: String,
-                        scheme: ColorScheme = .dark) throws -> CGImage {
+                        scheme: ColorScheme = .dark,
+                        maximumSize: CGSize = CGSize(width: 446, height: 600)) throws -> CGImage {
         let content = CanopyHUD(liveSession: session, expanded: .constant(expanded),
-                                openWorkspace: {}, openSettings: {}, editor: HUDEditor(), hideAssistant: {})
+                                openWorkspace: {}, openSettings: {}, editor: HUDEditor(), hideAssistant: {},
+                                maximumExpandedSize: maximumSize)
         let renderer = ImageRenderer(content: content
             .environment(\.colorScheme, scheme)
             .transaction { $0.disablesAnimations = true })
