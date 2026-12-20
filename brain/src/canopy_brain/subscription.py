@@ -47,6 +47,7 @@ _ADAPTER_MODULES = {
     "grok-acp": "subscription_grok",
     "claude-code": "subscription_claude",
     "codex-acp": "subscription_codex",
+    "codex-app-server": "subscription_codex",
 }
 
 
@@ -74,7 +75,7 @@ def _provider_environment() -> dict[str, str]:
 
 def make_adapter(route_id: str) -> SubscriptionAdapter:
     module = _adapter_module(route_id)
-    if route_id == "codex-acp":
+    if route_id in {"codex-acp", "codex-app-server"}:
         return module.make_adapter(route_id, base_env=_provider_environment())
     if route_id in {"antigravity-acp", "grok-acp"}:
         return module.make_adapter(env=_provider_environment())
@@ -109,7 +110,7 @@ async def login(route_id: str) -> None:
     async with asyncio.timeout(240):
         if route_id in {"antigravity-acp", "grok-acp"}:
             await module.login(interactive_runner=_interactive_login, env=_provider_environment())
-        elif route_id == "codex-acp":
+        elif route_id in {"codex-acp", "codex-app-server"}:
             await module.login(route_id, base_env=_provider_environment())
         else:
             await module.login()
@@ -161,7 +162,10 @@ async def bridge(action: str, route_id: str, *, allow_cloud: bool) -> tuple[dict
         if action == "models":
             report["detail"] = "Model discovery completed."
         elif evidence.billing is not Billing.INCLUDED or not evidence.no_paid_fallback:
-            raise SubscriptionError("billing_unverified", "Provider could not verify that overages are disabled.")
+            detail = "Provider could not verify that overages are disabled."
+            if route_id in {"codex-acp", "codex-app-server"}:
+                detail = "Codex App Server does not report whether automatic credit reload is disabled."
+            raise SubscriptionError("billing_unverified", detail)
         elif evidence.quota_available is not True:
             code = "quota_exhausted" if evidence.quota_available is False else "quota_unknown"
             raise SubscriptionError(code, "Provider did not report available included quota.")

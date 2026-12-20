@@ -8,7 +8,7 @@ and never launches an agent. Readiness is conditional on that evidence.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from enum import StrEnum
 
@@ -61,6 +61,15 @@ class Route:
     discovery_path: str | None = None
     inference_path: str | None = None
     acp_command: tuple[str, ...] = ()
+
+
+_CODEX_APP_SERVER = Route(
+    "codex-app-server", "openai", Transport.CLI, Identity.SUBSCRIPTION, (Billing.INCLUDED,),
+    Privacy.PROVIDER,
+    ("https://learn.chatgpt.com/docs/app-server", "https://learn.chatgpt.com/docs/auth",
+     "https://help.openai.com/en/articles/12642688-chatgpt-rate-card-for-plus-pro-and-business"),
+    "Use OpenAI Codex App Server and its documented ChatGPT sign-in.",
+)
 
 
 _ROUTES = (
@@ -130,13 +139,8 @@ _ROUTES = (
         "http://127.0.0.1:8000/v1", "openai", discovery_path="/models",
         inference_path="/chat/completions",
     ),
-    Route(
-        "codex-acp", "openai", Transport.CLI, Identity.SUBSCRIPTION, (Billing.INCLUDED,),
-        Privacy.PROVIDER,
-        ("https://learn.chatgpt.com/docs/app-server", "https://learn.chatgpt.com/docs/auth",
-         "https://help.openai.com/en/articles/12642688-chatgpt-rate-card-for-plus-pro-and-business"),
-        "Use OpenAI Codex App Server and its documented ChatGPT sign-in.",
-    ),
+    _CODEX_APP_SERVER,
+    replace(_CODEX_APP_SERVER, id="codex-acp"),
     Route(
         "antigravity-acp", "gemini", Transport.ACP, Identity.SUBSCRIPTION, (Billing.INCLUDED,),
         Privacy.PROVIDER,

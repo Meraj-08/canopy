@@ -1,11 +1,15 @@
 """Subscription routing with synthetic provider and desktop boundaries."""
 import asyncio
+import io
 import json
 import uuid
 import unittest
+from contextlib import redirect_stdout
 from dataclasses import replace
 from unittest.mock import AsyncMock, patch
 
+from canopy_brain.cli import main
+from canopy_brain import subscription_antigravity, subscription_codex, subscription_grok
 from canopy_brain.egress.policy import EgressViolation
 from canopy_brain.protocol import AXElement, Envelope, ExecutionMode, make_owner_proof
 from canopy_brain.provider_routes import AcpSession, Billing, Capability, Identity, ModelOffer, RouteEvidence
@@ -215,3 +219,33 @@ class SubscriptionRuntime(unittest.IsolatedAsyncioTestCase):
             finally:
                 received.put_nowait(None)
                 await asyncio.wait_for(connection, 2)
+
+
+class SubscriptionCLI(unittest.TestCase):
+    def test_discovery_and_dry_run_through_registered_factories(self):
+        fixtures = {
+            "codex-app-server": subscription_codex.CodexSubscriptionAdapter,
+            "codex-acp": subscription_codex.CodexSubscriptionAdapter,
+            "antigravity-acp": subscription_antigravity.AntigravitySubscriptionAdapter,
+            "grok-acp": subscription_grok.GrokSubscriptionAdapter,
+        }
+        for route, adapter_class in fixtures.items():
+            evidence = adapter(route).discover.return_value
+            if route in {"codex-app-server", "codex-acp"}:
+                evidence = replace(evidence, acp_session=None)
+            with self.subTest(route=route), patch.object(
+                adapter_class, "discover", return_value=evidence
+            ), patch.object(adapter_class, "complete", return_value='say "ready"') as complete:
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    self.assertEqual(main(["subscription", "status", "--route", route, "--allow-cloud"]), 0)
+                report = json.loads(output.getvalue())
+                self.assertEqual((report["route_id"], report["code"]), (route, "ok"))
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    self.assertEqual(main([
+                        "run", "--text", "Highlight the search bar and guide me",
+                        "--provider", f"{route}:model", "--subscription-allow-cloud",
+                    ]), 0)
+                self.assertTrue(json.loads(output.getvalue())["results"])
+                complete.assert_awaited_once()
