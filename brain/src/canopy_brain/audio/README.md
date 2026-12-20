@@ -50,7 +50,8 @@ export CANOPY_WHISPER_SERVER_URL=http://127.0.0.1:8178/v1
 ```
 
 `CANOPY_WHISPER_SERVER_URL` may also be `http://[::1]:PORT/v1` or the full
-`/v1/audio/transcriptions` path. Other hosts, `localhost`, missing ports,
+`/v1/audio/transcriptions` path. A bare origin such as `http://127.0.0.1:8178`
+is refused. Other hosts, `localhost`, missing ports,
 HTTPS, userinfo, queries, fragments, proxies, and redirects are refused.
 The client ignores `HTTP_PROXY` and related variables for this call.
 

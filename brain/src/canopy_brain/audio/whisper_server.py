@@ -9,13 +9,14 @@ server actually returns.
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import re
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
-from .stt import MAX_CLIP_SECONDS, STTResult, _token_confidence, _whisper_pcm, pcm16_to_wav_bytes
+from .stt import MAX_CLIP_SECONDS, STTResult, _whisper_pcm, pcm16_to_wav_bytes
 
 _ALLOWED_HOSTS = frozenset({"127.0.0.1", "::1"})
 _LANGUAGE_NAMES = {
@@ -84,7 +85,8 @@ def resolve_loopback_endpoint(base_url: str) -> str:
         path = path.rstrip("/")
     if len(path) > 1:
         path = path.rstrip("/")
-    if path in {"", "/v1"}:
+    # A bare origin is not implied consent to send microphone audio.
+    if path == "/v1":
         path = _TRANSCRIPTION_PATH
     elif path != _TRANSCRIPTION_PATH:
         raise WhisperServerConfigError("whisper-server URL path must be /v1 or /v1/audio/transcriptions")
@@ -144,11 +146,25 @@ def _has_word_entries(segments: object) -> bool:
     )
 
 
-def _word_confidence(segments: object) -> float | None:
-    """Minimum per-word probability, or None when the server did not prove every word."""
+def _compact_label(text: str) -> str:
+    """Letters and digits only, so punctuation and spacing cannot hide a missing word."""
+    return "".join(ch.lower() for ch in text if ch.isalnum())
+
+
+def _covers_transcript(transcript: str, labels: list[str]) -> bool:
+    target = _compact_label(transcript)
+    if not target:
+        return False
+    covered = "".join(_compact_label(label) for label in labels)
+    return covered == target
+
+
+def _word_confidence(transcript: str, segments: object) -> float | None:
+    """Minimum per-word probability when those words are exactly the transcript."""
     if not isinstance(segments, list):
         return None
     scores: list[float] = []
+    labels: list[str] = []
     saw_spoken_segment = False
     for segment in segments:
         if not isinstance(segment, dict):
@@ -171,23 +187,29 @@ def _word_confidence(segments: object) -> float | None:
             label = word.get("word")
             if isinstance(label, str) and (not label.strip() or (label.startswith("[_") and label.endswith("_]"))):
                 continue
+            if not isinstance(label, str):
+                return None
             value = _probability(word.get("probability"))
             if value is None:
                 return None
+            labels.append(label)
             segment_scores.append(value)
         if spoken and not segment_scores:
             return None
         scores.extend(segment_scores)
     if saw_spoken_segment and not scores:
         return None
+    if not _covers_transcript(transcript, labels):
+        return None
     return min(scores) if scores else None
 
 
-def _token_object_confidence(segments: object) -> float | None:
-    """Use token probability objects only when no word list was provided."""
+def _token_object_confidence(transcript: str, segments: object) -> float | None:
+    """Use token probability objects only when their text is exactly the transcript."""
     if not isinstance(segments, list):
         return None
     scores: list[float] = []
+    labels: list[str] = []
     for segment in segments:
         if not isinstance(segment, dict):
             return None
@@ -197,12 +219,28 @@ def _token_object_confidence(segments: object) -> float | None:
             if spoken:
                 return None
             continue
-        score = _token_confidence(tokens)
-        if score is None:
+        if not isinstance(tokens, list):
             return None
-        if spoken:
-            scores.append(score)
-    return min(scores) if scores else None
+        segment_scores: list[float] = []
+        for token in tokens:
+            if not isinstance(token, dict):
+                return None
+            label = token.get("text")
+            if isinstance(label, str) and (not label.strip() or (label.startswith("[_") and label.endswith("_]"))):
+                continue
+            if not isinstance(label, str):
+                return None
+            value = _probability(token.get("p") if "p" in token else token.get("probability"))
+            if value is None:
+                return None
+            labels.append(label)
+            segment_scores.append(value)
+        if spoken and not segment_scores:
+            return None
+        scores.extend(segment_scores)
+    if not scores or not _covers_transcript(transcript, labels):
+        return None
+    return min(scores)
 
 
 def _response_language(body: dict[str, object], selected: str | None) -> str:
@@ -253,9 +291,9 @@ def _validate_transcript(body: object, *, selected: str | None) -> tuple[str, st
     if _no_speech(segments):
         return "", language, None
     if _has_word_entries(segments):
-        confidence = _word_confidence(segments)
+        confidence = _word_confidence(text, segments)
     else:
-        confidence = _token_object_confidence(segments)
+        confidence = _token_object_confidence(text, segments)
     return text, language, confidence if text else None
 
 
@@ -275,6 +313,39 @@ class WhisperCppServerSTT:
         self.timeout = float(timeout)
         self._transport = transport
         self._generation = 0
+
+    async def _post_transcription(self, form: dict[str, str], wav_bytes: bytes) -> object:
+        """Read the local response in chunks and stop at the byte cap."""
+        timeout = httpx.Timeout(self.timeout, connect=min(_CONNECT_TIMEOUT, self.timeout))
+        async with httpx.AsyncClient(
+            timeout=timeout,
+            follow_redirects=False,
+            trust_env=False,
+            transport=self._transport,
+        ) as client:
+            async with client.stream(
+                "POST",
+                self.endpoint,
+                data=form,
+                files={"file": ("clip.wav", wav_bytes, "audio/wav")},
+                headers={"Accept": "application/json"},
+            ) as response:
+                if response.status_code in {301, 302, 303, 307, 308}:
+                    raise WhisperServerError("whisper-server redirect refused")
+                if response.status_code != 200:
+                    raise WhisperServerError("whisper-server request failed")
+                parts: list[bytes] = []
+                total = 0
+                async for chunk in response.aiter_bytes():
+                    total += len(chunk)
+                    if total > _MAX_RESPONSE_BYTES:
+                        raise WhisperServerError("whisper-server response exceeds limit")
+                    parts.append(chunk)
+        try:
+            parsed = json.loads(b"".join(parts))
+        except ValueError as exc:
+            raise WhisperServerError("whisper-server response was not a transcription object") from exc
+        return parsed
 
     async def transcribe(
         self,
@@ -297,23 +368,11 @@ class WhisperCppServerSTT:
         form = {"response_format": "verbose_json"}
         if selected is not None:
             form["language"] = selected
-        timeout = httpx.Timeout(self.timeout, connect=min(_CONNECT_TIMEOUT, self.timeout))
         try:
-            async with httpx.AsyncClient(
-                timeout=timeout,
-                follow_redirects=False,
-                trust_env=False,
-                transport=self._transport,
-            ) as client:
-                response = await asyncio.wait_for(
-                    client.post(
-                        self.endpoint,
-                        data=form,
-                        files={"file": ("clip.wav", wav_bytes, "audio/wav")},
-                        headers={"Accept": "application/json"},
-                    ),
-                    timeout=self.timeout,
-                )
+            body = await asyncio.wait_for(
+                self._post_transcription(form, wav_bytes),
+                timeout=self.timeout,
+            )
         except asyncio.CancelledError:
             raise
         except (TimeoutError, httpx.TimeoutException) as exc:
@@ -322,16 +381,6 @@ class WhisperCppServerSTT:
             raise WhisperServerError("whisper-server request failed") from exc
         if generation != self._generation or asyncio.get_running_loop().time() - started > self.timeout:
             raise StaleWhisperResult("stale whisper-server result discarded")
-        if response.status_code in {301, 302, 303, 307, 308}:
-            raise WhisperServerError("whisper-server redirect refused")
-        if response.status_code != 200:
-            raise WhisperServerError("whisper-server request failed")
-        if len(response.content) > _MAX_RESPONSE_BYTES:
-            raise WhisperServerError("whisper-server response exceeds limit")
-        try:
-            body = response.json()
-        except ValueError as exc:
-            raise WhisperServerError("whisper-server response was not a transcription object") from exc
         text, language, confidence = _validate_transcript(body, selected=selected)
         if generation != self._generation:
             raise StaleWhisperResult("stale whisper-server result discarded")

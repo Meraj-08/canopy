@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from canopy_brain.audio.stream import VoiceInput, configured_stt
 from canopy_brain.audio.whisper_server import (
+    _MAX_RESPONSE_BYTES,
     StaleWhisperResult,
     WhisperCppServerSTT,
     WhisperServerError,
@@ -86,6 +87,9 @@ class EndpointTests(unittest.TestCase):
             "http://127.0.0.1:8178/inference",
             "http://[::ffff:127.0.0.1]:8178/v1",
             "http://127.0.0.1:8178/v1/audio/transcriptions/extra",
+            "http://127.0.0.1:8178",
+            "http://127.0.0.1:8178/",
+            "http://[::1]:8178",
             "ws://127.0.0.1:8178/v1",
             "",
             "http://127.0.0.1:8178/v1/../v1",
@@ -220,12 +224,40 @@ class TranscriptionTests(_TransportCase):
                 words=[
                     {"word": " Canopy", "probability": 0.99},
                     {"word": " open", "probability": 0.42},
+                    {"word": " Calculator", "probability": 0.97},
                     {"word": "[_BEG_]", "probability": 0.01},
                 ],
             ))
 
         result = await self.client(handler).transcribe(_pcm(), sample_rate=16_000, language_hint="en")
         self.assertEqual(result.confidence, 0.42)
+
+    async def test_high_scores_that_omit_a_word_are_not_evidence(self) -> None:
+        async def words(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json=_verbose(
+                "Canopy, open Calculator",
+                "english",
+                0.99,
+                words=[
+                    {"word": " Canopy", "probability": 0.99},
+                    {"word": " open", "probability": 0.99},
+                ],
+            ))
+
+        async def tokens(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={
+                "text": "Canopy, open Calculator",
+                "language": "english",
+                "segments": [{"text": "Canopy, open Calculator", "tokens": [
+                    {"text": " Canopy", "p": 0.99},
+                    {"text": " open", "p": 0.99},
+                ]}],
+            })
+
+        for handler in (words, tokens):
+            result = await self.client(handler).transcribe(_pcm(), sample_rate=16_000, language_hint="en")
+            self.assertEqual(result.text, "Canopy, open Calculator")
+            self.assertIsNone(result.confidence)
 
     async def test_token_probability_objects_are_evidence_and_ids_are_not(self) -> None:
         async def objects(request: httpx.Request) -> httpx.Response:
@@ -373,6 +405,30 @@ class TranscriptionTests(_TransportCase):
         self.assertFalse(seen["trust_env"])
         self.assertFalse(seen["follow_redirects"])
 
+    async def test_oversized_response_stops_while_streaming(self) -> None:
+        produced = {"n": 0}
+
+        class Endless(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                block = b"x" * 4096
+                while True:
+                    produced["n"] += len(block)
+                    yield block
+
+            async def aclose(self) -> None:
+                return None
+
+        class EndlessTransport(httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+                return httpx.Response(200, stream=Endless())
+
+        client = WhisperCppServerSTT(URL, transport=EndlessTransport(), timeout=2)
+        with self.assertRaises(WhisperServerError) as caught:
+            await client.transcribe(_pcm(), sample_rate=16_000, language_hint="en")
+        self.assertIn("exceeds limit", str(caught.exception))
+        self.assertLessEqual(produced["n"], _MAX_RESPONSE_BYTES + 4096)
+        self.assertGreater(produced["n"], _MAX_RESPONSE_BYTES)
+
 
 class PipelineTests(unittest.IsolatedAsyncioTestCase):
     async def _run(self, payload: dict) -> tuple[asyncio.Queue, asyncio.Queue, LiveSession]:
@@ -422,6 +478,19 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(await asyncio.wait_for(commands.get(), 1), "कैलकुलेटर खोलो")
         self.assertTrue(errors.empty())
+
+    async def test_partial_high_scores_stay_written(self) -> None:
+        commands, errors, _live = await self._run(_verbose(
+            "कैनोपी, कैलकुलेटर खोलो",
+            "hindi",
+            0.99,
+            words=[
+                {"word": " कैनोपी", "probability": 0.99},
+                {"word": " कैलकुलेटर", "probability": 0.99},
+            ],
+        ))
+        self.assertTrue(commands.empty())
+        self.assertEqual(await asyncio.wait_for(errors.get(), 1), "कृपया अपना अनुरोध लिखकर पुष्टि करें।")
 
     async def test_low_probability_does_not_dispatch(self) -> None:
         commands, errors, _live = await self._run(
