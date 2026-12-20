@@ -28,7 +28,7 @@ public enum OpenGoalReview: Sendable, Equatable {
         guard words.first?.lowercased() == "open" else { return .unchanged }
         guard words.count == 2 else { return .refused }
         var name = words[1].trimmingCharacters(in: .whitespacesAndNewlines)
-        if name.hasSuffix(".") { name.removeLast() }
+        if let last = name.last, ".!?,।".contains(last) { name.removeLast() }
         let quoted = name.hasPrefix("\"") && name.hasSuffix("\"") && name.count >= 2
         if quoted { name = String(name.dropFirst().dropLast()) }
         let key = name.lowercased()
@@ -40,21 +40,29 @@ public enum OpenGoalReview: Sendable, Equatable {
         if let bundle = applications.values.first(where: { $0.lowercased() == key }) {
             return .lookup(bundle)
         }
-        guard name.unicodeScalars.allSatisfy({
-            CharacterSet.letters.contains($0) || CharacterSet.nonBaseCharacters.contains($0)
-                || CharacterSet.decimalDigits.contains($0) || " -".unicodeScalars.contains($0)
-        }) else { return .refused }
         if instantAliases.contains(key) {
             return quoted ? .refused : .unchanged
         }
         if !quoted {
             if applications[key] != nil && key != "adobe photoshop" { return .unchanged }
-            // A longer request beginning with a known app (placement, sequence,
-            // etc.) belongs to the existing router. Don't rewrite part of it.
-            if applications.keys.contains(where: { key.hasPrefix($0 + " ") })
-                || instantAliases.contains(where: { key.hasPrefix($0 + " ") }) { return .unchanged }
+            // Only ignore clause separators followed by spaces, never a dot in
+            // a destination. Pass the original goal through without rewriting it.
+            let clauses = key.replacingOccurrences(of: #"[.,!?।] +"#, with: " ", options: .regularExpression)
+            if applications.keys.contains(where: { clauses.hasPrefix($0 + " ") })
+                || instantAliases.contains(where: { clauses.hasPrefix($0 + " ") }) {
+                let continuation = clauses.replacingOccurrences(
+                    of: #" type ["“‘]([^"”’]+)["”’]$"#, with: " type $1", options: .regularExpression)
+                return safeName(continuation) ? .unchanged : .refused
+            }
         }
-        return .lookup(name)
+        return safeName(name) ? .lookup(name) : .refused
+    }
+
+    private static func safeName(_ name: String) -> Bool {
+        name.unicodeScalars.allSatisfy {
+            CharacterSet.letters.contains($0) || CharacterSet.nonBaseCharacters.contains($0)
+                || CharacterSet.decimalDigits.contains($0) || " -".unicodeScalars.contains($0)
+        }
     }
 
     static func uniqueApplication(for bundle: String) -> URL? {

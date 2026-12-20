@@ -70,6 +70,20 @@ struct OpenGoalReviewTests {
         #expect(OpenGoalReview.check("open Aperçu", isPrivate: true) == .refused)
     }
 
+    @Test func preservesPunctuatedInstantAndMultiStepGoals() {
+        for text in ["Open Notes!", "open Chrome?", "Open नोट्स।",
+                     "Open TextEdit. Then type Hello World",
+                     #"Open TextEdit and type "create a new document""#,
+                     "Open TextEdit, create a new blank document, and type Canopy test.",
+                     "Open Safari, then open Notes. End with Notes active."] {
+            #expect(OpenGoalReview.check(text, isPrivate: false) == .unchanged)
+        }
+        for text in ["Open Notes.com!", "Open Notes. --args", "Open Safari, then open example.com",
+                     "Open Notes. Then open mailto:a@example.com", "Open Notes, file:///tmp/test"] {
+            #expect(OpenGoalReview.check(text, isPrivate: false) == .refused)
+        }
+    }
+
     @Test func unsupportedDestinationsNeverFallThrough() {
         for name in ["example.com.", "github.com/trending", "https://example.com", "http://127.0.0.1",
                      "user:pass@example.com", "host.local", "localhost", "127.1", "[::1]", "mailto:a@example.com?subject=Hello%20there",
