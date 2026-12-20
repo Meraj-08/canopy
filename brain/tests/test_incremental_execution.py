@@ -463,7 +463,8 @@ class DecisionFixture(IncrementalFixture):
     owner_token = "fixture-" * 5
     options = dict(IncrementalFixture.options, decider_allow_plan_age=True)
 
-    async def setup_votes(self, *, stale=False, stall=False, barrier=False, suffix=False, line="focus #1"):
+    async def setup_votes(self, *, stale=False, stall=False, barrier=False, suffix=False, line="focus #1",
+                          batch=False):
         self.votes = {}
         self.age_started = asyncio.Event()
         self.risk_started = asyncio.Event()
@@ -505,7 +506,18 @@ class DecisionFixture(IncrementalFixture):
             await asyncio.Future()
 
         self.session.decider.transport = httpx.MockTransport(respond)
-        await self.start(chunks)
+        if batch:
+            self.session.router.stream_plan = AsyncMock(return_value=("local:fixture", [line], 1))
+            self.post("input.text.append", text="Work on the draft in the selected editor")
+            await self.read("task.started")
+        else:
+            await self.start(chunks)
+
+    def assert_no_decision_cost(self):
+        self.assertEqual(self.votes, {})
+        self.assertFalse(self.age_started.is_set())
+        self.assertFalse(any(r.role == "decider" for r in self.session.budget.reservations))
+        self.assertIsNone(self.session.desktop.pending)
 
 
 class TestPlanAgeDisabled(DecisionFixture):
@@ -518,6 +530,22 @@ class TestPlanAgeDisabled(DecisionFixture):
         self.assertEqual(set(self.votes), {"is_risky"})
         self.post("task.dismiss")
         await self.status("stopped")
+
+
+class TestReviewDisabled(DecisionFixture):
+    options = dict(DecisionFixture.options, confirmations=False)
+    server_options = dict(decider_backend=DecisionConfig(
+        "structured:vllm:fixture", allow_text=True, allow_plan_age=True, timeout_s=.4))
+
+    async def test_mandatory_edit_cannot_spend_when_review_disabled(self):
+        await self.setup_votes(line='type "draft"', stale=True)
+        await self.status("confirm_required")
+        self.assert_no_decision_cost()
+
+    async def test_batch_edit_cannot_spend_when_review_disabled(self):
+        await self.setup_votes(line='ax_set #1 "draft"', stale=True, batch=True)
+        await self.status("confirm_required")
+        self.assert_no_decision_cost()
 
 
 class TestPlanAge(DecisionFixture):
@@ -545,6 +573,32 @@ class TestPlanAge(DecisionFixture):
         self.assertEqual(len(self.requests), 1)
         self.assertEqual(set(self.votes), {"is_risky", "is_plan_stale"})
         self.assertEqual(sum(r.role == "decider" for r in self.session.budget.reservations), 2)
+
+    async def test_eligible_batch_head_still_requires_age_vote(self):
+        await self.setup_votes(stale=True, barrier=True, batch=True)
+        await self.status("stale")
+        self.assertEqual(set(self.votes), {"is_risky", "is_plan_stale"})
+        self.assertEqual(sum(r.role == "decider" for r in self.session.budget.reservations), 2)
+
+    async def test_denied_action_spends_no_decision_budget(self):
+        await self.setup_votes(line='select #1 "Large"', stale=True)
+        await self.status("denied")
+        self.assert_no_decision_cost()
+
+    async def test_manual_only_control_spends_no_decision_budget(self):
+        button = dict(self.field, role="AXButton", label="Delete", focused=False)
+        self.post("ax.elements", active_app=APP, elements=[button])
+        await self.setup_votes(line="click #1", stale=True)
+        await self.status("blocked")
+        self.assert_no_decision_cost()
+
+    async def test_unreviewable_editor_cannot_request_age_vote(self):
+        self.post("ax.elements", active_app=APP, elements=[dict(self.field, role="AXButton")])
+        await self.setup_votes(line='ax_set #1 "draft"', stale=True)
+        await self.status("blocked")
+        self.assertNotIn("is_plan_stale", self.votes)
+        self.assertEqual(sum(r.role == "decider" for r in self.session.budget.reservations),
+                         int("is_risky" in self.votes))
 
     async def test_no_vote_cannot_replace_edit_review(self):
         await self.setup_votes(line='ax_set #1 "private draft"')

@@ -44,7 +44,7 @@ from .providers import (BudgetGuard, ModelRouter, ProviderSpec, compute_route_di
 from .recovery import _LiveTurn, run_live_plan, challenge_visible, describe
 from .streaming_risk import escalate
 from .routines import RoutineEngine
-from .review import PendingReview, editor_for, review_edit
+from .review import PendingReview, editor_for, review_edit, reviewable_editor
 from .safety import PermitIssuer, PrivacyShield, SafetyDecision, SafetyGate
 from .subscription import SUBSCRIPTION_ROUTES, SubscriptionError
 from .telemetry import (
@@ -574,16 +574,34 @@ class BrainSession:
             record_outcome(pending_id, False, failed_reason="blocked")
             return {"ok": False, "status": "blocked", "reason": "Request undo explicitly"}
 
-        # Tier-1 deterministic safety gate
-        assessment = self.safety.evaluate(
+        mandatory_edit = cmd.kind == CommandKind.AX_SET or (cmd.kind == CommandKind.TYPE and not literal_input)
+
+        def review_exclusion() -> dict[str, Any] | None:
+            if cmd.kind not in (CommandKind.AX_SET, CommandKind.TYPE):
+                record_outcome(pending_id, False, failed_reason="blocked")
+                return {"ok": False, "status": "blocked", "reason": "Complete this high-impact action manually"}
+            if task is None or not self.review_enabled:
+                record_outcome(pending_id, False, failed_reason="confirm_required")
+                return {"ok": False, "status": "confirm_required", "reason": "Manual edit review required"}
+            return None
+
+        # Include the local risk heuristic before spending budget on an age vote.
+        check_age = live_turn is not None and self.decider.config.allow_plan_age and not cmd.is_read_only
+        assessment = live_turn.risk.local_check(cmd) if check_age else self.safety.evaluate(
             cmd,
             mode=self.mode,
             elements=self.elements,
             active_app=self.active_app,
         )
         if live_turn is not None:
-            if (self.decider.config.allow_plan_age and not cmd.is_read_only
-                    and assessment.decision != SafetyDecision.DENY):
+            if check_age and assessment.decision != SafetyDecision.DENY:
+                if mandatory_edit or assessment.decision == SafetyDecision.CONFIRM:
+                    if exclusion := review_exclusion():
+                        return exclusion
+                    if reviewable_editor(self, cmd, self.target_app or self.active_app) is None:
+                        record_outcome(pending_id, False, failed_reason="blocked")
+                        return {"ok": False, "status": "blocked",
+                                "reason": "No safe, unambiguous editor available for review"}
                 fresh = await live_turn.risk.check_plan_age(live_turn.snapshot_ready_ns)
                 live_turn.check_stream()
                 if self.stopped or asyncio.current_task().cancelling():
@@ -650,15 +668,10 @@ class BrainSession:
         # Direct low-risk dictation is already a literal user instruction.
         # Planner/routine writes always require review. Other risky actions
         # remain blocked even when the user disables interactive prompts.
-        review = (assessment.decision == SafetyDecision.CONFIRM or cmd.kind == CommandKind.AX_SET
-                  or (cmd.kind == CommandKind.TYPE and not literal_input))
+        review = mandatory_edit or assessment.decision == SafetyDecision.CONFIRM
         if review:
-            if cmd.kind not in (CommandKind.AX_SET, CommandKind.TYPE):
-                record_outcome(pending_id, False, failed_reason="blocked")
-                return {"ok": False, "status": "blocked", "reason": "Complete this high-impact action manually"}
-            if task is None or not self.review_enabled:
-                record_outcome(pending_id, False, failed_reason="confirm_required")
-                return {"ok": False, "status": "confirm_required", "reason": "Manual edit review required"}
+            if exclusion := review_exclusion():
+                return exclusion
             frozen = cmd.to_wire("")
             frozen["args"] = dict(cmd.args)
             decision, detail = await review_edit(self, task, cmd, target)

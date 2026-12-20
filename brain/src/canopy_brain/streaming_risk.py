@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 
-from .commands import Command, CommandParseError, parse_command
+from .commands import Command, CommandKind, CommandParseError, parse_command
 from .decider import HIGH_RISK_TEXT_RE, Decision, DecisionEngine, DecisionKind
 from .goal_check import normalize_app
 from .protocol import AXElement, ExecutionMode
@@ -178,7 +178,8 @@ class StreamingRiskPipeline:
             self.cancel()
             return
         # Only the head can be executed. Speculation must never incur egress or cost.
-        decider = self._session.decider if len(self._lines) == 1 else self._local
+        blocked_edit = parsed.kind in (CommandKind.TYPE, CommandKind.AX_SET) and not self._session.review_enabled
+        decider = self._session.decider if len(self._lines) == 1 and not blocked_edit else self._local
         self._tasks[parsed.raw] = asyncio.create_task(_assess(self._snapshot, parsed, decider))
         self._tasks[parsed.raw].add_done_callback(self._completed)
         # Start the check before a buffered provider delivers another line.
@@ -226,6 +227,18 @@ class StreamingRiskPipeline:
         self._finished = True
         return [self._tasks[line].result() for line in self._lines]
 
+    def local_check(self, cmd: Command) -> RiskAssessment:
+        """Apply both deterministic tiers to the current observation."""
+        s = self._session
+        fresh = s.safety.evaluate(cmd, mode=s.mode, elements=s.elements, active_app=s.active_app)
+        if not cmd.is_read_only and fresh.decision is SafetyDecision.ALLOW:
+            element = s.elements.get(cmd.element_ref)
+            label = element.label if element else ""
+            if HIGH_RISK_TEXT_RE.search(f"{cmd.raw} {label}"):
+                return RiskAssessment(SafetyDecision.CONFIRM, "local_risk", tier=2,
+                                      risk_score=0.93, countdown_s=15)
+        return fresh
+
     def final_check(self, cmd: Command, index: int = 0) -> RiskAssessment:
         if (self._closed or not self._current() or asyncio.current_task().cancelling()
                 or not 0 <= index < len(self._lines) or self._snapshot != _Snapshot.capture(self._session)):
@@ -238,15 +251,7 @@ class StreamingRiskPipeline:
         task = self._tasks.get(cmd.raw)
         if task is None or not task.done() or task.cancelled() or task.exception() is not None:
             return _DENIED
-        s = self._session
-        fresh = s.safety.evaluate(cmd, mode=s.mode, elements=s.elements, active_app=s.active_app)
-        if not cmd.is_read_only and fresh.decision is SafetyDecision.ALLOW:
-            element = s.elements.get(cmd.element_ref)
-            label = element.label if element else ""
-            if HIGH_RISK_TEXT_RE.search(f"{cmd.raw} {label}"):
-                fresh = RiskAssessment(SafetyDecision.CONFIRM, "local_risk", tier=2,
-                                       risk_score=0.93, countdown_s=15)
-        return escalate(fresh, task.result())
+        return escalate(self.local_check(cmd), task.result())
 
     async def close(self):
         self._closed = True
