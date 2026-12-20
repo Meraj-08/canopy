@@ -2,6 +2,16 @@ import CanopyBrainClient
 import CanopySpeech
 import SwiftUI
 
+@MainActor
+private final class HUDEditor: ObservableObject {
+    @Published var draft = ""
+    @Published var transcript: String?
+    @Published var reviewingVoice = false
+    @Published var voiceOpen = false
+    @Published var optionsOpen = false
+    @Published var hovering = false
+}
+
 /// The AppKit panel owns placement and key-window behavior. This view owns the
 /// draft and microphone session so both survive changes to the panel's size.
 struct CanopyHUD: View {
@@ -10,17 +20,10 @@ struct CanopyHUD: View {
     let openWorkspace: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @AppStorage("canopy.providerChain") private var providerChain = "fake:demo"
-    @AppStorage("canopy.integrationMode") private var integrationMode = BrainIntegrationMode.canopyUsesPlanner.rawValue
     @AppStorage("canopy.driveConsent") private var driveConsent = false
     @FocusState private var fieldFocused: Bool
     @StateObject private var voice = VoiceSession()
-    @State private var draft = ""
-    @State private var transcript: String?
-    @State private var reviewingVoice = false
-    @State private var voiceOpen = false
-    @State private var optionsOpen = false
-    @State private var hovering = false
+    @StateObject private var editor = HUDEditor()
 
     init(liveSession: LiveSessionController, expanded: Binding<Bool>, openWorkspace: @escaping () -> Void) {
         self.liveSession = liveSession
@@ -41,23 +44,14 @@ struct CanopyHUD: View {
     private var preview: Bool { liveSession.activeMode == .dryRun || liveSession.activeMode == .guide }
     private var submitTitle: String { preview ? "Preview goal" : "Run goal" }
     private var canSubmit: Bool {
-        !liveSession.isRunning && !capturingVoice && transcript == nil && !needsDriveConsent
-            && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !liveSession.isRunning && !capturingVoice && editor.transcript == nil && !needsDriveConsent
+            && !editor.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private var canRequestUndo: Bool {
         !canStop && liveSession.connectionState == .connected
             && (liveSession.activeMode == .drive || liveSession.activeMode == .background)
             && liveSession.verifiedActions.contains { $0.action == "move_window" || $0.action == "maximize" }
-    }
-
-    private var demoRouteConfigured: Bool {
-        if integrationMode == BrainIntegrationMode.canopyUsesPlanner.rawValue,
-           let selected = liveSession.preferredPlannerModel {
-            return selected.routeID == "fake"
-        }
-        let routes = providerChain.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
-        return !routes.isEmpty && routes.allSatisfy { $0.hasPrefix("fake:") }
     }
 
     private var sessionStatus: String? {
@@ -74,7 +68,13 @@ struct CanopyHUD: View {
         case .transcribing: return ("Transcribing", "waveform")
         default: break
         }
-        if liveSession.isRunning { return ("Working", "circle.dotted") }
+        if liveSession.isRunning {
+            switch liveSession.companion.state {
+            case .confirming: return ("Waiting for review", "hand.raised")
+            case .acting: return ("Acting", "cursorarrow")
+            default: return ("Working", "circle.dotted")
+            }
+        }
         if liveSession.micEnabled && liveSession.isLiveStreaming { return ("Listening live", "waveform") }
         if liveSession.screenCaptureEnabled && liveSession.isLiveStreaming { return ("Sharing screen", "rectangle.inset.filled") }
         if liveSession.liveEnabled { return ("Live capture requested", "circle.dotted") }
@@ -82,7 +82,7 @@ struct CanopyHUD: View {
     }
 
     private var voiceStatus: String? {
-        if transcript != nil || reviewingVoice { return "Review the transcript before submitting." }
+        if editor.transcript != nil || editor.reviewingVoice { return "Review the transcript before submitting." }
         return voice.activity == .readyForReview || voice.status.isEmpty ? nil : voice.status
     }
 
@@ -122,13 +122,13 @@ struct CanopyHUD: View {
                 working: liveSession.isRunning || voice.activity == .preparing || voice.activity == .transcribing,
                 blocked: voice.activity == .blocked
             )
-                .scaleEffect(hovering && !reduceMotion ? 1.035 : 1)
+                .scaleEffect(editor.hovering && !reduceMotion ? 1.035 : 1)
                 .contentShape(CloudOutline())
                 .frame(width: 60, height: 47)
         }
         .buttonStyle(.plain)
-        .onHover { hovering = $0 }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: hovering)
+        .onHover { editor.hovering = $0 }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: editor.hovering)
         .accessibilityLabel(expanded ? "Collapse Canopy" : "Open Canopy")
         .help(expanded ? "Collapse Canopy" : "Open Canopy")
     }
@@ -136,7 +136,7 @@ struct CanopyHUD: View {
     private var composer: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                TextField("Describe a goal", text: $draft, axis: .vertical)
+                TextField("Describe a goal", text: $editor.draft, axis: .vertical)
                     .textFieldStyle(.plain)
                     .font(.system(size: 15))
                     .lineLimit(1...3)
@@ -144,9 +144,9 @@ struct CanopyHUD: View {
                     .focused($fieldFocused)
                     .disabled(liveSession.isRunning || capturingVoice)
                     .accessibilityLabel("Describe a goal")
-                iconButton("Voice input", icon: "mic", selected: voiceOpen || capturingVoice) {
+                iconButton("Voice input", icon: "mic", selected: editor.voiceOpen || capturingVoice) {
                     fieldFocused = false
-                    voiceOpen.toggle()
+                    editor.voiceOpen.toggle()
                 }
                 .disabled(!voiceAvailable || capturingVoice)
                 Button(submitTitle, action: submit)
@@ -174,7 +174,7 @@ struct CanopyHUD: View {
                 .accessibilityLabel("Mode")
                 .fixedSize()
                 .disabled(liveSession.isRunning || liveSession.liveEnabled || capturingVoice)
-                if demoRouteConfigured {
+                if liveSession.usesDemoPlanner {
                     Text("Demo planner").font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 4)
@@ -186,7 +186,7 @@ struct CanopyHUD: View {
                         liveSession.requestUndo()
                     }
                 }
-                iconButton("Canopy options", icon: "ellipsis", selected: optionsOpen) { optionsOpen.toggle() }
+                iconButton("Canopy options", icon: "ellipsis", selected: editor.optionsOpen) { editor.optionsOpen.toggle() }
                 iconButton("Open Workspace", icon: "macwindow") {
                     if capturingVoice { voice.stop() }
                     expanded = false
@@ -194,14 +194,14 @@ struct CanopyHUD: View {
                 }
                 iconButton("Collapse Canopy", icon: "chevron.up") { expanded = false }
             }
-            if optionsOpen || needsDriveConsent {
+            if editor.optionsOpen || needsDriveConsent {
                 options
             }
-            if voiceAvailable && (voiceOpen || capturingVoice) {
+            if voiceAvailable && (editor.voiceOpen || capturingVoice) {
                 Divider()
                 VoiceControls(session: voice, beforeRecording: { fieldFocused = false }, onCommand: reviewTranscript)
             }
-            if let transcript {
+            if let transcript = editor.transcript {
                 transcriptReview(transcript)
             }
             if activity != nil || voiceStatus != nil || sessionStatus != nil {
@@ -224,7 +224,7 @@ struct CanopyHUD: View {
         VStack(alignment: .leading, spacing: 6) {
             Divider()
             HStack(spacing: 8) {
-                if optionsOpen { PlannerModelPicker(session: liveSession) }
+                if editor.optionsOpen { PlannerModelPicker(session: liveSession) }
                 Spacer(minLength: 0)
                 SettingsLink { Label("Settings", systemImage: "gearshape") }
                     .help("Configure providers, Drive consent, and permissions")
@@ -262,13 +262,13 @@ struct CanopyHUD: View {
             scrollableText(text).font(.callout)
             HStack {
                 Button("Use transcript") {
-                    draft = text
-                    transcript = nil
-                    reviewingVoice = true
-                    voiceOpen = false
+                    editor.draft = text
+                    editor.transcript = nil
+                    editor.reviewingVoice = true
+                    editor.voiceOpen = false
                     focusComposer()
                 }
-                Button("Discard transcript") { transcript = nil }
+                Button("Discard transcript") { editor.transcript = nil }
             }
         }
     }
@@ -335,27 +335,27 @@ struct CanopyHUD: View {
     }
 
     private func reviewTranscript(_ text: String) {
-        if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            draft = text
-            reviewingVoice = true
-            voiceOpen = false
+        if editor.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            editor.draft = text
+            editor.reviewingVoice = true
+            editor.voiceOpen = false
         } else {
-            transcript = text
+            editor.transcript = text
         }
     }
 
     private func submit() {
         guard canSubmit else { return }
-        let goal = draft
+        let goal = editor.draft
         expanded = false
         fieldFocused = false
         liveSession.sendCommand(goal, mode: liveSession.activeMode)
         if liveSession.isRunning {
-            draft = ""
-            reviewingVoice = false
+            editor.draft = ""
+            editor.reviewingVoice = false
             voice.reset()
-            voiceOpen = false
-            optionsOpen = false
+            editor.voiceOpen = false
+            editor.optionsOpen = false
         } else {
             expanded = true
             focusComposer()
