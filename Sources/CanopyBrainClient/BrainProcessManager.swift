@@ -207,7 +207,9 @@ public actor BrainProcessManager {
         providerChain: String = "fake:demo",
         maxSpendUSD: Double = 2.0,
         localOnly: Bool = false,
-        pythonExecutable: String? = nil
+        pythonExecutable: String? = nil,
+        subscriptionAllowCloud: Bool = false,
+        subscriptionAllowFallback: Bool = false
     ) throws -> BrainLaunchPlan {
         guard isLoopbackHost(host) else {
             throw BrainProcessError.nonLoopbackHost(host)
@@ -235,6 +237,9 @@ public actor BrainProcessManager {
         if localOnly {
             args.append("--local-only")
         }
+
+        if subscriptionAllowCloud { args.append("--subscription-allow-cloud") }
+        if subscriptionAllowFallback { args.append("--subscription-allow-fallback") }
 
         let logsDir = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Logs/Canopy", isDirectory: true)

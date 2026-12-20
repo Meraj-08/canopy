@@ -44,7 +44,7 @@ struct CanopyApp: App {
         }.windowResizability(.contentSize)
 
         Settings {
-            CanopySettingsView()
+            CanopySettingsView(liveSession: liveSession)
         }
 
         MenuBarExtra("Canopy", systemImage: "leaf.fill") {
@@ -96,6 +96,11 @@ private struct MenuBarHost: View {
                     NSApp.activate(ignoringOtherApps: true)
                 }
             )
+            PlannerModelPicker(session: liveSession)
+                .controlSize(.small)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 14)
+                .padding(.bottom, 6)
             if !liveSession.statusLine.isEmpty {
                 Text(liveSession.statusLine)
                     .font(.caption2)

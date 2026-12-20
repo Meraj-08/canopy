@@ -58,6 +58,8 @@ public enum BrainServerEvent: Sendable, Equatable {
     case voiceUnavailable(String)
     case voiceOut(pcm16: Data, seq: UInt32)
     case observationHeld(generation: UInt64, reason: String)
+    case plannerModelSwitch(id: UUID, status: String, model: PlannerModelSelection?, code: String?)
+    case plannerModelActive(PlannerModelSelection)
     case error(String)
     case disconnected
 
@@ -170,6 +172,18 @@ public enum BrainServerEvent: Sendable, Equatable {
             let gen = (data["capture_generation"] as? NSNumber)?.uint64Value ?? 0
             let reason = (data["reason"] as? String) ?? CaptureInvalidationReason.captureHeld.rawValue
             return .observationHeld(generation: gen, reason: reason)
+        case "planner.model.switch.result":
+            guard let id = (data["request_id"] as? String).flatMap(UUID.init(uuidString:)),
+                  let status = data["status"] as? String, ["pending", "applied", "failed"].contains(status) else { return nil }
+            let model = (data["provider"] as? String).flatMap(PlannerModelSelection.init(providerSpec:))
+            guard status != "applied" || model != nil else { return nil }
+            return .plannerModelSwitch(id: id, status: status, model: model, code: data["code"] as? String)
+
+        case "planner.model.active":
+            guard let spec = data["provider"] as? String,
+                  let model = PlannerModelSelection(providerSpec: spec) else { return nil }
+            return .plannerModelActive(model)
+
         case "error":
             if data["code"] as? String == "voice_unavailable" {
                 return .voiceUnavailable(data["message"] as? String ?? "Voice input unavailable")
@@ -193,6 +207,7 @@ public actor BrainConnection {
     public private(set) var state: BrainConnectionState = .disconnected
     public private(set) var sessionID: String?
     public private(set) var routeHandshake: BrainRouteHandshake?
+    public private(set) var supportsPlannerSwitch = false
     private var receiveLoopTask: Task<Void, Never>?
     private var voiceRefreshUnavailable = false
 
@@ -277,7 +292,7 @@ public actor BrainConnection {
             "capabilities": [
                 "ax.query", "ax.elements", "ax.verify", "live",
                 "draw", "routines", "permits.hmac", "undo.window",
-                "privacy.shield", "budget.guard", "capture.invalidation"
+                "privacy.shield", "budget.guard", "capture.invalidation", "planner.model.switch"
             ] + (reportTaskStarts ? ["task.started"] : []) + (refreshVoice ? ["voice.observe"] : [])
         ]
         if let targetApp { payload["target_app"] = targetApp }
@@ -325,6 +340,7 @@ public actor BrainConnection {
                 expectedRouteDigest: expectedRouteDigest
             )
             self.routeHandshake = handshake
+            supportsPlannerSwitch = (data["capabilities"] as? [String])?.contains("planner.model.switch") == true
             voiceRefreshUnavailable = refreshVoice && (data["capabilities"] as? [String])?.contains("voice.observe") != true
             if mode == .drive && authority?.isActive != true { throw CancellationError() }
             self.sessionID = id
@@ -383,6 +399,23 @@ public actor BrainConnection {
                 continuation.finish()
             }
         }
+    }
+
+    public func switchPlannerModel(
+        _ request: PlannerSwitchState.Request,
+        fallback: PlannerModelSelection?,
+        allowSubscriptionCloud: Bool
+    ) async throws {
+        guard state == .connected, sessionID != nil, ownerToken != nil, authority?.isActive == true else {
+            throw BrainProtocolError.invalidEnvelope("An authenticated Canopy session is required")
+        }
+        var data: [String: Any] = [
+            "request_id": request.id.uuidString.lowercased(),
+            "provider": request.model.providerSpec,
+            "subscription_allow_cloud": allowSubscriptionCloud,
+        ]
+        if let fallback { data["fallback_provider"] = fallback.providerSpec }
+        try await sendEnvelope(type: "planner.model.switch", data: data)
     }
 
     public func sendTextRequest(_ text: String) async throws {

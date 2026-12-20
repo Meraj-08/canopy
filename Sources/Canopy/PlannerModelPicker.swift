@@ -1,0 +1,180 @@
+import CanopyBrainClient
+import SwiftUI
+
+@MainActor
+private final class PlannerPickerPresentation: ObservableObject {
+    @Published var isPresented = false
+    @Published var query = ""
+}
+
+struct PlannerModelPicker: View {
+    @ObservedObject var session: LiveSessionController
+    @ObservedObject private var modelCatalog: PlannerModelCatalog
+    @AppStorage("canopy.providerChain") private var providerChain = "fake:demo"
+    @AppStorage("canopy.subscriptionAllowCloud") private var subscriptionCloud = false
+    @AppStorage("canopy.integrationMode") private var integrationMode = BrainIntegrationMode.canopyUsesPlanner.rawValue
+    @AppStorage("canopy.localOnly") private var localOnly = false
+    @StateObject private var presentation = PlannerPickerPresentation()
+
+    init(session: LiveSessionController) {
+        self.session = session
+        self.modelCatalog = session.plannerCatalog
+    }
+
+    private var providers: [PlannerCatalogProvider] {
+        let presets = RouteCatalog.options(for: .planning).filter { !$0.providerSpec.isEmpty }
+        let localSpecs = Set(presets.filter { !$0.isRemoteDestination }.map(\.providerSpec))
+        var seen = Set<PlannerModelSelection>()
+        let specs = providerChain.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }
+            + presets.map(\.providerSpec)
+        let choices = specs.compactMap { spec -> PlannerCatalogModel? in
+            guard !localOnly || localSpecs.contains(spec),
+                  let selection = PlannerModelSelection(providerSpec: spec),
+                  !PlannerModelCatalog.subscriptionProviders.contains(where: { $0.id == selection.routeID }),
+                  seen.insert(selection).inserted else { return nil }
+            let title = presets.first { $0.providerSpec == spec }?.displayName ?? spec
+            return .init(selection: selection, title: title, isSelectable: true)
+        }
+        let local = choices.filter { localSpecs.contains($0.selection.providerSpec) }
+        let other = choices.filter { !localSpecs.contains($0.selection.providerSpec) }
+        return [
+            .init(id: "local", title: "Local and offline models", isLocal: true, canSignIn: false, models: local),
+            .init(id: "configured", title: "API and custom models", isLocal: false, canSignIn: false, models: other),
+        ] + modelCatalog.providers
+    }
+
+    var body: some View {
+        if integrationMode == BrainIntegrationMode.canopyUsesPlanner.rawValue {
+            VStack(alignment: .leading, spacing: 4) {
+                Button {
+                    presentation.query = ""
+                    presentation.isPresented.toggle()
+                } label: {
+                    Label(session.plannerModelTitle, systemImage: "chevron.up.chevron.down")
+                        .lineLimit(1)
+                }
+                .accessibilityLabel("Planner model")
+                .accessibilityValue(session.plannerModelTitle)
+                .popover(isPresented: $presentation.isPresented, arrowEdge: .bottom) {
+                    catalog
+                }
+                if let status = session.plannerModelStatus {
+                    Text(status)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .accessibilityAddTraits(.updatesFrequently)
+                }
+            }
+        }
+    }
+
+    private var catalog: some View {
+        let query = presentation.query
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                TextField("Search models", text: $presentation.query)
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityLabel("Search models")
+                Button {
+                    Task { await session.refreshPlannerModels() }
+                } label: {
+                    Label("Refresh", systemImage: "arrow.clockwise")
+                }
+                .disabled(modelCatalog.isRefreshing || localOnly)
+            }
+            if modelCatalog.isRefreshing {
+                ProgressView("Refreshing models…")
+                    .controlSize(.small)
+            }
+            if let status = session.plannerCatalogStatus {
+                Text(status).font(.caption).accessibilityAddTraits(.updatesFrequently)
+            }
+            if !session.canSelectPlannerModel && (session.isRunning || session.liveEnabled) {
+                Text("Model selection is unavailable while the current operation is in progress.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(providers.filter { !localOnly || $0.isLocal }) { provider in
+                        let matches = provider.models.filter {
+                            query.isEmpty || $0.title.localizedCaseInsensitiveContains(query)
+                                || provider.title.localizedCaseInsensitiveContains(query)
+                        }
+                        if !matches.isEmpty || (query.isEmpty && provider.canSignIn) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(provider.title).font(.headline).accessibilityAddTraits(.isHeader)
+                                if provider.canSignIn, let status = modelCatalog.status(for: provider.id) {
+                                    Text(status).font(.caption).accessibilityAddTraits(.updatesFrequently)
+                                }
+                                if provider.canSignIn && !localOnly {
+                                    Button("Sign in to \(provider.title) in browser") {
+                                        Task { await session.signInToPlannerProvider(provider) }
+                                    }
+                                    .disabled(modelCatalog.isRefreshing || modelCatalog.loggingIn.contains(provider.id))
+                                }
+                                ForEach(matches) { model in
+                                    let selected = session.isSelectedPlannerModel(model.selection)
+                                    Button {
+                                        session.selectPlannerModel(model.selection)
+                                        presentation.isPresented = false
+                                    } label: {
+                                        HStack {
+                                            Text(model.title)
+                                            Spacer()
+                                            if selected { Image(systemName: "checkmark").accessibilityHidden(true) }
+                                        }
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityAddTraits(selected ? .isSelected : [])
+                                    .disabled(!model.isSelectable || !session.canSelectPlannerModel(model.selection)
+                                              || (provider.canSignIn && (!subscriptionCloud || modelCatalog.isRefreshing)))
+                                }
+                            }
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 2)
+            }
+            .frame(maxHeight: 300)
+            if !query.isEmpty && !providers.contains(where: { provider in
+                (!localOnly || provider.isLocal) && provider.models.contains {
+                    $0.title.localizedCaseInsensitiveContains(query) || provider.title.localizedCaseInsensitiveContains(query)
+                }
+            }) {
+                Text("No matching models").foregroundStyle(.secondary)
+            }
+            Divider()
+            HStack {
+                Button("Use configured route") {
+                    session.selectPlannerModel(nil)
+                    presentation.isPresented = false
+                }
+                .disabled(session.isRunning || session.liveEnabled || !session.canSelectPlannerModel)
+                Spacer()
+                if !localOnly && subscriptionCloud {
+                    Menu {
+                        Button("None") { session.selectPlannerFallback(nil) }
+                        ForEach(modelCatalog.providers.flatMap(\.models).filter(\.isSelectable)) { model in
+                            Button(model.selection.providerSpec) { session.selectPlannerFallback(model.selection) }
+                        }
+                    } label: {
+                        Text(session.plannerFallback.map { "Quota fallback: \($0.providerSpec)" } ?? "Quota fallback: None")
+                    }
+                    .accessibilityLabel("Fallback model for included quota exhaustion")
+                    .disabled(session.isRunning || session.liveEnabled)
+                }
+            }
+            if !localOnly && !subscriptionCloud {
+                Text("Enable subscription planner access in Settings to use signed-in models.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .padding(14)
+        .frame(width: 370)
+        .task {
+            if subscriptionCloud && modelCatalog.reports.isEmpty { await session.refreshPlannerModels() }
+        }
+    }
+}

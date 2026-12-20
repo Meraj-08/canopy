@@ -21,6 +21,16 @@ final class LiveSessionController: ObservableObject {
     @Published var redactionCount: Int = 0
     @Published var connectionState: BrainConnectionState = .disconnected
 
+    let plannerCatalog = PlannerModelCatalog()
+    @Published private(set) var preferredPlannerModel = UserDefaults.standard.string(forKey: "canopy.preferredPlannerModel")
+        .flatMap(PlannerModelSelection.init(providerSpec:))
+    @Published private(set) var plannerFallback = UserDefaults.standard.string(forKey: "canopy.plannerFallback")
+        .flatMap(PlannerModelSelection.init(providerSpec:))
+    @Published private var plannerSwitch = PlannerSwitchState()
+    @Published private var plannerSelectionError: String?
+    @Published private(set) var plannerCatalogStatus: String?
+    private var plannerSwitchSupported = false
+
     private let reviewPanel = EditReviewPanel()
     private let processManager = BrainProcessManager()
     private var connection: BrainConnection?
@@ -84,6 +94,116 @@ final class LiveSessionController: ObservableObject {
         }
     }
 
+    var plannerModelTitle: String {
+        if plannerSwitch.pending != nil {
+            return plannerSwitch.active?.providerSpec ?? preferredPlannerModel?.providerSpec ?? "Configured route"
+        }
+        return preferredPlannerModel?.providerSpec ?? plannerSwitch.active?.providerSpec ?? "Configured route"
+    }
+
+    var plannerModelStatus: String? {
+        if let pending = plannerSwitch.pending { return "Switch pending: \(pending.model.providerSpec)" }
+        if let error = plannerSelectionError ?? plannerSwitch.error { return error }
+        if let active = plannerSwitch.active {
+            if let preferredPlannerModel, preferredPlannerModel != active {
+                return "Last used: \(active.providerSpec) · Selected: \(preferredPlannerModel.providerSpec)"
+            }
+            return "Active: \(active.providerSpec)"
+        }
+        if let preferredPlannerModel { return "Selected: \(preferredPlannerModel.providerSpec)" }
+        return nil
+    }
+
+    var canSelectPlannerModel: Bool {
+        guard plannerSwitch.pending == nil, !external else { return false }
+        return (!isRunning && !liveEnabled) || (taskStarted && plannerSwitchSupported)
+    }
+
+    func canSelectPlannerModel(_ model: PlannerModelSelection) -> Bool {
+        canSelectPlannerModel && (!isRunning || isSubscriptionModel(model))
+    }
+
+    func isSelectedPlannerModel(_ model: PlannerModelSelection) -> Bool {
+        (plannerSwitch.pending?.model ?? preferredPlannerModel) == model
+    }
+
+    private var plannerLocalOnly: Bool { UserDefaults.standard.bool(forKey: "canopy.localOnly") }
+    private var plannerCloudConsent: Bool { UserDefaults.standard.bool(forKey: "canopy.subscriptionAllowCloud") }
+
+    func refreshPlannerModels() async {
+        guard !plannerLocalOnly, !external else { return }
+        guard let root = Self.locateRepoRoot() else {
+            plannerCatalogStatus = "Canopy Brain is unavailable."
+            return
+        }
+        plannerCatalogStatus = nil
+        await plannerCatalog.refresh(repoRoot: root)
+    }
+
+    func signInToPlannerProvider(_ provider: PlannerCatalogProvider) async {
+        guard !plannerLocalOnly, !external else { return }
+        guard let root = Self.locateRepoRoot() else {
+            plannerCatalogStatus = "Canopy Brain is unavailable."
+            return
+        }
+        plannerCatalogStatus = nil
+        await plannerCatalog.login(provider.id, repoRoot: root)
+    }
+
+    func selectPlannerFallback(_ model: PlannerModelSelection?) {
+        guard !isRunning, !liveEnabled else { return }
+        plannerFallback = model
+        UserDefaults.standard.set(model?.providerSpec, forKey: "canopy.plannerFallback")
+        UserDefaults.standard.removeObject(forKey: "canopy.savedRouteDigest")
+        if connection != nil { detachSession() }
+    }
+
+    func selectPlannerModel(_ model: PlannerModelSelection?) {
+        guard canSelectPlannerModel, model.map(canSelectPlannerModel(_:)) ?? !isRunning else { return }
+        plannerSelectionError = nil
+        if let model, isSubscriptionModel(model), (plannerLocalOnly || !plannerCloudConsent) {
+            plannerSelectionError = "Enable subscription planner access in Settings before choosing this model."
+            return
+        }
+        guard isRunning else {
+            persistPlannerModel(model)
+            if connection != nil { detachSession() }
+            return
+        }
+        guard let model, let conn = connection, let request = plannerSwitch.begin(model) else { return }
+        Task {
+            guard connection === conn else { return }
+            do {
+                try await conn.switchPlannerModel(request, fallback: effectiveFallback(for: model),
+                                                  allowSubscriptionCloud: plannerCloudConsent)
+            } catch {
+                guard connection === conn else { return }
+                plannerSwitch.finish(id: request.id, error: "Could not send the model switch request.")
+            }
+        }
+    }
+
+    private func persistPlannerModel(_ model: PlannerModelSelection?) {
+        preferredPlannerModel = model
+        UserDefaults.standard.set(model?.providerSpec, forKey: "canopy.preferredPlannerModel")
+        UserDefaults.standard.removeObject(forKey: "canopy.savedRouteDigest")
+    }
+
+    private func isSubscriptionModel(_ model: PlannerModelSelection) -> Bool {
+        PlannerModelCatalog.subscriptionProviders.contains { $0.id == model.routeID }
+    }
+
+    private func effectiveFallback(for model: PlannerModelSelection) -> PlannerModelSelection? {
+        guard !plannerLocalOnly, plannerCloudConsent, isSubscriptionModel(model),
+              let fallback = plannerFallback, fallback != model, isSubscriptionModel(fallback) else { return nil }
+        return fallback
+    }
+
+    func plannerPrivacyChanged() {
+        if isRunning || liveEnabled { emergencyStop(reason: "Planner privacy settings changed") }
+        else if connection != nil { detachSession() }
+    }
+
     private func confirmExternal(_ pending: ExecutionBroker.Grant, text: String) {
         grant = pending
         isRunning = true
@@ -122,6 +242,8 @@ final class LiveSessionController: ObservableObject {
         eventLoopTask = nil
         let old = connection
         connection = nil
+        plannerSwitch.disconnect()
+        plannerSwitchSupported = false
         connectedMode = nil
         executor = nil
         observedBundle = nil
@@ -321,6 +443,8 @@ final class LiveSessionController: ObservableObject {
         eventLoopTask = nil
         let activeConn = connection
         connection = nil
+        plannerSwitch.disconnect()
+        plannerSwitchSupported = false
         Task.detached { await activeConn?.stopAndDisconnect() }
         inputDriver.releaseAllHeldInputs()
         audio.stop()
@@ -550,7 +674,7 @@ final class LiveSessionController: ObservableObject {
     private func connect(mode: BrainExecutionMode) async throws {
         try Task.checkCancellation()
         let autoStart = UserDefaults.standard.object(forKey: "canopy.autoStartBrain") as? Bool ?? true
-        let providerChain = UserDefaults.standard.string(forKey: "canopy.providerChain") ?? "fake:demo"
+        let legacyChain = UserDefaults.standard.string(forKey: "canopy.providerChain") ?? "fake:demo"
         let savedCap = UserDefaults.standard.double(forKey: "canopy.maxSpendUSD")
         let maxSpendUSD = savedCap > 0 ? savedCap : self.maxUSD
         let localOnly = UserDefaults.standard.bool(forKey: "canopy.localOnly")
@@ -558,6 +682,14 @@ final class LiveSessionController: ObservableObject {
         let integrationMode = BrainIntegrationMode(rawValue: integrationRaw) ?? .canopyUsesPlanner
         let savedRouteDigest = UserDefaults.standard.string(forKey: "canopy.savedRouteDigest")
         let expectedDigest = (savedRouteDigest?.isEmpty == false) ? savedRouteDigest : nil
+        let preferred = integrationMode == .canopyUsesPlanner && !external ? preferredPlannerModel : nil
+        let subscription = preferred.map(isSubscriptionModel) ?? false
+        if subscription && (!plannerCloudConsent || localOnly) {
+            throw BrainProtocolError.invalidEnvelope("Enable subscription planner access or choose a model available in local-only mode")
+        }
+        let fallback = preferred.flatMap(effectiveFallback(for:))
+        let providerChain = preferred.map { [$0.providerSpec, fallback?.providerSpec].compactMap { $0 }.joined(separator: ",") }
+            ?? legacyChain
         let driveConsent = UserDefaults.standard.bool(forKey: "canopy.driveConsent")
         let confirmations = UserDefaults.standard.object(forKey: "canopy.confirmations") as? Bool ?? true
 
@@ -589,23 +721,26 @@ final class LiveSessionController: ObservableObject {
             }
         }
 
-        var ownerToken: String? = await processManager.ownerToken
-        let brainAlreadyRunning = await processManager.isRunning
-        if autoStart && !brainAlreadyRunning {
-            if let repoRoot = Self.locateRepoRoot() {
-                let plan = try BrainProcessManager.makeLaunchPlan(
-                    repoRoot: repoRoot,
-                    host: "127.0.0.1",
-                    port: 8765,
-                    providerChain: providerChain,
-                    maxSpendUSD: maxSpendUSD,
-                    localOnly: localOnly
-                )
+        if autoStart, let repoRoot = Self.locateRepoRoot() {
+            let plan = try BrainProcessManager.makeLaunchPlan(
+                repoRoot: repoRoot,
+                host: "127.0.0.1",
+                port: 8765,
+                providerChain: providerChain,
+                maxSpendUSD: maxSpendUSD,
+                localOnly: localOnly,
+                subscriptionAllowCloud: subscription,
+                subscriptionAllowFallback: fallback != nil
+            )
+            let brainAlreadyRunning = await processManager.isRunning
+            let activePlan = await processManager.activePlan
+            if !brainAlreadyRunning || activePlan != plan {
+                try Task.checkCancellation()
                 try await processManager.start(plan: plan, secrets: keychain)
-                ownerToken = await processManager.ownerToken
-                try? await Task.sleep(for: .milliseconds(350))
+                try await Task.sleep(for: .milliseconds(350))
             }
         }
+        let ownerToken = await processManager.ownerToken
 
         try Task.checkCancellation()
         guard let ownerToken, !ownerToken.isEmpty else {
@@ -627,6 +762,7 @@ final class LiveSessionController: ObservableObject {
             expectedRouteDigest: expectedDigest
         )
         let handshake = await conn.routeHandshake
+        let supportsSwitch = await conn.supportsPlannerSwitch
         guard gate.isActive, !Task.isCancelled else {
             await conn.stopAndDisconnect()
             throw CancellationError()
@@ -642,6 +778,7 @@ final class LiveSessionController: ObservableObject {
         executor = DesktopActionExecutor(ownerToken: ownerToken, authority: gate)
         connectedMode = mode
         self.connection = conn
+        plannerSwitchSupported = supportsSwitch && !external && integrationMode == .canopyUsesPlanner
         self.connectionState = .connected
 
         if mode != .drive {
@@ -712,6 +849,34 @@ final class LiveSessionController: ObservableObject {
         switch event.lifecycleEvent {
         case .sessionCreated(let sid):
             statusLine = "Connected (\(sid.prefix(8)))"
+
+        case .plannerModelSwitch(let id, let status, let model, let code):
+            guard let pending = plannerSwitch.pending, pending.id == id else { return }
+            switch status {
+            case "applied":
+                guard model == pending.model else {
+                    plannerSwitch.finish(id: id, error: "Canopy Brain reported a different model.")
+                    return
+                }
+                plannerSwitch.finish(id: id)
+                persistPlannerModel(pending.model)
+            case "failed":
+                let message = switch code {
+                case "auth_required": "Sign in before switching to this model."
+                case "quota_exhausted": "The model’s included usage is exhausted."
+                case "privacy_blocked": "Your privacy settings block this model."
+                case "billing_unverified", "quota_unknown": "Included usage could not be verified."
+                case "unsupported": "Canopy Brain cannot switch to this model during a task."
+                case "cancelled": "The pending model switch was cancelled."
+                case "busy": "Canopy Brain is already switching models."
+                default: "Canopy Brain could not switch to this model."
+                }
+                plannerSwitch.finish(id: id, error: message)
+            default: break
+            }
+
+        case .plannerModelActive(let model):
+            plannerSwitch.confirmActive(model)
 
         case .instantReply: return // Normalized by lifecycleEvent above.
         case .assistantText(let text):

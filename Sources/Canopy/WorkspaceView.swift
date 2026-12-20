@@ -77,6 +77,7 @@ struct WorkspaceView: View {
                     draft.load(command)
                 }
             }
+            PlannerModelPicker(session: liveSession)
             HStack {
                 Picker("Mode", selection: Binding(
                     get: { liveSession.activeMode },

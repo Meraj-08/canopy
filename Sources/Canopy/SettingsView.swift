@@ -27,6 +27,8 @@ private final class SettingsKeyEditorModel: ObservableObject {
 
 /// Native macOS Settings view for models, Keychain API keys, cursor speed, Drive-mode consent, and spend cap.
 public struct CanopySettingsView: View {
+    @ObservedObject var liveSession: LiveSessionController
+    @AppStorage("canopy.subscriptionAllowCloud") private var subscriptionCloud = false
     @AppStorage("canopy.integrationMode") private var integrationModeRaw = BrainIntegrationMode.canopyUsesPlanner.rawValue
     @AppStorage("canopy.providerChain") private var providerChain = "fake:demo"
     @AppStorage("canopy.localOnly") private var localOnly = false
@@ -39,8 +41,6 @@ public struct CanopySettingsView: View {
 
     @StateObject private var keyEditor = SettingsKeyEditorModel()
 
-    public init() {}
-
     public var body: some View {
         let mode = BrainIntegrationMode(rawValue: integrationModeRaw) ?? .canopyUsesPlanner
         Form {
@@ -50,17 +50,32 @@ public struct CanopySettingsView: View {
                         Text(item.title).tag(item.rawValue)
                     }
                 }
-                .onChange(of: integrationModeRaw) { _, _ in savedRouteDigest = "" }
+                .onChange(of: integrationModeRaw) { _, _ in
+                    savedRouteDigest = ""
+                    liveSession.plannerPrivacyChanged()
+                }
                 Text(mode.summary)
                     .font(.caption).foregroundStyle(.secondary)
             }
 
             if mode == .canopyUsesPlanner {
                 Section("Canopy uses a planner") {
-                    TextField("Provider Chain", text: $providerChain)
-                        .onChange(of: providerChain) { _, _ in savedRouteDigest = "" }
+                    PlannerModelPicker(session: liveSession)
+                    DisclosureGroup("Advanced route configuration") {
+                        TextField("Provider Chain", text: $providerChain)
+                            .onChange(of: providerChain) { _, _ in savedRouteDigest = "" }
+                    }
+                    Toggle("Allow subscription providers to receive planner context", isOn: $subscriptionCloud)
+                        .disabled(localOnly)
+                        .onChange(of: subscriptionCloud) { _, _ in
+                            savedRouteDigest = ""
+                            liveSession.plannerPrivacyChanged()
+                        }
                     Toggle("Local-only privacy mode (block cloud fallbacks & remote STT)", isOn: $localOnly)
-                        .onChange(of: localOnly) { _, _ in savedRouteDigest = "" }
+                        .onChange(of: localOnly) { _, _ in
+                            savedRouteDigest = ""
+                            liveSession.plannerPrivacyChanged()
+                        }
                     Toggle("Start local Canopy Brain automatically", isOn: $autoStartBrain)
                     if !savedRouteDigest.isEmpty {
                         HStack {
