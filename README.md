@@ -198,11 +198,26 @@ flowchart LR
 
 The local brain recognizes shortcuts or consults an approved planner. The Mac owns the target, authorization and execution. It returns fresh evidence to the task and the UI, or stops the run when that evidence is missing.
 
-- **Streaming and batch.** A streaming planner proposes command lines. Only the first eligible complete line can reach authorization for that turn. A disconnect cannot complete a partial line. On routes that return a batch, Canopy validates the batch and considers only its next command. In both paths, another action requires a fresh observation and verified evidence tied to the previous command ID.
-- **Fallback and replay.** Approved failover applies only to eligible failures before planner text arrives. A subscription route can advance on an authorized, known quota refusal before output. A failed stream with a text prefix or an ambiguous response failure stops without replaying the request on another route. A new explicit submission is a new task.
-- **Egress and cost.** The approved route, recipient settings and session cap gate provider requests. Window capture, cloud subscription context and paid fallback each need the applicable opt-in. Optional typed decision calls have their own enablement and share the cap. Interruptions can leave a budget reservation when final usage is unavailable.
-
 [Architecture](docs/architecture.md) · [Protocol](protocol/canopy-protocol.v2.json) · [Execution and readback](docs/live-execution.md#what-counts-as-success) · [Website source and product tour](website/).
+
+### How Canopy reduces waiting
+
+| Path | What Canopy does |
+| --- | --- |
+| **Keep the latest authorized window frame** | With **Share Window** enabled, a single-window ScreenCaptureKit stream (`SCStream`) keeps only the newest eligible JPEG in memory and suppresses unchanged samples. A warm hit avoids a fresh screenshot. An empty, expired or unavailable cache can fall back to a freshly reviewed screenshot of the same window. The stream makes no provider calls. Canopy sends only a frame selected for an authorized observation, after rechecking the window, secure state and fresh Accessibility context. Unsafe or stale frames are withheld. [Window capture and qualification](docs/mac-window-capture.md#what-reaches-the-planner) |
+| **Use the first complete planner line** | Eligible streaming routes can present the first complete line for authorization while the provider is still generating. A disconnect cannot complete a partial line. Batch routes validate the response before considering its first command. Either path must verify the effect with fresh evidence tied to the command ID before planning another step. Approved failover is limited to eligible failures before any planner text arrives. A failed stream with a text prefix or ambiguous response failure stops without replay. [Streaming and batch behavior](docs/live-execution.md#live-planner-timing-and-privacy) |
+| **Overlap the local risk check with generation** | The risk check runs while the stream is open. Canopy may inspect one extra line locally and discard it. That speculative line gets no provider call, permit or dispatch authority. The first eligible action still needs its own safety decision, native permit and any required review. [Local risk and speculation](docs/live-execution.md#live-planner-timing-and-privacy) |
+| **Use local rules by default** | `--decider local` uses in-process rules. Explicit launch-time opt-ins can add structured action-risk checks through local vLLM or OpenAI Decisions. Local rules run first. An eligible action can share its verb and element label, with command arguments kept local. OpenAI also requires paid consent and uses the session budget. A separate `serve --decider-allow-plan-age` enables an elapsed-time veto. It sees only planning milliseconds and can stop an action. It cannot grant authority or measure frame drift. [Decision settings, inputs and cost](docs/typed-decisions.md) |
+
+**Repeat a verified scroll without another planner call.** In the disposable document used above, submit `scroll down a bit` and wait for the verified result. Within 15 seconds, keep the same session, mode and window, then submit `again` to repeat the last scroll amount. Submit `a little more` within 15 seconds of that verified repeat to request half the last amount in the same direction. Allow enough room for each scroll. If the receipt is missing, expired or from another scope, Canopy responds in writing without sending input.
+
+Reproduce the repeat logic offline with the authenticated in-memory fixture:
+
+```sh
+PYTHONPATH=brain/src python -m unittest discover -s brain/tests -p 'test_incremental_execution.py' -k TestVerifiedFollowup
+```
+
+The fixture verifies equal then half-sized scroll requests and no input on a scope change or without qualifying readback. It does not control a live Mac. [Verified repeat tests](brain/tests/test_incremental_execution.py).
 
 ### Reproduce the offline evidence
 
