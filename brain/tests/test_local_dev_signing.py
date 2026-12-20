@@ -66,8 +66,17 @@ class LocalDevSigningTests(unittest.TestCase):
         env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         merged = os.environ.copy()
-        merged.pop("CANOPY_LOCAL_DEV_IDENTITY", None)
-        merged.pop("CANOPY_LOCAL_DEV_IDENTITIES_FILE", None)
+        for name in (
+            "CANOPY_LOCAL_DEV_IDENTITY",
+            "CANOPY_LOCAL_DEV_IDENTITIES_FILE",
+            "CANOPY_LOCAL_DEV_IDENTITY_ENUMERATOR",
+            "CANOPY_LOCAL_DEV_BUNDLE_SCRIPT",
+            "CANOPY_SIGN_IDENTITY",
+            "MAKELEVEL",
+            "MAKEFLAGS",
+            "MFLAGS",
+        ):
+            merged.pop(name, None)
         merged["PATH"] = self.stub_path
         if env:
             merged.update(env)
@@ -255,63 +264,279 @@ class LocalDevSigningTests(unittest.TestCase):
         self.assertEqual(payload["sign_arguments"][-1], IDENTITY)
         self.assert_tools_unused()
 
+    def write_executable(self, name: str, content: str) -> Path:
+        path = self.tmp / name
+        path.write_text(content, encoding="utf-8")
+        path.chmod(path.stat().st_mode | stat.S_IXUSR)
+        return path
+
+    def write_enumerator(self, names: list[str], code: int = 0) -> Path:
+        listing = self.tmp / f"listing-{code}-{len(names)}.txt"
+        lines = [
+            f'  {index}) {"A" * 40} "{name}"' for index, name in enumerate(names, start=1)
+        ]
+        lines.append(f"     {len(names)} valid identities found\n")
+        listing.write_text("\n".join(lines), encoding="utf-8")
+        args_path = self.tmp / "enum-args"
+        return self.write_executable(
+            f"enumerator-{code}-{len(names)}.sh",
+            "#!/bin/sh\n"
+            f"printf '%s\\n' \"$@\" > {args_path}\n"
+            f"cat {listing}\n"
+            f"exit {code}\n",
+        )
+
+    def write_bundle_stub(self, code: int = 0) -> tuple[Path, Path]:
+        log = self.tmp / "bundle-log"
+        script = self.write_executable(
+            f"bundle-stub-{code}.sh",
+            "#!/bin/sh\n"
+            f"printf '%s\\n' \"$CANOPY_SIGN_IDENTITY\" >> {log}\n"
+            "printf 'built\\n'\n"
+            f"exit {code}\n",
+        )
+        return script, log
+
+    def run_make(self, target: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        if self.make_bin is None:
+            self.fail("make is required to check the local development targets")
+        merged = os.environ.copy()
+        merged["PATH"] = self.stub_path
+        for name in (
+            "CANOPY_LOCAL_DEV_IDENTITY",
+            "CANOPY_LOCAL_DEV_IDENTITIES_FILE",
+            "CANOPY_LOCAL_DEV_IDENTITY_ENUMERATOR",
+            "CANOPY_LOCAL_DEV_BUNDLE_SCRIPT",
+            "CANOPY_SIGN_IDENTITY",
+        ):
+            merged.pop(name, None)
+        merged["MAKELEVEL"] = "2"
+        merged["MAKEFLAGS"] = "w"
+        merged["MFLAGS"] = "-w"
+        if env:
+            merged.update(env)
+        return subprocess.run(
+            [self.make_bin, "-j", "1", "--no-print-directory", target],
+            cwd=REPO_ROOT,
+            env=merged,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
     def test_production_bundle_default_stays_separate(self) -> None:
         bundle = BUNDLE_SCRIPT.read_text(encoding="utf-8")
         self.assertIn('SIGN_IDENTITY="${CANOPY_SIGN_IDENTITY:--}"', bundle)
         makefile = MAKEFILE.read_text(encoding="utf-8")
         app_lines = [line for line in makefile.splitlines() if line.startswith("app:")]
         self.assertEqual(app_lines, ["app: brain"])
+        self.assertNotIn("$(CANOPY_LOCAL_DEV_IDENTITY)", makefile)
+        self.assertNotIn("$(CANOPY_LOCAL_DEV_IDENTITIES_FILE)", makefile)
+        self.assertNotIn("$(CANOPY_SIGN_IDENTITY)", makefile)
         recipe = makefile.split("local-dev-sign:", 1)[1]
         self.assertNotIn("bundle.sh", recipe)
         self.assertNotIn("codesign", recipe)
-        self.assertNotIn("security", recipe)
         script = SCRIPT.read_text(encoding="utf-8")
-        self.assertNotIn("subprocess", script)
         self.assertNotIn("os.system", script)
-        self.assertNotIn("security", script)
+        self.assertNotIn("shell=True", script)
+        self.assertIn('["security", "find-identity", "-p", "codesigning", "-v"]', script)
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("local_dev_identity", SCRIPT)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.assertEqual(module.default_bundle_script(), BUNDLE_SCRIPT)
+        self.assertEqual(module.DEFAULT_ENUMERATOR, ["security", "find-identity", "-p", "codesigning", "-v"])
 
     def test_make_plan_succeeds_and_missing_values_fail(self) -> None:
-        if self.make_bin is None:
-            self.fail("make is required to check the local-dev-sign target")
-        catalog = self.write_catalog(f"{IDENTITY}\n")
+        quoted = 'Local "QA" `uname`'
+        catalog = self.write_catalog(quoted + "\n")
         dist = REPO_ROOT / "dist"
         dist_existed = dist.exists()
-        env = os.environ.copy()
-        env["PATH"] = self.stub_path
-        env.pop("CANOPY_LOCAL_DEV_IDENTITY", None)
-        env.pop("CANOPY_LOCAL_DEV_IDENTITIES_FILE", None)
-        missing = subprocess.run(
-            [self.make_bin, "-j", "1", "local-dev-sign"],
-            cwd=REPO_ROOT,
-            env=env,
-            text=True,
-            capture_output=True,
-            check=False,
-        )
+        missing = self.run_make("local-dev-sign")
         self.assertEqual(missing.returncode, 2, missing.stderr)
         self.assertIn("CANOPY_LOCAL_DEV_IDENTITY is required", missing.stderr)
         self.assertEqual(missing.stdout, "")
-        planned = subprocess.run(
-            [
-                self.make_bin,
-                "-j",
-                "1",
-                "local-dev-sign",
-                f"CANOPY_LOCAL_DEV_IDENTITY={IDENTITY}",
-                f"CANOPY_LOCAL_DEV_IDENTITIES_FILE={catalog}",
-            ],
-            cwd=REPO_ROOT,
-            env=env,
-            text=True,
-            capture_output=True,
-            check=False,
+        self.assertNotIn("Entering directory", missing.stdout)
+        planned = self.run_make(
+            "local-dev-sign",
+            {
+                "CANOPY_LOCAL_DEV_IDENTITY": quoted,
+                "CANOPY_LOCAL_DEV_IDENTITIES_FILE": str(catalog),
+            },
         )
         self.assertEqual(planned.returncode, 0, planned.stderr)
+        self.assertNotIn("Entering directory", planned.stdout)
+        self.assertNotIn("Leaving directory", planned.stdout)
         payload = json.loads(planned.stdout)
-        self.assertEqual(payload["identity"], IDENTITY)
+        self.assertEqual(payload["identity"], quoted)
+        self.assertNotIn("Darwin", payload["identity"])
         self.assertIs(payload["executed"], False)
         self.assertIs(payload["tcc_persistence_promised"], False)
         self.assertFalse(dist.exists()) if not dist_existed else self.assertTrue(dist.exists())
+        self.assert_tools_unused()
+
+    def test_plan_does_not_enumerate(self) -> None:
+        enumerator = self.write_enumerator([IDENTITY])
+        catalog = self.write_catalog(f"{IDENTITY}\n")
+        result = self.run_plan(
+            ["--plan", "--identity", IDENTITY, "--catalog", str(catalog)],
+            env={"CANOPY_LOCAL_DEV_IDENTITY_ENUMERATOR": str(enumerator)},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.tmp / "enum-args").exists())
+        self.assert_tools_unused()
+
+    def test_build_uses_one_verified_identity_and_the_bundle_path(self) -> None:
+        enumerator = self.write_enumerator([IDENTITY])
+        bundle, log = self.write_bundle_stub()
+        catalog = self.write_catalog(f"{IDENTITY}\n")
+        result = self.run_plan(
+            ["--build"],
+            env={
+                "CANOPY_LOCAL_DEV_IDENTITY": IDENTITY,
+                "CANOPY_LOCAL_DEV_IDENTITIES_FILE": str(catalog),
+                "CANOPY_LOCAL_DEV_IDENTITY_ENUMERATOR": str(enumerator),
+                "CANOPY_LOCAL_DEV_BUNDLE_SCRIPT": str(bundle),
+                "CANOPY_SIGN_IDENTITY": "-",
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("local dev identity verified", result.stderr)
+        self.assertEqual(result.stdout, "built\n")
+        self.assertEqual(log.read_text(encoding="utf-8"), IDENTITY + "\n")
+        self.assertEqual(
+            (self.tmp / "enum-args").read_text(encoding="utf-8").splitlines(),
+            ["find-identity", "-p", "codesigning", "-v"],
+        )
+        self.assert_tools_unused()
+
+    def test_build_fails_closed_without_running_the_bundle(self) -> None:
+        bundle, log = self.write_bundle_stub()
+        missing_enum = self.write_enumerator(["Other Local Dev"])
+        missing = self.run_plan(
+            ["--build"],
+            env={
+                "CANOPY_LOCAL_DEV_IDENTITY": IDENTITY,
+                "CANOPY_LOCAL_DEV_IDENTITY_ENUMERATOR": str(missing_enum),
+                "CANOPY_LOCAL_DEV_BUNDLE_SCRIPT": str(bundle),
+            },
+        )
+        self.assertEqual(missing.returncode, 4, missing.stderr)
+        prefix_enum = self.write_enumerator([IDENTITY, f"{IDENTITY} Team"])
+        prefix = self.run_plan(
+            ["--build"],
+            env={
+                "CANOPY_LOCAL_DEV_IDENTITY": IDENTITY,
+                "CANOPY_LOCAL_DEV_IDENTITY_ENUMERATOR": str(prefix_enum),
+                "CANOPY_LOCAL_DEV_BUNDLE_SCRIPT": str(bundle),
+            },
+        )
+        self.assertEqual(prefix.returncode, 3, prefix.stderr)
+        self.assertNotIn("Team", prefix.stderr)
+        listed = self.write_enumerator([IDENTITY])
+        catalog = self.write_catalog("Other Local Dev\n")
+        disagree = self.run_plan(
+            ["--build"],
+            env={
+                "CANOPY_LOCAL_DEV_IDENTITY": IDENTITY,
+                "CANOPY_LOCAL_DEV_IDENTITIES_FILE": str(catalog),
+                "CANOPY_LOCAL_DEV_IDENTITY_ENUMERATOR": str(listed),
+                "CANOPY_LOCAL_DEV_BUNDLE_SCRIPT": str(bundle),
+            },
+        )
+        self.assertEqual(disagree.returncode, 4, disagree.stderr)
+        failed_enum = self.write_enumerator([IDENTITY], code=9)
+        failed = self.run_plan(
+            ["--build"],
+            env={
+                "CANOPY_LOCAL_DEV_IDENTITY": IDENTITY,
+                "CANOPY_LOCAL_DEV_IDENTITY_ENUMERATOR": str(failed_enum),
+                "CANOPY_LOCAL_DEV_BUNDLE_SCRIPT": str(bundle),
+            },
+        )
+        self.assertEqual(failed.returncode, 6, failed.stderr)
+        rejected = self.run_plan(
+            ["--build", "--identity", "-"],
+            env={
+                "CANOPY_LOCAL_DEV_IDENTITY_ENUMERATOR": str(listed),
+                "CANOPY_LOCAL_DEV_BUNDLE_SCRIPT": str(bundle),
+            },
+        )
+        self.assertEqual(rejected.returncode, 5, rejected.stderr)
+        self.assertFalse(log.exists())
+        self.assert_tools_unused()
+
+    def test_invalid_override_does_not_fall_back(self) -> None:
+        bundle, log = self.write_bundle_stub()
+        missing_program = self.run_plan(
+            ["--build"],
+            env={
+                "CANOPY_LOCAL_DEV_IDENTITY": IDENTITY,
+                "CANOPY_LOCAL_DEV_IDENTITY_ENUMERATOR": str(self.tmp / "missing-enum"),
+                "CANOPY_LOCAL_DEV_BUNDLE_SCRIPT": str(bundle),
+            },
+        )
+        self.assertEqual(missing_program.returncode, 6, missing_program.stderr)
+        enumerator = self.write_enumerator([IDENTITY])
+        linked = self.tmp / "linked-bundle"
+        linked.symlink_to(bundle)
+        indirect = self.run_plan(
+            ["--build"],
+            env={
+                "CANOPY_LOCAL_DEV_IDENTITY": IDENTITY,
+                "CANOPY_LOCAL_DEV_IDENTITY_ENUMERATOR": str(enumerator),
+                "CANOPY_LOCAL_DEV_BUNDLE_SCRIPT": str(linked),
+            },
+        )
+        self.assertEqual(indirect.returncode, 6, indirect.stderr)
+        self.assertFalse(log.exists())
+        self.assert_tools_unused()
+
+    def test_bundle_failure_is_not_retried(self) -> None:
+        enumerator = self.write_enumerator([IDENTITY])
+        bundle, log = self.write_bundle_stub(code=7)
+        result = self.run_plan(
+            ["--build"],
+            env={
+                "CANOPY_LOCAL_DEV_IDENTITY": IDENTITY,
+                "CANOPY_LOCAL_DEV_IDENTITY_ENUMERATOR": str(enumerator),
+                "CANOPY_LOCAL_DEV_BUNDLE_SCRIPT": str(bundle),
+                "CANOPY_SIGN_IDENTITY": "-",
+            },
+        )
+        self.assertEqual(result.returncode, 7, result.stderr)
+        self.assertEqual(log.read_text(encoding="utf-8"), IDENTITY + "\n")
+        self.assert_tools_unused()
+
+    def test_make_local_app_build_uses_stubs_only(self) -> None:
+        enumerator = self.write_enumerator([IDENTITY])
+        bundle, log = self.write_bundle_stub()
+        dist = REPO_ROOT / "dist"
+        dist_existed = dist.exists()
+        result = self.run_make(
+            "local-dev-app",
+            {
+                "CANOPY_LOCAL_DEV_IDENTITY": IDENTITY,
+                "CANOPY_LOCAL_DEV_IDENTITY_ENUMERATOR": str(enumerator),
+                "CANOPY_LOCAL_DEV_BUNDLE_SCRIPT": str(bundle),
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "built\n")
+        self.assertNotIn("Entering directory", result.stdout)
+        self.assertEqual(log.read_text(encoding="utf-8"), IDENTITY + "\n")
+        self.assertFalse(dist.exists()) if not dist_existed else self.assertTrue(dist.exists())
+        blocked = self.run_make(
+            "local-dev-app",
+            {
+                "CANOPY_LOCAL_DEV_IDENTITY_ENUMERATOR": str(enumerator),
+                "CANOPY_LOCAL_DEV_BUNDLE_SCRIPT": str(bundle),
+            },
+        )
+        self.assertEqual(blocked.returncode, 2, blocked.stderr)
+        self.assertEqual(log.read_text(encoding="utf-8"), IDENTITY + "\n")
         self.assert_tools_unused()
 
 

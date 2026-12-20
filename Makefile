@@ -1,4 +1,4 @@
-.PHONY: app brain test test-brain test-swift test-clients demo serve mcp doctor bench local-dev-sign
+.PHONY: app brain test test-brain test-swift test-clients demo serve mcp doctor bench local-dev-sign local-dev-app
 
 brain:
 	python3 -m venv .venv
@@ -18,12 +18,13 @@ test: test-brain test-swift test-clients
 app: brain
 	./scripts/bundle.sh
 
-# Opt-in plan for one existing local identity. Not a dependency of app or test.
-# Does not sign, read or write a keychain, create a certificate, or change trust.
+# Opt-in checks. Values come from the environment, not from recipe text.
+# Neither target is a dependency of app or test.
 local-dev-sign:
-	@if [ -z "$(CANOPY_LOCAL_DEV_IDENTITY)" ]; then echo "CANOPY_LOCAL_DEV_IDENTITY is required" >&2; exit 2; fi
-	@if [ -z "$(CANOPY_LOCAL_DEV_IDENTITIES_FILE)" ]; then echo "CANOPY_LOCAL_DEV_IDENTITIES_FILE is required" >&2; exit 2; fi
-	@python3 "$(CURDIR)/scripts/local-dev-identity.py" --plan --identity "$(CANOPY_LOCAL_DEV_IDENTITY)" --catalog "$(CANOPY_LOCAL_DEV_IDENTITIES_FILE)"
+	@python3 "$(CURDIR)/scripts/local-dev-identity.py" --plan
+
+local-dev-app:
+	@python3 "$(CURDIR)/scripts/local-dev-identity.py" --build
 
 demo:
 	PYTHONPATH=brain/src python3 -m canopy_brain.cli demo
