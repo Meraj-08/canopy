@@ -66,6 +66,26 @@ struct DeepRuntimeTests {
         #expect(detector.observeKeyDown(keyCode: 53, nowMs: 3300)?.kind == .doubleEscape)
     }
 
+    @Test("Assistive allows gradual pointer travel to a review and rebases when it closes")
+    func assistiveReviewPointerTravel() {
+        let detector = HumanTakeoverDetector(config: .init(pointerTolerance: .assistive)) { _ in }
+        detector.arm(initialCursor: .zero)
+        detector.setReviewWindow(42)
+        for x in [8, 16, 24, 32] {
+            #expect(detector.observeMouseMove(to: CGPoint(x: x, y: 0), nowMs: 1000) == nil)
+        }
+        detector.setReviewWindow(nil)
+        for x in [40, 48] {
+            #expect(detector.observeMouseMove(to: CGPoint(x: x, y: 0), nowMs: 1100) == nil)
+        }
+        detector.setReviewWindow(nil) // Repeated cleanup must not reset the anchor.
+        #expect(detector.observeMouseMove(to: CGPoint(x: 56, y: 0), nowMs: 1200)?.kind == .mouseDisplacement)
+
+        detector.arm(initialCursor: .zero)
+        detector.setReviewWindow(43)
+        #expect(detector.observeMouseMove(to: CGPoint(x: 24, y: 0), nowMs: 2000)?.kind == .mouseDisplacement)
+    }
+
     @Test("HumanTakeoverDetector ignores Canopy synthetic events and triggers on physical drag")
     func testHumanTakeoverMouseAndSyntheticGrace() {
         final class Counter: @unchecked Sendable {

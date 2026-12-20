@@ -83,6 +83,7 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
         var armed: Bool = false
         var lastCursorPoint: CGPoint?
         var pointerAnchor: CGPoint?
+        var reviewWindow: Int64?
         var lastSyntheticAtMs: UInt64 = 0
         var lastEscapeAtMs: UInt64 = 0
         var totalTakeovers: Int = 0
@@ -93,10 +94,13 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
     private let onTakeover: @Sendable (TakeoverEvent) -> Void
 
     private let monitor = OSAllocatedUnfairLock<Monitor?>(initialState: nil)
-    private let reviewWindow = OSAllocatedUnfairLock<Int64?>(initialState: nil)
-
     public func setReviewWindow(_ number: Int?) {
-        reviewWindow.withLock { $0 = number.map(Int64.init) }
+        lock.withLock { state in
+            if state.reviewWindow != nil, number == nil {
+                state.pointerAnchor = state.lastCursorPoint
+            }
+            state.reviewWindow = number.map(Int64.init)
+        }
     }
 
     public var isMonitoring: Bool {
@@ -202,7 +206,7 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
             let dx = Double(point.x - prev.x)
             let dy = Double(point.y - prev.y)
             var dist = hypot(dx, dy)
-            if assistive {
+            if assistive, state.reviewWindow == nil {
                 // Small samples never advance the anchor. A series of them can
                 // cross the bound, while a sudden move still uses the usual cutoff.
                 let anchor = state.pointerAnchor ?? prev
@@ -362,7 +366,7 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
             // A click in our nonactivating review panel is an approval UI
             // interaction. Do not disarm the tap while review is pending.
             let window = event.getIntegerValueField(.mouseEventWindowUnderMousePointer)
-            if type == .leftMouseDown, window > 0, reviewWindow.withLock({ $0 == window }) { return }
+            if type == .leftMouseDown, window > 0, lock.withLock({ $0.reviewWindow == window }) { return }
             observeMouseClick(at: event.location, userDataTag: tag)
         case .keyDown:
             observeKeyDown(keyCode: UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode)),
