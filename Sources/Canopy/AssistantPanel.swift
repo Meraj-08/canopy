@@ -61,6 +61,7 @@ final class AssistantPanelController: NSObject, ObservableObject {
         panel?.contentView = nil
         host = nil
         panel = nil
+        state.editor.panelDidHide()
         display = nil
         if let globalMouseMonitor { NSEvent.removeMonitor(globalMouseMonitor) }
         if let localMouseMonitor { NSEvent.removeMonitor(localMouseMonitor) }
@@ -136,7 +137,7 @@ final class AssistantPanelController: NSObject, ObservableObject {
                          liveSession: liveSession, openWorkspace: { [weak self] in
             self?.setExpanded(false)
             self?.openWorkspace()
-        }, openSettings: openSettings)
+        }, openSettings: openSettings, hideAssistant: { [weak self] in self?.hide() })
     }
 
     @objc private func displaysChanged(_ notification: Notification) {
@@ -185,6 +186,7 @@ final class AssistantPanelController: NSObject, ObservableObject {
 @MainActor
 private final class AssistantPanelState: ObservableObject {
     @Published var expanded = false
+    let editor = HUDEditor()
 }
 
 private struct AssistantHUDHost: View {
@@ -193,11 +195,12 @@ private struct AssistantHUDHost: View {
     var liveSession: LiveSessionController
     var openWorkspace: () -> Void
     var openSettings: () -> Void
+    var hideAssistant: () -> Void
 
     var body: some View {
         CanopyHUD(liveSession: liveSession, expanded: Binding(
             get: { state.expanded }, set: setExpanded
-        ), openWorkspace: openWorkspace, openSettings: openSettings)
+        ), openWorkspace: openWorkspace, openSettings: openSettings, editor: state.editor, hideAssistant: hideAssistant)
     }
 }
 

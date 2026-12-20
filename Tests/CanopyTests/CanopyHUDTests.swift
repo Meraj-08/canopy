@@ -5,6 +5,23 @@ import Testing
 
 @MainActor
 struct CanopyHUDTests {
+    @Test func hideIsReachableFromCompactPanelAndPreservesDraftOnlyInMemory() {
+        let editor = HUDEditor()
+        #expect(!editor.showsHideButton(expanded: false))
+        editor.hoveringPanel = true
+        #expect(editor.showsHideButton(expanded: false))
+        #expect(!editor.showsHideButton(expanded: true))
+        editor.hovering = true
+        #expect(editor.showsHideButton(expanded: true))
+        editor.draft = "Unsent draft"
+        editor.transcript = "Awaiting review"
+        editor.voiceOpen = true
+        editor.panelDidHide()
+        #expect(!editor.showsHideButton(expanded: false))
+        #expect(!editor.voiceOpen && editor.draft == "Unsent draft")
+        #expect(editor.transcript == "Awaiting review")
+    }
+
     @Test func settingsNeedsAnExplicitRequestAndCannotRestore() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
@@ -26,12 +43,28 @@ struct CanopyHUDTests {
         #expect(settings.contentView?.frame.size == NSSize(width: 500, height: 520))
     }
 
+    @Test func cloudIsTranslucentBehindOpaqueExpressions() throws {
+        for activity in HUDActivity.allCases {
+            let renderer = ImageRenderer(content: CanopyHUDCloud(activity: activity).frame(width: 72, height: 57))
+            renderer.scale = 2
+            let bitmap = NSBitmapImageRep(cgImage: try #require(renderer.cgImage))
+            let crown = try #require(bitmap.colorAt(x: 72, y: 33))
+            #expect(abs(crown.alphaComponent - 0.9) < 0.01)
+            let hasOpaqueEye = (50...70).contains { x in
+                (52...68).contains { y in
+                    (bitmap.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.99
+                }
+            }
+            #expect(hasOpaqueEye, "Missing opaque eye in \(activity)")
+        }
+    }
+
     @Test func fitsCompactExpandedAndLongStatusOffscreen() throws {
         let defaults = try #require(UserDefaults(suiteName: UUID().uuidString))
         let session = LiveSessionController(defaults: defaults, foreground: { nil })
         let idle = try render(session, expanded: false, name: "compact")
-        #expect(idle.width == 120)
-        #expect(idle.height == 94)
+        #expect(idle.width == 144)
+        #expect(idle.height == 114)
 
         let composer = try render(session, expanded: true, name: "expanded")
         #expect(composer.width == 892)
@@ -41,9 +74,12 @@ struct CanopyHUDTests {
         #expect(light.width == composer.width)
 
         session.isRunning = true
+        let working = try render(session, expanded: false, name: "working")
+        // A 29pt Stop bar starts 50pt down, under the cloud. Details stay below it.
+        #expect(working.height == 158)
         session.statusLine = "Inspecting the current document."
         let running = try render(session, expanded: false, name: "running")
-        #expect(running.height > idle.height)
+        #expect(running.height > working.height)
         #expect(running.width < composer.width)
 
         session.isRunning = false
@@ -59,7 +95,7 @@ struct CanopyHUDTests {
     private func render(_ session: LiveSessionController, expanded: Bool, name: String,
                         scheme: ColorScheme = .dark) throws -> CGImage {
         let content = CanopyHUD(liveSession: session, expanded: .constant(expanded),
-                                openWorkspace: {}, openSettings: {})
+                                openWorkspace: {}, openSettings: {}, editor: HUDEditor(), hideAssistant: {})
         let renderer = ImageRenderer(content: content
             .environment(\.colorScheme, scheme)
             .transaction { $0.disablesAnimations = true })

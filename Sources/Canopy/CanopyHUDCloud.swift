@@ -2,6 +2,7 @@ import CanopyOverlay
 import SwiftUI
 
 struct CanopyHUDCloud: View {
+    private static let scale: CGFloat = 1.2
     let activity: HUDActivity
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -9,6 +10,8 @@ struct CanopyHUDCloud: View {
         ZStack {
             CloudBody()
                 .shadow(color: .black.opacity(0.24), radius: 1.7, y: 1.1)
+                .compositingGroup()
+                .opacity(0.9)
             if activity.expression == .neutral {
                 // The icon's gaze sits just right of center and below the shoulders.
                 HStack(spacing: 5.4) { eye; eye }
@@ -26,6 +29,8 @@ struct CanopyHUDCloud: View {
             }
         }
         .frame(width: 56, height: 42)
+        .scaleEffect(Self.scale)
+        .frame(width: 56 * Self.scale, height: 42 * Self.scale)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: activity.expression)
         .accessibilityHidden(true)
     }

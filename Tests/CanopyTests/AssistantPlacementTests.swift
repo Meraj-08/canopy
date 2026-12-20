@@ -6,7 +6,7 @@ struct AssistantPlacementTests {
     @Test func expandingAndContractingPreserveTopCenter() {
         let display = CGRect(x: 0, y: 0, width: 1440, height: 900)
         let visible = CGRect(x: 0, y: 50, width: 1440, height: 826)
-        for size in [CGSize(width: 60, height: 47), CGSize(width: 440, height: 260)] {
+        for size in [CGSize(width: 72, height: 57), CGSize(width: 92, height: 79), CGSize(width: 446, height: 166)] {
             let frame = AssistantPlacement.frame(size: size, display: display, visible: visible, safeTopInset: 0)
             #expect(frame.size == size)
             #expect(frame.midX == 720)

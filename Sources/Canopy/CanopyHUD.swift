@@ -3,37 +3,54 @@ import CanopySpeech
 import SwiftUI
 
 @MainActor
-private final class HUDEditor: ObservableObject {
+final class HUDEditor: ObservableObject {
     @Published var draft = ""
     @Published var transcript: String?
     @Published var reviewingVoice = false
     @Published var voiceOpen = false
     @Published var optionsOpen = false
     @Published var hovering = false
+    @Published var hoveringPanel = false
     @Published var arrived = false
     @Published var composerVisible = false
+
+    func showsHideButton(expanded: Bool) -> Bool {
+        hovering || (!expanded && hoveringPanel)
+    }
+
+    // Keep unsent text and transcript review in memory across a panel remount.
+    func panelDidHide() {
+        hovering = false
+        hoveringPanel = false
+        arrived = false
+        composerVisible = false
+        voiceOpen = false
+        optionsOpen = false
+    }
 }
 
-/// The AppKit panel owns placement and key-window behavior. This view owns the
-/// draft and microphone session so both survive changes to the panel's size.
+/// The panel owns the draft. Recording belongs to this mounted HUD only.
 struct CanopyHUD: View {
     @ObservedObject var liveSession: LiveSessionController
     @Binding var expanded: Bool
     let openWorkspace: () -> Void
     let openSettings: () -> Void
+    let hideAssistant: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("canopy.driveConsent") private var driveConsent = false
     @FocusState private var fieldFocused: Bool
     @StateObject private var voice = VoiceSession()
-    @StateObject private var editor = HUDEditor()
+    @ObservedObject var editor: HUDEditor
 
     init(liveSession: LiveSessionController, expanded: Binding<Bool>, openWorkspace: @escaping () -> Void,
-         openSettings: @escaping () -> Void) {
+         openSettings: @escaping () -> Void, editor: HUDEditor, hideAssistant: @escaping () -> Void) {
         self.liveSession = liveSession
         _expanded = expanded
         self.openWorkspace = openWorkspace
         self.openSettings = openSettings
+        self.editor = editor
+        self.hideAssistant = hideAssistant
     }
 
     private var capturingVoice: Bool {
@@ -44,6 +61,7 @@ struct CanopyHUD: View {
     }
 
     private var canStop: Bool { capturingVoice || liveSession.isRunning || liveSession.liveEnabled }
+    private var compactActivity: Bool { !expanded && canStop && activity != nil }
     private var voiceAvailable: Bool { !liveSession.isRunning && !liveSession.liveEnabled }
     private var needsDriveConsent: Bool { liveSession.activeMode == .drive && !driveConsent }
     private var preview: Bool { liveSession.activeMode == .dryRun || liveSession.activeMode == .guide }
@@ -60,6 +78,9 @@ struct CanopyHUD: View {
     }
 
     private var sessionStatus: String? {
+        if liveSession.companion.state == .stopped && phase == .reviewing {
+            return liveSession.statusLine
+        }
         guard !phase.hidesSessionDetails else { return nil }
         if voiceAvailable && (voice.activity == .blocked || voice.activity == .cancelled) { return nil }
         let status = liveSession.statusLine.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -99,6 +120,7 @@ struct CanopyHUD: View {
     var body: some View {
         VStack(spacing: expanded ? 5 : 2) {
             cloudButton
+                .zIndex(compactActivity ? 1 : 0)
                 .offset(y: reduceMotion || editor.arrived ? 0 : 3)
                 .opacity(reduceMotion || editor.arrived ? 1 : 0.15)
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.19), value: editor.arrived)
@@ -114,24 +136,28 @@ struct CanopyHUD: View {
                     .onDisappear { editor.composerVisible = false }
             } else {
                 if let activity, canStop {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 1) {
                         Text(activity.title).font(.callout.weight(.medium))
                         Button(role: .destructive, action: stop) {
-                            Image(systemName: "stop.fill")
-                                .font(.system(size: 10))
+                            RoundedRectangle(cornerRadius: 1.2)
+                                .fill(.black)
+                                .frame(width: 6, height: 6)
+                                .frame(width: 16, height: 16)
+                                .background(.white, in: Circle())
                                 .frame(width: 27, height: 27)
-                                .background(.primary.opacity(0.13), in: Circle())
                                 .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Stop")
                         .help("Stop the current activity")
                     }
-                    .padding(.leading, 11)
-                    .padding(.trailing, 2)
-                    .padding(.vertical, 2)
+                    .padding(.leading, 10)
+                    .padding(.trailing, 1)
+                    .padding(.vertical, 1)
                     .background(.regularMaterial, in: Capsule())
                     .overlay { Capsule().strokeBorder(.primary.opacity(0.12)).allowsHitTesting(false) }
+                    // Pip's 60×45 canvas extends a little beyond the neutral 56×42 body.
+                    .padding(.top, phase.expression == .neutral ? -11 : -9)
                 } else if let activity {
                     pill {
                         Label(activity.title, systemImage: activity.icon)
@@ -146,6 +172,7 @@ struct CanopyHUD: View {
             }
         }
         .fixedSize()
+        .onHover { editor.hoveringPanel = $0 }
         .onAppear {
             editor.arrived = true
             focusComposer()
@@ -161,15 +188,41 @@ struct CanopyHUD: View {
         Button { expanded.toggle() } label: {
             CanopyHUDCloud(activity: phase)
                 .scaleEffect(editor.hovering && !reduceMotion ? 1.035 : 1)
-                .contentShape(CloudOutline())
-                .frame(width: 60, height: 47)
+                // Keep the overlapping lip decorative so Stop receives the entire press.
+                .contentShape(CloudOutline().intersection(Rectangle().offset(x: 0, y: compactActivity ? -8 : 0)))
+                .frame(width: 72, height: 57)
         }
         .buttonStyle(.plain)
-        .onHover { editor.hovering = $0 }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: editor.hovering)
         .accessibilityLabel(expanded ? "Collapse Canopy" : "Open Canopy")
         .accessibilityValue(phase == .microphone ? "Listening, sound detected" : activity?.title ?? "Ready")
         .help(expanded ? "Collapse Canopy" : "Open Canopy")
+        .accessibilityAction(named: "Hide Assistant", hide)
+        .overlay(alignment: .topLeading) {
+            if editor.showsHideButton(expanded: expanded) {
+                Button(action: hide) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.8))
+                        .frame(width: 20, height: 20)
+                        .background(Color(white: 0.18).opacity(0.84), in: Circle())
+                        .overlay { Circle().strokeBorder(.white.opacity(0.23), lineWidth: 0.7) }
+                        .frame(width: 22, height: 22)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Hide Assistant")
+                .accessibilityHint("Stops current activity. Reopen Canopy with the shortcut or Dock icon.")
+                .help("Hide Assistant and stop current activity")
+                .padding(.leading, 5)
+            }
+        }
+        .onHover { editor.hovering = $0 }
+    }
+
+    private func hide() {
+        voice.reset()
+        hideAssistant()
     }
 
     private var composer: some View {
