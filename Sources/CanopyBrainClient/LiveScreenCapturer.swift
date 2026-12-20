@@ -1,6 +1,6 @@
 import CoreGraphics
 import Foundation
-import ScreenCaptureKit
+@preconcurrency import ScreenCaptureKit
 
 public struct CapturedObservationFrame: Sendable, Equatable {
     public let seq: UInt32
@@ -254,6 +254,14 @@ public actor LiveScreenCapturer {
     private static func capture(scope: WindowCaptureScope, pipeline: ScreenFramePipeline,
                                 maxDimension: Int) async throws -> (CGImage, UInt32)? {
         let privacy = await pipeline.privacyFilter
+        guard let selected = try await resolve(scope: scope, privacy: privacy) else { return nil }
+        let filter = SCContentFilter(desktopIndependentWindow: selected)
+        let config = configuration(scope: scope, maxDimension: maxDimension)
+        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        return (image, selected.windowID)
+    }
+
+    static func resolve(scope: WindowCaptureScope, privacy: CapturePrivacyFilter) async throws -> SCWindow? {
         let displays = await MainActor.run { WindowDisplay.currentDisplayGeometries() }
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
         let effectiveDisplays: [DisplayGeometry] = displays.isEmpty ? content.displays.map { disp in
@@ -279,17 +287,21 @@ public actor LiveScreenCapturer {
         }
         guard !Task.isCancelled, let index = scope.match(candidates, filter: privacy) else { return nil }
         let selected = content.windows[index]
-        guard WindowCaptureScope.allowsText(selected.title ?? "") else { return nil }
-        let filter = SCContentFilter(desktopIndependentWindow: selected)
+        guard selected.isOnScreen, selected.windowID != 0, WindowCaptureScope.allowsText(selected.title ?? "") else { return nil }
+        return selected
+    }
+
+    static func configuration(scope: WindowCaptureScope, maxDimension: Int) -> SCStreamConfiguration {
         let config = SCStreamConfiguration()
-        let size = selected.frame.size
-        let scale = min(1, CGFloat(maxDimension) / max(size.width, size.height))
+        let size = scope.bounds.size
+        let scale = min(scope.display?.scale ?? 1, CGFloat(maxDimension) / max(size.width, size.height))
         config.width = max(1, Int(size.width * scale))
         config.height = max(1, Int(size.height * scale))
         config.showsCursor = false
+        config.capturesAudio = false
         config.ignoreShadowsSingleWindow = true
-        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-        return (image, selected.windowID)
+        if #available(macOS 14.2, *) { config.includeChildWindows = false }
+        return config
     }
 
     @discardableResult

@@ -12,6 +12,7 @@ public final class LiveExecutionAuthority: Sendable {
         var active: Bool { admitted && !revoked && interruptions == 0 }
         var monitorHealthy: (@Sendable () -> Bool)?
         var unresolved = false
+        var lastWrite: Double?
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
@@ -68,6 +69,9 @@ public final class LiveExecutionAuthority: Sendable {
         }
     }
 
+    /// Earliest permissible presentation time for post-write visual evidence.
+    package var lastWriteTimestamp: Double? { state.withLock { $0.lastWrite } }
+
     public var hasUnresolvedWrite: Bool { state.withLock { $0.unresolved } }
 
     private func checkMonitor() {
@@ -98,6 +102,7 @@ public final class LiveExecutionAuthority: Sendable {
         return state.withLock {
             guard $0.active else { return false }
             $0.unresolved = true
+            $0.lastWrite = Date().timeIntervalSince1970
             return true
         }
     }

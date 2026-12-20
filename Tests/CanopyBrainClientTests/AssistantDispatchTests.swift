@@ -67,7 +67,7 @@ struct AssistantDispatchTests {
     }
 
     private enum Scenario: String, CaseIterable {
-        case preview, completed, unverified, approved, declined
+        case preview, completed, visual, unverified, approved, declined
     }
 
     private func exercise(_ scenario: Scenario, client: BrainConnection,
@@ -77,7 +77,8 @@ struct AssistantDispatchTests {
             return
         }
         let target = "dev.canopy.test.ScrollFixture"
-        let binding = CaptureGrantBinding(captureGeneration: 1, windowID: 7, displayID: 2, displayScale: 2)
+        let binding = CaptureGrantBinding(captureGeneration: 1, windowID: 7, displayID: 2, displayScale: 2,
+                                          mediaRequirement: scenario == .visual ? .imageRequired : .axSufficient)
         var writes = 0
         let control = NSScroller(frame: NSRect(x: 0, y: 0, width: 16, height: 400))
         control.doubleValue = 0
@@ -90,7 +91,33 @@ struct AssistantDispatchTests {
         try await client.connect(mode: gate.mode, reportTaskStarts: true, localOnly: true)
         let session = try #require(await client.sessionID)
         let events = await client.eventStream()
-        try await client.sendAXElements([snapshot()], activeApp: target, binding: binding)
+        if scenario == .visual {
+            let scope = WindowCaptureScope(pid: 42, bundle: target, windowID: 7, bounds: control.frame,
+                                            display: .init(id: 2, widthPt: 900, heightPt: 640, scale: 2))
+            let cache = WindowFrameCache(scope: scope, generation: 1)
+            let now = Date().timeIntervalSince1970
+            for seq in 41...42 {
+                let context = try #require(CGContext(data: nil, width: 16, height: 16, bitsPerComponent: 8,
+                                                     bytesPerRow: 16, space: CGColorSpaceCreateDeviceGray(),
+                                                     bitmapInfo: CGImageAlphaInfo.none.rawValue))
+                context.setFillColor(gray: seq == 41 ? 0 : 1, alpha: 1)
+                context.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
+                let image = try #require(context.makeImage())
+                let sample = ScreenFramePipeline.lumaSample16x16(image)
+                let timestamp = now - Double(42 - seq)
+                try #require(cache.admit(timestamp: timestamp, sample: sample, now: now))
+                let jpeg = try #require(ScreenFramePipeline.encodeJPEG(image, maxDimension: 16, quality: 0.72))
+                cache.publish(.init(seq: UInt32(seq), jpeg: jpeg, captureGeneration: 1,
+                                    scope: scope, sample: sample, timestamp: timestamp))
+            }
+            let frame = try #require(cache.latest(now: now))
+            let ax = DesktopObservation(bundleID: target, elements: [snapshot()])
+            try await client.sendAXElements(ax.elements, activeApp: target, binding: binding,
+                                            screenAuthorized: true, observation: ax)
+            try await client.sendScreenFrame(jpeg: frame.jpeg, seq: frame.seq, timestamp: frame.timestamp)
+        } else {
+            try await client.sendAXElements([snapshot()], activeApp: target, binding: binding)
+        }
         try await client.sendTextRequest("scroll down")
         for await event in events {
             switch event.lifecycleEvent {
@@ -99,6 +126,7 @@ struct AssistantDispatchTests {
                 started = true
             case .execute(let action):
                 try #require(started && gate.mode == .background && control.doubleValue == 0)
+                if scenario == .visual { try #require(action.permit?.frameSeq == 42) }
                 try #require(action.kind == "scroll" && action.args.dx == 0)
                 let dy = try #require(action.args.dy)
                 try #require(dy < 0)
@@ -118,13 +146,13 @@ struct AssistantDispatchTests {
                 try #require(result.verified && control.doubleValue > 0)
                 gate.verified()
                 // An acknowledgment alone must not count as verified progress.
-                if scenario == .completed {
+                if scenario == .completed || scenario == .visual {
                     try await client.sendAXElements([snapshot()], activeApp: target, after: action.id)
                 }
                 try await client.sendActionResult(id: action.id, result: result)
             case .taskUpdated(let status, _):
                 #expect(started)
-                #expect(status == scenario.rawValue)
+                #expect(status == (scenario == .visual ? "completed" : scenario.rawValue))
                 #expect((control.doubleValue > 0) == (gate.mode == .background))
                 #expect(writes == (scenario == .preview ? 0 : 1))
                 return

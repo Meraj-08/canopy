@@ -118,10 +118,46 @@ public struct FrameChangeProbe: Sendable {
         guard sample.count == 256, baseline.count == sample.count else { return false }
         defer { previous = sample }
         guard let previous else { return false }
+        return differs(sample: sample, matching: previous)
+    }
+
+    func differs(sample: [UInt8], matching previous: [UInt8]) -> Bool {
+        guard sample.count == 256, baseline.count == sample.count, previous.count == sample.count else { return false }
         let changed = sample.indices.filter { index in
             abs(Int(sample[index]) - Int(baseline[index])) >= 28
                 && abs(Int(sample[index]) - Int(previous[index])) <= 6
         }
         return changed.count >= 8
+    }
+}
+
+/// A local observer never advances the planner binding. Only persistent
+/// changes newer than the exact image sent to the planner invalidate it.
+package struct WindowPlanProbe {
+    private let timestamp: Double
+    package let generation: UInt64
+    package let sequence: UInt32
+    private let scope: WindowCaptureScope
+    private var probe: FrameChangeProbe
+
+    package init(_ frame: CapturedObservationFrame) {
+        timestamp = frame.timestamp
+        sequence = frame.seq
+        generation = frame.captureGeneration
+        scope = frame.scope
+        probe = FrameChangeProbe(baseline: frame.sample)
+    }
+
+    /// Dispatch cannot wait for JPEG compression or the second watchdog poll.
+    func differs(sample: [UInt8], at time: Double) -> Bool {
+        time > timestamp && probe.differs(sample: sample, matching: sample)
+    }
+
+    package mutating func inspect(_ frame: CapturedObservationFrame?) -> Bool {
+        guard let frame else { return false }
+        if frame.captureGeneration > generation { return true }
+        guard frame.captureGeneration == generation, frame.timestamp > timestamp,
+              frame.scope == scope else { return false }
+        return probe.inspect(sample: frame.sample)
     }
 }
