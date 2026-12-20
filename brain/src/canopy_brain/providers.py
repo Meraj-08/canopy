@@ -945,8 +945,13 @@ class ModelRouter:
         frame_jpeg: bytes | None = None,
         role: str = "planner",
         timeout_s: float = 45.0,
+        on_submit: Callable[[str], None] | None = None,
     ) -> AsyncGenerator[tuple[str, str, float], None]:
-        """Yield (provider, complete line, elapsed ms). Use aclosing when stopping early."""
+        """Yield (provider, complete line, elapsed ms). Use aclosing when stopping early.
+
+        on_submit audits each non-subscription attempt just before sending.
+        Subscription attempts use the existing subscription_audit hook.
+        """
         self.last_timing = None
         if not math.isfinite(timeout_s) or timeout_s <= 0:
             raise ValueError("Planner timeout must be finite and positive")
@@ -1032,6 +1037,11 @@ class ModelRouter:
                     raise EgressViolation("The authorized observation changed during provider discovery.")
                 if is_subscription and self.subscription_audit:
                     self.subscription_audit(name, prompt, frame_jpeg is not None)
+                if not is_subscription and on_submit is not None:
+                    try:
+                        on_submit(name)
+                    except Exception:
+                        raise EgressViolation("Planner submission audit failed") from None
                 submitted = True
                 if managed_billing:
                     self.budget.provider_managed_attempts += 1

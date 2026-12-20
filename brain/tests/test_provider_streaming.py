@@ -66,6 +66,58 @@ class PlannerStreaming(unittest.IsolatedAsyncioTestCase):
             transport=httpx.MockTransport(handle), **kwargs,
         )
 
+    async def test_audit_before_first_byte_on_failure_and_cancellation(self):
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                audit = []
+                body = Body(asyncio.Event() if cancel else httpx.ReadError("interrupted"))
+                router = self.router(body)
+                stream = router.stream_plan_lines(
+                    prompt="private", on_submit=lambda name: audit.append((name, len(self.requests))),
+                )
+                before = len(self.requests)
+                task = asyncio.create_task(anext(stream))
+                await asyncio.sleep(0)
+                if cancel:
+                    task.cancel()
+                with self.assertRaises(asyncio.CancelledError if cancel else RuntimeError):
+                    await task
+                self.assertEqual(audit, [("openai:test", before)])
+                self.assertEqual(len(self.requests), before + 1)
+                self.assertEqual(body.closed, 1)
+
+    async def test_audit_once_per_attempt_across_pre_output_fallback(self):
+        audit = []
+
+        def handle(request):
+            self.requests.append(request)
+            if len(self.requests) == 1:
+                return httpx.Response(503)
+            return httpx.Response(200, stream=Body(delta("focus #1\nclick #2\n"), DONE))
+
+        router = ModelRouter(
+            [parse_provider_spec("ollama:a"), parse_provider_spec("vllm:b")],
+            transport=httpx.MockTransport(handle), local_only=True,
+        )
+        lines = [line async for _, line, _ in router.stream_plan_lines(prompt="test", on_submit=audit.append)]
+        self.assertEqual(lines, ["focus #1", "click #2"])
+        self.assertEqual(audit, ["ollama:a", "vllm:b"])
+
+    async def test_failed_audit_blocks_egress_and_fallback(self):
+        audit = []
+
+        def broken(name):
+            audit.append(name)
+            raise RuntimeError("private details")
+
+        router = self.router(Body())
+        with self.assertRaisesRegex(EgressViolation, "audit failed"):
+            await anext(router.stream_plan_lines(prompt="private", on_submit=broken))
+        self.assertEqual(audit, ["openai:test"])
+        self.assertFalse(self.requests)
+        self.assertEqual(router.budget.calls, 0)
+        self.assertEqual(router.budget.reserved_tokens, 0)
+
     async def test_first_line_while_provider_blocked_then_immediate_close(self):
         for vendor in ("openai", "openrouter", "ollama", "lmstudio", "vllm", "anthropic", "gemini"):
             with self.subTest(vendor=vendor):
@@ -200,8 +252,10 @@ class PlannerStreaming(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.requests), 1)
         self.assertEqual(budget.input_tokens + budget.output_tokens, 513)
         router = self.router(Body(), subscription_snapshot=iter([1, 2]).__next__)
+        audit = []
         with self.assertRaises(EgressViolation):
-            await anext(router.stream_plan_lines(prompt="private"))
+            await anext(router.stream_plan_lines(prompt="private", on_submit=audit.append))
+        self.assertFalse(audit)
         self.assertEqual(len(self.requests), 1)
         self.assertEqual(router.budget.calls, 0)
         self.assertEqual(router.budget.reserved_tokens, 0)
@@ -299,7 +353,9 @@ class PlannerStreaming(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(UnexpectedToolCallError):
                 await anext(router.stream_plan_lines(prompt="test"))
             output = 'answer "text"\ndone "ok"'
-            async with aclosing(router.stream_plan_lines(prompt="test")) as stream:
+            audit = []
+            async with aclosing(router.stream_plan_lines(prompt="test", on_submit=audit.append)) as stream:
                 self.assertEqual((await anext(stream))[:2], ("codex-acp:test", 'answer "text"'))
+            self.assertFalse(audit)
             self.assertEqual(router.budget.output_tokens, (len(output) + 3) // 4)
             self.assertEqual(router.budget.calls, 2)
