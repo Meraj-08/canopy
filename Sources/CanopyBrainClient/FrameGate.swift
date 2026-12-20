@@ -125,3 +125,35 @@ public struct FrameChangeProbe: Sendable {
         return changed.count >= 8
     }
 }
+
+/// A local observer never advances the planner binding. Only persistent
+/// changes newer than the exact image sent to the planner invalidate it.
+package struct WindowPlanProbe {
+    private let timestamp: Double
+    package let generation: UInt64
+    package let sequence: UInt32
+    private let scope: WindowCaptureScope
+    private var probe: FrameChangeProbe
+
+    package init(_ frame: CapturedObservationFrame) {
+        timestamp = frame.timestamp
+        sequence = frame.seq
+        generation = frame.captureGeneration
+        scope = frame.scope
+        probe = FrameChangeProbe(baseline: frame.sample)
+    }
+
+    /// A write must not race the second watchdog poll. Reuse the patch
+    /// threshold on a copy without advancing the persistence check.
+    package func differs(_ frame: CapturedObservationFrame?) -> Bool {
+        var comparison = self
+        _ = comparison.inspect(frame)
+        return comparison.inspect(frame)
+    }
+
+    package mutating func inspect(_ frame: CapturedObservationFrame?) -> Bool {
+        guard let frame, frame.timestamp > timestamp, frame.captureGeneration == generation,
+              frame.scope == scope else { return false }
+        return probe.inspect(sample: frame.sample)
+    }
+}

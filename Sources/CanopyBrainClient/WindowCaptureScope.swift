@@ -1,3 +1,4 @@
+import AppKit
 import ApplicationServices
 import Foundation
 
@@ -61,7 +62,6 @@ public struct WindowCaptureScope: Sendable, Equatable {
         let indices = candidates.indices.filter { index in
             let item = candidates[index]
             guard item.layer == 0, item.pid == pid, item.bundle == bundle,
-                  !item.hasSecureContent, Self.allowsText(item.title),
                   WindowPlacement.matches(item.bounds, bounds) else {
                 return false
             }
@@ -74,7 +74,9 @@ public struct WindowCaptureScope: Sendable, Equatable {
             }
             return true
         }
-        return indices.count == 1 ? indices.first : nil
+        guard indices.count == 1, let index = indices.first, !candidates[index].hasSecureContent,
+              Self.allowsText(candidates[index].title) else { return nil }
+        return index
     }
 
     public func invalidationReason(comparedTo other: WindowCaptureScope) -> CaptureInvalidationReason? {
@@ -146,6 +148,9 @@ public struct WindowCaptureScope: Sendable, Equatable {
         displays: [DisplayGeometry]? = nil
     ) -> Self? {
         guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier,
+              let owner = NSRunningApplication(processIdentifier: pid),
+              !owner.isTerminated, !owner.isHidden, owner.bundleIdentifier == bundle,
+              observedWindow.bool(kAXMinimizedAttribute) == false,
               CapturePrivacyFilter().allowsWindow(bundleID: bundle), AXIsProcessTrusted() else { return nil }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.15)

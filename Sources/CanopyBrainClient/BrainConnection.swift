@@ -501,6 +501,7 @@ public actor BrainConnection {
     /// No frame sequence with `ax_sufficient` means this utterance uses fresh accessibility data alone.
     public func replyToVoiceQuery(_ id: String, observation: DesktopObservation?,
                                   frame: (seq: UInt32, jpeg: Data)? = nil,
+                                  frameSequence: UInt32? = nil,
                                   guidanceRevision: UUID? = nil,
                                   binding: CaptureGrantBinding? = nil,
                                   micAuthorized: Bool? = nil,
@@ -524,7 +525,7 @@ public actor BrainConnection {
             data["active_app"] = observation.bundleID
             addObservationMetadata(observation, to: &data)
             data["elements"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(observation.elements))
-            if let frame { data["frame_seq"] = frame.seq }
+            if let sequence = frame?.seq ?? frameSequence { data["frame_seq"] = sequence }
         }
         try await sendEnvelope(type: "ax.result", data: data)
         if observation != nil, let frame, !Task.isCancelled {
@@ -534,6 +535,7 @@ public actor BrainConnection {
 
     public func sendScreenFrame(jpeg: Data, seq: UInt32, timestamp: Double = Date().timeIntervalSince1970) async throws {
         guard let task else { throw BrainProtocolError.invalidEnvelope("Not connected") }
+        guard !Task.isCancelled, authority?.isActive != false else { throw CancellationError() }
         let frame = BinaryMediaFrame(kind: .screenFrame, timestamp: timestamp, seq: seq, payload: jpeg)
         try await task.send(.data(frame.encode()))
     }
