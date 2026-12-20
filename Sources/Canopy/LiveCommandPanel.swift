@@ -46,9 +46,10 @@ struct LiveCommandPanel<Content: View, Actions: View>: View {
     }
 
     private var paddedContent: some View {
-        VStack(alignment: .leading, spacing: 12, content: content)
+        VStack(alignment: .leading, spacing: 8, content: content)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(12)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
     }
 }
 
@@ -123,7 +124,7 @@ struct LiveCommandTimeline: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(presentation.title).fontWeight(.semibold)
-                Text(step.summary).fixedSize(horizontal: false, vertical: true)
+                Text(step.displaySummary).fixedSize(horizontal: false, vertical: true)
             }
         }
         .font(.caption)
@@ -145,5 +146,23 @@ struct LiveCommandTimeline: View {
         case .verified: ("Verified", "checkmark.circle")
         case .uncertain: ("Uncertain", "questionmark.circle")
         }
+    }
+}
+
+
+/// Keep submission visible even in an inactive nonactivating panel.
+struct SubmitGoalStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.body.weight(.semibold))
+            .padding(.horizontal, 12)
+            .frame(minHeight: 28)
+            .foregroundStyle(enabled ? Color.white : Color.secondary)
+            .background(enabled ? Color(red: 0.14, green: 0.36, blue: 0.79) : Color.primary.opacity(0.07),
+                        in: RoundedRectangle(cornerRadius: 8))
+            .opacity(configuration.isPressed ? 0.8 : 1)
+            .contentShape(Rectangle())
     }
 }

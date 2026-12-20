@@ -67,6 +67,7 @@ final class ConversationStore: ObservableObject {
 
     /// Explicit navigation and privacy changes invalidate the controller's draft context.
     var onSelectionChange: (() -> Void)?
+    var canChangeSelection: () -> Bool = { true }
 
     private let file: ConversationHistoryFile?
     private let now: () -> Date
@@ -103,6 +104,7 @@ final class ConversationStore: ObservableObject {
     func newConversation() -> UUID {
         var next = history
         let conversation = makeConversation()
+        guard canChangeSelection() else { return next.selectedID ?? conversation.id }
         next.conversations.insert(conversation, at: 0)
         next.selectedID = conversation.id
         if commit(next) { onSelectionChange?() }
@@ -110,6 +112,7 @@ final class ConversationStore: ObservableObject {
     }
 
     func select(_ id: UUID) {
+        guard canChangeSelection() else { return }
         var next = history
         guard next.selectedID != id, next.conversations.contains(where: { $0.id == id }) else { return }
         next.selectedID = id
@@ -139,6 +142,7 @@ final class ConversationStore: ObservableObject {
     }
 
     func delete(_ id: UUID) {
+        guard canChangeSelection() else { return }
         var next = history
         guard let index = next.conversations.firstIndex(where: { $0.id == id }) else { return }
         let removed = next.conversations.remove(at: index)
@@ -151,6 +155,7 @@ final class ConversationStore: ObservableObject {
     }
 
     func clear() {
+        guard canChangeSelection() else { return }
         if isPrivate {
             transient = History()
         } else {
@@ -169,7 +174,7 @@ final class ConversationStore: ObservableObject {
     }
 
     func setPrivate(_ enabled: Bool) {
-        guard enabled != isPrivate else { return }
+        guard enabled != isPrivate, canChangeSelection() else { return }
         if enabled {
             var next = saved
             if interruptRunning(in: &next) {

@@ -1,0 +1,82 @@
+import CanopyBrainClient
+import Foundation
+
+/// One local request. The entry handle is pinned at admission, never looked up by
+/// selection, and never used as authority to run or resume a command.
+@MainActor
+final class ConversationTurn {
+    let entryID: UUID
+    private let store: ConversationStore
+    private let liveVoice: Bool
+    private var pendingAction: String?
+    private var writtenReply: String?
+    private var finished = false
+    private(set) var uncertain = false
+
+    init?(store: ConversationStore, requestID: UUID, goal: String, target: String?,
+          mode: BrainExecutionMode, liveVoice: Bool = false) {
+        guard let id = store.begin(goal: liveVoice ? "Live voice request" : goal, target: target,
+                                   mode: mode.rawValue, requestID: requestID) else { return nil }
+        self.store = store
+        self.entryID = id
+        self.liveVoice = liveVoice
+    }
+
+    func receiveReply(_ text: String) {
+        guard !finished, !liveVoice else { return }
+        writtenReply = text
+    }
+
+    func pending(id: String, review: Bool) {
+        guard !finished else { return }
+        pendingAction = id
+        store.recordStep(ConversationStep(id: id,
+            summary: review ? "Waiting for edit approval" : "Checking action outcome",
+            verification: .pending), for: entryID)
+    }
+
+    func record(id: String, kind: String, verified: Bool, certainty: DispatchCertainty) {
+        guard !finished else { return }
+        if pendingAction == id { pendingAction = nil }
+        let state: ConversationStep.Verification = verified ? .verified : certainty == .notSent ? .refused : .uncertain
+        if state == .uncertain { uncertain = true }
+        // Neither AX evidence nor action arguments belong in conversation history.
+        let label = kind.replacingOccurrences(of: "_", with: " ").capitalized
+        store.recordStep(ConversationStep(id: id, summary: label, verification: state), for: entryID)
+    }
+
+    static func status(_ status: String) -> ConversationEntry.Status {
+        switch status {
+        case "preview": .preview
+        case "completed", "verified", "response": .completed
+        case "refused", "denied", "declined", "expired": .refused
+        case "blocked", "stale", "unavailable": .blocked
+        case "uncertain", "unverified": .uncertain
+        case "stopped", "cancelled": .stopped
+        case "interrupted": .interrupted
+        default: .failed
+        }
+    }
+
+    func finish(_ status: ConversationEntry.Status, summary: String, unresolved: Bool = false) {
+        guard !finished else { return }
+        if let id = pendingAction {
+            record(id: id, kind: unresolved ? "Unconfirmed desktop change" : "Action not sent",
+                   verified: false, certainty: unresolved ? .possiblySent : .notSent)
+        }
+        finished = true
+        let risky = uncertain || unresolved || status == .uncertain
+        let result: ConversationEntry.Status = risky ? .uncertain : status
+        let text: String
+        if risky {
+            text = "A desktop change may have occurred. Check the target before trying again."
+        } else if liveVoice {
+            text = "Live voice request · " + result.rawValue.capitalized
+        } else {
+            text = result == .completed ? writtenReply ?? summary : summary
+        }
+        let filtered = PromptInjectionFilter().sanitizeUntrusted(text)
+        store.recordReply(filtered.detectedInjection ? "[Untrusted content omitted]" : filtered.sanitizedText, for: entryID)
+        store.finish(entryID, status: result)
+    }
+}

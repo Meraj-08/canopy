@@ -1,14 +1,8 @@
 import AppKit
 import SwiftUI
 
-@MainActor
-final class MenuBarPopoverModel: ObservableObject {
-    @Published var commandText = ""
-}
-
 @main
 struct CanopyApp: App {
-    @StateObject private var popover = MenuBarPopoverModel()
     @NSApplicationDelegateAdaptor(CanopyAppDelegate.self) private var delegate
 
     init() {
@@ -20,7 +14,7 @@ struct CanopyApp: App {
     var body: some Scene {
         // Keep launch free of restorable window scenes, including Settings.
         MenuBarExtra("Canopy", systemImage: "leaf.fill") {
-            MenuBarHost(popover: popover, liveSession: delegate.liveSession, assistant: delegate.assistant,
+            MenuBarHost(draft: delegate.liveSession.draft, liveSession: delegate.liveSession, assistant: delegate.assistant,
                         shortcut: delegate.shortcut, openWorkspace: delegate.openWorkspace,
                         openSetup: delegate.openSetup, openSettings: delegate.openSettings)
         }
@@ -32,6 +26,7 @@ struct CanopyApp: App {
             }
             CommandGroup(after: .newItem) {
                 Button("Show Assistant", action: delegate.showAssistant)
+                Button("Open Command Panel", action: delegate.openCommandPanel)
                 Button("Open Workspace", action: delegate.openWorkspace)
                 Button("Open Setup", action: delegate.openSetup)
                 Button("Open Telemetry & Safety", action: delegate.openTelemetry)
@@ -41,7 +36,7 @@ struct CanopyApp: App {
 }
 
 private struct MenuBarHost: View {
-    @ObservedObject var popover: MenuBarPopoverModel
+    @ObservedObject var draft: GoalDraft
     @ObservedObject var liveSession: LiveSessionController
     @ObservedObject var assistant: AssistantPanelController
     @ObservedObject var shortcut: AssistantShortcutController
@@ -52,7 +47,7 @@ private struct MenuBarHost: View {
     var body: some View {
         VStack(spacing: 0) {
             MenuBarPopoverView(
-                commandText: $popover.commandText,
+                commandText: $draft.text,
                 executionMode: Binding(
                     get: { liveSession.activeMode },
                     set: { liveSession.selectMode($0) }
@@ -66,15 +61,12 @@ private struct MenuBarHost: View {
                     set: { liveSession.setScreenCaptureEnabled($0) }
                 ),
                 isRunning: liveSession.isRunning,
+                canSubmit: liveSession.canSubmitDraft,
+                canUndo: liveSession.canRequestUndo,
                 spentUSD: liveSession.spentUSD,
                 maxUSD: liveSession.maxUSD,
                 redactionCount: liveSession.redactionCount,
-                onRun: {
-                    let trimmed = popover.commandText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !trimmed.isEmpty, !liveSession.isRunning else { return }
-                    liveSession.sendCommand(trimmed, mode: liveSession.activeMode)
-                    popover.commandText = ""
-                },
+                onRun: { liveSession.submitDraft() },
                 onUndo: { liveSession.requestUndo() },
                 onStop: { liveSession.emergencyStop() },
                 onOpenMain: openWorkspace,
@@ -96,6 +88,7 @@ private struct MenuBarHost: View {
             }
             Divider()
             HStack {
+                Button("Command Panel") { assistant.showExpanded() }
                 Button("Show Assistant") { assistant.showCompact() }
                 if assistant.isVisible {
                     Button("Hide Assistant") { assistant.hide() }

@@ -108,7 +108,7 @@ struct WorkspaceTranscript: View {
                     .accessibilityAddTraits(.isHeader)
                 Text("Give Canopy a goal for the app you’re working in.")
                     .font(.system(size: 14))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.primary.opacity(0.78))
                     .multilineTextAlignment(.center)
             }
             ViewThatFits(in: .horizontal) {
@@ -164,7 +164,7 @@ private struct WorkspaceTurn: View {
             HStack {
                 Spacer(minLength: 24)
                 Text(verbatim: entry.goal)
-                    .font(.body)
+                    .font(.system(size: 14))
                     .textSelection(.enabled)
                     .padding(.horizontal, 15)
                     .padding(.vertical, 10)
@@ -182,7 +182,7 @@ private struct WorkspaceTurn: View {
                         .accessibilityAddTraits(.isHeader)
                     if let reply = entry.reply, !reply.isEmpty {
                         Text(verbatim: reply)
-                            .font(.system(size: 14))
+                            .font(.system(size: 15))
                             .lineSpacing(3)
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -190,7 +190,7 @@ private struct WorkspaceTurn: View {
                     if let liveActivity, let liveStatus, !liveStatus.isEmpty, liveStatus != entry.reply {
                         Label(liveStatus, systemImage: liveActivity.label.icon)
                             .font(.callout)
-                            .foregroundStyle(liveActivity == .waiting ? Color.orange : Color.secondary)
+                            .foregroundStyle(liveActivity == .waiting ? Color.orange : Color.primary.opacity(0.8))
                             .accessibilityAddTraits(.updatesFrequently)
                     }
                     WorkspaceReceipt(entry: entry, liveTarget: liveTarget)
@@ -227,8 +227,8 @@ private struct WorkspaceReceipt: View {
                 HStack(spacing: 10) { metadata }.fixedSize(horizontal: true, vertical: false)
                 VStack(alignment: .leading, spacing: 5) { metadata }
             }
-            .font(.caption.weight(.medium))
-            .foregroundStyle(.secondary)
+            .font(.callout.weight(.medium))
+            .foregroundStyle(.primary.opacity(0.78))
             if entry.hasUncertainEffect {
                 Label("An action may have changed the target. Inspect it before retrying.", systemImage: "exclamationmark.triangle")
                     .font(.callout)
@@ -237,13 +237,13 @@ private struct WorkspaceReceipt: View {
             ForEach(entry.steps, id: \.id) { step in
                 VStack(alignment: .leading, spacing: 3) {
                     Label(step.verification.workspaceLabel, systemImage: step.verification.workspaceIcon)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(step.verification == .uncertain ? Color.orange : Color.secondary)
-                    Text(verbatim: step.summary).font(.callout).textSelection(.enabled)
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(step.verification == .uncertain ? Color.orange : Color.primary.opacity(0.8))
+                    Text(verbatim: step.displaySummary).font(.callout).textSelection(.enabled)
                 }
             }
             if let receiptID = entry.receiptID {
-                Text("Receipt \(receiptID)").font(.caption.monospaced()).foregroundStyle(.secondary)
+                Text("Receipt \(receiptID)").font(.callout.monospaced()).foregroundStyle(.primary.opacity(0.78))
                     .textSelection(.enabled)
             }
         }
@@ -256,7 +256,7 @@ private struct WorkspaceReceipt: View {
         Label(entry.workspaceStatus, systemImage: entry.workspaceIcon)
         Label(entry.workspaceMode, systemImage: "slider.horizontal.3")
         if let target = liveTarget ?? entry.target, !target.isEmpty {
-            Label(target, systemImage: "macwindow")
+            Label(ConversationEntry.targetName(target), systemImage: "macwindow").help(target)
         }
     }
 }
@@ -286,10 +286,10 @@ struct WorkspaceTaskHistory: View {
                             ForEach(chat.entries.sorted { $0.createdAt > $1.createdAt }) { entry in
                                 VStack(alignment: .leading, spacing: 7) {
                                     HStack {
-                                        Text(verbatim: chat.title).font(.caption).foregroundStyle(.secondary)
+                                        Text(verbatim: chat.title).font(.callout).foregroundStyle(.primary.opacity(0.78))
                                         Spacer()
                                         Text(entry.createdAt, format: .dateTime.month().day().hour().minute())
-                                            .font(.caption).foregroundStyle(.secondary)
+                                            .font(.callout).foregroundStyle(.primary.opacity(0.78))
                                     }
                                     Text(verbatim: entry.goal).font(.headline).textSelection(.enabled)
                                     WorkspaceReceipt(entry: entry)

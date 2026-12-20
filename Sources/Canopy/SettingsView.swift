@@ -6,6 +6,7 @@ private final class SettingsKeyEditorModel: ObservableObject {
     @Published var selectedKey = "GEMINI_API_KEY"
     @Published var newKeyValue = ""
     @Published var statusMessage = ""
+    @Published var showDiagnostics = false
     @Published var showClaudeExternalAgent = false
     private let keychain = KeychainStore()
 
@@ -41,7 +42,6 @@ public struct CanopySettingsView: View {
     @AppStorage("canopy.autoStartBrain") private var autoStartBrain = true
 
     @StateObject private var keyEditor = SettingsKeyEditorModel()
-    @State private var showDiagnostics = false
 
     public var body: some View {
         let mode = BrainIntegrationMode(rawValue: integrationModeRaw) ?? .canopyUsesPlanner
@@ -119,7 +119,7 @@ public struct CanopySettingsView: View {
             }
 
             Section("Privacy & Support") {
-                Button("Diagnostics & data recipients…") { showDiagnostics = true }
+                Button("Diagnostics & data recipients…") { keyEditor.showDiagnostics = true }
                 Text("See current capture, permissions, recipients, and fixed recovery steps. Copy an allowlisted report without goals, content, paths, credentials, audio, or images.")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -152,7 +152,7 @@ public struct CanopySettingsView: View {
                 draftGoal: ""
             )
         }
-        .sheet(isPresented: $showDiagnostics) {
+        .sheet(isPresented: $keyEditor.showDiagnostics) {
             CanopyDiagnosticsView(liveSession: liveSession)
         }
     }

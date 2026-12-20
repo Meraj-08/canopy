@@ -439,6 +439,7 @@ enum CanopyDiagnosticsModel {
         }
     }
 
+    @MainActor
     private static func speechRecipient(defaults: UserDefaults) -> CanopyDiagnosticRecipient {
         guard let data = defaults.data(forKey: FirstRunSetupModel.roleRoutesDefaultsKey) else {
             return .localWhisper

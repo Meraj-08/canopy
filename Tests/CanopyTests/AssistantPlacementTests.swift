@@ -3,6 +3,15 @@ import Testing
 @testable import Canopy
 
 struct AssistantPlacementTests {
+    @Test func expandedSizeFitsAboveDockAndBelowNotch() {
+        let display = CGRect(x: -1000, y: 200, width: 1000, height: 640)
+        let visible = CGRect(x: -920, y: 248, width: 920, height: 592)
+        let size = AssistantPlacement.availableSize(display: display, visible: visible, safeTopInset: 37)
+        let frame = AssistantPlacement.frame(size: size, display: display, visible: visible, safeTopInset: 37)
+        #expect(frame.minX == visible.minX + 8 && frame.minY == visible.minY + 8)
+        #expect(frame.midX == display.midX && frame.maxY == display.maxY - 42)
+    }
+
     @Test func expandingAndContractingPreserveTopCenter() {
         let display = CGRect(x: 0, y: 0, width: 1440, height: 900)
         let visible = CGRect(x: 0, y: 50, width: 1440, height: 826)

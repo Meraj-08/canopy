@@ -1,3 +1,5 @@
+import AppKit
+
 extension ConversationEntry {
     var hasUncertainEffect: Bool { status == .uncertain || steps.contains { $0.verification == .uncertain } }
 
@@ -49,5 +51,24 @@ extension ConversationStep.Verification {
         case .verified: "checkmark.circle"
         case .uncertain: "exclamationmark.triangle"
         }
+    }
+}
+
+extension ConversationEntry {
+    @MainActor static func targetName(_ bundle: String) -> String {
+        if bundle == "com.apple.TextEdit" { return "TextEdit" }
+        if let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundle).first,
+           let name = app.localizedName, !name.isEmpty { return name }
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle) else { return bundle }
+        return url.deletingPathExtension().lastPathComponent
+    }
+}
+
+extension ConversationStep {
+    var displaySummary: String {
+        let prefix = verification.workspaceLabel + " "
+        guard summary.hasPrefix(prefix), summary.count > prefix.count else { return summary }
+        let detail = summary.dropFirst(prefix.count)
+        return detail.prefix(1).uppercased() + detail.dropFirst()
     }
 }

@@ -1,12 +1,18 @@
 import SwiftUI
+import WebKit
+
+@MainActor
+private final class VideoLookupForm: ObservableObject {
+    @Published var query = ""
+    @Published var title = ""
+    @Published var operation: Task<Void, Never>?
+    @Published var status: String?
+}
 
 /// A deliberate, read-only lookup in an isolated embedded browser.
 public struct VideoLookupView: View {
     @StateObject private var page = BrowserPage(.video, isPrivateOrIncognito: true, scopedVideoLookup: true)
-    @State private var query = ""
-    @State private var title = ""
-    @State private var operation: Task<Void, Never>?
-    @State private var status: String?
+    @StateObject private var form = VideoLookupForm()
 
     public init() {}
 
@@ -16,28 +22,28 @@ public struct VideoLookupView: View {
             Text("Search sends your terms to YouTube. Canopy checks for one exact visible title and asks before opening the result.")
                 .foregroundStyle(.secondary)
 
-            TextField("Search terms", text: $query).disabled(operation != nil)
-            TextField("Exact video title", text: $title).disabled(operation != nil)
+            TextField("Search terms", text: $form.query).disabled(form.operation != nil)
+            TextField("Exact video title", text: $form.title).disabled(form.operation != nil)
             HStack {
                 Button("Search YouTube", action: search)
-                    .disabled(operation != nil || query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(form.operation != nil || form.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || form.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 if let match = page.videoMatch {
                     Button("Open reviewed result") {
                         perform { await page.checkVideo(opening: match) }
                     }
-                    .disabled(operation != nil)
+                    .disabled(form.operation != nil)
                 }
-                Button("Stop", action: stop).disabled(operation == nil && page.page == nil)
+                Button("Stop", action: stop).disabled(form.operation == nil && page.page == nil)
             }
 
             if let match = page.verifiedVideo {
                 evidence("Video ID and title verified", match: match)
             } else if let match = page.videoMatch {
                 evidence("Review the destination", match: match.match)
-            } else if let notice = status ?? page.error ?? page.videoStatus {
+            } else if let notice = form.status ?? page.error ?? page.videoStatus {
                 Text(notice).textSelection(.enabled)
-            } else if operation != nil {
+            } else if form.operation != nil {
                 Text("Checking the page…").foregroundStyle(.secondary)
             }
 
@@ -52,8 +58,8 @@ public struct VideoLookupView: View {
         .textFieldStyle(.roundedBorder)
         .padding(22)
         .frame(minWidth: 480, idealWidth: 560)
-        .onChange(of: query) { _, _ in clear() }
-        .onChange(of: title) { _, _ in clear() }
+        .onChange(of: form.query) { _, _ in clear() }
+        .onChange(of: form.title) { _, _ in clear() }
         .onDisappear(perform: clear)
     }
 
@@ -69,24 +75,24 @@ public struct VideoLookupView: View {
     }
 
     private func search() {
-        guard operation == nil else { return }
+        guard form.operation == nil else { return }
         page.reset()
-        guard let terms = try? WebJob.video(query).query(),
+        guard let terms = try? WebJob.video(form.query).query(),
               let url = WebTarget.video.destination(terms),
-              !VideoResult.normalize(title).isEmpty, title.utf16.count <= 512,
-              title.rangeOfCharacter(from: .controlCharacters) == nil else {
-            status = "Enter short search terms and a valid exact title."
+              !VideoResult.normalize(form.title).isEmpty, form.title.utf16.count <= 512,
+              form.title.rangeOfCharacter(from: .controlCharacters) == nil else {
+            form.status = "Enter short search terms and a valid exact title."
             return
         }
         page.search = terms
-        page.videoTitle = title
+        page.videoTitle = form.title
         perform {
             page.open(url)
             let deadline = ContinuousClock.now.advanced(by: .seconds(35))
             while page.loading || page.page?.isLoading == true {
                 guard ContinuousClock.now < deadline else {
                     page.cancel()
-                    status = "Search did not finish. Inspect the request before starting a new search."
+                    form.status = "Search did not finish. Inspect the request before starting a new search."
                     return
                 }
                 do { try await Task.sleep(for: .milliseconds(100)) }
@@ -94,9 +100,9 @@ public struct VideoLookupView: View {
             }
             guard !Task.isCancelled else { return }
             if page.needsCheck {
-                status = "YouTube requires a human check. This lookup stopped."
+                form.status = "YouTube requires a human check. This lookup stopped."
             } else if page.error == nil, page.page?.url != url {
-                status = "The search page changed. Canopy stopped without opening a result."
+                form.status = "The search page changed. Canopy stopped without opening a result."
             } else {
                 await page.checkVideo(opening: nil)
             }
@@ -104,25 +110,25 @@ public struct VideoLookupView: View {
     }
 
     private func perform(_ work: @escaping @MainActor () async -> Void) {
-        guard operation == nil else { return }
-        status = nil
-        operation = Task { @MainActor in
+        guard form.operation == nil else { return }
+        form.status = nil
+        form.operation = Task { @MainActor in
             guard !Task.isCancelled else { return }
             await work()
             guard !Task.isCancelled else { return }
-            operation = nil
+            form.operation = nil
         }
     }
 
     private func clear() {
-        operation?.cancel()
-        operation = nil
+        form.operation?.cancel()
+        form.operation = nil
         page.reset()
-        status = nil
+        form.status = nil
     }
 
     private func stop() {
         clear()
-        status = "Lookup stopped."
+        form.status = "Lookup stopped."
     }
 }

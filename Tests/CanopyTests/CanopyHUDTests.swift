@@ -13,16 +13,17 @@ struct CanopyHUDTests {
         #expect(!editor.showsHideButton(expanded: true))
         editor.hovering = true
         #expect(editor.showsHideButton(expanded: true))
-        editor.transcript = "Awaiting review"
+        let draft = GoalDraft()
+        draft.pendingTranscript = "Awaiting review"
         editor.voiceOpen = true
         editor.panelDidHide()
         #expect(!editor.showsHideButton(expanded: false))
         #expect(!editor.voiceOpen)
-        #expect(editor.transcript == "Awaiting review")
+        #expect(draft.pendingTranscript == "Awaiting review")
 
-        editor.reviewingVoice = true
-        editor.resetVoiceReview()
-        #expect(editor.transcript == nil && !editor.reviewingVoice && !editor.voiceOpen)
+        draft.reviewingVoice = true
+        draft.resetVoiceReview()
+        #expect(draft.pendingTranscript == nil && !draft.reviewingVoice && !editor.voiceOpen)
     }
 
     @Test func commandTimelineKeepsPendingAndUncertainDistinctFromVerification() {

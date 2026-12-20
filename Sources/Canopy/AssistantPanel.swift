@@ -53,6 +53,11 @@ final class AssistantPanelController: NSObject, ObservableObject {
         setExpanded(!expanded)
     }
 
+    func showExpanded() {
+        show()
+        setExpanded(true)
+    }
+
     func hide() {
         guard isVisible else { return }
         liveSession.setHUDVisible(false)
@@ -170,6 +175,10 @@ final class AssistantPanelController: NSObject, ObservableObject {
 
     private func layout() {
         guard isVisible, let panel, let host, let screen = display ?? pointerDisplay() else { return }
+        let available = AssistantPlacement.availableSize(
+            display: screen.frame, visible: screen.visibleFrame, safeTopInset: screen.safeAreaInsets.top
+        )
+        if state.maximumExpandedSize != available { state.maximumExpandedSize = available }
         host.layoutSubtreeIfNeeded()
         let size = host.fittingSize
         guard size.width > 0, size.height > 0 else { return }
@@ -189,6 +198,7 @@ final class AssistantPanelController: NSObject, ObservableObject {
 @MainActor
 private final class AssistantPanelState: ObservableObject {
     @Published var expanded = false
+    @Published var maximumExpandedSize = CGSize(width: 446, height: 600)
     let editor = HUDEditor()
 }
 
@@ -206,7 +216,7 @@ private struct AssistantHUDHost: View {
         CanopyHUD(liveSession: liveSession, expanded: Binding(
             get: { state.expanded }, set: { setExpanded($0) }
         ), openWorkspace: openWorkspace, openSettings: openSettings, editor: state.editor,
-           hideAssistant: hideAssistant, openSetup: openSetup)
+           hideAssistant: hideAssistant, openSetup: openSetup, maximumExpandedSize: state.maximumExpandedSize)
     }
 }
 

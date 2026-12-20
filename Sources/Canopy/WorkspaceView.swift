@@ -13,7 +13,16 @@ final class GoalDraft: ObservableObject {
     @Published var text = ""
     @Published var notice = ""
 
+    @Published var pendingTranscript: String?
+    @Published var reviewingVoice = false
+
+    func resetVoiceReview() {
+        pendingTranscript = nil
+        reviewingVoice = false
+    }
+
     func load(_ source: String) {
+        reviewingVoice = false
         text = source
         notice = "Review the goal and mode before submitting. Nothing has been sent."
     }
@@ -44,7 +53,6 @@ private final class WorkspacePresentation: ObservableObject {
     @Published var clearHistory = false
     @Published var privacyConfirmation = false
     @Published var voiceOpen = false
-    @Published var pendingTranscript: String?
     @Published var scrollRequest = UUID()
     @Published var scrollEntry: UUID?
     @Published var navigation: WorkspaceNavigation?
@@ -76,7 +84,7 @@ private struct ConversationWorkspace: View {
     private var capturing: Bool { voice.isActive }
 
     private var hasDraft: Bool {
-        !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || presentation.pendingTranscript != nil
+        !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || draft.pendingTranscript != nil
     }
 
     private var locked: Bool { session.isRunning || session.liveEnabled || capturing }
@@ -93,6 +101,7 @@ private struct ConversationWorkspace: View {
                                  newChat: { navigate(.newChat) }, selectChat: { navigate(.select(chat: $0, entry: nil)) },
                                  showHistory: { presentation.sheet = .history },
                                  changePrivacy: { presentation.privacyConfirmation = true })
+                    .id(store.isPrivate)
                     .frame(width: 228)
                 Divider()
             }
@@ -239,6 +248,7 @@ private struct ConversationWorkspace: View {
     private var composerArea: some View {
         WorkspaceComposer(session: session, store: store, draft: draft, voice: voice, presentation: presentation,
                           focused: $composerFocused, openSettings: showSettings, submitGoal: submitGoal)
+            .id(session.contextRevision)
             .frame(maxWidth: 680)
             .padding(.horizontal, 22)
             .padding(.top, 10)
@@ -248,7 +258,7 @@ private struct ConversationWorkspace: View {
     }
 
     private func submitGoal() {
-        guard session.canSubmitDraft, !capturing, presentation.pendingTranscript == nil else { return }
+        guard session.canSubmitDraft, !capturing, draft.pendingTranscript == nil else { return }
         if session.submitDraft() {
             presentation.voiceOpen = false
             jumpToEntry(session.activeEntryID)
@@ -267,7 +277,7 @@ private struct ConversationWorkspace: View {
     }
 
     private func resetComposerPresentation() {
-        presentation.pendingTranscript = nil
+        draft.pendingTranscript = nil
         presentation.voiceOpen = false
     }
 
@@ -380,7 +390,7 @@ private struct WorkspaceComposer: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if let transcript = presentation.pendingTranscript {
+            if let transcript = draft.pendingTranscript {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Review transcript").font(.headline)
                     ScrollView {
@@ -389,7 +399,7 @@ private struct WorkspaceComposer: View {
                     }.frame(maxHeight: 90)
                     HStack {
                         Button("Replace draft") { useTranscript(transcript) }
-                        Button("Keep draft") { presentation.pendingTranscript = nil }
+                        Button("Keep draft") { draft.pendingTranscript = nil }
                     }
                 }
             }
@@ -473,13 +483,13 @@ private struct WorkspaceComposer: View {
                             .help("Request undo for an eligible window change")
                     }
                     Button(preview ? "Preview goal" : "Run goal", action: submitGoal)
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(SubmitGoalStyle())
                         .keyboardShortcut(.return, modifiers: .command)
-                        .disabled(!session.canSubmitDraft || presentation.pendingTranscript != nil || needsDriveConsent)
+                        .disabled(!session.canSubmitDraft || draft.pendingTranscript != nil || needsDriveConsent)
                         .help("Submit with Command–Return")
                 }
             }
-            if !preview || session.activeMode == .guide {
+            if !session.isRunning && session.activeMode != .dryRun {
                 Text("For a desktop target, focus its window and open the command panel from there.")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -501,13 +511,14 @@ private struct WorkspaceComposer: View {
         if draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             useTranscript(text)
         } else {
-            presentation.pendingTranscript = text
+            draft.pendingTranscript = text
         }
     }
 
     private func useTranscript(_ text: String) {
         draft.load(text)
-        presentation.pendingTranscript = nil
+        draft.pendingTranscript = nil
+        draft.reviewingVoice = true
         presentation.voiceOpen = false
         focused.wrappedValue = true
     }

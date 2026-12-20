@@ -12,6 +12,11 @@ final class EditReviewPanel {
     var windowNumber: Int? { panel?.windowNumber }
     private var expiry: Task<Void, Never>?
 
+    func reveal() {
+        // Redisplay the same review without renewing its deadline or moving focus.
+        panel?.orderFrontRegardless()
+    }
+
     func dismiss() {
         expiry?.cancel()
         expiry = nil

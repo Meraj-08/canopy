@@ -5,8 +5,6 @@ import SwiftUI
 
 @MainActor
 final class HUDEditor: ObservableObject {
-    @Published var transcript: String?
-    @Published var reviewingVoice = false
     @Published var voiceOpen = false
     @Published var hovering = false
     @Published var hoveringPanel = false
@@ -15,13 +13,6 @@ final class HUDEditor: ObservableObject {
 
     func showsHideButton(expanded: Bool) -> Bool {
         hovering || (!expanded && hoveringPanel)
-    }
-
-    // Keep transcript review in memory across a panel remount.
-    func resetVoiceReview() {
-        transcript = nil
-        reviewingVoice = false
-        voiceOpen = false
     }
 
     func panelDidHide() {
@@ -83,7 +74,7 @@ struct CanopyHUD: View {
     private var preview: Bool { liveSession.activeMode == .dryRun || liveSession.activeMode == .guide }
     private var submitTitle: String { preview ? "Preview goal" : "Run goal" }
     private var canSubmit: Bool {
-        liveSession.canSubmitDraft && !capturingVoice && editor.transcript == nil && !needsDriveConsent
+        liveSession.canSubmitDraft && !capturingVoice && draft.pendingTranscript == nil && !needsDriveConsent
     }
 
     private var sessionStatus: String? {
@@ -93,6 +84,7 @@ struct CanopyHUD: View {
         guard !phase.hidesSessionDetails else { return nil }
         if voiceAvailable && (voice.activity == .blocked || voice.activity == .cancelled) { return nil }
         let status = liveSession.statusLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        if phase == .waiting && status == "Waiting for your review" { return nil }
         guard !status.isEmpty, status != "Ready",
               status.trimmingCharacters(in: CharacterSet(charactersIn: ".…")) != activity?.title else { return nil }
         return status
@@ -103,7 +95,7 @@ struct CanopyHUD: View {
     private var phase: HUDActivity {
         HUDActivity.resolve(companion: liveSession.companion, running: liveSession.isRunning,
                             voice: voice.activity, hasSound: voice.hasSound,
-                            reviewing: editor.transcript != nil || editor.reviewingVoice,
+                            reviewing: draft.pendingTranscript != nil || draft.reviewingVoice,
                             liveMic: liveMic, sharing: liveSession.screenCaptureEnabled,
                             requesting: liveSession.micEnabled && !liveMic,
                             reduceMotion: reduceMotion)
@@ -191,7 +183,7 @@ struct CanopyHUD: View {
         .onChange(of: voiceAvailable) { _, available in
             if !available && capturingVoice { voice.stop() }
         }
-        .onChange(of: liveSession.contextRevision) { _, _ in editor.resetVoiceReview() }
+        .onChange(of: liveSession.contextRevision) { _, _ in editor.voiceOpen = false }
     }
 
     private var cloudButton: some View {
@@ -245,20 +237,32 @@ struct CanopyHUD: View {
             header
             VStack(alignment: .leading, spacing: 8) {
                 modePicker
-                TextField("Describe a goal", text: $draft.text, axis: .vertical)
-                    .textFieldStyle(.plain)
-                    .font(.body)
-                    .lineLimit(1...4)
-                    .focused($fieldFocused)
-                    .disabled(liveSession.isRunning || capturingVoice)
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 10))
-                    .accessibilityLabel("Describe a goal")
+                if liveSession.isRunning {
+                    if let request = liveSession.activeRequest {
+                        Text(verbatim: request)
+                            .font(.body.weight(.medium))
+                            .lineLimit(2)
+                            .textSelection(.enabled)
+                            .accessibilityLabel("Current request")
+                            .accessibilityValue(request)
+                    }
+                } else {
+                    TextField("Describe a goal", text: $draft.text, axis: .vertical)
+                        .id(liveSession.contextRevision)
+                        .textFieldStyle(.plain)
+                        .font(.body)
+                        .lineLimit(1...4)
+                        .focused($fieldFocused)
+                        .disabled(liveSession.isRunning || capturingVoice)
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 10))
+                        .accessibilityLabel("Describe a goal")
+                }
                 if !draft.notice.isEmpty {
                     Text(draft.notice).font(.caption).foregroundStyle(.secondary)
                 }
-                if liveSession.targetBundle == nil && liveSession.activeMode != .dryRun {
+                if !liveSession.isRunning && liveSession.targetBundle == nil && liveSession.activeMode != .dryRun {
                     Text("Switch to the target app, then click Pip or use the shortcut.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -279,7 +283,7 @@ struct CanopyHUD: View {
                         onCommand: reviewTranscript
                     )
                 }
-                if let transcript = editor.transcript {
+                if let transcript = draft.pendingTranscript {
                     transcriptReview(transcript)
                 }
             }
@@ -316,8 +320,7 @@ struct CanopyHUD: View {
                     stopButton
                 } else {
                     Button(submitTitle, action: submit)
-                        .buttonStyle(.borderedProminent)
-                        .tint(.blue)
+                        .buttonStyle(SubmitGoalStyle())
                         .keyboardShortcut(.defaultAction)
                         .disabled(!canSubmit)
                 }
@@ -336,6 +339,7 @@ struct CanopyHUD: View {
                     .lineLimit(2)
                     .accessibilityLabel("Target")
                     .accessibilityValue(targetLabel)
+                    .help(liveSession.targetBundle ?? targetLabel)
             }
             Spacer(minLength: 4)
             iconButton("Open Workspace", icon: "macwindow") { handoffToWorkspace() }
@@ -355,7 +359,7 @@ struct CanopyHUD: View {
 
     private var targetLabel: String {
         guard let bundle = liveSession.targetBundle else { return "No desktop target" }
-        return NSRunningApplication.runningApplications(withBundleIdentifier: bundle).first?.localizedName ?? bundle
+        return ConversationEntry.targetName(bundle)
     }
 
     private var modePicker: some View {
@@ -398,12 +402,12 @@ struct CanopyHUD: View {
             HStack {
                 Button("Use transcript") {
                     draft.text = text
-                    editor.transcript = nil
-                    editor.reviewingVoice = true
+                    draft.pendingTranscript = nil
+                    draft.reviewingVoice = true
                     editor.voiceOpen = false
                     focusComposer()
                 }
-                Button("Discard transcript") { editor.transcript = nil }
+                Button("Discard transcript") { draft.pendingTranscript = nil }
             }
         }
     }
@@ -465,10 +469,10 @@ struct CanopyHUD: View {
     private func reviewTranscript(_ text: String) {
         if draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             draft.text = text
-            editor.reviewingVoice = true
+            draft.reviewingVoice = true
             editor.voiceOpen = false
         } else {
-            editor.transcript = text
+            draft.pendingTranscript = text
         }
     }
 
@@ -477,7 +481,7 @@ struct CanopyHUD: View {
         expanded = false
         fieldFocused = false
         // Once explicitly submitted, show the command result even if admission fails.
-        editor.reviewingVoice = false
+        draft.reviewingVoice = false
         voice.reset()
         if liveSession.submitDraft() {
             editor.voiceOpen = false

@@ -51,6 +51,8 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         let menu = NSMenu()
         let show = menu.addItem(withTitle: "Show Assistant", action: #selector(showAssistant), keyEquivalent: "")
         show.target = self
+        let panel = menu.addItem(withTitle: "Open Command Panel", action: #selector(openCommandPanel), keyEquivalent: "")
+        panel.target = self
         let workspace = menu.addItem(withTitle: "Open Workspace", action: #selector(openWorkspace), keyEquivalent: "")
         workspace.target = self
         return menu
@@ -60,11 +62,30 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         assistant.showCompact()
     }
 
+    @objc func openCommandPanel() {
+        assistant.showExpanded()
+    }
+
     @objc func openWorkspace() {
-        if workspaceWindow == nil {
-            workspaceWindow = makeWindow("Canopy", content: WorkspaceView(liveSession: liveSession))
-        }
-        present(workspaceWindow)
+        present(workspaceWindowForPresentation())
+    }
+
+    func workspaceWindowForPresentation() -> NSWindow {
+        if let workspaceWindow { return workspaceWindow }
+        let window = makeWindow("Canopy", content: WorkspaceView(
+            liveSession: liveSession,
+            openAssistant: { [weak self] in self?.openCommandPanel() },
+            openSettings: { [weak self] in self?.openSettings() }
+        ))
+        let visible = window.screen?.visibleFrame.size ?? CGSize(width: 1080, height: 800)
+        let titleHeight = window.frame.height - window.contentLayoutRect.height
+        window.contentMinSize = NSSize(width: 740, height: 560)
+        window.setContentSize(NSSize(width: min(1080, visible.width), height: min(760, visible.height - titleHeight)))
+        window.sharingType = .none
+        window.delegate = self
+        window.center()
+        workspaceWindow = window
+        return window
     }
 
     func startupWindow(defaults: UserDefaults, hasPriorData: Bool,
@@ -97,7 +118,13 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     func windowWillClose(_ notification: Notification) {
-        guard let window = notification.object as? NSWindow, window === setupWindow else { return }
+        guard let window = notification.object as? NSWindow else { return }
+        if window === workspaceWindow {
+            if liveSession.workspaceRecording && liveSession.reviewedVoice.isActive { liveSession.reviewedVoice.stop() }
+            liveSession.workspaceRecording = false
+            return
+        }
+        guard window === setupWindow else { return }
         setupModel?.rememberSetup()
         setupModel = nil
         setupWindow = nil

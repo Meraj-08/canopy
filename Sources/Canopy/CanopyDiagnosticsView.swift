@@ -2,14 +2,19 @@ import AppKit
 import CanopyBrainClient
 import SwiftUI
 
+@MainActor
+private final class DiagnosticsPresentation: ObservableObject {
+    @Published var permissions = PermissionManager.currentSnapshot()
+    @Published var copied = false
+}
+
 /// Read-only recipient and failure diagnostics for the command panel, Workspace, and Settings.
 /// Opening this view only rereads local permission state. It never requests access,
 /// probes a provider, starts capture, or opens another application.
 public struct CanopyDiagnosticsView: View {
     @ObservedObject var liveSession: LiveSessionController
     @Environment(\.dismiss) private var dismiss
-    @State private var permissions = PermissionManager.currentSnapshot()
-    @State private var copied = false
+    @StateObject private var local = DiagnosticsPresentation()
 
     init(liveSession: LiveSessionController) {
         self.liveSession = liveSession
@@ -18,7 +23,7 @@ public struct CanopyDiagnosticsView: View {
     public var body: some View {
         let snapshot = CanopyDiagnosticsModel.snapshot(
             liveSession: liveSession,
-            permissions: permissions
+            permissions: local.permissions
         )
         VStack(spacing: 0) {
             HStack(alignment: .top) {
@@ -132,11 +137,11 @@ public struct CanopyDiagnosticsView: View {
                             .padding(10)
                             .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8))
                         HStack {
-                            Button(copied ? "Copied" : "Copy support report") {
+                            Button(local.copied ? "Copied" : "Copy support report") {
                                 copyReport(snapshot.supportReport)
                             }
                             .buttonStyle(.borderedProminent)
-                            if copied {
+                            if local.copied {
                                 Text("Only the report above was copied.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
@@ -155,13 +160,13 @@ public struct CanopyDiagnosticsView: View {
     }
 
     private func refreshPermissions() {
-        permissions = PermissionManager.currentSnapshot()
+        local.permissions = PermissionManager.currentSnapshot()
     }
 
     private func copyReport(_ report: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(report, forType: .string)
-        copied = true
+        local.copied = true
     }
 
     private func section<Content: View>(

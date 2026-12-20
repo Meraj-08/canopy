@@ -118,7 +118,10 @@ struct LiveSessionRuntimeTests {
             port: Int.random(in: 49152...65535))
         session.setHUDVisible(true)
         func submit(_ text: String) async throws {
-            session.sendCommand(text, mode: .dryRun)
+            session.draft.load(text)
+            try #require(session.submitDraft())
+            #expect(!session.submitDraft())
+            #expect(session.draft.text.isEmpty && session.activeRequest == text)
             let deadline = ContinuousClock.now + .seconds(15)
             while session.isRunning && ContinuousClock.now < deadline {
                 try await Task.sleep(for: .milliseconds(25))
@@ -141,6 +144,11 @@ struct LiveSessionRuntimeTests {
             #expect(HUDActivity.resolve(companion: session.companion) == .idle)
             #expect(!session.statusLine.contains("Demo planner"))
             #expect(!session.liveEnabled)
+            let entries = try #require(session.conversations.selectedConversation?.entries)
+            #expect(entries.map(\.status) == [.failed, .preview, .preview])
+            #expect(entries[1].reply?.contains("Demo planner") == true)
+            #expect(entries.last?.reply == session.statusLine)
+            #expect(session.activeRequest == nil)
         } catch {
             session.emergencyStop()
             await manager.stop()

@@ -8,6 +8,8 @@ public struct MenuBarPopoverView: View {
     @Binding public var micEnabled: Bool
     @Binding public var screenCaptureEnabled: Bool
     public let isRunning: Bool
+    public let canSubmit: Bool
+    public let canUndo: Bool
     public let spentUSD: Double
     public let maxUSD: Double
     public let redactionCount: Int
@@ -23,6 +25,8 @@ public struct MenuBarPopoverView: View {
         micEnabled: Binding<Bool>,
         screenCaptureEnabled: Binding<Bool>,
         isRunning: Bool,
+        canSubmit: Bool = true,
+        canUndo: Bool = false,
         spentUSD: Double = 0.0,
         maxUSD: Double = 2.0,
         redactionCount: Int = 0,
@@ -37,6 +41,8 @@ public struct MenuBarPopoverView: View {
         self._micEnabled = micEnabled
         self._screenCaptureEnabled = screenCaptureEnabled
         self.isRunning = isRunning
+        self.canSubmit = canSubmit
+        self.canUndo = canUndo
         self.spentUSD = spentUSD
         self.maxUSD = maxUSD
         self.redactionCount = redactionCount
@@ -50,7 +56,7 @@ public struct MenuBarPopoverView: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("Canopy v2", systemImage: "leaf.fill")
+                Label("Canopy", systemImage: "leaf.fill")
                     .font(.headline)
                     .foregroundStyle(.green)
                 Spacer()
@@ -62,7 +68,7 @@ public struct MenuBarPopoverView: View {
             }
 
             Picker("Mode", selection: $executionMode) {
-                Text("Dry-Run").tag(BrainExecutionMode.dryRun)
+                Text("Dry run").tag(BrainExecutionMode.dryRun)
                 Text("Guide").tag(BrainExecutionMode.guide)
                 Text("Background").tag(BrainExecutionMode.background)
                 Text("Drive").tag(BrainExecutionMode.drive)
@@ -76,7 +82,7 @@ public struct MenuBarPopoverView: View {
                     .onSubmit(onRun)
                 Button(executionMode == .dryRun || executionMode == .guide ? "Preview" : "Run goal", action: onRun)
                     .buttonStyle(.borderedProminent)
-                    .disabled(commandText.trimmingCharacters(in: .whitespaces).isEmpty || isRunning)
+                    .disabled(!canSubmit || commandText.trimmingCharacters(in: .whitespaces).isEmpty || isRunning)
             }
 
             HStack {
@@ -99,7 +105,7 @@ public struct MenuBarPopoverView: View {
             HStack(spacing: 8) {
                 Button("Undo", action: onUndo)
                     .controlSize(.small)
-                    .disabled(isRunning)
+                    .disabled(isRunning || !canUndo)
                 Button("Setup", action: onOpenOnboarding)
                     .controlSize(.small)
                 Button("Workspace", action: onOpenMain)
