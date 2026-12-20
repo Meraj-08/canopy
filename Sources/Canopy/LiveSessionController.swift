@@ -527,6 +527,7 @@ final class LiveSessionController: ObservableObject {
 
     private func declineExternal() {
         pendingApproval = nil
+        takeoverDetector?.setReviewWindow(nil)
         reviewPanel.dismiss()
         release(stopped: true)
         isRunning = false
@@ -1504,6 +1505,7 @@ final class LiveSessionController: ObservableObject {
                 self.frameProbe = nil
                 self.overlayController.clearGuidance()
                 self.pendingApproval = nil
+                self.takeoverDetector?.setReviewWindow(nil)
                 self.reviewPanel.dismiss()
                 do { try await conn.invalidateAXObservation() }
                 catch {
@@ -1518,10 +1520,10 @@ final class LiveSessionController: ObservableObject {
         guard let executor, let conn = connection, let gate = authority, let turn = gate.activeRevision else { return }
         overlayController.clearGuidance()
         currentTurn?.pending(id: review.command.id, review: true)
-        let reply: @MainActor (Bool) -> Void = { [weak self] approved in
+        let reply: @MainActor (Bool) -> Void = { [weak self, weak detector = takeoverDetector] approved in
+            detector?.setReviewWindow(nil)
             guard let self, self.connection === conn, gate.activeRevision == turn, self.taskStarted else { return }
             self.pendingApproval = nil
-            self.takeoverDetector?.setReviewWindow(nil)
             let enabled = self.defaults.object(forKey: "canopy.confirmations") as? Bool ?? true
             let fresh = approved && enabled ? executor.approveReview(review, mode: self.activeMode) : nil
             if fresh == nil {
