@@ -124,10 +124,11 @@ impl RecipientStore {
         }
         let path = self.profile.join(STORE_DIR);
         if create {
-            let mut builder = fs::DirBuilder::new();
             #[cfg(unix)]
-            builder.mode(0o700);
-            if let Err(err) = builder.create(&path) {
+            let created = fs::DirBuilder::new().mode(0o700).create(&path);
+            #[cfg(not(unix))]
+            let created = fs::create_dir(&path);
+            if let Err(err) = created {
                 if err.kind() != ErrorKind::AlreadyExists {
                     return Err(UNSAFE.into());
                 }
@@ -183,7 +184,7 @@ impl RecipientStore {
         options.mode(0o600);
         let mut file = options.open(path).map_err(|_| UNSAFE)?;
         file.write_all(Self::marker(recipient).as_bytes()).map_err(|_| UNSAFE)?;
-        file.sync_all().map_err(|_| UNSAFE)
+        file.sync_all().map_err(|_| UNSAFE.to_owned())
     }
 
     pub fn revoke(&self, recipient: Recipient) -> Result<(), String> {
