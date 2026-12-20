@@ -30,7 +30,13 @@ struct SetupWindowTests {
         first.close()
         let resumed = makeModel(defaults)
         #expect(resumed.page == .share)
-        let second = delegate.setupWindowForPresentation { resumed }
+        var reopened: NSWindow?
+        let hud = CanopyHUD(liveSession: delegate.liveSession, expanded: .constant(false),
+                            openWorkspace: {}, openSettings: {}, editor: HUDEditor(), hideAssistant: {},
+                            openSetup: { reopened = delegate.setupWindowForPresentation { resumed } })
+        hud.openSetup()
+        let second = try #require(reopened)
+        #expect(!second.isVisible)
         #expect(second !== first)
         second.close()
         defaults.removePersistentDomain(forName: suite)
@@ -54,6 +60,10 @@ struct SetupWindowTests {
         model.applyPreset(.localOllama)
         model.maxSpendUSD = 3
         for _ in 0..<4 { model.advance() }
+        let plan = try BrainProcessManager.makeLaunchPlan(
+            repoRoot: FileManager.default.temporaryDirectory,
+            providerChain: model.legacyProviderChainString, maxSpendUSD: 3, localOnly: true)
+        #expect(!session.needsManagedLaunch(running: true, active: plan, requested: plan))
         session.isRunning = true
         #expect(!session.applySetup(model))
         #expect(session.usesDemoPlanner)
@@ -62,7 +72,7 @@ struct SetupWindowTests {
         #expect(!session.usesDemoPlanner)
         #expect(session.preferredPlannerModel == nil)
         #expect(session.plannerModelTitle == model.legacyProviderChainString)
-        #expect(session.requiresFreshSetupPlan)
+        #expect(session.needsManagedLaunch(running: true, active: plan, requested: plan))
         #expect(session.plannerFallback == nil)
         #expect(defaults.object(forKey: "canopy.providerManagedPlannerModel") == nil)
         #expect(defaults.object(forKey: "canopy.plannerFallback") == nil)
@@ -80,9 +90,9 @@ struct SetupWindowTests {
         for page in SetupPage.allCases {
             #expect(page == model.page)
             for scheme in [ColorScheme.light, .dark] {
-                let view = OnboardingView(model: model, session: session, close: {})
+                let view = OnboardingView(model: model, session: session, voiceLocales: ["en-IN", "hi-IN"], close: {})
                     .environment(\.colorScheme, scheme)
-                    .environment(\.accessibilityReduceMotion, true)
+                    .transaction { $0.disablesAnimations = true }
                     .frame(width: 540, height: 690)
                 let host = NSHostingView(rootView: view)
                 let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: 690),

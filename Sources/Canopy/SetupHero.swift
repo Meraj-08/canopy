@@ -100,7 +100,7 @@ private struct SetupPrimaryButtonBody: View {
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isHovered = false
+    @SetupState private var isHovered = false
 
     private var shape: RoundedRectangle {
         RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -176,7 +176,7 @@ struct SetupHero: View {
     let page: String
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var floatPhase = false
+    @SetupState private var floatPhase = false
 
     var body: some View {
         ZStack {
@@ -452,16 +452,16 @@ private struct AgentHeroArt: View {
                 HeroPill(text: "Local", scheme: scheme)
                     .position(x: cx, y: h * 0.21 + bob(2.0))
 
-                HeroPill(text: "Codex", scheme: scheme)
+                HeroPill(text: "OpenRouter", scheme: scheme)
                     .position(x: cx - spread * 0.88, y: h * 0.38 + bob(-2.2))
 
-                HeroPill(text: "Antigravity", scheme: scheme)
+                HeroPill(text: "Anthropic", scheme: scheme)
                     .position(x: cx + spread * 0.62, y: h * 0.37 + bob(1.8))
 
-                HeroPill(text: "Grok", scheme: scheme)
-                    .position(x: cx - spread * 0.42, y: h * 0.62 + bob(1.6))
+                HeroPill(text: "OpenAI", scheme: scheme)
+                    .position(x: cx - spread * 0.51, y: h * 0.62 + bob(1.6))
 
-                HeroPill(text: "API Key", scheme: scheme)
+                HeroPill(text: "Gemini", scheme: scheme)
                     .position(x: cx + spread * 0.96, y: h * 0.61 + bob(-1.9))
 
                 // Centered shaded Canopy Pip cloud in place of Freefall's orange drop.
@@ -635,7 +635,7 @@ private struct VoiceHeroArt: View {
                 HeroPill(text: "Written replies", icon: "text.bubble.fill", scheme: scheme, compact: true)
                     .position(x: cx + spread * 0.86, y: h * 0.26 + bob(1.8))
 
-                HeroPill(text: "Local transcript", scheme: scheme, compact: true)
+                HeroPill(text: "Review text", scheme: scheme, compact: true)
                     .position(x: cx - spread * 0.82, y: h * 0.72 + bob(1.4))
 
                 HeroPill(text: "No auto-listen", scheme: scheme, compact: true)

@@ -201,28 +201,32 @@ struct CanopyHUD: View {
         .accessibilityLabel(expanded ? "Collapse Canopy" : "Open Canopy")
         .accessibilityValue(phase == .microphone ? "Listening, sound detected" : activity?.title ?? "Ready")
         .help(expanded ? "Collapse Canopy" : "Open Canopy")
-        .accessibilityAction(named: "Open Setup", openSetup)
+        .accessibilityAction(named: "Open Setup") { openSetup() }
         .accessibilityAction(named: "Hide Assistant", hide)
         .overlay(alignment: .topLeading) {
             if editor.showsHideButton(expanded: expanded) {
-                Button(action: hide) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.8))
-                        .frame(width: 20, height: 20)
-                        .background(Color(white: 0.18).opacity(0.84), in: Circle())
-                        .overlay { Circle().strokeBorder(.white.opacity(0.23), lineWidth: 0.7) }
-                        .frame(width: 22, height: 22)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Hide Assistant")
-                .accessibilityHint("Stops current activity. Reopen Canopy with the shortcut or Dock icon.")
-                .help("Hide Assistant and stop current activity")
-                .padding(.leading, 5)
+                hideButton
             }
         }
         .onHover { editor.hovering = $0 }
+    }
+
+    private var hideButton: some View {
+        Button(action: hide) {
+            Image(systemName: "xmark")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(.white.opacity(0.8))
+                .frame(width: 20, height: 20)
+                .background(Color(white: 0.18).opacity(0.84), in: Circle())
+                .overlay { Circle().strokeBorder(.white.opacity(0.23), lineWidth: 0.7) }
+                .frame(width: 22, height: 22)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Hide Assistant")
+        .accessibilityHint("Stops current activity. Reopen Canopy with the shortcut or Dock icon.")
+        .help("Hide Assistant and stop current activity")
+        .padding(.leading, 5)
     }
 
     private func hide() {

@@ -3,14 +3,18 @@ import CanopyBrainClient
 import CanopyDesktop
 import SwiftUI
 
+// Resolve the property wrapper on toolchains without the SwiftUI State macro plugin.
+typealias SetupState<Value> = SwiftUI.State<Value>
+
 // Adapted from Freefall onboarding. See Resources/Freefall-LICENSE.txt.
 struct OnboardingView: View {
     @ObservedObject var model: FirstRunSetupModel
     @ObservedObject var session: LiveSessionController
+    var voiceLocales: [String]? = nil
     let close: () -> Void
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var conflict = false
+    @SetupState private var conflict = false
 
     static func makeModel(autoResume: Bool = false) -> FirstRunSetupModel {
         let deps = FirstRunDependencies(
@@ -36,7 +40,10 @@ struct OnboardingView: View {
                 }
             },
             brokerCheckProvider: {
-                if ExecutionBroker.shared != nil {
+                guard let available = ExecutionBroker.sharedAvailability else {
+                    return (nil, "Writer ownership will be checked when a task needs it.", nil)
+                }
+                if available {
                     return (
                         true,
                         "Single-writer execution broker initialized (no write grant admitted during preflight).",
@@ -88,9 +95,6 @@ struct OnboardingView: View {
         .frame(width: 540)
         .frame(minHeight: 460, idealHeight: 690, maxHeight: 800)
         .background(scheme == .dark ? Color(red: 0.09, green: 0.1, blue: 0.12) : .white)
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            model.refreshPermissions()
-        }
         .alert("Settings changed during setup", isPresented: $conflict) {
             Button("Close Setup") { close() }
         } message: {
@@ -103,7 +107,7 @@ struct OnboardingView: View {
         case .agent: SetupAgentPage(model: model)
         case .share: SetupSharingPage(model: model)
         case .permissions: SetupPermissionsPage(model: model)
-        case .voice: SetupVoicePage(model: model)
+        case .voice: SetupVoicePage(model: model, supportedLocales: voiceLocales)
         case .practice: SetupPracticePage(model: model)
         }
     }
@@ -147,7 +151,7 @@ struct OnboardingView: View {
         VStack(spacing: 8) {
             if model.page == .practice {
                 Text(session.canApplySetup
-                     ? "Saving replaces the planner selection and fallback. It won’t start a session."
+                     ? "Saving replaces the planner and fallback for the next task."
                      : "Stop the active task or stream before saving.")
                     .font(.caption).foregroundStyle(.secondary)
             }

@@ -39,7 +39,7 @@ public struct SetupVoicePage: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Answers are written on screen. The microphone stays off until you opt in.")
+            Text("These preferences guide preflight. Start recording separately in the assistant.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -52,7 +52,7 @@ public struct SetupVoicePage: View {
             .background(RoundedRectangle(cornerRadius: 12).fill(Color.primary.opacity(0.04)))
             .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.primary.opacity(0.12), lineWidth: 1))
 
-            Text("Speech to text")
+            Text("Speech to text preference")
                 .font(.headline)
                 .accessibilityAddTraits(.isHeader)
             VStack(spacing: 0) {
@@ -85,10 +85,10 @@ public struct SetupVoicePage: View {
 
     private var routeNote: String {
         if !model.inputPreferences.microphoneOptIn {
-            return "Text only is in use. A speech route stays idle until you opt in. Nothing is downloaded or sent from this page."
+            return "Text only is selected. This preference does not switch the assistant’s speech engine."
         }
         let reason = model.roleRoutes[.transcription]?.readiness.reason ?? "No transcription route is selected."
-        return "Microphone input is opted in. \(reason) Audio is not captured on this page."
+        return "Microphone input selected. \(reason) This preference does not switch the assistant’s speech engine."
     }
 
     private var textOnlyRow: some View {
@@ -107,7 +107,7 @@ public struct SetupVoicePage: View {
             }
             Spacer(minLength: 8)
             if inUse {
-                statusTag("In use", label: "Text only: in use")
+                statusTag("Selected", label: "Text only: selected")
             } else {
                 Button("Use") {
                     SetupVoiceChoice.useTextOnly(model)
@@ -131,7 +131,7 @@ public struct SetupVoicePage: View {
                 Text("Microphone input")
                     .font(.body.weight(.semibold))
                 Text(granted
-                    ? "System permission is allowed. Canopy still waits for this opt-in."
+                    ? "System permission is allowed. Recording is a separate action."
                     : "System permission is not allowed. Typed input still works.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -161,11 +161,9 @@ public struct SetupVoicePage: View {
 
     private func routeRow(_ option: RoleRouteConfiguration) -> some View {
         let selected = model.roleRoutes[.transcription]?.providerSpec == option.providerSpec
-        let qualified = selected && model.roleRoutes[.transcription]?.readiness.status == .qualifiedForThisTask
-        let inUse = selected && model.inputPreferences.microphoneOptIn && qualified
         return HStack(spacing: 10) {
-            Image(systemName: inUse ? "checkmark.circle.fill" : "waveform")
-                .foregroundStyle(inUse ? .green : .secondary)
+            Image(systemName: selected ? "checkmark.circle.fill" : "waveform")
+                .foregroundStyle(selected ? .green : .secondary)
                 .frame(width: 22)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
@@ -179,9 +177,7 @@ public struct SetupVoicePage: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 8)
-            if inUse {
-                statusTag("In use", label: "\(option.displayName): in use")
-            } else if selected {
+            if selected {
                 statusTag("Selected", label: "\(option.displayName): selected")
             } else {
                 Button("Use") {
@@ -222,7 +218,7 @@ public struct SetupVoicePage: View {
     private func statusTag(_ text: String, label: String) -> some View {
         Text(text)
             .font(.callout.weight(.semibold))
-            .foregroundStyle(.green)
+            .foregroundStyle(Color.primary)
             .accessibilityLabel(label)
     }
 

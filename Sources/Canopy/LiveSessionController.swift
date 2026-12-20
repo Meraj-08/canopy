@@ -306,7 +306,11 @@ final class LiveSessionController: ObservableObject {
 
     // A live model switch can leave a child on a different provider even when
     // its original launch arguments match. Recreate it only on the next request.
-    private(set) var requiresFreshSetupPlan = false
+    private var requiresFreshSetupPlan = false
+
+    func needsManagedLaunch(running: Bool, active: BrainLaunchPlan?, requested: BrainLaunchPlan) -> Bool {
+        requiresFreshSetupPlan || !running || active != requested
+    }
 
     var canApplySetup: Bool {
         !isRunning && !liveEnabled && !isLiveStreaming && !external && !nativeActionPending
@@ -970,7 +974,7 @@ final class LiveSessionController: ObservableObject {
             )
             let brainAlreadyRunning = await processManager.isRunning
             let activePlan = await processManager.activePlan
-            if requiresFreshSetupPlan || !brainAlreadyRunning || activePlan != plan {
+            if needsManagedLaunch(running: brainAlreadyRunning, active: activePlan, requested: plan) {
                 try Task.checkCancellation()
                 try await processManager.start(plan: plan, secrets: keychain)
                 try Task.checkCancellation()

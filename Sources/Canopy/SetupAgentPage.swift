@@ -238,8 +238,8 @@ struct SetupAgentPage: View {
 private struct SetupAgentKeyEditor: View {
     let account: String
     @ObservedObject var model: FirstRunSetupModel
-    @State private var draft = ""
-    @State private var status: String?
+    @SetupState private var draft = ""
+    @SetupState private var status: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
