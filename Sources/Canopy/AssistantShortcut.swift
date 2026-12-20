@@ -79,6 +79,14 @@ struct ShortcutGesture {
         phase != .tap && now - started >= .seconds(30)
     }
 
+    // A timeout stops audio once, but only key-up ends repeat suppression.
+    mutating func poll(chordDown: Bool, busy: Bool, now: ContinuousClock.Instant = .now) -> Bool {
+        guard chordDown else { return release() == .holding }
+        guard phase == .holding, busy || expired(now: now) else { return false }
+        cancel()
+        return true
+    }
+
     mutating func release() -> Phase {
         defer { phase = .idle }
         return phase
@@ -152,8 +160,7 @@ final class AssistantShortcutController: NSObject, ObservableObject {
         watchdog = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
             guard let self, !Task.isCancelled else { return }
-            guard self.chordDown, !self.gesture.expired() else { return self.lostRelease() }
-            if self.gesture.begin(available: self.available) {
+            if self.gesture.begin(available: self.available && self.chordDown && !self.gesture.expired()) {
                 self.assistant.showExpanded()
                 self.session.workspaceRecording = false
                 self.token = self.session.reviewedVoice.beginShortcut(stillHeld: { [weak self] in
@@ -166,29 +173,17 @@ final class AssistantShortcutController: NSObject, ObservableObject {
                     self.assistant.showExpanded()
                 }
             }
-            while !Task.isCancelled {
+            while !Task.isCancelled && self.gesture.phase != .idle {
                 do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
-                if !self.chordDown {
+                let down = self.chordDown
+                if !down {
                     // Give Carbon a turn to deliver the normal release.
                     do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
-                    self.lostRelease()
-                    return
                 }
-                if self.gesture.expired() {
-                    if self.gesture.phase == .holding { self.cancelHold() }
-                    return
-                }
-                if self.session.isRunning || self.session.liveEnabled {
-                    self.cancelHold()
-                }
+                let busy = self.session.isRunning || self.session.liveEnabled
+                if self.gesture.poll(chordDown: down, busy: busy) { self.cancelHold() }
             }
         }
-    }
-
-    private func lostRelease() {
-        // A busy gesture does not own the previous clip still transcribing.
-        if gesture.release() == .holding { cancelHold() }
-        watchdog = nil
     }
 
     private func released() {
@@ -268,6 +263,7 @@ final class AssistantShortcutController: NSObject, ObservableObject {
         escapeMonitor = nil
         DistributedNotificationCenter.default().removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
+        revoke()
         unregisterHotKey()
         if let handler { RemoveEventHandler(handler) }
         handler = nil
@@ -283,7 +279,20 @@ final class AssistantShortcutController: NSObject, ObservableObject {
         refresh()
     }
 
+    static func refreshBinding(previous: AssistantShortcut?, register: () -> AssistantShortcut?,
+                               revoke: () -> Void) {
+        let current = register()
+        if current == nil || current != previous { revoke() }
+    }
+
     private func refresh() {
+        Self.refreshBinding(previous: active, register: {
+            updateRegistration()
+            return active
+        }, revoke: revoke)
+    }
+
+    private func updateRegistration() {
         unregisterHotKey()
         active = nil
         guard preferred != .disabled else {
@@ -321,7 +330,6 @@ final class AssistantShortcutController: NSObject, ObservableObject {
     }
 
     private func unregisterHotKey() {
-        revoke()
         if let hotKey { UnregisterEventHotKey(hotKey) }
         hotKey = nil
     }

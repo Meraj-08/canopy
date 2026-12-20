@@ -27,6 +27,40 @@ struct AssistantShortcutTests {
 }
 
 struct HoldToTalkTests {
+    @MainActor @Test func activationPreservesPendingTranscriptionOnlyForSameBinding() {
+        var pending = true
+        AssistantShortcutController.refreshBinding(previous: .controlSpace, register: { .controlSpace },
+                                                   revoke: { pending = false })
+        #expect(pending)
+        for replacement: AssistantShortcut? in [.controlShiftSpace, nil] {
+            pending = true
+            AssistantShortcutController.refreshBinding(previous: .controlSpace, register: { replacement },
+                                                       revoke: { pending = false })
+            #expect(!pending)
+        }
+    }
+
+    @Test func watchdogRecoversMissingReleaseAfterTimeout() {
+        let start = ContinuousClock.now
+        var gesture = ShortcutGesture()
+        _ = gesture.down(enabled: true, available: true, now: start)
+        _ = gesture.begin(available: true)
+        let stop = gesture.poll(chordDown: true, busy: false, now: start + .seconds(30))
+        #expect(stop)
+        #expect(gesture.phase == .consumed)
+        let repeated = gesture.down(enabled: true, available: true)
+        #expect(!repeated)
+        let duplicateStop = gesture.poll(chordDown: true, busy: false, now: start + .seconds(31))
+        #expect(!duplicateStop)
+        #expect(gesture.phase == .consumed)
+        _ = gesture.poll(chordDown: false, busy: false, now: start + .seconds(32))
+        #expect(gesture.phase == .idle)
+        let retry = gesture.down(enabled: true, available: true)
+        #expect(retry)
+        let began = gesture.begin(available: true)
+        #expect(began)
+    }
+
     @Test func tapAndOptOutKeepToggleBehavior() {
         for enabled in [false, true] {
             var gesture = ShortcutGesture()
