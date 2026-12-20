@@ -186,7 +186,7 @@ private final class AssistantPanelState: ObservableObject {
 
 private struct AssistantHUDHost: View {
     @ObservedObject var state: AssistantPanelState
-    var setExpanded: (Bool) -> Void
+    var setExpanded: @MainActor @Sendable (Bool) -> Void
     var liveSession: LiveSessionController
     var openWorkspace: () -> Void
 

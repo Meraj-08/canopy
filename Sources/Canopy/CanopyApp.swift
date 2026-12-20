@@ -114,7 +114,7 @@ private struct MenuBarHost: View {
                         }
                     }
                 }
-                .accessibilityHelp(shortcut.status)
+                .help(shortcut.status)
                 Text(shortcut.status)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
