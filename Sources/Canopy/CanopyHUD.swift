@@ -253,12 +253,6 @@ struct CanopyHUD: View {
                 if !draft.notice.isEmpty {
                     Text(draft.notice).foregroundStyle(.secondary).font(.caption)
                 }
-                if !preview, let target = targetLabel {
-                    Label(target, systemImage: "scope")
-                        .foregroundStyle(.secondary).font(.caption)
-                        .lineLimit(1)
-                        .accessibilityLabel("Target: \(target)")
-                }
                 if needsDriveConsent {
                     Button("Enable Drive in Settings", action: openSettings)
                         .buttonStyle(.link).font(.caption)
@@ -373,10 +367,6 @@ struct CanopyHUD: View {
         .help("Canopy options")
     }
 
-    private var targetLabel: String? {
-        liveSession.targetBundle.map { ConversationEntry.targetName($0) }
-    }
-
     private var modeTitle: String {
         switch liveSession.activeMode {
         case .dryRun: "Preview"
@@ -388,8 +378,7 @@ struct CanopyHUD: View {
 
     private var submitHelp: String {
         if preview { return "\(modeTitle) · No desktop edits" }
-        if let target = targetLabel { return "Run on \(target)" }
-        return "Bring the target app forward before running"
+        return "Bring the intended app forward before running"
     }
 
     private var modeMenu: some View {
