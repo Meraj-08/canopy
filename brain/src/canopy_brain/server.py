@@ -103,6 +103,7 @@ class BrainSession:
         integration_mode: str = "canopy_uses_planner",
         subscription_allow_cloud: bool = False,
         subscription_allow_fallback: bool = False,
+        subscription_provider_billing: str | None = None,
     ) -> None:
         self.session_id = f"sess_{uuid.uuid4().hex[:12]}"
         self.mode = mode
@@ -150,6 +151,7 @@ class BrainSession:
             specs, budget=self.budget, egress=self.egress, local_only=self.local_only,
             subscription_allow_cloud=subscription_allow_cloud,
             subscription_allow_fallback=subscription_allow_fallback,
+            subscription_provider_billing=subscription_provider_billing,
             subscription_snapshot=self._subscription_snapshot,
             subscription_audit=self._subscription_audit,
         )
@@ -199,6 +201,7 @@ class BrainSession:
             strict_cap=self.budget.strict_cap,
             subscription_allow_cloud=self.router.subscription_allow_cloud,
             subscription_allow_fallback=self.router.subscription_allow_fallback,
+            subscription_provider_billing=self.router.subscription_provider_billing,
         )
 
     def stop_all(self) -> None:
@@ -982,6 +985,7 @@ class CanopyBrainServer:
         integration_mode: str = "canopy_uses_planner",
         subscription_allow_cloud: bool = False,
         subscription_allow_fallback: bool = False,
+        subscription_provider_billing: str | None = None,
     ) -> None:
         self.host = host
         self.port = port
@@ -994,6 +998,7 @@ class CanopyBrainServer:
         self.owner_token = owner_token
         self.subscription_allow_cloud = subscription_allow_cloud
         self.subscription_allow_fallback = subscription_allow_fallback
+        self.subscription_provider_billing = subscription_provider_billing
         self.action_timeout = action_timeout
         self.max_cost_usd = max_cost_usd
         self.local_only = local_only
@@ -1038,6 +1043,7 @@ class CanopyBrainServer:
             integration_mode=integration_mode,
             subscription_allow_cloud=self.subscription_allow_cloud,
             subscription_allow_fallback=self.subscription_allow_fallback,
+            subscription_provider_billing=self.subscription_provider_billing,
         )
         session.mic_authorized = data.get("mic_authorized") is True
         session.screen_authorized = data.get("screen_authorized") is True
@@ -1089,7 +1095,7 @@ class CanopyBrainServer:
         accept_screen = False
         accept_screen_gen: int | None = None
         switch_enabled = False
-        pending_model: tuple[str, list[ProviderSpec]] | None = None
+        pending_model: tuple[str, list[ProviderSpec], bool] | None = None
         idle_switch: asyncio.Task | None = None
         last_active_model: str | None = None
 
@@ -1107,12 +1113,12 @@ class CanopyBrainServer:
                 return
             if pending_model is None:
                 return
-            request_id, specs = pending_model
+            request_id, specs, managed_billing = pending_model
             try:
-                await SubscriptionPlannerAdapter(specs[0]).probe()
+                await SubscriptionPlannerAdapter(specs[0]).probe(managed_billing=managed_billing)
                 if session.stopped or session.egress.local_only_mode:
                     raise SubscriptionError("privacy_blocked", "Session disallows subscription access.")
-                session.router.select_subscription(specs)
+                session.router.select_subscription(specs, managed_billing=managed_billing)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -1164,7 +1170,7 @@ class CanopyBrainServer:
                 await switch_result(request_id, "failed", code="unsupported")
                 return
             await switch_result(request_id, "pending")
-            pending_model = (request_id, specs)
+            pending_model = (request_id, specs, env.data.get("allow_provider_managed_billing") is True)
             if worker is None or worker.done():
                 idle_switch = asyncio.create_task(apply_model_switch())
 

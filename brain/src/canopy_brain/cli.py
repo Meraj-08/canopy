@@ -414,6 +414,7 @@ async def _cmd_run(args: argparse.Namespace) -> int:
         local_only=args.local_only,
         subscription_allow_cloud=args.subscription_allow_cloud,
         subscription_allow_fallback=args.subscription_allow_fallback,
+        subscription_provider_billing=args.subscription_provider_billing,
     )
     try:
         out = await session.run_task(args.text)
@@ -497,6 +498,9 @@ def main(argv: list[str] | None = None) -> int:
     for planner_parser in (p_run, p_serve):
         planner_parser.add_argument("--subscription-allow-cloud", action="store_true",
                                     help="Allow planner data to reach explicitly selected subscription providers")
+        planner_parser.add_argument("--subscription-provider-billing", metavar="PRIMARY_ROUTE",
+                                    help="Allow provider-managed billing for the selected primary only. "
+                                         "Provider credits or automatic reload may cost money.")
         planner_parser.add_argument("--subscription-allow-fallback", action="store_true",
                                     help="Advance along the explicit subscription chain on quota exhaustion")
 
@@ -545,6 +549,8 @@ def main(argv: list[str] | None = None) -> int:
         report, status = asyncio.run(bridge(args.action, args.route, allow_cloud=args.allow_cloud))
         print(json.dumps(report))
         return status
+    if args.cmd in {"run", "serve"} and args.subscription_provider_billing:
+        print("Provider credits or automatic reload may cost money beyond Canopy’s spend cap.", file=sys.stderr)
     if args.cmd == "run":
         try:
             return asyncio.run(_cmd_run(args))
@@ -562,6 +568,7 @@ def main(argv: list[str] | None = None) -> int:
                 local_only=args.local_only,
                 subscription_allow_cloud=args.subscription_allow_cloud,
                 subscription_allow_fallback=args.subscription_allow_fallback,
+                subscription_provider_billing=args.subscription_provider_billing,
             )
         except ValueError as exc:
             parser.error(str(exc))

@@ -410,7 +410,8 @@ public actor BrainConnection {
     public func switchPlannerModel(
         _ request: PlannerSwitchState.Request,
         fallback: PlannerModelSelection?,
-        allowSubscriptionCloud: Bool
+        allowSubscriptionCloud: Bool,
+        allowProviderManagedBilling: Bool = false
     ) async throws {
         guard state == .connected, sessionID != nil, ownerToken != nil, authority?.isActive == true else {
             throw BrainProtocolError.invalidEnvelope("An authenticated Canopy session is required")
@@ -421,6 +422,7 @@ public actor BrainConnection {
             "subscription_allow_cloud": allowSubscriptionCloud,
         ]
         if let fallback { data["fallback_provider"] = fallback.providerSpec }
+        if allowProviderManagedBilling { data["allow_provider_managed_billing"] = true }
         try await sendEnvelope(type: "planner.model.switch", data: data)
     }
 

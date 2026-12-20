@@ -539,7 +539,6 @@ class CodexSubscriptionAdapterTests(unittest.IsolatedAsyncioTestCase):
             await mod.login(mode="apiKey", binary_path="/bin/codex", transport_factory=spawn)
         self.assertEqual(unsupported_mode.exception.code, "unsupported")
 
-    @patch.object(mod.CodexSubscriptionAdapter, "_read_rate_limits", new=_verified_billing_fixture)
     async def test_isolated_planner_complete_with_png_and_turn_isolation(self):
         observed_image_paths: list[Path] = []
         observed_image_existed: list[bool] = []
@@ -563,12 +562,14 @@ class CodexSubscriptionAdapterTests(unittest.IsolatedAsyncioTestCase):
                 model="gpt-5.4",
                 system="Output Canopy commands.",
                 user="Focus the search bar",
+                allow_provider_managed_billing=True,
                 images=[PNG_FIXTURE, JPEG_FIXTURE],
             )
             out2 = await adapter.complete(
                 model="gpt-5.4",
                 system="Output Canopy commands.",
                 user="Press Enter",
+                allow_provider_managed_billing=True,
                 images=[],
             )
 
@@ -793,6 +794,8 @@ class CodexSubscriptionAdapterTests(unittest.IsolatedAsyncioTestCase):
                 "app-server",
                 "--listen",
                 "stdio://",
+                "-c",
+                'model_provider="openai"',
                 "-c",
                 "mcp_servers={}",
                 "-c",

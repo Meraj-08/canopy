@@ -36,7 +36,8 @@ class SubscriptionAdapter(Protocol):
     async def discover(self) -> RouteEvidence: ...
 
     async def complete(
-        self, *, model: str, system: str, user: str, images: list[bytes]
+        self, *, model: str, system: str, user: str, images: list[bytes],
+        allow_provider_managed_billing: bool = False,
     ) -> str: ...
 
     async def aclose(self) -> None: ...
@@ -134,6 +135,7 @@ async def bridge(action: str, route_id: str, *, allow_cloud: bool) -> tuple[dict
         "models": [],
         "quota_available": None,
         "no_paid_fallback": False,
+        "provider_managed_eligible": False,
     }
     try:
         if not allow_cloud:
@@ -156,6 +158,11 @@ async def bridge(action: str, route_id: str, *, allow_cloud: bool) -> tuple[dict
             ],
             quota_available=evidence.quota_available,
             no_paid_fallback=evidence.no_paid_fallback,
+            provider_managed_eligible=(
+                evidence.identity is Identity.SUBSCRIPTION and evidence.billing is Billing.INCLUDED
+                and evidence.provider_managed_eligible is True and evidence.quota_available is True
+                and evidence.exact_routing is True
+            ),
         )
         if not evidence.available or evidence.identity is not Identity.SUBSCRIPTION:
             raise SubscriptionError("auth_required", "Sign in with the provider's subscription account.")

@@ -953,6 +953,7 @@ class GrokSubscriptionAdapter:
             billing=Billing.INCLUDED,
             quota_available=(usage.quota_available if usage is not None else None),
             no_paid_fallback=no_paid_fallback,
+            provider_managed_eligible=config_ok,
             exact_routing=exact_routing,
             local_only=False,
             acp_session=acp_session,
@@ -967,6 +968,7 @@ class GrokSubscriptionAdapter:
         system: str,
         user: str,
         images: list[bytes],
+        allow_provider_managed_billing: bool = False,
     ) -> str:
         """Run one isolated, tool-denied planner turn pinned to ``model`` on the same ACP connection."""
         if self._closed:
@@ -987,7 +989,11 @@ class GrokSubscriptionAdapter:
         evidence = self._evidence
         if evidence is None or not evidence.available or evidence.identity is not Identity.SUBSCRIPTION:
             raise SubscriptionError("auth_required", "Sign in to Grok Build with `grok login --oauth`.")
-        if evidence.billing is not Billing.INCLUDED or not evidence.no_paid_fallback:
+        if evidence.billing is not Billing.INCLUDED or not (
+            evidence.no_paid_fallback or (
+                allow_provider_managed_billing is True and evidence.provider_managed_eligible is True
+            )
+        ):
             raise SubscriptionError(
                 "billing_unverified",
                 "Grok Build could not verify that paid additional usage and auto top-up are disabled.",

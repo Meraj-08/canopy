@@ -6,6 +6,7 @@ struct PlannerCatalogModel: Identifiable {
     let selection: PlannerModelSelection
     let title: String
     let isSelectable: Bool
+    var allowsProviderManagedBilling = false
     var id: PlannerModelSelection { selection }
 }
 
@@ -47,7 +48,9 @@ final class PlannerModelCatalog: ObservableObject {
                         selection: .init(routeID: item.id, modelID: model.id),
                         title: model.id,
                         isSelectable: report.code == "ok" && report.quotaAvailable == true
-                            && report.noPaidFallback && model.capabilities.contains("text")
+                            && report.noPaidFallback && model.capabilities.contains("text"),
+                        allowsProviderManagedBilling: report.providerManagedEligible == true
+                            && report.quotaAvailable == true && model.capabilities.contains("text")
                     )
                 }
             }

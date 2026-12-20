@@ -613,6 +613,8 @@ class SubprocessCodexTransport:
             "--listen",
             "stdio://",
             "-c",
+            'model_provider="openai"',
+            "-c",
             "mcp_servers={}",
             "-c",
             'web_search="disabled"',
@@ -1120,6 +1122,7 @@ class CodexSubscriptionAdapter:
             billing=Billing.INCLUDED,
             quota_available=quota.quota_available,
             no_paid_fallback=quota.no_paid_fallback,
+            provider_managed_eligible=True,
             exact_routing=bool(offers),
             local_only=False,
             acp_session=None,
@@ -1249,6 +1252,7 @@ class CodexSubscriptionAdapter:
         system: str,
         user: str,
         images: list[bytes],
+        allow_provider_managed_billing: bool = False,
     ) -> str:
         """Run one isolated, tool-free, ephemeral planner turn on the verified model."""
         if not isinstance(model, str) or not model or model != model.strip():
@@ -1267,7 +1271,11 @@ class CodexSubscriptionAdapter:
 
         if not evidence.available or evidence.identity is not Identity.SUBSCRIPTION:
             raise SubscriptionError("auth_required", "Sign in with your ChatGPT subscription in Codex.")
-        if evidence.billing is not Billing.INCLUDED or not evidence.no_paid_fallback:
+        if evidence.billing is not Billing.INCLUDED or not (
+            evidence.no_paid_fallback or (
+                allow_provider_managed_billing is True and evidence.provider_managed_eligible is True
+            )
+        ):
             raise SubscriptionError(
                 "billing_unverified",
                 "Codex could not verify that paid overage fallback is disabled.",
@@ -1298,6 +1306,7 @@ class CodexSubscriptionAdapter:
             thread_params: dict[str, Any] = {
                 "cwd": turn_dir.name,
                 "model": model,
+                "modelProvider": "openai",
                 "ephemeral": True,
                 "approvalPolicy": "on-request",
                 "approvalsReviewer": "user",

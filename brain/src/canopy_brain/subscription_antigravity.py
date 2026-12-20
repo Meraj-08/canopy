@@ -194,6 +194,7 @@ class UsageSnapshot:
     overage_or_payg: bool
     overage_explicitly_disabled: bool
     group_availability: Mapping[str, bool]
+    pay_as_you_go: bool = False
 
 
 def resolve_agy_binary(explicit: str | None = None) -> str | None:
@@ -593,12 +594,13 @@ def parse_usage_payload(raw_text: str) -> UsageSnapshot:
         return UsageSnapshot(None, False, False, {})
 
     overage_or_payg = False
+    pay_as_you_go = False
     overage_disabled_flags: list[bool] = []
     bucket_states: dict[str, list[bool]] = {}
     observations: list[bool] = []
 
     def inspect_node(node: Any, parent_name: str = "") -> None:
-        nonlocal overage_or_payg
+        nonlocal overage_or_payg, pay_as_you_go
         if isinstance(node, list):
             for item in node:
                 inspect_node(item, parent_name)
@@ -624,6 +626,8 @@ def parse_usage_payload(raw_text: str) -> UsageSnapshot:
             if isinstance(val, bool):
                 if val:
                     overage_or_payg = True
+                    if key in {"payAsYouGo", "pay_as_you_go"}:
+                        pay_as_you_go = True
                 else:
                     overage_disabled_flags.append(True)
 
@@ -633,6 +637,7 @@ def parse_usage_payload(raw_text: str) -> UsageSnapshot:
                 lower = val.strip().lower()
                 if any(kw in lower for kw in _PAYG_KEYWORDS):
                     overage_or_payg = True
+                    pay_as_you_go = True
 
         entry_avail = _entry_quota_available(node)
         if entry_avail is not None:
@@ -668,6 +673,7 @@ def parse_usage_payload(raw_text: str) -> UsageSnapshot:
         overage_or_payg=overage_or_payg,
         overage_explicitly_disabled=(bool(overage_disabled_flags) and not overage_or_payg),
         group_availability=group_availability,
+        pay_as_you_go=pay_as_you_go,
     )
 
 
@@ -950,6 +956,9 @@ class AntigravitySubscriptionAdapter:
             billing=Billing.INCLUDED,
             quota_available=(usage.quota_available if usage is not None else None),
             no_paid_fallback=no_paid_fallback,
+            provider_managed_eligible=bool(
+                settings.readable and not settings.gcp_configured and usage is not None and not usage.pay_as_you_go
+            ),
             exact_routing=exact_routing,
             local_only=False,
             acp_session=acp_session,
@@ -964,6 +973,7 @@ class AntigravitySubscriptionAdapter:
         system: str,
         user: str,
         images: list[bytes],
+        allow_provider_managed_billing: bool = False,
     ) -> str:
         """Run one isolated, tool-denied planner turn pinned to ``model`` on the same ACP connection."""
         if self._closed:
@@ -984,7 +994,11 @@ class AntigravitySubscriptionAdapter:
         evidence = self._evidence
         if evidence is None or not evidence.available or evidence.identity is not Identity.SUBSCRIPTION:
             raise SubscriptionError("auth_required", "Sign in with your Google Account via `agy login`.")
-        if evidence.billing is not Billing.INCLUDED or not evidence.no_paid_fallback:
+        if evidence.billing is not Billing.INCLUDED or not (
+            evidence.no_paid_fallback or (
+                allow_provider_managed_billing is True and evidence.provider_managed_eligible is True
+            )
+        ):
             raise SubscriptionError(
                 "billing_unverified",
                 "Antigravity could not verify that AI credit overages and Pay-As-You-Go are disabled.",

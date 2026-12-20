@@ -74,6 +74,25 @@ class SubscriptionRuntime(unittest.IsolatedAsyncioTestCase):
                 first.aclose.assert_awaited_once()
                 self.assertEqual(router.budget.report()["spent_usd"], 0)
 
+    async def test_managed_consent_applies_only_to_the_manual_primary(self):
+        for quota in (True, False):
+            primary = adapter(PRIMARY, quota_available=quota, no_paid_fallback=False,
+                              provider_managed_eligible=True)
+            secondary = adapter(SECONDARY, no_paid_fallback=False, provider_managed_eligible=True)
+            primary.complete.side_effect = SubscriptionError("quota_exhausted", "Included quota exhausted")
+            router = ModelRouter(SPECS, subscription_allow_cloud=True, subscription_allow_fallback=True,
+                                 subscription_provider_billing=PRIMARY)
+            with patch("canopy_brain.subscription.make_adapter", side_effect=[primary, secondary]):
+                with self.assertRaises(SubscriptionError) as caught:
+                    await router.stream_plan(prompt="goal")
+            self.assertEqual(caught.exception.code, "billing_unverified")
+            secondary.complete.assert_not_awaited()
+            if quota:
+                self.assertIs(primary.complete.await_args.kwargs["allow_provider_managed_billing"], True)
+                self.assertEqual(router.budget.report()["provider_managed_attempts"], 1)
+            else:
+                primary.complete.assert_not_awaited()
+
     async def test_quota_fallback_is_sticky_only_within_each_task(self):
         exhausted = adapter(PRIMARY, quota_available=False)
         first = adapter(PRIMARY)
@@ -163,7 +182,7 @@ class SubscriptionRuntime(unittest.IsolatedAsyncioTestCase):
         sent = asyncio.Queue()
         waiting = asyncio.Event()
         release = asyncio.Event()
-        sub = adapter(SECONDARY)
+        sub = adapter(SECONDARY, no_paid_fallback=False, provider_managed_eligible=True)
 
         class Socket:
             async def __aiter__(self):
@@ -203,7 +222,8 @@ class SubscriptionRuntime(unittest.IsolatedAsyncioTestCase):
                 await read("task.started")
                 await asyncio.wait_for(waiting.wait(), 2)
                 submit("planner.model.switch", sid, request_id=request_id,
-                       provider=f"{SECONDARY}:model", subscription_allow_cloud=True)
+                       provider=f"{SECONDARY}:model", subscription_allow_cloud=True,
+                       allow_provider_managed_billing=True)
                 pending = await read("planner.model.switch.result")
                 self.assertEqual(pending.data, {"request_id": request_id, "status": "pending"})
                 create.assert_not_called()
@@ -215,6 +235,7 @@ class SubscriptionRuntime(unittest.IsolatedAsyncioTestCase):
                 outcome = await read("task.updated")
                 self.assertEqual(outcome.data["task"]["provider"], f"{SECONDARY}:model")
                 sub.complete.assert_awaited_once()
+                self.assertIs(sub.complete.await_args.kwargs["allow_provider_managed_billing"], True)
                 self.assertEqual(sub.complete.await_args.kwargs["user"], "Continue from verified feedback")
             finally:
                 received.put_nowait(None)
@@ -230,7 +251,7 @@ class SubscriptionCLI(unittest.TestCase):
             "grok-acp": subscription_grok.GrokSubscriptionAdapter,
         }
         for route, adapter_class in fixtures.items():
-            evidence = adapter(route).discover.return_value
+            evidence = adapter(route, no_paid_fallback=False, provider_managed_eligible=True).discover.return_value
             if route in {"codex-app-server", "codex-acp"}:
                 evidence = replace(evidence, acp_session=None)
             with self.subTest(route=route), patch.object(
@@ -238,14 +259,17 @@ class SubscriptionCLI(unittest.TestCase):
             ), patch.object(adapter_class, "complete", return_value='say "ready"') as complete:
                 output = io.StringIO()
                 with redirect_stdout(output):
-                    self.assertEqual(main(["subscription", "status", "--route", route, "--allow-cloud"]), 0)
+                    self.assertEqual(main(["subscription", "status", "--route", route, "--allow-cloud"]), 1)
                 report = json.loads(output.getvalue())
-                self.assertEqual((report["route_id"], report["code"]), (route, "ok"))
+                self.assertEqual((report["route_id"], report["code"]), (route, "billing_unverified"))
+                self.assertTrue(report["provider_managed_eligible"])
                 output = io.StringIO()
                 with redirect_stdout(output):
                     self.assertEqual(main([
                         "run", "--text", "Highlight the search bar and guide me",
                         "--provider", f"{route}:model", "--subscription-allow-cloud",
+                        "--subscription-provider-billing", route,
                     ]), 0)
                 self.assertTrue(json.loads(output.getvalue())["results"])
                 complete.assert_awaited_once()
+                self.assertIs(complete.await_args.kwargs["allow_provider_managed_billing"], True)

@@ -161,24 +161,33 @@ final class LiveSessionController: ObservableObject {
         if connection != nil { detachSession() }
     }
 
-    func selectPlannerModel(_ model: PlannerModelSelection?) {
+    private var pendingProviderManagedBilling = false
+
+    func selectPlannerModel(_ model: PlannerModelSelection?, allowProviderManagedBilling: Bool = false) {
         guard canSelectPlannerModel, model.map(canSelectPlannerModel(_:)) ?? !isRunning else { return }
         plannerSelectionError = nil
+        if allowProviderManagedBilling {
+            guard let model, plannerCatalog.providers.flatMap(\.models).contains(where: {
+                $0.selection == model && $0.allowsProviderManagedBilling
+            }) else { return }
+        }
         if let model, isSubscriptionModel(model), (plannerLocalOnly || !plannerCloudConsent) {
             plannerSelectionError = "Enable subscription planner access in Settings before choosing this model."
             return
         }
         guard isRunning else {
-            persistPlannerModel(model)
+            persistPlannerModel(model, allowProviderManagedBilling: allowProviderManagedBilling)
             if connection != nil { detachSession() }
             return
         }
         guard let model, let conn = connection, let request = plannerSwitch.begin(model) else { return }
+        pendingProviderManagedBilling = allowProviderManagedBilling
         Task {
             guard connection === conn else { return }
             do {
                 try await conn.switchPlannerModel(request, fallback: effectiveFallback(for: model),
-                                                  allowSubscriptionCloud: plannerCloudConsent)
+                                                  allowSubscriptionCloud: plannerCloudConsent,
+                                                  allowProviderManagedBilling: allowProviderManagedBilling)
             } catch {
                 guard connection === conn else { return }
                 plannerSwitch.finish(id: request.id, error: "Could not send the model switch request.")
@@ -186,9 +195,11 @@ final class LiveSessionController: ObservableObject {
         }
     }
 
-    private func persistPlannerModel(_ model: PlannerModelSelection?) {
+    private func persistPlannerModel(_ model: PlannerModelSelection?, allowProviderManagedBilling: Bool = false) {
         preferredPlannerModel = model
         UserDefaults.standard.set(model?.providerSpec, forKey: "canopy.preferredPlannerModel")
+        UserDefaults.standard.set(allowProviderManagedBilling ? model?.providerSpec : nil,
+                                  forKey: "canopy.providerManagedPlannerModel")
         UserDefaults.standard.removeObject(forKey: "canopy.savedRouteDigest")
     }
 
@@ -740,7 +751,10 @@ final class LiveSessionController: ObservableObject {
                 maxSpendUSD: maxSpendUSD,
                 localOnly: localOnly,
                 subscriptionAllowCloud: subscription,
-                subscriptionAllowFallback: fallback != nil
+                subscriptionAllowFallback: fallback != nil,
+                subscriptionProviderBilling: subscription && preferred?.providerSpec ==
+                    UserDefaults.standard.string(forKey: "canopy.providerManagedPlannerModel")
+                    ? preferred?.routeID : nil
             )
             let brainAlreadyRunning = await processManager.isRunning
             let activePlan = await processManager.activePlan
@@ -870,7 +884,7 @@ final class LiveSessionController: ObservableObject {
                     return
                 }
                 plannerSwitch.finish(id: id)
-                persistPlannerModel(pending.model)
+                persistPlannerModel(pending.model, allowProviderManagedBilling: pendingProviderManagedBilling)
             case "failed":
                 let message = switch code {
                 case "auth_required": "Sign in before switching to this model."

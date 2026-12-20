@@ -225,6 +225,7 @@ class RouteEvidence:
     exact_routing: bool = False
     local_only: bool = False
     acp_session: AcpSession | None = None
+    provider_managed_eligible: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -235,6 +236,7 @@ class RouteRequest:
     required: frozenset[Capability] = frozenset({Capability.TEXT})
     allow_cloud: bool = False
     upstream: str | None = None
+    allow_provider_managed_billing: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -339,7 +341,10 @@ def select_route(request: RouteRequest, evidence: RouteEvidence | None = None) -
         return Readiness("route_unavailable", route.setup)
     if evidence.identity is not route.identity:
         return Readiness("identity_unverified", route.setup)
-    if evidence.billing is not request.billing or evidence.no_paid_fallback is not True:
+    managed = (request.allow_provider_managed_billing is True
+               and route.identity is Identity.SUBSCRIPTION
+               and evidence.provider_managed_eligible is True)
+    if evidence.billing is not request.billing or (evidence.no_paid_fallback is not True and not managed):
         return Readiness("billing_unverified", "Verify the active billing mode and absence of paid fallback.")
     if route.privacy is Privacy.LOCAL:
         if evidence.local_only is not True:

@@ -173,6 +173,7 @@ def compute_route_digest(
     strict_cap: bool = True,
     subscription_allow_cloud: bool = False,
     subscription_allow_fallback: bool = False,
+    subscription_provider_billing: str | None = None,
 ) -> str:
     """Deterministic SHA-256 digest of the effective routing and budget configuration."""
     payload = {
@@ -194,6 +195,8 @@ def compute_route_digest(
     if any(spec.vendor in subscription.SUBSCRIPTION_ROUTES for spec in specs):
         payload["subscription_allow_cloud"] = subscription_allow_cloud
         payload["subscription_allow_fallback"] = subscription_allow_fallback
+        if subscription_provider_billing:
+            payload["subscription_provider_billing"] = subscription_provider_billing
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
@@ -237,6 +240,7 @@ class BudgetGuard:
     reserved_tokens: int = 0
     calls: int = 0
     failed_attempts: int = 0
+    provider_managed_attempts: int = 0
     reservations: list[BudgetReservation] = field(default_factory=list)
     _seq: int = 0
 
@@ -345,6 +349,7 @@ class BudgetGuard:
         return {
             "calls": self.calls,
             "failed_attempts": self.failed_attempts,
+            "provider_managed_attempts": self.provider_managed_attempts,
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
             "spent_usd": round(self.spent_usd, 6),
@@ -658,6 +663,7 @@ class SubscriptionPlannerAdapter(BaseAdapter):
 
     async def _check(
         self, adapter: subscription.SubscriptionAdapter, *, image: bool, allow_cloud: bool,
+        managed_billing: bool = False,
     ) -> None:
         required = {Capability.TEXT}
         if image:
@@ -666,6 +672,7 @@ class SubscriptionPlannerAdapter(BaseAdapter):
         request = RouteRequest(
             route, self.spec.model, Billing.INCLUDED,
             required=frozenset(required), allow_cloud=allow_cloud,
+            allow_provider_managed_billing=managed_billing,
         )
         evidence = await adapter.discover()
         readiness = select_route(request, evidence)
@@ -675,10 +682,10 @@ class SubscriptionPlannerAdapter(BaseAdapter):
         if not readiness.ready and readiness.acp_config is None:
             raise subscription.SubscriptionError(readiness.code, readiness.detail)
 
-    async def probe(self) -> None:
+    async def probe(self, *, managed_billing: bool = False) -> None:
         async with asyncio.timeout(20):
             async with subscription.open_adapter(self.spec.vendor) as adapter:
-                await self._check(adapter, image=False, allow_cloud=True)
+                await self._check(adapter, image=False, allow_cloud=True, managed_billing=managed_billing)
 
     async def plan(
         self,
@@ -688,16 +695,18 @@ class SubscriptionPlannerAdapter(BaseAdapter):
         frame: bytes | None,
         before_prompt: Callable[[], None],
         allow_cloud: bool,
+        managed_billing: bool = False,
     ) -> str:
         async with asyncio.timeout(30):
             async with subscription.open_adapter(self.spec.vendor) as adapter:
-                await self._check(adapter, image=frame is not None, allow_cloud=allow_cloud)
+                await self._check(adapter, image=frame is not None, allow_cloud=allow_cloud, managed_billing=managed_billing)
                 if frame is not None and subscription.image_mime_type(frame) is None:
                     raise subscription.SubscriptionError("unsupported", "Subscription planner images must be JPEG or PNG.")
                 before_prompt()
                 return await adapter.complete(
                     model=self.spec.model, system=system, user=prompt,
                     images=[frame] if frame is not None else [],
+                    **({"allow_provider_managed_billing": True} if managed_billing else {}),
                 )
 
 
@@ -750,6 +759,7 @@ class ModelRouter:
         cooldown_s: float = 30.0,
         subscription_allow_cloud: bool = False,
         subscription_allow_fallback: bool = False,
+        subscription_provider_billing: str | None = None,
         subscription_snapshot: Callable[[], object] | None = None,
         subscription_audit: Callable[[str, str, bool], None] | None = None,
     ) -> None:
@@ -759,6 +769,12 @@ class ModelRouter:
         self.has_subscription = validate_subscription_chain(specs)
         self.subscription_allow_cloud = subscription_allow_cloud
         self.subscription_allow_fallback = subscription_allow_fallback
+        if subscription_provider_billing is not None and (
+            subscription_provider_billing not in subscription.SUBSCRIPTION_ROUTES - {"claude-code"}
+            or subscription_provider_billing != specs[0].vendor
+        ):
+            raise ValueError("Provider-managed billing must name the explicitly selected primary subscription route.")
+        self.subscription_provider_billing = subscription_provider_billing
         self.subscription_snapshot = subscription_snapshot
         self.subscription_audit = subscription_audit
         self._task_route: ContextVar[int | None] = ContextVar("task_route", default=None)
@@ -774,13 +790,14 @@ class ModelRouter:
         self.before_planner_turn: Callable[[], Awaitable[None]] | None = None
         self.on_planner_success: Callable[[str], Awaitable[None]] | None = None
 
-    def select_subscription(self, specs: list[ProviderSpec]) -> None:
+    def select_subscription(self, specs: list[ProviderSpec], *, managed_billing: bool = False) -> None:
         self.has_subscription = validate_subscription_chain(specs)
         self.specs = specs
         self.adapters = [build_adapter(spec, egress=self.egress) for spec in specs]
         self._circuits = {spec.full_name: _CircuitState() for spec in specs}
         self.subscription_allow_cloud = True
         self.subscription_allow_fallback = len(specs) > 1
+        self.subscription_provider_billing = specs[0].vendor if managed_billing else None
         if self._task_route.get() is not None:
             self._task_route.set(0)
 
@@ -865,6 +882,7 @@ class ModelRouter:
             t0 = time.perf_counter()
             lines: list[str] = []
             submitted = False
+            managed_billing = index == 0 and self.subscription_provider_billing == adapter.spec.vendor
 
             def before_prompt() -> None:
                 nonlocal submitted
@@ -874,12 +892,15 @@ class ModelRouter:
                 if self.subscription_audit:
                     self.subscription_audit(name, prompt, frame_jpeg is not None)
                 submitted = True
+                if managed_billing:
+                    self.budget.provider_managed_attempts += 1
 
             try:
                 if isinstance(adapter, SubscriptionPlannerAdapter):
                     output = await adapter.plan(
                         prompt=prompt, system=system, frame=frame_jpeg,
                         before_prompt=before_prompt, allow_cloud=self.subscription_allow_cloud,
+                        managed_billing=managed_billing,
                     )
                     lines = [line.strip() for line in output.splitlines() if line.strip()]
                     for line in lines:

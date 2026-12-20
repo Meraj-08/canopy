@@ -71,6 +71,7 @@ public struct PlannerProviderReport: Decodable, Equatable, Sendable {
     public let models: [Model]
     public let quotaAvailable: Bool?
     public let noPaidFallback: Bool
+    public let providerManagedEligible: Bool?
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion = "schema_version"
@@ -78,6 +79,7 @@ public struct PlannerProviderReport: Decodable, Equatable, Sendable {
         case code, models
         case quotaAvailable = "quota_available"
         case noPaidFallback = "no_paid_fallback"
+        case providerManagedEligible = "provider_managed_eligible"
     }
 
     public static func decode(_ data: Data, for routeID: String) throws -> Self {

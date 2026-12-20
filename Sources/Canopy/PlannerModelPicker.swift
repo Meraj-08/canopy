@@ -5,6 +5,7 @@ import SwiftUI
 private final class PlannerPickerPresentation: ObservableObject {
     @Published var isPresented = false
     @Published var query = ""
+    @Published var billingChoice: PlannerModelSelection?
 }
 
 struct PlannerModelPicker: View {
@@ -134,6 +135,12 @@ struct PlannerModelPicker: View {
                                     .accessibilityAddTraits(selected ? .isSelected : [])
                                     .disabled(!model.isSelectable || !session.canSelectPlannerModel(model.selection)
                                               || (provider.canSignIn && (!subscriptionCloud || modelCatalog.isRefreshing)))
+                                    if model.allowsProviderManagedBilling && subscriptionCloud && !localOnly {
+                                        Button("Use provider billing for \(model.title)…") {
+                                            presentation.billingChoice = model.selection
+                                        }
+                                        .disabled(!session.canSelectPlannerModel(model.selection) || modelCatalog.isRefreshing)
+                                    }
                                 }
                             }
                         }
@@ -174,6 +181,18 @@ struct PlannerModelPicker: View {
         }
         .padding(14)
         .frame(width: 370)
+        .confirmationDialog("Allow provider-managed billing?", isPresented: Binding(
+            get: { presentation.billingChoice != nil },
+            set: { if !$0 { presentation.billingChoice = nil } }
+        ), titleVisibility: .visible, presenting: presentation.billingChoice) { model in
+            Button("Use provider billing") {
+                session.selectPlannerModel(model, allowProviderManagedBilling: true)
+                presentation.isPresented = false
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("Credits or automatic reload may cost money beyond Canopy’s spend cap. This choice applies only when you select this model as the primary.")
+        }
         .task {
             if subscriptionCloud && modelCatalog.reports.isEmpty { await session.refreshPlannerModels() }
         }
