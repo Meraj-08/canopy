@@ -1,6 +1,7 @@
 //! `canopy-windows` CLI entry point supporting `--brain`, `--mode`, `--speed`, and `--self-test`.
 
 use canopy_client_core::backend::{CursorSpeedPreset, DesktopAction, PlatformBackend};
+use canopy_client_core::recipients::recipient_command;
 use canopy_client_core::runner::SessionRunner;
 use canopy_client_core::ws_client::parse_loopback_ws_url;
 use canopy_overlay::raster::PixelFormat;
@@ -11,6 +12,17 @@ use canopy_windows::backend::WindowsBackend;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(result) = recipient_command(&args[1..]) {
+        match result {
+            Ok(output) => print!("{}", output),
+            Err(error) => {
+                eprintln!("{}", error);
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
+
     let mut brain_url = format!("ws://{}:{}/ws", DEFAULT_BRAIN_HOST, DEFAULT_BRAIN_PORT);
     let mut mode = ExecutionMode::DryRun;
     let mut speed = CursorSpeedPreset::Normal;
@@ -90,7 +102,7 @@ fn main() {
             )
             .expect("dispatch");
         println!(
-            "canopy-windows self-test OK | mode={} | caps={:?} | overlay_frames={} | {}",
+            "canopy-windows self-test OK | no connection or frame sent | mode={} | caps={:?} | overlay_frames={} | {}",
             mode.as_str(),
             caps,
             runner.backend.overlay.frames_presented,
@@ -100,7 +112,7 @@ fn main() {
     }
 
     println!(
-        "canopy-windows ready | brain={} | mode={} | speed={:?} | caps={:?}",
+        "canopy-windows ready | no connection or frame sent | --frame-recipients list | brain={} | mode={} | speed={:?} | caps={:?}",
         brain_url,
         mode.as_str(),
         speed,

@@ -97,6 +97,7 @@ pub struct FakeBackend {
     pub overlay_clears: usize,
     pub held_inputs_released: usize,
     pub frame_fill_luma: u8,
+    pub frames_captured: usize,
 }
 
 impl Default for FakeBackend {
@@ -122,6 +123,7 @@ impl Default for FakeBackend {
             overlay_clears: 0,
             held_inputs_released: 0,
             frame_fill_luma: 40,
+            frames_captured: 0,
         }
     }
 }
@@ -150,6 +152,7 @@ impl PlatformBackend for FakeBackend {
     }
 
     fn capture_frame(&mut self, now_ms: u64) -> Result<CapturedFrame, String> {
+        self.frames_captured += 1;
         let w = 64u32;
         let h = 64u32;
         Ok(CapturedFrame {

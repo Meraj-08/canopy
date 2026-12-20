@@ -1,6 +1,7 @@
 //! `canopy-linux` CLI entry point supporting `--brain`, `--mode`, `--speed`, `--session`, and `--self-test`.
 
 use canopy_client_core::backend::{CursorSpeedPreset, DesktopAction, PlatformBackend};
+use canopy_client_core::recipients::recipient_command;
 use canopy_client_core::runner::SessionRunner;
 use canopy_client_core::ws_client::parse_loopback_ws_url;
 use canopy_linux::backend::LinuxBackend;
@@ -12,6 +13,17 @@ use canopy_protocol::{DispatchPermit, ExecutionMode, DEFAULT_BRAIN_HOST, DEFAULT
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(result) = recipient_command(&args[1..]) {
+        match result {
+            Ok(output) => print!("{}", output),
+            Err(error) => {
+                eprintln!("{}", error);
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
+
     let mut brain_url = format!("ws://{}:{}/ws", DEFAULT_BRAIN_HOST, DEFAULT_BRAIN_PORT);
     let mut mode = ExecutionMode::DryRun;
     let mut speed = CursorSpeedPreset::Normal;
@@ -101,7 +113,7 @@ fn main() {
             )
             .expect("dispatch");
         println!(
-            "canopy-linux self-test OK | session={} | mode={} | caps={:?} | overlay_frames={} | {}",
+            "canopy-linux self-test OK | no connection or frame sent | session={} | mode={} | caps={:?} | overlay_frames={} | {}",
             server.as_str(),
             mode.as_str(),
             caps,
@@ -112,7 +124,7 @@ fn main() {
     }
 
     println!(
-        "canopy-linux ready | session={} | brain={} | mode={} | speed={:?} | caps={:?}",
+        "canopy-linux ready | no connection or frame sent | --frame-recipients list | session={} | brain={} | mode={} | speed={:?} | caps={:?}",
         server.as_str(),
         brain_url,
         mode.as_str(),
