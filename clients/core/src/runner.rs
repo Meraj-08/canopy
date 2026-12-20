@@ -54,6 +54,7 @@ impl<B: PlatformBackend> SessionRunner<B> {
         store: RecipientStore,
         current: impl Fn() -> Option<FrameRoute> + Send + Sync + 'static,
     ) {
+        self.frame_gate.reset_baseline();
         self.frame_access = Some(FrameAccess { expected, current: Box::new(current), store });
     }
 

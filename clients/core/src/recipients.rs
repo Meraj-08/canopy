@@ -1,14 +1,42 @@
 //! Direct hosted screen recipients. Never infer the route from a loopback brain URL.
 
 use std::env;
-use std::fs::{self, File, Metadata, OpenOptions};
+use std::fs::{self, Metadata, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 #[cfg(windows)]
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+// Stable Rust does not yet expose Windows MetadataExt::number_of_links.
+#[cfg(windows)]
+fn single_link_file(file: &fs::File) -> bool {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+
+    // BY_HANDLE_FILE_INFORMATION. Each FILETIME is two DWORDs.
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileInformation {
+        attributes: u32,
+        times: [[u32; 2]; 3],
+        volume_serial: u32,
+        size: [u32; 2],
+        links: u32,
+        file_index: [u32; 2],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(handle: RawHandle, info: *mut FileInformation) -> i32;
+    }
+
+    let mut info = FileInformation::default();
+    // SAFETY: the borrowed file remains open and info is a writable Win32 output buffer.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    ok != 0 && info.links == 1 && info.attributes & 0x400 == 0
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Recipient {
@@ -157,13 +185,27 @@ impl RecipientStore {
         if !meta.is_file() || meta.len() != expected.len() as u64 {
             return Err(UNSAFE.into());
         }
-        #[cfg(unix)]
-        if meta.mode() & 0o077 != 0 || meta.nlink() != 1 || meta.uid() != fs::metadata(dir).map_err(|_| UNSAFE)?.uid() {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+        let file = options.open(path).map_err(|_| UNSAFE)?;
+        #[cfg(windows)]
+        if !single_link_file(&file) {
             return Err(UNSAFE.into());
         }
+        #[cfg(unix)]
+        {
+            let opened = file.metadata().map_err(|_| UNSAFE)?;
+            if opened.dev() != meta.dev() || opened.ino() != meta.ino()
+                || opened.mode() & 0o077 != 0 || opened.nlink() != 1
+                || opened.uid() != fs::metadata(dir).map_err(|_| UNSAFE)?.uid()
+            {
+                return Err(UNSAFE.into());
+            }
+        }
         let mut data = Vec::new();
-        File::open(path).map_err(|_| UNSAFE)?
-            .take(expected.len() as u64 + 1)
+        file.take(expected.len() as u64 + 1)
             .read_to_end(&mut data).map_err(|_| UNSAFE)?;
         if data != expected.as_bytes() {
             return Err(UNSAFE.into());
@@ -268,7 +310,7 @@ fn manage(args: &[String]) -> Result<String, String> {
 mod tests {
     use super::*;
     use crate::backend::FakeBackend;
-    use crate::frame_gate::FrameDecision;
+    use crate::frame_gate::{FrameDecision, FrameGate};
     use crate::runner::SessionRunner;
     use canopy_protocol::ExecutionMode;
     use std::sync::{Arc, Mutex};
@@ -365,6 +407,36 @@ mod tests {
             assert!(session.poll_frame(2).is_err());
             assert_eq!(session.backend.frames_captured, 1);
         }
+    }
+
+    #[test]
+    fn rebinding_a_new_route_starts_a_fresh_frame_baseline() {
+        let fixture = Fixture::new("baseline");
+        let mut session = runner();
+        session.frame_gate = FrameGate::new(12, 8000);
+        for (id, now) in [("a", 0), ("b", 1000)] {
+            let route = FrameRoute::verified_local(&id.repeat(64)).unwrap();
+            bind(&mut session, &route, &fixture.0);
+            assert_eq!(session.poll_frame(now).unwrap(), Some(FrameDecision::SendInitial));
+            assert_eq!(session.poll_frame(now + 1).unwrap(), None);
+        }
+        assert_eq!(session.frame_gate.diff_threshold, 12);
+        assert_eq!(session.frame_gate.heartbeat_interval_ms, 8000);
+    }
+
+    #[test]
+    fn a_hard_link_is_not_an_independent_grant() {
+        let first = Fixture::new("first");
+        let second = Fixture::new("second");
+        first.0.grant(Recipient::OpenAi).unwrap();
+        let dir = second.0.directory(true).unwrap().unwrap();
+        fs::hard_link(first.0.profile.join(STORE_DIR).join("openai"), dir.join("openai")).unwrap();
+        assert!(second.0.granted(Recipient::OpenAi).is_err());
+        let route = FrameRoute::hosted(&"a".repeat(64), &["openai"]).unwrap();
+        let mut session = runner();
+        bind(&mut session, &route, &second.0);
+        assert!(session.poll_frame(1).is_err());
+        assert_eq!(session.backend.frames_captured, 0);
     }
 
     #[test]
