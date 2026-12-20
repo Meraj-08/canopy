@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 /// Four-step first-run setup flow from Canopy Target Architecture Section 5.
 public enum FirstRunStep: Int, CaseIterable, Codable, Sendable {
@@ -354,15 +355,145 @@ public struct FirstRunDependencies: Sendable {
     }
 }
 
-/// Complete state & business logic for Canopy's 4-step first-run onboarding flow.
+/// Stable resume keys. Agent and Share occupy the first of three tabs.
+public enum SetupPage: String, CaseIterable, Codable, Sendable {
+    case agent, share, permissions, voice, practice
+
+    public var canSkip: Bool { self == .agent || self == .voice }
+}
+
+private struct SetupDisclosure: Codable, Equatable {
+    let recipients: [RoleRouteConfiguration]
+    let mode: String
+    let localOnly: Bool
+    let cap: Double
+}
+
+private struct SetupDraft: Codable {
+    let autoResume: Bool
+    let page: SetupPage
+    let routes: [RouteRole: RoleRouteConfiguration]
+    let mode: String
+    let localOnly: Bool
+    let cap: Double
+    let inputs: InputModalityPreferences
+    let accepted: SetupDisclosure?
+    let baseline: Data
+}
+
+
 @MainActor
 public final class FirstRunSetupModel: ObservableObject {
     public static let roleRoutesDefaultsKey = "canopy.roleRoutesJSON"
     public static let inputPrefsDefaultsKey = "canopy.inputPreferencesJSON"
 
+    private static let resumeKey = "canopy.setup.draft.v1"
+    private static let completedKey = "canopy.setup.completed"
+    @Published public private(set) var page: SetupPage = .agent
+    private var accepted: SetupDisclosure?
+    private var baseline: Data?
+    private var finished = false
+    private var autoResume = false
+
+    public static func shouldPresentSetup(defaults: UserDefaults, hasPriorData: Bool) -> Bool {
+        if defaults.bool(forKey: completedKey) { return false }
+        if let data = defaults.data(forKey: resumeKey),
+           let draft = try? JSONDecoder().decode(SetupDraft.self, from: data) { return draft.autoResume }
+        return !hasPriorData && !defaults.dictionaryRepresentation().keys.contains { $0.hasPrefix("canopy.") }
+    }
+
+    // Keep an interrupted draft separate from the runtime. Changes made in Settings
+    // or the HUD take precedence over a stale draft, including a revoked Drive grant.
+    private func runtimeSnapshot() -> Data {
+        let keys = [Self.roleRoutesDefaultsKey, Self.inputPrefsDefaultsKey, "canopy.localOnly",
+                    "canopy.maxSpendUSD", "canopy.driveConsent", "canopy.integrationMode",
+                    "canopy.providerChain", "canopy.preferredPlannerModel", "canopy.plannerFallback"]
+        let values: [Any] = keys.map { defaults.object(forKey: $0) ?? [] }
+        let data = try? PropertyListSerialization.data(fromPropertyList: values, format: .binary, options: 0)
+        return Data(SHA256.hash(data: data ?? Data()))
+    }
+
+    public func beginSetup(autoResume: Bool = false) {
+        guard baseline == nil else { return }
+        self.autoResume = autoResume
+        baseline = runtimeSnapshot()
+        inputPreferences.inputAuthorityOptIn = defaults.bool(forKey: "canopy.driveConsent")
+        guard let data = defaults.data(forKey: Self.resumeKey),
+              let draft = try? JSONDecoder().decode(SetupDraft.self, from: data),
+              draft.baseline == baseline,
+              RouteRole.allCases.allSatisfy({ draft.routes[$0]?.role == $0 }) else { return }
+        self.autoResume = draft.autoResume
+        roleRoutes = draft.routes
+        integrationMode = BrainIntegrationMode(rawValue: draft.mode) ?? .canopyUsesPlanner
+        noRemoteSharing = draft.localOnly
+        maxSpendUSD = draft.cap
+        inputPreferences = draft.inputs
+        accepted = draft.accepted
+        page = draft.page
+        if page != .agent && !disclosureCovered { page = .share }
+    }
+
+    public func rememberSetup() {
+        guard let baseline, !finished else { return }
+        let draft = SetupDraft(autoResume: autoResume, page: page, routes: roleRoutes, mode: integrationMode.rawValue,
+                               localOnly: noRemoteSharing, cap: maxSpendUSD, inputs: inputPreferences,
+                               accepted: accepted, baseline: baseline)
+        if let data = try? JSONEncoder().encode(draft) { defaults.set(data, forKey: Self.resumeKey) }
+    }
+
+    // Include every recipient and fallback, excluding transient probe timestamps.
+    private var disclosure: SetupDisclosure {
+        let routes: [RoleRouteConfiguration] = RouteRole.allCases.compactMap { role in
+            guard var route = roleRoutes[role] else { return nil }
+            route.readiness = RouteCatalog.unconfigured(for: role).readiness
+            return route
+        }
+        return SetupDisclosure(recipients: routes, mode: integrationMode.rawValue,
+                               localOnly: noRemoteSharing, cap: maxSpendUSD)
+    }
+
+    public var disclosureCovered: Bool { accepted == disclosure }
+    private var runtimeUnchanged: Bool { baseline == runtimeSnapshot() }
+
+    public func back() {
+        guard !finished else { return }
+        switch page {
+        case .agent: return
+        case .share: page = .agent
+        case .permissions: page = .share
+        case .voice: page = .permissions
+        case .practice: page = .voice
+        }
+        rememberSetup()
+    }
+
+    public func advance(skipping: Bool = false) {
+        guard !finished, !skipping || page.canSkip else { return }
+        switch page {
+        case .agent: page = .share
+        case .share:
+            accepted = disclosure
+            page = .permissions
+        case .permissions: page = disclosureCovered ? .voice : .share
+        case .voice: page = disclosureCovered ? .practice : .share
+        case .practice: return
+        }
+        rememberSetup()
+    }
+
+    public func finishSetup() -> Bool {
+        guard !finished, page == .practice, disclosureCovered, runtimeUnchanged else { return false }
+        persist()
+        finished = true
+        defaults.set(true, forKey: Self.completedKey)
+        defaults.removeObject(forKey: Self.resumeKey)
+        return true
+    }
+
     @Published public var step: FirstRunStep = .inputAndConsent
     @Published public var inputPreferences: InputModalityPreferences {
         didSet {
+            preflightReport = nil
             reevaluateAllRoutes()
         }
     }
@@ -395,6 +526,7 @@ public final class FirstRunSetupModel: ObservableObject {
     private var practiceAuthority: LiveExecutionAuthority?
 
     private let defaults: UserDefaults
+    private let checkStoredKeys: Bool
     private let secretStore: any SecretStoring
     private let deps: FirstRunDependencies
     private var injectedProbes: [RouteRole: RouteProbeResult] = [:]
@@ -402,9 +534,11 @@ public final class FirstRunSetupModel: ObservableObject {
     public init(
         defaults: UserDefaults = .standard,
         secretStore: any SecretStoring = KeychainStore(),
+        checkStoredKeys: Bool = true,
         dependencies: FirstRunDependencies = FirstRunDependencies()
     ) {
         self.defaults = defaults
+        self.checkStoredKeys = checkStoredKeys
         self.secretStore = secretStore
         self.deps = dependencies
         self.permissions = dependencies.permissionProvider()
@@ -604,7 +738,18 @@ public final class FirstRunSetupModel: ObservableObject {
     }
 
     private func markRouteConfigurationChanged() {
-        defaults.removeObject(forKey: "canopy.savedRouteDigest")
+        if disclosureCovered {
+            reevaluateAllRoutes()
+            return
+        }
+        accepted = nil
+        preflightReport = nil
+        consentedToTestPayloadNetworkCost = false
+        if baseline == nil { defaults.removeObject(forKey: "canopy.savedRouteDigest") }
+        if page != .agent {
+            page = .share
+            rememberSetup()
+        }
         handshakeState = .pendingNewHandshake(reason: "Route or spend cap changed; new brain handshake required.")
         reevaluateAllRoutes()
     }
@@ -626,7 +771,7 @@ public final class FirstRunSetupModel: ObservableObject {
             permissions: permissions,
             microphoneOptIn: inputPreferences.microphoneOptIn,
             screenImagesOptIn: inputPreferences.screenImagesOptIn,
-            secretStore: secretStore,
+            secretStore: checkStoredKeys ? secretStore : nil,
             maxSpendUSD: maxSpendUSD,
             strictSpendCap: true,
             taskRequiresVision: taskRequiresVision,
@@ -849,7 +994,7 @@ public final class FirstRunSetupModel: ObservableObject {
     public func grantDriveSeparatelyForPractice() {
         practiceState.connectionKind = currentPracticeConnectionKind()
         practiceState.driveGrantedSeparately = true
-        inputPreferences.inputAuthorityOptIn = true
+        // Practice consent never changes the actual Drive preference.
 
         // Simulation / Dry Run NEVER grants live OS write authority.
         guard practiceState.connectionKind.isLiveConnection,

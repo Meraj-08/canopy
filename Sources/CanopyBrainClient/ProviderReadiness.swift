@@ -581,7 +581,7 @@ public enum RouteReadinessEvaluator {
         permissions: PermissionSnapshot,
         microphoneOptIn: Bool,
         screenImagesOptIn: Bool,
-        secretStore: any SecretStoring,
+        secretStore: (any SecretStoring)?,
         maxSpendUSD: Double,
         strictSpendCap: Bool = true,
         taskRequiresVision: Bool = false,
@@ -624,6 +624,9 @@ public enum RouteReadinessEvaluator {
         }
 
         if route.ownership == .userAPIAccount, let keyEnv = route.keyEnvVar {
+            guard let secretStore else {
+                return stamp(.blocked, "\(keyEnv) not checked. Setup does not read stored keys.")
+            }
             let hasKey = ((try? secretStore.getSecret(for: keyEnv))?.isEmpty == false)
             if !hasKey {
                 return stamp(.blocked, "Missing \(keyEnv) in macOS Keychain.")

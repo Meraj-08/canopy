@@ -349,7 +349,7 @@ struct FirstRunSetupTests {
         model.persist(to: defaults)
         #expect(defaults.bool(forKey: "canopy.localOnly") == true)
         #expect(defaults.string(forKey: "canopy.providerChain") == "fake:demo")
-        #expect(defaults.bool(forKey: "canopy.driveConsent") == true)
+        #expect(defaults.bool(forKey: "canopy.driveConsent") == false)
 
         // Undo cannot run again when content is already restored.
         #expect(model.practiceState.canTrySupportedUndo == false)
@@ -408,5 +408,121 @@ struct FirstRunSetupTests {
         let consented = model.runPreflightChecks()
         let planningConsented = try #require(consented.items.first { $0.id == "model-planning" })
         #expect(planningConsented.status == .passed)
+    }
+
+    @Test @MainActor func firstLaunchResumeSkipAndFinish() throws {
+        let (defaults, suite) = Self.makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        #expect(FirstRunSetupModel.shouldPresentSetup(defaults: defaults, hasPriorData: false))
+        #expect(!FirstRunSetupModel.shouldPresentSetup(defaults: defaults, hasPriorData: true))
+        let model = Self.makeModel(defaults: defaults)
+        model.beginSetup(autoResume: true)
+        #expect(defaults.persistentDomain(forName: suite)?.isEmpty != false)
+        model.applyPreset(.localOllama)
+        model.apiKeyInput = "unsaved-draft-marker"
+        model.advance(skipping: true)
+        #expect(model.page == .share)
+        model.advance(skipping: true)
+        #expect(model.page == .share)
+        #expect(!model.finishSetup())
+        #expect(!model.disclosureCovered)
+        model.advance()
+        model.advance(skipping: true)
+        #expect(model.page == .permissions)
+        model.advance()
+        #expect(model.page == .voice)
+        #expect(defaults.string(forKey: "canopy.providerChain") == nil)
+        let data = try #require(defaults.data(forKey: "canopy.setup.draft.v1"))
+        #expect(!String(decoding: data, as: UTF8.self).contains("unsaved-draft-marker"))
+        #expect(FirstRunSetupModel.shouldPresentSetup(defaults: defaults, hasPriorData: true))
+
+        let resumed = Self.makeModel(defaults: defaults)
+        resumed.beginSetup()
+        #expect(resumed.page == .voice)
+        #expect(resumed.disclosureCovered)
+        #expect(resumed.currentRouteDigest() == model.currentRouteDigest())
+        resumed.advance(skipping: true)
+        #expect(resumed.page == .practice)
+        resumed.back()
+        resumed.back()
+        #expect(resumed.page == .permissions)
+        resumed.advance()
+        resumed.advance()
+        #expect(resumed.finishSetup())
+        #expect(!resumed.finishSetup())
+        #expect(defaults.string(forKey: "canopy.providerChain") == model.legacyProviderChainString)
+        #expect(!FirstRunSetupModel.shouldPresentSetup(defaults: defaults, hasPriorData: false))
+        let manual = Self.makeModel(defaults: defaults)
+        manual.beginSetup()
+        #expect(manual.page == .agent)
+    }
+
+    @Test @MainActor func changedRecipientRevokesAcknowledgmentAndCostConsent() {
+        let (defaults, suite) = Self.makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("existing", forKey: "canopy.savedRouteDigest")
+        #expect(!FirstRunSetupModel.shouldPresentSetup(defaults: defaults, hasPriorData: false))
+        for role in RouteRole.allCases {
+            let model = Self.makeModel(defaults: defaults)
+            model.beginSetup()
+            model.applyPreset(.localOllama)
+            model.advance()
+            model.advance()
+            model.advance()
+            model.selectRoute(RouteCatalog.localWhisper(), for: .transcription)
+            #expect(model.page == .voice)
+            #expect(model.disclosureCovered)
+            model.consentedToTestPayloadNetworkCost = true
+            model.selectRoute(role == .transcription ? RouteCatalog.openAIWhisper() :
+                                RouteCatalog.openRouterGPT41Mini(for: role), for: role)
+            #expect(model.page == .share)
+            #expect(!model.disclosureCovered)
+            #expect(!model.consentedToTestPayloadNetworkCost)
+            #expect(!model.finishSetup())
+            #expect(defaults.string(forKey: "canopy.savedRouteDigest") == "existing")
+            model.back()
+        }
+    }
+
+    @Test @MainActor func staleDraftCannotRestoreRevokedDriveConsent() {
+        let (defaults, suite) = Self.makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "canopy.driveConsent")
+        let model = Self.makeModel(defaults: defaults)
+        model.beginSetup()
+        for _ in 0..<4 { model.advance() }
+        defaults.set(false, forKey: "canopy.driveConsent")
+        #expect(!model.finishSetup())
+        let reopened = Self.makeModel(defaults: defaults)
+        reopened.beginSetup()
+        #expect(reopened.page == .agent)
+        #expect(!reopened.inputPreferences.inputAuthorityOptIn)
+    }
+
+    @Test @MainActor func reviewingSavedRemoteRouteDoesNotReadSecrets() {
+        struct NoAccess: SecretStoring {
+            func setSecret(_ value: String, for account: String) throws { Issue.record("Unexpected write") }
+            func getSecret(for account: String) throws -> String? {
+                Issue.record("Unexpected read")
+                return nil
+            }
+            func deleteSecret(for account: String) throws { Issue.record("Unexpected delete") }
+            func configuredAccounts(_ accounts: [String]) -> [String] {
+                Issue.record("Unexpected lookup")
+                return []
+            }
+        }
+        let (defaults, suite) = Self.makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let existing = Self.makeModel(defaults: defaults)
+        existing.applyPreset(.geminiWithLocalFallback)
+        existing.persist()
+        let snapshot = existing.permissions
+        let model = FirstRunSetupModel(defaults: defaults, secretStore: NoAccess(), checkStoredKeys: false,
+                                       dependencies: FirstRunDependencies(permissionProvider: { snapshot }))
+        model.beginSetup()
+        model.refreshPermissions()
+        model.advance()
+        #expect(model.roleRoutes[.planning]?.readiness.reason.contains("not checked") == true)
     }
 }
