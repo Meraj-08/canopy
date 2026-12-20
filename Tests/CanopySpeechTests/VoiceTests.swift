@@ -229,3 +229,22 @@ struct VoiceTests {
         #expect(VoiceLanguage.hinglish.whisperCode == "auto")
     }
 }
+
+struct ShortcutVoiceTests {
+    @MainActor @Test func releaseDuringPreparationAndStaleCancellation() throws {
+        // No suspension before cancellation, so no audio or permission APIs run.
+        let voice = VoiceSession()
+        let first = voice.beginShortcut(stillHeld: { false }) { _ in Issue.record("Unexpected draft") }
+        let token = try #require(first)
+        #expect(voice.activity == .preparing)
+        voice.endShortcut(token, review: true)
+        #expect(voice.activity == .cancelled)
+        let second = voice.beginShortcut(stillHeld: { false }) { _ in Issue.record("Unexpected draft") }
+        let next = try #require(second)
+        voice.endShortcut(token, review: false)
+        #expect(voice.ownsShortcut(next))
+        voice.stop()
+        voice.endShortcut(next, review: true)
+        #expect(!voice.isActive)
+    }
+}

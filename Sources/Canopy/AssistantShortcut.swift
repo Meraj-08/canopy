@@ -1,6 +1,7 @@
 import AppKit
 import Carbon
 import Combine
+import CanopySpeech
 
 enum AssistantShortcut: String, CaseIterable {
     case controlSpace, controlOptionSpace, controlShiftSpace, disabled
@@ -54,6 +55,52 @@ enum AssistantShortcut: String, CaseIterable {
     }
 }
 
+struct ShortcutGesture {
+    enum Phase { case idle, tap, waiting, holding, consumed }
+    private(set) var phase = Phase.idle
+    private var started = ContinuousClock.now
+
+    mutating func down(enabled: Bool, available: Bool, now: ContinuousClock.Instant = .now) -> Bool {
+        guard phase == .idle else { return false }
+        started = now
+        phase = enabled ? .waiting : .tap
+        eligible = available
+        return true
+    }
+
+    private var eligible = false
+    mutating func begin(available: Bool) -> Bool {
+        guard phase == .waiting else { return false }
+        phase = eligible && available ? .holding : .consumed
+        return phase == .holding
+    }
+
+    func expired(now: ContinuousClock.Instant = .now) -> Bool {
+        phase != .tap && now - started >= .seconds(30)
+    }
+
+    mutating func release() -> Phase {
+        defer { phase = .idle }
+        return phase
+    }
+
+    mutating func cancel() {
+        if phase != .idle { phase = .consumed }
+    }
+}
+
+@MainActor
+extension GoalDraft {
+    func reviewShortcut(_ transcript: String) {
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            text = transcript
+            reviewingVoice = true
+        } else {
+            pendingTranscript = transcript
+        }
+    }
+}
+
 @MainActor
 final class AssistantShortcutController: NSObject, ObservableObject {
     private static let defaultsKey = "canopy.assistantGlobalShortcut"
@@ -63,24 +110,126 @@ final class AssistantShortcutController: NSObject, ObservableObject {
     @Published private(set) var active: AssistantShortcut?
     @Published private(set) var status = ""
 
-    private let toggle: () -> Void
+    private static let holdKey = "canopy.holdToTalk"
+    @Published private(set) var holdEnabled = UserDefaults.standard.bool(forKey: holdKey)
+    private let assistant: AssistantPanelController
+    private let session: LiveSessionController
+    private var gesture = ShortcutGesture()
+    private var token: UUID?
+    private var watchdog: Task<Void, Never>?
+    private var escapeMonitor: Any?
+    private var visibility: AnyCancellable?
     private var handler: EventHandlerRef?
     private var hotKey: EventHotKeyRef?
 
-    init(toggle: @escaping () -> Void) {
+    init(assistant: AssistantPanelController, session: LiveSessionController) {
         preferred = UserDefaults.standard.string(forKey: Self.defaultsKey)
             .flatMap(AssistantShortcut.init(rawValue:)) ?? .controlSpace
-        self.toggle = toggle
+        self.assistant = assistant
+        self.session = session
+    }
+
+    func setHoldEnabled(_ enabled: Bool) {
+        revoke()
+        holdEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.holdKey)
+    }
+
+    private var available: Bool {
+        assistant.isVisible && session.canRecord && session.pendingApproval == nil
+    }
+
+    private var chordDown: Bool {
+        guard let active else { return false }
+        let flags = CGEventSource.flagsState(.combinedSessionState).rawValue
+        let required = UInt64(active.systemModifiers)
+        return CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(kVK_Space))
+            && flags & required == required
+    }
+
+    private func pressed() {
+        guard gesture.down(enabled: holdEnabled, available: available), holdEnabled else { return }
+        watchdog = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            guard self.chordDown, !self.gesture.expired() else { return self.revoke() }
+            if self.gesture.begin(available: self.available) {
+                self.assistant.showExpanded()
+                self.session.workspaceRecording = false
+                self.token = self.session.reviewedVoice.beginShortcut(stillHeld: { [weak self] in
+                    guard let self else { return false }
+                    return self.gesture.phase == .holding && self.chordDown && !self.gesture.expired()
+                        && self.assistant.isVisible && !self.session.isRunning && !self.session.liveEnabled
+                }) { [weak self] text in
+                    guard let self, self.available, self.holdEnabled else { return }
+                    self.session.draft.reviewShortcut(text)
+                    self.assistant.showExpanded()
+                }
+            }
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+                if !self.chordDown {
+                    // Give Carbon a turn to deliver the normal release.
+                    do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+                    self.revoke()
+                    return
+                }
+                if self.gesture.expired() {
+                    self.cancelHold()
+                    return
+                }
+                if self.session.isRunning || self.session.liveEnabled {
+                    self.cancelHold()
+                }
+            }
+        }
+    }
+
+    private func released() {
+        watchdog?.cancel()
+        watchdog = nil
+        if gesture.expired() || (gesture.phase == .holding && (session.isRunning || session.liveEnabled)) {
+            cancelHold()
+        }
+        switch gesture.release() {
+        case .tap, .waiting: assistant.toggle()
+        case .holding:
+            if let token { session.reviewedVoice.endShortcut(token, review: true) }
+        default: break
+        }
+    }
+
+    private func cancelHold() {
+        gesture.cancel()
+        if let token { session.reviewedVoice.endShortcut(token, review: false) }
+        token = nil
+    }
+
+    private func revoke() {
+        watchdog?.cancel()
+        watchdog = nil
+        cancelHold()
+        gesture = ShortcutGesture()
     }
 
     func start() {
-        var event = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyReleased))
+        visibility = assistant.$isVisible.sink { [weak self] visible in
+            if !visible { self?.cancelHold() }
+        }
+        escapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            if event.keyCode == kVK_Escape { self?.cancelHold() }
+            return event
+        }
+        var events = [kEventHotKeyPressed, kEventHotKeyReleased].map {
+            EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32($0))
+        }
         InstallEventHandler(GetApplicationEventTarget(), { _, event, context in
             guard let event, let context else { return OSStatus(eventNotHandledErr) }
             var identifier = EventHotKeyID()
             let result = GetEventParameter(event, EventParamName(kEventParamDirectObject),
                 EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &identifier)
             guard result == noErr else { return OSStatus(eventNotHandledErr) }
+            let pressed = GetEventKind(event) == UInt32(kEventHotKeyPressed)
             let signature = identifier.signature
             let id = identifier.id
             let controller = Unmanaged<AssistantShortcutController>.fromOpaque(context)
@@ -89,10 +238,11 @@ final class AssistantShortcutController: NSObject, ObservableObject {
                       id == AssistantShortcutController.hotKeyID.id else {
                     return OSStatus(eventNotHandledErr)
                 }
-                controller.takeUnretainedValue().toggle()
+                let shortcut = controller.takeUnretainedValue()
+                if pressed { shortcut.pressed() } else { shortcut.released() }
                 return noErr
             }
-        }, 1, &event, Unmanaged.passUnretained(self).toOpaque(), &handler)
+        }, 2, &events, Unmanaged.passUnretained(self).toOpaque(), &handler)
         refresh()
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(inputSourcesChanged(_:)),
             name: Notification.Name(kTISNotifyEnabledKeyboardInputSourcesChanged as String), object: nil)
@@ -107,6 +257,9 @@ final class AssistantShortcutController: NSObject, ObservableObject {
     }
 
     func stop() {
+        visibility = nil
+        if let escapeMonitor { NSEvent.removeMonitor(escapeMonitor) }
+        escapeMonitor = nil
         DistributedNotificationCenter.default().removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         unregisterHotKey()
@@ -162,6 +315,7 @@ final class AssistantShortcutController: NSObject, ObservableObject {
     }
 
     private func unregisterHotKey() {
+        revoke()
         if let hotKey { UnregisterEventHotKey(hotKey) }
         hotKey = nil
     }

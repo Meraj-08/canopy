@@ -101,6 +101,10 @@ private struct MenuBarHost: View {
             .padding(.vertical, 6)
             HStack {
                 Menu("Shortcut") {
+                    Toggle("Hold to talk and review", isOn: Binding(
+                        get: { shortcut.holdEnabled }, set: { shortcut.setHoldEnabled($0) }
+                    ))
+                    Divider()
                     Picker("Global assistant shortcut", selection: Binding(
                         get: { shortcut.preferred }, set: { shortcut.select($0) }
                     )) {

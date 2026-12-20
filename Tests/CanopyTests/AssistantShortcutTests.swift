@@ -25,3 +25,63 @@ struct AssistantShortcutTests {
         #expect(AssistantShortcut.disabled.candidates.isEmpty)
     }
 }
+
+struct HoldToTalkTests {
+    @Test func tapAndOptOutKeepToggleBehavior() {
+        for enabled in [false, true] {
+            var gesture = ShortcutGesture()
+            let accepted = gesture.down(enabled: enabled, available: false)
+            #expect(accepted)
+            let phase = gesture.release()
+            #expect(phase == (enabled ? .waiting : .tap))
+            let late = gesture.begin(available: true)
+            #expect(!late)
+            let duplicate = gesture.release()
+            #expect(duplicate == .idle)
+        }
+    }
+
+    @Test func repeatCannotExtendDeadlineOrRestartCancelledHold() {
+        let start = ContinuousClock.now
+        var gesture = ShortcutGesture()
+        _ = gesture.down(enabled: true, available: true, now: start)
+        let began = gesture.begin(available: true)
+        #expect(began)
+        let repeated = gesture.down(enabled: true, available: true, now: start + .seconds(29))
+        #expect(!repeated)
+        #expect(!gesture.expired(now: start + .seconds(29)))
+        #expect(gesture.expired(now: start + .seconds(30)))
+        gesture.cancel()
+        let restarted = gesture.down(enabled: true, available: true)
+        #expect(!restarted)
+        let cancelled = gesture.release()
+        #expect(cancelled == .consumed)
+    }
+
+    @Test func busyAtEitherBoundaryConsumesLongPress() {
+        for busy in [true, false] {
+            var gesture = ShortcutGesture()
+            _ = gesture.down(enabled: true, available: !busy)
+            let began = gesture.begin(available: busy)
+            #expect(!began)
+            let phase = gesture.release()
+            #expect(phase == .consumed)
+        }
+    }
+
+    @MainActor @Test func releaseOnlyStagesForReview() {
+        var gesture = ShortcutGesture()
+        _ = gesture.down(enabled: true, available: true)
+        _ = gesture.begin(available: true)
+        let phase = gesture.release()
+        #expect(phase == .holding)
+        let draft = GoalDraft()
+        draft.reviewShortcut("First")
+        #expect(draft.text == "First")
+        #expect(draft.reviewingVoice)
+        draft.text = "Edited"
+        draft.reviewShortcut("Second")
+        #expect(draft.text == "Edited")
+        #expect(draft.pendingTranscript == "Second")
+    }
+}
