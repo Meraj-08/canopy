@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 from collections.abc import Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
@@ -61,8 +62,31 @@ def _adapter_module(route_id: str):
         raise SubscriptionError("unavailable", "Subscription adapter is not installed.") from None
 
 
+def _provider_environment() -> dict[str, str]:
+    permitted = {
+        "HOME", "USER", "LOGNAME", "PATH", "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL",
+        "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "DISPLAY", "WAYLAND_DISPLAY",
+        "DBUS_SESSION_BUS_ADDRESS", "SYSTEMROOT", "WINDIR", "APPDATA",
+        "LOCALAPPDATA", "USERPROFILE",
+    }
+    return {key: value for key, value in os.environ.items() if key.upper() in permitted}
+
+
 def make_adapter(route_id: str) -> SubscriptionAdapter:
-    return _adapter_module(route_id).make_adapter()
+    module = _adapter_module(route_id)
+    if route_id == "codex-acp":
+        return module.make_adapter(route_id, base_env=_provider_environment())
+    if route_id in {"antigravity-acp", "grok-acp"}:
+        return module.make_adapter(env=_provider_environment())
+    return module.make_adapter()
+
+
+def image_mime_type(image: bytes) -> str | None:
+    if image.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if image.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    return None
 
 
 async def _interactive_login(
@@ -84,7 +108,9 @@ async def login(route_id: str) -> None:
     module = _adapter_module(route_id)
     async with asyncio.timeout(240):
         if route_id in {"antigravity-acp", "grok-acp"}:
-            await module.login(interactive_runner=_interactive_login)
+            await module.login(interactive_runner=_interactive_login, env=_provider_environment())
+        elif route_id == "codex-acp":
+            await module.login(route_id, base_env=_provider_environment())
         else:
             await module.login()
 

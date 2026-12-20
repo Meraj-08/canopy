@@ -692,8 +692,8 @@ class SubscriptionPlannerAdapter(BaseAdapter):
         async with asyncio.timeout(30):
             async with subscription.open_adapter(self.spec.vendor) as adapter:
                 await self._check(adapter, image=frame is not None, allow_cloud=allow_cloud)
-                if frame is not None and not frame.startswith(b"\x89PNG\r\n\x1a\n"):
-                    raise subscription.SubscriptionError("unsupported", "This subscription adapter requires a PNG image.")
+                if frame is not None and subscription.image_mime_type(frame) is None:
+                    raise subscription.SubscriptionError("unsupported", "Subscription planner images must be JPEG or PNG.")
                 before_prompt()
                 return await adapter.complete(
                     model=self.spec.model, system=system, user=prompt,

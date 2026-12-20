@@ -39,7 +39,6 @@ import tempfile
 import webbrowser
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import urlparse
@@ -47,7 +46,7 @@ from urllib.parse import urlparse
 from .provider_routes import Billing, Capability, Identity, ModelOffer, RouteEvidence
 
 try:
-    from .subscription import SubscriptionError
+    from .subscription import SubscriptionError, image_mime_type
 except ImportError:  # Standalone before runtime lead's subscription.py is merged
 
     class SubscriptionError(RuntimeError):  # type: ignore[no-redef]
@@ -351,28 +350,6 @@ def _parse_used_percent(window: Any) -> float | None:
     return val
 
 
-def _credits_prove_no_paid_fallback(credits_obj: Any) -> bool:
-    """Return True only when ``credits`` explicitly confirms zero paid-overage fallback."""
-    if not isinstance(credits_obj, Mapping):
-        return False
-    has_credits = credits_obj.get("hasCredits")
-    unlimited = credits_obj.get("unlimited")
-    if has_credits is not False or unlimited is not False:
-        return False
-    balance = credits_obj.get("balance")
-    if balance is None or (isinstance(balance, str) and not balance.strip()):
-        return True
-    if isinstance(balance, (int, float)) and not isinstance(balance, bool):
-        return float(balance) <= 0.0
-    if isinstance(balance, str):
-        try:
-            amount = Decimal(balance.strip())
-        except InvalidOperation:
-            return False
-        return amount.is_finite() and amount <= 0
-    return False
-
-
 def evaluate_rate_limits(payload: Any) -> CodexQuotaAssessment:
     """Assess included quota availability and no-paid-fallback from ``account/rateLimits/read``."""
     if not isinstance(payload, Mapping):
@@ -396,8 +373,6 @@ def evaluate_rate_limits(payload: Any) -> CodexQuotaAssessment:
     secondary_pct: float | None = None
     reached = False
     saw_valid_window = False
-    credits_safe = False
-    credits_unsafe = False
 
     for bucket in buckets:
         if plan_type is None and isinstance(bucket.get("planType"), str):
@@ -426,12 +401,6 @@ def evaluate_rate_limits(payload: Any) -> CodexQuotaAssessment:
             if s_pct >= 100.0:
                 reached = True
 
-        if "credits" in bucket and bucket.get("credits") is not None:
-            if _credits_prove_no_paid_fallback(bucket.get("credits")):
-                credits_safe = True
-            else:
-                credits_unsafe = True
-
     if reached:
         quota_available: bool | None = False
     elif saw_valid_window:
@@ -439,7 +408,9 @@ def evaluate_rate_limits(payload: Any) -> CodexQuotaAssessment:
     else:
         quota_available = None
 
-    no_paid_fallback = credits_safe and not credits_unsafe
+    # App Server publishes credit balances, while automatic reload is a separate
+    # setting. A zero balance cannot establish that a request stays within plan.
+    no_paid_fallback = False
     return CodexQuotaAssessment(
         quota_available=quota_available,
         no_paid_fallback=no_paid_fallback,
@@ -638,6 +609,16 @@ class SubprocessCodexTransport:
             "mcp_servers={}",
             "-c",
             'web_search="disabled"',
+            "-c",
+            "features.shell_tool=false",
+            "-c",
+            "features.view_image=false",
+            "-c",
+            "features.hooks=false",
+            "-c",
+            "features.multi_agent=false",
+            "-c",
+            "features.memories=false",
         ]
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -1267,10 +1248,10 @@ class CodexSubscriptionAdapter:
             raise SubscriptionError("model_unverified", "Choose one exact Codex model identifier.")
 
         for image in images:
-            if not isinstance(image, (bytes, bytearray)) or not bytes(image).startswith(PNG_SIGNATURE):
+            if not isinstance(image, (bytes, bytearray)) or image_mime_type(image) is None:
                 raise SubscriptionError(
                     "unsupported",
-                    "Codex subscription adapter requires PNG image attachments.",
+                    "Subscription planner images must be JPEG or PNG.",
                 )
 
         evidence = self._last_evidence
@@ -1346,7 +1327,8 @@ class CodexSubscriptionAdapter:
 
             input_items: list[dict[str, Any]] = [{"type": "text", "text": user}]
             for idx, image_bytes in enumerate(images):
-                img_path = Path(turn_dir.name) / f"frame_{idx}.png"
+                extension = "png" if image_mime_type(image_bytes) == "image/png" else "jpg"
+                img_path = Path(turn_dir.name) / f"frame_{idx}.{extension}"
                 img_path.write_bytes(bytes(image_bytes))
                 os.chmod(img_path, 0o600)
                 input_items.append({"type": "localImage", "path": str(img_path)})

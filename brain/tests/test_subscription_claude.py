@@ -91,7 +91,7 @@ class ClaudeSubscriptionComplianceTests(unittest.IsolatedAsyncioTestCase):
             evidence,
         )
         self.assertFalse(outcome.ready)
-        self.assertEqual(outcome.code, "unknown_route")
+        self.assertEqual(outcome.code, "unsupported")
 
     def test_resolve_claude_binary_locates_executable_without_running(self):
         with tempfile.TemporaryDirectory() as tmp:

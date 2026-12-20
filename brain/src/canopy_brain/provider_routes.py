@@ -131,14 +131,11 @@ _ROUTES = (
         inference_path="/chat/completions",
     ),
     Route(
-        "codex-acp", "openai", Transport.ACP, Identity.SUBSCRIPTION, (Billing.INCLUDED,),
+        "codex-acp", "openai", Transport.CLI, Identity.SUBSCRIPTION, (Billing.INCLUDED,),
         Privacy.PROVIDER,
-        ("https://github.com/agentclientprotocol/codex-acp/blob/main/docs/authentication.md",
-         "https://github.com/agentclientprotocol/codex-acp/blob/main/docs/auth-status.md",
-         "https://learn.chatgpt.com/docs/pricing?codex-pricing-plans=individual",
-         "https://agentclientprotocol.com/protocol/v1/session-config-options"),
-        "Use an existing codex-acp executable and its documented ChatGPT sign-in.",
-        acp_command=("codex-acp",),
+        ("https://learn.chatgpt.com/docs/app-server", "https://learn.chatgpt.com/docs/auth",
+         "https://help.openai.com/en/articles/12642688-chatgpt-rate-card-for-plus-pro-and-business"),
+        "Use OpenAI Codex App Server and its documented ChatGPT sign-in.",
     ),
     Route(
         "antigravity-acp", "gemini", Transport.ACP, Identity.SUBSCRIPTION, (Billing.INCLUDED,),

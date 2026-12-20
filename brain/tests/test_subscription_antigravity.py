@@ -479,15 +479,13 @@ class AntigravitySubscriptionTests(unittest.IsolatedAsyncioTestCase):
                     )
                 self.assertEqual(claude_err.exception.code, "quota_exhausted")
 
-                # Verify non-PNG image rejected.
-                with self.assertRaises(SubscriptionError) as img_err:
-                    await adapter.complete(
-                        model="gemini-4-neon-medium",
-                        system="sys",
-                        user="usr",
-                        images=[b"\xff\xd8\xff\xe0jpeg"],
-                    )
-                self.assertEqual(img_err.exception.code, "unsupported")
+                jpeg_turn = await adapter.complete(
+                    model="gemini-4-neon-medium", system="sys", user="usr",
+                    images=[b"\xff\xd8\xff\xe0jpeg"],
+                )
+                self.assertTrue(jpeg_turn)
+                jpeg_prompt = [r for r in proc.received if r.get("method") == "session/prompt"][-1]
+                self.assertEqual(jpeg_prompt["params"]["prompt"][-1]["mimeType"], "image/jpeg")
             finally:
                 await adapter.aclose()
                 await adapter.aclose()  # idempotent

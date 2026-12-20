@@ -51,7 +51,7 @@ from .provider_routes import (
 from .providers import UnexpectedToolCallError, _check_no_nested_tool_line
 
 try:
-    from .subscription import SubscriptionError
+    from .subscription import SubscriptionError, image_mime_type
 except ImportError:  # pragma: no cover - standalone before runtime lead merge
 
     class SubscriptionError(RuntimeError):  # type: ignore[no-redef]
@@ -86,7 +86,6 @@ ANTIGRAVITY_ACP_ROUTE = Route(
     acp_command=("agy", "acp"),
 )
 
-_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _RPC_LINE_LIMIT = 4 * 1024 * 1024
 
 # Metered API-key / Vertex / ADC variables stripped from every child process so
@@ -967,8 +966,8 @@ class AntigravitySubscriptionAdapter:
             raise SubscriptionError("unavailable", "Antigravity subscription adapter is closed.")
 
         for img in images:
-            if not isinstance(img, (bytes, bytearray)) or not bytes(img).startswith(_PNG_MAGIC):
-                raise SubscriptionError("unsupported", "This subscription adapter requires a PNG image.")
+            if not isinstance(img, (bytes, bytearray)) or image_mime_type(img) is None:
+                raise SubscriptionError("unsupported", "Subscription planner images must be JPEG or PNG.")
 
         if self._evidence is None:
             await self.discover()
@@ -1030,7 +1029,7 @@ class AntigravitySubscriptionAdapter:
                 {
                     "type": "image",
                     "data": base64.b64encode(bytes(img)).decode("ascii"),
-                    "mimeType": "image/png",
+                    "mimeType": image_mime_type(img),
                 }
             )
 

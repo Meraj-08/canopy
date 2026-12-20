@@ -8,7 +8,9 @@ import os
 import stat
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 from typing import Any
 
 from canopy_brain import subscription_codex as mod
@@ -298,7 +300,7 @@ class CodexEnvAndHelpersTests(unittest.TestCase):
                 self.assertEqual(caught.exception.code, "auth_failed")
 
     def test_evaluate_rate_limits_and_no_paid_fallback_matrix(self):
-        # Available quota + explicit zero credits => safe
+        # A zero balance does not establish that automatic reload is disabled.
         ok = mod.evaluate_rate_limits(
             {
                 "rateLimits": {
@@ -310,10 +312,10 @@ class CodexEnvAndHelpersTests(unittest.TestCase):
             }
         )
         self.assertTrue(ok.quota_available)
-        self.assertTrue(ok.no_paid_fallback)
+        self.assertFalse(ok.no_paid_fallback)
         self.assertEqual(ok.plan_type, "plus")
 
-        # Exhausted primary window => quota_available False, still no_paid_fallback True
+        # Exhaustion is known independently of automatic reload.
         exhausted = mod.evaluate_rate_limits(
             {
                 "rateLimits": {
@@ -323,7 +325,7 @@ class CodexEnvAndHelpersTests(unittest.TestCase):
             }
         )
         self.assertIs(exhausted.quota_available, False)
-        self.assertTrue(exhausted.no_paid_fallback)
+        self.assertFalse(exhausted.no_paid_fallback)
 
         # rateLimitReachedType set => exhausted
         reached = mod.evaluate_rate_limits(
@@ -369,7 +371,15 @@ class CodexEnvAndHelpersTests(unittest.TestCase):
             {"rateLimits": {"credits": {"hasCredits": False, "unlimited": False}}}
         )
         self.assertIsNone(unknown.quota_available)
-        self.assertTrue(unknown.no_paid_fallback)
+        self.assertFalse(unknown.no_paid_fallback)
+
+
+_read_rate_limits = mod.CodexSubscriptionAdapter._read_rate_limits
+
+
+async def _verified_billing_fixture(adapter, client):
+    quota, invalid = await _read_rate_limits(adapter, client)
+    return replace(quota, no_paid_fallback=True), invalid
 
 
 class CodexSubscriptionAdapterTests(unittest.IsolatedAsyncioTestCase):
@@ -408,7 +418,7 @@ class CodexSubscriptionAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(evidence.identity, Identity.SUBSCRIPTION)
         self.assertIs(evidence.billing, Billing.INCLUDED)
         self.assertIs(evidence.quota_available, True)
-        self.assertTrue(evidence.no_paid_fallback)
+        self.assertFalse(evidence.no_paid_fallback)
         self.assertTrue(evidence.exact_routing)
         self.assertEqual([m.model for m in evidence.models], ["gpt-5.4", "gpt-5.4-mini"])
         self.assertIn(Capability.IMAGE_INPUT, evidence.models[0].capabilities)
@@ -528,6 +538,7 @@ class CodexSubscriptionAdapterTests(unittest.IsolatedAsyncioTestCase):
             await mod.login(mode="apiKey", binary_path="/bin/codex", transport_factory=spawn)
         self.assertEqual(unsupported_mode.exception.code, "unsupported")
 
+    @patch.object(mod.CodexSubscriptionAdapter, "_read_rate_limits", new=_verified_billing_fixture)
     async def test_isolated_planner_complete_with_png_and_turn_isolation(self):
         observed_image_paths: list[Path] = []
         observed_image_existed: list[bool] = []
@@ -573,6 +584,7 @@ class CodexSubscriptionAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(observed_image_existed, [True])
         self.assertFalse(observed_image_paths[0].exists())
 
+    @patch.object(mod.CodexSubscriptionAdapter, "_read_rate_limits", new=_verified_billing_fixture)
     async def test_complete_blocks_model_mismatch_bad_image_and_missing_vision(self):
         # Model pin mismatch caught BEFORE turn/start
         handler_mismatch, state_mismatch = make_standard_handler(thread_model_override="gpt-5.4-mini")
@@ -596,6 +608,7 @@ class CodexSubscriptionAdapterTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(bad_png.exception.code, "unsupported")
         self.assertEqual(state_ok["thread_starts"], [])
 
+    @patch.object(mod.CodexSubscriptionAdapter, "_read_rate_limits", new=_verified_billing_fixture)
     async def test_complete_aborts_on_server_approval_request_or_forbidden_tool_item(self):
         # Server->client tool approval request
         approval_events = [
@@ -634,6 +647,7 @@ class CodexSubscriptionAdapterTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(err.exception.code, "unexpected_tool_call")
         self.assertEqual(len(state_item["interrupts"]), 1)
 
+    @patch.object(mod.CodexSubscriptionAdapter, "_read_rate_limits", new=_verified_billing_fixture)
     async def test_complete_classifies_quota_and_auth_turn_failures_without_leaking_payload(self):
         secret = "bearer-secret-jwt-xyz"
         for error_info, msg, expected_code in (
@@ -683,7 +697,7 @@ class CodexSubscriptionAdapterTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(err.exception.code, "billing_unverified")
         self.assertEqual(state_paid["thread_starts"], [])
 
-        # Quota exhausted => quota_exhausted before thread/start
+        # Zero credits still cannot rule out automatic reload.
         handler_empty, state_empty = make_standard_handler(
             rate_limits={
                 "rateLimits": {
@@ -696,9 +710,10 @@ class CodexSubscriptionAdapterTests(unittest.IsolatedAsyncioTestCase):
         async with mod.make_adapter(binary_path="/bin/codex", transport_factory=spawn_empty) as adapter:
             with self.assertRaises(mod.SubscriptionError) as err:
                 await adapter.complete(model="gpt-5.4", system="sys", user="u", images=[])
-            self.assertEqual(err.exception.code, "quota_exhausted")
+            self.assertEqual(err.exception.code, "billing_unverified")
         self.assertEqual(state_empty["thread_starts"], [])
 
+    @patch.object(mod.CodexSubscriptionAdapter, "_read_rate_limits", new=_verified_billing_fixture)
     async def test_retryable_error_ignored_and_completed_item_text_extracted(self):
         events = [
             {

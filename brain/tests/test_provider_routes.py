@@ -69,7 +69,7 @@ class ProviderRouteTests(TestCase):
                 if route.transport is Transport.ACP:
                     self.assertTrue(route.acp_command)
                     self.assertEqual(outcome.selection.acp_session_id, "session")
-                else:
+                elif route.transport is not Transport.CLI:
                     self.assertTrue(route.endpoint and route.discovery_path and route.inference_path and route.sdk)
 
     def test_unknown_routes_and_billing_fail_closed(self):
@@ -148,7 +148,7 @@ class ProviderRouteTests(TestCase):
                 self.assertEqual(ready.selection.rates.output_usd, Decimal(0))
 
     def test_acp_model_change_requires_exact_acknowledgment(self):
-        for route_id in ("codex-acp", "antigravity-acp"):
+        for route_id in ("grok-acp", "antigravity-acp"):
             with self.subTest(route=route_id):
                 request, evidence = fixture(route_id)
                 session = replace(evidence.acp_session, current_model="other")
@@ -175,7 +175,7 @@ class ProviderRouteTests(TestCase):
                                  "identity_unverified")
 
     def test_acp_needs_a_supported_session_and_an_advertised_model(self):
-        request, evidence = fixture("codex-acp")
+        request, evidence = fixture("antigravity-acp")
         for session in (
             None,
             replace(evidence.acp_session, protocol_version=2),
