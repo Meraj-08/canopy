@@ -20,7 +20,7 @@
 </p>
 <p align="center"><em>The live command panel pauses a proposed edit so you can review it or stop.</em></p>
 
-Canopy starts with Pip, the small cloud on your screen. Expand it for a command and its progress, or open the workspace for written replies, conversations and task history. The native app supports macOS 14+ and builds from source. The terminal demo needs no account, API key or desktop access.
+Build the native app from source on macOS 14+ or try the offline terminal demo without an account, API key or desktop access.
 
 ## Quick start
 
@@ -37,7 +37,7 @@ python -m pip install httpx websockets
 make demo
 ```
 
-Look for two preview lines. The timing table that follows varies by machine.
+Look for two preview lines. The `0ms` prefix is a printed label. Measured timings appear in the table that follows and vary by machine.
 
 ```text
 [1] 0ms Hindi Instant Path: Preview only: 2 command(s) (route=instant)
@@ -169,14 +169,40 @@ Unpaired requests simulate. A paired host supplies `text` and a stable `request_
 
 ## Evidence and limits
 
-### How a command becomes an observed result
+### Follow one request from intent to result
 
-1. The Swift client binds the target app and window and can supply a fresh Accessibility observation. When window capture is enabled, it checks process, window and geometry before it uses pixels. Changed frames can pass a frame gate. A frame or elapsed time alone cannot establish success.
-2. The local Python brain tries recognized shortcuts first. For a free-form goal, a configured provider proposes action lines. Supported streaming routes can supply the first complete line while the rest of the response is still arriving. Subscription planners return a batch for validation. Incomplete lines are never eligible for dispatch.
-3. The native executor checks mode, action, target, consent and the single-use permit. Reviewed actions pause for a separate approval. The executor rechecks the target and associates the observation and result with the command ID before the planner may proceed.
-4. A confirmed effect can support the next step or a written completion. Lost acknowledgement, stale context or an unverified effect can stop the task. Guide and Preview can produce a written result without dispatching input.
+In a disposable, scrollable document, choose **Background**, enter exactly `scroll down`, and submit with **Run goal**. Keep the demo planner selected and media off. Grant Accessibility to Canopy and start with the scrollbar above its lower limit. Expect the same document to scroll and the task to record a verified step once Canopy observes the changed scroll position. Run the same text in **Preview** first if you want to see the plan without changing the document.
 
-[Architecture](docs/architecture.md) · [Protocol](protocol/canopy-protocol.v2.json) · [Streaming, verification and review](docs/live-execution.md#live-planner-timing-and-privacy).
+| Stage | What happens |
+| --- | --- |
+| **Intent** | Pip submits the typed goal with the selected mode and bound app window. The brain recognizes a built-in scroll command and can skip a hosted model. |
+| **Authority** | Canopy checks the current target and mode. The native executor uses a single-use permit for the eligible scrollbar operation. |
+| **Observed result** | The executor reads the control again and returns evidence tied to that command. A position that did not change cannot prove that the document scrolled. |
+| **Changed window or Stop** | If the target changes before dispatch or you stop before input, Canopy invalidates pending work. If input already landed, inspect the document for the effect. A lost acknowledgement or an uncertain effect does not trigger a repeat. |
+
+The panel screenshot shows a different request, **“Add the rain plan below the meeting point.”** It illustrates the expected behavior when the planner proposes a supported edit in a disposable document. The panel says **Waiting for your review**. Choose **Review** to inspect the proposed change, then **Approve once** or **Decline**. Before writing, Canopy rechecks the process, window, editor, selection and original text. Switching windows or pressing **Stop** while the review is pending invalidates it. The screenshot shows the pause. The [recorded interactive TextEdit retest](docs/live-execution.md#p0-test-results) stopped before the write because it could not revalidate its blank target.
+
+### Where planning and execution happen
+
+```mermaid
+flowchart LR
+    A["Pip, workspace or paired MCP"] --> B["Local brain: recognize or plan"]
+    B -. "Approved context" .-> C["Optional model"]
+    C --> B
+    B --> D["Mac: mode, permit and review"]
+    D --> E["One supported app action"]
+    E --> F["Fresh readback or stop"]
+    F --> A
+    F -. "Verified evidence for next step" .-> B
+```
+
+The local brain recognizes shortcuts or consults an approved planner. The Mac owns the target, authorization and execution. It returns fresh evidence to the task and the UI, or stops the run when that evidence is missing.
+
+- **Streaming and batch.** A streaming planner proposes command lines. Only the first eligible complete line can reach authorization for that turn. A disconnect cannot complete a partial line. On routes that return a batch, Canopy validates the batch and considers only its next command. In both paths, another action requires a fresh observation and verified evidence tied to the previous command ID.
+- **Fallback and replay.** Approved failover applies only to eligible failures before planner text arrives. A subscription route can advance on an authorized, known quota refusal before output. A failed stream with a text prefix or an ambiguous response failure stops without replaying the request on another route. A new explicit submission is a new task.
+- **Egress and cost.** The approved route, recipient settings and session cap gate provider requests. Window capture, cloud subscription context and paid fallback each need the applicable opt-in. Optional typed decision calls have their own enablement and share the cap. Interruptions can leave a budget reservation when final usage is unavailable.
+
+[Architecture](docs/architecture.md) · [Protocol](protocol/canopy-protocol.v2.json) · [Execution and readback](docs/live-execution.md#what-counts-as-success) · [Website source and product tour](website/).
 
 ### Reproduce the offline evidence
 
