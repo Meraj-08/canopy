@@ -109,12 +109,82 @@ struct MenuBarRecipientDisclosureTests {
         #expect(!enabledDisclosure.windowLabel.lowercased().contains("live"))
         #expect(enabledDisclosure.tone == .caution)
 
-        var held = enabled
-        held.statusText = "Observation held: target window changed"
-        let heldDisclosure = MenuBarRecipientDisclosure.from(input: held)
-        #expect(heldDisclosure.headline == "Window held · none shared")
-        #expect(heldDisclosure.windowLabel == "Held · none shared")
-        #expect(heldDisclosure.tone == .neutral)
+        var statusSuggestedHold = enabled
+        statusSuggestedHold.statusText = "Observation held: target window changed"
+        let statusSuggestedDisclosure = MenuBarRecipientDisclosure.from(input: statusSuggestedHold)
+        #expect(statusSuggestedDisclosure.headline == "Window on · frame unverified")
+        #expect(statusSuggestedDisclosure.windowLabel == "On · frame state unknown → OpenAI")
+        #expect(!statusSuggestedDisclosure.windowLabel.lowercased().contains("none shared"))
+        #expect(statusSuggestedDisclosure.tone == .caution)
+
+        var snapshotHeldUnconfirmed = CanopyDiagnosticInput()
+        snapshotHeldUnconfirmed.plannerRecipient = .openAI
+        snapshotHeldUnconfirmed.windowSharingEnabled = true
+        snapshotHeldUnconfirmed.statusText = "target changed"
+        let heldSnapshot = CanopyDiagnosticsModel.snapshot(input: snapshotHeldUnconfirmed)
+        let unconfirmedDisclosure = MenuBarRecipientDisclosure.from(snapshot: heldSnapshot)
+        #expect(unconfirmedDisclosure.headline == "Window on · frame unverified")
+        #expect(unconfirmedDisclosure.windowLabel == "On · frame state unknown → OpenAI")
+
+        let confirmedDisclosure = MenuBarRecipientDisclosure.from(
+            snapshot: heldSnapshot,
+            confirmedWindowHold: true
+        )
+        #expect(confirmedDisclosure.headline == "Window held · none shared")
+        #expect(confirmedDisclosure.windowLabel == "Held · none shared")
+        #expect(confirmedDisclosure.tone == .neutral)
+    }
+
+    @Test func connectedRouteUsesAuthoritativeStatusInsteadOfMutableDefaults() {
+        let activeHosted = MenuBarRecipientDisclosure.resolvePlannerRecipient(
+            integrationMode: .canopyUsesPlanner,
+            connectionState: .connected,
+            isRunning: true,
+            plannerModelStatus: "Active: openai:gpt-5",
+            preferredPlannerModel: nil,
+            providerChain: "fake:demo"
+        )
+        #expect(activeHosted == .openAI)
+
+        let lastUsedHosted = MenuBarRecipientDisclosure.resolvePlannerRecipient(
+            integrationMode: .canopyUsesPlanner,
+            connectionState: .connected,
+            isRunning: true,
+            plannerModelStatus: "Last used: openrouter:vendor/model · Selected: fake:demo",
+            preferredPlannerModel: PlannerModelSelection(providerSpec: "fake:demo"),
+            providerChain: "fake:demo"
+        )
+        #expect(lastUsedHosted == .openRouter)
+
+        let unconfirmedDuringRun = MenuBarRecipientDisclosure.resolvePlannerRecipient(
+            integrationMode: .canopyUsesPlanner,
+            connectionState: .connected,
+            isRunning: true,
+            plannerModelStatus: nil,
+            preferredPlannerModel: nil,
+            providerChain: "fake:demo"
+        )
+        #expect(unconfirmedDuringRun == .unknown)
+
+        let pendingSwitch = MenuBarRecipientDisclosure.resolvePlannerRecipient(
+            integrationMode: .canopyUsesPlanner,
+            connectionState: .connected,
+            isRunning: true,
+            plannerModelStatus: "Switch pending: fake:demo",
+            preferredPlannerModel: PlannerModelSelection(providerSpec: "fake:demo"),
+            providerChain: "fake:demo"
+        )
+        #expect(pendingSwitch == .unknown)
+
+        let idleConfigured = MenuBarRecipientDisclosure.resolvePlannerRecipient(
+            integrationMode: .canopyUsesPlanner,
+            connectionState: .disconnected,
+            isRunning: false,
+            plannerModelStatus: nil,
+            preferredPlannerModel: nil,
+            providerChain: "fake:demo"
+        )
+        #expect(idleConfigured == .demo)
     }
 
     @Test func localOnlyBlocksRemotePlannerRoute() {

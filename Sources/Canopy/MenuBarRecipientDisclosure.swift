@@ -2,9 +2,9 @@ import CanopyBrainClient
 import Foundation
 
 /// Concise, truthful data-recipient and sharing summary for the Mac menu-bar popover.
-/// Built from existing diagnostic snapshot types without polling permissions,
-/// reading Keychain/secrets, opening network connections, or exposing endpoints
-/// or raw identifiers.
+/// Built from authoritative session state and existing diagnostic recipient types
+/// without polling permissions, reading Keychain/secrets, opening network connections,
+/// inferring sharing-off from free-form text, or exposing endpoints or raw identifiers.
 public struct MenuBarRecipientDisclosure: Equatable, Sendable {
     public enum Tone: Equatable, Sendable {
         case neutral
@@ -66,19 +66,66 @@ public struct MenuBarRecipientDisclosure: Equatable, Sendable {
         liveSession: LiveSessionController,
         defaults: UserDefaults = .standard
     ) -> MenuBarRecipientDisclosure {
-        let snapshot = CanopyDiagnosticsModel.snapshot(
-            liveSession: liveSession,
-            defaults: defaults,
-            permissions: neutralPermissions
+        let target = liveSession.diagnosticTarget
+        let integrationRaw = defaults.string(forKey: "canopy.integrationMode")
+        let integration = target == .external
+            ? BrainIntegrationMode.externalAgentUsesCanopy
+            : (integrationRaw.flatMap(BrainIntegrationMode.init(rawValue:)) ?? .canopyUsesPlanner)
+        let providerChain = defaults.string(forKey: "canopy.providerChain") ?? "fake:demo"
+
+        let planner = resolvePlannerRecipient(
+            integrationMode: integration,
+            connectionState: liveSession.connectionState,
+            isRunning: liveSession.isRunning,
+            plannerModelStatus: liveSession.plannerModelStatus,
+            preferredPlannerModel: liveSession.preferredPlannerModel,
+            providerChain: providerChain
         )
-        return from(snapshot: snapshot)
+        let fallback = liveSession.plannerFallback.map {
+            recipient(routeID: $0.routeID, role: .planning)
+        }
+
+        // Never pass free-form status text here: a reply mentioning "target changed"
+        // or "held" must not be inferred as sharing being off without a confirmed hold.
+        let input = CanopyDiagnosticInput(
+            integrationMode: integration,
+            activeMode: liveSession.activeMode,
+            connectionState: liveSession.connectionState,
+            isRunning: liveSession.isRunning,
+            permissions: neutralPermissions,
+            plannerRecipient: planner,
+            plannerFallbackRecipient: fallback,
+            speechRecipient: speechRecipient(defaults: defaults),
+            microphoneEnabled: liveSession.micEnabled,
+            microphoneStreaming: liveSession.isLiveStreaming,
+            windowSharingEnabled: liveSession.screenCaptureEnabled,
+            target: target,
+            localOnly: defaults.bool(forKey: "canopy.localOnly"),
+            driveConsent: defaults.bool(forKey: "canopy.driveConsent"),
+            unresolvedEffectCount: liveSession.unresolvedActions.count,
+            statusText: "",
+            plannerStatusText: ""
+        )
+        return from(input: input, confirmedWindowHold: false)
     }
 
-    static func from(input: CanopyDiagnosticInput) -> MenuBarRecipientDisclosure {
-        from(snapshot: CanopyDiagnosticsModel.snapshot(input: input))
+    static func from(
+        input: CanopyDiagnosticInput,
+        confirmedWindowHold: Bool = false
+    ) -> MenuBarRecipientDisclosure {
+        var sanitized = input
+        sanitized.statusText = ""
+        sanitized.plannerStatusText = ""
+        return from(
+            snapshot: CanopyDiagnosticsModel.snapshot(input: sanitized),
+            confirmedWindowHold: confirmedWindowHold
+        )
     }
 
-    static func from(snapshot: CanopyDiagnosticSnapshot) -> MenuBarRecipientDisclosure {
+    static func from(
+        snapshot: CanopyDiagnosticSnapshot,
+        confirmedWindowHold: Bool = false
+    ) -> MenuBarRecipientDisclosure {
         let isExternal = snapshot.integrationMode == .externalAgentUsesCanopy
             || snapshot.plannerRecipient == .external
         let effectivePlannerRecipient: CanopyDiagnosticRecipient = isExternal ? .external : snapshot.plannerRecipient
@@ -92,15 +139,26 @@ public struct MenuBarRecipientDisclosure: Equatable, Sendable {
             nil
         }
 
+        // Treat `.held` as unverified unless a caller explicitly confirms the capture hold.
+        let effectiveWindowCapture: CanopyDiagnosticCapture =
+            (snapshot.windowCapture == .held && !confirmedWindowHold)
+            ? .enabled
+            : snapshot.windowCapture
+
         let voice = voiceLabel(
             capture: snapshot.microphoneCapture,
             recipient: snapshot.speechRecipient
         )
         let window = windowLabel(
-            capture: snapshot.windowCapture,
+            capture: effectiveWindowCapture,
             recipient: effectivePlannerRecipient
         )
-        let (headline, tone) = headlineAndTone(snapshot: snapshot, isExternal: isExternal, planner: planner)
+        let (headline, tone) = headlineAndTone(
+            snapshot: snapshot,
+            windowCapture: effectiveWindowCapture,
+            isExternal: isExternal,
+            planner: planner
+        )
         let footnote = footnoteText(snapshot: snapshot, isExternal: isExternal)
 
         var parts = [headline, "Planner: \(planner)"]
@@ -121,6 +179,52 @@ public struct MenuBarRecipientDisclosure: Equatable, Sendable {
         )
     }
 
+    /// Resolves the planner recipient from authoritative active route state while
+    /// connected or running, falling back to `.unknown` instead of reading mutable
+    /// defaults when the active route cannot be confirmed.
+    static func resolvePlannerRecipient(
+        integrationMode: BrainIntegrationMode,
+        connectionState: BrainConnectionState,
+        isRunning: Bool,
+        plannerModelStatus: String?,
+        preferredPlannerModel: PlannerModelSelection?,
+        providerChain: String
+    ) -> CanopyDiagnosticRecipient {
+        if integrationMode == .externalAgentUsesCanopy {
+            return .external
+        }
+        if connectionState == .connected || isRunning {
+            if let activeSpec = activeProviderSpec(from: plannerModelStatus),
+               let selection = PlannerModelSelection(providerSpec: activeSpec)
+            {
+                return recipient(routeID: selection.routeID, role: .planning)
+            }
+            return .unknown
+        }
+        if let preferredPlannerModel {
+            return recipient(routeID: preferredPlannerModel.routeID, role: .planning)
+        }
+        let first = providerChain.split(separator: ",").first.map(String.init) ?? ""
+        return PlannerModelSelection(providerSpec: first)
+            .map { recipient(routeID: $0.routeID, role: .planning) } ?? .unknown
+    }
+
+    static func activeProviderSpec(from plannerModelStatus: String?) -> String? {
+        guard let status = plannerModelStatus else { return nil }
+        if status.hasPrefix("Active: ") {
+            let spec = String(status.dropFirst("Active: ".count))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return spec.isEmpty ? nil : spec
+        }
+        if status.hasPrefix("Last used: ") {
+            let rest = status.dropFirst("Last used: ".count)
+            let spec = rest.components(separatedBy: " · Selected:").first?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return spec.isEmpty ? nil : spec
+        }
+        return nil
+    }
+
     static func shortTitle(_ recipient: CanopyDiagnosticRecipient) -> String {
         switch recipient {
         case .unavailable: "None configured"
@@ -137,6 +241,39 @@ public struct MenuBarRecipientDisclosure: Equatable, Sendable {
         case .grok: "Grok (local client)"
         case .unknown: "Unknown / custom (unverified)"
         }
+    }
+
+    private static func recipient(
+        routeID: String,
+        role: RouteRole
+    ) -> CanopyDiagnosticRecipient {
+        switch routeID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "fake": .demo
+        case "local": role == .transcription ? .localWhisper : .localRuntime
+        case "ollama", "lmstudio": .localRuntime
+        case "openai": .openAI
+        case "gemini": .googleGemini
+        case "anthropic": .anthropic
+        case "openrouter": .openRouter
+        case "codex-acp": .codex
+        case "antigravity-acp": .antigravity
+        case "grok-acp": .grok
+        default: .unknown
+        }
+    }
+
+    @MainActor
+    private static func speechRecipient(defaults: UserDefaults) -> CanopyDiagnosticRecipient {
+        guard let data = defaults.data(forKey: FirstRunSetupModel.roleRoutesDefaultsKey) else {
+            return .localWhisper
+        }
+        guard let routes = try? JSONDecoder().decode([RouteRole: RoleRouteConfiguration].self, from: data),
+              let route = routes[.transcription] else { return .unknown }
+        if route.providerSpec.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return .unavailable
+        }
+        return PlannerModelSelection(providerSpec: route.providerSpec)
+            .map { recipient(routeID: $0.routeID, role: .transcription) } ?? .unknown
     }
 
     private static func voiceLabel(
@@ -181,6 +318,7 @@ public struct MenuBarRecipientDisclosure: Equatable, Sendable {
 
     private static func headlineAndTone(
         snapshot: CanopyDiagnosticSnapshot,
+        windowCapture: CanopyDiagnosticCapture,
         isExternal: Bool,
         planner: String
     ) -> (String, Tone) {
@@ -196,7 +334,7 @@ public struct MenuBarRecipientDisclosure: Equatable, Sendable {
         if snapshot.localOnly && snapshot.plannerRecipient.isRemote {
             return ("Blocked by Local-only", .caution)
         }
-        if snapshot.microphoneCapture == .unknown || snapshot.windowCapture == .unknown {
+        if snapshot.microphoneCapture == .unknown || windowCapture == .unknown {
             return ("Sharing state unknown", .caution)
         }
         if snapshot.microphoneCapture == .active {
@@ -206,13 +344,13 @@ public struct MenuBarRecipientDisclosure: Equatable, Sendable {
             }
             return ("Audio streaming · \(speech)", .local)
         }
-        if snapshot.windowCapture == .enabled {
+        if windowCapture == .enabled {
             if snapshot.plannerRecipient == .demo {
                 return ("Window on · offline sim", .local)
             }
             return ("Window on · frame unverified", snapshot.plannerRecipient.isRemote ? .caution : .local)
         }
-        if snapshot.windowCapture == .held {
+        if windowCapture == .held {
             return ("Window held · none shared", .neutral)
         }
         if snapshot.microphoneCapture == .enabled {
