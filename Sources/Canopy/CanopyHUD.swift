@@ -252,6 +252,8 @@ struct CanopyHUD: View {
                 showsDetails: editor.showsRunDetails
             )
             if !canStop {
+                AppNotesReviewView(session: liveSession, notes: liveSession.appNotes,
+                                   conversations: liveSession.conversations, draft: draft)
                 if !draft.notice.isEmpty {
                     Text(draft.notice).foregroundStyle(Color.commandDetail(scheme)).font(.caption)
                 }
