@@ -125,8 +125,8 @@ struct LiveWorkflowTests {
             #expect(!all.contains(forbidden), "Retired entry point: \(forbidden)")
         }
         #expect(all.components(separatedBy: "LiveSessionController()").count == 2)
-        #expect(all.components(separatedBy: ".sendCommand(").count == 3)
-        for file in ["CanopyApp.swift", "WorkspaceView.swift"] {
+        #expect(all.components(separatedBy: ".sendCommand(").count == 4)
+        for file in ["CanopyApp.swift", "WorkspaceView.swift", "CanopyHUD.swift"] {
             #expect(sources[file]?.contains("liveSession.sendCommand(") == true)
         }
         let workspace = try #require(sources["WorkspaceView.swift"])

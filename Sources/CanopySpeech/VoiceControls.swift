@@ -141,17 +141,19 @@ public enum VoiceControlActivity: Equatable, Sendable {
 }
 
 @MainActor
-private final class VoiceSession: ObservableObject {
+package final class VoiceSession: ObservableObject {
     @Published var language = VoiceLanguage.english
     @Published var allowNetwork = false
-    @Published var status = ""
+    @Published package private(set) var status = ""
     @Published var model = Bundle.main.url(forResource: "ggml-base", withExtension: "bin")
     @Published var choosingModel = false
     @Published private(set) var state = VoiceState()
     @Published private var stoppedActivity: VoiceControlActivity = .idle
     @Published private var pressToken: UUID?
 
-    var activity: VoiceControlActivity {
+    package init() {}
+
+    package var activity: VoiceControlActivity {
         VoiceControlActivity(phase: state.phase, stopped: stoppedActivity)
     }
     var holdingToTalk: Bool { pressToken != nil }
@@ -208,7 +210,9 @@ private final class VoiceSession: ObservableObject {
 
     private func fail(_ message: String) { cancel(message, activity: .blocked) }
 
-    func stop() { cancel("Stopped.", activity: .cancelled) }
+    package func stop() { cancel("Stopped.", activity: .cancelled) }
+
+    package func reset() { cancel() }
 
     func pressChanged(_ pressing: Bool, deliver: @escaping @MainActor (String) -> Void) {
         if pressing {
@@ -407,14 +411,28 @@ private final class VoiceSession: ObservableObject {
 }
 
 public struct VoiceControls: View {
-    @StateObject private var voice = VoiceSession()
+    @StateObject private var voice: VoiceSession
+    private let shared: Bool
+    private let beforeRecording: @MainActor () -> Void
     private let onCommand: @MainActor (String) -> Void
 
     private let onActivityChange: @MainActor (VoiceControlActivity) -> Void
 
     public init(onActivityChange: @escaping @MainActor (VoiceControlActivity) -> Void = { _ in },
                 onCommand: @escaping @MainActor (String) -> Void) {
+        _voice = StateObject(wrappedValue: VoiceSession())
+        shared = false
+        beforeRecording = {}
         self.onActivityChange = onActivityChange
+        self.onCommand = onCommand
+    }
+
+    package init(session: VoiceSession, beforeRecording: @escaping @MainActor () -> Void,
+                 onCommand: @escaping @MainActor (String) -> Void) {
+        _voice = StateObject(wrappedValue: session)
+        shared = true
+        self.beforeRecording = beforeRecording
+        self.onActivityChange = { _ in }
         self.onCommand = onCommand
     }
 
@@ -424,7 +442,7 @@ public struct VoiceControls: View {
                 Picker("Voice", selection: $voice.language) {
                     ForEach(VoiceLanguage.allCases, id: \.self) { Text($0.name).tag($0) }
                 }.disabled(voice.state.phase != .idle)
-                if voice.state.phase == .idle || voice.holdingToTalk {
+                if !shared && (voice.state.phase == .idle || voice.holdingToTalk) {
                     Label("Hold to talk", systemImage: "mic")
                         .padding(5)
                         .contentShape(Rectangle())
@@ -434,14 +452,19 @@ public struct VoiceControls: View {
                         .disabled(voice.backend == .unavailable)
                 }
                 if voice.state.phase == .idle {
-                    Button { voice.start(requiresWake: true, onCommand) } label: {
+                    Button {
+                        beforeRecording()
+                        voice.start(requiresWake: true, onCommand)
+                    } label: {
                         Label("Record", systemImage: "mic")
                     }.disabled(voice.backend == .unavailable)
                 } else {
                     if voice.state.phase == .recording, !voice.holdingToTalk, let token = voice.state.id {
                         Button("Review transcript") { voice.requestReview(token) }
                     }
-                    Button("Stop", role: .destructive) { voice.stop() }.keyboardShortcut(.cancelAction)
+                    if !shared {
+                        Button("Stop", role: .destructive) { voice.stop() }.keyboardShortcut(.cancelAction)
+                    }
                 }
             }
             if voice.language.supported {
@@ -456,7 +479,9 @@ public struct VoiceControls: View {
                         .lineLimit(2)
                 }
             }
-            if !voice.status.isEmpty { Text(voice.status).fixedSize(horizontal: false, vertical: true) }
+            if !shared && !voice.status.isEmpty {
+                Text(voice.status).fixedSize(horizontal: false, vertical: true)
+            }
         }
         .font(.caption)
         .fileImporter(isPresented: $voice.choosingModel, allowedContentTypes: [.data]) { result in
@@ -465,6 +490,7 @@ public struct VoiceControls: View {
         .onChange(of: voice.language) { _, _ in voice.cancel(); voice.allowNetwork = false }
         .onChange(of: voice.activity) { _, activity in onActivityChange(activity) }
         .onDisappear {
+            guard !shared else { return }
             voice.cancel()
             onActivityChange(.idle)
         }

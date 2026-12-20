@@ -1,0 +1,366 @@
+import CanopyBrainClient
+import CanopySpeech
+import SwiftUI
+
+/// The AppKit panel owns placement and key-window behavior. This view owns the
+/// draft and microphone session so both survive changes to the panel's size.
+struct CanopyHUD: View {
+    @ObservedObject var liveSession: LiveSessionController
+    @Binding var expanded: Bool
+    let openWorkspace: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("canopy.providerChain") private var providerChain = "fake:demo"
+    @AppStorage("canopy.integrationMode") private var integrationMode = BrainIntegrationMode.canopyUsesPlanner.rawValue
+    @AppStorage("canopy.driveConsent") private var driveConsent = false
+    @FocusState private var fieldFocused: Bool
+    @StateObject private var voice = VoiceSession()
+    @State private var draft = ""
+    @State private var transcript: String?
+    @State private var reviewingVoice = false
+    @State private var voiceOpen = false
+    @State private var optionsOpen = false
+    @State private var hovering = false
+
+    init(liveSession: LiveSessionController, expanded: Binding<Bool>, openWorkspace: @escaping () -> Void) {
+        self.liveSession = liveSession
+        _expanded = expanded
+        self.openWorkspace = openWorkspace
+    }
+
+    private var capturingVoice: Bool {
+        switch voice.activity {
+        case .preparing, .listening, .transcribing: true
+        default: false
+        }
+    }
+
+    private var canStop: Bool { capturingVoice || liveSession.isRunning || liveSession.liveEnabled }
+    private var voiceAvailable: Bool { !liveSession.isRunning && !liveSession.liveEnabled }
+    private var needsDriveConsent: Bool { liveSession.activeMode == .drive && !driveConsent }
+    private var preview: Bool { liveSession.activeMode == .dryRun || liveSession.activeMode == .guide }
+    private var submitTitle: String { preview ? "Preview goal" : "Run goal" }
+    private var canSubmit: Bool {
+        !liveSession.isRunning && !capturingVoice && transcript == nil && !needsDriveConsent
+            && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var canRequestUndo: Bool {
+        !canStop && liveSession.connectionState == .connected
+            && (liveSession.activeMode == .drive || liveSession.activeMode == .background)
+            && liveSession.verifiedActions.contains { $0.action == "move_window" || $0.action == "maximize" }
+    }
+
+    private var demoRouteConfigured: Bool {
+        if integrationMode == BrainIntegrationMode.canopyUsesPlanner.rawValue,
+           let selected = liveSession.preferredPlannerModel {
+            return selected.routeID == "fake"
+        }
+        let routes = providerChain.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+        return !routes.isEmpty && routes.allSatisfy { $0.hasPrefix("fake:") }
+    }
+
+    private var sessionStatus: String? {
+        let status = liveSession.statusLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !status.isEmpty, status != "Ready",
+              status.trimmingCharacters(in: CharacterSet(charactersIn: ".…")) != activity?.title else { return nil }
+        return status
+    }
+
+    private var activity: (title: String, icon: String)? {
+        switch voice.activity {
+        case .preparing: return ("Checking microphone", "mic")
+        case .listening: return ("Listening", "waveform")
+        case .transcribing: return ("Transcribing", "waveform")
+        default: break
+        }
+        if liveSession.isRunning { return ("Working", "circle.dotted") }
+        if liveSession.micEnabled && liveSession.isLiveStreaming { return ("Listening live", "waveform") }
+        if liveSession.screenCaptureEnabled && liveSession.isLiveStreaming { return ("Sharing screen", "rectangle.inset.filled") }
+        if liveSession.liveEnabled { return ("Live capture requested", "circle.dotted") }
+        return nil
+    }
+
+    private var voiceStatus: String? {
+        if transcript != nil || reviewingVoice { return "Review the transcript before submitting." }
+        return voice.activity == .readyForReview || voice.status.isEmpty ? nil : voice.status
+    }
+
+    var body: some View {
+        VStack(spacing: 5) {
+            cloudButton
+            if expanded {
+                composer
+            } else {
+                if let activity {
+                    pill {
+                        Label(activity.title, systemImage: activity.icon)
+                        if canStop { stopButton }
+                    }
+                }
+                if let voiceStatus, voiceStatus != activity?.title {
+                    detailPill(voiceStatus, icon: voice.activity == .blocked ? "exclamationmark.circle" : "waveform")
+                }
+                if let sessionStatus {
+                    detailPill(sessionStatus, icon: nil)
+                }
+            }
+        }
+        .fixedSize()
+        .onAppear { focusComposer() }
+        .onChange(of: expanded) { _, _ in focusComposer() }
+        .onChange(of: voiceAvailable) { _, available in
+            if !available && capturingVoice { voice.stop() }
+        }
+        .onDisappear { voice.reset() }
+    }
+
+    private var cloudButton: some View {
+        Button { expanded.toggle() } label: {
+            CanopyHUDCloud(
+                listening: voice.activity == .listening || (liveSession.micEnabled && liveSession.isLiveStreaming),
+                working: liveSession.isRunning || voice.activity == .preparing || voice.activity == .transcribing,
+                blocked: voice.activity == .blocked
+            )
+                .scaleEffect(hovering && !reduceMotion ? 1.035 : 1)
+                .contentShape(CloudOutline())
+                .frame(width: 60, height: 47)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: hovering)
+        .accessibilityLabel(expanded ? "Collapse Canopy" : "Open Canopy")
+        .help(expanded ? "Collapse Canopy" : "Open Canopy")
+    }
+
+    private var composer: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                TextField("Describe a goal", text: $draft, axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 15))
+                    .lineLimit(1...3)
+                    .padding(.vertical, 7)
+                    .focused($fieldFocused)
+                    .disabled(liveSession.isRunning || capturingVoice)
+                    .accessibilityLabel("Describe a goal")
+                iconButton("Voice input", icon: "mic", selected: voiceOpen || capturingVoice) {
+                    fieldFocused = false
+                    voiceOpen.toggle()
+                }
+                .disabled(!voiceAvailable || capturingVoice)
+                Button(submitTitle, action: submit)
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!canSubmit)
+                    .help("Send the goal to your configured agent in the selected mode")
+            }
+            .padding(.leading, 9)
+            .padding(.trailing, 4)
+            .padding(.vertical, 3)
+            .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 10))
+
+            HStack(spacing: 6) {
+                Picker("Mode", selection: Binding(
+                    get: { liveSession.activeMode },
+                    set: { liveSession.selectMode($0) }
+                )) {
+                    Text("Dry run").tag(BrainExecutionMode.dryRun)
+                    Text("Guide").tag(BrainExecutionMode.guide)
+                    Text("Background").tag(BrainExecutionMode.background)
+                    Text("Drive").tag(BrainExecutionMode.drive)
+                }
+                .labelsHidden()
+                .accessibilityLabel("Mode")
+                .fixedSize()
+                .disabled(liveSession.isRunning || liveSession.liveEnabled || capturingVoice)
+                if demoRouteConfigured {
+                    Text("Demo planner").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+                if canStop { stopButton }
+                if canRequestUndo {
+                    iconButton("Request undo", icon: "arrow.uturn.backward") {
+                        expanded = false
+                        fieldFocused = false
+                        liveSession.requestUndo()
+                    }
+                }
+                iconButton("Canopy options", icon: "ellipsis", selected: optionsOpen) { optionsOpen.toggle() }
+                iconButton("Open Workspace", icon: "macwindow") {
+                    if capturingVoice { voice.stop() }
+                    expanded = false
+                    openWorkspace()
+                }
+                iconButton("Collapse Canopy", icon: "chevron.up") { expanded = false }
+            }
+            if optionsOpen || needsDriveConsent {
+                options
+            }
+            if voiceAvailable && (voiceOpen || capturingVoice) {
+                Divider()
+                VoiceControls(session: voice, beforeRecording: { fieldFocused = false }, onCommand: reviewTranscript)
+            }
+            if let transcript {
+                transcriptReview(transcript)
+            }
+            if activity != nil || voiceStatus != nil || sessionStatus != nil {
+                statusDetails
+            }
+        }
+        .padding(12)
+        .frame(width: 440)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 17))
+        .overlay {
+            RoundedRectangle(cornerRadius: 17)
+                .strokeBorder(.primary.opacity(0.12))
+                .allowsHitTesting(false)
+        }
+        .padding(.horizontal, 3)
+        .padding(.bottom, 4)
+    }
+
+    private var options: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Divider()
+            HStack(spacing: 8) {
+                if optionsOpen { PlannerModelPicker(session: liveSession) }
+                Spacer(minLength: 0)
+                SettingsLink { Label("Settings", systemImage: "gearshape") }
+                    .help("Configure providers, Drive consent, and permissions")
+            }
+            if needsDriveConsent {
+                Text("Enable Drive consent in Settings to run this mode.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var statusDetails: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Divider()
+            if let activity {
+                Label(activity.title, systemImage: activity.icon).fontWeight(.semibold)
+            }
+            if let voiceStatus { Text(voiceStatus).foregroundStyle(.secondary) }
+            if let sessionStatus {
+                scrollableText(sessionStatus)
+            }
+            if liveSession.isRunning && (!liveSession.verifiedActions.isEmpty || !liveSession.unresolvedActions.isEmpty) {
+                Text("\(liveSession.verifiedActions.count) verified · \(liveSession.unresolvedActions.count) unresolved")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .font(.callout)
+        .accessibilityAddTraits(.updatesFrequently)
+    }
+
+    private func transcriptReview(_ text: String) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text("Transcript").font(.caption.weight(.semibold))
+            scrollableText(text).font(.callout)
+            HStack {
+                Button("Use transcript") {
+                    draft = text
+                    transcript = nil
+                    reviewingVoice = true
+                    voiceOpen = false
+                    focusComposer()
+                }
+                Button("Discard transcript") { transcript = nil }
+            }
+        }
+    }
+
+    private func scrollableText(_ text: String) -> some View {
+        ViewThatFits(in: .vertical) {
+            Text(text).fixedSize(horizontal: false, vertical: true)
+            ScrollView { Text(text).frame(maxWidth: .infinity, alignment: .leading) }
+        }
+        .frame(maxHeight: 100, alignment: .topLeading)
+        .textSelection(.enabled)
+    }
+
+    private func pill<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        HStack(spacing: 6, content: content)
+            .font(.caption.weight(.medium))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(.regularMaterial, in: Capsule())
+            .overlay { Capsule().strokeBorder(.primary.opacity(0.12)).allowsHitTesting(false) }
+    }
+
+    private func detailPill(_ text: String, icon: String?) -> some View {
+        Button { expanded = true } label: {
+            pill {
+                if let icon { Image(systemName: icon).accessibilityHidden(true) }
+                Text(text).lineLimit(1).frame(maxWidth: 290)
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .help("Open Canopy to read the full message")
+        .accessibilityHint("Open Canopy to read the full message")
+    }
+
+    private var stopButton: some View {
+        Button(role: .destructive) {
+            if capturingVoice { voice.stop() }
+            if liveSession.isRunning || liveSession.liveEnabled { liveSession.emergencyStop(reason: "Stopped") }
+        } label: {
+            Label("Stop", systemImage: "stop.fill").font(.caption.weight(.semibold))
+        }
+        .buttonStyle(.bordered)
+        .help("Stop the current activity")
+    }
+
+    private func iconButton(_ title: String, icon: String, selected: Bool = false,
+                            action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 13, weight: .medium))
+                .frame(width: 28, height: 27)
+                .background(selected ? .primary.opacity(0.1) : .clear, in: RoundedRectangle(cornerRadius: 7))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .help(title)
+    }
+
+    private func focusComposer() {
+        fieldFocused = expanded && !capturingVoice && !liveSession.isRunning
+    }
+
+    private func reviewTranscript(_ text: String) {
+        expanded = true
+        if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            draft = text
+            reviewingVoice = true
+            voiceOpen = false
+            focusComposer()
+        } else {
+            transcript = text
+        }
+    }
+
+    private func submit() {
+        guard canSubmit else { return }
+        let goal = draft
+        expanded = false
+        fieldFocused = false
+        liveSession.sendCommand(goal, mode: liveSession.activeMode)
+        if liveSession.isRunning {
+            draft = ""
+            reviewingVoice = false
+            voice.reset()
+            voiceOpen = false
+            optionsOpen = false
+        } else {
+            expanded = true
+            focusComposer()
+        }
+    }
+}
