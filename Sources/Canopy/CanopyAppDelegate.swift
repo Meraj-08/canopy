@@ -8,11 +8,14 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate {
     private let telemetry = TelemetryDashboardModel()
     private var workspaceWindow: NSWindow?
     private var setupWindow: NSWindow?
+    private var settingsWindow: NSWindow?
     private var telemetryWindow: NSWindow?
 
-    private(set) lazy var assistant = AssistantPanelController(liveSession: liveSession) { [weak self] in
-        self?.openWorkspace()
-    }
+    private(set) lazy var assistant = AssistantPanelController(
+        liveSession: liveSession,
+        openWorkspace: { [weak self] in self?.openWorkspace() },
+        openSettings: { [weak self] in self?.openSettings() }
+    )
     private(set) lazy var shortcut = AssistantShortcutController { [weak self] in
         self?.assistant.toggle()
     }
@@ -62,6 +65,18 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate {
             })
         }
         present(setupWindow)
+    }
+
+    func openSettings() {
+        present(settingsWindowForPresentation())
+    }
+
+    func settingsWindowForPresentation() -> NSWindow {
+        if let settingsWindow { return settingsWindow }
+        let window = makeWindow("Canopy Settings", content: CanopySettingsView(liveSession: liveSession))
+        window.styleMask.remove(.resizable)
+        settingsWindow = window
+        return window
     }
 
     func openTelemetry() {

@@ -5,6 +5,27 @@ import Testing
 
 @MainActor
 struct CanopyHUDTests {
+    @Test func settingsNeedsAnExplicitRequestAndCannotRestore() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let app = try String(contentsOf: root.appending(path: "Sources/Canopy/CanopyApp.swift"), encoding: .utf8)
+        #expect(!app.contains("Settings {") && !app.contains("WindowGroup"))
+        #expect(app.contains("CommandGroup(replacing: .appSettings)"))
+        #expect(app.contains(#".keyboardShortcut(",", modifiers: .command)"#))
+
+        let application = NSApplication.shared
+        let existing = Set(application.windows.map(ObjectIdentifier.init))
+        let delegate = CanopyAppDelegate()
+        _ = delegate.assistant
+        #expect(!application.windows.contains { !existing.contains(ObjectIdentifier($0)) && $0.title == "Canopy Settings" })
+        let settings = delegate.settingsWindowForPresentation()
+        defer { settings.close() }
+        #expect(delegate.settingsWindowForPresentation() === settings)
+        #expect(!settings.isVisible && !settings.isRestorable)
+        #expect(settings.collectionBehavior.contains(.moveToActiveSpace))
+        #expect(settings.contentView?.frame.size == NSSize(width: 500, height: 520))
+    }
+
     @Test func fitsCompactExpandedAndLongStatusOffscreen() throws {
         let defaults = try #require(UserDefaults(suiteName: UUID().uuidString))
         let session = LiveSessionController(defaults: defaults, foreground: { nil })
@@ -37,7 +58,8 @@ struct CanopyHUDTests {
 
     private func render(_ session: LiveSessionController, expanded: Bool, name: String,
                         scheme: ColorScheme = .dark) throws -> CGImage {
-        let content = CanopyHUD(liveSession: session, expanded: .constant(expanded), openWorkspace: {})
+        let content = CanopyHUD(liveSession: session, expanded: .constant(expanded),
+                                openWorkspace: {}, openSettings: {})
         let renderer = ImageRenderer(content: content
             .environment(\.colorScheme, scheme)
             .transaction { $0.disablesAnimations = true })

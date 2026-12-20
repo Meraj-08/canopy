@@ -18,10 +18,18 @@ struct CanopyApp: App {
     }
 
     var body: some Scene {
-        Settings {
-            CanopySettingsView(liveSession: delegate.liveSession)
+        // Keep launch free of restorable window scenes, including Settings.
+        MenuBarExtra("Canopy", systemImage: "leaf.fill") {
+            MenuBarHost(popover: popover, liveSession: delegate.liveSession, assistant: delegate.assistant,
+                        shortcut: delegate.shortcut, openWorkspace: delegate.openWorkspace,
+                        openSetup: delegate.openSetup, openSettings: delegate.openSettings)
         }
+        .menuBarExtraStyle(.window)
         .commands {
+            CommandGroup(replacing: .appSettings) {
+                Button("Settings…", action: delegate.openSettings)
+                    .keyboardShortcut(",", modifiers: .command)
+            }
             CommandGroup(after: .newItem) {
                 Button("Show Assistant", action: delegate.showAssistant)
                 Button("Open Workspace", action: delegate.openWorkspace)
@@ -29,13 +37,6 @@ struct CanopyApp: App {
                 Button("Open Telemetry & Safety", action: delegate.openTelemetry)
             }
         }
-
-        MenuBarExtra("Canopy", systemImage: "leaf.fill") {
-            MenuBarHost(popover: popover, liveSession: delegate.liveSession, assistant: delegate.assistant,
-                        shortcut: delegate.shortcut, openWorkspace: delegate.openWorkspace,
-                        openSetup: delegate.openSetup)
-        }
-        .menuBarExtraStyle(.window)
     }
 }
 
@@ -46,6 +47,7 @@ private struct MenuBarHost: View {
     @ObservedObject var shortcut: AssistantShortcutController
     var openWorkspace: () -> Void
     var openSetup: () -> Void
+    var openSettings: () -> Void
 
     var body: some View {
         VStack(spacing: 0) {
@@ -99,7 +101,7 @@ private struct MenuBarHost: View {
                     Button("Hide Assistant") { assistant.hide() }
                 }
                 Spacer()
-                SettingsLink()
+                Button("Settings…", action: openSettings)
             }
             .controlSize(.small)
             .padding(.horizontal, 14)

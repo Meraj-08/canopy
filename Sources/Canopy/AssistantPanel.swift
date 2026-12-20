@@ -9,6 +9,7 @@ final class AssistantPanelController: NSObject, ObservableObject {
 
     private let liveSession: LiveSessionController
     private let openWorkspace: () -> Void
+    private let openSettings: () -> Void
     private var panel: AssistantPanel?
     private var host: AssistantHostingView?
     private var globalMouseMonitor: Any?
@@ -17,9 +18,11 @@ final class AssistantPanelController: NSObject, ObservableObject {
     private var focusPending = false
     private var display: NSScreen?
 
-    init(liveSession: LiveSessionController, openWorkspace: @escaping () -> Void) {
+    init(liveSession: LiveSessionController, openWorkspace: @escaping () -> Void,
+         openSettings: @escaping () -> Void) {
         self.liveSession = liveSession
         self.openWorkspace = openWorkspace
+        self.openSettings = openSettings
     }
 
     func start() {
@@ -130,10 +133,10 @@ final class AssistantPanelController: NSObject, ObservableObject {
 
     private func makeHUD() -> AssistantHUDHost {
         AssistantHUDHost(state: state, setExpanded: { [weak self] in self?.setExpanded($0) },
-                         liveSession: liveSession) { [weak self] in
+                         liveSession: liveSession, openWorkspace: { [weak self] in
             self?.setExpanded(false)
             self?.openWorkspace()
-        }
+        }, openSettings: openSettings)
     }
 
     @objc private func displaysChanged(_ notification: Notification) {
@@ -189,11 +192,12 @@ private struct AssistantHUDHost: View {
     var setExpanded: @MainActor @Sendable (Bool) -> Void
     var liveSession: LiveSessionController
     var openWorkspace: () -> Void
+    var openSettings: () -> Void
 
     var body: some View {
         CanopyHUD(liveSession: liveSession, expanded: Binding(
             get: { state.expanded }, set: setExpanded
-        ), openWorkspace: openWorkspace)
+        ), openWorkspace: openWorkspace, openSettings: openSettings)
     }
 }
 

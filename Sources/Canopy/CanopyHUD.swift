@@ -18,6 +18,7 @@ struct CanopyHUD: View {
     @ObservedObject var liveSession: LiveSessionController
     @Binding var expanded: Bool
     let openWorkspace: () -> Void
+    let openSettings: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("canopy.driveConsent") private var driveConsent = false
@@ -25,10 +26,12 @@ struct CanopyHUD: View {
     @StateObject private var voice = VoiceSession()
     @StateObject private var editor = HUDEditor()
 
-    init(liveSession: LiveSessionController, expanded: Binding<Bool>, openWorkspace: @escaping () -> Void) {
+    init(liveSession: LiveSessionController, expanded: Binding<Bool>, openWorkspace: @escaping () -> Void,
+         openSettings: @escaping () -> Void) {
         self.liveSession = liveSession
         _expanded = expanded
         self.openWorkspace = openWorkspace
+        self.openSettings = openSettings
     }
 
     private var capturingVoice: Bool {
@@ -226,7 +229,7 @@ struct CanopyHUD: View {
             HStack(spacing: 8) {
                 if editor.optionsOpen { PlannerModelPicker(session: liveSession) }
                 Spacer(minLength: 0)
-                SettingsLink { Label("Settings", systemImage: "gearshape") }
+                Button(action: openSettings) { Label("Settings", systemImage: "gearshape") }
                     .help("Configure providers, Drive consent, and permissions")
             }
             if needsDriveConsent {
