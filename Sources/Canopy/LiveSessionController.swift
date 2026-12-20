@@ -1064,7 +1064,10 @@ final class LiveSessionController: ObservableObject {
             throw BrainProtocolError.invalidEnvelope("Drive consent is required")
         }
         let gate = LiveExecutionAuthority(mode: mode)
-        let detector = mode == .drive ? HumanTakeoverDetector(revoking: gate) { [weak self, weak gate] event in
+        let takeoverConfig = HumanTakeoverConfig(pointerTolerance: PointerTolerance(
+            storedValue: defaults.object(forKey: PointerTolerance.defaultsKey)
+        ))
+        let detector = mode == .drive ? HumanTakeoverDetector(revoking: gate, config: takeoverConfig) { [weak self, weak gate] event in
             guard let gate else { return }
             Task { @MainActor in
                 guard let self, self.authority === gate else { return }

@@ -33,6 +33,8 @@ Proposed text mutations pause for a single review. The client checks the same ed
 
 Approving a live edit continues the same task. Emergency stop ends the session and invalidates pending reviews. Submitting the same request in a new session starts a new task and can repeat earlier work. Check the desktop before restarting.
 
+In macOS Settings, **Safety, Speed & Spend Cap → Pointer Tolerance** applies the next time you start Drive. **Standard** keeps the default 24-point per-move cutoff. **Assistive** allows small oscillations from a head pointer or similar device within 24 logical points of the pointer's starting position or latest tagged Canopy move. Reaching 24 points from that position or moving 24 points in one sample stops Drive. Clicks and keyboard input still yield immediately under the existing Drive rules, and pressing Escape twice still stops the session.
+
 The separate Python `WorkflowRunner` holds one paused run in memory. Pass the returned report and pending step ID to `runner.approve_and_resume(report, step_id)` for one attempt, or call `runner.cancel(report)` to abandon it. Keep the new report if another step needs approval. Cancellation leaves completed steps in place. A new runner has no record of them.
 
 ### Supported actions

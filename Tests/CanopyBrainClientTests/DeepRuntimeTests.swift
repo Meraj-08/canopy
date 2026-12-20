@@ -5,6 +5,67 @@ import Testing
 
 @Suite("DeepRuntimeTests")
 struct DeepRuntimeTests {
+    @Test("Only an explicit Assistive preference enables bounded drift detection")
+    func pointerToleranceDefaultsToStandard() {
+        for invalid in [nil, "standard", "Assistive", "100", 100, Double.nan, true] as [Any?] {
+            #expect(PointerTolerance(storedValue: invalid) == .standard)
+        }
+        #expect(PointerTolerance(storedValue: "assistive") == .assistive)
+
+        let detector = HumanTakeoverDetector { _ in }
+        detector.arm(initialCursor: .zero)
+        for x in [8, 16, 24, 32] {
+            #expect(detector.observeMouseMove(to: CGPoint(x: x, y: 0), nowMs: 1000) == nil)
+        }
+        #expect(detector.observeMouseMove(to: CGPoint(x: 56, y: 0), nowMs: 1001)?.kind == .mouseDisplacement)
+    }
+
+    @Test("Assistive tolerates bounded oscillation and stops gradual drift or a sudden jump")
+    func assistivePointerDisplacement() {
+        let detector = HumanTakeoverDetector(config: .init(pointerTolerance: .assistive)) { _ in }
+        detector.arm(initialCursor: .zero)
+        for x in [5, -5, 5, -5, 0, 6, 12, 18] {
+            #expect(detector.observeMouseMove(to: CGPoint(x: x, y: 0), nowMs: 1000) == nil)
+        }
+        let drift = detector.observeMouseMove(to: CGPoint(x: 24, y: 0), nowMs: 1001)
+        #expect(drift?.displacementPx == 24)
+        #expect(drift?.kind == .mouseDisplacement)
+        #expect(!detector.isArmed)
+
+        detector.arm(initialCursor: .zero)
+        #expect(detector.observeMouseMove(to: CGPoint(x: 12, y: 0), nowMs: 2000) == nil)
+        #expect(detector.observeMouseMove(to: CGPoint(x: -12, y: 0), nowMs: 2001)?.kind == .mouseDisplacement)
+    }
+
+    @Test("Tagged moves rebase Assistive without shielding physical movement")
+    func assistiveSyntheticMovement() {
+        let config = HumanTakeoverConfig(pointerTolerance: .assistive)
+        let detector = HumanTakeoverDetector(config: config) { _ in }
+        detector.arm()
+        #expect(detector.observeMouseMove(to: .zero, nowMs: 1000) == nil)
+        #expect(detector.observeMouseMove(to: CGPoint(x: 18, y: 0), nowMs: 1010) == nil)
+        detector.recordSyntheticInjection(targetPoint: CGPoint(x: 100, y: 0), nowMs: 1015)
+        #expect(detector.observeMouseMove(to: CGPoint(x: 24, y: 0), nowMs: 1016)?.displacementPx == 24)
+        detector.arm(initialCursor: .zero)
+        #expect(detector.observeMouseMove(to: CGPoint(x: 100, y: 0),
+                                         userDataTag: config.injectedEventMagicTag, nowMs: 1020) == nil)
+        #expect(detector.observeMouseMove(to: CGPoint(x: 108, y: 0), nowMs: 1030) == nil)
+        #expect(detector.observeMouseMove(to: CGPoint(x: 116, y: 0), nowMs: 1040) == nil)
+        #expect(detector.observeMouseMove(to: CGPoint(x: 124, y: 0), nowMs: 1050)?.kind == .mouseDisplacement)
+    }
+
+    @Test("Assistive still yields immediately to clicks, keys and double Escape")
+    func assistiveNonMovementTakeover() {
+        let detector = HumanTakeoverDetector(config: .init(pointerTolerance: .assistive)) { _ in }
+        detector.arm(initialCursor: .zero)
+        #expect(detector.observeMouseClick(at: .zero, nowMs: 1000)?.kind == .mouseClick)
+        detector.arm(initialCursor: .zero)
+        #expect(detector.observeKeyDown(keyCode: 0, nowMs: 2000)?.kind == .keyPress)
+        detector.arm(initialCursor: .zero)
+        #expect(detector.observeKeyDown(keyCode: 53, nowMs: 3000)?.kind == .keyPress)
+        #expect(detector.observeKeyDown(keyCode: 53, nowMs: 3300)?.kind == .doubleEscape)
+    }
+
     @Test("HumanTakeoverDetector ignores Canopy synthetic events and triggers on physical drag")
     func testHumanTakeoverMouseAndSyntheticGrace() {
         final class Counter: @unchecked Sendable {
