@@ -22,16 +22,18 @@ public struct SetupPracticePage: View {
     public var body: some View {
         let practice = model.practiceState
         VStack(alignment: .leading, spacing: 10) {
-            preview
             target(practice)
-            milestones(practice)
-            feedback(practice)
-            if let summary = practice.writtenReadinessSummary {
-                Text(summary)
-                    .font(.caption.monospaced())
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .accessibilityLabel("Written readiness summary")
+            DisclosureGroup("Preview a request locally") {
+                preview.padding(.top, 6)
+            }
+            DisclosureGroup("Practice history and summary") {
+                VStack(alignment: .leading, spacing: 8) {
+                    feedback(practice)
+                    Button("Write summary") { model.generateWrittenReadinessSummary() }
+                    if let summary = practice.writtenReadinessSummary {
+                        Text(summary).font(.caption.monospaced()).textSelection(.enabled)
+                    }
+                }.padding(.top, 6)
             }
             DisclosureGroup {
                 preflight
@@ -51,7 +53,8 @@ public struct SetupPracticePage: View {
                     model.dryRunPrompt
                 }, set: { value in
                     model.dryRunPrompt = value
-                }))
+                }), axis: .vertical)
+                .lineLimit(1...4)
                 .textFieldStyle(.roundedBorder)
                 .accessibilityLabel("Local preview prompt")
                 .accessibilityHint("Used only for a simulated plan. It does not click or type in another app.")
@@ -82,81 +85,41 @@ public struct SetupPracticePage: View {
     }
 
     private func target(_ practice: DisposablePracticeState) -> some View {
-        SetupRowCard {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(practice.connectionKind.badgeLabel)
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(practice.connectionKind.isLiveConnection ? Color.green : Color.secondary)
-                Text(practice.targetName)
-                    .font(.caption.monospaced())
+        let step = PracticeStep(practice)
+        return SetupRowCard {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Label("Sample note", systemImage: "note.text").font(.headline)
+                    Spacer()
+                    Text(practice.connectionKind.isLiveConnection ? practice.connectionKind.badgeLabel : "Local simulation")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
                 Text(practice.currentContent)
-                    .font(.callout)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(6)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.05)))
-                    .accessibilityLabel("Practice note")
-                    .accessibilityValue(practice.currentContent)
-            }
+                    .padding(10)
+                    .background(.background, in: RoundedRectangle(cornerRadius: 8))
+                    .overlay {
+                        if practice.practicedGuide && !practice.appliedChange && !practice.triggeredStopInterrupt {
+                            RoundedRectangle(cornerRadius: 8).stroke(Color.orange, lineWidth: 2)
+                        }
+                    }
+                Text(step.instruction)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.updatesFrequently)
+                HStack {
+                    if step != .stop {
+                        Button(step.action) { step.perform(model) }
+                    }
+                    if step == .stop || step == .edit {
+                        Button("Stop", role: .destructive) { model.triggerStopInterruptDuringPractice() }
+                            .keyboardShortcut(".", modifiers: [.command])
+                            .accessibilityHint("Stop practice with Command-period.")
+                    }
+                    Spacer()
+                    Text(step.progress).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+                }
+            }.padding(.vertical, 4)
         }
-    }
-
-    private func milestones(_ practice: DisposablePracticeState) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            milestone("Practice Guide", done: practice.practicedGuide, hint: "Highlights the practice note in this window and does not change it.") {
-                model.practiceGuideOnDisposableTarget()
-            }
-            Text(model.inputPreferences.inputAuthorityOptIn
-                ? "Drive opt-in is on in Advanced settings. Practice control below does not change it."
-                : "Drive opt-in is off in Advanced settings. Practice control below does not change it.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            milestone("Allow practice control", done: practice.driveGrantedSeparately, hint: "Lets this window edit the practice note. Does not switch Drive input authority on or off, and does not prompt macOS.") {
-                model.grantDriveSeparatelyForPractice()
-            }
-            milestone("Apply practice edit", done: practice.appliedChange, enabled: practice.driveGrantedSeparately, hint: "Replaces the practice note in this window. It does not type into another app.") {
-                model.beginAndApplyDisposableChange()
-            }
-            HStack(spacing: 8) {
-                Button("Stop") {
-                    model.triggerStopInterruptDuringPractice()
-                }
-                .keyboardShortcut(".", modifiers: [.command])
-                .tint(.red)
-                .accessibilityHint("Stops the practice step and revokes execution authority. Command-period also does this.")
-                milestone("Verify note", done: practice.verifiedChange, enabled: practice.appliedChange || practice.triggeredStopInterrupt, hint: "Compares the practice note with what the milestones did. It does not approve other apps.") {
-                    model.verifyDisposableChange()
-                }
-                milestone("Undo", done: practice.triedSupportedUndo, enabled: practice.canTrySupportedUndo, hint: "Restores the original practice note when an edit can be inverted.") {
-                    model.trySupportedUndoOnDisposableTarget()
-                }
-            }
-            HStack(spacing: 8) {
-                Button("Write summary") {
-                    model.generateWrittenReadinessSummary()
-                }
-                .accessibilityHint("Writes the current connection, routes, and milestone flags. It does not grant access.")
-                Button("Reset practice note") {
-                    model.resetPractice()
-                }
-                .accessibilityHint("Restores the original note in this window and revokes practice authority.")
-            }
-        }
-    }
-
-    private func milestone(
-        _ title: String,
-        done: Bool,
-        enabled: Bool = true,
-        hint: String,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            Label(title, systemImage: done ? "checkmark.circle.fill" : "circle")
-        }
-        .disabled(!enabled)
-        .accessibilityHint(hint)
-        .accessibilityValue(done ? "Done" : "Not done")
     }
 
     private func feedback(_ practice: DisposablePracticeState) -> some View {
@@ -270,6 +233,67 @@ public struct SetupPracticePage: View {
         case .passed: "Passed"
         case .warning: "Warning"
         case .blocked: "Blocked"
+        }
+    }
+}
+
+enum PracticeStep: Int {
+    case guide = 1, consent, edit, stop, verify, undo, complete, interrupted
+
+    init(_ state: DisposablePracticeState) {
+        if state.triggeredStopInterrupt && !state.appliedChange { self = .interrupted }
+        else if !state.practicedGuide { self = .guide }
+        else if !state.driveGrantedSeparately { self = .consent }
+        else if !state.appliedChange { self = .edit }
+        else if !state.triggeredStopInterrupt { self = .stop }
+        else if !state.verifiedChange { self = .verify }
+        else if state.canTrySupportedUndo { self = .undo }
+        else { self = .complete }
+    }
+
+    var progress: String {
+        switch self {
+        case .complete: "Complete"
+        case .interrupted: "Stopped"
+        default: "Step \(rawValue) of 6"
+        }
+    }
+
+    var instruction: String {
+        switch self {
+        case .guide: "Try highlighting the note. Nothing outside this window will change."
+        case .consent: "The note is highlighted. Allow edits to this sample only. Your Drive setting stays the same."
+        case .edit: "Practice control is on. Try changing the text in the sample note."
+        case .stop: "The text changed. Press Stop to end practice control."
+        case .verify: "Practice control stopped. Check the result of the edit."
+        case .undo: "Edit verified. Restore the original text with Undo."
+        case .complete: "Original text restored. You can finish setup or practice again."
+        case .interrupted: "Practice stopped before the edit. The note is unchanged."
+        }
+    }
+
+    var action: String {
+        switch self {
+        case .guide: "Highlight note"
+        case .consent: "Allow practice control"
+        case .edit: "Apply practice edit"
+        case .stop: "Stop"
+        case .verify: "Verify note"
+        case .undo: "Undo"
+        case .complete, .interrupted: "Practice again"
+        }
+    }
+
+    @MainActor func perform(_ model: FirstRunSetupModel) {
+        guard self == PracticeStep(model.practiceState) else { return }
+        switch self {
+        case .guide: model.practiceGuideOnDisposableTarget()
+        case .consent: model.grantDriveSeparatelyForPractice()
+        case .edit: model.beginAndApplyDisposableChange()
+        case .stop: model.triggerStopInterruptDuringPractice()
+        case .verify: model.verifyDisposableChange()
+        case .undo: model.trySupportedUndoOnDisposableTarget()
+        case .complete, .interrupted: model.resetPractice()
         }
     }
 }

@@ -498,7 +498,7 @@ public final class FirstRunSetupModel: ObservableObject {
         }
     }
     @Published public private(set) var permissions: PermissionSnapshot
-    @Published public var dryRunPrompt: String = "Preview opening TextEdit in the left half without modifying files"
+    @Published public var dryRunPrompt: String = "Preview opening TextEdit on the left"
     @Published public private(set) var lastDryRunResult: LocalDryRunResult?
 
     // Step 2: per-role routes & policy

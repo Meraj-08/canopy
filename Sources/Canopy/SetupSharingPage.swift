@@ -18,6 +18,15 @@ struct SetupSharingDestinations {
         }
     }
 
+    var modelNames: [String] {
+        chain.map { spec in
+            if spec == "fake:demo" { return "Demo on this Mac" }
+            guard let route = RouteCatalog.options(for: .planning).first(where: { $0.providerSpec == spec }),
+                  let provider = SetupAgentProvider.forRoute(route) else { return spec }
+            return "\(provider.title) · \(route.modelID)"
+        }
+    }
+
     var remoteRecipients: [String] {
         var result: [String] = []
         for recipient in remoteRoutes.flatMap(Self.recipients(for:)) {
@@ -64,10 +73,10 @@ struct SetupSharingPage: View {
                 }
 
             VStack(alignment: .leading, spacing: 3) {
-                Text(destinations.chain.count > 1 ? "Planner and fallbacks, in order" : "Planner")
+                Text(destinations.chain.count > 1 ? "Models in order" : "Model")
                     .font(.caption.weight(.semibold))
-                Text(destinations.chain.joined(separator: " → "))
-                    .font(.caption.monospaced())
+                Text(destinations.modelNames.joined(separator: " → "))
+                    .font(.callout)
                     .textSelection(.enabled)
             }
             .accessibilityElement(children: .combine)
@@ -82,7 +91,7 @@ struct SetupSharingPage: View {
                 set: { model.noRemoteSharing = $0 }
             )) {
                 Text("On this Mac").tag(true)
-                Text("Allow cloud routes").tag(false)
+                Text("Allow cloud models").tag(false)
             }
             .pickerStyle(.segmented)
             .accessibilityHint("Cloud use also requires a configured route and its runtime checks.")
@@ -97,15 +106,15 @@ struct SetupSharingPage: View {
     }
 
     private var voiceDisclosure: String {
-        let input = "Voice is input only. A transcript can go to the planner as request text."
+        let input = "If you use voice, your model can receive a written transcript."
         if model.noRemoteSharing {
-            return "\(input) The managed brain blocks cloud transcription in local-only mode."
+            return "\(input) Cloud transcription is off."
         }
-        return "\(input) Speech recognition is local by default. If the brain is explicitly configured for OpenAI speech, microphone audio can go to OpenAI."
+        return "\(input) Speech recognition is local by default. If you configure OpenAI speech, OpenAI can receive microphone audio."
     }
 
     private func disclosure(_ destinations: SetupSharingDestinations) -> String {
-        let scope = "Task requests can include approved-window images and redacted app text when those inputs are enabled."
+        let scope = "If you enable them, requests can include images of approved windows and redacted app text."
         let external = model.integrationMode == .externalAgentUsesCanopy
             ? " An external agent can receive task context through Canopy. Its provider is configured outside setup."
             : ""
@@ -114,13 +123,14 @@ struct SetupSharingPage: View {
             return "When you run a task, requests can go to \(recipients). \(scope)\(external)"
         }
         if model.noRemoteSharing {
-            return "Canopy’s managed brain blocks remote routes in local-only mode. \(scope)\(external)"
+            return "Canopy keeps model requests on this Mac. \(scope)\(external)"
         }
-        return "The configured planner chain has no cloud destinations. \(scope)\(external)"
+        return "Your selected models run on this Mac. \(scope)\(external)"
     }
 
     private func connectionDetails(_ destinations: SetupSharingDestinations) -> some View {
         VStack(alignment: .leading, spacing: 7) {
+            Text(destinations.chain.joined(separator: " → ")).font(.caption.monospaced()).textSelection(.enabled)
             Label(model.handshakeState.summary, systemImage: "arrow.triangle.2.circlepath")
 
             ForEach(destinations.remoteRoutes, id: \.providerSpec) { route in

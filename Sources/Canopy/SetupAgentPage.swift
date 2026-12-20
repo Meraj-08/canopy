@@ -80,6 +80,20 @@ struct SetupAgentPage: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
+            if planning.ownership == .builtInOffline {
+                SetupRowCard {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Want to use your own model?").font(.headline)
+                        Label("Choose Ollama or LM Studio above to use a model you run on this Mac.", systemImage: "desktopcomputer")
+                        Label("For a cloud model, choose a provider and add your API key. Review sharing and costs next.", systemImage: "cloud")
+                    }
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.vertical, 6)
+                }
+                .padding(.vertical, 6)
+            }
+
             if let account = planning.keyEnvVar {
                 SetupAgentKeyEditor(account: account, model: model)
                     .id(account)

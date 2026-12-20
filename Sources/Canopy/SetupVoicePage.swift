@@ -39,7 +39,7 @@ public struct SetupVoicePage: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("These preferences guide preflight. Start recording separately in the assistant.")
+            Text("Start recording separately in the assistant. You can review the text before sending.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -52,30 +52,23 @@ public struct SetupVoicePage: View {
             .background(RoundedRectangle(cornerRadius: 12).fill(Color.primary.opacity(0.04)))
             .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.primary.opacity(0.12), lineWidth: 1))
 
-            Text("Speech to text preference")
-                .font(.headline)
-                .accessibilityAddTraits(.isHeader)
-            VStack(spacing: 0) {
-                let options = RouteCatalog.options(for: .transcription)
-                ForEach(Array(options.enumerated()), id: \.element.providerSpec) { index, option in
-                    if index > 0 { divider }
-                    routeRow(option)
-                }
+            Text("You can type in English, Hindi or Hinglish. Speech recognition depends on the languages and tools available on this Mac.")
+                .font(.callout).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            DisclosureGroup("Speech recognition preferences") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("These choices guide setup checks. They do not install tools or switch the assistant’s speech engine.")
+                        .font(.callout).foregroundStyle(.secondary)
+                    ForEach(RouteCatalog.options(for: .transcription)) { option in
+                        divider
+                        routeRow(option)
+                    }
+                }.padding(.top, 6)
             }
-            .background(RoundedRectangle(cornerRadius: 12).fill(Color.primary.opacity(0.04)))
-            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.primary.opacity(0.12), lineWidth: 1))
-
-            Text(routeNote)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            languageList
-
-            Text("Hinglish is not a separate Apple Speech locale. You can type it. This page does not speak replies.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            DisclosureGroup("Language support on this Mac") {
+                languageList.padding(.top, 6)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -83,12 +76,14 @@ public struct SetupVoicePage: View {
         }
     }
 
-    private var routeNote: String {
-        if !model.inputPreferences.microphoneOptIn {
-            return "Text only is selected. This preference does not switch the assistant’s speech engine."
+    private func routeDescription(_ option: RoleRouteConfiguration) -> String {
+        if option.providerSpec.isEmpty { return "Skip speech recognition checks." }
+        if option.providerSpec == RouteCatalog.localWhisper().providerSpec {
+            return whisperTool && whisperModel
+                ? "Local tool and model files found. Recognition has not been tested."
+                : "The local tool or model files are missing. No download will start."
         }
-        let reason = model.roleRoutes[.transcription]?.readiness.reason ?? "No transcription route is selected."
-        return "Microphone input selected. \(reason) This preference does not switch the assistant’s speech engine."
+        return option.costBasis.summary
     }
 
     private var textOnlyRow: some View {
@@ -161,29 +156,28 @@ public struct SetupVoicePage: View {
 
     private func routeRow(_ option: RoleRouteConfiguration) -> some View {
         let selected = model.roleRoutes[.transcription]?.providerSpec == option.providerSpec
+        let name = option.providerSpec.isEmpty ? "None" : option.displayName
         return HStack(spacing: 10) {
             Image(systemName: selected ? "checkmark.circle.fill" : "waveform")
                 .foregroundStyle(selected ? .green : .secondary)
                 .frame(width: 22)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
-                Text(option.displayName)
+                Text(name)
                     .font(.body.weight(.semibold))
-                Text(selected
-                    ? (model.roleRoutes[.transcription]?.readiness.reason ?? option.readiness.reason)
-                    : option.costBasis.summary)
+                Text(routeDescription(option))
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 8)
             if selected {
-                statusTag("Selected", label: "\(option.displayName): selected")
+                statusTag("Selected", label: "\(name): selected")
             } else {
-                Button("Use") {
+                Button("Select") {
                     model.selectRoute(option, for: .transcription)
                 }
-                .accessibilityHint("Selects this transcription route. Does not opt in the microphone, download a model, or send audio.")
+                .accessibilityHint("Returns to sharing for review. No recording or download starts.")
             }
         }
         .padding(.horizontal, 12)

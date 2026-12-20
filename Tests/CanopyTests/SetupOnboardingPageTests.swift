@@ -98,6 +98,25 @@ struct SetupOnboardingPageTests {
         #expect(report.items.contains { $0.actionableFix != nil })
     }
 
+    @Test @MainActor func practiceSequenceAndEarlyStop() throws {
+        let (model, defaults, suite) = try makeModel()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        for step in [PracticeStep.guide, .consent, .edit, .stop, .verify, .undo, .complete] {
+            #expect(PracticeStep(model.practiceState) == step)
+            step.perform(model)
+        }
+        #expect(PracticeStep(model.practiceState) == .guide)
+        PracticeStep.guide.perform(model)
+        PracticeStep.consent.perform(model)
+        model.triggerStopInterruptDuringPractice()
+        PracticeStep.edit.perform(model)
+        #expect(PracticeStep(model.practiceState) == .interrupted)
+        #expect(!model.practiceState.appliedChange)
+        #expect(!model.inputPreferences.inputAuthorityOptIn)
+        PracticeStep.interrupted.perform(model)
+        #expect(PracticeStep(model.practiceState) == .guide)
+    }
+
     @Test func pagesDoNotScrollOrActOnAppear() throws {
         let permissions = try source("SetupPermissionsPage.swift")
         let voice = try source("SetupVoicePage.swift")
