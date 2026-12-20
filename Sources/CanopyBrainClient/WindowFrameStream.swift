@@ -9,6 +9,7 @@ final class WindowFrameCache: Sendable {
     private struct State {
         var stopped = false
         var newest = -Double.infinity
+        var sample: [UInt8] = []
         var latest: CapturedObservationFrame?
     }
 
@@ -27,6 +28,7 @@ final class WindowFrameCache: Sendable {
     func stop() {
         state.withLock {
             $0.stopped = true
+            $0.sample = []
             $0.latest = nil
         }
     }
@@ -37,6 +39,7 @@ final class WindowFrameCache: Sendable {
             guard !$0.stopped, timestamp.isFinite, timestamp > $0.newest,
                   timestamp <= now, sample.count == 256 else { return false }
             $0.newest = timestamp
+            $0.sample = sample
             if let previous = $0.latest, previous.sample == sample,
                now - previous.timestamp <= Self.maxAge { return false }
             $0.latest = nil
@@ -61,9 +64,15 @@ final class WindowFrameCache: Sendable {
         }
     }
 
+    func conflicts(with probe: WindowPlanProbe) -> Bool {
+        state.withLock {
+            $0.stopped || generation != probe.generation || probe.differs(sample: $0.sample, at: $0.newest)
+        }
+    }
+
     func supersedes(_ frame: CapturedObservationFrame) -> Bool {
         state.withLock {
-            $0.stopped || ($0.newest > frame.timestamp && $0.latest?.sample != frame.sample)
+            $0.stopped || ($0.newest > frame.timestamp && $0.sample != frame.sample)
         }
     }
 }
@@ -132,7 +141,8 @@ package final class WindowFrameStream {
     private var output: WindowStreamOutput?
     private var consumer: Task<Void, Never>?
     private var watchdog: Task<Void, Never>?
-    package private(set) var generation: UInt64 = 0
+    private var generation: UInt64 = 0
+    private var consentRevision: UInt64 = 0
     private var sequence: UInt32 = 0
     private var closed = false
     private var pinned: WindowCaptureScope?
@@ -154,7 +164,7 @@ package final class WindowFrameStream {
     }
 
     package func pause() {
-        generation &+= 1
+        consentRevision &+= 1
         disconnect()
     }
 
@@ -165,6 +175,8 @@ package final class WindowFrameStream {
     }
 
     private func disconnect() {
+        // A stopped cache must remain invalid even after its delegate is gone.
+        generation &+= 1
         output?.finish()
         output = nil
         consumer?.cancel()
@@ -251,11 +263,24 @@ package final class WindowFrameStream {
         output?.cache.latest(now: Date().timeIntervalSince1970, since: since)
     }
 
+    package func allowsPlan(_ probe: WindowPlanProbe) -> Bool {
+        guard consentIsCurrent, generation == probe.generation else { return false }
+        return output?.cache.conflicts(with: probe) != true
+    }
+
     package func isCurrent(_ frame: CapturedObservationFrame) -> Bool {
-        let age = Date().timeIntervalSince1970 - frame.timestamp
-        return !closed && generation == frame.captureGeneration && frame.scope == pinned &&
-            age >= 0 && age <= WindowFrameCache.maxAge && output?.cache.supersedes(frame) != true &&
-            reviewedScope() == pinned
+        // The AX walk can take hundreds of milliseconds. Read the clock and
+        // the concurrent output queue only AFTER it completes.
+        guard consentIsCurrent, frame.scope == pinned else { return false }
+        return Self.isFresh(frame, generation: generation, cache: output?.cache,
+                            now: Date().timeIntervalSince1970)
+    }
+
+    static func isFresh(_ frame: CapturedObservationFrame, generation: UInt64,
+                        cache: WindowFrameCache?, now: Double) -> Bool {
+        let age = now - frame.timestamp
+        return generation == frame.captureGeneration && age >= 0 &&
+            age <= WindowFrameCache.maxAge && cache?.supersedes(frame) != true
     }
 
     /// Select before crawling AX. A cold, expired or failed stream may use
@@ -263,9 +288,9 @@ package final class WindowFrameStream {
     package func frame(since: Double = 0) async throws -> CapturedObservationFrame? {
         guard let scope = reviewedScope() else { return nil }
         if let frame = latest(since: since) { return frame }
-        let request = generation
+        let consent = consentRevision
         guard let window = try await LiveScreenCapturer.resolve(scope: scope, privacy: CapturePrivacyFilter()),
-              !Task.isCancelled, request == generation, reviewedScope() == scope else { return nil }
+              !Task.isCancelled, consent == consentRevision, reviewedScope() == scope else { return nil }
         let resolved = WindowCaptureScope(pid: scope.pid, bundle: scope.bundle, windowID: window.windowID,
                                           bounds: scope.bounds, display: scope.display)
         guard windowID == nil || windowID == resolved.windowID,
@@ -279,11 +304,12 @@ package final class WindowFrameStream {
             for _ in 0..<10 where isStreaming {
                 if let frame = latest(since: since) { return frame }
                 try await Task.sleep(for: .milliseconds(20))
-                guard generation == request else { return nil }
+                guard consentRevision == consent else { return nil }
             }
         }
         if let frame = latest(since: since) { return frame }
-        guard generation == request, reviewedScope() == resolved else { return nil }
+        guard consentRevision == consent, reviewedScope() == resolved else { return nil }
+        let request = generation
         let timestamp = Date().timeIntervalSince1970
         let image = try await SCScreenshotManager.captureImage(
             contentFilter: SCContentFilter(desktopIndependentWindow: window),

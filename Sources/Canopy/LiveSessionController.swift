@@ -1467,8 +1467,7 @@ final class LiveSessionController: ObservableObject {
 
     private func validateVisualPlan() -> Bool {
         guard let probe = frameProbe else { return true }
-        guard let stream = windowStream, stream.generation == probe.generation,
-              stream.consentIsCurrent, !probe.differs(stream.latest()) else {
+        guard windowStream?.allowsPlan(probe) == true else {
             emergencyStop(reason: "Shared window changed during planning", interrupted: true)
             return false
         }
@@ -1578,15 +1577,18 @@ final class LiveSessionController: ObservableObject {
         defer { nativeActionPending = false }
         frameProbe = nil
         if ["move_window", "maximize"].contains(action.kind) { windowStream?.prepareForPlacement() }
-        let dispatched = Date().timeIntervalSince1970
+        let previousWrite = authority?.lastWriteTimestamp
         let result = await executor.execute(action, sessionID: sid, mode: activeMode, grant: grant)
+        let completed = Date().timeIntervalSince1970
+        let lastWrite = authority?.lastWriteTimestamp
+        let cutoff = lastWrite == previousWrite ? completed : (lastWrite ?? completed)
         conversation?.record(id: action.id, kind: action.kind, verified: result.verified, certainty: result.dispatchCertainty)
         if localGoal && handoffRunID == runID { recordExecutedAction(action, result: result) }
         guard connection === conn, authority?.isActive == true, !Task.isCancelled else { return }
         do {
             try await observeTarget(on: conn, target: executor.targetAfter(action, result: result),
                                     allowWindowChange: result.verified && ["new_document", "minimize"].contains(action.kind),
-                                    after: action.id, capture: action.kind != "inspect" && result.ok, frameSince: dispatched)
+                                    after: action.id, capture: action.kind != "inspect" && result.ok, frameSince: cutoff)
             guard connection === conn, authority?.isActive == true, !Task.isCancelled else { return }
             try await conn.sendActionResult(id: action.id, result: result)
         } catch {

@@ -118,6 +118,11 @@ public struct FrameChangeProbe: Sendable {
         guard sample.count == 256, baseline.count == sample.count else { return false }
         defer { previous = sample }
         guard let previous else { return false }
+        return differs(sample: sample, matching: previous)
+    }
+
+    func differs(sample: [UInt8], matching previous: [UInt8]) -> Bool {
+        guard sample.count == 256, baseline.count == sample.count, previous.count == sample.count else { return false }
         let changed = sample.indices.filter { index in
             abs(Int(sample[index]) - Int(baseline[index])) >= 28
                 && abs(Int(sample[index]) - Int(previous[index])) <= 6
@@ -143,12 +148,9 @@ package struct WindowPlanProbe {
         probe = FrameChangeProbe(baseline: frame.sample)
     }
 
-    /// A write must not race the second watchdog poll. Reuse the patch
-    /// threshold on a copy without advancing the persistence check.
-    package func differs(_ frame: CapturedObservationFrame?) -> Bool {
-        var comparison = self
-        _ = comparison.inspect(frame)
-        return comparison.inspect(frame)
+    /// Dispatch cannot wait for JPEG compression or the second watchdog poll.
+    func differs(sample: [UInt8], at time: Double) -> Bool {
+        time > timestamp && probe.differs(sample: sample, matching: sample)
     }
 
     package mutating func inspect(_ frame: CapturedObservationFrame?) -> Bool {

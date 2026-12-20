@@ -98,6 +98,57 @@ struct WindowFrameStreamTests {
         #expect(buffer.latest(now: 10) == nil)
     }
 
+    @MainActor @Test func dispatchAndSendFenceChangesBeforeJPEGPublication() {
+        let buffer = cache
+        let frozen = frame(1, luma: 12)
+        let probe = WindowPlanProbe(frozen)
+        #expect(buffer.admit(timestamp: 1, sample: frozen.sample, now: 1))
+        buffer.publish(frozen)
+        #expect(!buffer.conflicts(with: probe))
+        #expect(WindowFrameStream.isFresh(frozen, generation: 8, cache: buffer, now: 2.4))
+        // The same selection can expire while an AX walk runs.
+        #expect(!WindowFrameStream.isFresh(frozen, generation: 8, cache: buffer, now: 2.6))
+        let changed = frame(2, luma: 184)
+        #expect(buffer.admit(timestamp: 2, sample: changed.sample, now: 2))
+        #expect(buffer.latest(now: 2) == nil)
+        #expect(buffer.conflicts(with: probe))
+        #expect(!WindowFrameStream.isFresh(frozen, generation: 8, cache: buffer, now: 2))
+        buffer.publish(changed)
+        #expect(buffer.conflicts(with: probe))
+        #expect(!buffer.conflicts(with: WindowPlanProbe(changed)))
+        buffer.stop()
+        #expect(!WindowFrameStream.isFresh(changed, generation: 8, cache: buffer, now: 2))
+        // After delegate teardown the old cache no longer exists.
+        #expect(!WindowFrameStream.isFresh(changed, generation: 9, cache: nil, now: 2))
+        let fallback = frame(3, luma: 184, generation: 9)
+        #expect(WindowFrameStream.isFresh(fallback, generation: 9, cache: nil, now: 3))
+    }
+
+    @Test func frameFromPermitValidationCannotVerifyALaterWrite() throws {
+        let authority = LiveExecutionAuthority(mode: .background)
+        try #require(authority.admit(detector: nil))
+        #expect(authority.lastWriteTimestamp == nil)
+        let buffer = cache
+        let before = Date().timeIntervalSince1970 - 0.1
+        let old = CapturedObservationFrame(seq: 1, jpeg: Data([1]), captureGeneration: 8,
+                                           scope: scope, sample: Array(repeating: 42, count: 256), timestamp: before)
+        try #require(buffer.admit(timestamp: before, sample: old.sample, now: before))
+        try #require(authority.commitWrite())
+        let cutoff = try #require(authority.lastWriteTimestamp)
+        authority.verified()
+        buffer.publish(old)
+        #expect(buffer.latest(now: cutoff, since: cutoff) == nil)
+        let fresh = CapturedObservationFrame(seq: 2, jpeg: Data([2]), captureGeneration: 8,
+                                             scope: scope, sample: Array(repeating: 75, count: 256),
+                                             timestamp: cutoff + 0.1)
+        try #require(buffer.admit(timestamp: fresh.timestamp, sample: fresh.sample, now: fresh.timestamp))
+        buffer.publish(fresh)
+        #expect(buffer.latest(now: fresh.timestamp, since: cutoff) == fresh)
+        authority.revoke()
+        #expect(!authority.commitWrite())
+        #expect(authority.lastWriteTimestamp == cutoff)
+    }
+
     @Test func shutdownRejectsLateCallbacksAndReplacementWindows() {
         let buffer = cache
         let first = frame(1, luma: 32)
@@ -127,7 +178,7 @@ struct WindowFrameStreamTests {
         #expect(probe.inspect(frame(6, luma: 195)) == false)
         #expect(probe.inspect(frame(7, luma: 80)) == false)
         let changed = frame(8, luma: 195)
-        #expect(probe.differs(changed))
+        #expect(probe.differs(sample: changed.sample, at: changed.timestamp))
         #expect(probe.inspect(changed) == false)
         #expect(probe.inspect(changed) == true)
         var afterAction = WindowPlanProbe(changed)
