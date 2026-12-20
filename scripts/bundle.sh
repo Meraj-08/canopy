@@ -775,6 +775,11 @@ PLIST
             fi
             "$SCRIPT_DIR/bundle-stage-runtime.sh" "${stage_args[@]}"
             sign_nested_runtime_binaries "$bundle/Contents/Resources/python"
+            local refresh_args=(--dest "$bundle/Contents/Resources" --refresh-checksums)
+            if [[ "$ALLOW_DEV_PATHS" -eq 1 ]]; then
+                refresh_args+=(--allow-dev-paths)
+            fi
+            "$SCRIPT_DIR/bundle-stage-runtime.sh" "${refresh_args[@]}"
         fi
         if [[ -n "${CANOPY_WHISPER_DIR:-}" ]]; then
             model="$CANOPY_WHISPER_DIR/ggml-base.bin"

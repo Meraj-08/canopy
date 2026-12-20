@@ -17,6 +17,7 @@ BUNDLE_ID="${CANOPY_BUNDLE_ID:-dev.canopy.Canopy}"
 SIGNING_CLASS="${CANOPY_SIGNING_CLASS:-ad-hoc}"
 SKIP_RUNTIME_COPY=0
 VERIFY_ONLY=0
+REFRESH_CHECKSUMS=0
 ALLOW_DEV_PATHS=0
 JSON_OUTPUT=0
 
@@ -38,6 +39,8 @@ Options:
   --skip-runtime-copy       Stage brain/ and manifest only (do not copy python runtime).
   --verify-manifest         Verify existing staged files, hygiene, runtime-manifest.json,
                             and SHA256SUMS without modifying --dest.
+  --refresh-checksums       Recompute SHA256SUMS for existing staged brain/, python/, and
+                            runtime-manifest.json (use after nested Mach-O code signing).
   --allow-dev-paths         Allow machine-specific absolute paths during hygiene audit
                             (local diagnostics only; never use for clean-Mac bundles).
   --json                    Emit structured JSON summary.
@@ -72,6 +75,8 @@ while [[ $# -gt 0 ]]; do
             SKIP_RUNTIME_COPY=1; shift ;;
         --verify-manifest)
             VERIFY_ONLY=1; shift ;;
+        --refresh-checksums)
+            REFRESH_CHECKSUMS=1; shift ;;
         --allow-dev-paths)
             ALLOW_DEV_PATHS=1; shift ;;
         --json)
@@ -207,8 +212,11 @@ copy_python_runtime() {
         local dest_sp="$dest_py/lib/python${maj_min}/site-packages"
         mkdir -p "$dest_sp"
         cp -a "$SITE_PACKAGES_DIR/." "$dest_sp/"
+        # Never carry editable checkout pointers into a clean-Mac runtime.
+        find "$dest_sp" -maxdepth 1 -name '__editable__.*.pth' -delete
+        find "$dest_sp" -maxdepth 1 -name 'canopy_brain-*.dist-info' -type d -exec rm -rf {} +
         record_check "stage_site_packages" "pass" \
-            "Staged offline site-packages into python/lib/python${maj_min}/site-packages."
+            "Staged offline site-packages into python/lib/python${maj_min}/site-packages (editable checkout hooks stripped)."
     fi
 
     # Strip caches so code signatures stay clean and reproducible.
@@ -268,9 +276,16 @@ for dirpath, dirnames, filenames in os.walk(root):
                     external_links.append(f"{rel} -> {target}")
             continue
 
-        if name in forbidden_names or name.startswith(".env.") or name.endswith(forbidden_suffixes):
+        if name in forbidden_names or name.startswith(".env."):
             secret_hits.append(f"forbidden file: {rel}")
             continue
+        if name.endswith(forbidden_suffixes):
+            # Public TLS root CA bundles shipped by certifi are required by httpx.
+            # They are still scanned below for any PRIVATE KEY marker.
+            is_public_certifi_ca = name == "cacert.pem" and p.parent.name == "certifi"
+            if not is_public_certifi_ca:
+                secret_hits.append(f"forbidden file: {rel}")
+                continue
 
         # Scan text configuration/script/source files for secrets & machine-specific absolute paths.
         should_scan_paths = (
@@ -442,6 +457,52 @@ PY
         "Generated deterministic runtime-manifest.json and SHA256SUMS under $DEST_DIR."
 }
 
+refresh_checksums_only() {
+    local manifest_path="$DEST_DIR/runtime-manifest.json"
+    if [[ ! -f "$manifest_path" ]]; then
+        record_check "checksums_refresh" "fail" \
+            "Cannot refresh SHA256SUMS: missing $manifest_path." \
+            "Stage the runtime with scripts/bundle-stage-runtime.sh first."
+        return 1
+    fi
+    /usr/bin/python3 - "$DEST_DIR" <<'PY'
+import hashlib, json, os, sys
+from pathlib import Path
+
+dest = Path(sys.argv[1]).resolve()
+payload_files = []
+for sub in ("brain", "python"):
+    base = dest / sub
+    if not base.exists():
+        continue
+    for dirpath, _, filenames in os.walk(base):
+        dp = Path(dirpath)
+        for name in filenames:
+            p = dp / name
+            if p.is_symlink() or not p.is_file():
+                continue
+            payload_files.append(p.relative_to(dest).as_posix())
+payload_files.sort()
+
+manifest_path = dest / "runtime-manifest.json"
+manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+manifest["payload_file_count"] = len(payload_files)
+manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+checksum_files = sorted(payload_files + ["runtime-manifest.json"])
+lines = []
+for rel in checksum_files:
+    h = hashlib.sha256()
+    with (dest / rel).open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    lines.append(f"{h.hexdigest()}  {rel}")
+(dest / "SHA256SUMS").write_text("\n".join(lines) + "\n", encoding="utf-8")
+PY
+    record_check "checksums_refresh" "pass" \
+        "Refreshed SHA256SUMS and payload_file_count under $DEST_DIR after nested signing."
+}
+
 verify_manifest_and_checksums() {
     local manifest_path="$DEST_DIR/runtime-manifest.json"
     local sums_path="$DEST_DIR/SHA256SUMS"
@@ -569,6 +630,17 @@ PY
         echo "Summary: $PASS_COUNT pass, $WARN_COUNT warn, $FAIL_COUNT fail"
     fi
 }
+
+if [[ "$REFRESH_CHECKSUMS" -eq 1 ]]; then
+    run_hygiene_audit "$DEST_DIR" "$ALLOW_DEV_PATHS" || true
+    if [[ "$FAIL_COUNT" -eq 0 ]]; then
+        refresh_checksums_only || true
+        verify_manifest_and_checksums || true
+    fi
+    emit_report
+    [[ "$FAIL_COUNT" -eq 0 ]] || exit 1
+    exit 0
+fi
 
 if [[ "$VERIFY_ONLY" -eq 1 ]]; then
     verify_manifest_and_checksums || true

@@ -142,7 +142,19 @@ assert ids.get("notary_hardened_runtime_Canopy") == "warn", ids.get("notary_hard
 assert ids.get("notary_stapler_Canopy") == "warn", ids.get("notary_stapler_Canopy")
 ' "$NOTARY_JSON"
 
-# 9. Mock relocatable Python 3.11+ staging check using a lightweight wrapper (never copies Homebrew).
+# 10. Public certifi/cacert.pem allowed (without PRIVATE KEY); other .pem rejected.
+STAGE_PEM="$TMP_ROOT/stage-pem/Resources"
+mkdir -p "$(dirname "$STAGE_PEM")"
+cp -R "$STAGE_1" "$STAGE_PEM"
+mkdir -p "$STAGE_PEM/python/lib/python3.12/site-packages/certifi"
+printf 'PUBLIC TEST CERT PLACEHOLDER\n' > "$STAGE_PEM/python/lib/python3.12/site-packages/certifi/cacert.pem"
+assert_ok "public certifi/cacert.pem allowed after --refresh-checksums" \
+    "$STAGE_SCRIPT" --dest "$STAGE_PEM" --refresh-checksums --json
+printf 'NOT A CERTIFI BUNDLE\n' > "$STAGE_PEM/python/lib/python3.12/site-packages/other.pem"
+assert_fail "non-certifi .pem rejected by hygiene audit" \
+    "$STAGE_SCRIPT" --dest "$STAGE_PEM" --verify-manifest --json
+
+# 11. Mock relocatable Python 3.11+ staging check using a lightweight wrapper (never copies Homebrew).
 if command -v python3.11 >/dev/null 2>&1; then
     PY11="$(command -v python3.11)"
     MOCK_PY="$TMP_ROOT/mock-python"
