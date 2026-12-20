@@ -43,6 +43,30 @@ For local pairing, generate a distinct random token for each host (for example, 
 
 Paired hosts submit `text` and a stable `request_id` through `canopy_run_task`. Canopy asks locally before running in the selected mode. Retry with identical text and ID to recover the same opaque `task_id`. Changing the text conflicts. Use `canopy_task_status` or `canopy_stop` with that task ID. Only the originating host can look up or cancel the task. Busy requests are never queued. After a restart, inspect unresolved work manually before requesting another occurrence.
 
+### Pair standalone Claude Code with Canopy over stdio
+
+Use this path when you run Claude Code yourself. It requires a trusted Canopy checkout, the virtual environment and the built app from Quick Start. It does not start an ACP session, sign in, or access a hosted Claude service. No Canopy external-agent opt-in is needed.
+
+Quit any running Canopy instance. From the Canopy repository root, start the native owner with the digest printed by the launcher. Keep the terminal open.
+
+```sh
+root="$PWD"
+digest="$("$root/.venv/bin/python3" -I "$root/scripts/claude-mcp.py" --init)" &&
+  CANOPY_MCP_PAIRS="$digest" "$root/dist/Canopy.app/Contents/MacOS/Canopy"
+```
+
+In a second terminal at the same repository root, check for `"native": "available"`. Then register the server in the trusted project where you use Claude Code. Change directory after setting `root` if that is a different project.
+
+```sh
+root="$PWD"
+"$root/.venv/bin/python3" -I "$root/scripts/claude-mcp.py" --status
+claude mcp add --scope local --transport stdio canopy -- "$root/.venv/bin/python3" -I "$root/scripts/claude-mcp.py"
+```
+
+Verify the server and its three paired tools in Claude Code with `/mcp`. A healthy native status only confirms the socket and token. Managed policy can still block [local MCP registration](https://code.claude.com/docs/en/mcp). Keep Canopy in dry-run mode for initial checks. Every new desktop goal requires native review.
+
+The launcher stores a reusable token at `~/.config/canopy/claude-mcp.token` with mode 600. Only the launcher and its MCP process need the token. Do not put it in Claude settings, prompts or source control. Local registration limits where Claude loads the server. Other processes running as your macOS user may still be able to read that file. To revoke, quit Canopy and relaunch without that digest, then run `claude mcp remove --scope local canopy` in the registered project. To rotate, retire the old token file before running `--init` again.
+
 ### Run Claude Code as an external agent
 
 Install your own [Claude Code CLI](https://code.claude.com/docs/en/cli-reference) and [claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp). Use a compatible CLI (2.1.327 or later for current adapters). Canopy launches the adapter with `CLAUDE_CODE_EXECUTABLE` set to the local CLI. To select specific executables, set `CANOPY_CLAUDE_EXECUTABLE` and `CANOPY_CLAUDE_ACP_COMMAND` to absolute paths in the app's environment.
