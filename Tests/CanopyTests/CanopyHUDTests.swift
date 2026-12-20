@@ -27,16 +27,16 @@ struct CanopyHUDTests {
     }
 
     @Test func commandTimelineKeepsPendingAndUncertainDistinctFromVerification() {
-        #expect(LiveCommandTimeline.presentation(for: .pending).title == "Pending")
-        #expect(LiveCommandTimeline.presentation(for: .refused).title == "Refused")
-        #expect(LiveCommandTimeline.presentation(for: .verified).title == "Verified")
-        #expect(LiveCommandTimeline.presentation(for: .uncertain).title == "Uncertain")
+        #expect(LiveCommandStatus.presentation(for: .pending).title == "Pending")
+        #expect(LiveCommandStatus.presentation(for: .refused).title == "Refused")
+        #expect(LiveCommandStatus.presentation(for: .verified).title == "Verified")
+        #expect(LiveCommandStatus.presentation(for: .uncertain).title == "Uncertain")
     }
 
     @Test func durableBlockedAndUncertainOutcomesGiveDistinctFallbacks() {
-        #expect(LiveCommandTimeline.outcomePresentation(for: .blocked)?.title == "Blocked")
-        #expect(LiveCommandTimeline.outcomePresentation(for: .uncertain)?.title == "Uncertain outcome")
-        #expect(LiveCommandTimeline.outcomePresentation(for: .running) == nil)
+        #expect(LiveCommandStatus.outcomePresentation(for: .blocked)?.title == "Blocked")
+        #expect(LiveCommandStatus.outcomePresentation(for: .uncertain)?.title == "Uncertain outcome")
+        #expect(LiveCommandStatus.outcomePresentation(for: .running) == nil)
     }
 
     @Test func settingsNeedsAnExplicitRequestAndCannotRestore() throws {
@@ -86,7 +86,7 @@ struct CanopyHUDTests {
         let composer = try render(session, expanded: true, name: "expanded")
         #expect(composer.width == 892)
         #expect(composer.height > idle.height)
-        #expect(composer.height < 480)
+        #expect(composer.height <= 240)
         let light = try render(session, expanded: true, name: "expanded-light", scheme: .light)
         #expect(light.width == composer.width)
 

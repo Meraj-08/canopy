@@ -38,6 +38,7 @@ struct CanopyHUD: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("canopy.driveConsent") private var driveConsent = false
     @FocusState private var fieldFocused: Bool
+    @State private var showsRunDetails = false
     @ObservedObject private var voice: VoiceSession
     @ObservedObject var editor: HUDEditor
     @ObservedObject private var draft: GoalDraft
@@ -183,7 +184,11 @@ struct CanopyHUD: View {
         .onChange(of: voiceAvailable) { _, available in
             if !available && capturingVoice { voice.stop() }
         }
-        .onChange(of: liveSession.contextRevision) { _, _ in editor.voiceOpen = false }
+        .onChange(of: liveSession.activeEntryID) { _, _ in showsRunDetails = false }
+        .onChange(of: liveSession.contextRevision) { _, _ in
+            editor.voiceOpen = false
+            showsRunDetails = false
+        }
     }
 
     private var cloudButton: some View {
@@ -234,151 +239,184 @@ struct CanopyHUD: View {
 
     private var composer: some View {
         LiveCommandPanel(maximumHUDSize: maximumExpandedSize) {
-            header
-            VStack(alignment: .leading, spacing: 8) {
-                modePicker
-                if liveSession.isRunning {
-                    if let request = liveSession.activeRequest {
-                        Text(verbatim: request)
-                            .font(.body.weight(.medium))
-                            .lineLimit(2)
-                            .textSelection(.enabled)
-                            .accessibilityLabel("Current request")
-                            .accessibilityValue(request)
-                    }
-                } else {
-                    TextField("Describe a goal", text: $draft.text, axis: .vertical)
-                        .id(liveSession.contextRevision)
-                        .textFieldStyle(.plain)
-                        .font(.body)
-                        .lineLimit(1...4)
-                        .focused($fieldFocused)
-                        .disabled(liveSession.isRunning || capturingVoice)
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 10))
-                        .accessibilityLabel("Describe a goal")
-                }
+            LiveCommandStatus(
+                store: liveSession.conversations,
+                entryID: liveSession.activeEntryID,
+                running: canStop,
+                request: liveSession.activeRequest,
+                activity: activity?.title,
+                detail: sessionStatus,
+                pendingReview: liveSession.pendingApproval,
+                showsDetails: showsRunDetails
+            )
+            if !canStop {
                 if !draft.notice.isEmpty {
-                    Text(draft.notice).font(.caption).foregroundStyle(.secondary)
+                    Text(draft.notice).foregroundStyle(.secondary).font(.caption)
                 }
-                if !liveSession.isRunning && liveSession.targetBundle == nil && liveSession.activeMode != .dryRun {
-                    Text("Switch to the target app, then click Pip or use the shortcut.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                if !preview, let target = targetLabel {
+                    Label(target, systemImage: "scope")
+                        .foregroundStyle(.secondary).font(.caption)
+                        .lineLimit(1)
+                        .accessibilityLabel("Target: \(target)")
                 }
                 if needsDriveConsent {
                     Button("Enable Drive in Settings", action: openSettings)
-                        .buttonStyle(.link)
-                        .font(.caption)
-                }
-                if voiceAvailable && (editor.voiceOpen || capturingVoice) {
-                    VoiceControls(
-                        session: voice,
-                        beforeRecording: {
-                            liveSession.workspaceRecording = false
-                            fieldFocused = false
-                        },
-                        canRecord: { liveSession.canRecord },
-                        onCommand: reviewTranscript
-                    )
-                }
-                if let transcript = draft.pendingTranscript {
-                    transcriptReview(transcript)
+                        .buttonStyle(.link).font(.caption)
                 }
             }
-            if let voiceStatus {
-                Text(voiceStatus).font(.caption).foregroundStyle(.secondary)
+            if voiceAvailable && (editor.voiceOpen || capturingVoice) {
+                VoiceControls(
+                    session: voice,
+                    beforeRecording: {
+                        liveSession.workspaceRecording = false
+                        fieldFocused = false
+                    },
+                    canRecord: { liveSession.canRecord },
+                    onCommand: reviewTranscript
+                )
             }
-            LiveCommandTimeline(
-                store: liveSession.conversations,
-                entryID: liveSession.activeEntryID,
-                activity: activity,
-                detail: sessionStatus,
-                pendingReview: liveSession.pendingApproval,
-                openReview: {
+            if let transcript = draft.pendingTranscript { transcriptReview(transcript) }
+            if let voiceStatus, voiceStatus != activity?.title {
+                Text(voiceStatus).foregroundStyle(.secondary).font(.caption)
+            }
+        } actions: {
+            if canStop || liveSession.pendingApproval != nil {
+                activeControls
+            } else {
+                messageControls
+            }
+        }
+    }
+
+    private var messageControls: some View {
+        HStack(spacing: 4) {
+            optionsMenu
+            TextField("Message Canopy", text: $draft.text, axis: .vertical)
+                .id(liveSession.contextRevision)
+                .textFieldStyle(.plain)
+                .font(.body)
+                .lineLimit(1...3)
+                .focused($fieldFocused)
+                .accessibilityLabel("Describe a goal")
+                .frame(minWidth: 38, maxWidth: .infinity)
+            modeMenu
+            iconButton("Voice input", icon: "mic", selected: editor.voiceOpen) {
+                fieldFocused = false
+                editor.voiceOpen.toggle()
+            }
+            .disabled(!liveSession.canRecord)
+            workspaceButton
+            Button(action: submit) {
+                Image(systemName: "arrow.up")
+                    .font(.system(size: 13, weight: .semibold))
+                    .frame(width: 28, height: 28)
+            }
+            .buttonStyle(CommandSendStyle())
+            .keyboardShortcut(.defaultAction)
+            .disabled(!canSubmit)
+            .accessibilityLabel(submitTitle)
+            .help(submitHelp)
+        }
+    }
+
+    private var activeControls: some View {
+        HStack(spacing: 8) {
+            if capturingVoice || editor.voiceOpen {
+                Image(systemName: "mic").accessibilityHidden(true)
+                    .foregroundStyle(.secondary)
+            }
+            optionsMenu
+            workspaceButton
+            Spacer(minLength: 0)
+            if liveSession.pendingApproval != nil {
+                Button("Review") {
                     expanded = false
                     liveSession.bringPendingReviewForward()
                 }
-            )
-        } actions: {
-            HStack(spacing: 8) {
-                iconButton("Voice input", icon: "mic", selected: editor.voiceOpen || capturingVoice) {
+                .buttonStyle(SubmitGoalStyle())
+                .help("Open the native approval window")
+            }
+            stopButton
+        }
+    }
+
+    private var workspaceButton: some View {
+        iconButton("Open Workspace", icon: "macwindow") { handoffToWorkspace() }
+    }
+
+    private var optionsMenu: some View {
+        Menu {
+            Button("Task History") { handoffToWorkspace(showHistory: true) }
+            if liveSession.activeEntryID != nil || showsRunDetails {
+                Button(showsRunDetails ? "Hide task details" : "Show task details") {
+                    showsRunDetails.toggle()
+                }
+            }
+            if liveSession.canRequestUndo {
+                Button("Request Undo") {
+                    expanded = false
                     fieldFocused = false
-                    editor.voiceOpen.toggle()
-                }
-                .disabled(!liveSession.canRecord || capturingVoice)
-                if liveSession.canRequestUndo {
-                    iconButton("Request undo", icon: "arrow.uturn.backward") {
-                        expanded = false
-                        fieldFocused = false
-                        liveSession.requestUndo()
-                    }
-                }
-                Spacer(minLength: 4)
-                if canStop {
-                    stopButton
-                } else {
-                    Button(submitTitle, action: submit)
-                        .buttonStyle(SubmitGoalStyle())
-                        .keyboardShortcut(.defaultAction)
-                        .disabled(!canSubmit)
+                    liveSession.requestUndo()
                 }
             }
+            Button("Routing & Settings…", action: openSettings)
+            Button("Setup…", action: openSetup)
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 13, weight: .semibold))
+                .frame(width: 23, height: 27)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel("Canopy options")
+        .help("Canopy options")
+    }
+
+    private var targetLabel: String? {
+        liveSession.targetBundle.map { ConversationEntry.targetName($0) }
+    }
+
+    private var modeTitle: String {
+        switch liveSession.activeMode {
+        case .dryRun: "Preview"
+        case .guide: "Guide"
+        case .background: "Background"
+        case .drive: "Drive"
         }
     }
 
-    private var header: some View {
-        HStack(alignment: .top, spacing: 8) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text("Command").font(.headline)
-                    .accessibilityAddTraits(.isHeader)
-                Label(targetLabel, systemImage: "scope")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-                    .accessibilityLabel("Target")
-                    .accessibilityValue(targetLabel)
-                    .help(liveSession.targetBundle ?? targetLabel)
-            }
-            Spacer(minLength: 4)
-            iconButton("Open Workspace", icon: "macwindow") { handoffToWorkspace() }
-            Menu {
-                Button("Task History") { handoffToWorkspace(showHistory: true) }
-                Button("Settings…", action: openSettings)
-                Button("Setup…", action: openSetup)
-            } label: {
-                Image(systemName: "ellipsis.circle").font(.system(size: 14, weight: .medium))
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .accessibilityLabel("Canopy options")
-        }
+    private var submitHelp: String {
+        if preview { return "\(modeTitle) · No desktop edits" }
+        if let target = targetLabel { return "Run on \(target)" }
+        return "Bring the target app forward before running"
     }
 
-    private var targetLabel: String {
-        guard let bundle = liveSession.targetBundle else { return "No desktop target" }
-        return ConversationEntry.targetName(bundle)
-    }
-
-    private var modePicker: some View {
-        HStack(spacing: 8) {
+    private var modeMenu: some View {
+        Menu {
             Picker("Mode", selection: Binding(
                 get: { liveSession.activeMode },
                 set: { liveSession.selectMode($0) }
             )) {
-                Text("Dry run").tag(BrainExecutionMode.dryRun)
+                Text("Preview").tag(BrainExecutionMode.dryRun)
                 Text("Guide").tag(BrainExecutionMode.guide)
-                Text("Background").tag(BrainExecutionMode.background)
-                Text("Drive").tag(BrainExecutionMode.drive)
+                Text("Background · Act in target").tag(BrainExecutionMode.background)
+                Text("Drive · Allow focus changes").tag(BrainExecutionMode.drive)
             }
-            .fixedSize()
-            .disabled(liveSession.isRunning || liveSession.liveEnabled || capturingVoice)
-            if liveSession.usesDemoPlanner {
-                Text("Demo planner").font(.caption).foregroundStyle(.secondary)
-            }
+        } label: {
+            Text(modeTitle)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+                .background(.primary.opacity(0.06), in: Capsule())
         }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel("Mode")
+        .accessibilityValue(modeTitle)
+        .help(submitHelp)
     }
 
     private func handoffToWorkspace(showHistory: Bool = false) {

@@ -1,13 +1,14 @@
 import SwiftUI
 
 struct LiveCommandPanel<Content: View, Actions: View>: View {
+    @Environment(\.colorScheme) private var colorScheme
     let maximumHUDSize: CGSize
     @ViewBuilder let content: () -> Content
     @ViewBuilder let actions: () -> Actions
 
     // The host budgets the whole window, including the unchanged Pip and its gap.
     private static var reservedHeight: CGFloat { 57 + 5 + 4 }
-    private static var actionHeight: CGFloat { 43 }
+    private static var composerBudget: CGFloat { 72 }
 
     static func cardSize(for maximumHUDSize: CGSize) -> CGSize {
         CGSize(width: max(1, min(440, maximumHUDSize.width - 6)),
@@ -16,9 +17,12 @@ struct LiveCommandPanel<Content: View, Actions: View>: View {
 
     var body: some View {
         let size = Self.cardSize(for: maximumHUDSize)
-        let shape = RoundedRectangle(cornerRadius: 16)
+        let shape = RoundedRectangle(cornerRadius: 21)
+        let surface = colorScheme == .dark
+            ? Color(red: 23.0 / 255, green: 23.0 / 255, blue: 25.0 / 255)
+            : Color(nsColor: .windowBackgroundColor)
         VStack(spacing: 0) {
-            let contentSize = CGSize(width: size.width, height: max(1, size.height - Self.actionHeight))
+            let contentSize = CGSize(width: size.width, height: max(1, size.height - Self.composerBudget))
             CommandPanelViewport(limit: contentSize) {
                 ViewThatFits(in: .vertical) {
                     paddedContent
@@ -29,16 +33,12 @@ struct LiveCommandPanel<Content: View, Actions: View>: View {
                     .frame(height: contentSize.height)
                 }
             }
-            VStack(spacing: 0) {
-                Divider()
-                actions()
-                    .frame(maxHeight: .infinity)
-                    .padding(.horizontal, 12)
-            }
-            .frame(height: Self.actionHeight)
+            actions()
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
         }
         .frame(width: size.width)
-        .background(.regularMaterial, in: shape)
+        .background(surface, in: shape)
         .overlay { shape.strokeBorder(.primary.opacity(0.13)).allowsHitTesting(false) }
         .clipShape(shape)
         .padding(.horizontal, 3)
@@ -46,10 +46,10 @@ struct LiveCommandPanel<Content: View, Actions: View>: View {
     }
 
     private var paddedContent: some View {
-        VStack(alignment: .leading, spacing: 8, content: content)
+        VStack(alignment: .leading, spacing: 5, content: content)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 12)
-            .padding(.vertical, 9)
+            .padding(.top, 4)
     }
 }
 
@@ -70,13 +70,15 @@ private struct CommandPanelViewport: Layout {
     }
 }
 
-struct LiveCommandTimeline: View {
+struct LiveCommandStatus: View {
     @ObservedObject var store: ConversationStore
     let entryID: UUID?
-    let activity: (title: String, icon: String)?
+    let running: Bool
+    let request: String?
+    let activity: String?
     let detail: String?
     let pendingReview: String?
-    let openReview: () -> Void
+    let showsDetails: Bool
 
     private var entry: ConversationEntry? {
         guard let entryID else { return nil }
@@ -84,34 +86,43 @@ struct LiveCommandTimeline: View {
     }
 
     var body: some View {
-        let message = pendingReview ?? detail ?? entry?.reply
-        let heading = activity ?? entry.flatMap { Self.outcomePresentation(for: $0.status) }
-        if heading != nil || message != nil || entry?.steps.isEmpty == false {
-            VStack(alignment: .leading, spacing: 7) {
-                if pendingReview != nil {
-                    Button(action: openReview) {
-                        Label("Open pending review", systemImage: "checkmark.shield")
-                    }
-                    .buttonStyle(.bordered)
-                } else if let heading {
-                    Label(heading.title, systemImage: heading.icon)
-                        .font(.callout.weight(.semibold))
+        let entry = entry
+        let fallback = entry.flatMap { Self.outcomePresentation(for: $0.status) }?.title
+        let status = pendingReview ?? detail ?? fallback ?? (running ? activity : nil)
+        let reply = running ? nil : entry?.reply
+        if status != nil || request != nil || reply != nil || (showsDetails && entry?.steps.isEmpty == false) {
+            VStack(alignment: .leading, spacing: 4) {
+                if let request {
+                    Text(verbatim: request)
+                        .font(.callout.weight(.medium))
+                        .lineLimit(2)
+                        .accessibilityLabel("Current request")
+                        .accessibilityValue(request)
                 }
-                if let message {
-                    Text(message).font(.caption)
+                if !running, let fallback, let status, fallback != status {
+                    Text(fallback).font(.caption.weight(.semibold))
+                }
+                if let status {
+                    Text(status)
+                        .font(.caption)
                         .foregroundStyle(.secondary)
+                        .lineLimit(running ? 2 : nil)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
                 }
-                if let entry, !entry.steps.isEmpty {
+                if let reply, reply != status {
+                    Text(verbatim: reply)
+                        .font(.callout)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+                if showsDetails, let entry {
                     ForEach(entry.steps, id: \.id) { step in
                         stepRow(step)
                     }
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(8)
-            .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 9))
+            .padding(.vertical, 4)
             .accessibilityAddTraits(.updatesFrequently)
         }
     }
@@ -149,6 +160,20 @@ struct LiveCommandTimeline: View {
     }
 }
 
+
+/// Explicit styling stays visible in the nonactivating panel.
+struct CommandSendStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(enabled ? Color.white : Color.secondary)
+            .background(enabled ? Color(red: 0.14, green: 0.36, blue: 0.79)
+                                : Color.primary.opacity(0.07), in: Circle())
+            .opacity(configuration.isPressed ? 0.8 : 1)
+            .contentShape(Circle())
+    }
+}
 
 /// Keep submission visible even in an inactive nonactivating panel.
 struct SubmitGoalStyle: ButtonStyle {
