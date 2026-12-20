@@ -8,18 +8,20 @@ final class ConversationTurn {
     let entryID: UUID
     private let store: ConversationStore
     private let liveVoice: Bool
+    private let transientReply: Bool
     private var pendingAction: String?
     private var writtenReply: String?
     private var finished = false
     private(set) var uncertain = false
 
     init?(store: ConversationStore, requestID: UUID, goal: String, target: String?,
-          mode: BrainExecutionMode, liveVoice: Bool = false) {
+          mode: BrainExecutionMode, liveVoice: Bool = false, transientReply: Bool = false) {
         guard let id = store.begin(goal: liveVoice ? "Live voice request" : goal, target: target,
                                    mode: mode.rawValue, requestID: requestID) else { return nil }
         self.store = store
         self.entryID = id
         self.liveVoice = liveVoice
+        self.transientReply = transientReply
     }
 
     func receiveReply(_ text: String) {
@@ -70,6 +72,8 @@ final class ConversationTurn {
         let text: String
         if risky {
             text = "A desktop change may have occurred. Check the target before trying again."
+        } else if transientReply {
+            text = "Preview with app notes · " + result.rawValue.capitalized
         } else if liveVoice {
             text = "Live voice request · " + result.rawValue.capitalized
         } else {

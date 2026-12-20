@@ -13,6 +13,7 @@ import SwiftUI
 final class LiveSessionController: ObservableObject {
     let draft = GoalDraft()
     let conversations: ConversationStore
+    let appNotes: AppNotes
     let reviewedVoice = VoiceSession()
     var workspaceRecording = false
     private let inputMonitor = VoiceInputDeviceMonitor()
@@ -48,11 +49,27 @@ final class LiveSessionController: ObservableObject {
     @discardableResult
     func submitDraft() -> Bool {
         guard canSubmitDraft, sendCommand(draft.text, mode: activeMode) else { return false }
+        clearSubmittedDraft()
+        return true
+    }
+
+    func reviewAppNotes() -> AppNotes.Review? {
+        guard activeMode == .dryRun, canSubmitDraft, !liveEnabled, !conversations.isPrivate else { return nil }
+        return appNotes.review(target: foreground(), goal: draft.text, isPrivate: conversations.isPrivate)
+    }
+
+    @discardableResult
+    func submitDraftWithAppNotes(_ review: AppNotes.Review, selected: Set<UUID>) -> Bool {
+        guard canSubmitDraft, submitCommand(draft.text, mode: activeMode, notes: (review, selected)) else { return false }
+        clearSubmittedDraft()
+        return true
+    }
+
+    private func clearSubmittedDraft() {
         draft.text = ""
         draft.notice = ""
         draft.resetVoiceReview()
         reviewedVoice.reset()
-        return true
     }
 
     private func resetConversationContext() {
@@ -76,10 +93,10 @@ final class LiveSessionController: ObservableObject {
     }
 
     private func beginTurn(goal: String, target: DesktopTarget?, mode: BrainExecutionMode,
-                           liveVoice: Bool = false) -> Bool {
+                           liveVoice: Bool = false, transientReply: Bool = false) -> Bool {
         targetBundle = target?.bundle
         currentTurn = ConversationTurn(store: conversations, requestID: UUID(), goal: goal,
-                                       target: targetBundle, mode: mode, liveVoice: liveVoice)
+                                       target: targetBundle, mode: mode, liveVoice: liveVoice, transientReply: transientReply)
         activeEntryID = currentTurn?.entryID
         guard currentTurn != nil else {
             statusLine = conversations.storageError ?? "Couldn’t start this request. Check chat storage or try private mode."
@@ -247,6 +264,9 @@ final class LiveSessionController: ObservableObject {
         // SwiftPM tests and synthetic sessions never open or recover the real archive.
         let production = defaults === UserDefaults.standard && Bundle.main.executableURL?.lastPathComponent == "Canopy"
         self.conversations = conversations ?? ConversationStore(inMemory: !production)
+        self.appNotes = AppNotes(storage: production
+            ? KeychainStore(service: "com.canopy.app-notes")
+            : InMemorySecretStore())
         self.defaults = defaults
         self.foreground = foreground
         self.processManager = processManager
@@ -521,7 +541,7 @@ final class LiveSessionController: ObservableObject {
             let target = self.foreground()
             self.targetBundle = target?.bundle
             guard self.canStart(self.activeMode, target: target) else { self.declineExternal(); return }
-            self.start(text, mode: self.activeMode, target: target)
+            self.start(text, mode: self.activeMode, target: target, notes: nil)
         }
     }
 
@@ -581,27 +601,41 @@ final class LiveSessionController: ObservableObject {
 
     @discardableResult
     func sendCommand(_ text: String, mode: BrainExecutionMode) -> Bool {
+        submitCommand(text, mode: mode, notes: nil)
+    }
+
+    private func submitCommand(_ text: String, mode: BrainExecutionMode,
+                             notes: (AppNotes.Review, Set<UUID>)?) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard hudVisible != false, !trimmed.isEmpty, !isRunning, !nativeActionPending,
               grant == nil, !reviewedVoice.isActive else { return false }
         let target = foreground()
+        if let (review, selected) = notes {
+            guard mode == .dryRun, !liveEnabled,
+                  appNotes.request(for: review, selected: selected, target: target,
+                                   goal: text, isPrivate: conversations.isPrivate) != nil else {
+                draft.notice = "App notes were not sent. Review them again in the intended window."
+                return false
+            }
+        }
         guard canStart(mode, target: target) else {
             if beginTurn(goal: trimmed, target: target, mode: mode) { finishTurn(.blocked, summary: statusLine) }
             return false
         }
         selectMode(mode)
-        guard beginTurn(goal: trimmed, target: target, mode: mode) else { return false }
+        guard beginTurn(goal: trimmed, target: target, mode: mode, transientReply: notes != nil) else { return false }
         guard reserve(trimmed, mode: mode) else {
             companion.finishTask(status: "blocked", text: statusLine, listening: isLiveStreaming)
             finishTurn(.refused, summary: statusLine)
             return false
         }
-        beginHandoffProgress(goal: trimmed, mode: mode)
-        start(trimmed, mode: mode, target: target)
+        beginHandoffProgress(goal: notes == nil ? trimmed : "", mode: mode)
+        start(trimmed, mode: mode, target: target, notes: notes)
         return true
     }
 
-    private func start(_ trimmed: String, mode: BrainExecutionMode, target: DesktopTarget?) {
+    private func start(_ trimmed: String, mode: BrainExecutionMode, target: DesktopTarget?,
+                       notes: (AppNotes.Review, Set<UUID>)?) {
         isRunning = true
         statusLine = "Connecting to Canopy Brain…"
         companion.transition(to: .thinking, text: statusLine)
@@ -625,8 +659,20 @@ final class LiveSessionController: ObservableObject {
                 guard hudVisible != false, boundTarget == target, target == nil || foreground() == target else {
                     throw BrainProtocolError.invalidEnvelope("Target changed before submission")
                 }
+                let request: String
+                if let (review, selected) = notes {
+                    guard activeMode == .dryRun, !liveEnabled, let executor, !executor.hasSecureControl,
+                          executor.diagnosticObservation(background: false) == target,
+                          let reviewedRequest = appNotes.request(for: review, selected: selected, target: foreground(),
+                                                                 goal: review.goal, isPrivate: conversations.isPrivate) else {
+                        throw BrainProtocolError.invalidEnvelope("App notes were not sent. Review them again in the intended window.")
+                    }
+                    request = reviewedRequest
+                } else {
+                    request = trimmed
+                }
                 statusLine = "Sent (\(mode.rawValue))"
-                try await conn.sendTextRequest(trimmed)
+                try await conn.sendTextRequest(request)
             } catch {
                 guard requestedGeneration == generation, currentTurn === requestedTurn else { return }
                 overlayController.clearGuidance()

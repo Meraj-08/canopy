@@ -125,6 +125,8 @@ public struct CanopySettingsView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
 
+            AppNotesSettings(notes: liveSession.appNotes, conversations: liveSession.conversations)
+
             Section("Safety, Speed & Spend Cap") {
                 Toggle("Allow Drive mode (real mouse & keyboard)", isOn: $driveConsent)
                 Toggle("Review proposed edits before applying them", isOn: $confirmations)
