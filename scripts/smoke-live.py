@@ -163,7 +163,7 @@ def main() -> int:
         runner = Path(work) / "CanopyLiveSmoke"
         sources = sorted((ROOT / "Sources" / "CanopyBrainClient").glob("*.swift"))
         subprocess.run([
-            "swiftc", "-swift-version", "6", "-parse-as-library",
+            "swiftc", "-swift-version", "6", "-package-name", "Canopy", "-parse-as-library",
             *sources, ROOT / "Sources/Canopy/EditReviewPanel.swift",
             *sorted((ROOT / "scripts").glob("*Smoke.swift")), "-o", runner,
         ], check=True)
