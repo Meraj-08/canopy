@@ -416,7 +416,7 @@ summary::-webkit-details-marker{display:none}
   .windows{height:420px}
 }
 
-/* Four clay scenes share a single image sheet. */
+/* Story carousel */
 #people{
   padding:var(--gap) 0 calc(var(--gap) * .65);
   background:linear-gradient(var(--paper),transparent 28% 65%,var(--paper)),var(--sky) center/100% 100% no-repeat;
@@ -445,16 +445,17 @@ summary::-webkit-details-marker{display:none}
 .peek:last-child{transform:rotate(6deg)}
 .peek:hover,.peek:focus-visible{transform:scale(1.06)}
 .portrait,.peek span{
-  display:block;height:100%;isolation:isolate;position:relative;overflow:hidden;
-  border-radius:clamp(19px,2.25vw,36px);container-type:size
+  display:block;height:100%;border-radius:clamp(19px,2.25vw,36px);
+  background:var(--scene) center/cover no-repeat
 }
-.portrait::before,.peek span::before{
-  content:"";position:absolute;inset:50% auto auto 50%;transform:translate(-50%,-50%);
-  width:max(101cqw,101cqh);aspect-ratio:1;background:url(assets/people.webp) var(--pos,0 0)/200% 200%
-}
-.portraits article:nth-child(2),.peek[data-photo="1"]{--pos:100% 0}
-.portraits article:nth-child(3),.peek[data-photo="2"]{--pos:0 100%}
-.portraits article:nth-child(4),.peek[data-photo="3"]{--pos:100% 100%}
+/* Keep the laptop in tall crops and center side previews on faces. */
+.portraits article:nth-child(odd) .portrait{background-position:85% center}
+.portraits article:nth-child(even) .portrait{background-position:36% center}
+.peek span{background-position:var(--face) center}
+.portraits article:nth-child(1),.peek[data-photo="0"]{--scene:url(assets/stories/studio.webp);--face:45%}
+.portraits article:nth-child(2),.peek[data-photo="1"]{--scene:url(assets/stories/map.webp);--face:71%}
+.portraits article:nth-child(3),.peek[data-photo="2"]{--scene:url(assets/stories/home.webp);--face:48%}
+.portraits article:nth-child(4),.peek[data-photo="3"]{--scene:url(assets/stories/library.webp);--face:66%}
 @keyframes arrive{from{opacity:.4;transform:translateX(var(--slide,20px))}}
 .pager{display:flex;align-items:center;justify-content:center}
 .pager button{width:44px;height:50px;display:grid;place-items:center}
