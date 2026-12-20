@@ -88,12 +88,13 @@ _TABS = {
 
 @dataclass(frozen=True, slots=True)
 class ScrollFollowupContext:
-    """Turn identity. All four fields must match the stored receipt."""
+    """Turn identity. Every field must match the stored receipt."""
 
     session_id: str
     mode: str
     target: str
     now_s: float
+    scope_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,6 +107,7 @@ class VerifiedScrollReceipt:
     dx: int
     dy: int
     verified_at_s: float
+    scope_id: str | None = None
 
 
 class ScrollFollowupMemory:
@@ -116,8 +118,9 @@ class ScrollFollowupMemory:
     ``status == "verified"`` on an executor-eligible scroll (``dx == 0``,
     nonzero ``dy`` within ±4000, no element) stores a receipt. Any other
     scroll result clears it. Other commands leave it unchanged. ``again`` /
-    ``a little more`` then require the same session, mode and target within
-    15 seconds. Pass that context into ``match_instant_command``; an exact
+    ``a little more`` then require the same session, mode, target and
+    capture ``scope_id`` within 15 seconds. ``None`` matches only ``None``.
+    Pass that context into ``match_instant_command``; an exact
     follow-up never returns None and must not call the planner.
     """
 
@@ -137,6 +140,7 @@ class ScrollFollowupMemory:
         target: str,
         status: str,
         now_s: float,
+        scope_id: str | None = None,
     ) -> VerifiedScrollReceipt | None:
         if command.kind != CommandKind.SCROLL:
             return self._receipt
@@ -147,6 +151,7 @@ class ScrollFollowupMemory:
             target=target,
             status=status,
             now_s=now_s,
+            scope_id=scope_id,
         )
         self._receipt = receipt
         return receipt
@@ -233,6 +238,7 @@ def _same_window(followup: VerifiedScrollReceipt, context: ScrollFollowupContext
         followup.session_id == context.session_id
         and followup.mode == context.mode
         and followup.target == context.target
+        and followup.scope_id == context.scope_id
         and 0 <= age <= FOLLOWUP_WINDOW_S
     )
 
@@ -245,6 +251,7 @@ def _receipt_from_scroll(
     target: str,
     status: str,
     now_s: float,
+    scope_id: str | None,
 ) -> VerifiedScrollReceipt | None:
     when = _time(now_s)
     if (
@@ -255,6 +262,7 @@ def _receipt_from_scroll(
         or not _identity(session_id)
         or not _identity(mode)
         or not _identity(target)
+        or not _scope_id(scope_id)
     ):
         return None
     x, y, dx, dy = (command.args[key] for key in ("x", "y", "dx", "dy"))
@@ -262,7 +270,7 @@ def _receipt_from_scroll(
         return None
     if dx != 0 or dy == 0 or dy < -SCROLL_LIMIT or dy > SCROLL_LIMIT:
         return None
-    return VerifiedScrollReceipt(session_id, mode, target, x, y, dx, dy, when)
+    return VerifiedScrollReceipt(session_id, mode, target, x, y, dx, dy, when, scope_id)
 
 
 def _view(phrase: str):
@@ -375,6 +383,10 @@ def _phrase(text: str) -> str | None:
         return None
     cleaned = " ".join(text.strip().strip(".!?,।").casefold().split())
     return cleaned or None
+
+
+def _scope_id(value: object) -> bool:
+    return value is None or _identity(value)
 
 
 def _identity(value: object) -> bool:

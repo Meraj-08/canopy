@@ -68,6 +68,7 @@ class ScrollFollowupTests(unittest.TestCase):
             {"session_id": "sess-b"},
             {"mode": "drive"},
             {"target": "com.apple.Safari"},
+            {"scope_id": "11111111-1111-1111-1111-111111111111"},
         ):
             with self.subTest(overrides=overrides):
                 match = self.match("a little more", **overrides)
@@ -97,6 +98,14 @@ class ScrollFollowupTests(unittest.TestCase):
         kept.note(parse_command('open "TextEdit"'), session_id="sess-a", mode="background",
                   target="com.apple.TextEdit", status="verified", now_s=2)
         self.assertEqual(kept.receipt.dy, -420)
+        scoped = ScrollFollowupMemory()
+        scope = "22222222-2222-2222-2222-222222222222"
+        scoped.note(self.scroll, session_id="sess-a", mode="background", target="com.apple.TextEdit",
+                    status="verified", now_s=1, scope_id=scope)
+        self.assertEqual(scoped.receipt.scope_id, scope)
+        scoped.note(self.scroll, session_id="sess-a", mode="background", target="com.apple.TextEdit",
+                    status="verified", now_s=2, scope_id="")
+        self.assertIsNone(scoped.receipt)
         odd = parse_command("scroll 1 2 0 -1")
         memory = ScrollFollowupMemory()
         memory.note(odd, session_id="sess-a", mode="background", target="com.apple.TextEdit",
