@@ -6,6 +6,7 @@ import SwiftUI
 @MainActor
 final class HUDEditor: ObservableObject {
     @Published var voiceOpen = false
+    @Published var showsRunDetails = false
     @Published var hovering = false
     @Published var hoveringPanel = false
     @Published var arrived = false
@@ -21,6 +22,7 @@ final class HUDEditor: ObservableObject {
         arrived = false
         composerVisible = false
         voiceOpen = false
+        showsRunDetails = false
     }
 }
 
@@ -36,9 +38,9 @@ struct CanopyHUD: View {
     let openHistory: (() -> Void)?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var scheme
     @AppStorage("canopy.driveConsent") private var driveConsent = false
     @FocusState private var fieldFocused: Bool
-    @State private var showsRunDetails = false
     @ObservedObject private var voice: VoiceSession
     @ObservedObject var editor: HUDEditor
     @ObservedObject private var draft: GoalDraft
@@ -184,10 +186,10 @@ struct CanopyHUD: View {
         .onChange(of: voiceAvailable) { _, available in
             if !available && capturingVoice { voice.stop() }
         }
-        .onChange(of: liveSession.activeEntryID) { _, _ in showsRunDetails = false }
+        .onChange(of: liveSession.activeEntryID) { _, _ in editor.showsRunDetails = false }
         .onChange(of: liveSession.contextRevision) { _, _ in
             editor.voiceOpen = false
-            showsRunDetails = false
+            editor.showsRunDetails = false
         }
     }
 
@@ -247,11 +249,11 @@ struct CanopyHUD: View {
                 activity: activity?.title,
                 detail: sessionStatus,
                 pendingReview: liveSession.pendingApproval,
-                showsDetails: showsRunDetails
+                showsDetails: editor.showsRunDetails
             )
             if !canStop {
                 if !draft.notice.isEmpty {
-                    Text(draft.notice).foregroundStyle(.secondary).font(.caption)
+                    Text(draft.notice).foregroundStyle(Color.commandDetail(scheme)).font(.caption)
                 }
                 if needsDriveConsent {
                     Button("Enable Drive in Settings", action: openSettings)
@@ -271,7 +273,7 @@ struct CanopyHUD: View {
             }
             if let transcript = draft.pendingTranscript { transcriptReview(transcript) }
             if let voiceStatus, voiceStatus != activity?.title {
-                Text(voiceStatus).foregroundStyle(.secondary).font(.caption)
+                Text(voiceStatus).foregroundStyle(Color.commandDetail(scheme)).font(.caption)
             }
         } actions: {
             if canStop || liveSession.pendingApproval != nil {
@@ -285,7 +287,8 @@ struct CanopyHUD: View {
     private var messageControls: some View {
         HStack(spacing: 4) {
             optionsMenu
-            TextField("Message Canopy", text: $draft.text, axis: .vertical)
+            TextField("Message Canopy", text: $draft.text,
+                      prompt: Text("Message Canopy").foregroundColor(.commandDetail(scheme)), axis: .vertical)
                 .id(liveSession.contextRevision)
                 .textFieldStyle(.plain)
                 .font(.body)
@@ -317,7 +320,7 @@ struct CanopyHUD: View {
         HStack(spacing: 8) {
             if capturingVoice || editor.voiceOpen {
                 Image(systemName: "mic").accessibilityHidden(true)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color.commandDetail(scheme))
             }
             optionsMenu
             workspaceButton
@@ -341,9 +344,9 @@ struct CanopyHUD: View {
     private var optionsMenu: some View {
         Menu {
             Button("Task History") { handoffToWorkspace(showHistory: true) }
-            if liveSession.activeEntryID != nil || showsRunDetails {
-                Button(showsRunDetails ? "Hide task details" : "Show task details") {
-                    showsRunDetails.toggle()
+            if liveSession.activeEntryID != nil || editor.showsRunDetails {
+                Button(editor.showsRunDetails ? "Hide task details" : "Show task details") {
+                    editor.showsRunDetails.toggle()
                 }
             }
             if liveSession.canRequestUndo {
@@ -395,7 +398,7 @@ struct CanopyHUD: View {
         } label: {
             Text(modeTitle)
                 .font(.caption.weight(.medium))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Color.commandDetail(scheme))
                 .padding(.horizontal, 6)
                 .padding(.vertical, 4)
                 .background(.primary.opacity(0.06), in: Capsule())
@@ -469,6 +472,7 @@ struct CanopyHUD: View {
     private var stopButton: some View {
         Button(role: .destructive, action: stop) {
             Label("Stop", systemImage: "stop.fill").font(.caption.weight(.semibold))
+                .foregroundStyle(scheme == .dark ? Color.white : Color.black)
         }
         .buttonStyle(.bordered)
         .help("Stop the current activity")

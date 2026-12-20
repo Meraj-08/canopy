@@ -16,9 +16,11 @@ struct CanopyHUDTests {
         let draft = GoalDraft()
         draft.pendingTranscript = "Awaiting review"
         editor.voiceOpen = true
+        editor.showsRunDetails = true
         editor.panelDidHide()
         #expect(!editor.showsHideButton(expanded: false))
         #expect(!editor.voiceOpen)
+        #expect(!editor.showsRunDetails)
         #expect(draft.pendingTranscript == "Awaiting review")
 
         draft.reviewingVoice = true
@@ -73,6 +75,25 @@ struct CanopyHUDTests {
                 }
             }
             #expect(hasOpaqueEye, "Missing opaque eye in \(activity)")
+        }
+    }
+
+    @Test func onlyCommandSurfaceLetsTheBackdropThrough() throws {
+        for scheme in [ColorScheme.light, .dark] {
+            for reduced in [false, true] {
+                let surface = LiveCommandPanel<EmptyView, EmptyView>.surface(
+                    for: scheme, reduceTransparency: reduced
+                )
+                let renderer = ImageRenderer(content: Color.blue.frame(width: 8, height: 8)
+                    .frame(width: 32, height: 32)
+                    .background(surface)
+                    .environment(\.colorScheme, scheme))
+                let bitmap = NSBitmapImageRep(cgImage: try #require(renderer.cgImage))
+                let fill = try #require(bitmap.colorAt(x: 5, y: 5))
+                let control = try #require(bitmap.colorAt(x: 16, y: 16))
+                #expect(abs(fill.alphaComponent - (reduced ? 1.0 : 0.70)) < 0.01)
+                #expect(control.alphaComponent == 1)
+            }
         }
     }
 

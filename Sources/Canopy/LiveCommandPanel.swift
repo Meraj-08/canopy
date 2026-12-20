@@ -1,7 +1,15 @@
 import SwiftUI
 
+// Keep smaller text legible even when the desktop is opposite to the panel appearance.
+extension Color {
+    static func commandDetail(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? .white.opacity(0.94) : .black.opacity(0.82)
+    }
+}
+
 struct LiveCommandPanel<Content: View, Actions: View>: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     let maximumHUDSize: CGSize
     @ViewBuilder let content: () -> Content
     @ViewBuilder let actions: () -> Actions
@@ -15,12 +23,16 @@ struct LiveCommandPanel<Content: View, Actions: View>: View {
                height: max(1, maximumHUDSize.height - reservedHeight))
     }
 
+    static func surface(for scheme: ColorScheme, reduceTransparency: Bool) -> Color {
+        let tint = scheme == .dark
+            ? Color(red: 23.0 / 255, green: 23.0 / 255, blue: 25.0 / 255)
+            : Color(nsColor: .windowBackgroundColor)
+        return tint.opacity(reduceTransparency ? 1 : 0.70)
+    }
+
     var body: some View {
         let size = Self.cardSize(for: maximumHUDSize)
         let shape = RoundedRectangle(cornerRadius: 21)
-        let surface = colorScheme == .dark
-            ? Color(red: 23.0 / 255, green: 23.0 / 255, blue: 25.0 / 255)
-            : Color(nsColor: .windowBackgroundColor)
         VStack(spacing: 0) {
             let contentSize = CGSize(width: size.width, height: max(1, size.height - Self.composerBudget))
             CommandPanelViewport(limit: contentSize) {
@@ -38,7 +50,7 @@ struct LiveCommandPanel<Content: View, Actions: View>: View {
                 .padding(.vertical, 6)
         }
         .frame(width: size.width)
-        .background(surface, in: shape)
+        .background(Self.surface(for: colorScheme, reduceTransparency: reduceTransparency), in: shape)
         .overlay { shape.strokeBorder(.primary.opacity(0.13)).allowsHitTesting(false) }
         .clipShape(shape)
         .padding(.horizontal, 3)
@@ -71,6 +83,7 @@ private struct CommandPanelViewport: Layout {
 }
 
 struct LiveCommandStatus: View {
+    @Environment(\.colorScheme) private var scheme
     @ObservedObject var store: ConversationStore
     let entryID: UUID?
     let running: Bool
@@ -105,7 +118,7 @@ struct LiveCommandStatus: View {
                 if let status {
                     Text(status)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.commandDetail(scheme))
                         .lineLimit(running ? 2 : nil)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
