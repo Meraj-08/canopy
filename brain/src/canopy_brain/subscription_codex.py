@@ -1,0 +1,1602 @@
+"""OpenAI Codex subscription adapter over the official ``codex app-server`` protocol.
+
+Uses only OpenAI's documented Codex CLI ``app-server`` JSON-RPC stdio interface:
+- Fast browser sign-in via ``account/login/start`` (``type="chatgpt"``) and
+  ``account/login/completed`` notifications (plus optional device-code mode).
+- Subscription identity verification via ``account/read`` (requires
+  ``account.type == "chatgpt"``; rejects ``apiKey`` and strips ambient API-key
+  environment variables so metered API fallback cannot occur silently).
+- Live quota and overage-safety verification via ``account/rateLimits/read``
+  (requires included quota remaining and explicit absence of extra paid credits).
+- Dynamic model discovery via paginated ``model/list`` with ``inputModalities``.
+- Isolated, planner-only inference via ephemeral ``thread/start`` + ``turn/start``
+  in a fresh ``0o700`` temporary directory with ``sandbox="read-only"``,
+  ``mcp_servers={}``, ``web_search="disabled"``, exact model pin verification,
+  and immediate abort on any tool item or approval/tool server request.
+
+Official references verified:
+- https://developers.openai.com/codex/app-server
+- https://developers.openai.com/codex/auth
+- https://developers.openai.com/codex/cli/reference
+- https://developers.openai.com/codex/noninteractive
+- https://github.com/openai/codex/tree/main/codex-rs/app-server
+- https://github.com/agentclientprotocol/codex-acp/blob/main/docs/authentication.md
+- https://github.com/agentclientprotocol/codex-acp/blob/main/docs/auth-status.md
+- https://learn.chatgpt.com/docs/pricing?codex-pricing-plans=individual
+
+Never reads ``auth.json`` or OS keychains, never extracts tokens, never uses
+unofficial OAuth, and never silently falls back to metered API billing.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import os
+import sys
+import tempfile
+import webbrowser
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Any, Protocol
+from urllib.parse import urlparse
+
+from .provider_routes import Billing, Capability, Identity, ModelOffer, RouteEvidence
+
+try:
+    from .subscription import SubscriptionError
+except ImportError:  # Standalone before runtime lead's subscription.py is merged
+
+    class SubscriptionError(RuntimeError):  # type: ignore[no-redef]
+        """A provider-independent failure. Details must exclude provider payloads and secrets."""
+
+        def __init__(self, code: str, detail: str) -> None:
+            super().__init__(detail)
+            self.code = code
+            self.detail = detail
+
+
+ROUTE_ID = "codex-app-server"
+SUPPORTED_ROUTE_IDS: tuple[str, ...] = (
+    "codex-app-server",
+    "codex-subscription",
+    "codex-acp",
+)
+
+OFFICIAL_DOCS: tuple[str, ...] = (
+    "https://developers.openai.com/codex/app-server",
+    "https://developers.openai.com/codex/auth",
+    "https://developers.openai.com/codex/cli/reference",
+    "https://developers.openai.com/codex/noninteractive",
+    "https://github.com/openai/codex/tree/main/codex-rs/app-server",
+    "https://github.com/agentclientprotocol/codex-acp/blob/main/docs/authentication.md",
+    "https://github.com/agentclientprotocol/codex-acp/blob/main/docs/auth-status.md",
+    "https://learn.chatgpt.com/docs/pricing?codex-pricing-plans=individual",
+)
+
+CLIENT_INFO: dict[str, str] = {
+    "name": "canopy",
+    "title": "Canopy",
+    "version": "2.0.0",
+}
+
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_MAX_STREAM_LINE_BYTES = 8 * 1024 * 1024
+_MAX_MODEL_PAGES = 20
+
+_ALLOWED_AUTH_HOSTS: frozenset[str] = frozenset({
+    "auth.openai.com",
+    "chatgpt.com",
+    "chat.openai.com",
+    "openai.com",
+})
+
+_FORBIDDEN_ENV_KEYS: frozenset[str] = frozenset({
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+    "OPENAI_BASE_URL",
+    "OPENAI_API_BASE",
+    "OPENAI_ORG_ID",
+    "OPENAI_ORGANIZATION",
+    "OPENAI_PROJECT",
+    "OPENAI_PROJECT_ID",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "OPENROUTER_API_KEY",
+})
+
+_PRESERVED_ENV_KEYS: tuple[str, ...] = (
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "TERM",
+    "TZ",
+    "CODEX_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+)
+
+_KNOWN_USER_BIN_DIRS: tuple[str, ...] = (
+    ".local/bin",
+    ".npm-global/bin",
+    ".npm/bin",
+    ".bun/bin",
+    ".volta/bin",
+    ".cargo/bin",
+)
+_KNOWN_SYSTEM_BIN_DIRS: tuple[str, ...] = (
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "/opt/local/bin",
+    "/usr/bin",
+    "/bin",
+)
+
+# ThreadItem types that imply tool execution, file edits, shell commands,
+# network browsing, or sub-agent work — all forbidden in planner-only mode.
+FORBIDDEN_CODEX_ITEM_TYPES: frozenset[str] = frozenset({
+    "commandExecution",
+    "fileChange",
+    "mcpToolCall",
+    "dynamicToolCall",
+    "webSearch",
+    "collabAgentToolCall",
+    "imageGeneration",
+    "imageView",
+    "subAgentActivity",
+})
+
+
+@dataclass(frozen=True, slots=True)
+class CodexQuotaAssessment:
+    """Normalized quota and overage-safety reading from ``account/rateLimits/read``."""
+
+    quota_available: bool | None
+    no_paid_fallback: bool
+    plan_type: str | None = None
+    primary_used_percent: float | None = None
+    secondary_used_percent: float | None = None
+    rate_limit_reached: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class CodexLoginResult:
+    """Result of an interactive ChatGPT browser or device-code login flow."""
+
+    route_id: str
+    mode: str
+    login_id: str | None
+    auth_url: str | None = None
+    user_code: str | None = None
+    completed: bool = True
+
+
+class CodexRpcError(RuntimeError):
+    """Internal JSON-RPC error returned by ``codex app-server``."""
+
+    def __init__(self, code: int, message: str, data: Any = None) -> None:
+        super().__init__(f"codex rpc error {code}")
+        self.code = code
+        self.raw_message = message
+        self.data = data
+
+
+class CodexTransport(Protocol):
+    """Line-oriented bidirectional transport to a ``codex app-server`` process."""
+
+    async def send_line(self, line: str) -> None: ...
+
+    async def recv_line(self) -> str | None: ...
+
+    async def aclose(self) -> None: ...
+
+
+BrowserOpener = Callable[[str], Awaitable[None]]
+DeviceCodeCallback = Callable[[str, str], Awaitable[None]]
+TransportFactory = Callable[[str, dict[str, str], str], Awaitable[CodexTransport]]
+
+
+def resolve_codex_binary(
+    *,
+    env: Mapping[str, str] | None = None,
+    home: Path | None = None,
+    extra_dirs: Sequence[str | Path] = (),
+) -> str | None:
+    """Locate the installed ``codex`` binary across PATH and macOS GUI install dirs."""
+    effective_env = os.environ if env is None else env
+    home_dir = Path.home() if home is None else Path(home)
+
+    search_dirs: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(raw: str | Path) -> None:
+        text = str(raw).strip()
+        if not text or text in seen:
+            return
+        seen.add(text)
+        search_dirs.append(Path(text))
+
+    for item in extra_dirs:
+        _add(item)
+    for part in effective_env.get("PATH", "").split(os.pathsep):
+        _add(part)
+    for rel in _KNOWN_USER_BIN_DIRS:
+        _add(home_dir / rel)
+    for sys_dir in _KNOWN_SYSTEM_BIN_DIRS:
+        _add(sys_dir)
+
+    for directory in search_dirs:
+        candidate = directory / "codex"
+        try:
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+        except OSError:
+            continue
+    return None
+
+
+def build_isolated_env(
+    binary_path: str,
+    *,
+    base_env: Mapping[str, str] | None = None,
+    codex_home: str | Path | None = None,
+    home: Path | None = None,
+) -> dict[str, str]:
+    """Build a minimal child env with API-key billing overrides stripped."""
+    source = os.environ if base_env is None else base_env
+    home_dir = Path.home() if home is None else Path(home)
+    env: dict[str, str] = {}
+
+    for key in _PRESERVED_ENV_KEYS:
+        value = source.get(key)
+        if value is not None:
+            env[key] = value
+    for key, value in source.items():
+        if key.startswith("LC_") and key not in _FORBIDDEN_ENV_KEYS:
+            env[key] = value
+
+    # Explicitly guarantee no ambient API key / gateway env var survives.
+    for forbidden in _FORBIDDEN_ENV_KEYS:
+        env.pop(forbidden, None)
+
+    if codex_home is not None:
+        env["CODEX_HOME"] = str(codex_home)
+
+    path_parts: list[str] = []
+    seen: set[str] = set()
+
+    def _add_path(item: str | Path) -> None:
+        text = str(item).strip()
+        if not text or text in seen:
+            return
+        seen.add(text)
+        path_parts.append(text)
+
+    if binary_path:
+        _add_path(Path(binary_path).parent)
+    for rel in _KNOWN_USER_BIN_DIRS:
+        _add_path(home_dir / rel)
+    for sys_dir in _KNOWN_SYSTEM_BIN_DIRS:
+        _add_path(sys_dir)
+    for part in source.get("PATH", "").split(os.pathsep):
+        _add_path(part)
+
+    env["PATH"] = os.pathsep.join(path_parts)
+    return env
+
+
+def validate_auth_url(url: str) -> str:
+    """Ensure a login URL uses HTTPS on an official OpenAI / ChatGPT host."""
+    cleaned = url.strip()
+    parsed = urlparse(cleaned)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or not host:
+        raise SubscriptionError("auth_failed", "Provider returned an invalid sign-in URL.")
+    allowed = host in _ALLOWED_AUTH_HOSTS or any(
+        host.endswith(f".{domain}") for domain in ("openai.com", "chatgpt.com")
+    )
+    if not allowed:
+        raise SubscriptionError("auth_failed", "Provider returned an untrusted sign-in host.")
+    return cleaned
+
+
+async def default_open_browser(url: str) -> None:
+    """Open a validated HTTPS authentication URL in the user's default browser."""
+    safe_url = validate_auth_url(url)
+    if sys.platform == "darwin":
+        proc = await asyncio.create_subprocess_exec(
+            "open",
+            safe_url,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        rc = await proc.wait()
+        if rc != 0:
+            raise SubscriptionError("auth_failed", "Could not open the browser for Codex sign-in.")
+        return
+    opened = await asyncio.to_thread(webbrowser.open, safe_url)
+    if not opened:
+        raise SubscriptionError("auth_failed", "Could not open the browser for Codex sign-in.")
+
+
+def _parse_used_percent(window: Any) -> float | None:
+    if not isinstance(window, Mapping):
+        return None
+    raw = window.get("usedPercent")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    val = float(raw)
+    if not math.isfinite(val) or val < 0.0 or val > 100.0:
+        return None
+    return val
+
+
+def _credits_prove_no_paid_fallback(credits_obj: Any) -> bool:
+    """Return True only when ``credits`` explicitly confirms zero paid-overage fallback."""
+    if not isinstance(credits_obj, Mapping):
+        return False
+    has_credits = credits_obj.get("hasCredits")
+    unlimited = credits_obj.get("unlimited")
+    if has_credits is not False or unlimited is not False:
+        return False
+    balance = credits_obj.get("balance")
+    if balance is None or (isinstance(balance, str) and not balance.strip()):
+        return True
+    if isinstance(balance, (int, float)) and not isinstance(balance, bool):
+        return float(balance) <= 0.0
+    if isinstance(balance, str):
+        try:
+            amount = Decimal(balance.strip())
+        except InvalidOperation:
+            return False
+        return amount.is_finite() and amount <= 0
+    return False
+
+
+def evaluate_rate_limits(payload: Any) -> CodexQuotaAssessment:
+    """Assess included quota availability and no-paid-fallback from ``account/rateLimits/read``."""
+    if not isinstance(payload, Mapping):
+        return CodexQuotaAssessment(quota_available=None, no_paid_fallback=False)
+
+    buckets: list[Mapping[str, Any]] = []
+    primary_bucket = payload.get("rateLimits")
+    if isinstance(primary_bucket, Mapping):
+        buckets.append(primary_bucket)
+    by_id = payload.get("rateLimitsByLimitId")
+    if isinstance(by_id, Mapping):
+        codex_bucket = by_id.get("codex")
+        if isinstance(codex_bucket, Mapping) and codex_bucket is not primary_bucket:
+            buckets.append(codex_bucket)
+
+    if not buckets:
+        return CodexQuotaAssessment(quota_available=None, no_paid_fallback=False)
+
+    plan_type: str | None = None
+    primary_pct: float | None = None
+    secondary_pct: float | None = None
+    reached = False
+    saw_valid_window = False
+    credits_safe = False
+    credits_unsafe = False
+
+    for bucket in buckets:
+        if plan_type is None and isinstance(bucket.get("planType"), str):
+            stripped = bucket["planType"].strip()
+            if stripped:
+                plan_type = stripped
+
+        reached_type = bucket.get("rateLimitReachedType")
+        if isinstance(reached_type, str) and reached_type.strip():
+            reached = True
+        if bucket.get("spendControlReached") is True:
+            reached = True
+
+        p_pct = _parse_used_percent(bucket.get("primary"))
+        s_pct = _parse_used_percent(bucket.get("secondary"))
+        if p_pct is not None:
+            saw_valid_window = True
+            if primary_pct is None or p_pct > primary_pct:
+                primary_pct = p_pct
+            if p_pct >= 100.0:
+                reached = True
+        if s_pct is not None:
+            saw_valid_window = True
+            if secondary_pct is None or s_pct > secondary_pct:
+                secondary_pct = s_pct
+            if s_pct >= 100.0:
+                reached = True
+
+        if "credits" in bucket and bucket.get("credits") is not None:
+            if _credits_prove_no_paid_fallback(bucket.get("credits")):
+                credits_safe = True
+            else:
+                credits_unsafe = True
+
+    if reached:
+        quota_available: bool | None = False
+    elif saw_valid_window:
+        quota_available = True
+    else:
+        quota_available = None
+
+    no_paid_fallback = credits_safe and not credits_unsafe
+    return CodexQuotaAssessment(
+        quota_available=quota_available,
+        no_paid_fallback=no_paid_fallback,
+        plan_type=plan_type,
+        primary_used_percent=primary_pct,
+        secondary_used_percent=secondary_pct,
+        rate_limit_reached=reached,
+    )
+
+
+def parse_model_offers(entries: Sequence[Any]) -> tuple[ModelOffer, ...]:
+    """Normalize ``model/list`` items into verified ``ModelOffer`` entries."""
+    offers: list[ModelOffer] = []
+    seen: set[str] = set()
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            continue
+        if entry.get("hidden") is True:
+            continue
+        raw_id = entry.get("model") or entry.get("id")
+        if not isinstance(raw_id, str):
+            continue
+        model_id = raw_id.strip()
+        if not model_id or model_id in seen:
+            continue
+        seen.add(model_id)
+
+        modalities = entry.get("inputModalities")
+        caps: set[Capability] = {Capability.STREAMING}
+        if isinstance(modalities, list) and modalities:
+            lowered = {str(m).strip().lower() for m in modalities if isinstance(m, str)}
+            if "text" in lowered:
+                caps.add(Capability.TEXT)
+            if "image" in lowered:
+                caps.add(Capability.IMAGE_INPUT)
+        else:
+            # Codex text models always support text input even on builds that omit inputModalities.
+            caps.add(Capability.TEXT)
+
+        offers.append(
+            ModelOffer(
+                model=model_id,
+                capabilities=frozenset(caps),
+                exact_model=True,
+            )
+        )
+    return tuple(offers)
+
+
+def classify_codex_error(
+    *,
+    message: str = "",
+    codex_error_info: Any = None,
+    additional_details: str = "",
+    rpc_code: int | None = None,
+) -> SubscriptionError:
+    """Map Codex RPC / turn errors to sanitized, provider-independent ``SubscriptionError``."""
+    info_text = ""
+    if isinstance(codex_error_info, str):
+        info_text = codex_error_info
+    elif codex_error_info is not None:
+        try:
+            info_text = json.dumps(codex_error_info, sort_keys=True)
+        except TypeError:
+            info_text = str(codex_error_info)
+
+    combined = f"{info_text} {message} {additional_details}".lower()
+
+    if any(
+        marker in combined
+        for marker in (
+            "unauthorized",
+            "token_revoked",
+            "401",
+            "not logged in",
+            "login required",
+            "authentication",
+            "invalid_grant",
+            "re-authenticate",
+        )
+    ):
+        return SubscriptionError(
+            "auth_required",
+            "Sign in with your ChatGPT subscription in Codex.",
+        )
+
+    if any(
+        marker in combined
+        for marker in (
+            "usagelimitexceeded",
+            "usage_limit",
+            "usage limit",
+            "rate_limit",
+            "rate limit",
+            "ratelimit",
+            "too many requests",
+            "429",
+            "quota",
+            "credits_depleted",
+            "spend_control",
+            "spendcontrol",
+            "limit reached",
+        )
+    ):
+        return SubscriptionError(
+            "quota_exhausted",
+            "Codex included subscription quota is exhausted.",
+        )
+
+    if any(
+        marker in combined
+        for marker in (
+            "payment_required",
+            "402",
+            "billing",
+            "overage",
+            "add credits",
+            "extra credits",
+        )
+    ):
+        return SubscriptionError(
+            "billing_unverified",
+            "Codex reported a billing or overage requirement.",
+        )
+
+    if any(
+        marker in combined
+        for marker in (
+            "model_not_found",
+            "unknown model",
+            "unsupported model",
+            "invalid model",
+        )
+    ):
+        return SubscriptionError(
+            "model_unverified",
+            "The requested Codex model is unavailable on this account.",
+        )
+
+    if rpc_code == -32601:
+        return SubscriptionError(
+            "unavailable",
+            "Installed Codex CLI does not support the required app-server method.",
+        )
+
+    return SubscriptionError(
+        "inference_failed",
+        "Codex could not complete the planner request.",
+    )
+
+
+def _build_planner_developer_instructions(system: str) -> str:
+    boundary = (
+        "PLANNER-ONLY ISOLATION BOUNDARY: Output Canopy planner commands as plain text only. "
+        "Do not run shell commands, do not read or edit files, do not browse the web, and do not "
+        "invoke MCP or tool calls."
+    )
+    cleaned = system.strip()
+    if not cleaned:
+        return boundary
+    return f"{cleaned}\n\n{boundary}"
+
+
+class SubprocessCodexTransport:
+    """Async subprocess stdio transport for ``codex app-server --listen stdio://``."""
+
+    def __init__(self, proc: asyncio.subprocess.Process) -> None:
+        self._proc = proc
+        self._closed = False
+        self._stderr_drain: asyncio.Task[None] | None = None
+        if proc.stderr is not None:
+            self._stderr_drain = asyncio.create_task(self._drain_stderr(proc.stderr))
+
+    @staticmethod
+    async def _drain_stderr(stream: asyncio.StreamReader) -> None:
+        try:
+            while await stream.read(4096):
+                pass
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return
+
+    @classmethod
+    async def spawn(
+        cls,
+        binary_path: str,
+        env: dict[str, str],
+        cwd: str,
+    ) -> SubprocessCodexTransport:
+        args = [
+            "app-server",
+            "--listen",
+            "stdio://",
+            "-c",
+            "mcp_servers={}",
+            "-c",
+            'web_search="disabled"',
+        ]
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                binary_path,
+                *args,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=cwd,
+                env=env,
+                limit=_MAX_STREAM_LINE_BYTES,
+            )
+        except OSError as exc:
+            raise SubscriptionError(
+                "unavailable",
+                "Could not start the Codex app-server executable.",
+            ) from exc
+        return cls(proc)
+
+    async def send_line(self, line: str) -> None:
+        if self._closed or self._proc.stdin is None:
+            raise SubscriptionError("unavailable", "Codex app-server connection is closed.")
+        payload = (line.rstrip("\r\n") + "\n").encode("utf-8")
+        try:
+            self._proc.stdin.write(payload)
+            await self._proc.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+            raise SubscriptionError("unavailable", "Codex app-server connection closed.") from exc
+
+    async def recv_line(self) -> str | None:
+        if self._proc.stdout is None:
+            return None
+        try:
+            raw = await self._proc.stdout.readline()
+        except ValueError as exc:
+            raise SubscriptionError(
+                "unavailable",
+                "Codex app-server emitted an oversized protocol frame.",
+            ) from exc
+        if not raw:
+            return None
+        return raw.decode("utf-8", errors="replace").rstrip("\r\n")
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._proc.stdin is not None:
+            try:
+                self._proc.stdin.close()
+            except OSError:
+                pass
+        if self._proc.returncode is None:
+            try:
+                await asyncio.wait_for(self._proc.wait(), timeout=2.0)
+            except asyncio.TimeoutError:
+                try:
+                    self._proc.terminate()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.wait_for(self._proc.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    try:
+                        self._proc.kill()
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        await self._proc.wait()
+                    except Exception:
+                        pass
+        if self._stderr_drain is not None:
+            self._stderr_drain.cancel()
+            try:
+                await self._stderr_drain
+            except BaseException:
+                pass
+
+
+class CodexAppServerClient:
+    """Correlated NDJSON JSON-RPC client for one ``codex app-server`` connection."""
+
+    def __init__(self, transport: CodexTransport) -> None:
+        self._transport = transport
+        self._next_id = 0
+        self._pending: dict[int, asyncio.Future[Any]] = {}
+        self._notifications: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
+        self._server_requests: list[tuple[Any, str]] = []
+        self._server_request_event = asyncio.Event()
+        self._write_lock = asyncio.Lock()
+        self._closed = False
+        self._reader_task = asyncio.create_task(self._read_loop())
+
+    @property
+    def server_requests_seen(self) -> list[tuple[Any, str]]:
+        return list(self._server_requests)
+
+    def clear_server_requests(self) -> None:
+        self._server_requests.clear()
+        self._server_request_event.clear()
+
+    def drain_notifications(self) -> None:
+        while not self._notifications.empty():
+            try:
+                item = self._notifications.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if item is None:
+                # Re-enqueue EOF sentinel so readers observe closure.
+                self._notifications.put_nowait(None)
+                break
+
+    async def _send_frame(self, frame: dict[str, Any]) -> None:
+        encoded = json.dumps(frame, separators=(",", ":"))
+        async with self._write_lock:
+            await self._transport.send_line(encoded)
+
+    async def request(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout_s: float = 15.0,
+    ) -> Any:
+        if self._closed:
+            raise SubscriptionError("unavailable", "Codex app-server connection is closed.")
+        self._next_id += 1
+        req_id = self._next_id
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[Any] = loop.create_future()
+        self._pending[req_id] = fut
+
+        frame: dict[str, Any] = {"id": req_id, "method": method}
+        if params is not None:
+            frame["params"] = params
+
+        try:
+            await self._send_frame(frame)
+            return await asyncio.wait_for(fut, timeout=timeout_s)
+        except asyncio.TimeoutError as exc:
+            self._pending.pop(req_id, None)
+            raise SubscriptionError("timeout", "Codex app-server request timed out.") from exc
+        except BaseException:
+            self._pending.pop(req_id, None)
+            raise
+
+    async def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
+        frame: dict[str, Any] = {"method": method}
+        if params is not None:
+            frame["params"] = params
+        await self._send_frame(frame)
+
+    async def next_notification(self, *, timeout_s: float) -> tuple[str, dict[str, Any]] | None:
+        try:
+            return await asyncio.wait_for(self._notifications.get(), timeout=timeout_s)
+        except asyncio.TimeoutError as exc:
+            raise SubscriptionError("timeout", "Codex app-server timed out waiting for event.") from exc
+
+    async def _reject_server_request(self, req_id: Any, method: str) -> None:
+        self._server_requests.append((req_id, method))
+        self._server_request_event.set()
+        reply = {
+            "id": req_id,
+            "error": {
+                "code": -32000,
+                "message": "Tools and approvals are disabled for planner-only inference.",
+            },
+        }
+        try:
+            await self._send_frame(reply)
+        except Exception:
+            pass
+        await self._notifications.put(
+            ("__canopy_server_request__", {"method": method})
+        )
+
+    async def _read_loop(self) -> None:
+        try:
+            while True:
+                line = await self._transport.recv_line()
+                if line is None:
+                    break
+                if not line.strip():
+                    continue
+                try:
+                    frame = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(frame, dict):
+                    continue
+
+                has_id = "id" in frame and frame["id"] is not None
+                method = frame.get("method")
+
+                if has_id and isinstance(method, str) and method:
+                    # Server->client request (e.g., command/file/MCP approval or tool call).
+                    asyncio.create_task(self._reject_server_request(frame["id"], method))
+                    continue
+
+                if has_id:
+                    req_id = frame["id"]
+                    if isinstance(req_id, int):
+                        fut = self._pending.pop(req_id, None)
+                        if fut is not None and not fut.done():
+                            err = frame.get("error")
+                            if isinstance(err, dict):
+                                code = int(err.get("code", -32000))
+                                msg = str(err.get("message", ""))
+                                fut.set_exception(CodexRpcError(code, msg, err.get("data")))
+                            else:
+                                fut.set_result(frame.get("result"))
+                    continue
+
+                if isinstance(method, str) and method:
+                    raw_params = frame.get("params")
+                    params = raw_params if isinstance(raw_params, dict) else {}
+                    await self._notifications.put((method, params))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            for fut in self._pending.values():
+                if not fut.done():
+                    fut.set_exception(exc)
+            self._pending.clear()
+        finally:
+            closed_err = SubscriptionError("unavailable", "Codex app-server connection closed.")
+            for fut in self._pending.values():
+                if not fut.done():
+                    fut.set_exception(closed_err)
+            self._pending.clear()
+            await self._notifications.put(None)
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._reader_task.cancel()
+        try:
+            await self._reader_task
+        except BaseException:
+            pass
+        await self._transport.aclose()
+
+
+class CodexSubscriptionAdapter:
+    """Real ``SubscriptionAdapter`` for OpenAI Codex over ``codex app-server``.
+
+    Implements the runtime lead's ``SubscriptionAdapter`` protocol:
+    - ``discover() -> RouteEvidence``
+    - ``complete(*, model, system, user, images) -> str``
+    - ``aclose() -> None``
+    Plus documented ChatGPT sign-in initiation via ``start_login()``.
+    """
+
+    def __init__(
+        self,
+        route_id: str = ROUTE_ID,
+        *,
+        binary_path: str | None = None,
+        codex_home: str | Path | None = None,
+        base_env: Mapping[str, str] | None = None,
+        transport_factory: TransportFactory | None = None,
+        open_browser: BrowserOpener | None = None,
+        request_timeout_s: float = 15.0,
+        turn_timeout_s: float = 60.0,
+    ) -> None:
+        if route_id not in SUPPORTED_ROUTE_IDS:
+            raise SubscriptionError("unknown_route", "Choose a supported subscription route.")
+        self.route_id = route_id
+        self._explicit_binary = binary_path
+        self._codex_home = codex_home
+        self._base_env = base_env
+        self._transport_factory = transport_factory or SubprocessCodexTransport.spawn
+        self._open_browser = open_browser or default_open_browser
+        self._request_timeout_s = request_timeout_s
+        self._turn_timeout_s = turn_timeout_s
+
+        self._client: CodexAppServerClient | None = None
+        self._workdir: tempfile.TemporaryDirectory[str] | None = None
+        self._last_evidence: RouteEvidence | None = None
+        self._last_quota: CodexQuotaAssessment | None = None
+        self._closed = False
+
+    async def __aenter__(self) -> CodexSubscriptionAdapter:
+        return self
+
+    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
+        await self.aclose()
+
+    @property
+    def last_quota(self) -> CodexQuotaAssessment | None:
+        return self._last_quota
+
+    def _resolve_binary(self) -> str:
+        if self._explicit_binary:
+            return self._explicit_binary
+        resolved = resolve_codex_binary(env=self._base_env)
+        if not resolved:
+            raise SubscriptionError(
+                "unavailable",
+                "Codex CLI is not installed or could not be found on PATH.",
+            )
+        return resolved
+
+    async def _ensure_connected(self) -> CodexAppServerClient:
+        if self._closed:
+            raise SubscriptionError("unavailable", "Codex subscription adapter is closed.")
+        if self._client is not None:
+            return self._client
+
+        binary = self._resolve_binary()
+        workdir = tempfile.TemporaryDirectory(prefix="canopy-codex-session-")
+        os.chmod(workdir.name, 0o700)
+        env = build_isolated_env(
+            binary,
+            base_env=self._base_env,
+            codex_home=self._codex_home,
+        )
+        try:
+            transport = await self._transport_factory(binary, env, workdir.name)
+        except Exception:
+            workdir.cleanup()
+            raise
+
+        client = CodexAppServerClient(transport)
+        try:
+            await client.request(
+                "initialize",
+                {
+                    "clientInfo": dict(CLIENT_INFO),
+                    "capabilities": {
+                        "experimentalApi": True,
+                        "optOutNotificationMethods": None,
+                    },
+                },
+                timeout_s=self._request_timeout_s,
+            )
+            await client.notify("initialized", None)
+        except CodexRpcError as exc:
+            await client.aclose()
+            workdir.cleanup()
+            raise classify_codex_error(message=exc.raw_message, rpc_code=exc.code) from None
+        except Exception:
+            await client.aclose()
+            workdir.cleanup()
+            raise
+
+        self._workdir = workdir
+        self._client = client
+        return client
+
+    async def _read_account(self, client: CodexAppServerClient) -> dict[str, Any]:
+        try:
+            resp = await client.request(
+                "account/read",
+                {"refreshToken": False},
+                timeout_s=self._request_timeout_s,
+            )
+        except CodexRpcError as exc:
+            err = classify_codex_error(message=exc.raw_message, rpc_code=exc.code)
+            if err.code == "auth_required":
+                return {"account": None, "requiresOpenaiAuth": True}
+            raise err from None
+        return resp if isinstance(resp, dict) else {}
+
+    async def _list_models(self, client: CodexAppServerClient) -> tuple[ModelOffer, ...]:
+        raw_entries: list[Any] = []
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+
+        for _ in range(_MAX_MODEL_PAGES):
+            params: dict[str, Any] = {}
+            if cursor:
+                params["cursor"] = cursor
+            try:
+                resp = await client.request(
+                    "model/list",
+                    params,
+                    timeout_s=self._request_timeout_s,
+                )
+            except CodexRpcError as exc:
+                raise classify_codex_error(message=exc.raw_message, rpc_code=exc.code) from None
+            if not isinstance(resp, Mapping):
+                break
+            data = resp.get("data")
+            if isinstance(data, list):
+                raw_entries.extend(data)
+            next_cursor = resp.get("nextCursor")
+            if not isinstance(next_cursor, str) or not next_cursor.strip():
+                break
+            if next_cursor in seen_cursors:
+                break
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+
+        return parse_model_offers(raw_entries)
+
+    async def _read_rate_limits(
+        self, client: CodexAppServerClient
+    ) -> tuple[CodexQuotaAssessment, bool]:
+        """Return (quota_assessment, auth_invalidated)."""
+        try:
+            resp = await client.request(
+                "account/rateLimits/read",
+                {},
+                timeout_s=self._request_timeout_s,
+            )
+        except CodexRpcError as exc:
+            err = classify_codex_error(message=exc.raw_message, rpc_code=exc.code)
+            if err.code == "auth_required":
+                return CodexQuotaAssessment(quota_available=None, no_paid_fallback=False), True
+            if err.code == "quota_exhausted":
+                return (
+                    CodexQuotaAssessment(
+                        quota_available=False,
+                        no_paid_fallback=False,
+                        rate_limit_reached=True,
+                    ),
+                    False,
+                )
+            return CodexQuotaAssessment(quota_available=None, no_paid_fallback=False), False
+        return evaluate_rate_limits(resp), False
+
+    async def discover(self) -> RouteEvidence:
+        """Inspect Codex sign-in state, model catalog, and included quota safely."""
+        client = await self._ensure_connected()
+        account_resp = await self._read_account(client)
+        account = account_resp.get("account")
+
+        if not isinstance(account, Mapping):
+            evidence = RouteEvidence(
+                route_id=self.route_id,
+                models=(),
+                available=False,
+                identity=None,
+                billing=None,
+                quota_available=None,
+                no_paid_fallback=False,
+                exact_routing=False,
+                local_only=False,
+                acp_session=None,
+            )
+            self._last_evidence = evidence
+            self._last_quota = None
+            return evidence
+
+        account_type = str(account.get("type") or "").strip().lower()
+        if account_type != "chatgpt":
+            # Never treat API keys or external billing modes as included subscription access.
+            is_api_key = account_type == "apikey"
+            evidence = RouteEvidence(
+                route_id=self.route_id,
+                models=(),
+                available=False,
+                identity=Identity.API_KEY if is_api_key else None,
+                billing=Billing.METERED if is_api_key else None,
+                quota_available=None,
+                no_paid_fallback=False,
+                exact_routing=False,
+                local_only=False,
+                acp_session=None,
+            )
+            self._last_evidence = evidence
+            self._last_quota = None
+            return evidence
+
+        offers = await self._list_models(client)
+        quota, auth_invalid = await self._read_rate_limits(client)
+        self._last_quota = quota
+
+        if auth_invalid:
+            evidence = RouteEvidence(
+                route_id=self.route_id,
+                models=(),
+                available=False,
+                identity=None,
+                billing=None,
+                quota_available=None,
+                no_paid_fallback=False,
+                exact_routing=False,
+                local_only=False,
+                acp_session=None,
+            )
+            self._last_evidence = evidence
+            return evidence
+
+        evidence = RouteEvidence(
+            route_id=self.route_id,
+            models=offers,
+            available=True,
+            identity=Identity.SUBSCRIPTION,
+            billing=Billing.INCLUDED,
+            quota_available=quota.quota_available,
+            no_paid_fallback=quota.no_paid_fallback,
+            exact_routing=bool(offers),
+            local_only=False,
+            acp_session=None,
+        )
+        self._last_evidence = evidence
+        return evidence
+
+    async def start_login(
+        self,
+        *,
+        mode: str = "chatgpt",
+        timeout_s: float = 300.0,
+        on_device_code: DeviceCodeCallback | None = None,
+    ) -> CodexLoginResult:
+        """Initiate documented ChatGPT browser (or device-code) sign-in via ``codex app-server``."""
+        if mode not in {"chatgpt", "chatgptDeviceCode"}:
+            raise SubscriptionError(
+                "unsupported",
+                "Only documented ChatGPT subscription sign-in modes are supported.",
+            )
+
+        client = await self._ensure_connected()
+        client.drain_notifications()
+
+        try:
+            resp = await client.request(
+                "account/login/start",
+                {"type": mode},
+                timeout_s=self._request_timeout_s,
+            )
+        except CodexRpcError as exc:
+            raise classify_codex_error(message=exc.raw_message, rpc_code=exc.code) from None
+
+        if not isinstance(resp, Mapping):
+            raise SubscriptionError("auth_failed", "Codex returned an unexpected login response.")
+
+        login_id = resp.get("loginId")
+        login_id_str = str(login_id) if isinstance(login_id, str) and login_id.strip() else None
+        auth_url: str | None = None
+        user_code: str | None = None
+
+        try:
+            if mode == "chatgpt":
+                raw_url = resp.get("authUrl")
+                if not isinstance(raw_url, str) or not raw_url.strip():
+                    raise SubscriptionError("auth_failed", "Codex did not provide a browser sign-in URL.")
+                auth_url = validate_auth_url(raw_url)
+                await self._open_browser(auth_url)
+            else:
+                raw_url = resp.get("verificationUrl")
+                raw_code = resp.get("userCode")
+                if not isinstance(raw_url, str) or not isinstance(raw_code, str) or not raw_code.strip():
+                    raise SubscriptionError("auth_failed", "Codex did not provide device-code sign-in details.")
+                auth_url = validate_auth_url(raw_url)
+                user_code = raw_code.strip()
+                if on_device_code is not None:
+                    await on_device_code(auth_url, user_code)
+                else:
+                    await self._open_browser(auth_url)
+
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + max(0.1, timeout_s)
+            while True:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise SubscriptionError("auth_timeout", "Codex sign-in timed out.")
+                try:
+                    event = await client.next_notification(timeout_s=remaining)
+                except SubscriptionError as exc:
+                    if exc.code == "timeout":
+                        raise SubscriptionError("auth_timeout", "Codex sign-in timed out.") from None
+                    raise
+                if event is None:
+                    raise SubscriptionError(
+                        "unavailable",
+                        "Codex app-server closed before sign-in completed.",
+                    )
+                method, params = event
+                if method != "account/login/completed":
+                    continue
+                event_login_id = params.get("loginId")
+                if login_id_str and isinstance(event_login_id, str) and event_login_id != login_id_str:
+                    continue
+                if params.get("success") is True:
+                    break
+                raw_err = str(params.get("error") or "")
+                err = classify_codex_error(message=raw_err)
+                raise SubscriptionError(
+                    "auth_failed" if err.code == "inference_failed" else err.code,
+                    "Codex ChatGPT sign-in did not complete.",
+                )
+        except (SubscriptionError, asyncio.CancelledError):
+            if login_id_str is not None:
+                try:
+                    await client.request(
+                        "account/login/cancel",
+                        {"loginId": login_id_str},
+                        timeout_s=3.0,
+                    )
+                except Exception:
+                    pass
+            raise
+
+        # Confirm the resulting active identity is ChatGPT subscription, never API key.
+        account_resp = await self._read_account(client)
+        account = account_resp.get("account")
+        if not isinstance(account, Mapping) or str(account.get("type") or "").strip().lower() != "chatgpt":
+            raise SubscriptionError(
+                "identity_unverified",
+                "Codex sign-in did not activate a ChatGPT subscription account.",
+            )
+
+        self._last_evidence = None
+        return CodexLoginResult(
+            route_id=self.route_id,
+            mode=mode,
+            login_id=login_id_str,
+            auth_url=auth_url,
+            user_code=user_code,
+            completed=True,
+        )
+
+    async def complete(
+        self,
+        *,
+        model: str,
+        system: str,
+        user: str,
+        images: list[bytes],
+    ) -> str:
+        """Run one isolated, tool-free, ephemeral planner turn on the verified model."""
+        if not isinstance(model, str) or not model or model != model.strip():
+            raise SubscriptionError("model_unverified", "Choose one exact Codex model identifier.")
+
+        for image in images:
+            if not isinstance(image, (bytes, bytearray)) or not bytes(image).startswith(PNG_SIGNATURE):
+                raise SubscriptionError(
+                    "unsupported",
+                    "Codex subscription adapter requires PNG image attachments.",
+                )
+
+        evidence = self._last_evidence
+        if evidence is None:
+            evidence = await self.discover()
+
+        if not evidence.available or evidence.identity is not Identity.SUBSCRIPTION:
+            raise SubscriptionError("auth_required", "Sign in with your ChatGPT subscription in Codex.")
+        if evidence.billing is not Billing.INCLUDED or not evidence.no_paid_fallback:
+            raise SubscriptionError(
+                "billing_unverified",
+                "Codex could not verify that paid overage fallback is disabled.",
+            )
+        if evidence.quota_available is not True:
+            code = "quota_exhausted" if evidence.quota_available is False else "quota_unknown"
+            raise SubscriptionError(code, "Codex included subscription quota is not available.")
+
+        matching_offers = [offer for offer in evidence.models if offer.model == model]
+        if len(matching_offers) != 1 or not matching_offers[0].exact_model:
+            raise SubscriptionError("model_unverified", "The requested Codex model is not in the discovered catalog.")
+        if images and Capability.IMAGE_INPUT not in matching_offers[0].capabilities:
+            raise SubscriptionError(
+                "missing_capability",
+                "The selected Codex model did not advertise image input support.",
+            )
+
+        client = await self._ensure_connected()
+        client.drain_notifications()
+        client.clear_server_requests()
+
+        turn_dir = tempfile.TemporaryDirectory(prefix="canopy-codex-planner-")
+        os.chmod(turn_dir.name, 0o700)
+        thread_id: str | None = None
+        turn_id: str | None = None
+
+        try:
+            thread_params: dict[str, Any] = {
+                "cwd": turn_dir.name,
+                "model": model,
+                "ephemeral": True,
+                "approvalPolicy": "on-request",
+                "approvalsReviewer": "user",
+                "sandbox": "read-only",
+                "developerInstructions": _build_planner_developer_instructions(system),
+                "config": {
+                    "mcp_servers": {},
+                    "web_search": "disabled",
+                },
+            }
+            try:
+                thread_resp = await client.request(
+                    "thread/start",
+                    thread_params,
+                    timeout_s=self._request_timeout_s,
+                )
+            except CodexRpcError as exc:
+                raise classify_codex_error(message=exc.raw_message, rpc_code=exc.code) from None
+
+            if not isinstance(thread_resp, Mapping):
+                raise SubscriptionError("inference_failed", "Codex returned an invalid thread response.")
+
+            confirmed_model = str(thread_resp.get("model") or "").strip()
+            if confirmed_model != model:
+                raise SubscriptionError(
+                    "model_pin_unverified",
+                    "Codex did not confirm the exact requested model.",
+                )
+
+            thread_obj = thread_resp.get("thread")
+            if not isinstance(thread_obj, Mapping) or not isinstance(thread_obj.get("id"), str) or not thread_obj["id"]:
+                raise SubscriptionError("inference_failed", "Codex did not return a thread identifier.")
+            thread_id = thread_obj["id"]
+
+            input_items: list[dict[str, Any]] = [{"type": "text", "text": user}]
+            for idx, image_bytes in enumerate(images):
+                img_path = Path(turn_dir.name) / f"frame_{idx}.png"
+                img_path.write_bytes(bytes(image_bytes))
+                os.chmod(img_path, 0o600)
+                input_items.append({"type": "localImage", "path": str(img_path)})
+
+            turn_params: dict[str, Any] = {
+                "threadId": thread_id,
+                "model": model,
+                "approvalPolicy": "on-request",
+                "approvalsReviewer": "user",
+                "sandboxPolicy": {"type": "readOnly"},
+                "input": input_items,
+            }
+            try:
+                turn_resp = await client.request(
+                    "turn/start",
+                    turn_params,
+                    timeout_s=self._request_timeout_s,
+                )
+            except CodexRpcError as exc:
+                raise classify_codex_error(message=exc.raw_message, rpc_code=exc.code) from None
+
+            turn_obj = turn_resp.get("turn") if isinstance(turn_resp, Mapping) else None
+            if isinstance(turn_obj, Mapping) and isinstance(turn_obj.get("id"), str):
+                turn_id = turn_obj["id"]
+
+            return await self._collect_turn_text(
+                client,
+                thread_id=thread_id,
+                turn_id=turn_id,
+            )
+        finally:
+            turn_dir.cleanup()
+
+    async def _interrupt_turn(
+        self,
+        client: CodexAppServerClient,
+        *,
+        thread_id: str,
+        turn_id: str | None,
+    ) -> None:
+        if not turn_id:
+            return
+        try:
+            await client.request(
+                "turn/interrupt",
+                {"threadId": thread_id, "turnId": turn_id},
+                timeout_s=3.0,
+            )
+        except Exception:
+            pass
+
+    async def _collect_turn_text(
+        self,
+        client: CodexAppServerClient,
+        *,
+        thread_id: str,
+        turn_id: str | None,
+    ) -> str:
+        deltas: list[str] = []
+        completed_messages: list[str] = []
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.1, self._turn_timeout_s)
+
+        while True:
+            if client.server_requests_seen:
+                await self._interrupt_turn(client, thread_id=thread_id, turn_id=turn_id)
+                raise SubscriptionError(
+                    "unexpected_tool_call",
+                    "Codex requested a tool or approval during planner-only inference.",
+                )
+
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                await self._interrupt_turn(client, thread_id=thread_id, turn_id=turn_id)
+                raise SubscriptionError("timeout", "Codex planner turn timed out.")
+
+            event = await client.next_notification(timeout_s=remaining)
+            if event is None:
+                raise SubscriptionError(
+                    "unavailable",
+                    "Codex app-server closed before the planner turn completed.",
+                )
+
+            method, params = event
+
+            if method == "__canopy_server_request__":
+                await self._interrupt_turn(client, thread_id=thread_id, turn_id=turn_id)
+                raise SubscriptionError(
+                    "unexpected_tool_call",
+                    "Codex requested a tool or approval during planner-only inference.",
+                )
+
+            # Filter notifications belonging to other threads if any arrive.
+            event_thread = params.get("threadId")
+            if isinstance(event_thread, str) and event_thread and event_thread != thread_id:
+                continue
+
+            event_turn = params.get("turnId")
+            if turn_id and isinstance(event_turn, str) and event_turn and event_turn != turn_id:
+                continue
+
+            if method == "item/agentMessage/delta":
+                delta = params.get("delta")
+                if isinstance(delta, str) and delta:
+                    deltas.append(delta)
+                continue
+
+            if method in {"item/started", "item/completed"}:
+                item = params.get("item")
+                if isinstance(item, Mapping):
+                    item_type = str(item.get("type") or "")
+                    if item_type in FORBIDDEN_CODEX_ITEM_TYPES:
+                        await self._interrupt_turn(client, thread_id=thread_id, turn_id=turn_id)
+                        raise SubscriptionError(
+                            "unexpected_tool_call",
+                            "Codex attempted a forbidden tool action during planner-only inference.",
+                        )
+                    if method == "item/completed" and item_type == "agentMessage":
+                        text = item.get("text")
+                        if isinstance(text, str) and text.strip():
+                            completed_messages.append(text)
+                continue
+
+            if method == "error":
+                if params.get("willRetry") is True:
+                    continue
+                err_obj = params.get("error")
+                if isinstance(err_obj, Mapping):
+                    raise classify_codex_error(
+                        message=str(err_obj.get("message") or ""),
+                        codex_error_info=err_obj.get("codexErrorInfo"),
+                        additional_details=str(err_obj.get("additionalDetails") or ""),
+                    )
+                raise SubscriptionError("inference_failed", "Codex reported an error during planner inference.")
+
+            if method == "turn/completed":
+                turn_obj = params.get("turn")
+                if not isinstance(turn_obj, Mapping):
+                    raise SubscriptionError("inference_failed", "Codex returned a malformed turn completion.")
+                completed_turn_id = turn_obj.get("id")
+                if turn_id and isinstance(completed_turn_id, str) and completed_turn_id != turn_id:
+                    continue
+
+                # Inspect final turn items for any forbidden tool items too.
+                items = turn_obj.get("items")
+                if isinstance(items, list):
+                    for item in items:
+                        if not isinstance(item, Mapping):
+                            continue
+                        item_type = str(item.get("type") or "")
+                        if item_type in FORBIDDEN_CODEX_ITEM_TYPES:
+                            raise SubscriptionError(
+                                "unexpected_tool_call",
+                                "Codex attempted a forbidden tool action during planner-only inference.",
+                            )
+                        if item_type == "agentMessage" and not completed_messages:
+                            text = item.get("text")
+                            if isinstance(text, str) and text.strip():
+                                completed_messages.append(text)
+
+                status = str(turn_obj.get("status") or "").strip()
+                if status == "failed":
+                    err_obj = turn_obj.get("error")
+                    if isinstance(err_obj, Mapping):
+                        raise classify_codex_error(
+                            message=str(err_obj.get("message") or ""),
+                            codex_error_info=err_obj.get("codexErrorInfo"),
+                            additional_details=str(err_obj.get("additionalDetails") or ""),
+                        )
+                    raise SubscriptionError("inference_failed", "Codex failed to complete the planner turn.")
+                if status == "interrupted":
+                    raise SubscriptionError(
+                        "inference_failed",
+                        "Codex interrupted the planner turn before completion.",
+                    )
+                if status != "completed":
+                    raise SubscriptionError(
+                        "inference_failed",
+                        "Codex ended the planner turn in an unexpected state.",
+                    )
+
+                final_text = "\n".join(completed_messages).strip() if completed_messages else "".join(deltas).strip()
+                if not final_text:
+                    raise SubscriptionError(
+                        "inference_failed",
+                        "Codex returned an empty planner response.",
+                    )
+                return final_text
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        client = self._client
+        self._client = None
+        if client is not None:
+            await client.aclose()
+        workdir = self._workdir
+        self._workdir = None
+        if workdir is not None:
+            workdir.cleanup()
+
+
+def make_adapter(
+    route_id: str = ROUTE_ID,
+    **kwargs: Any,
+) -> CodexSubscriptionAdapter:
+    """Construct a Codex subscription adapter matching the runtime lead contract."""
+    return CodexSubscriptionAdapter(route_id=route_id, **kwargs)
+
+
+async def login(
+    route_id: str = ROUTE_ID,
+    *,
+    mode: str = "chatgpt",
+    timeout_s: float = 300.0,
+    on_device_code: DeviceCodeCallback | None = None,
+    **adapter_kwargs: Any,
+) -> CodexLoginResult:
+    """Run documented Codex ChatGPT sign-in on a fresh ``codex app-server`` session."""
+    async with make_adapter(route_id=route_id, **adapter_kwargs) as adapter:
+        return await adapter.start_login(
+            mode=mode,
+            timeout_s=timeout_s,
+            on_device_code=on_device_code,
+        )
+
+
+__all__ = [
+    "CLIENT_INFO",
+    "CodexAppServerClient",
+    "CodexLoginResult",
+    "CodexQuotaAssessment",
+    "CodexRpcError",
+    "CodexSubscriptionAdapter",
+    "CodexTransport",
+    "FORBIDDEN_CODEX_ITEM_TYPES",
+    "OFFICIAL_DOCS",
+    "PNG_SIGNATURE",
+    "ROUTE_ID",
+    "SUPPORTED_ROUTE_IDS",
+    "SubprocessCodexTransport",
+    "SubscriptionError",
+    "build_isolated_env",
+    "classify_codex_error",
+    "default_open_browser",
+    "evaluate_rate_limits",
+    "login",
+    "make_adapter",
+    "parse_model_offers",
+    "resolve_codex_binary",
+    "validate_auth_url",
+]

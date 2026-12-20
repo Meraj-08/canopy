@@ -1,0 +1,756 @@
+"""Offline unit tests for the OpenAI Codex app-server subscription adapter."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import stat
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+from canopy_brain import subscription_codex as mod
+from canopy_brain.provider_routes import Billing, Capability, Identity
+
+PNG_FIXTURE = mod.PNG_SIGNATURE + b"\x00\x00\x00\rIHDRfake-png-bytes"
+
+
+class FakeCodexTransport:
+    """In-memory bidirectional NDJSON fake ``codex app-server``."""
+
+    def __init__(self, handler) -> None:
+        self._handler = handler
+        self._incoming: asyncio.Queue[str | None] = asyncio.Queue()
+        self.sent_frames: list[dict[str, Any]] = []
+        self.closed = False
+
+    def push_frame(self, frame: dict[str, Any]) -> None:
+        self._incoming.put_nowait(json.dumps(frame))
+
+    def push_eof(self) -> None:
+        self._incoming.put_nowait(None)
+
+    async def send_line(self, line: str) -> None:
+        frame = json.loads(line)
+        self.sent_frames.append(frame)
+        await self._handler(self, frame)
+
+    async def recv_line(self) -> str | None:
+        return await self._incoming.get()
+
+    async def aclose(self) -> None:
+        if not self.closed:
+            self.closed = True
+            self._incoming.put_nowait(None)
+
+
+_DEFAULT = object()
+
+
+def make_standard_handler(
+    *,
+    account: Any = _DEFAULT,
+    account_after_login: dict[str, Any] | None = None,
+    models_pages: list[dict[str, Any]] | None = None,
+    rate_limits: dict[str, Any] | None = None,
+    rate_limits_error: dict[str, Any] | None = None,
+    login_response: dict[str, Any] | None = None,
+    login_completion: dict[str, Any] | None = None,
+    thread_model_override: str | None = None,
+    turn_events: list[dict[str, Any]] | None = None,
+    on_turn_start=None,
+):
+    state = {
+        "logged_in": False,
+        "thread_seq": 0,
+        "turn_seq": 0,
+        "model_calls": 0,
+        "cancellations": [],
+        "interrupts": [],
+        "server_request_replies": [],
+        "thread_starts": [],
+        "turn_starts": [],
+    }
+    if account is _DEFAULT:
+        account = {"type": "chatgpt"}
+    if models_pages is None:
+        models_pages = [
+            {
+                "data": [
+                    {
+                        "id": "gpt-5.4",
+                        "model": "gpt-5.4",
+                        "displayName": "GPT-5.4",
+                        "hidden": False,
+                        "inputModalities": ["text", "image"],
+                    },
+                    {
+                        "id": "gpt-5.4-mini",
+                        "model": "gpt-5.4-mini",
+                        "displayName": "GPT-5.4 Mini",
+                        "hidden": False,
+                        "inputModalities": ["text"],
+                    },
+                    {
+                        "id": "internal-hidden",
+                        "model": "internal-hidden",
+                        "hidden": True,
+                        "inputModalities": ["text"],
+                    },
+                ],
+                "nextCursor": None,
+            }
+        ]
+    if rate_limits is None:
+        rate_limits = {
+            "rateLimits": {
+                "limitId": "codex",
+                "planType": "plus",
+                "primary": {"usedPercent": 25, "windowDurationMins": 300},
+                "secondary": {"usedPercent": 10, "windowDurationMins": 10080},
+                "credits": {"hasCredits": False, "unlimited": False, "balance": None},
+            }
+        }
+
+    async def handler(transport: FakeCodexTransport, frame: dict[str, Any]) -> None:
+        # Capture replies to server->client requests
+        if "method" not in frame and "id" in frame:
+            state["server_request_replies"].append(frame)
+            return
+
+        method = frame.get("method")
+        req_id = frame.get("id")
+        params = frame.get("params") or {}
+
+        if method == "initialize":
+            transport.push_frame({"id": req_id, "result": {"serverInfo": {"name": "fake-codex"}}})
+            return
+        if method == "initialized":
+            return
+        if method == "account/read":
+            active = account_after_login if (state["logged_in"] and account_after_login is not None) else account
+            transport.push_frame({"id": req_id, "result": {"account": active, "requiresOpenaiAuth": True}})
+            return
+        if method == "model/list":
+            idx = min(state["model_calls"], len(models_pages) - 1)
+            state["model_calls"] += 1
+            transport.push_frame({"id": req_id, "result": models_pages[idx]})
+            return
+        if method == "account/rateLimits/read":
+            if rate_limits_error is not None:
+                transport.push_frame({"id": req_id, "error": rate_limits_error})
+            else:
+                transport.push_frame({"id": req_id, "result": rate_limits})
+            return
+        if method == "account/login/start":
+            resp = (
+                login_response
+                if login_response is not None
+                else {
+                    "type": "chatgpt",
+                    "loginId": "login-1",
+                    "authUrl": "https://auth.openai.com/oauth/authorize?state=abc",
+                }
+            )
+            transport.push_frame({"id": req_id, "result": resp})
+            if login_completion is not None:
+                if login_completion.get("success") is True:
+                    state["logged_in"] = True
+                transport.push_frame(
+                    {
+                        "method": "account/login/completed",
+                        "params": login_completion,
+                    }
+                )
+            return
+        if method == "account/login/cancel":
+            state["cancellations"].append(params)
+            transport.push_frame({"id": req_id, "result": {}})
+            return
+        if method == "thread/start":
+            state["thread_seq"] += 1
+            state["thread_starts"].append(params)
+            tid = f"thread-{state['thread_seq']}"
+            confirmed_model = (
+                thread_model_override if thread_model_override is not None else params.get("model", "")
+            )
+            transport.push_frame(
+                {
+                    "id": req_id,
+                    "result": {
+                        "thread": {"id": tid},
+                        "model": confirmed_model,
+                        "modelProvider": "openai",
+                    },
+                }
+            )
+            return
+        if method == "turn/start":
+            state["turn_seq"] += 1
+            state["turn_starts"].append(params)
+            tid = params["threadId"]
+            turn_id = f"turn-{state['turn_seq']}"
+            if on_turn_start is not None:
+                on_turn_start(params)
+            transport.push_frame({"id": req_id, "result": {"turn": {"id": turn_id, "status": "inProgress"}}})
+            events = (
+                turn_events
+                if turn_events is not None
+                else [
+                    {
+                        "method": "item/agentMessage/delta",
+                        "params": {"threadId": tid, "turnId": turn_id, "itemId": "msg-1", "delta": 'focus #1\n'},
+                    },
+                    {
+                        "method": "item/agentMessage/delta",
+                        "params": {"threadId": tid, "turnId": turn_id, "itemId": "msg-1", "delta": 'done "ok"'},
+                    },
+                    {
+                        "method": "turn/completed",
+                        "params": {
+                            "threadId": tid,
+                            "turn": {"id": turn_id, "status": "completed", "items": []},
+                        },
+                    },
+                ]
+            )
+            for ev in events:
+                rendered = json.loads(
+                    json.dumps(ev)
+                    .replace("__THREAD_ID__", tid)
+                    .replace("__TURN_ID__", turn_id)
+                )
+                transport.push_frame(rendered)
+            return
+        if method == "turn/interrupt":
+            state["interrupts"].append(params)
+            transport.push_frame({"id": req_id, "result": {}})
+            return
+        transport.push_frame({"id": req_id, "error": {"code": -32601, "message": "method not found"}})
+
+    return handler, state
+
+
+class CodexEnvAndHelpersTests(unittest.TestCase):
+    def test_resolve_codex_binary_finds_user_and_homebrew_locations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp) / ".local" / "bin"
+            bin_dir.mkdir(parents=True)
+            fake_codex = bin_dir / "codex"
+            fake_codex.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(fake_codex, stat.S_IRWXU)
+
+            resolved = mod.resolve_codex_binary(env={"PATH": ""}, home=Path(tmp))
+            self.assertEqual(resolved, str(fake_codex))
+
+    def test_build_isolated_env_strips_paid_api_keys_and_preserves_codex_home(self):
+        base_env = {
+            "HOME": "/Users/test",
+            "PATH": "/usr/bin:/bin",
+            "CODEX_HOME": "/Users/test/.codex-custom",
+            "OPENAI_API_KEY": "sk-proj-must-be-stripped",
+            "CODEX_API_KEY": "sk-codex-must-be-stripped",
+            "OPENAI_BASE_URL": "https://evil.proxy/v1",
+            "OPENAI_ORG_ID": "org-123",
+            "OPENAI_PROJECT_ID": "proj-123",
+            "ANTHROPIC_API_KEY": "sk-ant-123",
+            "GEMINI_API_KEY": "AIza-123",
+            "LC_ALL": "en_US.UTF-8",
+            "SSH_AUTH_SOCK": "/tmp/agent.sock",
+        }
+        isolated = mod.build_isolated_env("/opt/homebrew/bin/codex", base_env=base_env, home=Path("/Users/test"))
+        for forbidden in (
+            "OPENAI_API_KEY",
+            "CODEX_API_KEY",
+            "OPENAI_BASE_URL",
+            "OPENAI_ORG_ID",
+            "OPENAI_PROJECT_ID",
+            "ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY",
+            "SSH_AUTH_SOCK",
+        ):
+            self.assertNotIn(forbidden, isolated)
+        self.assertEqual(isolated["CODEX_HOME"], "/Users/test/.codex-custom")
+        self.assertEqual(isolated["LC_ALL"], "en_US.UTF-8")
+        self.assertTrue(isolated["PATH"].startswith("/opt/homebrew/bin"))
+
+    def test_validate_auth_url_allows_only_https_openai_chatgpt_hosts(self):
+        self.assertEqual(
+            mod.validate_auth_url("https://auth.openai.com/oauth/authorize?code=1"),
+            "https://auth.openai.com/oauth/authorize?code=1",
+        )
+        self.assertEqual(
+            mod.validate_auth_url("https://chatgpt.com/auth/device"),
+            "https://chatgpt.com/auth/device",
+        )
+        for bad in (
+            "http://auth.openai.com/oauth",
+            "https://evil.example.com/auth.openai.com",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "",
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(mod.SubscriptionError) as caught:
+                    mod.validate_auth_url(bad)
+                self.assertEqual(caught.exception.code, "auth_failed")
+
+    def test_evaluate_rate_limits_and_no_paid_fallback_matrix(self):
+        # Available quota + explicit zero credits => safe
+        ok = mod.evaluate_rate_limits(
+            {
+                "rateLimits": {
+                    "planType": "plus",
+                    "primary": {"usedPercent": 40},
+                    "secondary": {"usedPercent": 20},
+                    "credits": {"hasCredits": False, "unlimited": False, "balance": "0"},
+                }
+            }
+        )
+        self.assertTrue(ok.quota_available)
+        self.assertTrue(ok.no_paid_fallback)
+        self.assertEqual(ok.plan_type, "plus")
+
+        # Exhausted primary window => quota_available False, still no_paid_fallback True
+        exhausted = mod.evaluate_rate_limits(
+            {
+                "rateLimits": {
+                    "primary": {"usedPercent": 100},
+                    "credits": {"hasCredits": False, "unlimited": False},
+                }
+            }
+        )
+        self.assertIs(exhausted.quota_available, False)
+        self.assertTrue(exhausted.no_paid_fallback)
+
+        # rateLimitReachedType set => exhausted
+        reached = mod.evaluate_rate_limits(
+            {
+                "rateLimits": {
+                    "primary": {"usedPercent": 50},
+                    "rateLimitReachedType": "rate_limit_reached",
+                    "credits": {"hasCredits": False, "unlimited": False},
+                }
+            }
+        )
+        self.assertIs(reached.quota_available, False)
+
+        # spendControlReached => exhausted
+        spend = mod.evaluate_rate_limits(
+            {
+                "rateLimits": {
+                    "primary": {"usedPercent": 50},
+                    "spendControlReached": True,
+                    "credits": {"hasCredits": False, "unlimited": False},
+                }
+            }
+        )
+        self.assertIs(spend.quota_available, False)
+
+        # Paid credits present / unlimited / positive balance / omitted => fail closed no_paid_fallback=False
+        for credits_payload in (
+            {"hasCredits": True, "unlimited": False, "balance": "10.00"},
+            {"hasCredits": False, "unlimited": True},
+            {"hasCredits": False, "unlimited": False, "balance": "5.00"},
+            None,
+        ):
+            with self.subTest(credits=credits_payload):
+                bucket: dict[str, Any] = {"primary": {"usedPercent": 10}}
+                if credits_payload is not None:
+                    bucket["credits"] = credits_payload
+                res = mod.evaluate_rate_limits({"rateLimits": bucket})
+                self.assertTrue(res.quota_available)
+                self.assertFalse(res.no_paid_fallback)
+
+        # No windows => quota_available None
+        unknown = mod.evaluate_rate_limits(
+            {"rateLimits": {"credits": {"hasCredits": False, "unlimited": False}}}
+        )
+        self.assertIsNone(unknown.quota_available)
+        self.assertTrue(unknown.no_paid_fallback)
+
+
+class CodexSubscriptionAdapterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_discover_paginates_models_and_verifies_subscription_and_quota(self):
+        pages = [
+            {
+                "data": [
+                    {"id": "gpt-5.4", "model": "gpt-5.4", "hidden": False, "inputModalities": ["text", "image"]},
+                    {"id": "hidden-m", "model": "hidden-m", "hidden": True, "inputModalities": ["text"]},
+                ],
+                "nextCursor": "page-2",
+            },
+            {
+                "data": [
+                    {"id": "gpt-5.4-mini", "model": "gpt-5.4-mini", "hidden": False, "inputModalities": ["text"]},
+                    {"id": "gpt-5.4", "model": "gpt-5.4", "hidden": False, "inputModalities": ["text", "image"]},
+                ],
+                "nextCursor": "page-2",  # Repeated cursor must terminate loop safely
+            },
+        ]
+        handler, state = make_standard_handler(models_pages=pages)
+        captured_env: list[dict[str, str]] = []
+
+        async def spawn(binary, env, cwd):
+            captured_env.append(env)
+            return FakeCodexTransport(handler)
+
+        async with mod.make_adapter(
+            binary_path="/usr/local/bin/codex",
+            base_env={"PATH": "/usr/bin", "OPENAI_API_KEY": "sk-must-drop"},
+            transport_factory=spawn,
+        ) as adapter:
+            evidence = await adapter.discover()
+
+        self.assertTrue(evidence.available)
+        self.assertIs(evidence.identity, Identity.SUBSCRIPTION)
+        self.assertIs(evidence.billing, Billing.INCLUDED)
+        self.assertIs(evidence.quota_available, True)
+        self.assertTrue(evidence.no_paid_fallback)
+        self.assertTrue(evidence.exact_routing)
+        self.assertEqual([m.model for m in evidence.models], ["gpt-5.4", "gpt-5.4-mini"])
+        self.assertIn(Capability.IMAGE_INPUT, evidence.models[0].capabilities)
+        self.assertNotIn(Capability.IMAGE_INPUT, evidence.models[1].capabilities)
+        self.assertEqual(state["model_calls"], 2)
+        self.assertNotIn("OPENAI_API_KEY", captured_env[0])
+
+    async def test_discover_rejects_api_key_and_signed_out_and_revoked_token(self):
+        # Signed out
+        handler_out, _ = make_standard_handler(account=None)
+        async def spawn_out(b, e, c): return FakeCodexTransport(handler_out)
+        async with mod.make_adapter(binary_path="/bin/codex", transport_factory=spawn_out) as adapter:
+            ev = await adapter.discover()
+            self.assertFalse(ev.available)
+            self.assertIsNone(ev.identity)
+            self.assertEqual(ev.models, ())
+
+        # API key account must NEVER pass as subscription
+        handler_key, _ = make_standard_handler(account={"type": "apiKey"})
+        async def spawn_key(b, e, c): return FakeCodexTransport(handler_key)
+        async with mod.make_adapter(binary_path="/bin/codex", transport_factory=spawn_key) as adapter:
+            ev = await adapter.discover()
+            self.assertFalse(ev.available)
+            self.assertIs(ev.identity, Identity.API_KEY)
+            self.assertIs(ev.billing, Billing.METERED)
+            self.assertFalse(ev.no_paid_fallback)
+
+        # Revoked OAuth token on rate limits read invalidates auth
+        handler_revoked, _ = make_standard_handler(
+            rate_limits_error={"code": -32000, "message": "401 Unauthorized: token_revoked"}
+        )
+        async def spawn_revoked(b, e, c): return FakeCodexTransport(handler_revoked)
+        async with mod.make_adapter(binary_path="/bin/codex", transport_factory=spawn_revoked) as adapter:
+            ev = await adapter.discover()
+            self.assertFalse(ev.available)
+            self.assertIsNone(ev.identity)
+
+    async def test_fast_browser_login_success_and_device_code_and_cancel_on_failure(self):
+        opened_urls: list[str] = []
+
+        async def fake_open(url: str) -> None:
+            opened_urls.append(url)
+
+        # Happy path browser login
+        handler, state = make_standard_handler(
+            account=None,
+            account_after_login={"type": "chatgpt"},
+            login_completion={"loginId": "login-1", "success": True},
+        )
+        async def spawn(b, e, c): return FakeCodexTransport(handler)
+        result = await mod.login(
+            binary_path="/bin/codex",
+            transport_factory=spawn,
+            open_browser=fake_open,
+        )
+        self.assertTrue(result.completed)
+        self.assertEqual(result.mode, "chatgpt")
+        self.assertEqual(opened_urls, ["https://auth.openai.com/oauth/authorize?state=abc"])
+        self.assertEqual(state["cancellations"], [])
+
+        # Device code flow
+        device_prompts: list[tuple[str, str]] = []
+        async def on_device(url: str, code: str) -> None:
+            device_prompts.append((url, code))
+
+        handler_dev, _ = make_standard_handler(
+            account=None,
+            account_after_login={"type": "chatgpt"},
+            login_response={
+                "type": "chatgptDeviceCode",
+                "loginId": "login-dev",
+                "verificationUrl": "https://auth.openai.com/codex/device",
+                "userCode": "ABCD-1234",
+            },
+            login_completion={"loginId": "login-dev", "success": True},
+        )
+        async def spawn_dev(b, e, c): return FakeCodexTransport(handler_dev)
+        dev_result = await mod.login(
+            mode="chatgptDeviceCode",
+            binary_path="/bin/codex",
+            transport_factory=spawn_dev,
+            on_device_code=on_device,
+        )
+        self.assertEqual(dev_result.user_code, "ABCD-1234")
+        self.assertEqual(device_prompts, [("https://auth.openai.com/codex/device", "ABCD-1234")])
+
+        # Untrusted auth URL cancels login and fails closed
+        handler_bad_url, state_bad = make_standard_handler(
+            login_response={
+                "type": "chatgpt",
+                "loginId": "login-evil",
+                "authUrl": "https://phish.example.com/oauth",
+            },
+            login_completion=None,
+        )
+        async def spawn_bad(b, e, c): return FakeCodexTransport(handler_bad_url)
+        with self.assertRaises(mod.SubscriptionError) as bad_err:
+            await mod.login(binary_path="/bin/codex", transport_factory=spawn_bad, open_browser=fake_open)
+        self.assertEqual(bad_err.exception.code, "auth_failed")
+        self.assertEqual(state_bad["cancellations"], [{"loginId": "login-evil"}])
+
+        # Timeout cancels login
+        handler_timeout, state_timeout = make_standard_handler(login_completion=None)
+        async def spawn_timeout(b, e, c): return FakeCodexTransport(handler_timeout)
+        with self.assertRaises(mod.SubscriptionError) as timeout_err:
+            await mod.login(
+                binary_path="/bin/codex",
+                transport_factory=spawn_timeout,
+                open_browser=fake_open,
+                timeout_s=0.12,
+            )
+        self.assertEqual(timeout_err.exception.code, "auth_timeout")
+        self.assertEqual(state_timeout["cancellations"], [{"loginId": "login-1"}])
+
+        # Rejects non-ChatGPT login modes (e.g. apiKey)
+        with self.assertRaises(mod.SubscriptionError) as unsupported_mode:
+            await mod.login(mode="apiKey", binary_path="/bin/codex", transport_factory=spawn)
+        self.assertEqual(unsupported_mode.exception.code, "unsupported")
+
+    async def test_isolated_planner_complete_with_png_and_turn_isolation(self):
+        observed_image_paths: list[Path] = []
+        observed_image_existed: list[bool] = []
+
+        def inspect_turn(params: dict[str, Any]) -> None:
+            for item in params.get("input", []):
+                if item.get("type") == "localImage":
+                    p = Path(item["path"])
+                    observed_image_paths.append(p)
+                    observed_image_existed.append(p.is_file() and p.read_bytes() == PNG_FIXTURE)
+
+        handler, state = make_standard_handler(on_turn_start=inspect_turn)
+        async def spawn(b, e, c): return FakeCodexTransport(handler)
+
+        async with mod.make_adapter(binary_path="/bin/codex", transport_factory=spawn) as adapter:
+            ev = await adapter.discover()
+            self.assertTrue(ev.available)
+            out1 = await adapter.complete(
+                model="gpt-5.4",
+                system="Output Canopy commands.",
+                user="Focus the search bar",
+                images=[PNG_FIXTURE],
+            )
+            out2 = await adapter.complete(
+                model="gpt-5.4",
+                system="Output Canopy commands.",
+                user="Press Enter",
+                images=[],
+            )
+
+        self.assertEqual(out1, 'focus #1\ndone "ok"')
+        self.assertEqual(out2, 'focus #1\ndone "ok"')
+        self.assertEqual(len(state["thread_starts"]), 2)
+        # Distinct isolated empty temp dirs and ephemeral threads per turn
+        self.assertNotEqual(state["thread_starts"][0]["cwd"], state["thread_starts"][1]["cwd"])
+        for ts in state["thread_starts"]:
+            self.assertTrue(ts["ephemeral"])
+            self.assertEqual(ts["sandbox"], "read-only")
+            self.assertEqual(ts["approvalPolicy"], "on-request")
+            self.assertEqual(ts["config"], {"mcp_servers": {}, "web_search": "disabled"})
+            self.assertIn("PLANNER-ONLY ISOLATION BOUNDARY", ts["developerInstructions"])
+        # PNG existed during turn and was cleaned up immediately afterward
+        self.assertEqual(observed_image_existed, [True])
+        self.assertFalse(observed_image_paths[0].exists())
+
+    async def test_complete_blocks_model_mismatch_bad_image_and_missing_vision(self):
+        # Model pin mismatch caught BEFORE turn/start
+        handler_mismatch, state_mismatch = make_standard_handler(thread_model_override="gpt-5.4-mini")
+        async def spawn_mismatch(b, e, c): return FakeCodexTransport(handler_mismatch)
+        async with mod.make_adapter(binary_path="/bin/codex", transport_factory=spawn_mismatch) as adapter:
+            with self.assertRaises(mod.SubscriptionError) as err:
+                await adapter.complete(model="gpt-5.4", system="sys", user="secret prompt", images=[])
+            self.assertEqual(err.exception.code, "model_pin_unverified")
+        self.assertEqual(state_mismatch["turn_starts"], [])
+
+        # Text-only model rejects image input before thread/start
+        handler_ok, state_ok = make_standard_handler()
+        async def spawn_ok(b, e, c): return FakeCodexTransport(handler_ok)
+        async with mod.make_adapter(binary_path="/bin/codex", transport_factory=spawn_ok) as adapter:
+            with self.assertRaises(mod.SubscriptionError) as img_cap:
+                await adapter.complete(model="gpt-5.4-mini", system="sys", user="u", images=[PNG_FIXTURE])
+            self.assertEqual(img_cap.exception.code, "missing_capability")
+
+            with self.assertRaises(mod.SubscriptionError) as bad_png:
+                await adapter.complete(model="gpt-5.4", system="sys", user="u", images=[b"not-a-png"])
+            self.assertEqual(bad_png.exception.code, "unsupported")
+        self.assertEqual(state_ok["thread_starts"], [])
+
+    async def test_complete_aborts_on_server_approval_request_or_forbidden_tool_item(self):
+        # Server->client tool approval request
+        approval_events = [
+            {
+                "id": 99,
+                "method": "item/commandExecution/requestApproval",
+                "params": {"callId": "c1", "command": ["rm", "-rf", "/"]},
+            }
+        ]
+        handler_req, state_req = make_standard_handler(turn_events=approval_events)
+        async def spawn_req(b, e, c): return FakeCodexTransport(handler_req)
+        async with mod.make_adapter(binary_path="/bin/codex", transport_factory=spawn_req) as adapter:
+            with self.assertRaises(mod.SubscriptionError) as err:
+                await adapter.complete(model="gpt-5.4", system="sys", user="u", images=[])
+            self.assertEqual(err.exception.code, "unexpected_tool_call")
+        self.assertEqual(len(state_req["server_request_replies"]), 1)
+        self.assertIn("error", state_req["server_request_replies"][0])
+        self.assertEqual(len(state_req["interrupts"]), 1)
+
+        # Forbidden tool item emitted directly
+        tool_events = [
+            {
+                "method": "item/started",
+                "params": {
+                    "threadId": "__THREAD_ID__",
+                    "turnId": "__TURN_ID__",
+                    "item": {"type": "commandExecution", "command": "ls"},
+                },
+            }
+        ]
+        handler_item, state_item = make_standard_handler(turn_events=tool_events)
+        async def spawn_item(b, e, c): return FakeCodexTransport(handler_item)
+        async with mod.make_adapter(binary_path="/bin/codex", transport_factory=spawn_item) as adapter:
+            with self.assertRaises(mod.SubscriptionError) as err:
+                await adapter.complete(model="gpt-5.4", system="sys", user="u", images=[])
+            self.assertEqual(err.exception.code, "unexpected_tool_call")
+        self.assertEqual(len(state_item["interrupts"]), 1)
+
+    async def test_complete_classifies_quota_and_auth_turn_failures_without_leaking_payload(self):
+        secret = "bearer-secret-jwt-xyz"
+        for error_info, msg, expected_code in (
+            ("usageLimitExceeded", f"Limit hit {secret}", "quota_exhausted"),
+            ("unauthorized", f"401 token_revoked {secret}", "auth_required"),
+        ):
+            with self.subTest(expected_code=expected_code):
+                fail_events = [
+                    {
+                        "method": "turn/completed",
+                        "params": {
+                            "threadId": "__THREAD_ID__",
+                            "turn": {
+                                "id": "__TURN_ID__",
+                                "status": "failed",
+                                "items": [],
+                                "error": {
+                                    "message": msg,
+                                    "codexErrorInfo": error_info,
+                                },
+                            },
+                        },
+                    }
+                ]
+                handler, _ = make_standard_handler(turn_events=fail_events)
+                async def spawn(b, e, c): return FakeCodexTransport(handler)
+                async with mod.make_adapter(binary_path="/bin/codex", transport_factory=spawn) as adapter:
+                    with self.assertRaises(mod.SubscriptionError) as caught:
+                        await adapter.complete(model="gpt-5.4", system="sys", user="u", images=[])
+                    self.assertEqual(caught.exception.code, expected_code)
+                    self.assertNotIn(secret, caught.exception.detail)
+
+    async def test_complete_refuses_when_paid_credits_enabled_or_quota_exhausted(self):
+        # Paid overage credits enabled => billing_unverified before thread/start
+        handler_paid, state_paid = make_standard_handler(
+            rate_limits={
+                "rateLimits": {
+                    "primary": {"usedPercent": 10},
+                    "credits": {"hasCredits": True, "unlimited": False, "balance": "20.00"},
+                }
+            }
+        )
+        async def spawn_paid(b, e, c): return FakeCodexTransport(handler_paid)
+        async with mod.make_adapter(binary_path="/bin/codex", transport_factory=spawn_paid) as adapter:
+            with self.assertRaises(mod.SubscriptionError) as err:
+                await adapter.complete(model="gpt-5.4", system="sys", user="u", images=[])
+            self.assertEqual(err.exception.code, "billing_unverified")
+        self.assertEqual(state_paid["thread_starts"], [])
+
+        # Quota exhausted => quota_exhausted before thread/start
+        handler_empty, state_empty = make_standard_handler(
+            rate_limits={
+                "rateLimits": {
+                    "primary": {"usedPercent": 100},
+                    "credits": {"hasCredits": False, "unlimited": False},
+                }
+            }
+        )
+        async def spawn_empty(b, e, c): return FakeCodexTransport(handler_empty)
+        async with mod.make_adapter(binary_path="/bin/codex", transport_factory=spawn_empty) as adapter:
+            with self.assertRaises(mod.SubscriptionError) as err:
+                await adapter.complete(model="gpt-5.4", system="sys", user="u", images=[])
+            self.assertEqual(err.exception.code, "quota_exhausted")
+        self.assertEqual(state_empty["thread_starts"], [])
+
+    async def test_retryable_error_ignored_and_completed_item_text_extracted(self):
+        events = [
+            {
+                "method": "error",
+                "params": {
+                    "threadId": "__THREAD_ID__",
+                    "turnId": "__TURN_ID__",
+                    "willRetry": True,
+                    "error": {"message": "transient hiccup"},
+                },
+            },
+            {
+                "method": "item/completed",
+                "params": {
+                    "threadId": "__THREAD_ID__",
+                    "turnId": "__TURN_ID__",
+                    "item": {"type": "agentMessage", "text": 'answer "hello"'},
+                },
+            },
+            {
+                "method": "turn/completed",
+                "params": {
+                    "threadId": "__THREAD_ID__",
+                    "turn": {"id": "__TURN_ID__", "status": "completed", "items": []},
+                },
+            },
+        ]
+        handler, _ = make_standard_handler(turn_events=events)
+        async def spawn(b, e, c): return FakeCodexTransport(handler)
+        async with mod.make_adapter(binary_path="/bin/codex", transport_factory=spawn) as adapter:
+            out = await adapter.complete(model="gpt-5.4", system="sys", user="u", images=[])
+        self.assertEqual(out, 'answer "hello"')
+
+        # Non-retryable error notification terminates with classified error
+        fatal_events = [
+            {
+                "method": "error",
+                "params": {
+                    "threadId": "__THREAD_ID__",
+                    "turnId": "__TURN_ID__",
+                    "willRetry": False,
+                    "error": {"message": "429 rate limit exceeded", "codexErrorInfo": "usageLimitExceeded"},
+                },
+            }
+        ]
+        handler_fatal, _ = make_standard_handler(turn_events=fatal_events)
+        async def spawn_fatal(b, e, c): return FakeCodexTransport(handler_fatal)
+        async with mod.make_adapter(binary_path="/bin/codex", transport_factory=spawn_fatal) as adapter:
+            with self.assertRaises(mod.SubscriptionError) as caught:
+                await adapter.complete(model="gpt-5.4", system="sys", user="u", images=[])
+            self.assertEqual(caught.exception.code, "quota_exhausted")
+
+
+if __name__ == "__main__":
+    unittest.main()
