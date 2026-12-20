@@ -1,4 +1,4 @@
-.PHONY: app brain test test-brain test-swift test-clients demo serve mcp doctor bench
+.PHONY: app brain test test-brain test-swift test-clients demo serve mcp doctor bench local-dev-sign local-dev-app
 
 brain:
 	python3 -m venv .venv
@@ -17,6 +17,14 @@ test: test-brain test-swift test-clients
 
 app: brain
 	./scripts/bundle.sh
+
+# Opt-in checks. Values come from the environment, not from recipe text.
+# Neither target is a dependency of app or test.
+local-dev-sign:
+	@python3 "$(CURDIR)/scripts/local-dev-identity.py" --plan
+
+local-dev-app:
+	@python3 "$(CURDIR)/scripts/local-dev-identity.py" --build
 
 demo:
 	PYTHONPATH=brain/src python3 -m canopy_brain.cli demo

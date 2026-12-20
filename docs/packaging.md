@@ -93,6 +93,44 @@ passes `--options runtime --timestamp`. Ad-hoc signing (`-`) is allowed only for
 local development builds and triggers warnings because rebuilds change CDHash
 and break TCC permission persistence across upgrades.
 
+### Opt-in local development identity
+
+`make local-dev-sign` and `make local-dev-app` are not part of `make app` or
+`make test`. `make app` and Developer ID notarization stay on
+`CANOPY_SIGN_IDENTITY` and `scripts/bundle.sh`. Set the values in the
+environment before invoking Make. The recipes do not embed those values in
+shell text.
+
+- `CANOPY_LOCAL_DEV_IDENTITY`: the full identity string the operator chooses.
+- `CANOPY_LOCAL_DEV_IDENTITIES_FILE`: optional for the build, required for the
+  plan. A regular text file with one identity per line. Blank lines and `#`
+  comments are ignored.
+
+`make local-dev-sign` only prints a plan. It does not list Keychain identities,
+sign, create a certificate, or change trust settings. The identity must appear
+once in the catalog and must not be a proper prefix of another line.
+
+`make local-dev-app` is the explicit local app build. It lists existing
+code-signing identities with the fixed read-only command
+`security find-identity -p codesigning -v`, accepts the chosen name only when
+that listing contains it once and not as a prefix of another name, and then
+runs `scripts/bundle.sh` with `CANOPY_SIGN_IDENTITY` set to that name. If a
+catalog file is also set, the same unique match is required there. Ad-hoc names
+(`-`, `adhoc`, `ad-hoc`, `ad hoc`) and `Developer ID Application:` or
+`Developer ID Installer:` names are rejected. A failed check does not run
+`bundle.sh`, so this target cannot fall back to ad-hoc signing.
+
+The build does not create a certificate or change trust settings. It does not
+grant Accessibility, Screen Recording, Microphone, or Camera, and it does not
+promise that those permissions survive a rebuild. A stable local identity can
+only make that possible when the operator signs with it; this repository does
+not perform that grant.
+
+`CANOPY_LOCAL_DEV_IDENTITY_ENUMERATOR` and `CANOPY_LOCAL_DEV_BUNDLE_SCRIPT` replace
+the listing program and the bundle script. An empty, indirect, or non-executable
+override aborts the build. They are how tests inject fakes. Unset, the build
+uses the read-only listing command and `scripts/bundle.sh`.
+
 ## 5. Manual Upgrade & Rollback Procedure
 
 Automatic updating is **not** shipped yet. Perform upgrades manually:
