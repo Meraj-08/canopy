@@ -187,6 +187,73 @@ struct MenuBarRecipientDisclosureTests {
         #expect(idleConfigured == .demo)
     }
 
+    @Test func liveSpeechRecipientNeverDefaultsToLocalAndHonorsBrainMismatch() {
+        // No saved role routes and no Brain-reported live STT route (e.g. CANOPY_STT=openai):
+        // must fail closed to .unknown with caution tone, never localWhisper.
+        let unconfirmedLive = MenuBarRecipientDisclosure.resolveSpeechRecipient(
+            liveRouteReportedByBrain: nil,
+            savedRouteSpec: nil,
+            microphoneActive: true
+        )
+        #expect(unconfirmedLive == .unknown)
+
+        var activeUnconfirmed = CanopyDiagnosticInput()
+        activeUnconfirmed.plannerRecipient = .localRuntime
+        activeUnconfirmed.speechRecipient = unconfirmedLive
+        activeUnconfirmed.microphoneEnabled = true
+        activeUnconfirmed.microphoneStreaming = true
+        let activeDisclosure = MenuBarRecipientDisclosure.from(input: activeUnconfirmed)
+        #expect(activeDisclosure.headline == "Audio streaming · recipient unverified")
+        #expect(activeDisclosure.voiceLabel == "Streaming → Unknown / custom (unverified)")
+        #expect(activeDisclosure.tone == .caution)
+        #expect(activeDisclosure.footnote?.contains("Brain") == true)
+
+        var enabledUnconfirmed = activeUnconfirmed
+        enabledUnconfirmed.microphoneStreaming = false
+        let enabledDisclosure = MenuBarRecipientDisclosure.from(input: enabledUnconfirmed)
+        #expect(enabledDisclosure.headline == "Mic on · not streaming")
+        #expect(enabledDisclosure.tone == .caution)
+
+        // Mismatch: saved route says local whisper, Brain reports OpenAI live route.
+        let mismatchedLive = MenuBarRecipientDisclosure.resolveSpeechRecipient(
+            liveRouteReportedByBrain: "openai:gpt-4o-mini-transcribe",
+            savedRouteSpec: "local:whisper-cli",
+            microphoneActive: true
+        )
+        #expect(mismatchedLive == .openAI)
+
+        var activeMismatch = activeUnconfirmed
+        activeMismatch.speechRecipient = mismatchedLive
+        let mismatchDisclosure = MenuBarRecipientDisclosure.from(input: activeMismatch)
+        #expect(mismatchDisclosure.headline == "Audio streaming → OpenAI")
+        #expect(mismatchDisclosure.voiceLabel == "Streaming → OpenAI (pre-wake-word)")
+        #expect(mismatchDisclosure.tone == .active)
+
+        // Saved route alone is also ignored while mic is active without Brain confirmation.
+        let savedOnlyWhileLive = MenuBarRecipientDisclosure.resolveSpeechRecipient(
+            liveRouteReportedByBrain: nil,
+            savedRouteSpec: "local:whisper-cli",
+            microphoneActive: true
+        )
+        #expect(savedOnlyWhileLive == .unknown)
+
+        // Confirmed local Whisper reported by Brain can show local tone.
+        let confirmedLocal = MenuBarRecipientDisclosure.resolveSpeechRecipient(
+            liveRouteReportedByBrain: "local:whisper-cli",
+            savedRouteSpec: nil,
+            microphoneActive: true
+        )
+        #expect(confirmedLocal == .localWhisper)
+
+        // Missing saved route while mic is off stays unknown rather than inventing localWhisper.
+        let missingWhileOff = MenuBarRecipientDisclosure.resolveSpeechRecipient(
+            liveRouteReportedByBrain: nil,
+            savedRouteSpec: nil,
+            microphoneActive: false
+        )
+        #expect(missingWhileOff == .unknown)
+    }
+
     @Test func localOnlyBlocksRemotePlannerRoute() {
         var input = CanopyDiagnosticInput()
         input.plannerRecipient = .anthropic

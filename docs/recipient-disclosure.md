@@ -5,6 +5,7 @@ The macOS menu-bar popover displays a concise, read-only summary of who can rece
 ## Guarantees
 
 - **Authoritative route state while connected/running:** `MenuBarRecipientDisclosure.resolvePlannerRecipient` uses the connected provider reported by `plannerModelStatus` (`Active: …` or `Last used: … · Selected: …`) instead of mutable `UserDefaults` (`canopy.providerChain`). If the active route cannot be confirmed during a connected or running session (for example, `nil` or `Switch pending: …`), it fails closed to `Recipient unverified`.
+- **Fail-closed speech-to-text recipient:** `MenuBarRecipientDisclosure.resolveSpeechRecipient` never assumes `localWhisper` when role routes are missing or unconfirmed. While the microphone is enabled or streaming, only a live route confirmed by the Brain is trusted; without that confirmation, the popover shows `Unknown / custom (unverified)` with caution tone so env-configured cloud STT (such as `CANOPY_STT=openai`) is never labeled local.
 - **No free-text inference of sharing off:** `MenuBarRecipientDisclosure` never passes `statusLine` or assistant reply text into `CanopyDiagnosticsModel` hold matching, and treats `.held` snapshots as unverified (`Window on · frame unverified` / `On · frame state unknown`) unless `confirmedWindowHold: true` is explicitly passed.
 - **No false live claims:**
   - Microphone **enabled** without active streaming is shown as `On · not streaming` (never live).

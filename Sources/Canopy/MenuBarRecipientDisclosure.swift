@@ -85,6 +85,12 @@ public struct MenuBarRecipientDisclosure: Equatable, Sendable {
             recipient(routeID: $0.routeID, role: .planning)
         }
 
+        let speech = resolveSpeechRecipient(
+            liveRouteReportedByBrain: nil,
+            savedRouteSpec: savedSpeechRouteSpec(defaults: defaults),
+            microphoneActive: liveSession.micEnabled || liveSession.isLiveStreaming
+        )
+
         // Never pass free-form status text here: a reply mentioning "target changed"
         // or "held" must not be inferred as sharing being off without a confirmed hold.
         let input = CanopyDiagnosticInput(
@@ -95,7 +101,7 @@ public struct MenuBarRecipientDisclosure: Equatable, Sendable {
             permissions: neutralPermissions,
             plannerRecipient: planner,
             plannerFallbackRecipient: fallback,
-            speechRecipient: speechRecipient(defaults: defaults),
+            speechRecipient: speech,
             microphoneEnabled: liveSession.micEnabled,
             microphoneStreaming: liveSession.isLiveStreaming,
             windowSharingEnabled: liveSession.screenCaptureEnabled,
@@ -262,18 +268,40 @@ public struct MenuBarRecipientDisclosure: Equatable, Sendable {
         }
     }
 
-    @MainActor
-    private static func speechRecipient(defaults: UserDefaults) -> CanopyDiagnosticRecipient {
-        guard let data = defaults.data(forKey: FirstRunSetupModel.roleRoutesDefaultsKey) else {
-            return .localWhisper
+    /// Resolves the speech-to-text recipient for the popover.
+    /// While the microphone is enabled or streaming, only a live route confirmed
+    /// by the Brain is trusted; missing confirmation fails closed to `.unknown`
+    /// so env-configured cloud STT (such as `CANOPY_STT=openai`) is never labeled local.
+    static func resolveSpeechRecipient(
+        liveRouteReportedByBrain: String?,
+        savedRouteSpec: String?,
+        microphoneActive: Bool
+    ) -> CanopyDiagnosticRecipient {
+        if let liveRoute = liveRouteReportedByBrain?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !liveRoute.isEmpty
+        {
+            return PlannerModelSelection(providerSpec: liveRoute)
+                .map { recipient(routeID: $0.routeID, role: .transcription) } ?? .unknown
         }
-        guard let routes = try? JSONDecoder().decode([RouteRole: RoleRouteConfiguration].self, from: data),
-              let route = routes[.transcription] else { return .unknown }
-        if route.providerSpec.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if microphoneActive {
+            return .unknown
+        }
+        guard let saved = savedRouteSpec?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+            return .unknown
+        }
+        if saved.isEmpty {
             return .unavailable
         }
-        return PlannerModelSelection(providerSpec: route.providerSpec)
+        return PlannerModelSelection(providerSpec: saved)
             .map { recipient(routeID: $0.routeID, role: .transcription) } ?? .unknown
+    }
+
+    @MainActor
+    private static func savedSpeechRouteSpec(defaults: UserDefaults) -> String? {
+        guard let data = defaults.data(forKey: FirstRunSetupModel.roleRoutesDefaultsKey),
+              let routes = try? JSONDecoder().decode([RouteRole: RoleRouteConfiguration].self, from: data),
+              let route = routes[.transcription] else { return nil }
+        return route.providerSpec
     }
 
     private static func voiceLabel(
@@ -339,6 +367,12 @@ public struct MenuBarRecipientDisclosure: Equatable, Sendable {
         }
         if snapshot.microphoneCapture == .active {
             let speech = shortTitle(snapshot.speechRecipient)
+            if snapshot.speechRecipient == .unknown
+                || snapshot.speechRecipient == .unavailable
+                || snapshot.speechRecipient == .external
+            {
+                return ("Audio streaming · recipient unverified", .caution)
+            }
             if snapshot.speechRecipient.isRemote {
                 return ("Audio streaming → \(speech)", .active)
             }
@@ -354,7 +388,10 @@ public struct MenuBarRecipientDisclosure: Equatable, Sendable {
             return ("Window held · none shared", .neutral)
         }
         if snapshot.microphoneCapture == .enabled {
-            return ("Mic on · not streaming", snapshot.speechRecipient.isRemote ? .caution : .local)
+            let tone: Tone = (snapshot.speechRecipient == .localWhisper || snapshot.speechRecipient == .demo)
+                ? .local
+                : .caution
+            return ("Mic on · not streaming", tone)
         }
         if snapshot.isRunning {
             if snapshot.plannerRecipient == .demo {
@@ -389,6 +426,9 @@ public struct MenuBarRecipientDisclosure: Equatable, Sendable {
         }
         if snapshot.activeMode == .dryRun && snapshot.plannerRecipient.isRemote {
             return "Dry run can still send typed goals to the hosted planner."
+        }
+        if snapshot.microphoneCapture == .active && snapshot.speechRecipient == .unknown {
+            return "Active voice recipient is not confirmed by the Brain."
         }
         return nil
     }
