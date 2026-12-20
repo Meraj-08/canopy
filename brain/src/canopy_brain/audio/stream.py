@@ -7,8 +7,8 @@ The wire format is mono, signed little-endian PCM16 at 24 kHz.
 from __future__ import annotations
 
 import asyncio
+import math
 import os
-import re
 import shutil
 from collections import deque
 from collections.abc import Awaitable, Callable, Coroutine
@@ -16,18 +16,16 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from ..egress.policy import EgressPolicy
-from ..instant import match_instant_command
+from ..guardrails import VoiceEvidence
 from ..live import LiveSession, LiveState
-from ..multilingual import route_multilingual_command
 from ..providers import BudgetGuard
 from .stt import MAX_CLIP_SECONDS, LocalWhisperSTT, OpenAIWhisperSTT, STTResult
-from .utterance import TRAILING_INCOMPLETE_RE
+from .utterance import VoiceContext, VoiceIntentKind, classify_utterance
 from .vad import AdaptiveVAD, VADConfig
 
 _RATE = 24_000
 _WINDOW_BYTES = _RATE * 2 // 50  # 20 ms
 _MAX_BYTES = int(MAX_CLIP_SECONDS * _RATE * 2)
-_WAKE = re.compile(r"^(?:(?:hey|ok|okay|हे)\s+)?(?:canopy|कैनोपी|कैनेपी)[,.:!?।\s]+", re.I)
 
 
 class Transcriber(Protocol):
@@ -58,30 +56,6 @@ def configured_stt(
     return None
 
 
-def directed_command(text: str) -> str | None:
-    """Accept a known shortcut or an explicitly addressed general command.
-
-    Unrelated speech must never reach a planner merely because it contains
-    three or more words. A stop utterance is handled by the onset interruption.
-    """
-    clean = " ".join(text.split())
-    if not clean or len(clean) > 2048:
-        return None
-    command, addressed = _WAKE.subn("", clean, count=1)
-    if not command or TRAILING_INCOMPLETE_RE.search(command.rstrip(".,!?।")):
-        return None
-    if route_multilingual_command(command).action == "stop":
-        return None
-    if addressed:
-        return command
-    # Avoid treating "type two ..." or an incidental "undo" in conversation
-    # as an instruction to mutate a document in the frontmost app.
-    shortcut = match_instant_command(command)
-    if shortcut and shortcut.intent not in {"type", "undo", "open_sequence"}:
-        return command
-    return None
-
-
 class VoiceInput:
     """Feed packets synchronously. VAD, interruption and STT share the event loop.
 
@@ -96,6 +70,8 @@ class VoiceInput:
         on_command: Callable[[str], Awaitable[None]],
         on_interrupt: Callable[[], Awaitable[None]],
         on_error: Callable[[str], Coroutine[Any, Any, None]],
+        on_stop: Callable[[str], Awaitable[None]] | None = None,
+        on_dictation: Callable[[str, VoiceContext], Awaitable[None]] | None = None,
         stt: Transcriber | None = None,
         local_only: bool = False,
         egress: EgressPolicy | None = None,
@@ -105,6 +81,8 @@ class VoiceInput:
         self.on_command = on_command
         self.on_interrupt = on_interrupt
         self.on_error = on_error
+        self.on_stop = on_stop
+        self.on_dictation = on_dictation
         self.stt = (
             stt
             if stt is not None
@@ -118,6 +96,10 @@ class VoiceInput:
         self._last_seq: int | None = None
         self._enabled = False
         self._language = "auto"
+        self._dictating = False
+        self._voiced_energy = 0.0
+        self._voiced_frames = 0
+        self._noise_floor = 0.0
         self._epoch = 0
         self._jobs: set[asyncio.Task[None]] = set()
         self._recognition: asyncio.Task[None] | None = None
@@ -131,11 +113,12 @@ class VoiceInput:
             return "whisper.cpp"
         return "injected" if self.stt is not None else "unconfigured"
 
-    def start(self, language_hint: str = "auto") -> bool:
+    def start(self, language_hint: str = "auto", *, dictation: bool = False) -> bool:
         if self.stt is None or self.live.state in {LiveState.IDLE, LiveState.STOPPED}:
             return False
         if not self._enabled:
             self._language = language_hint if language_hint in ("auto", "hi", "en") else "auto"
+            self._dictating = dictation
             self._enabled = True
         return True
 
@@ -145,6 +128,13 @@ class VoiceInput:
         self._utterance.clear()
         self._discard = False
         self._vad.reset()
+
+    def _gap(self) -> None:
+        self._epoch += 1
+        if self._recognition is not None:
+            self._recognition.cancel()
+        self._reset_buffers()
+        self._discard = True  # Drop fragments up to the next silence boundary.
 
     def cancel(self) -> set[asyncio.Task[None]]:
         """Invalidate callbacks and signal every job before joining any of them."""
@@ -175,12 +165,10 @@ class VoiceInput:
             if not 0 < distance < 0x80000000:
                 return  # replay or out-of-order frame
             if distance != 1:
-                self._reset_buffers()
-                self._discard = True  # don't dispatch a fragment after a gap
+                self._gap()
         self._last_seq = seq
         if not pcm_bytes or len(pcm_bytes) % 2 or len(pcm_bytes) > _RATE * 2:
-            self._reset_buffers()
-            self._discard = True
+            self._gap()
             return
         self._partial.extend(pcm_bytes)
         end = len(self._partial) // _WINDOW_BYTES * _WINDOW_BYTES
@@ -203,6 +191,9 @@ class VoiceInput:
                 self._interrupt = self._schedule(self._interrupt_previous())
             self._utterance.extend(b"".join(self._preroll))
             self._preroll.clear()
+            self._voiced_energy = 0.0
+            self._voiced_frames = 0
+            self._noise_floor = result.noise_floor
         if result.is_speech:
             if len(self._utterance) + len(frame) > _MAX_BYTES:
                 self._discard = True
@@ -210,10 +201,14 @@ class VoiceInput:
                 self._schedule(self.on_error("Voice request too long. Please repeat a shorter command."))
             else:
                 self._utterance.extend(frame)
+                if result.is_voiced:
+                    self._voiced_energy += result.rms ** 2
+                    self._voiced_frames += 1
         elif result.speech_ended:
             clip = bytes(self._utterance)
             self._utterance.clear()
-            self._recognition = self._schedule(self._recognize(clip, self._epoch))
+            rms = math.sqrt(self._voiced_energy / self._voiced_frames) if self._voiced_frames else 0.0
+            self._recognition = self._schedule(self._recognize(clip, self._epoch, rms, self._noise_floor))
         else:
             self._preroll.append(frame)
 
@@ -224,12 +219,14 @@ class VoiceInput:
             self._enabled = False
             await self.on_error("Voice paused because cancellation failed.")
 
-    async def _recognize(self, clip: bytes, epoch: int) -> None:
+    def _current(self, epoch: int) -> bool:
+        return (self._enabled and self._epoch == epoch
+                and self.live.state not in {LiveState.STOPPED, LiveState.IDLE})
+
+    async def _recognize(self, clip: bytes, epoch: int, speech_rms: float, noise_floor: float) -> None:
         assert self.stt is not None
         try:
-            if self._interrupt:
-                await asyncio.shield(self._interrupt)
-            if not self._enabled or self._epoch != epoch:
+            if not self._current(epoch):
                 return
             result = await asyncio.wait_for(
                 self.stt.transcribe(clip, sample_rate=_RATE, language_hint=self._language),
@@ -237,16 +234,40 @@ class VoiceInput:
             )
         except Exception:
             # Neither raw provider errors nor user speech belong in logs.
-            if self._enabled and self._epoch == epoch:
+            if self._current(epoch):
                 await self.on_error("Speech recognition failed. Check the transcription configuration.")
             return
-        if result.partial or not self._enabled or self._epoch != epoch:
+        if not self._current(epoch):
             return
-        if self.live.state in {LiveState.STOPPED, LiveState.IDLE}:
+        goal = self.live.goal
+        context = VoiceContext(
+            evidence=VoiceEvidence(result.confidence, speech_rms, noise_floor),
+            active_goal=bool(goal and not goal.cancelled and (goal.running or goal.pending or goal.remaining)),
+            dictating=self._dictating,
+        )
+        intent = classify_utterance(result.text, context, is_final=not result.partial)
+        if intent.kind == VoiceIntentKind.URGENT_STOP:
+            if self.on_stop:
+                await self.on_stop(intent.written_reply)
+            else:
+                self.live.stop("voice_stop")
+                await self.stop()
             return
-        text = directed_command(result.text)
-        if text is not None:
-            try:
-                await self.on_command(text)
-            except Exception:
+        if result.partial:
+            return
+        if self._interrupt:
+            await asyncio.shield(self._interrupt)
+        if not self._current(epoch):
+            return
+        try:
+            if intent.kind == VoiceIntentKind.DESKTOP_COMMAND and intent.payload:
+                await self.on_command(intent.payload)
+            elif intent.kind == VoiceIntentKind.GOAL_CORRECTION and intent.payload and goal is self.live.goal and goal:
+                goal.correct_date(intent.payload)
+            elif intent.reason == "no_dictation_target" and self.on_dictation:
+                await self.on_dictation(result.text, context)
+            else:
+                await self.on_error(intent.written_reply)
+        except Exception:
+            if self._current(epoch):
                 await self.on_error("Could not submit the voice request.")

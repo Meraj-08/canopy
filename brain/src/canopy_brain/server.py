@@ -13,12 +13,13 @@ import hmac
 import math
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import websockets
 
 from .audio.stream import VoiceInput
+from .audio.utterance import VoiceContext, VoiceIntentKind, classify_utterance
 from .dispatch import DesktopDispatch
 from .commands import Command, CommandKind, CommandStreamGuard, CommandParseError, parse_command
 from .decider import DecisionEngine, DecisionKind
@@ -41,7 +42,7 @@ from .providers import (BudgetGuard, ModelRouter, ProviderSpec, compute_route_di
                         parse_provider_spec, SubscriptionPlannerAdapter, validate_subscription_chain)
 from .recovery import run_live_plan, challenge_visible, describe
 from .routines import RoutineEngine
-from .review import PendingReview, review_edit
+from .review import PendingReview, editor_for, review_edit
 from .safety import PermitIssuer, PrivacyShield, SafetyDecision, SafetyGate
 from .subscription import SUBSCRIPTION_ROUTES, SubscriptionError
 from .telemetry import (
@@ -967,7 +968,7 @@ class CanopyBrainServer:
             frame = el.get("frame", [0, 0, 0, 0])
             if (not isinstance(frame, list) or len(frame) != 4
                     or any(type(n) not in (int, float) or not -1e7 < n < 1e7 for n in frame)
-                    or any(type(el.get(k, False)) is not bool for k in ("secure", "enabled", "focused"))
+                    or any(type(el.get(k, False)) is not bool for k in ("secure", "enabled", "focused", "ambiguous"))
                     or any(not isinstance(el.get(k), str) for k in ("role", "label"))):
                 return False
         return True
@@ -1091,6 +1092,7 @@ class CanopyBrainServer:
         voice_ready: asyncio.Future[bool] | None = None
         voice_frame: int | None = None
         voice_frame_gen: int | None = None
+        voice_requires_editor = False
         last_observed_command = None
         accept_screen = False
         accept_screen_gen: int | None = None
@@ -1206,12 +1208,53 @@ class CanopyBrainServer:
             await emit("task.updated", outcome)
             await emit("budget.update", session.budget.report())
 
-        async def run_speech(text: str) -> None:
+        async def run_dictation(text: str, context: VoiceContext) -> None:
+            # This is called only after a matched voice observation. Native review
+            # binds the same editor ref, original contents and selection to the write.
+            editor = editor_for(session, Command(CommandKind.TYPE, "type"))
+            scope = session.scope_id
+            try:
+                scope = str(uuid.UUID(scope)) if scope else None
+            except ValueError:
+                scope = None
+            identity = None
+            if (editor and not editor.ambiguous and scope and session.scan_status == "complete"
+                    and not session.transient_layer and not session.has_secure_control()
+                    and not challenge_visible(session.elements) and not session.observation_invalidated.is_set()
+                    and not session.capture_held and not session.scope_revoked and session.mic_authorized):
+                identity = f"{session.active_app}:{scope}:{editor.ref}"
+            intent = classify_utterance(text, replace(context, focused_editor=identity))
+            if intent.kind != VoiceIntentKind.DICTATION or not intent.payload or intent.editor != identity:
+                await voice_error(intent.written_reply)
+                return
+            await emit("task.started", {"mode": session.mode.value, "target_app": session.active_app})
+            task = TaskRecord(f"task_{uuid.uuid4().hex[:8]}", "", mode=session.mode.value)
+            command = Command(CommandKind.TYPE, "type", {"text": intent.payload})
+            session.stream_guard.begin_turn()
+            try:
+                result = await session.process_command(command, provider_name="voice:dictation", task=task)
+            except Exception:
+                result = {"status": "failed", "reason": "Dictation review or delivery failed."}
+            if asyncio.current_task().cancelling():
+                return
+            status = result["status"]
+            await emit("task.updated", {"task": {
+                "task_id": task.task_id, "status": "completed" if status == "verified" else status,
+                "commands_verified": int(status == "verified"),
+                "summary": ("Dictation inserted." if status == "verified"
+                            else result.get("reason") or "Dictation was not inserted."),
+            }})
+            await apply_model_switch()
+            await emit("budget.update", session.budget.report())
+
+        async def run_speech(text: str, dictation_context: VoiceContext | None = None) -> None:
             # Reserve the worker during capture without blocking the socket reader.
             # Replacing speech, stopping or disconnecting cancels this same worker.
             nonlocal voice_query, voice_ready, voice_frame, voice_frame_gen, accept_screen, accept_screen_gen
+            nonlocal voice_requires_editor
             voice_query = uuid.uuid4().hex
             voice_ready = asyncio.get_running_loop().create_future()
+            voice_requires_editor = dictation_context is not None
             accept_screen = False
             accept_screen_gen = None
             try:
@@ -1222,16 +1265,25 @@ class CanopyBrainServer:
                 valid = False
             finally:
                 voice_query = voice_ready = voice_frame = voice_frame_gen = None
+                voice_requires_editor = False
                 accept_screen = False
                 accept_screen_gen = None
             if not valid:
-                await emit("task.updated", {"task": {"status": "stale", "summary":
-                    "No fresh voice target. Check the intended app and repeat the request."}})
-            elif voice and not session.stopped:
-                await run(text)
+                if dictation_context is not None:
+                    await voice_error(classify_utterance(text, dictation_context).written_reply)
+                else:
+                    await emit("task.updated", {"task": {"status": "stale", "summary":
+                        "No fresh voice target. Check the intended app and repeat the request."}})
+            elif voice and session.mic_authorized and not session.stopped:
+                if dictation_context is None:
+                    await run(text)
+                else:
+                    await run_dictation(text, dictation_context)
 
         async def start(text: str, *, speech: bool = False) -> None:
             nonlocal worker
+            if speech and not session.mic_authorized:
+                return
             if worker and not worker.done():
                 await emit("error", {"code": "busy", "message": "A task is already running"})
             elif session.stopped or not text.strip():
@@ -1261,7 +1313,18 @@ class CanopyBrainServer:
         async def voice_error(message: str) -> None:
             await emit("error", {"code": "voice_error", "message": message})
 
-        async def shutdown(reason: str) -> None:
+        async def voice_dictation(text: str, context: VoiceContext) -> None:
+            nonlocal worker
+            if not session.mic_authorized:
+                return
+            if not refresh_voice or session.mode not in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND):
+                await voice_error(classify_utterance(text, context).written_reply)
+            elif worker and not worker.done():
+                await emit("error", {"code": "busy", "message": "A task is already running"})
+            else:
+                worker = asyncio.create_task(run_speech(text, context))
+
+        async def shutdown(reason: str, *, written_reply: str | None = None) -> None:
             nonlocal voice, pending_model
             model, pending_model = pending_model, None
             if idle_switch and not idle_switch.done():
@@ -1273,8 +1336,9 @@ class CanopyBrainServer:
             voice = None
             session.latest_frame_jpeg = None
             session.latest_frame_seq = 0
-            if reason == "live.stop":
-                state = session.live.stop("client_stop")
+            live_stop = reason in ("live.stop", "voice_stop")
+            if live_stop:
+                state = session.live.stop("voice_stop" if reason == "voice_stop" else "client_stop")
             else:
                 session.stop_all()
             if pending:
@@ -1284,14 +1348,17 @@ class CanopyBrainServer:
             try:
                 if model and reason != "disconnect":
                     await switch_result(model[0], "failed", code="cancelled")
-                if reason == "live.stop":
+                if live_stop:
                     if pending:
                         await emit("task.updated", {"task": {"status": "stopped", "summary": "Interrupted"}})
-                    await emit("live.state", state.data)
+                    await emit("live.state", {**state.data, **({"message": written_reply} if written_reply else {})})
                 elif reason == "task.dismiss":
                     await emit("task.updated", {"task": {"status": "stopped", "summary": "Stopped"}})
             finally:
                 await asyncio.gather(*jobs, return_exceptions=True)
+
+        async def spoken_stop(message: str) -> None:
+            await shutdown("voice_stop", written_reply=message)
 
         try:
             async for message in websocket:
@@ -1303,7 +1370,7 @@ class CanopyBrainServer:
                             await emit("error", {"code": "bad_frame", "message": "Bad media packet"})
                             continue
                         if frame.kind == MediaKind.AUDIO_IN:
-                            if voice:
+                            if voice and session.mic_authorized:
                                 voice.feed(frame.seq, frame.payload)
                         elif frame.kind == MediaKind.SCREEN_FRAME and voice_ready is not None:
                             if not voice_ready.done() and frame.seq == voice_frame:
@@ -1391,6 +1458,11 @@ class CanopyBrainServer:
                     omission_str = str(omission) if isinstance(omission, str) and omission else None
                     held_flag = env.data.get("capture_held") is True
                     revoked_flag = env.data.get("scope_revoked") is True
+                    if speech and (voice_ready is None or voice_ready.done() or voice_frame is not None
+                                   or env.data.get("request_id") != voice_query or cmd_id is not None):
+                        await emit("error", {"code": "unexpected_observation",
+                                             "message": "No matching voice request"})
+                        continue
                     if obs_gen is not None and obs_gen < session.capture_generation:
                         if speech and voice_ready is not None and not voice_ready.done():
                             voice_ready.set_result(False)
@@ -1399,19 +1471,18 @@ class CanopyBrainServer:
                                                  "message": "Stale capture generation"})
                         continue
                     if speech:
-                        if (voice_ready is None or voice_ready.done() or voice_frame is not None
-                                or env.data.get("request_id") != voice_query or cmd_id is not None):
-                            await emit("error", {"code": "unexpected_observation",
-                                                 "message": "No matching voice request"})
-                            continue
                         seq = env.data.get("frame_seq")
+                        controls = env.data.get("elements")
                         blocked_visual = (
                             held_flag
                             or revoked_flag
                             or (seq is None and (raw_media_req in ("image_required", "unavailable") or omission_str is not None))
                         )
                         if (not isinstance(observed, str) or not observed.strip() or observed == "*"
-                                or not self._valid_voice_controls(env.data.get("elements"))
+                                or not self._valid_voice_controls(controls)
+                                or (voice_requires_editor and any(
+                                    not {"enabled", "focused", "secure"} <= element.keys() for element in controls
+                                ))
                                 or (session.target_app and observed != session.target_app)
                                 or (session.mode == ExecutionMode.BACKGROUND and observed != session.active_app)
                                 or (seq is not None and (type(seq) is not int or not 0 <= seq <= 0xFFFFFFFF))
@@ -1502,13 +1573,16 @@ class CanopyBrainServer:
                         on_command=lambda text: start(text, speech=True),
                         on_interrupt=interrupt,
                         on_error=voice_error,
+                        on_stop=spoken_stop,
+                        on_dictation=voice_dictation,
                         local_only=session.local_only,
                         egress=session.egress,
                         budget=session.budget,
                     )
                     session.live.config.live_provider = voice.provider
                     state = session.live.start()
-                    if not voice.start(str(env.data.get("language_hint", "auto"))):
+                    if not voice.start(str(env.data.get("language_hint", "auto")),
+                                       dictation=env.data.get("dictation") is True):
                         await voice.stop()
                         voice = None
                         session.live.stop("unavailable")

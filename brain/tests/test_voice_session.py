@@ -39,7 +39,7 @@ class VoiceSessionFixture(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.socket = Socket()
         self.server = CanopyBrainServer(owner_token="test-owner", action_timeout=2)
-        self.stt = FakeStreamingSTT("नीचे स्क्रॉल करो", "hi")
+        self.stt = FakeStreamingSTT("कैनोपी, नीचे स्क्रॉल करो", "hi")
         self.stt.transcribe = AsyncMock(wraps=self.stt.transcribe)
         self.enterContext(patch("canopy_brain.server.VoiceInput", partial(VoiceInput, stt=self.stt)))
         self.handler = asyncio.create_task(self.server.handle_connection(self.socket))

@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
+import math
 import os
 import struct
 import tempfile
@@ -33,6 +35,7 @@ class STTResult:
     latency_ms: float
     backend: str
     partial: bool = False
+    confidence: float | None = None
 
 
 def pcm16_to_wav_bytes(pcm16: bytes, sample_rate: int = 24_000, channels: int = 1) -> bytes:
@@ -64,6 +67,7 @@ class FakeStreamingSTT:
             language=lang,
             latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
             backend="fake",
+            confidence=1.0,
         )
 
 
@@ -82,6 +86,52 @@ def _whisper_pcm(pcm16: bytes, sample_rate: int) -> bytes:
     return bytes(out)
 
 
+def _token_confidence(tokens: object, *, log_probability: bool = False) -> float | None:
+    if not isinstance(tokens, list) or not tokens:
+        return None
+    scores = []
+    for token in tokens:
+        if not isinstance(token, dict):
+            return None
+        value = token.get("logprob" if log_probability else "p")
+        if type(value) not in (float, int):
+            return None
+        if log_probability:
+            if not -math.inf < value <= 0:
+                return None
+            value = math.exp(value)
+        elif not 0 <= value <= 1:
+            return None
+        scores.append(value)
+    # A high-confidence wake word cannot mask uncertainty about the action or target.
+    return min(scores)
+
+
+def _local_transcription(segments: object) -> tuple[str, float | None]:
+    if not isinstance(segments, list) or not all(
+        isinstance(segment, dict) and isinstance(segment.get("text"), str) for segment in segments
+    ):
+        return "", None
+    text = "".join(segment["text"] for segment in segments).strip()
+    scores = []
+    for segment in segments:
+        if not segment["text"].strip():
+            continue
+        tokens = segment.get("tokens")
+        if not isinstance(tokens, list):
+            return text, None
+        spoken = [
+            token for token in tokens
+            if not (isinstance(token, dict) and isinstance(token.get("text"), str)
+                    and token["text"].startswith("[_") and token["text"].endswith("_]"))
+        ]
+        confidence = _token_confidence(spoken)
+        if confidence is None:
+            return text, None
+        scores.append(confidence)
+    return text, min(scores) if scores else None
+
+
 class LocalWhisperSTT:
     """Offline whisper.cpp subprocess STT with automatic temp-file deletion."""
 
@@ -94,12 +144,10 @@ class LocalWhisperSTT:
         t0 = time.perf_counter()
         mono16 = await asyncio.to_thread(_whisper_pcm, pcm16, sample_rate)
         wav_bytes = pcm16_to_wav_bytes(mono16, sample_rate=16_000)
-        tmp_path: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-                tmp.write(wav_bytes)
-                tmp_path = Path(tmp.name)
-
+        with tempfile.TemporaryDirectory(prefix="canopy-stt-") as directory:
+            tmp_path = Path(directory) / "clip.wav"
+            tmp_path.write_bytes(wav_bytes)
+            output = Path(directory) / "transcript"
             cmd = [
                 str(self.binary_path),
                 "-m",
@@ -107,6 +155,7 @@ class LocalWhisperSTT:
                 "-f",
                 str(tmp_path),
                 "--no-timestamps",
+                "--output-json-full", "--output-file", str(output),
                 "-l",
                 language_hint,
             ]
@@ -134,16 +183,20 @@ class LocalWhisperSTT:
                 raise
             if proc.returncode != 0:
                 raise RuntimeError(f"whisper-cli failed ({proc.returncode})")
-            text = " ".join(stdout.decode("utf-8", "ignore").strip().split())
+            try:
+                body = json.loads(output.with_suffix(".json").read_text(encoding="utf-8", errors="replace"))
+                text, confidence = _local_transcription(body.get("transcription") if isinstance(body, dict) else None)
+                if "\ufffd" in text:
+                    text, confidence = "", None
+            except (OSError, ValueError):
+                text, confidence = "", None
             return STTResult(
-                text=text,
+                text=text or stdout.decode("utf-8", errors="replace").strip(),
                 language=language_hint,
                 latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 backend="whisper.cpp",
+                confidence=confidence if text else None,
             )
-        finally:
-            if tmp_path and tmp_path.exists():
-                tmp_path.unlink(missing_ok=True)
 
 
 class OpenAIWhisperSTT:
@@ -176,6 +229,8 @@ class OpenAIWhisperSTT:
         t0 = time.perf_counter()
         wav_bytes = pcm16_to_wav_bytes(pcm16, sample_rate=sample_rate)
         data = {"model": self.model}
+        if self.model.startswith(("gpt-transcribe", "gpt-4o-transcribe", "gpt-4o-mini-transcribe")) and "diarize" not in self.model:
+            data.update({"response_format": "json", "include[]": "logprobs"})
         if language_hint and language_hint != "auto":
             data["language"] = language_hint
         res = None
@@ -224,4 +279,5 @@ class OpenAIWhisperSTT:
             language=language_hint,
             latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
             backend=f"openai:{self.model}",
+            confidence=_token_confidence(body.get("logprobs"), log_probability=True),
         )

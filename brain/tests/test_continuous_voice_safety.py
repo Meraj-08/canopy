@@ -1,0 +1,224 @@
+"""Continuous voice safety across authenticated WebSocket, STT, AX and review boundaries."""
+
+import asyncio
+import math
+import struct
+from unittest.mock import AsyncMock
+
+if __package__:
+    from .test_voice_session import CLIP, VoiceSessionFixture
+else:
+    from test_voice_session import CLIP, VoiceSessionFixture
+
+from canopy_brain.audio import STTResult
+from canopy_brain.live import Subgoal
+
+
+class TestContinuousVoiceSafety(VoiceSessionFixture):
+    options = {"mode": "drive", "drive_consent": True, "capabilities": ["task.started", "voice.observe"]}
+    app = "com.apple.TextEdit"
+    scope = "3818c6fe-5841-43bb-b15f-8feebe09c201"
+    editor = {
+        "ref": 3, "role": "AXTextArea", "label": "Draft", "focused": True,
+        "enabled": True, "secure": False, "frame": [0, 0, 800, 500],
+    }
+
+    def recognition(self, text, *, confidence=0.99, partial=False):
+        self.stt.transcribe.return_value = STTResult(text, "auto", 0, "fixture", partial, confidence)
+
+    def observe(self, request, *, elements=None, **overrides):
+        data = dict(request_id=request, active_app=self.app, scope_id=self.scope,
+                    scan_status="complete", elements=[self.editor] if elements is None else elements)
+        self.submit("ax.result", **{**data, **overrides})
+
+    async def assert_no_action(self):
+        # A deliberately unrelated result is an ordered socket barrier.
+        self.submit("action.result", cmd_id="never-issued", ok=False)
+        self.assertEqual((await self.read("error")).data["code"], "unexpected_result")
+        self.assertTrue(self.socket.sent.empty())
+        self.assertIsNone(self.session.desktop.pending)
+        self.assertFalse(self.session.tasks)
+
+    async def test_bystander_low_confidence_and_ambiguous_speech_never_reach_ax_or_planner(self):
+        self.session.run_task = AsyncMock()
+        await self.listen()
+        for seq, (text, confidence, reply) in enumerate((
+            ("Open Safari.", 0.99, "Please confirm your request in writing."),
+            ("Canopy, open Safari.", None, "Please confirm your request in writing."),
+            ("कैनोपी, सफारी खोलो।", 0.81, "कृपया अपना अनुरोध लिखकर पुष्टि करें।"),
+            ("Canopy, shayad Safari kholo.", 0.99, "Apni request likhkar confirm karein."),
+            ("कैनोपी, माँ, सफारी खोलो।", 0.99, "कृपया अपना अनुरोध लिखकर पुष्टि करें।"),
+            ("Canopy, isko kholo.", 0.99, "Apni request likhkar confirm karein."),
+        ), 1):
+            with self.subTest(text=text):
+                self.recognition(text, confidence=confidence)
+                self.feed(seq)
+                notice = await self.read("error")
+                self.assertEqual(notice.data, {"code": "voice_error", "message": reply})
+                await self.assert_no_action()
+        self.session.run_task.assert_not_called()
+
+    async def test_measured_noise_rejects_high_confidence_command(self):
+        # VAD can identify 2.6× floor as speech, while the router requires 3×.
+        def wave(amplitude):
+            return struct.pack("<480h", *(round(amplitude * math.sin(i * math.pi / 40)) for i in range(480)))
+
+        self.recognition("Canopy, open Safari.", confidence=0.99)
+        await self.listen()
+        for seq, amplitude in enumerate((350, 700, 1000, 1000), 1):
+            self.feed(seq, wave(amplitude) * 45)
+        self.feed(5, wave(2750) * 10 + bytes(26 * 960))
+        self.assertEqual((await self.read("error")).data["message"], "Please confirm your request in writing.")
+        self.stt.transcribe.assert_awaited_once()
+        await self.assert_no_action()
+
+    async def test_deterministic_hinglish_command_reaches_only_fresh_observation(self):
+        self.recognition("Hey Canopy, Safari kholo")
+        self.session.run_task = AsyncMock(return_value={"task": {"status": "preview"}})
+        await self.listen()
+        self.feed(1)
+        request = (await self.read("ax.query")).data["request_id"]
+        self.session.run_task.assert_not_called()
+        self.observe(request)
+        await self.read("task.started")
+        await self.read("task.updated")
+        await self.read("budget.update")
+        self.session.run_task.assert_awaited_once_with("Safari kholo")
+
+    async def test_literal_dictation_cannot_become_planner_commands(self):
+        literal = 'Open Safari; then cancel.  शुक्रिया'
+        self.recognition(f"Canopy, dictate {literal}")
+        self.session.run_task = AsyncMock()
+        await self.listen()
+        self.feed(1)
+        request = (await self.read("ax.query")).data["request_id"]
+        self.observe("wrong-request")
+        self.assertEqual((await self.read("error")).data["code"], "unexpected_observation")
+        self.observe(request)
+        await self.read("task.started")
+        review = (await self.read("confirm.request")).data
+        self.assertEqual(review["editor_ref"], self.editor["ref"])
+        self.assertEqual(review["command"]["args"], {"text": literal})
+        self.assertNotIn("permit", review["command"])
+        self.assertIsNone(self.session.desktop.pending)
+        self.submit("confirm.reply", review_id=review["review_id"], approved=True,
+                    target_app=self.app, elements=[self.editor])
+        action = (await self.read("action.execute")).data
+        self.assertEqual(action["kind"], "type")
+        self.assertEqual(action["args"], {"text": literal})
+        self.assertEqual(action["permit"]["target_app"], self.app)
+        self.submit("ax.elements", cmd_id=action["cmd_id"], active_app=self.app, elements=[self.editor])
+        self.submit("action.result", cmd_id=action["cmd_id"], ok=True, verified=True, evidence="AX readback")
+        self.assertEqual((await self.read("task.updated")).data["task"]["status"], "completed")
+        await self.read("budget.update")
+        self.session.run_task.assert_not_called()
+        await self.assert_no_action()
+
+    async def test_dictation_requires_fresh_unique_nonsecure_scoped_editor(self):
+        self.submit("ax.elements", active_app=self.app, elements=[self.editor])
+        self.submit("live.start", dictation=True)
+        await self.read("live.state")
+        self.recognition("Meeting kal barah baje hai.")
+        cases = (
+            {"elements": []},
+            {"elements": [self.editor, {**self.editor, "ref": 4}]},
+            {"elements": [{**self.editor, "secure": True}]},
+            {"elements": [{**self.editor, "ambiguous": True}]},
+            {"elements": [{k: v for k, v in self.editor.items() if k != "secure"}]},
+            {"scan_status": "truncated"},
+            {"scope_id": None},
+            {"scope_revoked": True},
+        )
+        for seq, overrides in enumerate(cases, 1):
+            with self.subTest(overrides=overrides):
+                self.feed(seq)
+                key = (await self.read("ax.query")).data["request_id"]
+                self.observe(key, **overrides)
+                self.assertEqual((await self.read("error")).data["message"], "Apni request likhkar confirm karein.")
+                await self.assert_no_action()
+        self.feed(len(cases) + 1)
+        key = (await self.read("ax.query")).data["request_id"]
+        self.observe(key)
+        await self.read("task.started")
+        review = (await self.read("confirm.request")).data
+        self.assertEqual(review["command"]["args"]["text"], "Meeting kal barah baje hai.")
+        self.submit("confirm.reply", review_id=review["review_id"], approved=True,
+                    target_app=self.app, elements=[{**self.editor, "focused": False}])
+        self.assertEqual((await self.read("task.updated")).data["task"]["status"], "stale")
+        await self.read("budget.update")
+        await self.assert_no_action()
+
+    async def test_partial_stop_bypasses_confidence_and_revokes_capture(self):
+        self.recognition("Canopy, ruko abhi", confidence=None, partial=True)
+        await self.listen()
+        self.feed(1)
+        stop = await self.read("live.state")
+        self.assertEqual(stop.data, {"state": "stopped", "reason": "voice_stop", "message": "Rok diya gaya hai."})
+        self.assertFalse(self.session.mic_authorized)
+        self.feed(2)
+        await self.assert_no_action()
+        self.stt.transcribe.assert_awaited_once()
+
+    async def test_spoken_stop_does_not_wait_for_cancelled_planner_cleanup(self):
+        planning, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def slow_plan(*args, **kwargs):
+            planning.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cleaning.set()
+                await release.wait()
+                return {"task": {"status": "completed"}}
+
+        self.session.run_task = slow_plan
+        self.recognition("कैनोपी, रुको", confidence=0.01)
+        await self.listen()
+        self.submit("input.text.append", text="Find my notes")
+        await self.read("task.started")
+        await asyncio.wait_for(planning.wait(), 1)
+        try:
+            self.feed(1)
+            await asyncio.wait_for(cleaning.wait(), 1)
+            while True:
+                event = await asyncio.wait_for(self.socket.sent.get(), 1)
+                if event.type == "live.state":
+                    break
+                self.assertEqual(event.type, "task.updated")
+                self.assertEqual(event.data["task"]["status"], "stopped")
+            self.assertEqual(event.data["state"], "stopped")
+            self.assertEqual(event.data["message"], "रोक दिया गया है।")
+            self.assertFalse(self.session.mic_authorized)
+        finally:
+            release.set()
+        await self.assert_no_action()
+
+    async def test_active_date_correction_routes_to_existing_live_goal_only(self):
+        self.recognition("Canopy, nahi Friday kar do")
+        await self.listen()
+        goal = self.session.live.begin_goal([Subgoal("note", "find", "Notes", "Meeting {date}")], date="Monday")
+        self.feed(1)
+        async with asyncio.timeout(1):
+            while goal.date != "Friday":
+                await asyncio.sleep(0)
+        self.assertEqual(goal.revision, 2)
+        await self.assert_no_action()
+
+    async def test_packet_gap_discards_pending_result_even_if_transcriber_returns_on_cancel(self):
+        entered, cancelled = asyncio.Event(), asyncio.Event()
+
+        async def blocked(*args, **kwargs):
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                return STTResult("Canopy, open Safari", "en", 0, "fixture", confidence=0.99)
+
+        self.stt.transcribe.side_effect = blocked
+        await self.listen()
+        self.feed(1, CLIP)
+        await asyncio.wait_for(entered.wait(), 1)
+        self.feed(3, bytes(26 * 960))
+        await asyncio.wait_for(cancelled.wait(), 1)
+        await self.assert_no_action()

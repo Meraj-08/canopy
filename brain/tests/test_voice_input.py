@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from canopy_brain.audio import FakeStreamingSTT, OpenAIWhisperSTT, STTResult
-from canopy_brain.audio.stream import VoiceInput, configured_stt, directed_command
+from canopy_brain.audio.stream import VoiceInput, configured_stt
 from canopy_brain.live import LiveSession, LiveState
 
 NOTE = struct.pack("<480h", *(int(14000 * math.sin(i * math.pi / 40)) for i in range(480)))
@@ -30,28 +30,13 @@ class TestVoiceConfig(unittest.TestCase):
             del os.environ["OPENAI_API_KEY"]
             self.assertIsNone(configured_stt())
 
-    def test_bilingual_shortcuts_and_explicit_wake_word(self):
-        for phrase in ["Open Calculator.", "कैलकुलेटर खोलो।", "safari kholo", "नीचे स्क्रॉल करो"]:
-            self.assertEqual(directed_command(phrase), phrase)
-        self.assertEqual(directed_command("Hey Canopy, find my train"), "find my train")
-        self.assertEqual(directed_command("कैनोपी, आज का मौसम दिखाओ"), "आज का मौसम दिखाओ")
-        self.assertEqual(directed_command("Canopy, type this"), "type this")
-
-    def test_incomplete_unaddressed_or_cancelled_utterances_never_execute(self):
-        for phrase in ["Canopy open Maps and", "Canopy सफारी खोलो और।", "hey guys let's eat",
-                       "रुको", "Canopy stop!", "canopy, ruko", "Canopy", "what a lovely day",
-                       "type two diabetes", "undo", "लिखो निजी संदेश"]:
-            with self.subTest(phrase=phrase):
-                self.assertIsNone(directed_command(phrase))
-
-
 class TestVoiceInput(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.live = LiveSession()
         self.commands = asyncio.Queue()
         self.errors = asyncio.Queue()
         self.interrupt = AsyncMock()
-        self.stt = FakeStreamingSTT("नीचे स्क्रॉल करो", "hi")
+        self.stt = FakeStreamingSTT("कैनोपी, नीचे स्क्रॉल करो", "hi")
         self.voice = VoiceInput(self.live, stt=self.stt, on_command=self.commands.put,
                                 on_error=self.errors.put, on_interrupt=self.interrupt)
         self.addAsyncCleanup(self.voice.stop)
@@ -122,12 +107,12 @@ class TestVoiceInput(unittest.IsolatedAsyncioTestCase):
             try:
                 await asyncio.Event().wait()
             except asyncio.CancelledError:
-                return STTResult("Open Calculator", "en", 0, "fake")
+                return STTResult("Canopy, open Calculator", "en", 0, "fake", confidence=1)
 
         self.stt.transcribe = delayed
         self.voice.feed(1, SENTENCE)
         await asyncio.wait_for(entered.wait(), 1)
-        self.voice.stt = FakeStreamingSTT("Open Safari")
+        self.voice.stt = FakeStreamingSTT("Canopy, Open Safari")
         self.voice.feed(2, SENTENCE)
         self.assertEqual(await asyncio.wait_for(self.commands.get(), 1), "Open Safari")
         self.assertTrue(self.commands.empty())
@@ -181,7 +166,9 @@ class TestVoiceInput(unittest.IsolatedAsyncioTestCase):
                 patch("canopy_brain.audio.stt.httpx.AsyncClient") as factory:
             post = factory.return_value.__aenter__.return_value.post
             post.return_value.raise_for_status = unittest.mock.Mock()
-            post.return_value.json = unittest.mock.Mock(return_value={"text": "नीचे स्क्रॉल करो"})
+            post.return_value.json = unittest.mock.Mock(return_value={
+                "text": "कैनोपी, नीचे स्क्रॉल करो", "logprobs": [{"logprob": -0.01}, {"logprob": -0.02}],
+            })
             self.voice.stt = configured_stt()
             self.start()
             self.voice.feed(1, SENTENCE)
@@ -189,6 +176,7 @@ class TestVoiceInput(unittest.IsolatedAsyncioTestCase):
             post.assert_awaited_once()
             args = post.await_args.kwargs
             self.assertEqual(args["data"]["language"], "hi")
+            self.assertEqual(args["data"]["include[]"], "logprobs")
             self.assertTrue(args["files"]["file"][1].endswith(NOTE * 10 + QUIET * 24))
 
     async def test_oversized_command_is_never_split_into_desktop_actions(self):
@@ -210,7 +198,7 @@ class TestVoiceInput(unittest.IsolatedAsyncioTestCase):
             model.touch()
             binary = Path(td, "recognizer")
             binary.write_text(f"""#!{sys.executable}
-import os, sys, wave
+import json, os, sys, wave
 from pathlib import Path
 assert "CANOPY_OWNER_TOKEN" not in os.environ
 p = sys.argv[sys.argv.index("-f") + 1]
@@ -219,7 +207,12 @@ with wave.open(p) as w:
     assert (w.getnchannels(), w.getframerate(), w.getsampwidth()) == (1, 16000, 2)
     assert w.getnframes() == 34 * 320
 Path(sys.argv[sys.argv.index("-m") + 1]).write_text(p)
-print("कैलकुलेटर खोलो")
+out = Path(sys.argv[sys.argv.index("--output-file") + 1]).with_suffix(".json")
+assert "--output-json-full" in sys.argv
+out.write_text(json.dumps({{"transcription": [{{
+    "text": " कैनोपी, कैलकुलेटर खोलो",
+    "tokens": [{{"text": "[_BEG_]", "p": 0.01}}, {{"text": " कैनोपी, कैलकुलेटर खोलो", "p": 0.98}}],
+}}]}}))
 """)
             binary.chmod(0o700)
             with patch.dict(os.environ, {"CANOPY_WHISPER_BIN": str(binary),
