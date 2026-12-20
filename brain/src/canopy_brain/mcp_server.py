@@ -56,11 +56,29 @@ class CanopyMCPServer:
                 finally:
                     writer.close()
                     await writer.wait_closed()
-        except (OSError, ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+        except (OSError, TimeoutError, ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
             raise ValueError("Native owner unavailable") from None
+        if not isinstance(result, dict):
+            raise ValueError("Invalid native response")
         if "error" in result:
             raise ValueError(result["error"])
+        if request["operation"] == "availability":
+            status = result.get("status")
+            if status not in ("available", "busy", "unavailable"):
+                raise ValueError("Invalid native response")
+            return {"status": status}
         return {"task_id": result["task_id"], "status": result["status"]}
+
+    async def availability(self) -> dict[str, str]:
+        """Check native pairing without launching a peer or admitting a goal."""
+        if not self._token:
+            return {"native": "unpaired", "external_agent_mcp": "unknown"}
+        try:
+            result = await self._exchange({"operation": "availability"})
+            native = result["status"]
+        except ValueError as exc:
+            native = "unpaired" if str(exc) == "Unpaired" else "unavailable"
+        return {"native": native, "external_agent_mcp": "unknown"}
 
     async def handle_request(self, req: dict[str, Any]) -> dict[str, Any]:
         req_id = req.get("id")
@@ -137,6 +155,9 @@ class CanopyMCPServer:
             if not line:
                 continue
             req = json.loads(line)
+            # JSON-RPC notifications (including notifications/initialized) have no reply.
+            if isinstance(req, dict) and "id" not in req:
+                continue
             resp = await self.handle_request(req)
             sys.stdout.write(json.dumps(resp) + "\n")
             sys.stdout.flush()

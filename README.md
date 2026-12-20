@@ -43,6 +43,27 @@ For local pairing, generate a distinct random token for each host (for example, 
 
 Paired hosts submit `text` and a stable `request_id` through `canopy_run_task`. Canopy asks locally before running in the selected mode. Retry with identical text and ID to recover the same opaque `task_id`. Changing the text conflicts. Use `canopy_task_status` or `canopy_stop` with that task ID. Only the originating host can look up or cancel the task. Busy requests are never queued. After a restart, inspect unresolved work manually before requesting another occurrence.
 
+### Run Claude Code as an external agent
+
+Install your own [Claude Code CLI](https://code.claude.com/docs/en/cli-reference) and [claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp). Use a compatible CLI (2.1.327 or later for current adapters). Canopy launches the adapter with `CLAUDE_CODE_EXECUTABLE` set to the local CLI. To select specific executables, set `CANOPY_CLAUDE_EXECUTABLE` and `CANOPY_CLAUDE_ACP_COMMAND` to absolute paths in the app's environment.
+
+1. Open **Claude Code…** in the workspace or **Open Claude Code External Agent…** in Settings. Enable the local integration. It starts disabled.
+2. Choose your sign-in method and click **Sign in via official Claude CLI**. Complete the official flow in your browser. If your organization requires a terminal, run `claude auth login` there and click **Refresh**. Never paste credentials into Canopy. Console uses API billing. Claude Code follows its own account billing and permissions outside Canopy's spend cap.
+3. Choose a trusted workspace. Optionally enable **Attach scoped paired Canopy MCP** before starting. **Start Session** opens an ACP conversation. Review permission requests individually. Canopy issues a temporary pairing token only for the MCP server. Native pairing, managed policy and tool discovery are separate checks. An attached server remains unverified until a matching tool appears. Desktop requests still require local Canopy review.
+4. To continue a typed Canopy task, finish or stop it and turn off Live. Keep the same goal or clear the draft to use the last goal. Expand **Review shared progress**, then choose **Hand off to Claude Code…** and **Send Handoff**. A different draft starts without the earlier action history. The transfer shares the goal, mode, target, summary and action evidence. Review these for private information before sending.
+5. **Cancel Turn** interrupts a response. **Hide Session** leaves the agent running. **Stop Session** ends the bridge and revokes its scoped pairing. Use Canopy's native stop for desktop work.
+
+The handoff records verified actions as complete and asks Claude to inspect uncertain effects before acting. Canopy blocks duplicate handoff IDs in memory. These instructions cannot guarantee what an external agent does with its own tools. Check uncertain changes before approving more work. The integration does not turn a consumer subscription into a planner route. Review [Anthropic's terms](https://code.claude.com/docs/en/legal-and-compliance) before distribution or hosting.
+
+For a local readiness check from the project root, run the following with the virtual environment active. The first command checks installation without invoking Claude. The second checks native MCP pairing using any configured host token.
+
+```sh
+PYTHONPATH=brain/src python3 -m canopy_brain.cli external-agent status --skip-auth-check
+PYTHONPATH=brain/src python3 -m canopy_brain.cli mcp --status
+```
+
+Disabled or unpaired checks return a nonzero exit status. Add `--enable-external-agent` to `external-agent status` and omit `--skip-auth-check` to query the CLI's sign-in status. The same opt-in flag applies to `external-agent login` and `external-agent run --cwd /path/to/workspace`. The run command accepts newline-delimited JSON on stdin, including `{"type":"cancel"}` and `{"type":"close"}`. For manually paired hosts, `--require-mcp` refuses startup if Canopy cannot attach the server.
+
 ### Start the Multi-Model Brain Server with Failover & Spend Cap
 
 ```sh

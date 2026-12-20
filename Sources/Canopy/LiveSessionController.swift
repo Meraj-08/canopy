@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import CanopyBrainClient
 import CanopyOverlay
 import Foundation
@@ -22,6 +23,10 @@ final class LiveSessionController: ObservableObject {
     @Published var connectionState: BrainConnectionState = .disconnected
 
     let plannerCatalog = PlannerModelCatalog()
+    let claudeExternalAgent = ClaudeExternalAgentController()
+    @Published private(set) var lastGoalText: String = ""
+    @Published private(set) var verifiedActions: [ClaudeHandoffActionRecord] = []
+    @Published private(set) var unresolvedActions: [ClaudeHandoffActionRecord] = []
     @Published private(set) var preferredPlannerModel = UserDefaults.standard.string(forKey: "canopy.preferredPlannerModel")
         .flatMap(PlannerModelSelection.init(providerSpec:))
     @Published private(set) var plannerFallback = UserDefaults.standard.string(forKey: "canopy.plannerFallback")
@@ -65,33 +70,114 @@ final class LiveSessionController: ObservableObject {
     private var mediaGeneration = 0
     private var observationGeneration = 0
     private var observationWatch: Task<Void, Never>?
-    private var nativeActionPending = false
+    @Published private var nativeActionPending = false
+    private var handoffRunID = UUID()
+    private var handoffMode: BrainExecutionMode?
+    private var handoffTarget: String?
+    private var handoffSummary = ""
+
+    func beginHandoffProgress(goal: String, mode: BrainExecutionMode) {
+        handoffRunID = UUID()
+        lastGoalText = goal
+        handoffMode = mode
+        handoffTarget = nil
+        handoffSummary = ""
+        verifiedActions = []
+        unresolvedActions = []
+    }
+
+    private func handoffDetail(_ raw: String) -> String {
+        let filtered = PromptInjectionFilter().sanitizeUntrusted(raw)
+        return filtered.detectedInjection ? "[untrusted content omitted]" : String(filtered.sanitizedText.prefix(320))
+    }
     private var frameProbe: FrameChangeProbe?
     private var eventLoopTask: Task<Void, Never>?
+    private var goalPort: LocalGoalPort?
+    private let staticMCPPairs: Set<String>
 
     init() {
         let savedCap = UserDefaults.standard.double(forKey: "canopy.maxSpendUSD")
         if savedCap > 0 { self.maxUSD = savedCap }
-        if let owner = ExecutionBroker.shared,
-           let config = ProcessInfo.processInfo.environment["CANOPY_MCP_PAIRS"] {
-            let port = LocalGoalPort(owner: owner, pairs: Set(config.split(separator: ",").map(String.init)),
-                available: { [weak self] in
-                    guard let self else { return false }
-                    return !self.isRunning && !self.liveEnabled
-                }, submit: { [weak self] grant, text in
-                    guard let self else {
-                        owner.finish(grant, stopped: true)
-                        return
-                    }
-                    self.confirmExternal(grant, text: text)
-                }, cancel: { [weak self] id in
-                    guard let self, self.grant?.id == id else { return }
-                    if self.external { self.emergencyStop(reason: "Client cancelled") }
-                    else { self.declineExternal() }
-                })
-            do { try port.listen() }
-            catch { statusLine = "Paired clients unavailable" }
+        let configuredPairs = ProcessInfo.processInfo.environment["CANOPY_MCP_PAIRS"]
+            .map { Set($0.split(separator: ",").map(String.init)) } ?? []
+        self.staticMCPPairs = configuredPairs
+        if !configuredPairs.isEmpty {
+            do {
+                let port = try ensureGoalPort()
+                try port.listen()
+            } catch {
+                statusLine = "Paired clients unavailable"
+            }
         }
+    }
+
+    private func ensureGoalPort() throws -> LocalGoalPort {
+        if let goalPort { return goalPort }
+        guard let owner = ExecutionBroker.shared else { throw ExecutionBroker.Failure.unavailable }
+        let port = LocalGoalPort(
+            owner: owner,
+            pairs: staticMCPPairs,
+            available: { [weak self] in
+                guard let self else { return false }
+                return !self.isRunning && !self.liveEnabled && !self.nativeActionPending
+            },
+            submit: { [weak self] grant, text in
+                guard let self else {
+                    owner.finish(grant, stopped: true)
+                    return
+                }
+                self.confirmExternal(grant, text: text)
+            },
+            cancel: { [weak self] id in
+                guard let self, self.grant?.id == id else { return }
+                if self.external { self.emergencyStop(reason: "Client cancelled") }
+                else { self.declineExternal() }
+            }
+        )
+        goalPort = port
+        return port
+    }
+
+    func issueScopedMCPToken() throws -> String {
+        let port = try ensureGoalPort()
+        let token = LocalGoalPort.generateScopedToken()
+        guard port.registerScopedToken(token) else { throw ExecutionBroker.Failure.unavailable }
+        do {
+            try port.listen()
+        } catch {
+            port.revokeScopedToken(token)
+            throw error
+        }
+        return token
+    }
+
+    func revokeScopedMCPToken(_ token: String) {
+        goalPort?.revokeScopedToken(token)
+    }
+
+    func buildHandoffPackage(
+        draftGoal: String,
+        mcpAttached: Bool,
+        mcpStatus: ClaudeExternalMCPReport?
+    ) -> ClaudeHandoffPackage? {
+        let draftTrimmed = draftGoal.trimmingCharacters(in: .whitespacesAndNewlines)
+        let goal = !draftTrimmed.isEmpty ? draftTrimmed : lastGoalText
+        guard !goal.isEmpty, !isRunning, !nativeActionPending, !liveEnabled else { return nil }
+        let sameRun = goal == lastGoalText
+        // Stable across sheet redraws, distinct for a new task or different draft.
+        let id = SHA256.hash(data: Data((handoffRunID.uuidString + goal).utf8))
+            .map { String(format: "%02x", $0) }.joined()
+        return ClaudeHandoffPackage(
+            handoffID: id,
+            goal: goal,
+            mode: sameRun ? (handoffMode ?? activeMode).rawValue : activeMode.rawValue,
+            targetApp: sameRun ? handoffTarget : nil,
+            progressSummary: sameRun ? handoffSummary : "",
+            verifiedActions: sameRun ? verifiedActions : [],
+            unresolvedActions: sameRun ? unresolvedActions : [],
+            mcpAttached: mcpAttached,
+            mcpStatus: mcpStatus
+        )
     }
 
     var plannerModelTitle: String {
@@ -271,7 +357,7 @@ final class LiveSessionController: ObservableObject {
     }
 
     private func reserve(_ body: String, mode: BrainExecutionMode) -> Bool {
-        guard !isRunning, grant == nil else { statusLine = "Busy"; return false }
+        guard !isRunning, !nativeActionPending, grant == nil else { statusLine = "Busy"; return false }
         if mode == .drive || mode == .background {
             do { grant = try ExecutionBroker.local(body) }
             catch ExecutionBroker.Failure.busy { statusLine = "Busy"; return false }
@@ -292,6 +378,7 @@ final class LiveSessionController: ObservableObject {
         guard !isRunning else { statusLine = "Busy"; return }
         selectMode(mode)
         guard reserve(trimmed, mode: mode) else { return }
+        beginHandoffProgress(goal: trimmed, mode: mode)
         start(trimmed, mode: mode)
     }
 
@@ -421,6 +508,7 @@ final class LiveSessionController: ObservableObject {
     func requestUndo() {
         guard !isRunning, let conn = connection, let turn = authority?.activeRevision,
               reserve("undo", mode: activeMode) else { return }
+        beginHandoffProgress(goal: "", mode: activeMode)
         isRunning = true
         statusLine = "Undo requested"
         Task { @MainActor in
@@ -447,7 +535,7 @@ final class LiveSessionController: ObservableObject {
         taskStarted = false
         observationWatch?.cancel()
         observationWatch = nil
-        nativeActionPending = false
+        if isRunning && !external && !lastGoalText.isEmpty { handoffSummary = handoffDetail(reason) }
         frameProbe = nil
         mediaGeneration += 1
         connectionAttempt?.cancel()
@@ -482,6 +570,7 @@ final class LiveSessionController: ObservableObject {
     func shutdownOnQuit() {
         emergencyStop(reason: "Shutting down")
         Task {
+            await claudeExternalAgent.stopSession(liveSession: self)
             await processManager.stop()
         }
     }
@@ -947,6 +1036,7 @@ final class LiveSessionController: ObservableObject {
                     return
                 }
                 isRunning = true
+                beginHandoffProgress(goal: "", mode: activeMode)
                 statusLine = "Checking voice target…"
                 try await observeTarget(on: conn, refresh: activeMode == .background, voiceQuery: requestID)
             } catch {
@@ -992,6 +1082,10 @@ final class LiveSessionController: ObservableObject {
                     emergencyStop(reason: "Interrupted")
                     return
                 }
+            }
+            if !external && !lastGoalText.isEmpty {
+                handoffSummary = handoffDetail(summary.isEmpty ? status : summary)
+                handoffTarget = observedBundle ?? handoffTarget
             }
             release(stopped: status == "stopped")
             // A completed Guide preview is the marker's display interval.
@@ -1142,9 +1236,12 @@ final class LiveSessionController: ObservableObject {
             emergencyStop(reason: "Drive consent withdrawn")
             return
         }
+        let runID = handoffRunID
+        let localGoal = !external && !lastGoalText.isEmpty
         nativeActionPending = true
         defer { nativeActionPending = false }
         let result = await executor.execute(action, sessionID: sid, mode: activeMode, grant: grant)
+        if localGoal && handoffRunID == runID { recordExecutedAction(action, result: result) }
         guard connection === conn, authority?.isActive == true, !Task.isCancelled else { return }
         do {
             try await observeTarget(on: conn, refresh: !(action.kind == "open" && result.verified),
@@ -1156,7 +1253,48 @@ final class LiveSessionController: ObservableObject {
         }
     }
 
-    private static func locateRepoRoot() -> URL? {
+    func recordExecutedAction(_ action: DesktopAction, result: DesktopResult) {
+        recordActionProgress(
+            id: action.id,
+            kind: action.kind,
+            verified: result.verified,
+            certainty: result.dispatchCertainty,
+            evidence: result.evidence,
+            message: result.message
+        )
+    }
+
+    func recordActionProgress(
+        id: String,
+        kind: String,
+        verified: Bool,
+        certainty: DispatchCertainty,
+        evidence: String,
+        message: String
+    ) {
+        let target = observedBundle ?? ""
+        handoffTarget = observedBundle ?? handoffTarget
+        let summary = handoffDetail(evidence.isEmpty ? message : evidence)
+        if verified {
+            verifiedActions.append(ClaudeHandoffActionRecord(
+                actionID: id,
+                action: kind,
+                target: target,
+                status: "verified",
+                evidence: summary
+            ))
+        } else if certainty != .notSent {
+            unresolvedActions.append(ClaudeHandoffActionRecord(
+                actionID: id,
+                action: kind,
+                target: target,
+                status: "unresolved",
+                evidence: summary
+            ))
+        }
+    }
+
+    static func locateRepoRoot() -> URL? {
         let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
         if FileManager.default.fileExists(atPath: cwd.appendingPathComponent("brain/src/canopy_brain").path) {
             return cwd

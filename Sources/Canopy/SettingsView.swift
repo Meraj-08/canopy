@@ -6,6 +6,7 @@ private final class SettingsKeyEditorModel: ObservableObject {
     @Published var selectedKey = "GEMINI_API_KEY"
     @Published var newKeyValue = ""
     @Published var statusMessage = ""
+    @Published var showClaudeExternalAgent = false
     private let keychain = KeychainStore()
 
     func saveKey() {
@@ -90,6 +91,13 @@ public struct CanopySettingsView: View {
                 Section("External agent uses Canopy") {
                     Text("Expose Canopy only through its local stdio MCP server (`canopy-brain mcp`). Native permissions, single-use permits, and Esc×2 Stop still govern every desktop action.")
                         .font(.caption).foregroundStyle(.secondary)
+                    Text("Run `canopy-brain mcp --status` to check native pairing. Check the external agent’s MCP tools separately. Managed settings can block client-provided MCP servers.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Text("Uses your own unmodified local `claude` CLI and `claude-agent-acp` with zero credential capture and no hidden planner routing. Distributing or hosting Claude Code consumer subscription integration requires an applicable Anthropic commercial agreement.")
+                        .font(.caption2).foregroundStyle(.secondary)
+                    Button("Open Claude Code External Agent…") {
+                        keyEditor.showClaudeExternalAgent = true
+                    }
                     Toggle("Start local Canopy Brain automatically", isOn: $autoStartBrain)
                 }
             }
@@ -130,5 +138,12 @@ public struct CanopySettingsView: View {
         }
         .formStyle(.grouped)
         .frame(width: 500, height: 520)
+        .sheet(isPresented: $keyEditor.showClaudeExternalAgent) {
+            ClaudeExternalAgentView(
+                liveSession: liveSession,
+                controller: liveSession.claudeExternalAgent,
+                draftGoal: ""
+            )
+        }
     }
 }

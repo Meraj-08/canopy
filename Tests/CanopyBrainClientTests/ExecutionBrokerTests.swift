@@ -66,7 +66,11 @@ struct ExecutionBrokerTests {
             port.handle(try JSONEncoder().encode(["token": token, "operation": operation, "taskID": id,
                                                    "requestID": "one", "text": text]))
         }
+        #expect(try call(a, "availability") == ["status": "available"])
+        #expect(try call("unpaired", "availability") == ["error": "Unpaired"])
+        #expect(grants.isEmpty && cancelled.isEmpty)
         let first = try call(a)
+        #expect(try call(b, "availability") == ["status": "busy"])
         let id = try #require(first["task_id"])
         #expect(try call(a) == first)
         #expect(try call(a, text: "changed")["error"] == "Request conflict")
@@ -91,6 +95,26 @@ struct ExecutionBrokerTests {
         let secondID = try #require(call(b)["task_id"])
         #expect(secondID != id)
         #expect(try call(a)["status"] == "stopped")
+
+        // Scoped session tokens can be added and revoked independently of static pairs.
+        let scoped = LocalGoalPort.generateScopedToken()
+        #expect(!port.registerScopedToken("too-short"))
+        #expect(try call(scoped, "availability") == ["error": "Unpaired"])
+        #expect(port.registerScopedToken(scoped))
+        #expect(!port.registerScopedToken(b))
+        #expect(try call(scoped, "availability") == ["status": "busy"])
+        #expect(try call(scoped, "cancel", secondID)["error"] == "Unknown task")
+        port.revokeScopedToken(scoped)
+        #expect(cancelled == [grant.id])
+        let second = try #require(grants.last)
+        #expect(second.id.uuidString == secondID)
+        owner.finish(second)
+        #expect(port.registerScopedToken(scoped))
+        #expect(try call(scoped, "availability") == ["status": "available"])
+        let scopedID = try #require(call(scoped)["task_id"])
+        port.revokeScopedToken(scoped)
+        #expect(cancelled.last?.uuidString == scopedID)
+        #expect(try call(scoped, "availability") == ["error": "Unpaired"])
     }
 
     @Test func concurrentCallersNeverQueue() async throws {

@@ -12,11 +12,13 @@ public final class LocalGoalPort {
     }
     private let owner: ExecutionBroker
     private let pairs: Set<String>
+    private var scopedPairs: Set<String> = []
+    private var isListening = false
     private let available: () -> Bool
     private let submit: (ExecutionBroker.Grant, String) -> Void
     private let cancel: (UUID) -> Void
 
-    public init(owner: ExecutionBroker, pairs: Set<String>,
+    public init(owner: ExecutionBroker, pairs: Set<String> = [],
                 available: @escaping () -> Bool = { true },
                 submit: @escaping (ExecutionBroker.Grant, String) -> Void,
                 cancel: @escaping (UUID) -> Void) {
@@ -27,13 +29,43 @@ public final class LocalGoalPort {
         self.cancel = cancel
     }
 
+    public var hasActivePairs: Bool { !pairs.isEmpty || !scopedPairs.isEmpty }
+
+    public static func generateScopedToken() -> String {
+        UUID().uuidString.replacingOccurrences(of: "-", with: "")
+            + UUID().uuidString.replacingOccurrences(of: "-", with: "")
+    }
+
+    private static func tokenHash(_ token: String) -> String {
+        SHA256.hash(data: Data(token.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    @discardableResult
+    public func registerScopedToken(_ token: String) -> Bool {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed == token, trimmed.utf8.count >= 32,
+              trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else {
+            return false
+        }
+        let caller = Self.tokenHash(trimmed)
+        return !pairs.contains(caller) && scopedPairs.insert(caller).inserted
+    }
+
+    public func revokeScopedToken(_ token: String) {
+        let caller = Self.tokenHash(token)
+        guard scopedPairs.remove(caller) != nil else { return }
+        if let id = owner.activeTaskID(caller: caller) { cancel(id) }
+    }
+
     func handle(_ data: Data) -> [String: String] {
         guard let request = try? JSONDecoder().decode(Request.self, from: data),
               request.token.utf8.count >= 32 else { return ["error": "Unpaired"] }
-        let caller = SHA256.hash(data: Data(request.token.utf8)).map { String(format: "%02x", $0) }.joined()
-        guard pairs.contains(caller) else { return ["error": "Unpaired"] }
+        let caller = Self.tokenHash(request.token)
+        guard pairs.contains(caller) || scopedPairs.contains(caller) else { return ["error": "Unpaired"] }
         let receipt: ExecutionBroker.Receipt
         switch request.operation {
+        case "availability":
+            return ["status": owner.goalAdmissionStatus(available: available())]
         case "submit":
             guard let id = request.requestID, (1...128).contains(id.utf8.count),
                   let text = request.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -62,7 +94,8 @@ public final class LocalGoalPort {
     }
 
     public func listen() throws {
-        guard owner === ExecutionBroker.shared, !pairs.isEmpty else { throw ExecutionBroker.Failure.unavailable }
+        guard !isListening else { return }
+        guard owner === ExecutionBroker.shared, hasActivePairs else { throw ExecutionBroker.Failure.unavailable }
         let path = ExecutionBroker.directory.appending(path: "goals.sock").path
         var address = sockaddr_un()
         address.sun_family = sa_family_t(AF_UNIX)
@@ -83,6 +116,7 @@ public final class LocalGoalPort {
             close(listener)
             throw ExecutionBroker.Failure.unavailable
         }
+        isListening = true
         // Process lifetime, like the native owner. Never block UI on a client read.
         DispatchQueue.global(qos: .utility).async { [self] in
             defer { close(listener) }

@@ -52,3 +52,28 @@ class TestMCPOwnership(unittest.IsolatedAsyncioTestCase):
         with patch("asyncio.open_unix_connection", side_effect=ConnectionRefusedError):
             with self.assertRaisesRegex(ValueError, "Native owner unavailable"):
                 await server._dispatch_tool("canopy_run_task", {"text": "goal", "request_id": "1"})
+
+    async def test_availability_distinguishes_native_pairing_from_agent_registration(self):
+        unpaired = CanopyMCPServer(token="")
+        with patch.object(unpaired, "_exchange", new_callable=AsyncMock) as exchange:
+            self.assertEqual(await unpaired.availability(),
+                             {"native": "unpaired", "external_agent_mcp": "unknown"})
+            exchange.assert_not_called()
+        server = CanopyMCPServer(token="x" * 32)
+        for reply, expected in (
+            (b'{"status":"available","private":"hidden"}\n', "available"),
+            (b'{"status":"busy"}\n', "busy"),
+            (b'{"error":"Unpaired"}\n', "unpaired"),
+            (b'{"status":"wrong"}\n', "unavailable"),
+        ):
+            with self.subTest(expected=expected):
+                reader = asyncio.StreamReader()
+                reader.feed_data(reply)
+                writer = Mock(drain=AsyncMock(), wait_closed=AsyncMock())
+                with patch("asyncio.open_unix_connection", return_value=(reader, writer)):
+                    self.assertEqual(await server.availability(),
+                                     {"native": expected, "external_agent_mcp": "unknown"})
+                self.assertEqual(json.loads(writer.write.call_args.args[0])["operation"], "availability")
+        with patch("asyncio.open_unix_connection", side_effect=TimeoutError):
+            self.assertEqual(await server.availability(),
+                             {"native": "unavailable", "external_agent_mcp": "unknown"})

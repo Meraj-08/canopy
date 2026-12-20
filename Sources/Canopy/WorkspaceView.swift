@@ -8,6 +8,7 @@ import SwiftUI
 final class GoalDraft: ObservableObject {
     @Published var history = false
     @Published var prompts = false
+    @Published var claudeExternalAgent = false
     @Published var voice = MascotExpression.VoiceActivity.idle
     @Published var text = ""
     @Published var notice = ""
@@ -47,6 +48,14 @@ struct WorkspaceView: View {
                 Button("Saved prompts…") { draft.prompts = true }
                     .disabled(liveSession.isRunning)
                     .sheet(isPresented: $draft.prompts) { RoutineLibraryView(draft: draft) }
+                Button("Claude Code…") { draft.claudeExternalAgent = true }
+                    .sheet(isPresented: $draft.claudeExternalAgent) {
+                        ClaudeExternalAgentView(
+                            liveSession: liveSession,
+                            controller: liveSession.claudeExternalAgent,
+                            draftGoal: draft.text
+                        )
+                    }
                 Button("History…") { draft.history = true }
                     .sheet(isPresented: $draft.history) { RunDetails() }
             }

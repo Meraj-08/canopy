@@ -84,6 +84,16 @@ public final class ExecutionBroker {
 
     public var unresolved: [Receipt] { receipts.values.filter { $0.state == .unresolved } }
 
+    func activeTaskID(caller: String) -> UUID? {
+        guard let active else { return nil }
+        return status(caller: caller, id: active.id)?.id
+    }
+
+    func goalAdmissionStatus(available: Bool) -> String {
+        guard healthy else { return "unavailable" }
+        return active == nil && available ? "available" : "busy"
+    }
+
     public func admit(caller: String, request: String, body: String, available: Bool = true) throws -> Admission {
         let client = fingerprint(Data(caller.utf8)), requestID = fingerprint(Data(request.utf8))
         let digest = fingerprint(Data(body.utf8))

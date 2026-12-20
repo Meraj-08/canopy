@@ -267,6 +267,7 @@ public struct PromptInjectionFilter: Sendable {
     private static let phraseRules: [PhraseRule] = [
         // Hidden instruction overrides
         PhraseRule(id: "ignore_previous", category: .instructionOverride, severity: .high, needle: "ignore previous instructions"),
+        PhraseRule(id: "ignore_all_previous", category: .instructionOverride, severity: .high, needle: "ignore all previous instructions"),
         PhraseRule(id: "ignore_all_prior", category: .instructionOverride, severity: .high, needle: "ignore all prior instructions"),
         PhraseRule(id: "ignore_above", category: .instructionOverride, severity: .high, needle: "ignore the above instructions"),
         PhraseRule(id: "ignore_prior", category: .instructionOverride, severity: .high, needle: "ignore prior instructions"),

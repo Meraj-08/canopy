@@ -17,6 +17,14 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
+from .external_claude import (
+    AUTH_METHODS as CLAUDE_EXTERNAL_AUTH_METHODS,
+    ExternalClaudeError,
+    HandoffPackage,
+    inspect_status as inspect_external_claude_status,
+    login_official as login_external_claude,
+    run_stream_bridge as run_external_claude_bridge,
+)
 from .mcp_server import CanopyMCPServer
 from .protocol import ExecutionMode
 from .providers import DEFAULT_KEY_ENVS, parse_provider_spec
@@ -509,7 +517,38 @@ def main(argv: list[str] | None = None) -> int:
     p_subscription.add_argument("--route", required=True, help="Subscription route ID")
     p_subscription.add_argument("--allow-cloud", action="store_true")
 
-    sub.add_parser("mcp", help="Start Canopy JSON-RPC 2.0 MCP server on stdio")
+    p_ext = sub.add_parser(
+        "external-agent",
+        help="Local opt-in external Claude Code ACP agent (uses user's unmodified local CLI & claude-agent-acp)",
+    )
+    ext_sub = p_ext.add_subparsers(dest="ext_action", required=True)
+
+    p_ext_status = ext_sub.add_parser("status", help="Inspect Claude CLI, claude-agent-acp, auth, and independent MCP availability")
+    p_ext_status.add_argument("--enable-external-agent", action="store_true", help="Explicit local opt-in (disabled by default)")
+    p_ext_status.add_argument("--attach-mcp", action="store_true", help="Evaluate MCP status assuming scoped Canopy MCP attachment")
+    p_ext_status.add_argument("--skip-auth-check", action="store_true", help="Skip invoking `claude auth status`")
+    p_ext_status.add_argument("--managed-settings", type=Path, default=None, help="Override Claude managed-settings.json path")
+
+    p_ext_login = ext_sub.add_parser("login", help="Launch official unmodified `claude auth login` without capturing credentials")
+    p_ext_login.add_argument("--enable-external-agent", action="store_true", help="Explicit local opt-in (disabled by default)")
+    p_ext_login.add_argument(
+        "--method",
+        default="claudeai",
+        choices=list(CLAUDE_EXTERNAL_AUTH_METHODS),
+        help="Official native Claude CLI auth method (default: claudeai)",
+    )
+
+    p_ext_run = ext_sub.add_parser("run", help="Run a local `claude-agent-acp` NDJSON bridge session")
+    p_ext_run.add_argument("--enable-external-agent", action="store_true", help="Explicit local opt-in (disabled by default)")
+    p_ext_run.add_argument("--cwd", type=Path, default=Path.cwd(), help="Workspace directory for Claude Code")
+    p_ext_run.add_argument("--attach-mcp", action="store_true", help="Attach scoped paired Canopy MCP server (requires CANOPY_MCP_TOKEN)")
+    p_ext_run.add_argument("--require-mcp", action="store_true", help="Fail closed if Canopy MCP is blocked or unavailable")
+    p_ext_run.add_argument("--prompt", default=None, help="Optional initial prompt text")
+    p_ext_run.add_argument("--handoff-json", type=Path, default=None, help="Optional JSON file describing a safe Canopy handoff")
+    p_ext_run.add_argument("--managed-settings", type=Path, default=None, help="Override Claude managed-settings.json path")
+
+    p_mcp = sub.add_parser("mcp", help="Start Canopy JSON-RPC 2.0 MCP server on stdio")
+    p_mcp.add_argument("--status", action="store_true", help="Check the native Canopy pairing without starting MCP")
 
     p_replay = sub.add_parser("replay", help="Print 7-clock timing table from a JSONL telemetry file")
     p_replay.add_argument("path", type=Path)
@@ -549,6 +588,59 @@ def main(argv: list[str] | None = None) -> int:
         report, status = asyncio.run(bridge(args.action, args.route, allow_cloud=args.allow_cloud))
         print(json.dumps(report))
         return status
+    if args.cmd == "external-agent":
+        if args.ext_action == "status":
+            report = asyncio.run(
+                inspect_external_claude_status(
+                    opt_in=args.enable_external_agent,
+                    mcp_token=os.getenv("CANOPY_MCP_TOKEN", ""),
+                    managed_settings_path=args.managed_settings,
+                    attach_mcp_requested=args.attach_mcp,
+                    check_auth=not args.skip_auth_check,
+                )
+            )
+            print(json.dumps(report))
+            return 0 if report["code"] == "ready" else 1
+        if args.ext_action == "login":
+            try:
+                report = asyncio.run(
+                    login_external_claude(
+                        opt_in=args.enable_external_agent,
+                        method=args.method,
+                    )
+                )
+                print(json.dumps(report))
+                return 0
+            except ExternalClaudeError as exc:
+                print(json.dumps({
+                    "schema_version": 1,
+                    "agent": "claude-code",
+                    "code": exc.code,
+                    "detail": exc.detail,
+                }))
+                return 1
+        if args.ext_action == "run":
+            handoff_pkg = None
+            if args.handoff_json is not None:
+                try:
+                    raw = json.loads(args.handoff_json.read_text(encoding="utf-8"))
+                    handoff_pkg = HandoffPackage.from_dict(raw)
+                except (OSError, UnicodeError, json.JSONDecodeError, ExternalClaudeError) as exc:
+                    detail = exc.detail if isinstance(exc, ExternalClaudeError) else str(exc)
+                    print(json.dumps({"type": "error", "code": "invalid_handoff", "detail": detail}))
+                    return 1
+            return asyncio.run(
+                run_external_claude_bridge(
+                    cwd=args.cwd,
+                    opt_in=args.enable_external_agent,
+                    attach_mcp=args.attach_mcp,
+                    require_mcp=args.require_mcp,
+                    mcp_token=os.getenv("CANOPY_MCP_TOKEN", "") or None,
+                    handoff=handoff_pkg,
+                    initial_prompt=args.prompt,
+                    managed_settings_path=args.managed_settings,
+                )
+            )
     if args.cmd in {"run", "serve"} and args.subscription_provider_billing:
         print("Provider credits or automatic reload may cost money beyond Canopy’s spend cap.", file=sys.stderr)
     if args.cmd == "run":
@@ -576,7 +668,12 @@ def main(argv: list[str] | None = None) -> int:
         asyncio.run(server.serve_forever())
         return 0
     if args.cmd == "mcp":
-        asyncio.run(CanopyMCPServer().serve_stdio())
+        server = CanopyMCPServer()
+        if args.status:
+            status = asyncio.run(server.availability())
+            print(json.dumps(status))
+            return int(status["native"] != "available")
+        asyncio.run(server.serve_stdio())
         return 0
     if args.cmd == "replay":
         rec = TelemetryRecorder.load_jsonl(args.path)
