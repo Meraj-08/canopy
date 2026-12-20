@@ -114,7 +114,7 @@ enum CanopyDiagnosticIssue: String, Equatable, Hashable, Sendable {
         case .ambiguousTarget:
             "Bring one intended, non-secure window to the front, distinguish duplicate windows, and retry Preview. Canopy will not substitute another app or fall back to full-screen capture."
         case .shortcutUnavailable:
-            "The selected global assistant shortcut could not be registered (often used by macOS Input Sources or another app). Choose another shortcut in Settings or check System Settings > Keyboard > Keyboard Shortcuts > Input Sources. You can still open Canopy from the menu bar or Dock."
+            "The selected global assistant shortcut could not be registered (often used by macOS Input Sources or another app). Choose another shortcut from the Canopy menu bar item → Shortcut, or check System Settings > Keyboard > Keyboard Shortcuts > Input Sources. You can still open Canopy from the menu bar or Dock."
         case .unknownFailure:
             "Stop and inspect the current target and route before retrying. Copy the allowlisted support report if the problem persists; no raw failure text is included."
         }

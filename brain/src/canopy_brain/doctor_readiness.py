@@ -486,7 +486,7 @@ def build_actionable_fixes(
                 "shortcut",
                 "app_shortcut_unavailable",
                 f"Global assistant shortcut ({shortcut.get('preferred', 'controlSpace')}) is unavailable in Canopy.app.",
-                f"Pick another shortcut in Canopy Settings, or check {SETTINGS_PATHS['shortcut']} for conflicts. You can still open Canopy from the menu bar or Dock.",
+                f"Pick another shortcut from the Canopy menu bar item → Shortcut, or check {SETTINGS_PATHS['shortcut']} for conflicts. You can still open Canopy from the menu bar or Dock.",
             )
         elif shortcut_status == "fallback":
             add_fix(
@@ -494,7 +494,7 @@ def build_actionable_fixes(
                 "shortcut",
                 "app_shortcut_fallback",
                 f"Preferred shortcut ({shortcut.get('preferred')}) conflicted; Canopy.app is using fallback ({shortcut.get('active')}).",
-                f"Keep the fallback or change the shortcut in Canopy Settings / {SETTINGS_PATHS['shortcut']}.",
+                f"Keep the fallback or change it from the Canopy menu bar item → Shortcut (or check {SETTINGS_PATHS['shortcut']}).",
             )
 
         if "connection" in issues:

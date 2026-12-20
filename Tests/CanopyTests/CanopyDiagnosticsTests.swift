@@ -383,9 +383,18 @@ struct CanopyDiagnosticsTests {
         let tempDir = FileManager.default.temporaryDirectory
             .appending(path: "CanopyReadinessTest-\(UUID().uuidString)", directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: tempDir) }
+        // Simulate an existing permissive directory (0755) to verify write tightens it to 0700.
+        try FileManager.default.createDirectory(
+            at: tempDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o755]
+        )
         let fileURL = tempDir.appending(path: "readiness.json")
 
         try CanopyReadinessStore.write(readiness, to: fileURL)
+        let dirAttrs = try FileManager.default.attributesOfItem(atPath: tempDir.path)
+        let dirMode = (dirAttrs[.posixPermissions] as? NSNumber)?.intValue
+        #expect(dirMode == 0o700)
         let attrs = try FileManager.default.attributesOfItem(atPath: fileURL.path)
         let mode = (attrs[.posixPermissions] as? NSNumber)?.intValue
         #expect(mode == 0o600)
@@ -414,7 +423,7 @@ struct CanopyDiagnosticsTests {
             bundleIdentifier: "evil.example.com",
             appVersion: secret
         )
-        #expect(untrustedMeta.bundleIdentifier == "dev.canopy.Canopy")
+        #expect(untrustedMeta.bundleIdentifier == "unknown")
         #expect(untrustedMeta.appVersion == "unknown")
     }
 }

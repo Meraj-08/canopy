@@ -112,7 +112,7 @@ struct CanopyAppReadiness: Codable, Equatable, Sendable {
         snapshot: CanopyDiagnosticSnapshot,
         now: Date = Date(),
         pid: Int32 = ProcessInfo.processInfo.processIdentifier,
-        bundleIdentifier: String = Bundle.main.bundleIdentifier ?? "dev.canopy.Canopy",
+        bundleIdentifier: String = Bundle.main.bundleIdentifier ?? "unknown",
         appVersion: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"
     ) {
         let formatter = ISO8601DateFormatter()
@@ -123,7 +123,7 @@ struct CanopyAppReadiness: Codable, Equatable, Sendable {
         source = "app"
         updatedAt = formatter.string(from: now)
         self.pid = pid
-        self.bundleIdentifier = Self.safeIdentifier(bundleIdentifier, fallback: "dev.canopy.Canopy")
+        self.bundleIdentifier = Self.safeIdentifier(bundleIdentifier)
         self.appVersion = Self.safeVersion(appVersion)
         integration = snapshot.integrationMode.rawValue
         mode = snapshot.activeMode.rawValue
@@ -153,9 +153,9 @@ struct CanopyAppReadiness: Codable, Equatable, Sendable {
 
     private static let allowedBundleIdentifiers: Set<String> = ["dev.canopy.Canopy"]
 
-    private static func safeIdentifier(_ raw: String, fallback: String) -> String {
+    private static func safeIdentifier(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return allowedBundleIdentifiers.contains(trimmed) ? trimmed : fallback
+        return allowedBundleIdentifiers.contains(trimmed) ? trimmed : "unknown"
     }
 
     private static func safeVersion(_ raw: String) -> String {
@@ -183,15 +183,63 @@ enum CanopyReadinessStore {
     }
 
     static func write(_ readiness: CanopyAppReadiness, to url: URL = defaultURL) throws {
+        let fm = FileManager.default
         let dir = url.deletingLastPathComponent()
-        try FileManager.default.createDirectory(
+        try fm.createDirectory(
             at: dir,
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700]
         )
+        // Enforce 0700 even when the directory already existed with permissive mode.
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+
         let data = try encode(readiness)
-        try data.write(to: url, options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        let tempURL = dir.appending(path: ".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+        let fd = tempURL.path.withCString { cPath in
+            open(cPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
+        }
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        var renamed = false
+        defer {
+            if !renamed {
+                try? fm.removeItem(at: tempURL)
+            }
+        }
+        do {
+            try data.withUnsafeBytes { rawBuffer in
+                guard let base = rawBuffer.baseAddress else { return }
+                var offset = 0
+                while offset < rawBuffer.count {
+                    let written = Darwin.write(fd, base.advanced(by: offset), rawBuffer.count - offset)
+                    if written < 0 {
+                        if errno == EINTR { continue }
+                        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                    }
+                    offset += written
+                }
+            }
+            if fchmod(fd, mode_t(0o600)) != 0 {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            if close(fd) != 0 {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+        } catch {
+            _ = close(fd)
+            throw error
+        }
+
+        let moved = tempURL.path.withCString { src in
+            url.path.withCString { dst in
+                rename(src, dst)
+            }
+        }
+        guard moved == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        renamed = true
     }
 
     static func read(from url: URL = defaultURL) -> CanopyAppReadiness? {
