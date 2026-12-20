@@ -407,7 +407,7 @@ public final class DesktopActionExecutor {
                 if role == kAXCheckBoxRole || (role == kAXRadioButtonRole && element.string(kAXSubroleAttribute) != "AXTabButton") {
                     states[ref] = element.binaryState
                 }
-                elements.append(snapshot)
+                elements.append(presentationStates[ref]?.shortcutObservation(snapshot) ?? snapshot)
             }
         }
         if !hasSecureControl, WindowCaptureScope.containsSecureControl(in: elements) {
