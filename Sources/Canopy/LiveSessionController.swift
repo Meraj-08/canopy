@@ -1285,7 +1285,8 @@ final class LiveSessionController: ObservableObject {
         case .drawElement(let revision, let ref, let kind):
             guard taskStarted, activeMode == .guide, let shape = AnnotationKind(rawValue: kind),
                   let frame = executor?.guidanceFrame(ref: ref),
-                  let rect = overlayController.elementRect(frame, revision: revision) else { return }
+                  let rect = overlayController.elementRect(frame, revision: revision),
+                  guidanceObservationIsCurrent() else { return }
             annotationStore.add(ScreenAnnotation(id: "element-\(ref)", kind: shape, rect: rect, elementRef: ref))
             companion.transition(to: .guiding, text: "Guiding")
             overlayController.update(annotations: annotationStore.items, companion: companion)
@@ -1293,7 +1294,8 @@ final class LiveSessionController: ObservableObject {
         case .drawAnnotation(let revision, let id, let kind, let x, let y, let w, let h, let label):
             guard taskStarted, activeMode == .guide else { return }
             let unit = CGRect(x: x, y: y, width: w, height: h)
-            guard let rect = overlayController.annotationRect(unit, revision: revision) else { return }
+            guard let rect = overlayController.annotationRect(unit, revision: revision),
+                  guidanceObservationIsCurrent() else { return }
             let mappedKind = AnnotationKind(rawValue: kind.lowercased()) ?? .circle
             let ann = ScreenAnnotation(id: id, kind: mappedKind, rect: rect, label: label)
             _ = annotationStore.add(ann)
@@ -1362,6 +1364,9 @@ final class LiveSessionController: ObservableObject {
             guard isRunning else {
                 if status == "stopped" { authority?.finishInterruption() }
                 return
+            }
+            if activeMode == .guide, !annotationStore.items.isEmpty {
+                _ = guidanceObservationIsCurrent()
             }
             taskStarted = false
             frameProbe = nil
@@ -1465,6 +1470,15 @@ final class LiveSessionController: ObservableObject {
         }
     }
 
+    private func guidanceObservationIsCurrent() -> Bool {
+        guard let probe = frameProbe else { return true }
+        guard windowStream?.allowsPlan(probe) == true else {
+            overlayController.clearGuidance()
+            return false
+        }
+        return true
+    }
+
     private func validateVisualPlan() -> Bool {
         guard let probe = frameProbe else { return true }
         guard windowStream?.allowsPlan(probe) == true else {
@@ -1484,15 +1498,16 @@ final class LiveSessionController: ObservableObject {
                 guard !Task.isCancelled, let self, self.connection === conn, self.taskStarted else { return }
                 guard !self.nativeActionPending, let executor = self.executor else { continue }
                 var invalid = executor.pollInvalidation(mode: self.activeMode)
-                if !invalid, .now >= nextSample, self.frameProbe != nil, let stream = self.windowStream {
+                if !invalid, .now >= nextSample, let probe = self.frameProbe, let stream = self.windowStream {
                     nextSample = .now + .milliseconds(500)
+                    invalid = !stream.owns(probe)
                     var candidate = stream.latest()
-                    if !stream.isStreaming {
+                    if !invalid, !stream.isStreaming {
                         let revision = self.observationGeneration
                         candidate = try? await stream.frame(since: Date().timeIntervalSince1970)
                         guard !Task.isCancelled, self.connection === conn, self.taskStarted,
                               !self.nativeActionPending, self.observationGeneration == revision else { continue }
-                        invalid = candidate == nil
+                        invalid = candidate == nil || !stream.owns(probe)
                     }
                     if invalid || self.frameProbe?.inspect(candidate) == true {
                         executor.holdForVisualInspection()

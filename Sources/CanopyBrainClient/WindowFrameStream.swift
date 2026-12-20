@@ -277,8 +277,14 @@ package final class WindowFrameStream {
         output?.cache.latest(now: Date().timeIntervalSince1970, since: since)
     }
 
+    /// A recovered source cannot validate the previous observation, even
+    /// before the first JPEG from the new generation has been published.
+    package func owns(_ probe: WindowPlanProbe) -> Bool {
+        !closed && generation == probe.generation && output?.cache.stopped != true
+    }
+
     package func allowsPlan(_ probe: WindowPlanProbe) -> Bool {
-        guard consentIsCurrent, generation == probe.generation else { return false }
+        guard consentIsCurrent, owns(probe) else { return false }
         return output?.cache.conflicts(with: probe) != true
     }
 

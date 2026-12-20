@@ -211,6 +211,22 @@ struct WindowFrameStreamTests {
         #expect(afterAction.inspect(submitted) == false)
     }
 
+    @MainActor @Test func recoveryRetiresGuideEvenBeforeFirstReplacementJPEG() throws {
+        let target = try #require(DesktopTarget(pid: 42, bundle: scope.bundle, window: AXUIElementCreateApplication(42)))
+        let stream = WindowFrameStream(target: target, authorized: { false }, lostConsent: {})
+        var probe = WindowPlanProbe(frame(1, luma: 12, generation: 0))
+        #expect(stream.owns(probe))
+        stream.pause()
+        #expect(stream.latest() == nil)
+        #expect(!stream.owns(probe))
+        #expect(probe.inspect(frame(2, luma: 12, generation: 1)) == true)
+        #expect(probe.inspect(frame(3, luma: 160, generation: 1)) == true)
+        let replacement = WindowPlanProbe(frame(4, luma: 160, generation: 1))
+        #expect(stream.owns(replacement))
+        stream.close()
+        #expect(!stream.owns(replacement))
+    }
+
     @MainActor @Test func deniedOrEndedConsentNeverInvokesCapture() async throws {
         let target = try #require(DesktopTarget(pid: 42, bundle: scope.bundle, window: AXUIElementCreateApplication(42)))
         var checks = 0

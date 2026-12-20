@@ -154,7 +154,9 @@ package struct WindowPlanProbe {
     }
 
     package mutating func inspect(_ frame: CapturedObservationFrame?) -> Bool {
-        guard let frame, frame.timestamp > timestamp, frame.captureGeneration == generation,
+        guard let frame else { return false }
+        if frame.captureGeneration > generation { return true }
+        guard frame.captureGeneration == generation, frame.timestamp > timestamp,
               frame.scope == scope else { return false }
         return probe.inspect(sample: frame.sample)
     }
