@@ -31,6 +31,31 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         assistant.start()
         if let setup { present(setup) }
         shortcut.start()
+        refreshReadiness()
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        refreshReadiness()
+    }
+
+    /// Writes the current redacted, allowlist-only app readiness snapshot without
+    /// reading credentials, probing any network endpoint, or prompting for permissions.
+    @discardableResult
+    func refreshReadiness(
+        defaults: UserDefaults = .standard,
+        permissions: PermissionSnapshot = PermissionManager.currentSnapshot(),
+        to url: URL = CanopyReadinessStore.defaultURL,
+        now: Date = Date()
+    ) -> CanopyAppReadiness {
+        let snapshot = CanopyDiagnosticsModel.snapshot(
+            liveSession: liveSession,
+            defaults: defaults,
+            permissions: permissions,
+            shortcut: shortcut.readiness
+        )
+        let readiness = CanopyAppReadiness(snapshot: snapshot, now: now)
+        try? CanopyReadinessStore.write(readiness, to: url)
+        return readiness
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -74,6 +99,7 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         if let workspaceWindow { return workspaceWindow }
         let window = makeWindow("Canopy", content: WorkspaceView(
             liveSession: liveSession,
+            shortcut: shortcut,
             openAssistant: { [weak self] in self?.openCommandPanel() },
             openSettings: { [weak self] in self?.openSettings() }
         ))
@@ -137,7 +163,7 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     func settingsWindowForPresentation() -> NSWindow {
         if let settingsWindow { return settingsWindow }
-        let window = makeWindow("Canopy Settings", content: CanopySettingsView(liveSession: liveSession))
+        let window = makeWindow("Canopy Settings", content: CanopySettingsView(liveSession: liveSession, shortcut: shortcut))
         window.styleMask.remove(.resizable)
         settingsWindow = window
         return window

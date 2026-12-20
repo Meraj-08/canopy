@@ -30,6 +30,7 @@ private final class SettingsKeyEditorModel: ObservableObject {
 /// Native macOS Settings view for models, Keychain API keys, cursor speed, Drive-mode consent, and spend cap.
 public struct CanopySettingsView: View {
     @ObservedObject var liveSession: LiveSessionController
+    var shortcut: AssistantShortcutController? = nil
     @AppStorage("canopy.subscriptionAllowCloud") private var subscriptionCloud = false
     @AppStorage("canopy.integrationMode") private var integrationModeRaw = BrainIntegrationMode.canopyUsesPlanner.rawValue
     @AppStorage("canopy.providerChain") private var providerChain = "fake:demo"
@@ -153,7 +154,7 @@ public struct CanopySettingsView: View {
             )
         }
         .sheet(isPresented: $keyEditor.showDiagnostics) {
-            CanopyDiagnosticsView(liveSession: liveSession)
+            CanopyDiagnosticsView(liveSession: liveSession, shortcut: shortcut)
         }
     }
 }

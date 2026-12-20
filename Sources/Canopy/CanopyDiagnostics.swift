@@ -65,6 +65,7 @@ enum CanopyDiagnosticIssue: String, Equatable, Hashable, Sendable {
     case speechRoute = "speech_route"
     case connection
     case ambiguousTarget = "ambiguous_target"
+    case shortcutUnavailable = "shortcut_unavailable"
     case unknownFailure = "unknown_failure"
 
     var title: String {
@@ -81,6 +82,7 @@ enum CanopyDiagnosticIssue: String, Equatable, Hashable, Sendable {
         case .speechRoute: "Transcription route needs review"
         case .connection: "Canopy Brain connection failed"
         case .ambiguousTarget: "The app or window target is unresolved"
+        case .shortcutUnavailable: "Global assistant shortcut is unavailable"
         case .unknownFailure: "The available failure detail is not classified"
         }
     }
@@ -111,6 +113,8 @@ enum CanopyDiagnosticIssue: String, Equatable, Hashable, Sendable {
             "Check Start local Canopy Brain automatically, stop the session, and retry. If it still fails, inspect the local brain installation and selected route. This panel ran no connection test."
         case .ambiguousTarget:
             "Bring one intended, non-secure window to the front, distinguish duplicate windows, and retry Preview. Canopy will not substitute another app or fall back to full-screen capture."
+        case .shortcutUnavailable:
+            "The selected global assistant shortcut could not be registered (often used by macOS Input Sources or another app). Choose another shortcut from the Canopy menu bar item → Shortcut, or check System Settings > Keyboard > Keyboard Shortcuts > Input Sources. You can still open Canopy from the menu bar or Dock."
         case .unknownFailure:
             "Stop and inspect the current target and route before retrying. Copy the allowlisted support report if the problem persists; no raw failure text is included."
         }
@@ -130,7 +134,8 @@ enum CanopyDiagnosticIssue: String, Equatable, Hashable, Sendable {
         case .speechRoute: 9
         case .connection: 10
         case .ambiguousTarget: 11
-        case .unknownFailure: 12
+        case .shortcutUnavailable: 12
+        case .unknownFailure: 13
         }
     }
 }
@@ -162,6 +167,7 @@ struct CanopyDiagnosticSnapshot: Equatable, Sendable {
     }
     let localOnly: Bool
     let driveConsent: Bool
+    let shortcut: CanopyShortcutReadiness?
     let unresolvedEffectCount: Int
     let issues: [CanopyDiagnosticIssue]
 
@@ -261,6 +267,7 @@ struct CanopyDiagnosticInput {
     var target: CanopyDiagnosticTarget = .unknown
     var localOnly = false
     var driveConsent = false
+    var shortcut: CanopyShortcutReadiness?
     var unresolvedEffectCount = 0
     var statusText = ""
     var plannerStatusText = ""
@@ -271,7 +278,8 @@ enum CanopyDiagnosticsModel {
     static func snapshot(
         liveSession: LiveSessionController,
         defaults: UserDefaults = .standard,
-        permissions: PermissionSnapshot
+        permissions: PermissionSnapshot,
+        shortcut: CanopyShortcutReadiness? = nil
     ) -> CanopyDiagnosticSnapshot {
         let integrationRaw = defaults.string(forKey: "canopy.integrationMode")
         let target = liveSession.diagnosticTarget
@@ -311,6 +319,7 @@ enum CanopyDiagnosticsModel {
             target: target,
             localOnly: defaults.bool(forKey: "canopy.localOnly"),
             driveConsent: defaults.bool(forKey: "canopy.driveConsent"),
+            shortcut: shortcut,
             unresolvedEffectCount: liveSession.unresolvedActions.count,
             statusText: [liveSession.statusLine, liveSession.plannerCatalogStatus]
                 .compactMap { $0 }.joined(separator: "\n"),
@@ -409,6 +418,9 @@ enum CanopyDiagnosticsModel {
         ]) {
             issueSet.insert(.ambiguousTarget)
         }
+        if input.shortcut?.status == "unavailable" {
+            issueSet.insert(.shortcutUnavailable)
+        }
         if containsAny(status, ["error", "failed", "unavailable"]), issueSet.isEmpty {
             issueSet.insert(.unknownFailure)
         }
@@ -428,6 +440,7 @@ enum CanopyDiagnosticsModel {
             target: target,
             localOnly: input.localOnly,
             driveConsent: input.driveConsent,
+            shortcut: input.shortcut,
             unresolvedEffectCount: max(0, input.unresolvedEffectCount),
             issues: issues
         )

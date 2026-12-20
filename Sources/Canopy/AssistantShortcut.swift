@@ -166,3 +166,25 @@ final class AssistantShortcutController: NSObject, ObservableObject {
         hotKey = nil
     }
 }
+
+extension AssistantShortcutController {
+    var readiness: CanopyShortcutReadiness {
+        let state: String
+        if preferred == .disabled {
+            state = "disabled"
+        } else if active == preferred {
+            state = "active"
+        } else if active != nil {
+            state = "fallback"
+        } else if handler == nil {
+            state = "unknown"
+        } else {
+            state = "unavailable"
+        }
+        return CanopyShortcutReadiness(
+            preferred: preferred.rawValue,
+            active: active?.rawValue,
+            status: state
+        )
+    }
+}
