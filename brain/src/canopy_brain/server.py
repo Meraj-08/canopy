@@ -37,11 +37,13 @@ from .protocol import (
     decode_media_frame,
     verify_owner_proof,
 )
-from .providers import BudgetGuard, ModelRouter, ProviderSpec, compute_route_digest, parse_provider_spec
+from .providers import (BudgetGuard, ModelRouter, ProviderSpec, compute_route_digest,
+                        parse_provider_spec, validate_subscription_chain)
 from .recovery import run_live_plan, challenge_visible, describe
 from .routines import RoutineEngine
 from .review import PendingReview, review_edit
 from .safety import PermitIssuer, PrivacyShield, SafetyDecision, SafetyGate
+from .subscription import SUBSCRIPTION_ROUTES, SubscriptionError
 from .telemetry import (
     DEFAULT_CLOCK_ORIGIN,
     AttemptTrace,
@@ -99,6 +101,8 @@ class BrainSession:
         local_only: bool = False,
         egress: EgressPolicy | None = None,
         integration_mode: str = "canopy_uses_planner",
+        subscription_allow_cloud: bool = False,
+        subscription_allow_fallback: bool = False,
     ) -> None:
         self.session_id = f"sess_{uuid.uuid4().hex[:12]}"
         self.mode = mode
@@ -142,7 +146,16 @@ class BrainSession:
             else "canopy_uses_planner"
         )
         self.budget = BudgetGuard(max_usd=max_cost_usd, strict_cap=True)
-        self.router = ModelRouter(specs, budget=self.budget, egress=self.egress, local_only=self.local_only)
+        self.subscription_enabled = validate_subscription_chain(specs)
+        self.subscription_allow_cloud = subscription_allow_cloud
+        self.subscription_allow_fallback = subscription_allow_fallback
+        self.router = ModelRouter(
+            specs, budget=self.budget, egress=self.egress, local_only=self.local_only,
+            subscription_allow_cloud=subscription_allow_cloud,
+            subscription_allow_fallback=subscription_allow_fallback,
+            subscription_snapshot=self._subscription_snapshot,
+            subscription_audit=self._subscription_audit,
+        )
         self.decider = DecisionEngine(backend=decider_backend)
         self.stream_guard = CommandStreamGuard()
         self.review_enabled = confirmations
@@ -164,6 +177,16 @@ class BrainSession:
         self.review_timeout = 30.0
         self._cmd_counter = 0
 
+    def _subscription_snapshot(self) -> tuple:
+        return (self.observation_id, self.capture_generation, self.capture_held,
+                self.scope_id, self.scope_revoked, self.stopped, self.active_app, self.mode)
+
+    def _subscription_audit(self, provider: str, prompt: str, has_frame: bool) -> None:
+        self.privacy.record_egress(
+            provider=provider, redactions={}, frame_included=has_frame,
+            target_app=self.active_app, char_count=len(prompt),
+        )
+
     def next_cmd_id(self) -> str:
         self._cmd_counter += 1
         return f"{self._cmd_counter:04d}"
@@ -176,6 +199,8 @@ class BrainSession:
             stt_backend=stt_backend,
             integration_mode=self.integration_mode,
             strict_cap=self.budget.strict_cap,
+            subscription_allow_cloud=self.subscription_allow_cloud,
+            subscription_allow_fallback=self.subscription_allow_fallback,
         )
 
     def stop_all(self) -> None:
@@ -723,7 +748,13 @@ class BrainSession:
         return results
 
     async def run_task(self, text: str, *, routine_param: str = "") -> dict[str, Any]:
-        """Run an end-to-end user request through instant -> routine -> multi-model planner."""
+        """Run an end-to-end user request through instant, routine, and planner paths."""
+        if self.subscription_enabled:
+            with self.router.task_scope():
+                return await self._run_task(text, routine_param=routine_param)
+        return await self._run_task(text, routine_param=routine_param)
+
+    async def _run_task(self, text: str, *, routine_param: str) -> dict[str, Any]:
         admission_ns = now_monotonic_ns()
         entry_revision = self.observation_id
         self.stream_guard.begin_turn()
@@ -815,7 +846,7 @@ class BrainSession:
                 prompt=full_prompt,
                 frame_jpeg=frame,
             )
-        except Exception:
+        except Exception as exc:
             fail_trace = AttemptTrace(
                 goal_id=task_id,
                 revision=entry_revision,
@@ -843,6 +874,11 @@ class BrainSession:
                 ok=False,
                 failed_reason="planner_error",
             )
+            if isinstance(exc, SubscriptionError):
+                task.status = "blocked"
+                task.summary = f"Subscription planner unavailable ({exc.code})."
+                return {"task": task.to_dict(), "results": [], "route": "planner",
+                        "provider_error": exc.code, "budget": self.budget.report()}
             raise
         proposal_done_ns = now_monotonic_ns()
         last_timing = getattr(self.router, "last_timing", None)
@@ -859,13 +895,11 @@ class BrainSession:
                 "duration_ms": inference_ms,
                 "detail": "separate_clock_origin",
             }
-        self.privacy.record_egress(
-            provider=provider_used,
-            redactions=redactions,
-            frame_included=frame is not None,
-            target_app=self.target_app,
-            char_count=len(full_prompt),
-        )
+        if provider_used.partition(":")[0] not in SUBSCRIPTION_ROUTES:
+            self.privacy.record_egress(
+                provider=provider_used, redactions=redactions, frame_included=frame is not None,
+                target_app=self.target_app, char_count=len(full_prompt),
+            )
 
         plan_ctx = {
             "goal_id": task_id,
@@ -950,11 +984,19 @@ class CanopyBrainServer:
         max_cost_usd: float = 2.00,
         local_only: bool = False,
         integration_mode: str = "canopy_uses_planner",
+        subscription_allow_cloud: bool = False,
+        subscription_allow_fallback: bool = False,
     ) -> None:
         self.host = host
         self.port = port
         self.providers = providers or [parse_provider_spec("fake:demo")]
+        if validate_subscription_chain(self.providers) and (
+            not owner_token or len(owner_token.strip()) < 32
+        ):
+            raise ValueError("Subscription server routes require a per-launch CANOPY_OWNER_TOKEN.")
         self.owner_token = owner_token
+        self.subscription_allow_cloud = subscription_allow_cloud
+        self.subscription_allow_fallback = subscription_allow_fallback
         self.action_timeout = action_timeout
         self.max_cost_usd = max_cost_usd
         self.local_only = local_only
@@ -997,6 +1039,8 @@ class CanopyBrainServer:
             max_cost_usd=max_cost,
             local_only=local_only,
             integration_mode=integration_mode,
+            subscription_allow_cloud=self.subscription_allow_cloud,
+            subscription_allow_fallback=self.subscription_allow_fallback,
         )
         session.mic_authorized = data.get("mic_authorized") is True
         session.screen_authorized = data.get("screen_authorized") is True

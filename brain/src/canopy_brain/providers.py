@@ -14,12 +14,17 @@ import json
 import os
 import re
 import time
+from collections.abc import Callable
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator
 
 import httpx
 
 from .egress.policy import EgressPolicy, EgressViolation, LOCAL_VENDORS
+from .provider_routes import Billing, Capability, RouteRequest, select_route
+from . import subscription
 
 
 @dataclass(slots=True, frozen=True)
@@ -61,6 +66,7 @@ MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
     "lmstudio": (0.0, 0.0),
     "vllm": (0.0, 0.0),
     "fake": (0.0, 0.0),
+    **dict.fromkeys(subscription.SUBSCRIPTION_ROUTES, (0.0, 0.0)),
 }
 
 
@@ -165,6 +171,8 @@ def compute_route_digest(
     stt_backend: str = "local",
     integration_mode: str = "canopy_uses_planner",
     strict_cap: bool = True,
+    subscription_allow_cloud: bool = False,
+    subscription_allow_fallback: bool = False,
 ) -> str:
     """Deterministic SHA-256 digest of the effective routing and budget configuration."""
     payload = {
@@ -183,6 +191,9 @@ def compute_route_digest(
             for s in specs
         ],
     }
+    if any(spec.vendor in subscription.SUBSCRIPTION_ROUTES for spec in specs):
+        payload["subscription_allow_cloud"] = subscription_allow_cloud
+        payload["subscription_allow_fallback"] = subscription_allow_fallback
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
@@ -642,12 +653,63 @@ class GeminiAdapter(BaseAdapter):
             yield buf.strip()
 
 
+class SubscriptionPlannerAdapter(BaseAdapter):
+    """Bridge one complete planner response into Canopy's command stream."""
+
+    async def plan(
+        self,
+        *,
+        prompt: str,
+        system: str,
+        frame: bytes | None,
+        before_prompt: Callable[[], None],
+        allow_cloud: bool,
+    ) -> str:
+        required = {Capability.TEXT}
+        if frame is not None:
+            required.add(Capability.IMAGE_INPUT)
+        route = self.spec.vendor
+        request = RouteRequest(
+            route, self.spec.model, Billing.INCLUDED,
+            required=frozenset(required), allow_cloud=allow_cloud,
+        )
+        async with asyncio.timeout(30):
+            async with subscription.open_adapter(route) as adapter:
+                evidence = await adapter.discover()
+                readiness = select_route(request, evidence)
+                if readiness.code == "quota_unavailable":
+                    code = "quota_exhausted" if evidence.quota_available is False else "quota_unknown"
+                    raise subscription.SubscriptionError(code, readiness.detail)
+                if not readiness.ready and readiness.acp_config is None:
+                    raise subscription.SubscriptionError(readiness.code, readiness.detail)
+                if frame is not None and not frame.startswith(b"\x89PNG\r\n\x1a\n"):
+                    raise subscription.SubscriptionError("unsupported", "This subscription adapter requires a PNG image.")
+                before_prompt()
+                return await adapter.complete(
+                    model=self.spec.model, system=system, user=prompt,
+                    images=[frame] if frame is not None else [],
+                )
+
+
+def validate_subscription_chain(specs: list[ProviderSpec]) -> bool:
+    has_subscription = any(s.vendor in subscription.SUBSCRIPTION_ROUTES for s in specs)
+    if has_subscription and any(
+        s.vendor not in subscription.SUBSCRIPTION_ROUTES | {"fake"}
+        or s.base_url is not None or s.key_env is not None
+        for s in specs
+    ):
+        raise ValueError("Subscription chains support subscription routes and offline fake fixtures only.")
+    return has_subscription
+
+
 def build_adapter(
     spec: ProviderSpec,
     *,
     egress: EgressPolicy | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> BaseAdapter:
+    if spec.vendor in subscription.SUBSCRIPTION_ROUTES:
+        return SubscriptionPlannerAdapter(spec, egress=egress)
     if spec.vendor == "fake":
         return FakeAdapter(spec, egress=egress, transport=transport)
     if spec.vendor == "anthropic":
@@ -676,10 +738,20 @@ class ModelRouter:
         transport: httpx.AsyncBaseTransport | None = None,
         failure_threshold: int = 2,
         cooldown_s: float = 30.0,
+        subscription_allow_cloud: bool = False,
+        subscription_allow_fallback: bool = False,
+        subscription_snapshot: Callable[[], object] | None = None,
+        subscription_audit: Callable[[str, str, bool], None] | None = None,
     ) -> None:
         if not specs:
             raise ValueError("ModelRouter requires at least one ProviderSpec")
         self.specs = specs
+        self.has_subscription = validate_subscription_chain(specs)
+        self.subscription_allow_cloud = subscription_allow_cloud
+        self.subscription_allow_fallback = subscription_allow_fallback
+        self.subscription_snapshot = subscription_snapshot
+        self.subscription_audit = subscription_audit
+        self._task_route: ContextVar[int | None] = ContextVar("task_route", default=None)
         self.budget = budget or BudgetGuard()
         self.egress = egress if egress is not None else EgressPolicy(local_only_mode=local_only)
         if local_only:
@@ -689,6 +761,14 @@ class ModelRouter:
         self.cooldown_s = cooldown_s
         self._circuits: dict[str, _CircuitState] = {s.full_name: _CircuitState() for s in specs}
         self.last_timing: dict[str, Any] | None = None
+
+    @contextmanager
+    def task_scope(self):
+        token = self._task_route.set(0)
+        try:
+            yield
+        finally:
+            self._task_route.reset(token)
 
     def _is_open(self, name: str, now: float) -> bool:
         st = self._circuits[name]
@@ -721,18 +801,30 @@ class ModelRouter:
 
         est_in = max(1, (len(prompt) + len(system)) // 4) + (256 if frame_jpeg else 0)
 
-        for adapter in self.adapters:
+        start = self._task_route.get() or 0
+        end = len(self.adapters)
+        if self.has_subscription and not self.subscription_allow_fallback:
+            end = 1
+        snapshot = self.subscription_snapshot() if self.has_subscription and self.subscription_snapshot else None
+
+        for index in range(start, end):
+            adapter = self.adapters[index]
             name = adapter.spec.full_name
-            if self._is_open(name, now):
+            if not self.has_subscription and self._is_open(name, now):
                 continue
 
             # 1. Enforce EgressPolicy before reservation or any bytes leaving.
             try:
                 self._validate_adapter(adapter)
             except EgressViolation as exc:
+                if self.has_subscription:
+                    raise
                 egress_err = exc
                 last_err = exc
                 continue
+
+            if isinstance(adapter, SubscriptionPlannerAdapter) and not self.subscription_allow_cloud:
+                raise EgressViolation("Explicit provider cloud consent is required for subscription inference.")
 
             # 2. Reserve upper-bound spend before any bytes leave.
             est_max_out = 0 if adapter.spec.vendor == "fake" else 512
@@ -748,12 +840,32 @@ class ModelRouter:
             first_output_ns: int | None = None
             t0 = time.perf_counter()
             lines: list[str] = []
+            submitted = False
+
+            def before_prompt() -> None:
+                nonlocal submitted
+                self._validate_adapter(adapter)
+                if self.subscription_snapshot and self.subscription_snapshot() != snapshot:
+                    raise EgressViolation("The authorized observation changed during provider discovery.")
+                if self.subscription_audit:
+                    self.subscription_audit(name, prompt, frame_jpeg is not None)
+                submitted = True
+
             try:
-                async for line in adapter.stream_lines(prompt=prompt, system=system, frame_jpeg=frame_jpeg):
-                    _check_no_nested_tool_line(line)
-                    if first_output_ns is None:
-                        first_output_ns = time.monotonic_ns()
-                    lines.append(line)
+                if isinstance(adapter, SubscriptionPlannerAdapter):
+                    output = await adapter.plan(
+                        prompt=prompt, system=system, frame=frame_jpeg,
+                        before_prompt=before_prompt, allow_cloud=self.subscription_allow_cloud,
+                    )
+                    lines = [line.strip() for line in output.splitlines() if line.strip()]
+                    for line in lines:
+                        _check_no_nested_tool_line(line)
+                else:
+                    async for line in adapter.stream_lines(prompt=prompt, system=system, frame_jpeg=frame_jpeg):
+                        _check_no_nested_tool_line(line)
+                        if first_output_ns is None:
+                            first_output_ns = time.monotonic_ns()
+                        lines.append(line)
                 if not lines:
                     raise RuntimeError("Provider returned no command")
                 completed_ns = time.monotonic_ns()
@@ -772,19 +884,40 @@ class ModelRouter:
                 self.budget.settle(res, est_in, est_out)
                 return name, lines, latency_ms
             except asyncio.CancelledError:
-                self.budget.mark_pending(res, reason="cancelled")
+                if isinstance(adapter, SubscriptionPlannerAdapter) and not submitted:
+                    self.budget.release(res, reason="cancelled_before_prompt")
+                else:
+                    self.budget.mark_pending(res, reason="cancelled")
                 raise
+            except subscription.SubscriptionError as exc:
+                if submitted:
+                    self.budget.settle(res, est_in, 0)
+                else:
+                    self.budget.release(res, reason=exc.code)
+                if exc.code != "quota_exhausted" or index + 1 >= end:
+                    raise
+                if self._task_route.get() is not None:
+                    self._task_route.set(index + 1)
+                continue
             except EgressViolation as exc:
                 self.budget.release(res, reason="egress_blocked")
                 egress_err = exc
                 last_err = exc
-                if self.egress.local_only_mode:
+                if self.has_subscription or self.egress.local_only_mode:
                     raise
                 continue
             except UnexpectedToolCallError:
                 self.budget.mark_pending(res, reason="unexpected_tool_call")
                 raise
             except Exception as exc:  # noqa: BLE001
+                if isinstance(adapter, SubscriptionPlannerAdapter):
+                    if submitted:
+                        self.budget.mark_pending(res, reason="inference_failed")
+                    else:
+                        self.budget.release(res, reason="discovery_failed")
+                    raise subscription.SubscriptionError(
+                        "inference_failed", "Subscription planner did not complete the request."
+                    ) from None
                 self.budget.mark_pending(res, reason=type(exc).__name__)
                 last_err = exc
                 self.last_timing = {

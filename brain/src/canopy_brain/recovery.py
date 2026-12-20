@@ -13,6 +13,7 @@ from .goal_check import (activation_targets, activation_verdict, allows_textedit
                          requests_document, verify_goal)
 from .guardrails import PromptInjectionGuard
 from .protocol import AXElement
+from .subscription import SUBSCRIPTION_ROUTES, SubscriptionError
 from .telemetry import DEFAULT_CLOCK_ORIGIN, AttemptTrace, now_monotonic_ns
 
 if TYPE_CHECKING:
@@ -255,9 +256,10 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                     external_intervals=external_intervals,
                 )
                 inference += latency
-                session.privacy.record_egress(provider=used, redactions=redactions,
-                                              frame_included=frame is not None,
-                                              target_app=app, char_count=len(prompt))
+                if used.partition(":")[0] not in SUBSCRIPTION_ROUTES:
+                    session.privacy.record_egress(provider=used, redactions=redactions,
+                                                  frame_included=frame is not None,
+                                                  target_app=app, char_count=len(prompt))
                 if used.startswith("fake:"):
                     return finish("blocked", "Configure a planner for non-local commands")
                 if session.stopped:
@@ -446,6 +448,8 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
         if pending_dispatch:
             results.append(dict(ok=False, status="timeout", dispatch_certainty=DispatchCertainty.POSSIBLY_SENT))
         return finish("timeout", "Task time limit reached")
+    except SubscriptionError as exc:
+        return finish("blocked", f"Subscription planner unavailable ({exc.code}).")
     except RuntimeError:
         return finish("failed", "Planner unavailable or budget exhausted")
     return finish("blocked", "Planning turn limit reached")

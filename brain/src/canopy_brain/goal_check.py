@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from .commands import Command, CommandKind as K
 from .instant import APP_ALIASES
+from .subscription import SUBSCRIPTION_ROUTES
 
 if TYPE_CHECKING:
     from .server import BrainSession
@@ -77,8 +78,9 @@ async def verify_goal(session: BrainSession, goal: str, receipts: list[dict],
         return False, 0
     provider, verdict, latency = await session.router.stream_plan(
         system=REVIEW, prompt=prompt, frame_jpeg=frame, role="verification")
-    session.privacy.record_egress(provider=provider, redactions=redactions, frame_included=frame is not None,
-                                  target_app=session.active_app, char_count=len(prompt))
+    if provider.partition(":")[0] not in SUBSCRIPTION_ROUTES:
+        session.privacy.record_egress(provider=provider, redactions=redactions, frame_included=frame is not None,
+                                      target_app=session.active_app, char_count=len(prompt))
     return (not provider.startswith("fake:") and len(verdict) == 1 and
             verdict[0].strip().lower() == "complete"), latency
 
