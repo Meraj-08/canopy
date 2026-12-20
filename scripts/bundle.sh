@@ -9,6 +9,12 @@ BUNDLE_DIR=""
 MODE="build" # build | verify-only | dry-run
 JSON_OUTPUT=0
 REQUIRE_PYTHON=0
+STAGE_BRAIN="${CANOPY_STAGE_BRAIN:-0}"
+CHECK_NOTARY=0
+VERIFY_MANIFEST=0
+ALLOW_DEV_PATHS=0
+PYTHON_RUNTIME_DIR="${CANOPY_PYTHON_RUNTIME_DIR:-}"
+SITE_PACKAGES_DIR="${CANOPY_SITE_PACKAGES_DIR:-}"
 SIGN_IDENTITY="${CANOPY_SIGN_IDENTITY:--}"
 BUNDLE_ID_PREFIX="${CANOPY_BUNDLE_ID_PREFIX:-dev.canopy}"
 
@@ -23,14 +29,27 @@ Options:
                         existing bundles if present) without building or signing.
   --bundle-dir <path>   Directory containing Canopy.app and FieldNotes.app (default: <repo-root>/dist).
   --repo-root <path>    Repository root to validate against (default: script parent directory).
+  --python-runtime <p>  Stage a relocatable Python 3.11+ runtime into Contents/Resources/python
+                        (implies --stage-brain; env: CANOPY_PYTHON_RUNTIME_DIR).
+  --site-packages <p>   Pre-populated offline site-packages directory for the staged runtime
+                        (env: CANOPY_SITE_PACKAGES_DIR).
+  --stage-brain         Stage brain/ into Contents/Resources/brain with manifest and SHA256SUMS
+                        (env: CANOPY_STAGE_BRAIN=1).
+  --verify-manifest     Verify Contents/Resources/runtime-manifest.json, SHA256SUMS, and hygiene.
+  --check-notary        Run offline signing/hardened-runtime/timestamp/stapler/Gatekeeper gates.
+  --allow-dev-paths     Allow machine-specific absolute paths during staging/hygiene checks
+                        (local diagnostics only; never use for clean-Mac bundles).
   --require-python      Fail verification if neither .venv/bin/python3 nor bundled Python exists.
   --json                Emit verification report as JSON.
   -h, --help            Show this help message.
 
 Environment variables:
-  CANOPY_SIGN_IDENTITY      Signing identity (default: "-" for ad-hoc).
-  CANOPY_BUNDLE_ID_PREFIX   Bundle identifier prefix (default: "dev.canopy").
-  CANOPY_WHISPER_DIR        Optional directory containing whisper-cli, ggml-base.bin, and LICENSE.
+  CANOPY_SIGN_IDENTITY       Signing identity (default: "-" for ad-hoc).
+  CANOPY_BUNDLE_ID_PREFIX    Bundle identifier prefix (default: "dev.canopy").
+  CANOPY_PYTHON_RUNTIME_DIR  Optional relocatable Python 3.11+ runtime directory.
+  CANOPY_SITE_PACKAGES_DIR   Optional offline site-packages directory.
+  CANOPY_STAGE_BRAIN         Set to 1 to stage brain/ into Canopy.app/Contents/Resources/brain.
+  CANOPY_WHISPER_DIR         Optional directory containing whisper-cli, ggml-base.bin, and LICENSE.
 USAGE
 }
 
@@ -54,6 +73,33 @@ while [[ $# -gt 0 ]]; do
             REPO_ROOT="$2"
             shift 2
             ;;
+        --python-runtime)
+            [[ $# -ge 2 ]] || { echo "Missing value for --python-runtime" >&2; exit 2; }
+            PYTHON_RUNTIME_DIR="$2"
+            STAGE_BRAIN=1
+            shift 2
+            ;;
+        --site-packages)
+            [[ $# -ge 2 ]] || { echo "Missing value for --site-packages" >&2; exit 2; }
+            SITE_PACKAGES_DIR="$2"
+            shift 2
+            ;;
+        --stage-brain)
+            STAGE_BRAIN=1
+            shift
+            ;;
+        --verify-manifest)
+            VERIFY_MANIFEST=1
+            shift
+            ;;
+        --check-notary)
+            CHECK_NOTARY=1
+            shift
+            ;;
+        --allow-dev-paths)
+            ALLOW_DEV_PATHS=1
+            shift
+            ;;
         --require-python)
             REQUIRE_PYTHON=1
             shift
@@ -73,6 +119,10 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ -n "$PYTHON_RUNTIME_DIR" ]]; then
+    STAGE_BRAIN=1
+fi
 
 if [[ -z "$BUNDLE_DIR" ]]; then
     BUNDLE_DIR="$REPO_ROOT/dist"
@@ -444,6 +494,110 @@ validate_bundle_info_and_helpers() {
     fi
 
     inspect_bundle_signature "$bundle" "$name"
+
+    if [[ "$CHECK_NOTARY" -eq 1 ]]; then
+        check_notary_gates "$bundle" "$name"
+    fi
+
+    if [[ "$name" == "Canopy" && "$VERIFY_MANIFEST" -eq 1 ]]; then
+        verify_bundle_manifest "$bundle/Contents/Resources"
+    fi
+}
+
+check_notary_gates() {
+    local bundle="$1" label="$2"
+    if ! command -v codesign >/dev/null 2>&1; then
+        record_check "notary_tools_${label}" "warn" \
+            "codesign unavailable; clean-Mac notary gate requires macOS with Xcode CLT."
+        return 0
+    fi
+
+    local info=""
+    info="$(codesign -dv --verbose=4 "$bundle" 2>&1 || true)"
+    if grep -q "flags=.*(runtime)" <<< "$info"; then
+        record_check "notary_hardened_runtime_${label}" "pass" \
+            "Hardened runtime flag is enabled for $label."
+    else
+        record_check "notary_hardened_runtime_${label}" "warn" \
+            "Hardened runtime flag is not enabled for $label (human gate for notarization)." \
+            "Sign with 'Developer ID Application: <Team>' using --options runtime --timestamp."
+    fi
+
+    if grep -qE "^Timestamp=" <<< "$info"; then
+        record_check "notary_timestamp_${label}" "pass" \
+            "Secure signing timestamp present for $label."
+    else
+        record_check "notary_timestamp_${label}" "warn" \
+            "No secure timestamp recorded for $label (required by Apple notarization)." \
+            "Pass --timestamp with a Developer ID Application certificate."
+    fi
+
+    if command -v xcrun >/dev/null 2>&1; then
+        if xcrun stapler validate "$bundle" >/dev/null 2>&1; then
+            record_check "notary_stapler_${label}" "pass" \
+                "Notarization ticket is stapled and valid for $label."
+        else
+            record_check "notary_stapler_${label}" "warn" \
+                "No stapled notarization ticket found for $label (expected for local/offline builds)." \
+                "Human gate: notarize with 'xcrun notarytool submit' and run 'xcrun stapler staple'."
+        fi
+    fi
+
+    if command -v spctl >/dev/null 2>&1; then
+        local spctl_out=""
+        if spctl_out="$(spctl --assess --type execute --verbose "$bundle" 2>&1)"; then
+            record_check "gatekeeper_spctl_${label}" "pass" \
+                "Gatekeeper assessment passed for $label."
+        else
+            record_check "gatekeeper_spctl_${label}" "warn" \
+                "Gatekeeper assessment did not pass for $label (clean-Mac human gate): $spctl_out" \
+                "Requires Developer ID signing and Apple notarization before Gatekeeper distribution."
+        fi
+    fi
+}
+
+verify_bundle_manifest() {
+    local res_dir="$1"
+    local stage_script="$SCRIPT_DIR/bundle-stage-runtime.sh"
+    if [[ ! -x "$stage_script" ]]; then
+        record_check "bundle_manifest_verify" "fail" \
+            "Missing executable $stage_script." \
+            "Restore scripts/bundle-stage-runtime.sh with chmod +x."
+        return 0
+    fi
+    local args=(--dest "$res_dir" --verify-manifest --json)
+    if [[ "$ALLOW_DEV_PATHS" -eq 1 ]]; then
+        args+=(--allow-dev-paths)
+    fi
+    local out=""
+    if out="$("$stage_script" "${args[@]}" 2>&1)"; then
+        record_check "bundle_manifest_verify" "pass" \
+            "Staged runtime manifest, SHA256SUMS, and hygiene checks passed for $res_dir."
+    else
+        local reason
+        reason="$(/usr/bin/python3 -c 'import json,sys
+try:
+    d=json.loads(sys.argv[1])
+    fails=[c["message"] for c in d.get("checks",[]) if c.get("status")=="fail"]
+    print("; ".join(fails) or "verification failed")
+except Exception:
+    print(sys.argv[1][:240])' "$out" 2>/dev/null || echo "verification failed")"
+        record_check "bundle_manifest_verify" "fail" \
+            "Staged runtime manifest/hygiene verification failed: $reason" \
+            "Re-stage Contents/Resources cleanly with scripts/bundle-stage-runtime.sh."
+    fi
+}
+
+sign_nested_runtime_binaries() {
+    local py_dir="$1"
+    [[ -d "$py_dir" ]] || return 0
+    # Sign Mach-O shared libraries and executables inside-out before sealing Canopy.app.
+    local bin_path
+    while IFS= read -r -d '' bin_path; do
+        if file "$bin_path" 2>/dev/null | grep -q "Mach-O"; then
+            sign_path "$bin_path"
+        fi
+    done < <(find "$py_dir" -type f \( -name '*.so' -o -name '*.dylib' -o -path '*/bin/*' \) -print0)
 }
 
 emit_report() {
@@ -600,6 +754,28 @@ PLIST
         plutil -insert NSCameraUsageDescription -string "Play rock paper scissors using hand poses on this Mac." "$plist"
         plutil -insert NSMicrophoneUsageDescription -string "Record a voice command or listen for commands while Live mode is on." "$plist"
         plutil -insert NSSpeechRecognitionUsageDescription -string "Transcribe recorded commands using Apple Speech." "$plist"
+        if [[ "$STAGE_BRAIN" -eq 1 ]]; then
+            local stage_args=(
+                --repo-root "$REPO_ROOT"
+                --dest "$bundle/Contents/Resources"
+                --bundle-id "${BUNDLE_ID_PREFIX}.Canopy"
+                --bundle-version "0.1"
+                --signing-class "$SIGN_CLASS"
+            )
+            if [[ -n "$PYTHON_RUNTIME_DIR" ]]; then
+                stage_args+=(--python-runtime "$PYTHON_RUNTIME_DIR")
+            else
+                stage_args+=(--skip-runtime-copy)
+            fi
+            if [[ -n "$SITE_PACKAGES_DIR" ]]; then
+                stage_args+=(--site-packages "$SITE_PACKAGES_DIR")
+            fi
+            if [[ "$ALLOW_DEV_PATHS" -eq 1 ]]; then
+                stage_args+=(--allow-dev-paths)
+            fi
+            "$SCRIPT_DIR/bundle-stage-runtime.sh" "${stage_args[@]}"
+            sign_nested_runtime_binaries "$bundle/Contents/Resources/python"
+        fi
         if [[ -n "${CANOPY_WHISPER_DIR:-}" ]]; then
             model="$CANOPY_WHISPER_DIR/ggml-base.bin"
             [[ "$(shasum "$model" | cut -d' ' -f1)" == 465707469ff3a37a2b9b8d8f89f2f99de7299dac ]] || exit 1

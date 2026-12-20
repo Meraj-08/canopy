@@ -1,0 +1,140 @@
+# Canopy Clean-Mac Packaging
+
+This document describes how Canopy builds a self-contained macOS bundle without
+requiring a repository checkout or developer Python on the target Mac, while
+preserving the existing developer bundle workflow.
+
+## 1. Bundle Modes
+
+| Mode | Command | Runtime Location | Intended Use |
+| --- | --- | --- | --- |
+| **Dev bundle** (default) | `./scripts/bundle.sh` | Repo `.venv/bin/python3` + checkout `brain/` | Local development in the checkout |
+| **Brain-staged bundle** | `./scripts/bundle.sh --stage-brain` | `Canopy.app/Contents/Resources/brain/` + external Python 3.11+ | Staging verification without a portable Python build |
+| **Self-contained clean-Mac bundle** | `./scripts/bundle.sh --python-runtime <dir> [--site-packages <dir>]` | `Contents/Resources/python/bin/python3` + `Contents/Resources/brain/` | Clean macOS 14+ without checkout or developer Python |
+
+Nothing in `scripts/bundle.sh` or `scripts/bundle-stage-runtime.sh` downloads
+packages from the internet, installs tools globally, or modifies system Python.
+
+## 2. Runtime Staging Contract (`scripts/bundle-stage-runtime.sh`)
+
+When staging into `Canopy.app/Contents/Resources/`:
+
+1. **Brain package**: Copies `brain/pyproject.toml` and `brain/src/canopy_brain`
+   into `Contents/Resources/brain/`, stripping `__pycache__`, `*.pyc`, `*.pyo`,
+   `.pytest_cache`, `tests/`, and `.DS_Store`.
+2. **Portable Python 3.11+ runtime** (optional via `--python-runtime` /
+   `CANOPY_PYTHON_RUNTIME_DIR`): Verifies `bin/python3` is executable and >= 3.11,
+   copies it into `Contents/Resources/python/`, and optionally overlays a
+   pre-populated offline `--site-packages` directory (must provide the runtime
+   dependencies declared in `brain/pyproject.toml`: `httpx>=0.27.0`,
+   `websockets>=12.0`).
+3. **Hygiene audit** (fails closed unless `--allow-dev-paths` is explicitly set
+   for local diagnostics):
+   - Rejects forbidden files (`.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`,
+     `*.pfx`, `*.mobileprovision`, `id_rsa`, `id_ed25519`, `credentials.json`,
+     `secrets.json`).
+   - Scans text configs/sources for common key patterns (`sk-`, `AIza`, `ghp_`,
+     `AKIA`, `BEGIN ... PRIVATE KEY`).
+   - Rejects machine-specific absolute paths (`/Users/...`, `/home/...`,
+     `/private/var/folders/...`) in configs, metadata, and `bin/*` scripts.
+   - Rejects symlinks that escape the staged runtime root.
+4. **Deterministic manifest & checksums**:
+   - `Contents/Resources/runtime-manifest.json` (`schema_version: 1`, sorted
+     JSON keys, no machine-specific paths).
+   - `Contents/Resources/SHA256SUMS` (sorted relative-path SHA-256 digests
+     covering `brain/`, `python/` if staged, and `runtime-manifest.json`).
+
+## 3. Runtime Discovery & Isolation
+
+`BrainProcessManager.resolveRuntimePython(in:)` resolves Python in this order:
+
+1. Explicit `pythonExecutable` override passed by the caller.
+2. Bundled relocatable runtime: `<root>/python/bin/python3`.
+3. Developer checkout venv: `<root>/.venv/bin/python3`.
+4. Otherwise `/usr/bin/env`, which `BrainProcessManager.validateLaunchPlanReadiness`
+   **blocks** so Canopy never silently runs macOS system Python 3.9.
+
+When `BrainProcessManager.start(...)` launches from a sealed bundle
+(`isSealedBundleRuntime(executablePath:)` or `brain/src` inside
+`/Contents/Resources/`), it sets:
+
+- `PYTHONNOUSERSITE=1` (prevents leaking user site-packages from the target Mac)
+- `PYTHONDONTWRITEBYTECODE=1` (prevents writing `.pyc` files inside the signed `.app` bundle)
+
+`LiveSessionController.locateRepoRoot()` checks `Bundle.main.resourceURL` first,
+then falls back to parent directories and `cwd` for dev checkouts.
+
+## 4. Verification, Signing, and Notarization Gates
+
+### Offline verification
+
+```bash
+# Run isolated offline packaging tests in a private temp directory
+./scripts/bundle-test.sh
+
+# Dry-run validate source layout & planned bundle IDs without building/signing
+./scripts/bundle.sh --dry-run --json
+
+# Verify an existing bundle directory, manifest checksums, hygiene, and notary gates
+./scripts/bundle.sh --verify-only --bundle-dir <path> --verify-manifest --check-notary --json
+
+# Verify staged Resources directly
+./scripts/bundle-stage-runtime.sh --dest <path>/Canopy.app/Contents/Resources --verify-manifest --json
+```
+
+### Inside-out signing order
+
+1. Nested Mach-O binaries inside `Contents/Resources/python/` (`.so`, `.dylib`,
+   `bin/*`) and optional `Contents/MacOS/whisper-cli`.
+2. Outer `Canopy.app` and `FieldNotes.app` bundles.
+
+With `CANOPY_SIGN_IDENTITY="Developer ID Application: <Team>"`, `bundle.sh`
+passes `--options runtime --timestamp`. Ad-hoc signing (`-`) is allowed only for
+local development builds and triggers warnings because rebuilds change CDHash
+and break TCC permission persistence across upgrades.
+
+## 5. Manual Upgrade & Rollback Procedure
+
+Automatic updating is **not** shipped yet. Perform upgrades manually:
+
+1. **Quit Canopy** completely and verify no `canopy_brain` process is running.
+2. **Back up the current app**:
+   ```bash
+   ditto /Applications/Canopy.app ~/Backups/Canopy-<old-version>.app
+   ```
+3. **Verify the new bundle before installing**:
+   ```bash
+   ./scripts/bundle.sh --verify-only --bundle-dir <new-dir> --verify-manifest --check-notary
+   ```
+   Confirm `0 fail` and confirm `TeamIdentifier` / `CFBundleIdentifier` match the
+   previous install so macOS TCC permissions persist.
+4. **Replace atomically** (move old aside, move new into `/Applications/`).
+5. **Launch and check** local readiness without granting new permissions until
+   prompted.
+6. **Rollback if needed**: Quit Canopy, move the new app out of `/Applications/`,
+   and restore `~/Backups/Canopy-<old-version>.app` to `/Applications/Canopy.app`.
+   User settings, conversations, and Keychain entries remain in user storage
+   (`~/Library/Application Support/Canopy` and login Keychain) and are not
+   removed when swapping the `.app` bundle.
+
+## 6. Clean-Mac Human Gates (Not Verifiable Offline)
+
+The following gates **cannot** be completed by offline scripts or CI without a
+Developer ID certificate and a clean macOS 14+ machine/VM:
+
+1. **Developer ID Application signing** with hardened runtime and secure
+   timestamp on every nested Mach-O binary in `Contents/Resources/python/`.
+2. **Apple notarization & stapling**:
+   `xcrun notarytool submit` followed by `xcrun stapler staple` and
+   `xcrun stapler validate`.
+3. **Gatekeeper assessment** on a clean macOS 14+ Mac (`spctl --assess --type execute --verbose`)
+   with no Xcode, Homebrew, repo checkout, or developer Python installed.
+4. **Fresh first-launch & offline preview**: launch from `/Applications/Canopy.app`,
+   confirm bundled Python 3.11+ starts `canopy_brain` on loopback with
+   `PYTHONNOUSERSITE=1` and `PYTHONDONTWRITEBYTECODE=1`, and run local demo/dry-run.
+5. **TCC permissions & upgrade persistence**: grant Accessibility, Screen Recording,
+   Microphone, and Camera for the installed bundle identity, then perform a manual
+   upgrade and confirm grants persist.
+6. **Optional local Whisper STT**: if bundling `CANOPY_WHISPER_DIR`, verify
+   `ggml-base.bin` SHA-1 matches the pinned hash and confirm `whisper-cli` is
+   signed and executes on target architecture (`arm64` / `x86_64`).

@@ -200,6 +200,28 @@ public actor BrainProcessManager {
         return trimmed.isEmpty ? nil : trimmed
     }
 
+    /// Resolves the preferred Python runtime inside a Canopy root directory.
+    /// Checks a bundled relocatable runtime (`python/bin/python3`) first, then a
+    /// developer checkout venv (`.venv/bin/python3`). Never falls back to system Python.
+    public static func resolveRuntimePython(in root: URL) -> String? {
+        let fm = FileManager.default
+        let bundled = root.appendingPathComponent("python/bin/python3").path
+        if fm.isExecutableFile(atPath: bundled) {
+            return bundled
+        }
+        let venv = root.appendingPathComponent(".venv/bin/python3").path
+        if fm.isExecutableFile(atPath: venv) {
+            return venv
+        }
+        return nil
+    }
+
+    /// Returns true when the executable resides inside a sealed `.app/Contents/Resources` bundle.
+    public static func isSealedBundleRuntime(executablePath: String) -> Bool {
+        executablePath.contains("/Contents/Resources/python/")
+            || executablePath.contains(".app/Contents/Resources/")
+    }
+
     public static func makeLaunchPlan(
         repoRoot: URL,
         host: String = "127.0.0.1",
@@ -229,8 +251,7 @@ public actor BrainProcessManager {
             }
             executable = trimmed
         } else {
-            let venvPython = repoRoot.appendingPathComponent(".venv/bin/python3").path
-            executable = FileManager.default.isExecutableFile(atPath: venvPython) ? venvPython : "/usr/bin/env"
+            executable = resolveRuntimePython(in: repoRoot) ?? "/usr/bin/env"
         }
         var args: [String] = executable == "/usr/bin/env"
             ? ["python3", "-m", "canopy_brain.cli", "serve", "--host", host, "--port", "\(port)", "--provider", providerChain, "--max-cost", String(format: "%.6f", effectiveCap)]
@@ -491,6 +512,11 @@ public actor BrainProcessManager {
         env["CANOPY_MCP_PAIRS"] = nil
         let brainSrc = URL(fileURLWithPath: plan.workingDirectory).appendingPathComponent("brain/src").path
         env["PYTHONPATH"] = brainSrc
+        if Self.isSealedBundleRuntime(executablePath: plan.executablePath)
+            || brainSrc.contains("/Contents/Resources/") {
+            env["PYTHONNOUSERSITE"] = "1"
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+        }
         env["CANOPY_OWNER_TOKEN"] = token
         Self.configureBundledSpeech(in: &env, bundle: Bundle.main.bundleURL)
         for keyName in Self.knownKeyEnvVars {
