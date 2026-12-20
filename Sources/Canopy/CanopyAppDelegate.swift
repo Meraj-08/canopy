@@ -1,8 +1,10 @@
 import AppKit
+import CanopyBrainClient
 import SwiftUI
 
 @MainActor
-final class CanopyAppDelegate: NSObject, NSApplicationDelegate {
+final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private var setupModel: FirstRunSetupModel?
     // The same session backs the assistant, Workspace, Settings and menu extra.
     private(set) lazy var liveSession = LiveSessionController()
     private let telemetry = TelemetryDashboardModel()
@@ -14,6 +16,7 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate {
     private(set) lazy var assistant = AssistantPanelController(
         liveSession: liveSession,
         openWorkspace: { [weak self] in self?.openWorkspace() },
+        openSetup: { [weak self] in self?.openSetup() },
         openSettings: { [weak self] in self?.openSettings() }
     )
     private(set) lazy var shortcut = AssistantShortcutController { [weak self] in
@@ -21,7 +24,12 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let setup = startupWindow(
+            defaults: .standard,
+            hasPriorData: FileManager.default.fileExists(atPath: URL.applicationSupportDirectory.appending(path: "Canopy").path)
+        )
         assistant.start()
+        if let setup { present(setup) }
         shortcut.start()
     }
 
@@ -33,6 +41,7 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationWillTerminate(_ notification: Notification) {
+        setupModel?.rememberSetup()
         shortcut.stop()
         assistant.stop()
         liveSession.shutdownOnQuit()
@@ -58,13 +67,41 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate {
         present(workspaceWindow)
     }
 
+    func startupWindow(defaults: UserDefaults, hasPriorData: Bool,
+                       makeModel: () -> FirstRunSetupModel = { OnboardingView.makeModel(autoResume: true) }) -> NSWindow? {
+        guard FirstRunSetupModel.shouldPresentSetup(defaults: defaults, hasPriorData: hasPriorData) else { return nil }
+        return setupWindowForPresentation(makeModel: makeModel)
+    }
+
     func openSetup() {
-        if setupWindow == nil {
-            setupWindow = makeWindow("Canopy Setup", content: OnboardingView { [weak self] in
-                self?.setupWindow?.close()
-            })
-        }
-        present(setupWindow)
+        present(setupWindowForPresentation())
+    }
+
+    func setupWindowForPresentation(makeModel: () -> FirstRunSetupModel = { OnboardingView.makeModel() }) -> NSWindow {
+        if let setupWindow { return setupWindow }
+        let model = makeModel()
+        setupModel = model
+        let window = makeWindow("Canopy Setup", content: OnboardingView(model: model, session: liveSession) {
+            [weak self] in self?.setupWindow?.close()
+        })
+        window.delegate = self
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.styleMask.insert(.fullSizeContentView)
+        window.contentMinSize = NSSize(width: 540, height: 460)
+        window.contentMaxSize = NSSize(width: 540, height: 800)
+        window.setContentSize(NSSize(width: 540, height: min(690, window.screen?.visibleFrame.height ?? 690)))
+        window.center()
+        setupWindow = window
+        return window
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === setupWindow else { return }
+        setupModel?.rememberSetup()
+        setupModel = nil
+        setupWindow = nil
+        if window.isVisible { assistant.showCompact() }
     }
 
     func openSettings() {

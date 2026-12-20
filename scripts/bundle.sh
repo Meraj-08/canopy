@@ -592,7 +592,7 @@ for name in Canopy FieldNotes; do
 PLIST
     if [[ "$name" == Canopy ]]; then
         mkdir -p "$bundle/Contents/Resources"
-        cp Resources/hindi.gbnf "$bundle/Contents/Resources/"
+        cp Resources/hindi.gbnf Resources/Freefall-LICENSE.txt "$bundle/Contents/Resources/"
         make_dock_icon Resources/CanopyIcon.png "$bundle/Contents/Resources/Canopy.icns"
         plist="$bundle/Contents/Info.plist"
         plutil -insert CFBundleIconFile -string Canopy.icns "$plist"

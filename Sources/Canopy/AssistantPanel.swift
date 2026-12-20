@@ -9,6 +9,7 @@ final class AssistantPanelController: NSObject, ObservableObject {
 
     private let liveSession: LiveSessionController
     private let openWorkspace: () -> Void
+    private let openSetup: () -> Void
     private let openSettings: () -> Void
     private var panel: AssistantPanel?
     private var host: AssistantHostingView?
@@ -19,9 +20,10 @@ final class AssistantPanelController: NSObject, ObservableObject {
     private var display: NSScreen?
 
     init(liveSession: LiveSessionController, openWorkspace: @escaping () -> Void,
-         openSettings: @escaping () -> Void) {
+         openSetup: @escaping () -> Void, openSettings: @escaping () -> Void) {
         self.liveSession = liveSession
         self.openWorkspace = openWorkspace
+        self.openSetup = openSetup
         self.openSettings = openSettings
     }
 
@@ -43,6 +45,7 @@ final class AssistantPanelController: NSObject, ObservableObject {
         show()
         setExpanded(false)
         followPointer()
+        scheduleLayout()
     }
 
     func toggle() {
@@ -137,7 +140,7 @@ final class AssistantPanelController: NSObject, ObservableObject {
                          liveSession: liveSession, openWorkspace: { [weak self] in
             self?.setExpanded(false)
             self?.openWorkspace()
-        }, openSettings: openSettings, hideAssistant: { [weak self] in self?.hide() })
+        }, openSetup: openSetup, openSettings: openSettings, hideAssistant: { [weak self] in self?.hide() })
     }
 
     @objc private func displaysChanged(_ notification: Notification) {
@@ -194,6 +197,7 @@ private struct AssistantHUDHost: View {
     var setExpanded: @MainActor @Sendable (Bool) -> Void
     var liveSession: LiveSessionController
     var openWorkspace: () -> Void
+    var openSetup: () -> Void
     var openSettings: () -> Void
     var hideAssistant: () -> Void
 
@@ -201,7 +205,8 @@ private struct AssistantHUDHost: View {
         // Swift 6.1 crashes in IRGen when the isolated setter is passed directly.
         CanopyHUD(liveSession: liveSession, expanded: Binding(
             get: { state.expanded }, set: { setExpanded($0) }
-        ), openWorkspace: openWorkspace, openSettings: openSettings, editor: state.editor, hideAssistant: hideAssistant)
+        ), openWorkspace: openWorkspace, openSettings: openSettings, editor: state.editor,
+           hideAssistant: hideAssistant, openSetup: openSetup)
     }
 }
 

@@ -34,6 +34,7 @@ struct CanopyHUD: View {
     @ObservedObject var liveSession: LiveSessionController
     @Binding var expanded: Bool
     let openWorkspace: () -> Void
+    let openSetup: () -> Void
     let openSettings: () -> Void
     let hideAssistant: () -> Void
 
@@ -44,10 +45,12 @@ struct CanopyHUD: View {
     @ObservedObject var editor: HUDEditor
 
     init(liveSession: LiveSessionController, expanded: Binding<Bool>, openWorkspace: @escaping () -> Void,
-         openSettings: @escaping () -> Void, editor: HUDEditor, hideAssistant: @escaping () -> Void) {
+         openSettings: @escaping () -> Void, editor: HUDEditor, hideAssistant: @escaping () -> Void,
+         openSetup: @escaping () -> Void = {}) {
         self.liveSession = liveSession
         _expanded = expanded
         self.openWorkspace = openWorkspace
+        self.openSetup = openSetup
         self.openSettings = openSettings
         self.editor = editor
         self.hideAssistant = hideAssistant
@@ -120,6 +123,7 @@ struct CanopyHUD: View {
     var body: some View {
         VStack(spacing: expanded ? 5 : 2) {
             cloudButton
+                .contextMenu { Button("Open Setup…", action: openSetup) }
                 .zIndex(compactActivity ? 1 : 0)
                 .offset(y: reduceMotion || editor.arrived ? 0 : 3)
                 .opacity(reduceMotion || editor.arrived ? 1 : 0.15)
@@ -197,6 +201,7 @@ struct CanopyHUD: View {
         .accessibilityLabel(expanded ? "Collapse Canopy" : "Open Canopy")
         .accessibilityValue(phase == .microphone ? "Listening, sound detected" : activity?.title ?? "Ready")
         .help(expanded ? "Collapse Canopy" : "Open Canopy")
+        .accessibilityAction(named: "Open Setup", openSetup)
         .accessibilityAction(named: "Hide Assistant", hide)
         .overlay(alignment: .topLeading) {
             if editor.showsHideButton(expanded: expanded) {
@@ -318,6 +323,7 @@ struct CanopyHUD: View {
             HStack(spacing: 8) {
                 if editor.optionsOpen { PlannerModelPicker(session: liveSession) }
                 Spacer(minLength: 0)
+                Button(action: openSetup) { Label("Setup", systemImage: "list.number") }
                 Button(action: openSettings) { Label("Settings", systemImage: "gearshape") }
                     .help("Configure providers, Drive consent, and permissions")
             }

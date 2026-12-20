@@ -245,7 +245,11 @@ final class LiveSessionController: ObservableObject {
         if plannerSwitch.pending != nil {
             return plannerSwitch.active?.providerSpec ?? preferredPlannerModel?.providerSpec ?? "Configured route"
         }
-        return preferredPlannerModel?.providerSpec ?? plannerSwitch.active?.providerSpec ?? "Configured route"
+        if let chosen = preferredPlannerModel ?? plannerSwitch.active { return chosen.providerSpec }
+        // Surface a catalog selection without displaying arbitrary custom endpoint text.
+        let first = defaults.string(forKey: "canopy.providerChain")?.split(separator: ",").first
+        return RouteCatalog.options(for: .planning).first { !$0.providerSpec.isEmpty && $0.providerSpec == first.map(String.init) }?.providerSpec
+            ?? "Configured route"
     }
 
     var plannerModelStatus: String? {
@@ -298,6 +302,27 @@ final class LiveSessionController: ObservableObject {
         }
         plannerCatalogStatus = nil
         await plannerCatalog.login(provider.id, repoRoot: root)
+    }
+
+    // A live model switch can leave a child on a different provider even when
+    // its original launch arguments match. Recreate it only on the next request.
+    private(set) var requiresFreshSetupPlan = false
+
+    var canApplySetup: Bool {
+        !isRunning && !liveEnabled && !isLiveStreaming && !external && !nativeActionPending
+            && grant == nil && connectionAttempt == nil && plannerSwitch.pending == nil
+    }
+
+    func applySetup(_ model: FirstRunSetupModel) -> Bool {
+        guard canApplySetup, model.finishSetup() else { return false }
+        if connection != nil { detachSession() }
+        requiresFreshSetupPlan = true
+        persistPlannerModel(nil)
+        selectPlannerFallback(nil)
+        plannerSwitch = PlannerSwitchState()
+        plannerSelectionError = nil
+        maxUSD = model.maxSpendUSD
+        return true
     }
 
     func selectPlannerFallback(_ model: PlannerModelSelection?) {
@@ -945,15 +970,17 @@ final class LiveSessionController: ObservableObject {
             )
             let brainAlreadyRunning = await processManager.isRunning
             let activePlan = await processManager.activePlan
-            if !brainAlreadyRunning || activePlan != plan {
+            if requiresFreshSetupPlan || !brainAlreadyRunning || activePlan != plan {
                 try Task.checkCancellation()
                 try await processManager.start(plan: plan, secrets: keychain)
+                try Task.checkCancellation()
+                requiresFreshSetupPlan = false
             }
         }
         let ownerToken = await processManager.ownerToken
 
         try Task.checkCancellation()
-        guard let ownerToken, !ownerToken.isEmpty, let plan = await processManager.activePlan,
+        guard !requiresFreshSetupPlan, let ownerToken, !ownerToken.isEmpty, let plan = await processManager.activePlan,
               plan.providerChain == providerChain, plan.localOnly == localOnly else {
             throw BrainProtocolError.invalidEnvelope("Start Canopy's authenticated local brain")
         }
