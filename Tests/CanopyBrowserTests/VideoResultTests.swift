@@ -12,6 +12,7 @@ struct VideoResultTests {
     @Test func stripsUntrustedParameters() {
         let safe = "https://www.youtube.com/watch?v=" + id
         #expect(VideoResult.watchURL(safe + "&autoplay=1#fragment")?.absoluteString == safe)
+        #expect(VideoResult.watchURL("https://www.youtube.com/watch?%76=" + id + "&list=example")?.absoluteString == safe)
         for value in [
             safe + "&v=" + id, safe + "1", safe + "%0A", "javascript:alert(1)",
             "https://www.youtube.com.evil.example/watch?v=" + id,
@@ -19,6 +20,17 @@ struct VideoResultTests {
             "https://www.youtube.com:8080/watch?v=" + id,
             "http://www.youtube.com/watch?v=" + id
         ] { #expect(VideoResult.watchURL(value) == nil) }
+    }
+
+    @Test(arguments: [
+        "https://www.youtube.com:/watch?v=abcdefghijk",
+        "https://www%2eyoutube.com/watch?v=abcdefghijk",
+        "https://www.youtube.com/w%61tch?v=abcdefghijk",
+        "https://www.youtube.com/watch/?v=abcdefghijk",
+        "https://www.youtube.com/watch?v=abcdefghijk&tracking=%"
+    ])
+    func rejectsMalformedWatchDestinations(_ destination: String) {
+        #expect(VideoResult.watchURL(destination) == nil)
     }
 
     /// Render real WebKit documents at production-shaped base URLs using only
@@ -66,6 +78,16 @@ struct VideoResultTests {
         #expect(page.videoStatus?.hasPrefix("Verified") == true)
         #expect(page.videoMatch == nil)
         #expect(page.verifiedVideo == match)
+    }
+
+    @Test func normalizedLinkDoesNotBecomeAReviewedDestination() async throws {
+        let page = try await fixture(results: "<a href='/other/../watch?v=\(id)'>\(title)</a>")
+        defer { page.reset() }
+        let source = page.location
+        await page.checkVideo()
+        #expect(page.videoMatch == nil)
+        #expect(page.location == source)
+        #expect(page.videoStatus == VideoError.unsafe.localizedDescription)
     }
 
     @Test func changedLinkStopsBeforeNavigation() async throws {

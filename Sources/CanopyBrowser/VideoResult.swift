@@ -30,7 +30,9 @@ struct VideoResult: Equatable {
     }
 
     static func watchURL(_ href: String) -> URL? {
-        guard let url = URL(string: href), WebTarget.permitted(url),
+        // Check the literal authority and path before Foundation normalizes them.
+        guard href.hasPrefix("https://www.youtube.com/watch?"),
+              let url = URL(string: href, encodingInvalidCharacters: false), WebTarget.permitted(url),
               url.host == "www.youtube.com", url.port == nil, url.path == "/watch",
               let params = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
               params.filter({ $0.name == "v" }).count == 1,
@@ -70,7 +72,12 @@ struct VideoResult: Equatable {
             for (const e of anchors) {
               if (!visible(e)) continue;
               const text = e.innerText.trim();
-              if (text && text.length <= 512) links.push([text,e.href.length <= 4096 ? e.href : '']);
+              if (!text || text.length > 512) continue;
+              // e.href alone would hide a normalized host, port or dot segment.
+              // Keep rejected links in the match count so duplicates stay ambiguous.
+              const raw = e.getAttribute('href');
+              const original = raw.startsWith('/watch?') ? 'https://www.youtube.com' + raw : raw;
+              links.push([text, original.length <= 4096 && original === e.href ? original : '']);
             }
           }
           return JSON.stringify({url: location.href, title: document.title,
