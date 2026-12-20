@@ -19,8 +19,9 @@
   <symbol id="git" viewBox="0 0 24 24"><path d="M12 .7A11.6 11.6 0 0 0 8.33 23.3c.58.11.79-.25.79-.56v-2.17c-3.24.7-3.92-1.38-3.92-1.38-.53-1.34-1.29-1.7-1.29-1.7-1.06-.72.08-.71.08-.71 1.17.08 1.79 1.2 1.79 1.2 1.04 1.78 2.72 1.27 3.38.97.1-.75.41-1.27.74-1.56-2.58-.29-5.3-1.29-5.3-5.74 0-1.27.46-2.3 1.2-3.12-.12-.3-.51-1.48.12-3.08 0 0 .98-.32 3.2 1.18a11.1 11.1 0 0 1 5.82 0c2.22-1.5 3.19-1.18 3.19-1.18.64 1.6.24 2.78.12 3.08a4.5 4.5 0 0 1 1.2 3.12c0 4.46-2.72 5.44-5.31 5.73.42.36.8 1.07.8 2.16v3.2c0 .31.21.68.8.56A11.6 11.6 0 0 0 12 .7Z"/></symbol>
   <symbol id="up" viewBox="0 0 20 20"><path d="M5 15 15 5M5 5h10v10" stroke="currentColor" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
 </svg>
-<a class="skip" href="#overview">Skip to the tour</a>
 <main>
+<div id="home">
+  <a class="skip" href="#overview">Skip to the tour</a>
   <section class="sky" id="top" aria-label="Canopy for Mac">
     <header class="mast">
       <a class="brand" href="#top"><img src="assets/pip.png" alt="">Canopy</a>
@@ -69,7 +70,7 @@
   <section id="people" aria-labelledby="people-title" aria-roledescription="carousel">
     <div class="wide">
       <p class="overline">Who it’s for</p>
-      <h2 id="people-title">Your work, <em>at your pace.</em></h2>
+      <h2 id="people-title">When your hands <em>are full.</em></h2>
       <div class="album">
         <button class="peek" id="back-story" aria-label="Previous story"><span></span></button>
         <div class="portraits" aria-live="polite" aria-atomic="true">
@@ -77,10 +78,10 @@
             <div>
               <small>In the studio</small>
               <h3>Keep the clay off your keys.</h3>
-              <p>Halfway through a bowl? Ask Pip to scroll down a tutorial while you keep shaping the rim.</p>
+              <p>Follow a tutorial while you shape a bowl. Ask Pip to scroll to the next step without touching your Mac.</p>
               <em>“Canopy, scroll down.”</em>
             </div>
-            <span class="portrait" role="img" aria-label="A potter working beside her laptop"></span>
+            <span class="portrait" role="img" aria-label="Pip floating above a bowl on a pottery wheel"></span>
           </article>
           <article hidden>
             <div>
@@ -89,7 +90,7 @@
               <p>When the buttons all look alike, ask Pip to point out the one you need. In Guide mode, you make the click.</p>
               <em>“Where do I zoom in?”</em>
             </div>
-            <span class="portrait" role="img" aria-label="A reader looking at his monitor"></span>
+            <span class="portrait" role="img" aria-label="Pip above a magnifying glass and a miniature map"></span>
           </article>
           <article hidden>
             <div>
@@ -98,7 +99,7 @@
               <p>Speak in English or Hindi. Review the transcript, then check the proposed text before approving the edit.</p>
               <em>“Add a line to my note.”</em>
             </div>
-            <span class="portrait" role="img" aria-label="A wheelchair user working on a laptop at home"></span>
+            <span class="portrait" role="img" aria-label="Pip above a journal, fountain pen and cup of tea"></span>
           </article>
           <article hidden>
             <div>
@@ -107,7 +108,7 @@
               <p>Ask in writing to put an article beside your notes. Read on one side and write on the other.</p>
               <em>“TextEdit left, Safari right.”</em>
             </div>
-            <span class="portrait" role="img" aria-label="A researcher with a laptop and a stack of books"></span>
+            <span class="portrait" role="img" aria-label="Pip floating above books under a reading lamp"></span>
           </article>
         </div>
         <button class="peek" id="forward-story" aria-label="Next story"><span></span></button>
@@ -325,45 +326,53 @@
 
   <section id="compare" aria-labelledby="compare-title">
     <div class="wide">
-      <p class="overline">Compare</p>
-      <h2 id="compare-title">Canopy, <em>side by side.</em></h2>
+      <div class="comparison-intro">
+        <div>
+          <p class="overline">Compare</p>
+          <h2 id="compare-title">Which Mac assistant <em>fits your work?</em></h2>
+        </div>
+        <p>Compare setup, model choice and control across Canopy, Freefall and OpenAI Skydive.</p>
+      </div>
       <div class="matrix">
         <table aria-label="Canopy, Freefall and OpenAI Skydive on Mac">
           <thead>
             <tr>
-              <th scope="col">On your Mac</th>
-              <th scope="col"><img src="assets/pip.png" alt="">Canopy</th>
-              <th scope="col">Freefall</th>
-              <th scope="col"><small>OpenAI</small> Skydive</th>
+              <td></td>
+              <th scope="col">Canopy<span>Build from source</span></th>
+              <th scope="col">Freefall<span>Mac download</span></th>
+              <th scope="col">Skydive<span>In ChatGPT</span></th>
             </tr>
           </thead>
           <tbody>
-            <tr><th scope="row">Get started</th>
-              <td>Build from source</td><td>Download the Mac app</td><td>Open in ChatGPT</td>
-            </tr>
-            <tr><th scope="row">Mac requirements</th>
+            <tr>
+              <th scope="row"><span class="key"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="14" rx="2"/><path d="M8 21h8m-4-3v3"/></svg>Mac support</span></th>
               <td>macOS 14+</td><td>macOS 14+<br>Apple silicon</td><td>macOS 26+</td>
             </tr>
-            <tr><th scope="row">Input</th>
-              <td>Type or speak in English or Hindi</td><td>Type, hold to talk or go live</td><td>Type or speak</td>
+            <tr>
+              <th scope="row"><span class="key"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10a7 7 0 0 0 14 0m-7 7v5m-4 0h8"/></svg>How you ask</span></th>
+              <td>Type or speak in English or Hindi</td><td>Type, hold to talk or use Live</td><td>Type or speak</td>
             </tr>
-            <tr><th scope="row">Model access</th>
-              <td>Local or hosted planner</td><td>Local or hosted model</td><td>ChatGPT plan</td>
+            <tr>
+              <th scope="row"><span class="key"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3l10 5-10 5L2 8zm-10 9 10 5 10-5M2 16l10 5 10-5"/></svg>Models</span></th>
+              <td>Local or hosted planner</td><td>Local or hosted model</td><td>Included in eligible ChatGPT plans</td>
             </tr>
-            <tr><th scope="row">Before acting</th>
+            <tr>
+              <th scope="row"><span class="key"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12q10-16 20 0-10 16-20 0Z"/><circle cx="12" cy="12" r="3"/></svg>Before it acts</span></th>
               <td>Dry run or Guide</td><td>Dry-run preview</td><td>On-screen guidance</td>
             </tr>
-            <tr><th scope="row">Taking action</th>
+            <tr>
+              <th scope="row"><span class="key"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 3l15 10-7 1 4 6-3 2-4-7-5 5Z"/></svg>Taking action</span></th>
               <td>Background or Drive</td><td>Background or Drive</td><td>Cursor control</td>
             </tr>
-            <tr><th scope="row">Stop a task</th>
-              <td>Choose Stop</td><td>Press Esc twice in 1 second</td><td>Choose Stop</td>
+            <tr>
+              <th scope="row"><span class="key"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><rect x="9" y="9" width="6" height="6" rx="1"/></svg>Stop a task</span></th>
+              <td>Choose Stop</td><td>Press Esc twice in one second</td><td>Choose Stop</td>
             </tr>
           </tbody>
         </table>
       </div>
       <p class="comparison-note">Skydive access depends on your ChatGPT plan and region. Hosted models may have separate fees.</p>
-      <div class="sources">Product guides
+      <div class="sources"><span>Product guides</span>
         <a href="https://github.com/Meraj-08/canopy#how-canopy-helps">Canopy</a>
         <a href="https://github.com/walidboulanouar/freefall">Freefall</a>
         <a href="https://github.com/walidboulanouar/freefall/releases/tag/v0.3.0">Freefall for Mac</a>
@@ -389,7 +398,7 @@
       </details>
       <details>
         <summary>What does Private mode keep private?</summary>
-        <p>Private chats stay in memory and disappear when you leave Private mode. Saved receipts have separate controls. Choose Local-only to block cloud routing and remote speech recognition. <a href="https://github.com/Meraj-08/canopy/blob/main/docs/connected-canopy.md#know-what-is-saved-and-shared">See storage and sharing details</a>.</p>
+        <p>Private chats stay in memory and disappear when you leave Private mode. Saved receipts have separate controls. Choose Local-only to block cloud routing and remote speech recognition. <a href="#privacy-guide">See storage and sharing details</a>.</p>
       </details>
       <details>
         <summary>Which permissions do I need?</summary>
@@ -401,11 +410,11 @@
       </details>
       <details>
         <summary>How do I stop a task?</summary>
-        <p>Choose Stop, or press Escape twice if the input monitor is available. Stop cancels pending work. Check the target before retrying an action that may already have happened.</p>
+        <p>Choose Stop, or press Escape twice if the input monitor is available. Stop cancels pending work. Check the target before retrying an action that may already have happened. <a href="#support-guide">Get help with a task</a>.</p>
       </details>
       <details>
         <summary>What if Control + Space is taken?</summary>
-        <p>Click Pip or open Shortcut in Canopy’s leaf menu to check the active key combination and choose another.</p>
+        <p>Click Pip or open Shortcut in Canopy’s leaf menu to check the active key combination and choose another. <a href="#shortcuts-guide">See keyboard shortcuts</a>.</p>
       </details>
     </div>
   </section>
@@ -417,15 +426,87 @@
       <button class="pill" data-install><svg aria-hidden="true"><use href="#apple"/></svg>Build for Mac</button>
       <a href="https://github.com/Meraj-08/canopy#try-it-offline">Try the offline demo <svg aria-hidden="true"><use href="#up"/></svg></a>
     </div>
-    <footer class="wide">
+  </section>
+</div>
+  <section id="handbook" hidden>
+    <header class="mast">
       <a class="brand" href="#top"><img src="assets/pip.png" alt="">Canopy</a>
-      <a href="#everyday">Examples</a>
-      <a href="#control">Privacy</a>
-      <a href="https://github.com/Meraj-08/canopy/blob/main/docs/setup.md#quick-start">Setup <svg aria-hidden="true"><use href="#up"/></svg></a>
-      <a href="https://github.com/Meraj-08/canopy">GitHub <svg aria-hidden="true"><use href="#up"/></svg></a>
-    </footer>
+      <button class="pill small" data-install>Build for Mac</button>
+    </header>
+    <div class="reading">
+      <a href="#top">← Back to Canopy</a>
+      <article id="privacy-guide" hidden>
+        <h1 tabindex="-1">Privacy <em>controls</em></h1>
+        <p>Choose where Canopy processes your request, what it can see and which conversations it saves.</p>
+        <h2>Check who receives your request</h2>
+        <p>Open <strong>Settings → Diagnostics &amp; data recipients</strong>. A hosted planner can receive your words and sanitized app labels, even in Dry run. Choose <strong>Local-only</strong> to block cloud planning and remote speech recognition. Web searches and external agents use separate connections.</p>
+        <h2>Share only what you need</h2>
+        <p>The microphone and <strong>Share Window</strong> work independently. A shared window image can reach your planner. Cloud transcription can send audio before Canopy hears its name. Keep both off around sensitive material.</p>
+        <h2>Choose what stays on your Mac</h2>
+        <p>Canopy saves conversations and task history locally. Choose <strong>Workspace options → Start private mode</strong> for a chat that disappears with its draft when you leave. Your provider settings still apply. Manage saved receipts separately.</p>
+        <p><a href="https://github.com/Meraj-08/canopy/blob/main/docs/connected-canopy.md#know-what-is-saved-and-shared">Read the storage and sharing guide</a></p>
+      </article>
+
+      <article id="support-guide" hidden>
+        <h1 tabindex="-1">Canopy <em>support</em></h1>
+        <p>Try a typed request in <strong>Dry run</strong> first. Click Pip, enter “scroll down” and choose <strong>Preview goal</strong>. The document should stay still.</p>
+        <h2>Can’t find Pip?</h2>
+        <p>Click the leaf in the Mac menu bar and choose <strong>Show Assistant</strong>. Check <strong>Shortcut</strong> there if another app uses the same keys.</p>
+        <h2>Is a task blocked?</h2>
+        <p>Bring the intended app forward, then reopen Pip. Check <strong>Workspace options → Diagnostics</strong> for the target app and missing permissions. Background actions need Accessibility access. For open-ended requests, configure a planner in Settings.</p>
+        <h2>Unsure what changed?</h2>
+        <p>Choose <strong>Stop</strong> to cancel pending work. Check <strong>Task history</strong> and inspect the document before trying again. If you report a problem, review the text from <strong>Copy support report</strong> in Diagnostics before sharing it publicly.</p>
+        <p><a href="https://github.com/Meraj-08/canopy/blob/main/docs/connected-canopy.md#recover-from-a-blocked-run">Read the troubleshooting guide</a></p>
+      </article>
+
+      <article id="shortcuts-guide" hidden>
+        <h1 tabindex="-1">Keyboard <em>shortcuts</em></h1>
+        <p>Open <strong>Shortcut</strong> in Canopy’s leaf menu to check your active keys. If macOS already uses the default, Canopy may add <kbd>Option</kbd> or <kbd>Shift</kbd>.</p>
+        <h2>Open Pip</h2>
+        <p>Tap <kbd>Control</kbd> + <kbd>Space</kbd> by default to open or collapse the command panel. You can also click Pip.</p>
+        <h2>Hold to talk</h2>
+        <p>Set up <strong>Voice input</strong>, then turn on <strong>Shortcut → Hold to talk and review</strong>. With Pip visible and idle, hold your shortcut until you see <strong>Listening</strong>. Speak, then release <kbd>Space</kbd> first. Review the draft and send it when you’re ready.</p>
+        <h2>While you work</h2>
+        <ul>
+          <li><kbd>Command</kbd> + <kbd>N</kbd> starts a new chat in Workspace.</li>
+          <li><kbd>Command</kbd> + <kbd>,</kbd> opens Settings when Canopy is active.</li>
+          <li>Press <kbd>Esc</kbd> twice to stop pending work when the input monitor is available. You can always use <strong>Stop</strong>. Check for changes already made.</li>
+        </ul>
+        <p><a href="https://github.com/Meraj-08/canopy/blob/main/docs/hold-to-talk.md">Read the hold-to-talk guide</a></p>
+      </article>
+    </div>
   </section>
 </main>
+<footer class="nightfall">
+  <div class="foot-map">
+    <div class="foot-home">
+      <a class="brand" href="#top" aria-label="Canopy, back to top"><img src="assets/pip.png" alt="">Canopy</a>
+      <p>Your Mac, <em>in your words.</em></p>
+      <a href="https://github.com/Meraj-08/canopy"><svg aria-hidden="true"><use href="#git"/></svg>GitHub <svg aria-hidden="true"><use href="#up"/></svg></a>
+    </div>
+    <nav aria-labelledby="foot-product">
+      <h3 id="foot-product">Product</h3>
+      <a href="#overview">How it works</a>
+      <a href="#people">Who it’s for</a>
+      <a href="#everyday">Examples</a>
+      <a href="#compare">Compare</a>
+    </nav>
+    <nav aria-labelledby="foot-guides">
+      <h3 id="foot-guides">Guides</h3>
+      <button type="button" data-install>Build for Mac</button>
+      <a href="#shortcuts-guide">Keyboard shortcuts</a>
+      <a href="#control">Control modes</a>
+      <a href="https://github.com/Meraj-08/canopy#connect-an-agent">Connect an agent <svg aria-hidden="true"><use href="#up"/></svg></a>
+    </nav>
+    <nav aria-labelledby="foot-help">
+      <h3 id="foot-help">Help</h3>
+      <a href="#faq">FAQ</a>
+      <a href="#privacy-guide">Privacy</a>
+      <a href="#support-guide">Support</a>
+      <a href="https://github.com/Meraj-08/canopy#status-and-limits">Current limits <svg aria-hidden="true"><use href="#up"/></svg></a>
+    </nav>
+  </div>
+</footer>
 <dialog id="install" aria-labelledby="install-title">
   <button class="dismiss" aria-label="Close guide" autofocus>×</button>
   <p class="overline">From source</p>

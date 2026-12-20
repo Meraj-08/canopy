@@ -1,5 +1,34 @@
 (() => {
   const $ = selector => document.querySelector(selector);
+  const home = $('#home');
+  const handbook = $('#handbook');
+  const guides = [...handbook.querySelectorAll('article')];
+  const homeTitle = document.title;
+  function showPage() {
+    const id = location.hash.slice(1);
+    const page = guides.find(article => article.id === id);
+    if (!page && !home.hidden) return; // Regular section links use browser scrolling.
+    home.hidden = Boolean(page);
+    handbook.hidden = !page;
+    for (const article of guides) article.hidden = article !== page;
+    if (page) {
+      const heading = page.querySelector('h1');
+      document.title = heading.textContent + ' — Canopy';
+      heading.focus({preventScroll:true});
+      window.scrollTo({top:0, behavior:'instant'});
+    } else {
+      document.title = homeTitle;
+      // The section was hidden when the browser tried to follow this anchor.
+      const target = document.getElementById(id);
+      const section = home.contains(target) ? target : $('#top');
+      if (!section.hasAttribute('tabindex')) section.tabIndex = -1;
+      section.focus({preventScroll:true});
+      section.scrollIntoView({behavior:'instant'});
+    }
+  }
+  window.addEventListener('hashchange', showPage);
+  showPage();
+
   const menu = $('#navigation');
   const burger = $('.burger');
   function expandMenu(open) {
