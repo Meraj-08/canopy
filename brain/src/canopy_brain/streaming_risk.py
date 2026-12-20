@@ -100,6 +100,7 @@ class StreamingRiskPipeline:
         self._scope = self._identity()
         self._snapshot = _Snapshot.capture(session)
         self._capacity = capacity
+        self._local = DecisionEngine(backend="local")
         self._tasks: dict[str, asyncio.Task[RiskAssessment]] = {}
         self._lines: list[str] = []
         self._watcher = None
@@ -135,7 +136,8 @@ class StreamingRiskPipeline:
         # Target replacement can advance the revision and clear the event in one tick.
         while self._current():
             try:
-                await asyncio.wait_for(self._session.observation_invalidated.wait(), 0.05)
+                async with asyncio.timeout(0.05):
+                    await self._session.observation_invalidated.wait()
             except TimeoutError:
                 continue
             break
@@ -170,13 +172,14 @@ class StreamingRiskPipeline:
         if not self._current():
             self.cancel()
             return
-        self._tasks[parsed.raw] = asyncio.create_task(
-            _assess(self._snapshot, parsed, self._session.decider))
+        # Only the head can be executed. Speculation must never incur egress or cost.
+        decider = self._session.decider if len(self._lines) == 1 else self._local
+        self._tasks[parsed.raw] = asyncio.create_task(_assess(self._snapshot, parsed, decider))
         self._tasks[parsed.raw].add_done_callback(self._completed)
         # Start the check before a buffered provider delivers another line.
         await asyncio.sleep(0)
 
-    async def wait_for_check(self, index: int) -> RiskAssessment:
+    async def wait_for_check(self, index: int = 0) -> RiskAssessment:
         """Wait only for a submitted line, leaving the producer and suffix running."""
         if not self._current() or not 0 <= index < len(self._lines):
             return _DENIED

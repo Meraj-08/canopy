@@ -3,7 +3,7 @@ import asyncio
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -44,6 +44,8 @@ class StreamingRiskTests(unittest.IsolatedAsyncioTestCase):
 
         self.s.decider.decide.side_effect = decide
         async with asyncio.timeout(2), StreamingRiskPipeline(self.s) as pipeline:
+            pipeline._local.decide = AsyncMock(side_effect=decide)
+
             async def chunks():
                 yield "click #1"
                 await first_started.wait()
@@ -56,7 +58,8 @@ class StreamingRiskTests(unittest.IsolatedAsyncioTestCase):
                 await pipeline.submit(parse_command(line))
             results = await pipeline.finish()
             self.assertEqual([r.decision for r in results], [D.CONFIRM, D.ALLOW, D.CONFIRM])
-            self.assertEqual(self.s.decider.decide.await_count, 2)
+            self.s.decider.decide.assert_awaited_once()
+            pipeline._local.decide.assert_awaited_once()
             self.assertEqual(pipeline.final_check(self.cmd).decision, D.CONFIRM)
             self.assertEqual(pipeline.final_check(self.cmd, 1).decision, D.DENY)
             self.assertIsNone(self.s.review)
@@ -93,6 +96,7 @@ class StreamingRiskTests(unittest.IsolatedAsyncioTestCase):
 
             self.s.decider.decide.side_effect = decide
             async with asyncio.timeout(2), StreamingRiskPipeline(self.s) as pipeline:
+                pipeline._local.decide = AsyncMock(side_effect=decide)
                 await pipeline.submit(self.cmd)
                 if change == "error":
                     await pipeline.submit(parse_command("type hello"))
@@ -124,8 +128,8 @@ class StreamingRiskTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await pipeline.finish())[0].decision, D.DENY)
 
     async def test_local_policy_floor_and_invalid_result(self):
-        self.s.decider.decide.side_effect = [answer(), None]
         async with StreamingRiskPipeline(self.s) as pipeline:
+            pipeline._local.decide = AsyncMock(side_effect=[answer(), None])
             commands = [parse_command(line) for line in
                         ("type 'sudo bad'", "type 'send email'", "click #1", "say hello")]
             for cmd in commands:
@@ -133,7 +137,8 @@ class StreamingRiskTests(unittest.IsolatedAsyncioTestCase):
             await pipeline.finish()
             self.assertEqual([pipeline.final_check(c, i).decision for i, c in enumerate(commands)],
                              [D.DENY, D.CONFIRM, D.DENY, D.ALLOW])
-            self.assertEqual(self.s.decider.decide.await_count, 2)
+            self.s.decider.decide.assert_not_awaited()
+            self.assertEqual(pipeline._local.decide.await_count, 2)
 
     async def test_provider_failure_or_caller_cancellation_joins_pending_work(self):
         for failure in (RuntimeError, asyncio.CancelledError):
@@ -161,6 +166,7 @@ class StreamingRiskTests(unittest.IsolatedAsyncioTestCase):
 
         self.s.decider.decide.side_effect = decide
         async with asyncio.timeout(2), StreamingRiskPipeline(self.s) as pipeline:
+            pipeline._local.decide = AsyncMock(side_effect=decide)
             await pipeline.submit(self.cmd)
             suffix = parse_command("type hello")
             await pipeline.submit(suffix)
@@ -192,3 +198,14 @@ class StreamingRiskTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(await pipeline.finish()), 2)
             self.assertEqual(pipeline.final_check(suffix, 1).decision, D.DENY)
             self.assertEqual(pipeline.final_check(parse_command("type hello"), 1).decision, D.ALLOW)
+
+    async def test_suffix_uses_real_local_policy_without_session_egress(self):
+        with patch("asyncio.wait_for", side_effect=AssertionError("unexpected wait_for")):
+            async with StreamingRiskPipeline(self.s) as pipeline:
+                await pipeline.submit(self.cmd)
+                await pipeline.submit(parse_command("type 'send email'"))
+                self.assertEqual((await pipeline.wait_for_check()).decision, D.ALLOW)
+                self.assertEqual((await pipeline.wait_for_check(1)).decision, D.CONFIRM)
+                self.s.decider.decide.assert_awaited_once_with(
+                    DecisionKind.IS_RISKY, {"line": "click #1", "element_label": "Next"})
+                self.assertFalse(pipeline._watcher.done())
