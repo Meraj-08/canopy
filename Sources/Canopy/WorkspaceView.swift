@@ -27,95 +27,486 @@ final class GoalDraft: ObservableObject {
 
 struct WorkspaceView: View {
     @ObservedObject var liveSession: LiveSessionController
-    @StateObject private var draft = GoalDraft()
+    var openAssistant: (() -> Void)? = nil
+    var openSettings: (() -> Void)? = nil
 
-    private func submitGoal() {
-        guard !liveSession.isRunning,
-              !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        draft.notice = ""
-        liveSession.sendCommand(draft.text, mode: liveSession.activeMode)
+    var body: some View {
+        ConversationWorkspace(session: liveSession, store: liveSession.conversations, draft: liveSession.draft, voice: liveSession.reviewedVoice,
+                              openAssistant: openAssistant, openSettings: openSettings)
+            .frame(minWidth: 740, idealWidth: 1080, minHeight: 560, idealHeight: 760)
+    }
+}
+
+@MainActor
+private final class WorkspacePresentation: ObservableObject {
+    @Published var sidebarVisible = true
+    @Published var sheet: WorkspaceSheet?
+    @Published var clearHistory = false
+    @Published var privacyConfirmation = false
+    @Published var voiceOpen = false
+    @Published var pendingTranscript: String?
+    @Published var scrollRequest = UUID()
+    @Published var scrollEntry: UUID?
+    @Published var navigation: WorkspaceNavigation?
+    var historyDestination: WorkspaceNavigation?
+    @Published var discardDraft = false
+}
+
+private enum WorkspaceNavigation {
+    case newChat
+    case select(chat: UUID, entry: UUID?)
+}
+
+private enum WorkspaceSheet: String, Identifiable {
+    case prompts, claude, history, receipts, browser, diagnostics, settings
+    var id: Self { self }
+}
+
+private struct ConversationWorkspace: View {
+    @ObservedObject var session: LiveSessionController
+    @ObservedObject var store: ConversationStore
+    @ObservedObject var draft: GoalDraft
+    @ObservedObject var voice: VoiceSession
+    var openAssistant: (() -> Void)?
+    var openSettings: (() -> Void)?
+
+    @StateObject private var presentation = WorkspacePresentation()
+    @FocusState private var composerFocused: Bool
+
+    private var capturing: Bool {
+        voice.activity == .preparing || voice.activity == .listening || voice.activity == .transcribing
+    }
+
+    private var hasDraft: Bool {
+        !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || presentation.pendingTranscript != nil
+    }
+
+    private var locked: Bool { session.isRunning || session.liveEnabled || capturing }
+
+    private var activeChat: Conversation? {
+        guard session.isRunning, let id = session.activeEntryID else { return nil }
+        return store.conversations.first { chat in chat.entries.contains { $0.id == id } }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                CanopyMascot(expression: MascotExpression(
-                    voice: liveSession.micEnabled && !liveSession.isRunning ? .listening : draft.voice,
-                    isSpeaking: false, isRunning: liveSession.isRunning, taskOutcome: liveSession.statusLine
-                ))
-                Text("Canopy").font(.title.bold())
-                Spacer()
-                Button("Saved prompts…") { draft.prompts = true }
-                    .disabled(liveSession.isRunning)
-                    .sheet(isPresented: $draft.prompts) { RoutineLibraryView(draft: draft) }
-                Button("Claude Code…") { draft.claudeExternalAgent = true }
-                    .sheet(isPresented: $draft.claudeExternalAgent) {
-                        ClaudeExternalAgentView(
-                            liveSession: liveSession,
-                            controller: liveSession.claudeExternalAgent,
-                            draftGoal: draft.text
-                        )
-                    }
-                Button("History…") { draft.history = true }
-                    .sheet(isPresented: $draft.history) { RunDetails() }
+        HStack(spacing: 0) {
+            if presentation.sidebarVisible {
+                WorkspaceSidebar(store: store, locked: locked, hasDraft: hasDraft,
+                                 newChat: { navigate(.newChat) }, selectChat: { navigate(.select(chat: $0, entry: nil)) },
+                                 showHistory: { presentation.sheet = .history },
+                                 changePrivacy: { presentation.privacyConfirmation = true })
+                    .frame(width: 228)
+                Divider()
             }
-            Text("Describe a goal").font(.headline)
-            TextEditor(text: $draft.text)
-                .font(.body)
-                .autocorrectionDisabled()
-                .frame(height: 100)
-                .padding(6)
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(.secondary.opacity(0.4)))
-                .accessibilityLabel("Describe a goal")
-                .disabled(liveSession.isRunning)
-            if !draft.notice.isEmpty {
-                Text(draft.notice).font(.callout).foregroundStyle(.secondary)
+            VStack(spacing: 0) {
+                header
+                Divider()
+                if let error = store.storageError {
+                    Label(error, systemImage: "exclamationmark.circle")
+                        .font(.callout)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(12)
+                        .background(.orange.opacity(0.12))
+                }
+                WorkspaceTranscript(session: session, conversation: store.selectedConversation,
+                                    scrollRequest: presentation.scrollRequest, scrollEntry: presentation.scrollEntry,
+                                    stageDraft: stageDraft,
+                                    reuse: reuse,
+                                    openDiagnostics: { presentation.sheet = .diagnostics })
+                    .frame(maxHeight: .infinity)
+                composerArea
             }
-            if !liveSession.isRunning && !liveSession.liveEnabled {
-                VoiceControls(onActivityChange: { activity in
-                    draft.voice = switch activity {
-                    case .idle: .idle
-                    case .preparing: .preparing
-                    case .listening: .listening
-                    case .transcribing: .transcribing
-                    case .readyForReview: .readyForReview
-                    case .blocked: .blocked
-                    case .cancelled: .cancelled
-                    }
-                }) { command in
-                    draft.load(command)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(.background)
+        }
+        .tint(Color(red: 0.22, green: 0.43, blue: 0.88))
+        .onOpenURL { draft.openURL($0) }
+        .onAppear(perform: showRequestedHistory)
+        .onChange(of: draft.history) { _, _ in showRequestedHistory() }
+        .sheet(item: $presentation.sheet, onDismiss: {
+            if let destination = presentation.historyDestination {
+                presentation.historyDestination = nil
+                navigate(destination)
+            }
+        }, content: sheet)
+        .confirmationDialog("Discard the unsent draft?", isPresented: $presentation.discardDraft, titleVisibility: .visible) {
+            Button("Discard and continue", role: .destructive) {
+                if let request = presentation.navigation { performNavigation(request) }
+                presentation.navigation = nil
+            }
+            Button("Keep editing", role: .cancel) { presentation.navigation = nil }
+        } message: {
+            Text("The current draft and any unreviewed transcript will be cleared before changing chats.")
+        }
+        .confirmationDialog("Clear all saved conversations?", isPresented: $presentation.clearHistory, titleVisibility: .visible) {
+            Button("Clear conversations", role: .destructive) {
+                guard !locked else { return }
+                store.clear()
+            }
+        } message: {
+            Text("This removes saved conversations and their task timelines from this Mac, and discards the current unsent draft. Older run receipts are managed in Saved receipts.")
+        }
+        .confirmationDialog(store.isPrivate ? "Leave private mode?" : "Start private mode?",
+                            isPresented: $presentation.privacyConfirmation, titleVisibility: .visible) {
+            Button(store.isPrivate ? "Leave private mode" : "Start private mode") {
+                guard !locked else { return }
+                resetComposerPresentation()
+                store.setPrivate(!store.isPrivate)
+            }
+        } message: {
+            Text(store.isPrivate
+                 ? "Your private conversation and unsent draft will be discarded."
+                 : "This starts a new private conversation and discards the current unsent draft. Your selected planner and transcription settings still apply.")
+        }
+        .onChange(of: session.contextRevision) { _, _ in resetComposerPresentation() }
+        .onChange(of: session.isRunning) { _, running in
+            if running {
+                presentation.voiceOpen = false
+                if presentation.sheet == .prompts { presentation.sheet = nil }
+            }
+        }
+    }
+
+    private var header: some View {
+        HStack(spacing: 12) {
+            Button {
+                presentation.sidebarVisible.toggle()
+            } label: {
+                Image(systemName: "sidebar.left").frame(width: 24, height: 25)
+            }
+            .accessibilityLabel(presentation.sidebarVisible ? "Hide sidebar" : "Show sidebar")
+            .help(presentation.sidebarVisible ? "Hide sidebar" : "Show sidebar")
+            if !presentation.sidebarVisible {
+                Button { navigate(.newChat) } label: { Image(systemName: "square.and.pencil") }
+                    .accessibilityLabel("New Chat")
+                    .keyboardShortcut("n", modifiers: .command)
+                    .disabled(locked)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: store.selectedConversation?.title ?? "New Chat")
+                    .font(.headline)
+                    .lineLimit(1)
+                if store.isPrivate {
+                    Label("Private chat", systemImage: "lock").font(.caption).foregroundStyle(.secondary)
                 }
             }
-            PlannerModelPicker(session: liveSession)
+            Spacer(minLength: 6)
+            if let activeChat, activeChat.id == store.selectedID {
+                Button {
+                    jumpToEntry(session.activeEntryID)
+                } label: {
+                    Label("Active task", systemImage: "arrow.turn.down.right")
+                }
+                .help("Jump to active task")
+            }
+            if let openAssistant {
+                Button(action: openAssistant) { Image(systemName: "rectangle.topthird.inset.filled") }
+                    .accessibilityLabel("Open live command panel")
+                    .help("Open live command panel")
+            }
+            Menu {
+                Button("Browser lookup…", systemImage: "safari") { presentation.sheet = .browser }
+                Button("Saved prompts…", systemImage: "bookmark") { presentation.sheet = .prompts }
+                    .disabled(locked)
+                Button("Claude Code…", systemImage: "terminal") { presentation.sheet = .claude }
+                Divider()
+                Button("Task history", systemImage: "clock") { presentation.sheet = .history }
+                Button("Saved receipts…", systemImage: "doc.text") { presentation.sheet = .receipts }
+                Button("Diagnostics…", systemImage: "stethoscope") { presentation.sheet = .diagnostics }
+                Button("Settings…", systemImage: "gear") {
+                    if let openSettings { openSettings() } else { presentation.sheet = .settings }
+                }
+                Divider()
+                Button(store.isPrivate ? "Leave private mode…" : "Start private mode…", systemImage: "lock") {
+                    presentation.privacyConfirmation = true
+                }
+                .disabled(locked)
+                Button("Clear saved conversations…", role: .destructive) { presentation.clearHistory = true }
+                    .disabled(store.isPrivate || (store.conversations.isEmpty && store.storageError == nil) || locked)
+            } label: {
+                Image(systemName: "ellipsis.circle").font(.system(size: 19))
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .accessibilityLabel("Workspace options")
+            .help("Workspace options")
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 20)
+        .frame(height: 53)
+    }
+
+    private var composerArea: some View {
+        WorkspaceComposer(session: session, store: store, draft: draft, voice: voice, presentation: presentation,
+                          focused: $composerFocused, openSettings: showSettings, submitGoal: submitGoal)
+            .frame(maxWidth: 680)
+            .padding(.horizontal, 22)
+            .padding(.top, 10)
+            .padding(.bottom, 15)
+            .frame(maxWidth: .infinity)
+            .background(.background)
+    }
+
+    private func submitGoal() {
+        guard session.canSubmitDraft, !capturing, presentation.pendingTranscript == nil else { return }
+        if session.submitDraft() {
+            presentation.voiceOpen = false
+            jumpToEntry(session.activeEntryID)
+        }
+    }
+
+    private func stageDraft(_ text: String) {
+        guard !locked else { return }
+        draft.load(text)
+        composerFocused = true
+    }
+
+    private func reuse(_ id: UUID, includeReply: Bool, followUp: Bool) {
+        guard let text = store.reviewForReuse(entryID: id, includeReply: includeReply) else { return }
+        stageDraft(followUp && !includeReply ? "Previous goal:\n" + text + "\n\nFollow-up: " : text)
+    }
+
+    private func resetComposerPresentation() {
+        presentation.pendingTranscript = nil
+        presentation.voiceOpen = false
+    }
+
+    private func navigate(_ request: WorkspaceNavigation) {
+        guard !locked else { return }
+        if case .select(let chat, let entry) = request, chat == store.selectedID {
+            jumpToEntry(entry)
+        } else if hasDraft {
+            presentation.navigation = request
+            presentation.discardDraft = true
+        } else {
+            performNavigation(request)
+        }
+    }
+
+    private func performNavigation(_ request: WorkspaceNavigation) {
+        guard !locked else { return }
+        switch request {
+        case .newChat:
+            _ = store.newConversation()
+            composerFocused = true
+        case .select(let chat, let entry):
+            store.select(chat)
+            if store.selectedID == chat { jumpToEntry(entry) }
+        }
+    }
+
+    private func jumpToEntry(_ id: UUID?) {
+        presentation.scrollEntry = id
+        presentation.scrollRequest = UUID()
+    }
+
+    private func showRequestedHistory() {
+        guard draft.history else { return }
+        draft.history = false
+        presentation.sheet = .history
+    }
+
+    private var stopActivity: (() -> Void)? {
+        guard locked else { return nil }
+        return {
+            if capturing { voice.stop() }
+            if session.isRunning || session.liveEnabled { session.emergencyStop(reason: "Stopped") }
+        }
+    }
+
+    private func showSettings() {
+        if let openSettings { openSettings() } else { presentation.sheet = .settings }
+    }
+
+    @ViewBuilder private func sheet(_ item: WorkspaceSheet) -> some View {
+        switch item {
+        case .prompts:
+            RoutineLibraryView(draft: draft)
+        case .claude:
+            ClaudeExternalAgentView(liveSession: session, controller: session.claudeExternalAgent, draftGoal: draft.text)
+        case .receipts:
+            RunDetails()
+        case .history:
+            WorkspaceTaskHistory(store: store, navigationLocked: locked, stop: stopActivity) { chat, entry in
+                presentation.sheet = nil
+                // Wait until the sheet is dismissed before presenting a discard confirmation.
+                presentation.historyDestination = .select(chat: chat, entry: entry)
+            }
+        case .browser:
+            BrowserTaskView()
+        case .diagnostics:
+            CanopyDiagnosticsView(liveSession: session)
+        case .settings:
+            WorkspaceSheetFrame(title: "Settings") { CanopySettingsView(liveSession: session) }
+        }
+    }
+}
+
+private struct WorkspaceSheetFrame<Content: View>: View {
+    let title: String
+    @ViewBuilder var content: Content
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 0) {
             HStack {
-                Picker("Mode", selection: Binding(
-                    get: { liveSession.activeMode },
-                    set: { liveSession.selectMode($0) }
-                )) {
+                Text(title).font(.headline)
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            .padding(14)
+            Divider()
+            content
+        }
+    }
+}
+
+private struct WorkspaceComposer: View {
+    @ObservedObject var session: LiveSessionController
+    @ObservedObject var store: ConversationStore
+    @ObservedObject var draft: GoalDraft
+    @ObservedObject var voice: VoiceSession
+    @ObservedObject var presentation: WorkspacePresentation
+    var focused: FocusState<Bool>.Binding
+    var openSettings: () -> Void
+    var submitGoal: () -> Void
+
+    @AppStorage("canopy.driveConsent") private var driveConsent = false
+
+    private var capturing: Bool {
+        voice.activity == .preparing || voice.activity == .listening || voice.activity == .transcribing
+    }
+    private var voiceAvailable: Bool { session.canRecord || capturing }
+    private var preview: Bool { session.activeMode == .dryRun || session.activeMode == .guide }
+    private var needsDriveConsent: Bool { session.activeMode == .drive && !driveConsent }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let transcript = presentation.pendingTranscript {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Review transcript").font(.headline)
+                    ScrollView {
+                        Text(verbatim: transcript).textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }.frame(maxHeight: 90)
+                    HStack {
+                        Button("Replace draft") { useTranscript(transcript) }
+                        Button("Keep draft") { presentation.pendingTranscript = nil }
+                    }
+                }
+            }
+            if presentation.voiceOpen && voiceAvailable {
+                VoiceControls(session: voice, beforeRecording: { focused.wrappedValue = false },
+                              canRecord: { session.canRecord }, onCommand: stageTranscript)
+                if !voice.status.isEmpty {
+                    Text(verbatim: voice.status).font(.caption).foregroundStyle(.secondary)
+                }
+                Divider()
+            }
+            if session.isRunning && session.activeEntryID == nil {
+                Label("Canopy is working", systemImage: "circle.dotted")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if let approval = session.pendingApproval {
+                HStack {
+                    Label(approval, systemImage: "checkmark.shield").foregroundStyle(.orange)
+                    Spacer()
+                    Button("Show review", action: session.bringPendingReviewForward)
+                }.font(.caption)
+            }
+            if !session.isRunning && !session.statusLine.isEmpty && session.statusLine != "Ready"
+                && session.statusLine != store.selectedConversation?.entries.last?.reply {
+                Text(verbatim: session.statusLine).font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(2).textSelection(.enabled)
+            }
+            if capturing && !presentation.voiceOpen {
+                Text(verbatim: voice.status).font(.caption).foregroundStyle(.secondary)
+            }
+            if !draft.notice.isEmpty {
+                Text(verbatim: draft.notice).font(.caption).foregroundStyle(.secondary)
+            }
+            TextField("Describe a goal", text: $draft.text, axis: .vertical)
+                .textFieldStyle(.plain)
+                .font(.system(size: 15))
+                .lineLimit(2...5)
+                .focused(focused)
+                .accessibilityLabel("Describe a goal")
+                .disabled(session.isRunning || capturing)
+            HStack(spacing: 8) {
+                Picker("Mode", selection: Binding(get: { session.activeMode }, set: session.selectMode)) {
                     Text("Dry run").tag(BrainExecutionMode.dryRun)
                     Text("Guide").tag(BrainExecutionMode.guide)
                     Text("Background").tag(BrainExecutionMode.background)
                     Text("Drive").tag(BrainExecutionMode.drive)
-                }.disabled(liveSession.isRunning || liveSession.liveEnabled)
-                Button(liveSession.activeMode == .dryRun || liveSession.activeMode == .guide
-                       ? "Preview goal" : "Run goal", action: submitGoal)
-                    .buttonStyle(.borderedProminent)
-                    .disabled(liveSession.isRunning || draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .help("Send the request and current app context to your configured agent in the selected mode.")
-                Button("Stop", role: .destructive) { liveSession.emergencyStop(reason: "Stopped") }
+                }
+                .labelsHidden()
+                .accessibilityLabel("Mode")
+                .fixedSize()
+                .disabled(session.isRunning || session.liveEnabled || capturing)
+                PlannerModelPicker(session: session)
+                    .lineLimit(1)
+                    .layoutPriority(-1)
+                Spacer(minLength: 2)
+                Button {
+                    presentation.voiceOpen.toggle()
+                    if presentation.voiceOpen { focused.wrappedValue = false }
+                } label: {
+                    Image(systemName: presentation.voiceOpen ? "mic.circle.fill" : "mic")
+                        .frame(minWidth: 18)
+                }
+                .accessibilityLabel("Voice input")
+                .help("Voice input")
+                .disabled(!voiceAvailable || capturing)
+                if capturing || session.isRunning || session.liveEnabled {
+                    Button("Stop", role: .destructive) {
+                        if capturing { voice.stop() }
+                        if session.isRunning || session.liveEnabled { session.emergencyStop(reason: "Stopped") }
+                    }
                     .keyboardShortcut(.cancelAction)
-                    .disabled(!liveSession.isRunning && !liveSession.liveEnabled)
+                } else {
+                    if session.canRequestUndo {
+                        Button {
+                            session.requestUndo()
+                        } label: { Image(systemName: "arrow.uturn.backward") }
+                            .accessibilityLabel("Request undo")
+                            .help("Request undo for an eligible window change")
+                    }
+                    Button(preview ? "Preview goal" : "Run goal", action: submitGoal)
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.return, modifiers: .command)
+                        .disabled(!session.canSubmitDraft || presentation.pendingTranscript != nil || needsDriveConsent)
+                        .help("Submit with Command–Return")
+                }
             }
-            Divider()
-            ScrollView {
-                Text(liveSession.statusLine).textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }.frame(height: 76)
+            if !preview || session.activeMode == .guide {
+                Text("For a desktop target, focus its window and open the command panel from there.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if needsDriveConsent {
+                Button("Enable Drive in Settings…", action: openSettings).font(.caption)
+            }
         }
-        .padding(20).frame(width: 570)
-        .onOpenURL { draft.openURL($0) }
-        .onChange(of: liveSession.isRunning) { _, running in
-            if running { draft.prompts = false; draft.history = false }
+        .padding(13)
+        .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 15))
+        .overlay {
+            RoundedRectangle(cornerRadius: 15).strokeBorder(.primary.opacity(0.13)).allowsHitTesting(false)
         }
+    }
+
+    private func stageTranscript(_ text: String) {
+        if draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            useTranscript(text)
+        } else {
+            presentation.pendingTranscript = text
+        }
+    }
+
+    private func useTranscript(_ text: String) {
+        draft.load(text)
+        presentation.pendingTranscript = nil
+        presentation.voiceOpen = false
+        focused.wrappedValue = true
     }
 }
