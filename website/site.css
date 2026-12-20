@@ -318,11 +318,11 @@ summary::-webkit-details-marker{display:none}
 .questions summary::after{content:"+";font-size:1.2em;font-weight:360;line-height:1}
 .questions [open] summary::after{content:"−"}
 .questions p{font-size:clamp(18px,1.37vw,21px);line-height:1.6;letter-spacing:-.016em;color:#485466;margin:0 6% 30px 0}
-.closing{position:relative;isolation:isolate;padding:clamp(70px,7.5vw,160px) 0 clamp(140px,15vw,300px)}
-.closing::before{
-  content:"";position:absolute;inset:0;z-index:-1;
-  background:linear-gradient(var(--paper),transparent 23%),linear-gradient(to top,#09172c,transparent clamp(135px,14vw,280px)),var(--sky) center/100% 100% no-repeat
+.closing{
+  padding:clamp(70px,7.5vw,160px) 0 clamp(140px,15vw,300px);
+  background:linear-gradient(var(--paper),transparent 23%),var(--sky) center top/100% 118% no-repeat
 }
+.closing>*{position:relative;z-index:1}
 .closing>img{width:clamp(85px,8vw,130px);filter:drop-shadow(0 0 35px #ffbe753a)}
 .closing h2{margin:24px auto;width:92%}
 .closing>p{color:var(--ink);width:89%}
@@ -639,12 +639,26 @@ summary::-webkit-details-marker{display:none}
 .reading li+li{margin-top:12px}
 .reading article>p:last-child{margin-top:1.5em}
 
-/* Fade from the hero sky to the mountain skyline at dusk. */
 .nightfall{
   --dusk:url(assets/sky-dusk.webp);
-  display:block;color:#d4dfef;text-align:left;
+  position:relative;isolation:isolate;color:#d4dfef;text-align:left;
   padding:clamp(44px,5vw,94px) 6% clamp(110px,11vw,235px);
+}
+.nightfall::before{
+  content:"";position:absolute;inset:0;z-index:-1;pointer-events:none;
   background:linear-gradient(#09172c,rgba(7,18,37,.78) 32%,rgba(7,18,37,.6) 62%,rgba(7,18,37,.08) 88%),#09172c var(--dusk) center bottom/cover no-repeat;
+}
+/* On the landing page, overlap the two skies. The edges reach dusk before
+   the center, with the mountains visible only at the bottom of the footer. */
+body:has(#home:not([hidden])) .nightfall::before{
+  --rise:clamp(260px,26vw,460px);
+  top:calc(-1 * var(--rise));
+  mask-image:radial-gradient(ellipse 115% calc(1.5 * var(--rise)) at 50% calc(-.45 * var(--rise)),
+    transparent 54%,#00000009 58%,#0002 62%,#0005 69%,#0009 76%,#000c 83%,#000000f7 93%,#000 96%);
+  background:
+    radial-gradient(ellipse 70% calc(1.1 * var(--rise)) at 50% 0%,#f6b989 10%,#efa2808a 43%,#b86dbc40 71%,transparent 95%),
+    linear-gradient(transparent 13%,#181d3d42 28%,#071225aa 42%,#071225aa 75%,#07122522 94%),
+    #09172c var(--dusk) center bottom/100% 100% no-repeat;
 }
 .foot-map{max-width:1420px;margin:auto;display:grid;grid-template-columns:2.4fr 1fr 1.25fr 1fr;gap:4%}
 .nightfall h3,.nightfall .brand{color:var(--paper);min-height:44px;display:flex;align-items:center;margin-bottom:9px}
