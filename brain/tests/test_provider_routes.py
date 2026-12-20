@@ -49,7 +49,7 @@ class ProviderRouteTests(TestCase):
     def test_all_documented_routes_have_an_offline_selection(self):
         self.assertEqual(
             {route.provider for route in discover_routes()},
-            {"openai", "anthropic", "gemini", "openrouter", "deepseek", "ollama", "lmstudio", "vllm"},
+            {"openai", "anthropic", "gemini", "openrouter", "deepseek", "ollama", "lmstudio", "vllm", "xai"},
         )
         for route in discover_routes():
             with self.subTest(route=route.id):
@@ -60,6 +60,9 @@ class ProviderRouteTests(TestCase):
                 self.assertEqual(discover_models(route.id), ())
                 self.assertEqual(discover_models("unknown", evidence), ())
                 outcome = select_route(request, evidence)
+                if route.id == "claude-code":
+                    self.assertEqual(outcome.code, "unsupported")
+                    continue
                 self.assertTrue(outcome.ready)
                 self.assertEqual(outcome.selection.route, route)
                 self.assertEqual(outcome.selection.offer.model, request.model)

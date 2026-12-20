@@ -16,6 +16,7 @@ from enum import StrEnum
 class Transport(StrEnum):
     API = "api"
     ACP = "acp"
+    CLI = "cli"
     LOCAL_HTTP = "local-http"
 
 
@@ -146,6 +147,20 @@ _ROUTES = (
          "https://antigravity.google/docs/plans/"),
         "Use an existing Antigravity CLI and its documented Google Account sign-in.",
         acp_command=("agy", "acp"),
+    ),
+    Route(
+        "grok-acp", "xai", Transport.ACP, Identity.SUBSCRIPTION, (Billing.INCLUDED,),
+        Privacy.PROVIDER,
+        ("https://x.ai/build", "https://docs.grok.com/build/cli/reference",
+         "https://docs.grok.com/build/agents-window/models-and-pricing"),
+        "Use Grok Build's documented browser sign-in and verify included usage and disabled overages.",
+        acp_command=("grok", "agent", "--no-leader", "stdio"),
+    ),
+    Route(
+        "claude-code", "anthropic", Transport.CLI, Identity.SUBSCRIPTION, (Billing.INCLUDED,),
+        Privacy.PROVIDER,
+        ("https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use",),
+        "Claude Code consumer subscriptions are unavailable for third-party Canopy inference.",
     ),
 )
 _ROUTES_BY_ID = {route.id: route for route in _ROUTES}
@@ -317,6 +332,8 @@ def select_route(request: RouteRequest, evidence: RouteEvidence | None = None) -
         return Readiness("unsupported_billing", "Choose an explicit billing mode supported by this route.")
     if route.privacy is not Privacy.LOCAL and request.allow_cloud is not True:
         return Readiness("cloud_consent_required", f"Approve data egress to {route.privacy.value}.")
+    if route.id == "claude-code":
+        return Readiness("unsupported", route.setup)
     if evidence is None or evidence.route_id != route.id or evidence.available is not True:
         return Readiness("route_unavailable", route.setup)
     if evidence.identity is not route.identity:

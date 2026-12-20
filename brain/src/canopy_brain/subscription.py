@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+import sys
+from collections.abc import Mapping, Sequence
+from contextlib import asynccontextmanager, suppress
+from importlib import import_module
 from typing import AsyncIterator, Protocol
 
 from .provider_routes import Billing, Identity, RouteEvidence, discover_routes
@@ -38,16 +41,52 @@ class SubscriptionAdapter(Protocol):
     async def aclose(self) -> None: ...
 
 
-def make_adapter(route_id: str) -> SubscriptionAdapter:
-    from importlib import import_module
+_ADAPTER_MODULES = {
+    "antigravity-acp": "subscription_antigravity",
+    "grok-acp": "subscription_grok",
+    "claude-code": "subscription_claude",
+    "codex-acp": "subscription_codex",
+}
 
+
+def _adapter_module(route_id: str):
+    name = _ADAPTER_MODULES.get(route_id)
+    if name is None:
+        raise SubscriptionError("unknown_route", "Choose a supported subscription route.")
     try:
-        adapters = import_module(".subscription_adapters", __package__)
+        return import_module(f".{name}", __package__)
     except ModuleNotFoundError as exc:
-        if exc.name != f"{__package__}.subscription_adapters":
+        if exc.name != f"{__package__}.{name}":
             raise
         raise SubscriptionError("unavailable", "Subscription adapter is not installed.") from None
-    return adapters.make_adapter(route_id)
+
+
+def make_adapter(route_id: str) -> SubscriptionAdapter:
+    return _adapter_module(route_id).make_adapter()
+
+
+async def _interactive_login(
+    argv: Sequence[str], env: Mapping[str, str], timeout: float,
+) -> int:
+    # Login progress is for the terminal. Reserve stdout for the bridge report.
+    proc = await asyncio.create_subprocess_exec(*argv, env=dict(env), stdout=sys.stderr)
+    try:
+        async with asyncio.timeout(timeout):
+            return await proc.wait()
+    finally:
+        if proc.returncode is None:
+            with suppress(ProcessLookupError):
+                proc.kill()
+            await proc.wait()
+
+
+async def login(route_id: str) -> None:
+    module = _adapter_module(route_id)
+    async with asyncio.timeout(240):
+        if route_id in {"antigravity-acp", "grok-acp"}:
+            await module.login(interactive_runner=_interactive_login)
+        else:
+            await module.login()
 
 
 @asynccontextmanager
@@ -75,8 +114,6 @@ async def bridge(action: str, route_id: str, *, allow_cloud: bool) -> tuple[dict
         if route_id not in SUBSCRIPTION_ROUTES:
             raise SubscriptionError("unknown_route", "Choose a supported subscription route.")
         if action == "login":
-            from .subscription_adapters import login
-
             await login(route_id)
             report.update(code="signed_in", detail="Provider sign-in completed.")
             return report, 0
