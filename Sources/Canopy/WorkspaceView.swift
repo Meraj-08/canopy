@@ -73,9 +73,7 @@ private struct ConversationWorkspace: View {
     @StateObject private var presentation = WorkspacePresentation()
     @FocusState private var composerFocused: Bool
 
-    private var capturing: Bool {
-        voice.activity == .preparing || voice.activity == .listening || voice.activity == .transcribing
-    }
+    private var capturing: Bool { voice.isActive }
 
     private var hasDraft: Bool {
         !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || presentation.pendingTranscript != nil
@@ -375,9 +373,7 @@ private struct WorkspaceComposer: View {
 
     @AppStorage("canopy.driveConsent") private var driveConsent = false
 
-    private var capturing: Bool {
-        voice.activity == .preparing || voice.activity == .listening || voice.activity == .transcribing
-    }
+    private var capturing: Bool { voice.isActive }
     private var voiceAvailable: Bool { session.canRecord || capturing }
     private var preview: Bool { session.activeMode == .dryRun || session.activeMode == .guide }
     private var needsDriveConsent: Bool { session.activeMode == .drive && !driveConsent }
@@ -398,7 +394,10 @@ private struct WorkspaceComposer: View {
                 }
             }
             if presentation.voiceOpen && voiceAvailable {
-                VoiceControls(session: voice, beforeRecording: { focused.wrappedValue = false },
+                VoiceControls(session: voice, beforeRecording: {
+                    focused.wrappedValue = false
+                    session.workspaceRecording = true
+                },
                               canRecord: { session.canRecord }, onCommand: stageTranscript)
                 if !voice.status.isEmpty {
                     Text(verbatim: voice.status).font(.caption).foregroundStyle(.secondary)
@@ -492,6 +491,9 @@ private struct WorkspaceComposer: View {
         .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 15))
         .overlay {
             RoundedRectangle(cornerRadius: 15).strokeBorder(.primary.opacity(0.13)).allowsHitTesting(false)
+        }
+        .onChange(of: voice.isActive) { _, active in
+            if !active { session.workspaceRecording = false }
         }
     }
 
