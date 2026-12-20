@@ -2,6 +2,7 @@
 
 Supports:
 - LocalWhisperSTT: offline whisper.cpp CLI (including Canopy's Hindi GBNF grammar support)
+- WhisperCppServerSTT: opt-in loopback whisper.cpp server (see whisper_server.py)
 - OpenAIWhisperSTT: remote Whisper / gpt-4o-transcribe HTTP API (opt-in)
 - FakeStreamingSTT: deterministic offline transcripts for tests and demos
 """

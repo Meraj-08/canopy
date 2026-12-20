@@ -7,6 +7,7 @@ from .stt import (
     STTResult,
     pcm16_to_wav_bytes,
 )
+from .whisper_server import WhisperCppServerSTT
 from .utterance import EndpointDecision, EndpointState, UtteranceTracker
 from .vad import (
     AdaptiveVAD,
@@ -26,6 +27,7 @@ __all__ = [
     "FakeStreamingSTT",
     "LocalWhisperSTT",
     "OpenAIWhisperSTT",
+    "WhisperCppServerSTT",
     "STTResult",
     "SpeechSegment",
     "UtteranceTracker",

@@ -1,7 +1,9 @@
 """One microphone stream per WebSocket, with final-only command dispatch.
 
 CANOPY_WHISPER_MODEL selects a local model. CANOPY_WHISPER_BIN defaults to
-whisper-cli on PATH. Remote transcription requires CANOPY_STT=openai and a key.
+whisper-cli on PATH. CANOPY_STT=whisper-server is the explicit loopback
+whisper.cpp HTTP backend and does not fall back to the CLI or the cloud.
+Remote transcription requires CANOPY_STT=openai and a key.
 The wire format is mono, signed little-endian PCM16 at 24 kHz.
 """
 from __future__ import annotations
@@ -22,6 +24,7 @@ from ..multilingual import written_reply
 from ..providers import BudgetGuard
 from .stt import MAX_CLIP_SECONDS, LocalWhisperSTT, OpenAIWhisperSTT, STTResult
 from .utterance import VoiceContext, VoiceIntentKind, classify_utterance
+from .whisper_server import WhisperCppServerSTT
 from .vad import AdaptiveVAD, VADConfig
 
 _RATE = 24_000
@@ -45,7 +48,17 @@ def configured_stt(
     CANOPY_STT=openai and OPENAI_API_KEY are set.
     """
     enforce_local = local_only or (egress is not None and egress.local_only_mode)
-    backend = os.getenv("CANOPY_STT", "local").lower()
+    backend = os.getenv("CANOPY_STT", "local").strip().lower()
+    if backend == "whisper-server":
+        # Explicit opt-in. An invalid or missing URL stays unconfigured; it
+        # must not fall through to whisper-cli or OpenAI.
+        url = os.getenv("CANOPY_WHISPER_SERVER_URL", "").strip()
+        if not url:
+            return None
+        try:
+            return WhisperCppServerSTT(url)
+        except ValueError:
+            return None
     if backend == "openai" and os.getenv("OPENAI_API_KEY") and not enforce_local:
         policy = egress if egress is not None else EgressPolicy()
         policy.validate_url("https://api.openai.com/v1/audio/transcriptions", vendor="openai")
@@ -116,6 +129,8 @@ class VoiceInput:
             return f"openai:{self.stt.model}"
         if isinstance(self.stt, LocalWhisperSTT):
             return "whisper.cpp"
+        if isinstance(self.stt, WhisperCppServerSTT):
+            return "whisper.cpp-server"
         return "injected" if self.stt is not None else "unconfigured"
 
     def start(self, language_hint: str = "auto", *, dictation: bool = False) -> bool:
