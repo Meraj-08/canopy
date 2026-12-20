@@ -688,8 +688,8 @@ final class LiveSessionController: ObservableObject {
             throw BrainProtocolError.invalidEnvelope("Enable subscription planner access or choose a model available in local-only mode")
         }
         let fallback = preferred.flatMap(effectiveFallback(for:))
-        let providerChain = preferred.map { [$0.providerSpec, fallback?.providerSpec].compactMap { $0 }.joined(separator: ",") }
-            ?? legacyChain
+        let selectedProviders = preferred.map { [$0.providerSpec, fallback?.providerSpec].compactMap { $0 } }
+        let providerChain = selectedProviders?.joined(separator: ",") ?? legacyChain
         let driveConsent = UserDefaults.standard.bool(forKey: "canopy.driveConsent")
         let confirmations = UserDefaults.standard.object(forKey: "canopy.confirmations") as? Bool ?? true
 
@@ -759,7 +759,8 @@ final class LiveSessionController: ObservableObject {
             maxSpendUSD: maxSpendUSD,
             localOnly: localOnly,
             integrationMode: integrationMode,
-            expectedRouteDigest: expectedDigest
+            expectedRouteDigest: expectedDigest,
+            expectedProviders: selectedProviders
         )
         let handshake = await conn.routeHandshake
         let supportsSwitch = await conn.supportsPlannerSwitch

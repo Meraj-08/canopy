@@ -227,7 +227,8 @@ public actor BrainConnection {
         sessionID: String,
         requestedMaxSpendUSD: Double?,
         requestedLocalOnly: Bool?,
-        expectedRouteDigest: String?
+        expectedRouteDigest: String?,
+        expectedProviders: [String]? = nil
     ) throws -> BrainRouteHandshake {
         let echoedCap = data["max_spend_usd"] as? Double
         let echoedLocalOnly = data["local_only"] as? Bool
@@ -245,6 +246,9 @@ public actor BrainConnection {
         }
         if let expectedRouteDigest, !expectedRouteDigest.isEmpty, echoedDigest != expectedRouteDigest {
             throw BrainProtocolError.invalidEnvelope("Route configuration digest mismatch")
+        }
+        if let expectedProviders, echoedProviders != expectedProviders {
+            throw BrainProtocolError.invalidEnvelope("Brain did not acknowledge the selected model and fallback")
         }
         return BrainRouteHandshake(
             sessionID: sessionID,
@@ -268,7 +272,8 @@ public actor BrainConnection {
         maxSpendUSD: Double? = nil,
         localOnly: Bool? = nil,
         integrationMode: BrainIntegrationMode? = nil,
-        expectedRouteDigest: String? = nil
+        expectedRouteDigest: String? = nil,
+        expectedProviders: [String]? = nil
     ) async throws {
         if mode == .drive {
             guard driveConsent, let authority, authority.mode == .drive, authority.isActive else {
@@ -337,7 +342,8 @@ public actor BrainConnection {
                 sessionID: id,
                 requestedMaxSpendUSD: maxSpendUSD,
                 requestedLocalOnly: localOnly,
-                expectedRouteDigest: expectedRouteDigest
+                expectedRouteDigest: expectedRouteDigest,
+                expectedProviders: expectedProviders
             )
             self.routeHandshake = handshake
             supportsPlannerSwitch = (data["capabilities"] as? [String])?.contains("planner.model.switch") == true

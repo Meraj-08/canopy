@@ -76,6 +76,23 @@ struct PlannerModelTests {
         #expect(BrainServerEvent.parse(jsonString: active, expectedSession: "current") == .plannerModelActive(model))
     }
 
+    @Test func selectedRouteRejectsMissingReorderedOrAdditionalFallbacks() throws {
+        let selected = ["codex-acp:chosen", "antigravity-acp:backup"]
+        for reported in [[], [selected[0]], Array(selected.reversed()), selected + ["openai:paid"]] {
+            #expect(throws: BrainProtocolError.self) {
+                try BrainConnection.validateRouteEcho(
+                    data: ["providers": reported], sessionID: "test", requestedMaxSpendUSD: nil,
+                    requestedLocalOnly: nil, expectedRouteDigest: nil, expectedProviders: selected
+                )
+            }
+        }
+        let exact = try BrainConnection.validateRouteEcho(
+            data: ["providers": selected], sessionID: "test", requestedMaxSpendUSD: nil,
+            requestedLocalOnly: nil, expectedRouteDigest: nil, expectedProviders: selected
+        )
+        #expect(exact.providers == selected)
+    }
+
     @Test func subscriptionFlagsRequireExplicitLaunchPreferences() throws {
         let root = URL(fileURLWithPath: "/tmp/canopy-test-repo")
         let legacy = try BrainProcessManager.makeLaunchPlan(repoRoot: root)

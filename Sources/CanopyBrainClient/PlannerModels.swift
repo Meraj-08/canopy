@@ -11,8 +11,12 @@ public struct PlannerModelSelection: Codable, Equatable, Hashable, Sendable {
 
     public init?(providerSpec: String) {
         let parts = providerSpec.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
-        guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else { return nil }
-        self.init(routeID: String(parts[0]), modelID: String(parts[1]))
+        guard parts.count == 2 else { return nil }
+        let route = parts[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let model = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !route.isEmpty, !model.isEmpty, !model.contains(","),
+              !model.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return nil }
+        self.init(routeID: route, modelID: model)
     }
 
     public var providerSpec: String { "\(routeID):\(modelID)" }
