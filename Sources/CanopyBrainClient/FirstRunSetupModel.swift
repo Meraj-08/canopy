@@ -274,8 +274,8 @@ public struct DisposablePracticeState: Sendable, Equatable {
 
     public init(
         targetName: String = "Canopy Practice Sandbox (Disposable Note)",
-        initialContent: String = "Canopy practice note — original state",
-        proposedContent: String = "Canopy practice note — updated during guided practice",
+        initialContent: String = "Team check-in at 2 PM",
+        proposedContent: String = "Team check-in at 3 PM",
         connectionKind: PracticeConnectionKind = .simulationDryRun
     ) {
         self.targetName = targetName

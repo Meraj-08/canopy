@@ -6,8 +6,8 @@ import Testing
 
 @MainActor
 struct SetupWindowTests {
-    private func makeModel(_ defaults: UserDefaults) -> FirstRunSetupModel {
-        let model = FirstRunSetupModel(defaults: defaults, secretStore: InMemorySecretStore(),
+    private func makeModel(_ defaults: UserDefaults, secrets: InMemorySecretStore = InMemorySecretStore()) -> FirstRunSetupModel {
+        let model = FirstRunSetupModel(defaults: defaults, secretStore: secrets, checkStoredKeys: false,
             dependencies: FirstRunDependencies(permissionProvider: {
                 PermissionSnapshot(screenRecording: false, accessibility: false, microphone: false,
                                    inputMonitoring: false, camera: false)
@@ -87,22 +87,23 @@ struct SetupWindowTests {
         defer { defaults.removePersistentDomain(forName: suite) }
         let session = LiveSessionController(defaults: defaults, foreground: { nil })
         let model = makeModel(defaults)
-        func render(_ name: String) throws {
+        func render(_ name: String, height: CGFloat = 690) throws {
+            let routes = model.roleRoutes
             let before = model.practiceState
             for scheme in [ColorScheme.light, .dark] {
                 let view = OnboardingView(model: model, session: session, voiceLocales: ["en-IN", "hi-IN"], close: {})
                     .environment(\.colorScheme, scheme)
                     .transaction { $0.disablesAnimations = true }
-                    .frame(width: 540, height: 690)
+                    .frame(width: 540, height: height)
                 let host = NSHostingView(rootView: view)
-                let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: 690),
+                let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: height),
                                       styleMask: [.borderless], backing: .buffered, defer: false)
                 window.isReleasedWhenClosed = false
                 window.contentView = host
                 window.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
                 defer { window.close() }
                 host.layoutSubtreeIfNeeded()
-                #expect(host.bounds.size == CGSize(width: 540, height: 690))
+                #expect(host.bounds.size == CGSize(width: 540, height: height))
                 if let dir = ProcessInfo.processInfo.environment["CANOPY_HUD_RENDER_DIR"] {
                     let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
                     host.cacheDisplay(in: host.bounds, to: bitmap)
@@ -111,7 +112,17 @@ struct SetupWindowTests {
                 }
             }
             #expect(before == model.practiceState)
+            #expect(routes == model.roleRoutes)
         }
+        try render("agent-short", height: 460)
+        SetupModelChoice.choose(RouteCatalog.ollamaQwenVL(for: .planning), in: model)
+        try render("agent-local")
+        SetupModelChoice.choose(RouteCatalog.openRouterGPT41Mini(for: .planning), in: model)
+        try render("agent-cloud")
+        model.selectRoute(customPlanningRoute(), for: .planning)
+        try render("agent-custom")
+        try render("agent-custom-short", height: 460)
+        model.applyPreset(.safeOfflineBaseline)
         for page in SetupPage.allCases {
             #expect(page == model.page)
             try render(page.rawValue)
@@ -120,6 +131,7 @@ struct SetupWindowTests {
         for name in ["guiding", "preview", "working", "stopped", "verified", "undone"] {
             PracticeStep(model.practiceState).perform(model)
             try render("practice-\(name)")
+            if name == "preview" { try render("practice-short", height: 460) }
         }
         #expect(model.practiceState.allMilestonesCompleted)
         PracticeStep.complete.perform(model)
@@ -127,5 +139,123 @@ struct SetupWindowTests {
         PracticeStep.consent.perform(model)
         model.triggerStopInterruptDuringPractice()
         try render("practice-interrupted")
+    }
+
+    private func customPlanningRoute() -> RoleRouteConfiguration {
+        let local = RouteCatalog.ollamaQwenVL(for: .planning)
+        return RoleRouteConfiguration(
+            role: .planning, displayName: String(repeating: "Research workstation ", count: 5),
+            providerSpec: "custom:research", endpoint: "http://localhost:1234", modelID: "research",
+            ownership: local.ownership, expectedData: local.expectedData, costBasis: local.costBasis,
+            isRemoteDestination: false, supportsText: true, supportsVision: true, readiness: local.readiness)
+    }
+
+    @Test func modelChoicesKeepCustomRoutesAndConsent() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = makeModel(defaults)
+        #expect(SetupModelChoice.selected(for: customPlanningRoute()) == nil)
+        #expect(SetupModelChoice.selected(for: RouteCatalog.unconfigured(for: .planning)) == nil)
+        let options = SetupModelChoice.allCases.flatMap { $0.options }
+        #expect(Set(options.map(\.providerSpec)) == Set(RouteCatalog.options(for: .planning).map(\.providerSpec).filter { !$0.isEmpty }))
+        for choice in SetupModelChoice.allCases {
+            for option in choice.options {
+                #expect(SetupModelChoice.selected(for: option) == choice)
+                #expect(option.isRemoteDestination == (choice == .cloud))
+            }
+        }
+        let cloud = RouteCatalog.geminiFlash(for: .planning)
+        SetupModelChoice.choose(cloud, in: model)
+        #expect(model.noRemoteSharing)
+        #expect(model.legacyProviderChainString == "fake:demo")
+        model.selectRoute(RouteCatalog.ollamaQwenVL(for: .verification), for: .verification)
+        let routes = model.roleRoutes
+        SetupModelChoice.choose(cloud, in: model)
+        #expect(model.roleRoutes == routes)
+        #expect(model.noRemoteSharing)
+    }
+
+    @Test func modelBrowserAndKeyDestination() throws {
+        _ = NSApplication.shared
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let secrets = InMemorySecretStore()
+        let model = makeModel(defaults, secrets: secrets)
+        var browser = SetupModelBrowser()
+        func press(_ choice: SetupModelChoice) throws {
+            let row = SetupChoiceButton(choice: choice, model: model,
+                browser: Binding(get: { browser }, set: { browser = $0 }))
+            let host = NSHostingView(rootView: row)
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 476, height: 60),
+                                  styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            window.contentView = host
+            #expect(!window.isVisible)
+            host.layoutSubtreeIfNeeded()
+            _ = host.fittingSize
+            let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            row.activate()
+        }
+        let original = model.roleRoutes
+        try press(.local)
+        #expect(browser.browsing == .local && model.roleRoutes == original)
+        browser.select("ollama:llama3.2", from: .local, model: model)
+        #expect(model.legacyProviderChainString == "ollama:llama3.2")
+        try press(.cloud)
+        #expect(model.roleRoutes[.planning]?.keyEnvVar == nil)
+        let cloud = RouteCatalog.openRouterGPT41Mini(for: .planning)
+        browser.select(cloud.providerSpec, from: .cloud, model: model)
+        let account = try #require(model.roleRoutes[.planning]?.keyEnvVar)
+        #expect(account == "OPENROUTER_API_KEY")
+        #expect(SetupAgentKeyEditor.title(for: account) == "OpenRouter API key")
+        #expect(SetupAgentKeyEditor.title(for: "CUSTOM_SECRET") == "CUSTOM_SECRET")
+        #expect(secrets.configuredAccounts(BrainProcessManager.knownKeyEnvVars).isEmpty)
+        let saved = SetupAgentKeyEditor.save("fixture", account: account, model: model)
+        #expect(saved && model.apiKeyInput.isEmpty)
+        #expect(try secrets.getSecret(for: account) == "fixture")
+        #expect(try secrets.getSecret(for: "OPENAI_API_KEY") == nil)
+        #expect(model.noRemoteSharing)
+        try press(.offline)
+        #expect(model.roleRoutes[.planning]?.providerSpec == "fake:demo")
+    }
+
+    @Test func shortWindowInteraction() throws {
+        _ = NSApplication.shared
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = makeModel(defaults)
+        SetupModelChoice.choose(RouteCatalog.ollamaQwenVL(for: .planning), in: model)
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        let view = OnboardingView(model: model, session: session, close: {}).frame(width: 540, height: 460)
+        let host = NSHostingView(rootView: view)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: 460),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        func scrollView(_ view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView { return scroll }
+            for child in view.subviews {
+                if let found = scrollView(child) { return found }
+            }
+            return nil
+        }
+        let scroll = try #require(scrollView(host))
+        let document = try #require(scroll.documentView)
+        let bottom = document.bounds.height - scroll.contentView.bounds.height
+        #expect(bottom > 0)
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: bottom))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        #expect(scroll.documentVisibleRect.minY > 0)
+        scroll.contentView.scroll(to: .zero)
+        scroll.reflectScrolledClipView(scroll.contentView)
+        #expect(scroll.documentVisibleRect.minY == 0)
+        #expect(!window.isVisible)
     }
 }

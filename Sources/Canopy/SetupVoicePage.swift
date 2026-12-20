@@ -39,11 +39,6 @@ public struct SetupVoicePage: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Start recording separately in the assistant. You can review the text before sending.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
             VStack(spacing: 0) {
                 textOnlyRow
                 divider
@@ -52,8 +47,8 @@ public struct SetupVoicePage: View {
             .background(RoundedRectangle(cornerRadius: 12).fill(Color.primary.opacity(0.04)))
             .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.primary.opacity(0.12), lineWidth: 1))
 
-            Text("You can type in English, Hindi or Hinglish. Speech recognition depends on the languages and tools available on this Mac.")
-                .font(.callout).foregroundStyle(.secondary)
+            Text("Start recording in the assistant and review the text before sending.")
+                .font(.body).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
             DisclosureGroup("Speech recognition preferences") {
@@ -96,7 +91,7 @@ public struct SetupVoicePage: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Text only")
                     .font(.body.weight(.semibold))
-                Text("Type in English or Hindi. Replies stay on screen.")
+                Text("Type in English, Hindi or Hinglish.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
@@ -111,7 +106,7 @@ public struct SetupVoicePage: View {
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.vertical, 12)
     }
 
     private var microphoneRow: some View {
@@ -126,8 +121,8 @@ public struct SetupVoicePage: View {
                 Text("Microphone input")
                     .font(.body.weight(.semibold))
                 Text(granted
-                    ? "System permission is allowed. Recording is a separate action."
-                    : "System permission is not allowed. Typed input still works.")
+                    ? "Microphone permission granted."
+                    : "Requires microphone permission.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -151,7 +146,7 @@ public struct SetupVoicePage: View {
             .accessibilityHint("Opts in to voice input. Does not start the microphone or request access by itself.")
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.vertical, 12)
     }
 
     private func routeRow(_ option: RoleRouteConfiguration) -> some View {
@@ -181,7 +176,7 @@ public struct SetupVoicePage: View {
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.vertical, 12)
     }
 
     private var languageList: some View {

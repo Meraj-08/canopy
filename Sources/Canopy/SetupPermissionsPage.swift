@@ -57,7 +57,7 @@ public struct SetupPermissionsPage: View {
                 if focus[index] == .done {
                     foldedRow(permission)
                 } else {
-                    openRow(permission, current: focus[index] == .current, access: access)
+                    openRow(permission, access: access)
                 }
             }
 
@@ -92,9 +92,9 @@ public struct SetupPermissionsPage: View {
 
     private func limitNote(granted: Bool) -> String {
         if granted {
-            return "Those three are allowed. Typed input still works if voice stays off. Continue does not grant anything else."
+            return "Microphone use still requires a separate choice on the Voice page."
         }
-        return "You can type and practice without these permissions. If macOS asks you to quit and reopen, setup returns here."
+        return "If macOS asks you to restart Canopy, setup resumes here."
     }
 
     private func foldedRow(_ permission: CanopyPermission) -> some View {
@@ -115,15 +115,15 @@ public struct SetupPermissionsPage: View {
         .accessibilityLabel("\(permission.rawValue): allowed")
     }
 
-    private func openRow(_ permission: CanopyPermission, current: Bool, access: SetupMicrophoneAccess) -> some View {
+    private func openRow(_ permission: CanopyPermission, access: SetupMicrophoneAccess) -> some View {
         let action = SetupPermissionActions.button(
             permission: permission,
             granted: false,
             microphone: access,
             canPromptMicrophone: Bundle.main.object(forInfoDictionaryKey: "NSMicrophoneUsageDescription") != nil
         )
-        return SetupRowCard(emphasized: current) {
-            HStack(alignment: .center, spacing: 12) {
+        return SetupRowCard() {
+            HStack(alignment: .center, spacing: 9) {
                 Image(systemName: icon(permission))
                     .font(.body.weight(.semibold))
                     .frame(width: 32, height: 32)
@@ -142,8 +142,8 @@ public struct SetupPermissionsPage: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                Spacer(minLength: 8)
-                Text(current ? "Next" : "Not yet")
+                Spacer(minLength: 0)
+                Text("Not allowed")
                     .font(.callout.weight(.semibold))
                     .foregroundStyle(.secondary)
                     .accessibilityLabel("\(permission.rawValue): not allowed yet")

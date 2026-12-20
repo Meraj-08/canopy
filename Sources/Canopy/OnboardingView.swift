@@ -72,11 +72,11 @@ struct OnboardingView: View {
 
     private var copy: (title: String, subtitle: String) {
         switch model.page {
-        case .agent: ("Meet Pip, your Canopy guide", "Pip can show you where to click. Practice previewing, stopping and undoing a sample edit without giving access to your Mac.")
+        case .agent: ("Meet Pip, your Canopy guide", "Choose how Pip helps. You can practice a guided edit without giving access to your Mac.")
         case .share: ("What gets shared", "Review who can receive your data. Continuing sends nothing.")
-        case .permissions: ("Choose what to allow", "You can practice without granting access and change this later.")
+        case .permissions: ("Choose what to allow", "These permissions are optional. You can change them later.")
         case .voice: ("Type or speak", "Voice is optional input. Canopy replies in writing.")
-        case .practice: ("Practice with Pip", "Try a sample edit here, or finish setup whenever you like.")
+        case .practice: ("Practice with Pip", "Try a safe edit in this window, or save and finish to skip practice.")
         }
     }
 
@@ -154,9 +154,9 @@ struct OnboardingView: View {
         VStack(spacing: 8) {
             if model.page == .practice {
                 Text(session.canApplySetup
-                     ? "Saving replaces the model and backup choice for your next task."
+                     ? "Save applies your model and fallback choices to the next task."
                      : "Stop the active task or stream before saving.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.callout).foregroundStyle(.secondary)
             }
             HStack(spacing: 16) {
                 if model.page != .agent {
@@ -170,19 +170,34 @@ struct OnboardingView: View {
                     Button("Skip") { model.advance(skipping: true) }
                         .accessibilityHint(model.page == .agent ? "Review sharing next" : "Go to optional practice")
                 }
-                Button(primary) {
-                    if model.page == .practice {
-                        if !session.applySetup(model) { conflict = true } else { close() }
+                Group {
+                    if model.page == .practice && !model.practiceState.allMilestonesCompleted {
+                        Button(primary) { finish() }
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(session.canApplySetup ? blue : .secondary)
+                            .padding(.horizontal, 16).frame(height: 38)
+                            .background(blue.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(blue.opacity(0.55)))
                     } else {
-                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { model.advance() }
+                        Button(primary) {
+                            if model.page == .practice {
+                                finish()
+                            } else {
+                                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { model.advance() }
+                            }
+                        }
+                        .buttonStyle(SetupPrimaryStyle())
                     }
                 }
-                .buttonStyle(SetupPrimaryStyle())
-                .keyboardShortcut(.defaultAction)
                 .disabled(model.page == .practice && !session.canApplySetup)
             }
-            .buttonStyle(.borderless)
+            .buttonStyle(.plain)
+            .foregroundStyle(.primary.opacity(0.76))
         }
+    }
+
+    private func finish() {
+        if !session.applySetup(model) { conflict = true } else { close() }
     }
 }
 

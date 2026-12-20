@@ -25,25 +25,29 @@ public struct SetupPracticePage: View {
         let practice = model.practiceState
         VStack(alignment: .leading, spacing: 10) {
             target(practice)
-            DisclosureGroup("Preview a request locally") {
-                preview.padding(.top, 6)
-            }
-            DisclosureGroup("Practice history and summary") {
-                VStack(alignment: .leading, spacing: 8) {
-                    feedback(practice)
-                    Button("Write summary") { model.generateWrittenReadinessSummary() }
-                    if let summary = practice.writtenReadinessSummary {
-                        Text(summary).font(.caption.monospaced()).textSelection(.enabled)
+            DisclosureGroup("More practice tools and troubleshooting") {
+                VStack(alignment: .leading, spacing: 10) {
+                    DisclosureGroup("Preview a request locally") {
+                        preview.padding(.top, 6)
                     }
-                }.padding(.top, 6)
+                    DisclosureGroup("Practice history and summary") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            feedback(practice)
+                            Button("Write summary") { model.generateWrittenReadinessSummary() }
+                            if let summary = practice.writtenReadinessSummary {
+                                Text(summary).font(.caption.monospaced()).textSelection(.enabled)
+                            }
+                        }.padding(.top, 6)
+                    }
+                    DisclosureGroup {
+                        preflight
+                    } label: {
+                        Text("Preflight and troubleshooting")
+                            .font(.callout.weight(.semibold))
+                    }
+                    .accessibilityHint("Shows nonmutating checks. Opening it does not run them or change the Mac.")
+                }.padding(.top, 8)
             }
-            DisclosureGroup {
-                preflight
-            } label: {
-                Text("Preflight and troubleshooting")
-                    .font(.callout.weight(.semibold))
-            }
-            .accessibilityHint("Shows nonmutating checks. Opening it does not run them or change the Mac.")
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
     }
@@ -97,12 +101,13 @@ public struct SetupPracticePage: View {
                     Text(practice.connectionKind.isLiveConnection ? practice.connectionKind.badgeLabel : "Local simulation")
                         .font(.callout).foregroundStyle(.secondary)
                 }
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(practice.currentContent)
-                    if step == .edit {
-                        Label(practice.proposedContent, systemImage: "arrow.turn.down.right")
-                            .foregroundStyle(blue)
-                            .accessibilityLabel("Proposed text, \(practice.proposedContent)")
+                VStack(alignment: .leading, spacing: 8) {
+                    if step == .edit || practice.appliedChange && !practice.triedSupportedUndo {
+                        noteLine("Before", practice.initialContent, highlighted: false)
+                        noteLine(step == .edit ? "Preview" : "After",
+                                 step == .edit ? practice.proposedContent : practice.currentContent, highlighted: true)
+                    } else {
+                        noteLine(step == .complete ? "Restored" : "Current", practice.currentContent, highlighted: false)
                     }
                 }
                 .fixedSize(horizontal: false, vertical: true)
@@ -119,13 +124,19 @@ public struct SetupPracticePage: View {
                     .accessibilityAddTraits(.updatesFrequently)
                 HStack {
                     if step != .stop {
-                        Button(step.action) { step.perform(model) }
-                            .buttonStyle(.bordered)
-                            .tint(blue)
-                            .disabled(blocked)
+                        if step == .complete {
+                            Button(step.action) { step.perform(model) }
+                        } else {
+                            Button(step.action) { step.perform(model) }
+                                .buttonStyle(SetupPrimaryStyle())
+                                .disabled(blocked)
+                        }
                     }
                     if step == .stop || step == .edit {
                         Button("Stop", role: .destructive) { model.triggerStopInterruptDuringPractice() }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.red)
+                            .controlSize(.large)
                             .keyboardShortcut(".", modifiers: [.command])
                             .accessibilityHint("Stop practice with Command-period.")
                     }
@@ -134,6 +145,16 @@ public struct SetupPracticePage: View {
                 }
             }.padding(.vertical, 4)
         }
+    }
+
+    private func noteLine(_ label: String, _ text: String, highlighted: Bool) -> some View {
+        HStack(spacing: 10) {
+            Text(label).font(.callout.weight(.medium)).foregroundStyle(.secondary)
+                .frame(width: 65, alignment: .leading)
+            Text(text).font(.system(size: 15, weight: highlighted ? .semibold : .regular))
+                .foregroundStyle(highlighted ? blue : .primary)
+        }
+        .accessibilityElement(children: .combine)
     }
 
     private func feedback(_ practice: DisposablePracticeState) -> some View {
@@ -288,9 +309,9 @@ enum PracticeStep: Int {
 
     var instruction: String {
         switch self {
-        case .guide: "Ask Pip to point out the note without editing it."
+        case .guide: "Move the check-in to 3 PM. First, let Pip highlight the note."
         case .consent: "Pip highlighted the note. Allow control of just this sample to preview an edit."
-        case .edit: "The second line is a preview. Apply it here or stop without changing the note."
+        case .edit: "Check the new time. Stop now to leave the note unchanged."
         case .stop: "Pip edited the sample. Press Stop to end practice control."
         case .verify: "Control stopped. Check the note against the preview."
         case .undo: "The note matches the preview. Undo to bring back the original."
@@ -301,7 +322,7 @@ enum PracticeStep: Int {
 
     var action: String {
         switch self {
-        case .guide: "Highlight note"
+        case .guide: "Start practice"
         case .consent: "Allow practice control"
         case .edit: "Apply practice edit"
         case .stop: "Stop"
