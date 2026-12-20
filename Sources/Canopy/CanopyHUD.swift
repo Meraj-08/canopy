@@ -335,12 +335,10 @@ struct CanopyHUD: View {
     }
 
     private func reviewTranscript(_ text: String) {
-        expanded = true
         if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             draft = text
             reviewingVoice = true
             voiceOpen = false
-            focusComposer()
         } else {
             transcript = text
         }
