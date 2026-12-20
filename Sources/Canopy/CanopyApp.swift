@@ -9,8 +9,7 @@ final class MenuBarPopoverModel: ObservableObject {
 @main
 struct CanopyApp: App {
     @StateObject private var popover = MenuBarPopoverModel()
-    @StateObject private var liveSession = LiveSessionController()
-    @StateObject private var telemetryModel = TelemetryDashboardModel()
+    @NSApplicationDelegateAdaptor(CanopyAppDelegate.self) private var delegate
 
     init() {
         if CommandLine.arguments.contains("--mascot-render-test") {
@@ -19,36 +18,22 @@ struct CanopyApp: App {
     }
 
     var body: some Scene {
-        Window("Canopy", id: "main") {
-            WorkspaceView(liveSession: liveSession)
-                .onAppear { NSApp.activate(ignoringOtherApps: true) }
-        }.windowResizability(.contentSize)
-
-        Window("Canopy Setup", id: "onboarding") {
-            OnboardingView {
-                NSApp.keyWindow?.close()
-            }
-        }.windowResizability(.contentSize)
-
-        Window("Canopy Telemetry & Safety", id: "telemetry") {
-            TelemetryDashboardView(model: telemetryModel) {
-                liveSession.emergencyStop()
-            }
-            .onAppear {
-                telemetryModel.syncFromLiveSession(
-                    spentUSD: liveSession.spentUSD,
-                    maxUSD: liveSession.maxUSD,
-                    redactionCount: liveSession.redactionCount
-                )
-            }
-        }.windowResizability(.contentSize)
-
         Settings {
-            CanopySettingsView(liveSession: liveSession)
+            CanopySettingsView(liveSession: delegate.liveSession)
+        }
+        .commands {
+            CommandGroup(after: .newItem) {
+                Button("Show Assistant", action: delegate.showAssistant)
+                Button("Open Workspace", action: delegate.openWorkspace)
+                Button("Open Setup", action: delegate.openSetup)
+                Button("Open Telemetry & Safety", action: delegate.openTelemetry)
+            }
         }
 
         MenuBarExtra("Canopy", systemImage: "leaf.fill") {
-            MenuBarHost(popover: popover, liveSession: liveSession)
+            MenuBarHost(popover: popover, liveSession: delegate.liveSession, assistant: delegate.assistant,
+                        shortcut: delegate.shortcut, openWorkspace: delegate.openWorkspace,
+                        openSetup: delegate.openSetup)
         }
         .menuBarExtraStyle(.window)
     }
@@ -57,7 +42,10 @@ struct CanopyApp: App {
 private struct MenuBarHost: View {
     @ObservedObject var popover: MenuBarPopoverModel
     @ObservedObject var liveSession: LiveSessionController
-    @Environment(\.openWindow) private var openWindow
+    @ObservedObject var assistant: AssistantPanelController
+    @ObservedObject var shortcut: AssistantShortcutController
+    var openWorkspace: () -> Void
+    var openSetup: () -> Void
 
     var body: some View {
         VStack(spacing: 0) {
@@ -87,14 +75,8 @@ private struct MenuBarHost: View {
                 },
                 onUndo: { liveSession.requestUndo() },
                 onStop: { liveSession.emergencyStop() },
-                onOpenMain: {
-                    openWindow(id: "main")
-                    NSApp.activate(ignoringOtherApps: true)
-                },
-                onOpenOnboarding: {
-                    openWindow(id: "onboarding")
-                    NSApp.activate(ignoringOtherApps: true)
-                }
+                onOpenMain: openWorkspace,
+                onOpenOnboarding: openSetup
             )
             PlannerModelPicker(session: liveSession)
                 .controlSize(.small)
@@ -112,15 +94,37 @@ private struct MenuBarHost: View {
             }
             Divider()
             HStack {
-                Spacer()
-                Button("Quit Canopy") {
-                    liveSession.shutdownOnQuit()
-                    NSApp.terminate(nil)
+                Button("Show Assistant") { assistant.showCompact() }
+                if assistant.isVisible {
+                    Button("Hide Assistant") { assistant.hide() }
                 }
-                .controlSize(.small)
+                Spacer()
+                SettingsLink()
             }
+            .controlSize(.small)
             .padding(.horizontal, 14)
-            .padding(.vertical, 8)
+            .padding(.vertical, 6)
+            HStack {
+                Menu("Shortcut") {
+                    Picker("Global assistant shortcut", selection: Binding(
+                        get: { shortcut.preferred }, set: shortcut.select
+                    )) {
+                        ForEach(AssistantShortcut.allCases, id: \.self) {
+                            Text($0.title).tag($0)
+                        }
+                    }
+                }
+                .accessibilityHelp(shortcut.status)
+                Text(shortcut.status)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                Button("Quit Canopy") { NSApp.terminate(nil) }
+            }
+            .controlSize(.small)
+            .padding(.horizontal, 14)
+            .padding(.bottom, 8)
         }
     }
 }
