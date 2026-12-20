@@ -10,6 +10,8 @@ public struct MenuBarPopoverView: View {
     public let isRunning: Bool
     public let canSubmit: Bool
     public let canUndo: Bool
+    public let recipientDisclosure: MenuBarRecipientDisclosure
+    public let onOpenDiagnostics: (() -> Void)?
     public let spentUSD: Double
     public let maxUSD: Double
     public let redactionCount: Int
@@ -27,6 +29,8 @@ public struct MenuBarPopoverView: View {
         isRunning: Bool,
         canSubmit: Bool = true,
         canUndo: Bool = false,
+        recipientDisclosure: MenuBarRecipientDisclosure = .unavailable,
+        onOpenDiagnostics: (() -> Void)? = nil,
         spentUSD: Double = 0.0,
         maxUSD: Double = 2.0,
         redactionCount: Int = 0,
@@ -46,6 +50,8 @@ public struct MenuBarPopoverView: View {
         self.spentUSD = spentUSD
         self.maxUSD = maxUSD
         self.redactionCount = redactionCount
+        self.recipientDisclosure = recipientDisclosure
+        self.onOpenDiagnostics = onOpenDiagnostics
         self.onRun = onRun
         self.onUndo = onUndo
         self.onStop = onStop
@@ -102,6 +108,11 @@ public struct MenuBarPopoverView: View {
                 }
             }
 
+            RecipientDisclosureCard(
+                disclosure: recipientDisclosure,
+                onOpenDiagnostics: onOpenDiagnostics
+            )
+
             HStack(spacing: 8) {
                 Button("Undo", action: onUndo)
                     .controlSize(.small)
@@ -120,5 +131,85 @@ public struct MenuBarPopoverView: View {
         }
         .padding(14)
         .frame(width: 340)
+    }
+}
+
+private struct RecipientDisclosureCard: View {
+    let disclosure: MenuBarRecipientDisclosure
+    let onOpenDiagnostics: (() -> Void)?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Image(systemName: iconName)
+                    .font(.caption2)
+                    .foregroundStyle(accentColor)
+                Text(disclosure.headline)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(disclosure.tone == .caution ? .primary : .secondary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                if let onOpenDiagnostics {
+                    Button("Diagnostics…", action: onOpenDiagnostics)
+                        .font(.caption2)
+                        .buttonStyle(.link)
+                        .accessibilityLabel("Open Diagnostics and data recipients")
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                disclosureRow("Planner", value: disclosure.plannerLabel)
+                if let fallbackLabel = disclosure.fallbackLabel {
+                    Text(fallbackLabel)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                disclosureRow("Voice", value: disclosure.voiceLabel)
+                disclosureRow("Window", value: disclosure.windowLabel)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(disclosure.accessibilitySummary)
+
+            if let footnote = disclosure.footnote {
+                Text(footnote)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func disclosureRow(_ label: String, value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 4) {
+            Text("\(label):")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.caption2)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var iconName: String {
+        switch disclosure.tone {
+        case .neutral: "info.circle"
+        case .local: "lock.shield"
+        case .active: "arrow.up.right.circle"
+        case .caution: "exclamationmark.triangle"
+        }
+    }
+
+    private var accentColor: Color {
+        switch disclosure.tone {
+        case .neutral: .secondary
+        case .local: .green
+        case .active: .blue
+        case .caution: .orange
+        }
     }
 }
