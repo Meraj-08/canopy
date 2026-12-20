@@ -59,6 +59,7 @@ struct ShortcutGesture {
     enum Phase { case idle, tap, waiting, holding, consumed }
     private(set) var phase = Phase.idle
     private var started = ContinuousClock.now
+    private var eligible = false
 
     mutating func down(enabled: Bool, available: Bool, now: ContinuousClock.Instant = .now) -> Bool {
         guard phase == .idle else { return false }
@@ -68,7 +69,6 @@ struct ShortcutGesture {
         return true
     }
 
-    private var eligible = false
     mutating func begin(available: Bool) -> Bool {
         guard phase == .waiting else { return false }
         phase = eligible && available ? .holding : .consumed
@@ -152,7 +152,7 @@ final class AssistantShortcutController: NSObject, ObservableObject {
         watchdog = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
             guard let self, !Task.isCancelled else { return }
-            guard self.chordDown, !self.gesture.expired() else { return self.revoke() }
+            guard self.chordDown, !self.gesture.expired() else { return self.lostRelease() }
             if self.gesture.begin(available: self.available) {
                 self.assistant.showExpanded()
                 self.session.workspaceRecording = false
@@ -171,11 +171,11 @@ final class AssistantShortcutController: NSObject, ObservableObject {
                 if !self.chordDown {
                     // Give Carbon a turn to deliver the normal release.
                     do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
-                    self.revoke()
+                    self.lostRelease()
                     return
                 }
                 if self.gesture.expired() {
-                    self.cancelHold()
+                    if self.gesture.phase == .holding { self.cancelHold() }
                     return
                 }
                 if self.session.isRunning || self.session.liveEnabled {
@@ -185,10 +185,16 @@ final class AssistantShortcutController: NSObject, ObservableObject {
         }
     }
 
+    private func lostRelease() {
+        // A busy gesture does not own the previous clip still transcribing.
+        if gesture.release() == .holding { cancelHold() }
+        watchdog = nil
+    }
+
     private func released() {
         watchdog?.cancel()
         watchdog = nil
-        if gesture.expired() || (gesture.phase == .holding && (session.isRunning || session.liveEnabled)) {
+        if gesture.phase == .holding && (gesture.expired() || session.isRunning || session.liveEnabled) {
             cancelHold()
         }
         switch gesture.release() {

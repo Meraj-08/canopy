@@ -69,6 +69,21 @@ struct HoldToTalkTests {
         }
     }
 
+    @Test func lostReleaseClearsOwnershipBeforeRetry() {
+        var gesture = ShortcutGesture()
+        _ = gesture.down(enabled: true, available: false)
+        _ = gesture.begin(available: false)
+        let lost = gesture.release()
+        #expect(lost != .holding)
+        let retry = gesture.down(enabled: true, available: true)
+        #expect(retry)
+        _ = gesture.begin(available: true)
+        let owned = gesture.release()
+        #expect(owned == .holding)
+        let stale = gesture.release()
+        #expect(stale == .idle)
+    }
+
     @MainActor @Test func releaseOnlyStagesForReview() {
         var gesture = ShortcutGesture()
         _ = gesture.down(enabled: true, available: true)
