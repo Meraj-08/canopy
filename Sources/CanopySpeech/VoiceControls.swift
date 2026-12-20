@@ -265,17 +265,32 @@ package final class VoiceSession: ObservableObject {
         }
     }
 
+    package func beginShortcut(stillHeld: @escaping @MainActor () -> Bool,
+                               _ deliver: @escaping @MainActor (String) -> Void) -> UUID? {
+        guard let token = start(requiresWake: false, stillHeld: stillHeld, deliver) else { return nil }
+        pressToken = token
+        return token
+    }
+
+    package func ownsShortcut(_ token: UUID) -> Bool { state.id == token }
+
+    package func endShortcut(_ token: UUID, review: Bool) {
+        guard ownsShortcut(token) else { return }
+        if review { requestReview(token) } else { stop() }
+    }
+
     @discardableResult
-    func start(requiresWake: Bool, _ deliver: @escaping @MainActor (String) -> Void) -> UUID? {
+    func start(requiresWake: Bool, stillHeld: (@MainActor () -> Bool)? = nil,
+               _ deliver: @escaping @MainActor (String) -> Void) -> UUID? {
         guard let token = state.begin() else { return nil }
         status = "Checking permissions…"
         self.deliver = deliver
         self.requiresWake = requiresWake
-        Task { await prepareRecording(token) }
+        Task { await prepareRecording(token, stillHeld: stillHeld) }
         return token
     }
 
-    private func prepareRecording(_ token: UUID) async {
+    private func prepareRecording(_ token: UUID, stillHeld: (@MainActor () -> Bool)?) async {
         guard state.id == token else { return }
         guard Bundle.main.object(forInfoDictionaryKey: "NSMicrophoneUsageDescription") != nil else {
             return fail("Use the bundled Canopy app for voice commands.")
@@ -284,10 +299,15 @@ package final class VoiceSession: ObservableObject {
             guard Bundle.main.object(forInfoDictionaryKey: "NSSpeechRecognitionUsageDescription") != nil else {
                 return fail("Missing speech usage description.")
             }
-            let authorized = await withCheckedContinuation { continuation in
-                SFSpeechRecognizer.requestAuthorization { @Sendable result in
-                    continuation.resume(returning: result == .authorized)
+            let authorized: Bool
+            if stillHeld == nil {
+                authorized = await withCheckedContinuation { continuation in
+                    SFSpeechRecognizer.requestAuthorization { @Sendable result in
+                        continuation.resume(returning: result == .authorized)
+                    }
                 }
+            } else {
+                authorized = SFSpeechRecognizer.authorizationStatus() == .authorized
             }
             guard state.id == token else { return }
             guard authorized else { return fail("Enable Speech Recognition in Privacy & Security.") }
@@ -301,9 +321,15 @@ package final class VoiceSession: ObservableObject {
             return fail("Install whisper-cli and select a multilingual model or type your command.")
         }
 
-        let authorized = await AVCaptureDevice.requestAccess(for: .audio)
+        let authorized: Bool
+        if stillHeld == nil {
+            authorized = await AVCaptureDevice.requestAccess(for: .audio)
+        } else {
+            authorized = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+        }
         guard state.id == token else { return }
         guard authorized else { return fail("Enable Microphone in Privacy & Security.") }
+        if let stillHeld, !stillHeld() { return stop() }
         guard inputDevice.start(onInterruption: { [weak self] in
             guard let self, self.state.id == token else { return }
             self.fail(VoiceInputDeviceMonitor.interruptionMessage)

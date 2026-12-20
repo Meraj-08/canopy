@@ -19,9 +19,9 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         openSetup: { [weak self] in self?.openSetup() },
         openSettings: { [weak self] in self?.openSettings() }
     )
-    private(set) lazy var shortcut = AssistantShortcutController { [weak self] in
-        self?.assistant.toggle()
-    }
+    private(set) lazy var shortcut = AssistantShortcutController(
+        assistant: assistant, session: liveSession
+    )
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let setup = startupWindow(
