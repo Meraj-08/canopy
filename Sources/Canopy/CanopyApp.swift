@@ -35,6 +35,11 @@ struct CanopyApp: App {
     }
 }
 
+@MainActor
+private final class MenuBarPresentation: ObservableObject {
+    @Published var showingDiagnostics = false
+}
+
 private struct MenuBarHost: View {
     @ObservedObject var draft: GoalDraft
     @ObservedObject var liveSession: LiveSessionController
@@ -43,6 +48,7 @@ private struct MenuBarHost: View {
     var openWorkspace: () -> Void
     var openSetup: () -> Void
     var openSettings: () -> Void
+    @StateObject private var presentation = MenuBarPresentation()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -63,6 +69,8 @@ private struct MenuBarHost: View {
                 isRunning: liveSession.isRunning,
                 canSubmit: liveSession.canSubmitDraft,
                 canUndo: liveSession.canRequestUndo,
+                recipientDisclosure: MenuBarRecipientDisclosure.from(liveSession: liveSession),
+                onOpenDiagnostics: { presentation.showingDiagnostics = true },
                 spentUSD: liveSession.spentUSD,
                 maxUSD: liveSession.maxUSD,
                 redactionCount: liveSession.redactionCount,
@@ -133,6 +141,9 @@ private struct MenuBarHost: View {
             .controlSize(.small)
             .padding(.horizontal, 14)
             .padding(.bottom, 8)
+        }
+        .sheet(isPresented: $presentation.showingDiagnostics) {
+            CanopyDiagnosticsView(liveSession: liveSession)
         }
     }
 }
