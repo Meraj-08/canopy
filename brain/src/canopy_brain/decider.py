@@ -1,18 +1,24 @@
-"""Fast typed Decision Engine for bounded, parallel agent judgments.
-
-Answers bounded questions (`is_for_me`, `is_step_done`, `is_risky`, `is_plan_stale`,
-`verify_evidence`) in milliseconds without waking the heavy planner model.
-"""
+"""Local decisions and optional, veto-only text model checks."""
 
 from __future__ import annotations
 
+import asyncio
+import json
 import re
 import time
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
-from .multilingual import correction_date
+import httpx
+
+from .commands import CommandKind
+from .decision_adapters import DecisionConfig, Question, RiskChoice, ask
+from .egress import EgressPolicy
+from .guardrails import PrivacyShieldScrubber, normalize_obfuscated_text
+from .multilingual import correction_date, is_urgent_stop
+from .providers import BudgetExceededError, BudgetGuard
+from .safety import PrivacyShield
 
 
 class DecisionKind(str, Enum):
@@ -31,6 +37,7 @@ class Decision:
     reason: str
     latency_ms: float
     backend: str = "local"
+    choice: RiskChoice | None = None
 
 
 SIDE_CONVERSATION_RE = re.compile(
@@ -49,91 +56,184 @@ HIGH_RISK_TEXT_RE = re.compile(
 )
 
 
-class DecisionEngine:
-    """Fast local heuristic + pluggable remote structured decider."""
+_QUESTIONS = {
+    DecisionKind.IS_FOR_ME: Question("is_for_me", "Is this speech a request directed at Canopy, not side talk?"),
+    DecisionKind.IS_RISKY: Question("is_risky", "Classify the potential impact of this action.", risk_choice=True),
+    DecisionKind.IS_PLAN_STALE: Question(
+        "is_plan_stale", "Does frame drift suggest a stale plan despite matching context? "
+        "Prefer material revision checks over raw frame counts."
+    ),
+    DecisionKind.IS_STEP_DONE: Question(
+        "is_step_done", "Does this observation support a completed effect, without a failure or contradiction?"
+    ),
+    DecisionKind.VERIFY_EVIDENCE: Question(
+        "verify_evidence", "Does the observation establish the expected state, without negation or contradiction?"
+    ),
+}
+_CAUTION_TRUE = {DecisionKind.IS_RISKY, DecisionKind.IS_PLAN_STALE}
+_PRIVATE = re.compile(
+    r"password|passphrase|passcode|api[ _-]?key|secret|bearer|authorization|token|private key|"
+    r"\botp\b|\bpin\b|\bsk-|\bdata:|base64|[a-z0-9+/=_-]{32,}"
+)
 
-    def __init__(self, backend: str = "local") -> None:
-        self.backend = backend
+
+def _text(context: dict, key: str) -> str:
+    value = context.get(key, "")
+    if type(value) is not str:
+        raise ValueError("Expected text")
+    return value.strip()
+
+
+def _drift(context: dict) -> int:
+    plan = context.get("plan_frame_seq", 0)
+    current = context.get("current_frame_seq", 0)
+    if (type(plan) is not int or type(current) is not int or not 0 <= plan <= current
+            or ("plan_frame_seq" in context) != ("current_frame_seq" in context)):
+        raise ValueError("Invalid frame sequence")
+    return current - plan
+
+
+def _projection(kind: DecisionKind, context: dict, privacy: PrivacyShield) -> str:
+    """Explicit projection only. Never serialize the caller's context or command arguments."""
+    if kind == DecisionKind.IS_PLAN_STALE:
+        return json.dumps(dict(frame_drift=_drift(context), material_checked="plan_material_revision" in context))
+    if kind == DecisionKind.IS_RISKY:
+        action = CommandKind(_text(context, "line").split(maxsplit=1)[0].lower()).value
+        fields = {"action": action, "element_label": _text(context, "element_label")}
+    elif kind == DecisionKind.IS_FOR_ME:
+        fields = {"transcript": _text(context, "transcript")}
+    elif kind == DecisionKind.VERIFY_EVIDENCE:
+        fields = {"expected": _text(context, "expect"), "observed": _text(context, "actual")}
+    elif "expected" in context:
+        fields = {"expected": _text(context, "expected"), "observed": _text(context, "observed_text")}
+    else:
+        fields = {"evidence": _text(context, "evidence")}
+
+    for text in fields.values():
+        if len(text) > 1024 or not text.isprintable():
+            raise ValueError("Unbounded or non-text input")
+        normalized = normalize_obfuscated_text(text)
+        if (_PRIVATE.search(normalized) or privacy.scrub_text(text)[1]
+                or PrivacyShieldScrubber().scrub(text).hits or PrivacyShieldScrubber().scrub(normalized).hits):
+            raise ValueError("Private decision input")
+    return json.dumps(fields, ensure_ascii=False)
+
+
+class DecisionEngine:
+    """Local safety checks run first. A model may only veto or escalate."""
+
+    def __init__(self, backend: str | DecisionConfig = "local", *, budget: BudgetGuard | None = None,
+                 egress: EgressPolicy | None = None, privacy: PrivacyShield | None = None,
+                 transport: httpx.AsyncBaseTransport | None = None) -> None:
+        self.config = backend if isinstance(backend, DecisionConfig) else DecisionConfig(backend)
+        self.backend = self.config.backend
+        self.budget = budget
+        self.egress = egress
+        self.privacy = privacy or PrivacyShield()
+        self.transport = transport
 
     async def decide(self, kind: DecisionKind, context: dict[str, Any]) -> Decision:
         t0 = time.perf_counter()
+        if not isinstance(kind, DecisionKind):
+            raise ValueError("Unknown decision kind")
+        caution = kind in _CAUTION_TRUE
 
+        def result(answer: bool, confidence: float, reason: str, backend: str = "local",
+                   choice: RiskChoice | None = None) -> Decision:
+            if kind == DecisionKind.IS_RISKY and choice is None:
+                choice = RiskChoice.UNCERTAIN if answer else RiskChoice.ROUTINE
+            return Decision(kind, answer, confidence, reason, round((time.perf_counter() - t0) * 1000, 3),
+                            backend, choice)
+
+        try:
+            if not isinstance(context, dict):
+                raise ValueError("Invalid decision context")
+            local, confidence, reason = self._local(kind, context)
+        except ValueError:
+            return result(caution, 1.0, "invalid_context")
+        if (self.backend == "local" or local == caution
+                or reason in {"urgent_stop", "date_correction"}):
+            return result(local, confidence, reason)
+
+        # Never create an independent budget or silently bypass the session's egress policy.
+        if self.budget is None or self.egress is None:
+            return result(caution, 1.0, "decision_policy_missing")
+        try:
+            data = _projection(kind, context, self.privacy)
+            await asyncio.sleep(0)  # Let already queued Stop/cancellation win before dispatch.
+            answer = await ask(self.config, _QUESTIONS[kind], data, budget=self.budget, egress=self.egress,
+                               privacy=self.privacy, transport=self.transport)
+        except BudgetExceededError:
+            return result(caution, 1.0, "decision_budget_exhausted")
+        except (TimeoutError, httpx.TimeoutException):
+            return result(caution, 1.0, "decision_timeout")
+        except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError, RecursionError):
+            return result(caution, 1.0, "decision_unavailable")
+
+        if answer.confidence < 0.8:
+            return result(caution, 1.0, "decision_uncertain")
+        choice = answer.value if isinstance(answer.value, RiskChoice) else None
+        vote = choice != RiskChoice.ROUTINE if choice is not None else answer.value
+        if vote == caution:
+            return result(caution, answer.confidence, "model_caution", self.backend, choice)
+        # Agreement retains local evidence and confidence, never model-supplied prose.
+        return result(local, confidence, reason, self.backend, choice)
+
+    @staticmethod
+    def _local(kind: DecisionKind, context: dict) -> tuple[bool, float, str]:
         if kind == DecisionKind.IS_FOR_ME:
-            transcript = str(context.get("transcript", "")).strip()
-            if not transcript or len(transcript) < 2:
-                return self._make(kind, False, 0.99, "empty_transcript", t0)
+            transcript = _text(context, "transcript")
+            if is_urgent_stop(transcript):
+                return True, 1.0, "urgent_stop"
+            if len(transcript) < 2:
+                return False, 0.99, "empty_transcript"
             if SIDE_CONVERSATION_RE.search(transcript):
-                return self._make(kind, False, 0.92, "side_conversation_filtered", t0)
+                return False, 0.92, "side_conversation_filtered"
             if correction_date(transcript):
-                return self._make(kind, True, 1.0, "date_correction", t0)
+                return True, 1.0, "date_correction"
             if "canopy" in transcript.lower() or ACTIONABLE_SPEECH_RE.search(transcript):
-                return self._make(kind, True, 0.94, "actionable_intent_detected", t0)
-            # Short question directed at screen
+                return True, 0.94, "actionable_intent_detected"
             if transcript.endswith("?") or len(transcript.split()) >= 3:
-                return self._make(kind, True, 0.72, "conversational_request", t0)
-            return self._make(kind, False, 0.65, "ambiguous_fragment", t0)
-
-        if kind == DecisionKind.IS_STEP_DONE:
-            ok = bool(context.get("ok", False))
-            expected = str(context.get("expected", "")).strip().lower()
-            observed_text = str(context.get("observed_text", "")).lower()
-            if not ok:
-                return self._make(kind, False, 0.98, "command_returned_error", t0)
-            if expected:
-                matched = expected in observed_text
-                return self._make(
-                    kind,
-                    matched,
-                    0.96 if matched else 0.88,
-                    "expected_evidence_matched" if matched else "expected_evidence_missing",
-                    t0,
-                )
-            return self._make(kind, False, 1.0, "missing_effect_predicate", t0)
+                return True, 0.72, "conversational_request"
+            return False, 0.65, "ambiguous_fragment"
 
         if kind == DecisionKind.IS_RISKY:
-            line = str(context.get("line", ""))
-            label = str(context.get("element_label", ""))
-            combined = f"{line} {label}"
-            if HIGH_RISK_TEXT_RE.search(combined):
-                return self._make(kind, True, 0.93, "high_risk_pattern_detected", t0)
-            return self._make(kind, False, 0.90, "low_risk_local_action", t0)
+            line = _text(context, "line")
+            label = _text(context, "element_label")
+            if not line:
+                raise ValueError("Missing action")
+            if HIGH_RISK_TEXT_RE.search(f"{line} {label}"):
+                return True, 0.93, "high_risk_pattern_detected"
+            return False, 0.90, "low_risk_local_action"
 
         if kind == DecisionKind.IS_PLAN_STALE:
-            plan_app = str(context.get("plan_app", "")).lower()
-            current_app = str(context.get("current_app", "")).lower()
-            plan_seq = int(context.get("plan_frame_seq", 0))
-            current_seq = int(context.get("current_frame_seq", 0))
+            drift = _drift(context)
+            if not any(f"plan_{k}" in context for k in ("revision", "material_revision", "target", "app", "frame_seq")):
+                raise ValueError("Missing plan")
             for key in ("revision", "material_revision", "target"):
-                if f"plan_{key}" in context and context[f"plan_{key}"] != context.get(f"current_{key}"):
-                    return self._make(kind, True, 1.0, f"{key}_changed", t0)
-            if plan_app and current_app and plan_app != current_app:
-                return self._make(kind, True, 0.97, f"app_changed:{plan_app}->{current_app}", t0)
-            if "plan_material_revision" not in context and current_seq - plan_seq > 15:
-                return self._make(kind, True, 0.80, "frame_drift_exceeded", t0)
-            return self._make(kind, False, 0.91, "screen_context_fresh", t0)
+                if f"plan_{key}" in context or f"current_{key}" in context:
+                    plan = context.get(f"plan_{key}")
+                    current = context.get(f"current_{key}")
+                    if plan is None or type(plan) is not type(current) or plan != current:
+                        return True, 1.0, f"{key}_changed"
+            if "plan_app" in context or "current_app" in context:
+                app = _text(context, "plan_app").lower()
+                if not app or app != _text(context, "current_app").lower():
+                    return True, 0.97, "app_changed"
+            if "plan_material_revision" not in context and drift > 15:
+                return True, 0.80, "frame_drift_exceeded"
+            return False, 0.91, "screen_context_fresh"
 
-        if kind == DecisionKind.VERIFY_EVIDENCE:
-            expected = str(context.get("expect", "")).strip().lower()
-            actual = str(context.get("actual", "")).lower()
-            if not expected:
-                return self._make(kind, True, 0.8, "no_assertion", t0)
-            ok = expected in actual
-            return self._make(
-                kind,
-                ok,
-                0.98 if ok else 0.95,
-                "assertion_verified" if ok else f"assertion_failed:expected={expected!r}",
-                t0,
-            )
-
-        return self._make(kind, False, 0.5, "unknown_decision_kind", t0)
-
-    def _make(self, kind: DecisionKind, answer: bool, confidence: float, reason: str, t0: float) -> Decision:
-        return Decision(
-            kind=kind,
-            answer=answer,
-            confidence=confidence,
-            reason=reason,
-            latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
-            backend=self.backend,
-        )
+        if kind == DecisionKind.IS_STEP_DONE:
+            if context.get("ok") is not True:
+                return False, 0.98, "command_returned_error"
+            if "expected" not in context and _text(context, "evidence"):
+                return True, 0.96, "receipt_present"
+            expected, actual = _text(context, "expected"), _text(context, "observed_text")
+        else:
+            expected, actual = _text(context, "expect"), _text(context, "actual")
+        if not expected:
+            return False, 1.0, "missing_effect_predicate"
+        if expected.lower() in actual.lower():
+            return True, 0.96, "expected_evidence_matched"
+        return False, 0.88, "expected_evidence_missing"

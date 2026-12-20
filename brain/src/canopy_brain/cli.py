@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
+from .decider import DecisionConfig
 from .external_claude import (
     AUTH_METHODS as CLAUDE_EXTERNAL_AUTH_METHODS,
     ExternalClaudeError,
@@ -413,11 +414,20 @@ async def _cmd_demo() -> int:
     return 0
 
 
+def _decision_config(args: argparse.Namespace) -> DecisionConfig:
+    config = DecisionConfig(backend=args.decider, allow_text=args.decider_allow_text,
+                            allow_paid=args.decider_allow_paid, timeout_s=args.decider_timeout)
+    if args.local_only and config.allow_paid:
+        raise ValueError("--local-only blocks OpenAI Decisions")
+    return config
+
+
 async def _cmd_run(args: argparse.Namespace) -> int:
     specs = [parse_provider_spec(p) for p in args.provider.split(",")]
     mode = ExecutionMode(args.mode)
     session = BrainSession(
         providers=specs,
+        decider_backend=_decision_config(args),
         mode=mode,
         drive_consent=(mode == ExecutionMode.DRIVE),
         max_cost_usd=args.max_cost,
@@ -525,6 +535,15 @@ def main(argv: list[str] | None = None) -> int:
 
     p_run.add_argument("--local-only", action="store_true", help="Block all remote outbound destinations")
     for planner_parser in (p_run, p_serve):
+        planner_parser.add_argument("--decider", default="local", metavar="BACKEND",
+                                    help="local (default), structured:vllm:MODEL or openai:gpt-6-luna")
+        planner_parser.add_argument("--decider-allow-text", action="store_true",
+                                    help="Send bounded speech transcripts, action labels, evidence and drift "
+                                         "to the selected decision model")
+        planner_parser.add_argument("--decider-allow-paid", action="store_true",
+                                    help="Authorize paid OpenAI Decisions requests using OPENAI_API_KEY")
+        planner_parser.add_argument("--decider-timeout", type=float, default=2.0, metavar="SECONDS",
+                                    help="Per-decision deadline in seconds (default 2, maximum 30)")
         planner_parser.add_argument("--subscription-allow-cloud", action="store_true",
                                     help="Allow planner data to reach explicitly selected subscription providers")
         planner_parser.add_argument("--subscription-provider-billing", metavar="PRIMARY_ROUTE",
@@ -678,10 +697,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "serve":
         try:
             specs = [parse_provider_spec(p) for p in args.provider.split(",")]
+            decider = _decision_config(args)
             server = CanopyBrainServer(
                 host=args.host,
                 port=args.port,
                 providers=specs,
+                **({"decider_backend": decider} if decider.allow_text else {}),
                 owner_token=os.getenv("CANOPY_OWNER_TOKEN"),
                 max_cost_usd=args.max_cost,
                 local_only=args.local_only,
