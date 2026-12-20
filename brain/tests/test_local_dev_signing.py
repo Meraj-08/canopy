@@ -468,6 +468,57 @@ class LocalDevSigningTests(unittest.TestCase):
         self.assertFalse(log.exists())
         self.assert_tools_unused()
 
+    def test_relative_overrides_stay_in_the_working_directory(self) -> None:
+        decoys = self.tmp / "decoys"
+        decoys.mkdir()
+        decoy_marker = self.tmp / "decoy-marker"
+        for name in ("enum-stub", "bundle-stub"):
+            decoy = decoys / name
+            decoy.write_text(
+                "#!/bin/sh\n"
+                f"printf '%s\\n' {name} >> {decoy_marker}\n"
+                "exit 99\n",
+                encoding="utf-8",
+            )
+            decoy.chmod(decoy.stat().st_mode | stat.S_IXUSR)
+        listing = self.tmp / "relative-listing.txt"
+        listing.write_text(
+            f'  1) {"A" * 40} "{IDENTITY}"\n     1 valid identities found\n',
+            encoding="utf-8",
+        )
+        invoked = self.tmp / "relative-invoked"
+        enumerator = self.write_executable(
+            "enum-stub",
+            "#!/bin/sh\n"
+            f"printf '%s\\n' \"$0\" > {invoked}\n"
+            f"cat {listing}\n"
+            "exit 0\n",
+        )
+        bundle, log = self.write_bundle_stub()
+        relative_bundle = self.tmp / "bundle-stub"
+        relative_bundle.write_text(bundle.read_text(encoding="utf-8"), encoding="utf-8")
+        relative_bundle.chmod(relative_bundle.stat().st_mode | stat.S_IXUSR)
+        self.assertEqual(enumerator, self.tmp / "enum-stub")
+        path = os.pathsep.join((str(decoys), "/bin", "/usr/bin"))
+        self.assertNotIn(str(self.tmp), path.split(os.pathsep))
+        result = self.run_plan(
+            ["--build"],
+            env={
+                "CANOPY_LOCAL_DEV_IDENTITY": IDENTITY,
+                "CANOPY_LOCAL_DEV_IDENTITY_ENUMERATOR": "./enum-stub",
+                "CANOPY_LOCAL_DEV_BUNDLE_SCRIPT": "./bundle-stub",
+                "PATH": path,
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(log.read_text(encoding="utf-8"), IDENTITY + "\n")
+        recorded = Path(invoked.read_text(encoding="utf-8").strip())
+        self.assertTrue(recorded.is_absolute())
+        self.assertEqual(recorded.resolve(), (self.tmp / "enum-stub").resolve())
+        self.assertNotEqual(recorded.resolve(), (decoys / "enum-stub").resolve())
+        self.assertFalse(decoy_marker.exists())
+        self.assert_tools_unused()
+
     def test_invalid_override_does_not_fall_back(self) -> None:
         bundle, log = self.write_bundle_stub()
         missing_program = self.run_plan(

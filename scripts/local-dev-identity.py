@@ -156,7 +156,7 @@ def executable_file(path_text: str, label: str) -> Path:
             die(6, f"local dev {label} is invalid")
     except OSError:
         die(6, f"local dev {label} is invalid")
-    return path
+    return path.absolute()
 
 
 def enumerator_argv() -> list[str]:
