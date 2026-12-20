@@ -66,6 +66,92 @@ struct ReceiptArchiveTests {
         #expect(try archive.list() == [item])
     }
 
+    enum RecordDamage: CaseIterable {
+        case malformed, invalid, truncated
+    }
+
+    @Test(arguments: RecordDamage.allCases)
+    func damagedLegacySnapshotIsPreservedUntilRestored(_ damage: RecordDamage) throws {
+        let dir = folder()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let archive = ReceiptArchive(directory: dir)
+        let older = receipt(time: 10)
+        let newer = receipt(time: 20)
+        try archive.append(newer)
+
+        let file = dir.appendingPathComponent("receipts.json")
+        // The legacy snapshot is indivisible, unlike the current line-oriented ledger.
+        struct Snapshot: Encodable {
+            let version = 1
+            let receipts: [RunReceipt]
+        }
+        let original = try JSONEncoder().encode(Snapshot(receipts: [newer, older]))
+        let damaged: Data
+        switch damage {
+        case .malformed, .invalid:
+            var snapshot = try #require(JSONSerialization.jsonObject(with: original) as? [String: Any])
+            var records = try #require(snapshot["receipts"] as? [[String: Any]])
+            try #require(records.count == 2)
+            if damage == .malformed {
+                records[1]["actions"] = "unknown"
+            } else {
+                records[1]["actions"] = -1
+            }
+            snapshot["receipts"] = records
+            damaged = try JSONSerialization.data(withJSONObject: snapshot)
+        case .truncated:
+            let id = Data(older.id.uuidString.utf8)
+            let range = try #require(original.range(of: id))
+            damaged = Data(original.prefix(range.lowerBound + id.count / 2))
+        }
+        try damaged.write(to: file)
+
+        let reopened = ReceiptArchive(directory: dir)
+        let next = receipt(time: 30)
+        #expect(throws: ReceiptArchive.Failure.corrupt) { try reopened.list() }
+        #expect(try Data(contentsOf: file) == damaged)
+        #expect(throws: ReceiptArchive.Failure.corrupt) { try reopened.append(next) }
+        #expect(try Data(contentsOf: file) == damaged)
+
+        try original.write(to: file)
+        #expect(try reopened.list() == [newer, older])
+        try reopened.append(next)
+        #expect(try reopened.list() == [next, newer, older])
+    }
+
+    @Test(arguments: RecordDamage.allCases)
+    func damagedLedgerRecordIsQuarantinedWithoutLosingItsNeighbor(_ damage: RecordDamage) throws {
+        let dir = folder()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let archive = ReceiptArchive(directory: dir)
+        let older = receipt(time: 10)
+        let newer = receipt(time: 20)
+        try archive.append(older)
+        try archive.append(newer)
+        let file = dir.appendingPathComponent("receipts.json")
+        let lines = try String(contentsOf: file, encoding: .utf8).split(separator: "\n")
+        try #require(lines.count == 2)
+        var record = try #require(JSONSerialization.jsonObject(with: Data(lines[1].utf8)) as? [String: Any])
+        var payload = try #require(record["receipt"] as? [String: Any])
+        switch damage {
+        case .malformed: payload["actions"] = "unknown"
+        case .invalid: payload["actions"] = -1
+        case .truncated: break
+        }
+        record["receipt"] = payload
+        var broken = try JSONSerialization.data(withJSONObject: record)
+        if damage == .truncated { broken.removeLast() }
+        try (Data((String(lines[0]) + "\n").utf8) + broken).write(to: file)
+
+        let reopened = ReceiptArchive(directory: dir)
+        #expect(try reopened.list() == [newer])
+        let quarantine = dir.appendingPathComponent("receipts.quarantine")
+        #expect(try Data(contentsOf: quarantine) == broken + Data([0x0A]))
+        let next = receipt(time: 30)
+        try reopened.append(next)
+        #expect(try archive.list() == [next, newer])
+    }
+
     @Test func archiveRejectsSymlinkAndSharedStorage() throws {
         let dir = folder()
         defer { try? FileManager.default.removeItem(at: dir) }
