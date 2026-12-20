@@ -14,8 +14,9 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +44,15 @@ SPAN_DEFINITIONS: dict[str, tuple[str, str]] = {
     "visible_response_ms": ("observed_effect", "visible_response"),
 }
 
+# Canonical end-to-end latency milestones measured from `admission` on a single clock.
+# Note: `native_commit` is dispatch only; `observed_effect` is the first acknowledged action.
+MILESTONE_DEFINITIONS: dict[str, tuple[str, str]] = {
+    "time_to_first_model_output_ms": ("admission", "first_model_output"),
+    "time_to_native_commit_ms": ("admission", "native_commit"),
+    "time_to_first_ack_action_ms": ("admission", "observed_effect"),
+    "time_to_visible_response_ms": ("admission", "visible_response"),
+}
+
 LEGACY_CLOCK_FIELDS: tuple[str, ...] = (
     "observation_ms",
     "transport_ms",
@@ -52,6 +62,34 @@ LEGACY_CLOCK_FIELDS: tuple[str, ...] = (
     "feedback_ms",
     "verification_ms",
 )
+
+_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"),
+    re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{12,}"),
+    re.compile(r"(?i)\b([A-Z_]*(?:API_KEY|TOKEN|SECRET|PASSWORD)[A-Z_]*\s*[=:]\s*)([^\s\"',;]+)"),
+)
+
+
+class ComparabilityError(ValueError):
+    """Raised when telemetry samples mix clock origins or are otherwise incomparable."""
+
+
+def redact_text(text: str) -> str:
+    """Mask common API keys, bearer tokens, and credential assignments in output text."""
+    if not text:
+        return text
+    redacted = text
+    for pattern in _SECRET_PATTERNS:
+        if pattern.groups == 2:
+            redacted = pattern.sub(r"\1[REDACTED]", redacted)
+        elif pattern.groups == 1:
+            redacted = pattern.sub(r"\1[REDACTED]", redacted)
+        else:
+            redacted = pattern.sub("[REDACTED]", redacted)
+    return redacted
 
 
 def _is_valid_number(value: Any) -> bool:
@@ -466,6 +504,148 @@ def _fmt_cell(value: float | None, width: int = 6) -> str:
     return f"{float(value):>{width}.1f}"
 
 
+def compute_milestone_ms(sample: ClockSample, milestone: str) -> float | None:
+    """Compute a milestone duration from `boundaries_ns` on a single clock origin.
+
+    Returns `None` when either endpoint is missing, inverted, or not on a valid integer ns clock.
+    Never coerces missing measurements to `0.0`.
+    """
+    pair = MILESTONE_DEFINITIONS.get(milestone)
+    if pair is None or not sample.boundaries_ns:
+        return None
+    start_b, end_b = pair
+    start_ns = sample.boundaries_ns.get(start_b)
+    end_ns = sample.boundaries_ns.get(end_b)
+    if start_ns is None or end_ns is None:
+        return None
+    if not (_is_valid_number(start_ns) and _is_valid_number(end_ns)):
+        return None
+    if end_ns < start_ns:
+        return None
+    return round((float(end_ns) - float(start_ns)) / 1_000_000.0, 2)
+
+
+def validate_comparability(
+    samples: list[ClockSample],
+    *,
+    require_clock_origin: bool = False,
+    allow_mixed_modes: bool = True,
+    allow_mixed_routes: bool = True,
+    allow_mixed_providers: bool = True,
+    reject_anomalies: bool = False,
+) -> list[str]:
+    """Check whether telemetry samples share a comparable clock origin and axes."""
+    issues: list[str] = []
+    if not samples:
+        return issues
+
+    origins = sorted({s.clock_origin for s in samples if s.clock_origin})
+    missing_origin = sum(1 for s in samples if not s.clock_origin)
+    if len(origins) > 1:
+        issues.append(f"mixed_clock_origins: {', '.join(origins)}")
+    if require_clock_origin and missing_origin:
+        issues.append(f"missing_clock_origin: {missing_origin} sample(s)")
+
+    if not allow_mixed_modes:
+        modes = sorted({s.mode for s in samples if s.mode})
+        if len(modes) > 1:
+            issues.append(f"mixed_modes: {', '.join(modes)}")
+    if not allow_mixed_routes:
+        routes = sorted({s.route for s in samples if s.route})
+        if len(routes) > 1:
+            issues.append(f"mixed_routes: {', '.join(routes)}")
+    if not allow_mixed_providers:
+        providers = sorted({s.provider for s in samples if s.provider})
+        if len(providers) > 1:
+            issues.append(f"mixed_providers: {', '.join(providers)}")
+    if reject_anomalies:
+        anomaly_samples = sum(1 for s in samples if s.anomalies)
+        if anomaly_samples:
+            issues.append(f"timing_anomalies: {anomaly_samples} sample(s)")
+    return issues
+
+
+def _sample_from_dict(obj: dict[str, Any]) -> ClockSample:
+    """Build a `ClockSample` from a parsed JSONL object, preserving `None` vs `0.0`."""
+    known = {f.name for f in fields(ClockSample)}
+    filtered = {k: v for k, v in obj.items() if k in known}
+    if "intervals_ms" in filtered and isinstance(filtered["intervals_ms"], list):
+        filtered["intervals_ms"] = [
+            (float(pair[0]), float(pair[1]))
+            for pair in filtered["intervals_ms"]
+            if isinstance(pair, (list, tuple)) and len(pair) == 2
+        ]
+    return ClockSample(**filtered)
+
+
+def compare_reports(
+    baseline: dict[str, Any],
+    candidate: dict[str, Any],
+    *,
+    require_same_mode: bool = False,
+) -> dict[str, Any]:
+    """Compare two replay reports produced by `TelemetryRecorder.replay_report()`.
+
+    Raises `ComparabilityError` when clock origins differ, are missing on non-empty inputs,
+    or (when `require_same_mode=True`) execution modes do not match.
+    """
+    base_comp = baseline.get("comparability", {})
+    cand_comp = candidate.get("comparability", {})
+    base_count = baseline.get("summary", {}).get("count", 0)
+    cand_count = candidate.get("summary", {}).get("count", 0)
+
+    issues: list[str] = []
+    base_origin = baseline.get("clock_origin")
+    cand_origin = candidate.get("clock_origin")
+    if base_count and not base_origin:
+        issues.append("missing_clock_origin: baseline")
+    if cand_count and not cand_origin:
+        issues.append("missing_clock_origin: candidate")
+    if base_origin and cand_origin and base_origin != cand_origin:
+        issues.append(f"mixed_clock_origins: baseline={base_origin}, candidate={cand_origin}")
+
+    if require_same_mode and base_count and cand_count:
+        base_modes = sorted(base_comp.get("modes", []))
+        cand_modes = sorted(cand_comp.get("modes", []))
+        if base_modes != cand_modes:
+            issues.append(f"mixed_modes: baseline={base_modes}, candidate={cand_modes}")
+
+    if issues:
+        raise ComparabilityError("; ".join(issues))
+
+    def _diff_section(key: str) -> dict[str, dict[str, Any]]:
+        b_sec = baseline.get(key, {})
+        c_sec = candidate.get(key, {})
+        out: dict[str, dict[str, Any]] = {}
+        for metric in sorted(set(b_sec) | set(c_sec)):
+            b = b_sec.get(metric, {})
+            c = c_sec.get(metric, {})
+            bp50, cp50 = b.get("p50_ms"), c.get("p50_ms")
+            bp95, cp95 = b.get("p95_ms"), c.get("p95_ms")
+            out[metric] = {
+                "baseline_sample_count": b.get("sample_count", 0),
+                "baseline_missing_count": b.get("missing_count", 0),
+                "baseline_p50_ms": bp50,
+                "baseline_p95_ms": bp95,
+                "candidate_sample_count": c.get("sample_count", 0),
+                "candidate_missing_count": c.get("missing_count", 0),
+                "candidate_p50_ms": cp50,
+                "candidate_p95_ms": cp95,
+                "delta_p50_ms": round(cp50 - bp50, 2) if (_is_valid_number(bp50) and _is_valid_number(cp50)) else None,
+                "delta_p95_ms": round(cp95 - bp95, 2) if (_is_valid_number(bp95) and _is_valid_number(cp95)) else None,
+            }
+        return out
+
+    return {
+        "schema_version": 1,
+        "clock_origin": base_origin or cand_origin,
+        "baseline_count": base_count,
+        "candidate_count": cand_count,
+        "milestones": _diff_section("milestones"),
+        "spans": _diff_section("spans"),
+    }
+
+
 class TelemetryRecorder:
     """In-memory + optional JSONL boundary telemetry recorder."""
 
@@ -577,17 +757,193 @@ class TelemetryRecorder:
         for line in path.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
-            obj = json.loads(line)
-            if "intervals_ms" in obj and isinstance(obj["intervals_ms"], list):
-                obj["intervals_ms"] = [
-                    (float(pair[0]), float(pair[1]))
-                    for pair in obj["intervals_ms"]
-                    if isinstance(pair, (list, tuple)) and len(pair) == 2
-                ]
-            sample = ClockSample(**obj)
-            rec.samples.append(sample)
-            rec._seen_routes.add((sample.route, sample.provider))
+            rec.samples.append(_sample_from_dict(json.loads(line)))
+            s = rec.samples[-1]
+            rec._seen_routes.add((s.route, s.provider))
         return rec
+
+    @classmethod
+    def load_path(cls, path: Path, *, strict: bool = False) -> TelemetryRecorder:
+        """Load telemetry samples from a single JSONL file or a directory of `*.jsonl` files."""
+        if not path.exists():
+            if strict:
+                raise FileNotFoundError(f"Telemetry path not found: {path}")
+            return cls(jsonl_path=path)
+        files = sorted(path.glob("*.jsonl")) if path.is_dir() else [path]
+        if strict and not files:
+            raise FileNotFoundError(f"No .jsonl telemetry files found in: {path}")
+        rec = cls(jsonl_path=path)
+        for fp in files:
+            for lineno, line in enumerate(fp.read_text(encoding="utf-8").splitlines(), start=1):
+                if not line.strip():
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"Invalid JSON in {fp}:{lineno}: {exc}") from exc
+                if not isinstance(obj, dict):
+                    raise ValueError(f"Expected JSON object in {fp}:{lineno}")
+                try:
+                    sample = _sample_from_dict(obj)
+                except TypeError as exc:
+                    raise ValueError(f"Malformed telemetry sample in {fp}:{lineno}: {exc}") from exc
+                rec.samples.append(sample)
+                rec._seen_routes.add((sample.route, sample.provider))
+        return rec
+
+    def replay_report(
+        self,
+        *,
+        strict_clocks: bool = True,
+        allow_mixed_modes: bool = True,
+        allow_mixed_routes: bool = True,
+        allow_mixed_providers: bool = True,
+        reject_anomalies: bool = False,
+        redact_secrets: bool = True,
+    ) -> dict[str, Any]:
+        """Build a comparability-checked replay report with milestones, stages, and p50/p95."""
+        issues = validate_comparability(
+            self.samples,
+            require_clock_origin=strict_clocks,
+            allow_mixed_modes=allow_mixed_modes,
+            allow_mixed_routes=allow_mixed_routes,
+            allow_mixed_providers=allow_mixed_providers,
+            reject_anomalies=reject_anomalies,
+        )
+        if issues and (
+            strict_clocks
+            or not allow_mixed_modes
+            or not allow_mixed_routes
+            or not allow_mixed_providers
+            or reject_anomalies
+        ):
+            raise ComparabilityError("; ".join(issues))
+
+        origins = sorted({s.clock_origin for s in self.samples if s.clock_origin})
+        effective_origin = origins[0] if len(origins) == 1 else (self.clock_origin if not self.samples else None)
+
+        milestones = {
+            name: _metric_stats(self.samples, lambda s, m=name: compute_milestone_ms(s, m))
+            for name in MILESTONE_DEFINITIONS
+        }
+        spans = {
+            span_name: _metric_stats(self.samples, lambda s, name=span_name: s.spans_ms.get(name))
+            for span_name in SPAN_DEFINITIONS
+        }
+        spans["total_ms"] = _metric_stats(self.samples, lambda s: s.total_ms)
+
+        routes = sorted({s.route for s in self.samples if s.route})
+        by_route: dict[str, dict[str, Any]] = {}
+        for route in routes:
+            rs = [s for s in self.samples if s.route == route]
+            by_route[route] = {
+                "count": len(rs),
+                "milestones": {
+                    name: _metric_stats(rs, lambda s, m=name: compute_milestone_ms(s, m))
+                    for name in MILESTONE_DEFINITIONS
+                },
+                "spans": {
+                    **{
+                        span_name: _metric_stats(rs, lambda s, name=span_name: s.spans_ms.get(name))
+                        for span_name in SPAN_DEFINITIONS
+                    },
+                    "total_ms": _metric_stats(rs, lambda s: s.total_ms),
+                },
+            }
+
+        samples_out: list[dict[str, Any]] = []
+        for s in self.samples:
+            row = asdict(s)
+            if redact_secrets:
+                row["command"] = redact_text(row.get("command", ""))
+                if row.get("failed_reason"):
+                    row["failed_reason"] = redact_text(row["failed_reason"])
+            row["milestones_ms"] = {
+                name: compute_milestone_ms(s, name) for name in MILESTONE_DEFINITIONS
+            }
+            row["total_ms"] = s.total_ms
+            samples_out.append(row)
+
+        return {
+            "schema_version": 3,
+            "clock_origin": effective_origin,
+            "comparability": {
+                "ok": not issues,
+                "issues": issues,
+                "clock_origins": origins,
+                "modes": sorted({s.mode for s in self.samples if s.mode}),
+                "routes": routes,
+                "providers": sorted({s.provider for s in self.samples if s.provider}),
+            },
+            "summary": self.summary(),
+            "milestones": milestones,
+            "spans": spans,
+            "by_route": by_route,
+            "samples": samples_out,
+        }
+
+    def format_latency_report(
+        self,
+        *,
+        strict_clocks: bool = True,
+        allow_mixed_modes: bool = True,
+        allow_mixed_routes: bool = True,
+        allow_mixed_providers: bool = True,
+        reject_anomalies: bool = False,
+        redact_secrets: bool = True,
+    ) -> str:
+        """Format milestones (first model output vs ack action vs visible response), stages, and p50/p95."""
+        if not self.samples:
+            return "No measurements"
+        report = self.replay_report(
+            strict_clocks=strict_clocks,
+            allow_mixed_modes=allow_mixed_modes,
+            allow_mixed_routes=allow_mixed_routes,
+            allow_mixed_providers=allow_mixed_providers,
+            reject_anomalies=reject_anomalies,
+            redact_secrets=redact_secrets,
+        )
+        summ = report["summary"]
+        lines = [
+            f"Clock origin: {report['clock_origin'] or '-'} | "
+            f"Samples: {summ['count']} ({summ['passed']} ok, {summ['failed_count']} failed, "
+            f"wrong_target={summ['wrong_target_count']}, missing_total={summ['missing_count']}, "
+            f"anomalies={summ['anomalies_count']})",
+            "",
+            f"{'MILESTONE (from admission)':<32} {'N':>4} {'MISS':>5} {'P50':>8} {'P95':>8}",
+            "-" * 61,
+        ]
+        for name, stats in report["milestones"].items():
+            lines.append(
+                f"{name:<32} {stats['sample_count']:>4} {stats['missing_count']:>5} "
+                f"{_fmt_cell(stats['p50_ms'], 8)} {_fmt_cell(stats['p95_ms'], 8)}"
+            )
+        lines.extend([
+            "",
+            f"{'STAGE SPAN':<32} {'N':>4} {'MISS':>5} {'P50':>8} {'P95':>8}",
+            "-" * 61,
+        ])
+        for name, stats in report["spans"].items():
+            lines.append(
+                f"{name:<32} {stats['sample_count']:>4} {stats['missing_count']:>5} "
+                f"{_fmt_cell(stats['p50_ms'], 8)} {_fmt_cell(stats['p95_ms'], 8)}"
+            )
+        lines.extend([
+            "",
+            f"{'CMD':<10} {'OK':<4} {'ROUTE':<20} {'MODEL':>7} {'ACK':>7} {'VIS':>7} {'TOTAL':>7}  COMMAND",
+            "-" * 88,
+        ])
+        for row in report["samples"]:
+            ms = row["milestones_ms"]
+            cmd_text = (row.get("command") or "")[:36]
+            lines.append(
+                f"{row['cmd_id']:<10} {'yes' if row['ok'] else 'NO':<4} {(row.get('route') or '-')[:20]:<20} "
+                f"{_fmt_cell(ms.get('time_to_first_model_output_ms'), 7)} "
+                f"{_fmt_cell(ms.get('time_to_first_ack_action_ms'), 7)} "
+                f"{_fmt_cell(ms.get('time_to_visible_response_ms'), 7)} "
+                f"{_fmt_cell(row.get('total_ms'), 7)}  {cmd_text}"
+            )
+        return "\n".join(lines)
 
     def summary(self) -> dict[str, Any]:
         totals = [s.total_ms for s in self.samples]

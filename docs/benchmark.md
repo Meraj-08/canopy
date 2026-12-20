@@ -60,3 +60,57 @@ No parity claim until both products run matched, repeatable workflows. Compare v
 Run `python3 scripts/source-progress.py origin/main --require-minimum` on the candidate branch before opening a PR. The report compares committed Swift implementation lines against the merge base. It reports net growth per module, remaining lines to 20,000 for the change and remaining lines to 300,000 overall. Passing the flag exits with status 1 below the PR target. Without the flag, the command is informational. A direct milestone commit on main is already part of the base and cannot count toward a future PR.
 
 This measure uses physical Swift lines including comments and whitespace. It excludes tests outside Sources, documentation, reports and directories named vendor, generated, fixtures or third_party. Check provenance during review. The counter cannot identify copied files placed in an ordinary source directory. Keep the feature benchmark independent from the size report.
+
+## Latency replay and boundary telemetry (Six clocks comparison)
+
+The Freefall README defines **Six clocks** (`observation`, `transport`, `inference`, `dispatch`, `app response`, `feedback` logged to local JSONL, summarized by `replay` and `bench`) and reports **Latency** from push-to-talk release to first acknowledged action (p50/p95 across 20 offline runs with a simulated 20 ms app, separating instant commands, element typing, and safety-gated pixel clicks from model TTFT and STT).
+
+Canopy records **8 monotonic boundaries** on a single `clock_origin` (default `brain.monotonic`) in `brain/src/canopy_brain/telemetry.py`:
+
+| Boundary / milestone | Definition | Status in `server.py` |
+| --- | --- | --- |
+| `snapshot_ms` | `admission -> snapshot_readiness` | Emitted |
+| `first_output_ms` | `snapshot_readiness -> first_model_output` | Emitted for planner runs |
+| `proposal_ms` | `first_model_output -> proposal_completion` | Emitted for planner runs |
+| `authorization_ms` | `proposal_completion -> local_authorization` | Emitted when authorized |
+| `commit_ms` | `local_authorization -> native_commit` | Emitted on dispatch |
+| `observed_effect_ms` | `native_commit -> observed_effect` | Emitted on observed effect |
+| `visible_response_ms` | `observed_effect -> visible_response` | Emitted |
+| `transport_ms` / `app_response_ms` | Legacy wire / raw app response columns | **Not yet emitted** (`None`; never faked as `0.0`) |
+
+### Milestones from `admission`
+
+`replay_report()` and `scripts/latency-replay.py` report four distinct milestones on a single clock origin:
+
+- `time_to_first_model_output_ms`: `admission -> first_model_output`
+- `time_to_native_commit_ms`: `admission -> native_commit` (dispatch only, **not** acknowledgement)
+- `time_to_first_ack_action_ms`: `admission -> observed_effect` (first acknowledged action)
+- `time_to_visible_response_ms`: `admission -> visible_response`
+
+### Rules enforced by `telemetry.py` and `scripts/latency-replay.py`
+
+- **Missing is never zero**: unmeasured or inverted spans remain `None`, print as `-`, and are counted in `missing_count` rather than `sample_count`. Explicit measured `0.0` values are preserved.
+- **No mixed clocks**: `validate_comparability()` rejects mixed or (in strict mode) missing `clock_origin` values with `ComparabilityError` (CLI exit code `2`). Optional flags enforce single mode, route, provider, or zero timing anomalies.
+- **No secret leakage**: API keys, bearer tokens, and credential assignments in command/error text are masked as `[REDACTED]` before printing tables or JSON.
+- **No invented timings**: empty runs return `No measurements` and `None` percentiles. Offline benchmarks reuse `fake:directory` in `DRY_RUN` mode with Canopy's written replies, Stop, approval, and cost controls unchanged.
+
+### CLI usage (offline, no keys or network)
+
+```bash
+# Replay a single JSONL file or directory of *.jsonl files
+PYTHONPATH=brain/src python3 scripts/latency-replay.py replay brain/tests/fixtures/latency/valid_run.jsonl
+PYTHONPATH=brain/src python3 scripts/latency-replay.py replay runs/ --format json --strict-mode --reject-anomalies
+
+# Reject mixed clock origins (exits with status 2)
+PYTHONPATH=brain/src python3 scripts/latency-replay.py replay brain/tests/fixtures/latency/mixed_clocks.jsonl
+
+# Compare two same-clock JSONL runs (p50/p95 deltas computed only where both sides are measured)
+PYTHONPATH=brain/src python3 scripts/latency-replay.py compare \
+  brain/tests/fixtures/latency/valid_run.jsonl \
+  brain/tests/fixtures/latency/candidate_compare.jsonl
+
+# Run the reproducible offline dry-run benchmark and optionally save raw JSONL
+PYTHONPATH=brain/src python3 scripts/latency-replay.py bench --rounds 2 --output /tmp/canopy-bench.jsonl
+```
+
+Committed offline fixtures live under `brain/tests/fixtures/latency/` (`valid_run.jsonl`, `mixed_clocks.jsonl`, `candidate_compare.jsonl`) and are verified by `brain/tests/test_latency_replay.py`.
