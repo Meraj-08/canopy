@@ -168,7 +168,7 @@ public struct SetupPermissionsPage: View {
             optInToggle("AX read access", detail: "Reads controls only. Separate from Drive.", key: \.axReadOptIn)
             optInToggle("Screen images", detail: "Approved windows only. Password managers stay excluded.", key: \.screenImagesOptIn)
             optInToggle("Camera", detail: "Participant-consented tasks only.", key: \.cameraOptIn)
-            optInToggle("Drive input authority", detail: "Real pointer and keyboard only after a separate practice grant.", key: \.inputAuthorityOptIn)
+            optInToggle("Drive input authority", detail: "Saved preference for real pointer and keyboard control. Practice does not change this switch.", key: \.inputAuthorityOptIn)
             extraRow(.camera)
             extraRow(.inputMonitoring)
         }

@@ -144,15 +144,17 @@ enum SetupLocalSpeechFiles {
 }
 
 enum SetupPracticeFeedback {
-    static func lines(_ state: DisposablePracticeState) -> [String] {
+    static func lines(_ state: DisposablePracticeState, driveOptIn: Bool) -> [String] {
         var lines = [state.connectionKind.badgeLabel]
         if state.practicedGuide {
             lines.append("Guide highlighted \(state.targetName). Guide did not change the note.")
         }
         if state.driveGrantedSeparately {
-            lines.append(state.liveAuthorityActive
-                ? "Drive consent is recorded and live authority is active."
-                : "Drive consent is recorded. Live authority is inactive.")
+            let authority = state.liveAuthorityActive
+                ? "Live authority is active."
+                : "Live authority is inactive."
+            let optIn = driveOptIn ? "on" : "off"
+            lines.append("Practice control is on for this note. \(authority) Drive opt-in is \(optIn) and is a separate setting.")
         }
         if state.triggeredStopInterrupt {
             lines.append(state.liveAuthorityActive

@@ -105,7 +105,13 @@ public struct SetupPracticePage: View {
             milestone("Practice Guide", done: practice.practicedGuide, hint: "Highlights the practice note in this window and does not change it.") {
                 model.practiceGuideOnDisposableTarget()
             }
-            milestone("Record Drive consent", done: practice.driveGrantedSeparately, hint: "Records Drive separately from Guide. Live control stays off unless this session is already a verified live connection with Accessibility and Input Monitoring.") {
+            Text(model.inputPreferences.inputAuthorityOptIn
+                ? "Drive opt-in is on in Advanced settings. Practice control below does not change it."
+                : "Drive opt-in is off in Advanced settings. Practice control below does not change it.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            milestone("Allow practice control", done: practice.driveGrantedSeparately, hint: "Lets this window edit the practice note. Does not switch Drive input authority on or off, and does not prompt macOS.") {
                 model.grantDriveSeparatelyForPractice()
             }
             milestone("Apply practice edit", done: practice.appliedChange, enabled: practice.driveGrantedSeparately, hint: "Replaces the practice note in this window. It does not type into another app.") {
@@ -154,7 +160,7 @@ public struct SetupPracticePage: View {
     }
 
     private func feedback(_ practice: DisposablePracticeState) -> some View {
-        let lines = SetupPracticeFeedback.lines(practice)
+        let lines = SetupPracticeFeedback.lines(practice, driveOptIn: model.inputPreferences.inputAuthorityOptIn)
         return VStack(alignment: .leading, spacing: 3) {
             ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
                 Text(line)

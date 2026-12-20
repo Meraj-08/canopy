@@ -79,8 +79,13 @@ struct SetupOnboardingPageTests {
         #expect(model.trySupportedUndoOnDisposableTarget())
         #expect(model.practiceState.currentContent == model.practiceState.initialContent)
 
-        let lines = SetupPracticeFeedback.lines(model.practiceState)
+        let lines = SetupPracticeFeedback.lines(
+            model.practiceState,
+            driveOptIn: model.inputPreferences.inputAuthorityOptIn
+        )
+        #expect(lines.contains { $0.contains("Practice control is on for this note.") })
         #expect(lines.contains { $0.contains("Live authority is inactive.") })
+        #expect(lines.contains { $0.contains("separate setting") })
         #expect(lines.contains { $0.contains("Execution authority is revoked.") })
         #expect(lines.contains { $0.contains("Undo restored the original practice note.") })
         #expect(!SetupPracticeFeedback.mentionsApproval(lines))
@@ -116,7 +121,12 @@ struct SetupOnboardingPageTests {
         #expect(practice.contains("trySupportedUndoOnDisposableTarget()"))
         #expect(practice.contains("generateWrittenReadinessSummary()"))
         #expect(practice.contains("runPreflightChecks()"))
+        #expect(practice.components(separatedBy: "runPreflightChecks()").count == 2)
         #expect(practice.contains("Preflight and troubleshooting"))
+        #expect(practice.contains("Allow practice control"))
+        #expect(!practice.contains("inputAuthorityOptIn ="))
+        #expect(permissions.contains("inputAuthorityOptIn"))
+        #expect(permissions.contains("Practice does not change this switch."))
     }
 
     @MainActor
