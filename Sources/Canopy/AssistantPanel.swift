@@ -198,8 +198,9 @@ private struct AssistantHUDHost: View {
     var hideAssistant: () -> Void
 
     var body: some View {
+        // Swift 6.1 crashes in IRGen when the isolated setter is passed directly.
         CanopyHUD(liveSession: liveSession, expanded: Binding(
-            get: { state.expanded }, set: setExpanded
+            get: { state.expanded }, set: { setExpanded($0) }
         ), openWorkspace: openWorkspace, openSettings: openSettings, editor: state.editor, hideAssistant: hideAssistant)
     }
 }
