@@ -18,11 +18,15 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     @Published private(set) var zoom = 1.0
     @Published private(set) var canGoBack = false
     @Published var videoTitle = "" { didSet { clearVideo() } }
-    @Published private(set) var videoMatch: VideoResult?
+    @Published private(set) var videoMatch: VideoPreview?
+    @Published private(set) var verifiedVideo: VideoResult?
     @Published private(set) var videoStatus: String?
     @Published private(set) var checkingVideo = false
     private var expectedWatch: URL?
     private var videoToken = UUID()
+    private var allowedMainFrame: URL?
+    private var mainFramePermit = false
+    private let scopedVideoLookup: Bool
     private let loadRequest: (WKWebView, URLRequest) -> WKNavigation?
 
     @Published private(set) var evidence: String?
@@ -59,6 +63,7 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         clearVideo()
         navigationID = nil
         requested = nil
+        mainFramePermit = false
         invalidateEvidence()
     }
 
@@ -241,6 +246,7 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         tabID: String = UUID().uuidString,
         windowID: UInt32 = 0,
         isPrivateOrIncognito: Bool = false,
+        scopedVideoLookup: Bool = false,
         loadRequest: @escaping (WKWebView, URLRequest) -> WKNavigation? = { $0.load($1) }
     ) {
         self.target = target
@@ -248,13 +254,17 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         self.tabID = tabID
         self.windowID = windowID
         self.isPrivateOrIncognito = isPrivateOrIncognito
+        self.scopedVideoLookup = scopedVideoLookup
         self.search = target.seed
         self.loadRequest = loadRequest
     }
 
     func open(_ url: URL?) {
         clearVideo()
-        guard let url, WebTarget.permitted(url) else {
+        guard let url, WebTarget.permitted(url),
+              !scopedVideoLookup || (target == .video &&
+                (url == WebTarget.video.destination(search) || VideoResult.watchURL(url.absoluteString) == url))
+        else {
             error = "Use a valid search or HTTPS link."
             return
         }
@@ -268,7 +278,7 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
             view = WKWebView(frame: .zero, configuration: configuration)
             view.navigationDelegate = self
             view.uiDelegate = self
-            view.allowsBackForwardNavigationGestures = true
+            view.allowsBackForwardNavigationGestures = !scopedVideoLookup
             view.pageZoom = zoom
             page = view
         }
@@ -278,12 +288,20 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         location = url
         needsCheck = false
         navigationID = UUID()
+        allowedMainFrame = url
+        mainFramePermit = scopedVideoLookup
         requested = loadRequest(view, URLRequest(url: url, timeoutInterval: 35))
+        if requested == nil {
+            relinquish()
+            loading = false
+            error = "The web request could not be started."
+        }
     }
 
     private func clearVideo() {
         videoToken = UUID()
         videoMatch = nil
+        verifiedVideo = nil
         videoStatus = nil
         expectedWatch = nil
         checkingVideo = false
@@ -292,11 +310,22 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     /// First activation previews the exact link. A separate activation repeats
     /// discovery, then navigates only if the source, title and ID still match.
     func checkVideo() async {
-        guard target == .video, let view = page, !checkingVideo,
-              !needsCheck, !loading, error == nil else { return }
-        let previous = videoMatch
+        await checkVideo(opening: videoMatch)
+    }
+
+    /// An explicit open intent must still have the reviewed preview. A stale
+    /// click cannot become a new search or use a replacement preview.
+    func checkVideo(opening previous: VideoPreview?) async {
+        guard !Task.isCancelled, target == .video, let view = page, !checkingVideo,
+              !needsCheck, !loading, error == nil, let sourceID = navigationID else { return }
+        guard videoMatch == previous, previous == nil || previous?.navigationID == sourceID else {
+            clearVideo()
+            videoStatus = VideoError.stale.localizedDescription
+            return
+        }
         let query = search
         var token = videoToken
+        var dispatchedID: UUID?
         checkingVideo = true
         defer {
             if token == videoToken {
@@ -308,15 +337,20 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
             let match = try await VideoResult.find(in: view, query: query, title: videoTitle)
             try Task.checkCancellation()
             guard token == videoToken, search == query, view === page, !loading,
-                  !needsCheck, error == nil, view.url == match.source else { throw VideoError.stale }
+                  navigationID == sourceID, !needsCheck, error == nil,
+                  view.url == match.source else { throw VideoError.stale }
             guard let previous else {
-                videoMatch = match
+                videoMatch = VideoPreview(navigationID: sourceID, match: match)
                 videoStatus = match.destination.absoluteString
                 return
             }
-            guard previous == match else { throw VideoError.stale }
+            guard previous.match == match else { throw VideoError.stale }
             open(match.destination)
             token = videoToken
+            guard let destinationID = navigationID, destinationID != sourceID, error == nil else {
+                throw VideoError.mismatch
+            }
+            dispatchedID = destinationID
             expectedWatch = match.destination
             checkingVideo = true
             videoStatus = "Verifying video…"
@@ -330,13 +364,22 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
                 }
                 try await Task.sleep(for: .milliseconds(100))
             }
-            guard videoToken == token, view === page, error == nil else { throw VideoError.stale }
+            guard videoToken == token, navigationID == destinationID,
+                  view === page, error == nil else { throw VideoError.stale }
             try await match.verify(in: view)
-            guard videoToken == token, !needsCheck, view.url == match.destination else { return }
+            try Task.checkCancellation()
+            guard videoToken == token, navigationID == destinationID, view === page,
+                  !needsCheck, !loading, !view.isLoading, error == nil,
+                  view.url == match.destination else { throw VideoError.stale }
+            verifiedVideo = match
             videoStatus = "Verified video ID and title · " + videoTitle
         } catch {
             guard token == videoToken else { return }
-            videoMatch = nil
+            if dispatchedID != nil || error is CancellationError {
+                cancel()
+            } else {
+                videoMatch = nil
+            }
             if error as? VideoError == .challenge { needsCheck = true }
             videoStatus = error.localizedDescription
         }
@@ -371,9 +414,19 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
 
     func acknowledge() { needsCheck = false }
 
+    func consumeScopedNavigation(_ request: URLRequest, isMainFrame: Bool) -> Bool {
+        guard scopedVideoLookup, mainFramePermit, isMainFrame, request.httpMethod == "GET",
+              request.url == allowedMainFrame, navigationID != nil else { return false }
+        mainFramePermit = false
+        return true
+    }
+
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {
-        if action.targetFrame?.isMainFrame == false {
+        if scopedVideoLookup {
+            let allowed = consumeScopedNavigation(action.request, isMainFrame: action.targetFrame?.isMainFrame == true)
+            decisionHandler(allowed ? .allow : .cancel)
+        } else if action.targetFrame?.isMainFrame == false {
             decisionHandler(.allow)
         } else if let expectedWatch, action.request.url != expectedWatch || action.targetFrame == nil {
             decisionHandler(.cancel)
@@ -389,6 +442,12 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
 
     func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
                  decisionHandler: @escaping @MainActor (WKNavigationResponsePolicy) -> Void) {
+        if scopedVideoLookup, !response.isForMainFrame || !response.canShowMIMEType
+            || response.response.url != allowedMainFrame
+            || navigationID == nil {
+            decisionHandler(.cancel)
+            return
+        }
         if response.isForMainFrame, let http = response.response as? HTTPURLResponse, http.statusCode >= 400 {
             error = "HTTP \(http.statusCode) · Check the page or retry."
         }
@@ -396,18 +455,28 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-        if navigation !== requested { relinquish() }
+        if navigation !== requested {
+            relinquish()
+            if scopedVideoLookup {
+                webView.stopLoading()
+                loading = false
+                error = VideoError.stale.localizedDescription
+                return
+            }
+        }
         invalidateEvidence()
         loading = true
         error = nil
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        guard !scopedVideoLookup || navigation === requested else { return }
         location = webView.url
         canGoBack = webView.canGoBack
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard !scopedVideoLookup || navigation === requested else { return }
         loading = false
         location = webView.url
         canGoBack = webView.canGoBack
@@ -422,14 +491,17 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        guard !scopedVideoLookup || navigation === requested else { return }
         failed(error)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        guard !scopedVideoLookup || navigation === requested else { return }
         failed(error)
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        if scopedVideoLookup { relinquish() }
         loading = false
         error = "The webpage closed unexpectedly. Reload to retry."
     }

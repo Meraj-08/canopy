@@ -152,7 +152,8 @@ private struct Pane: View {
                             TextField("Exact video title", text: $page.videoTitle)
                                 .textFieldStyle(.roundedBorder)
                             Button(page.videoMatch == nil ? "Find match" : "Open match") {
-                                Task { await page.checkVideo() }
+                                let reviewed = page.videoMatch
+                                Task { await page.checkVideo(opening: reviewed) }
                             }
                             .disabled(page.videoTitle.isEmpty)
                         }

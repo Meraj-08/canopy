@@ -30,7 +30,7 @@ let package = Package(
             name: "Canopy",
             dependencies: [
                 "CanopyEngine", "CanopyCore", "CanopySpeech", "CanopyDesktop",
-                "CanopyBrainClient", "CanopyOverlay"
+                "CanopyBrainClient", "CanopyOverlay", "CanopyBrowser"
             ]
         ),
         .testTarget(name: "CanopyTests", dependencies: ["Canopy", "CanopyDesktop"]),

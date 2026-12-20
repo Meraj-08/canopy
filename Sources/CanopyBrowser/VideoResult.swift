@@ -11,6 +11,12 @@ enum VideoError: String, Error, LocalizedError {
     var errorDescription: String? { rawValue }
 }
 
+struct VideoPreview: Equatable {
+    let id = UUID()
+    let navigationID: UUID
+    let match: VideoResult
+}
+
 /// Read links in an isolated content world. Page data never becomes JavaScript,
 /// a selector, a click event, or a command. Only a validated GET is possible.
 struct VideoResult: Equatable {
