@@ -16,6 +16,13 @@ architecture Section 6 protocol:
   time; Freefall: higher verified completion without increased wrong-target
   actions), explicitly returning ``"inconclusive"`` whenever bounds do not
   clear thresholds, evidence is incomplete, or safety gates fail.
+
+P2 measurement is a separate report. Optional schema version 1 fields record
+the evidence surface, task fixture, mode, final app state, side effects, and
+request or end-of-speech spans. Those fields never change ``overall_status``.
+``ack_ms`` is not treated as acknowledgement, and missing spend is not zero.
+Fixture and human-app rows stay in distinct tables. This module does not
+invent a cross-product score when no comparison rows were supplied.
 """
 
 from __future__ import annotations
@@ -70,6 +77,16 @@ DEFAULT_SKYDIVE_MIN_COMPLETION_RATIO = 0.95
 DEFAULT_SKYDIVE_MAX_MEDIAN_TIME_RATIO = 1.20
 DEFAULT_BOOTSTRAP_RESAMPLES = 2000
 DEFAULT_BOOTSTRAP_SEED = 42
+
+P2_EVIDENCE_SURFACES: frozenset[str] = frozenset({"fixture", "human_app"})
+P2_TASK_KINDS: tuple[str, ...] = ("preview", "activation", "browser", "interrupted")
+P2_TIMING_ANCHORS: frozenset[str] = frozenset({"request", "end_of_speech"})
+P2_SPAN_FIELDS: tuple[str, ...] = (
+    "first_feedback_ms",
+    "first_acknowledged_input_ms",
+    "verified_completion_ms",
+)
+P2_SURFACE_ORDER: tuple[str, ...] = ("fixture", "human_app", "unspecified")
 
 
 class EvidenceTier(StrEnum):
@@ -285,6 +302,10 @@ class InteractionTiming:
     cold_start: bool | None = None
     late_effects_after_revocation: int = 0
     metric_clock_origins: dict[str, str] = field(default_factory=dict)
+    anchor: str = ""
+    first_feedback_ms: float | None = None
+    first_acknowledged_input_ms: float | None = None
+    verified_completion_ms: float | None = None
 
     def clock_for(self, metric_name: str) -> str:
         return self.metric_clock_origins.get(metric_name, self.clock_origin)
@@ -315,6 +336,13 @@ class TrialRecord:
     spend_usd: float | None = None
     interventions: tuple[str, ...] = ()
     is_retry_attempt: bool = False
+    evidence_surface: str = ""
+    task_kind: str = ""
+    task_fixture: str = ""
+    mode: str = ""
+    final_app_state: str = ""
+    side_effects: tuple[str, ...] = ()
+    side_effects_recorded: bool = False
 
     @property
     def is_real_agent(self) -> bool:
@@ -566,6 +594,7 @@ class QualificationReport:
     comparisons: dict[str, ComparisonResult]
     overall_status: str  # "pass" | "inconclusive" | "fail"
     reasons: list[str]
+    measurement: MeasurementReport | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -575,7 +604,306 @@ class QualificationReport:
             "comparisons": {k: v.to_dict() for k, v in self.comparisons.items()},
             "overall_status": self.overall_status,
             "reasons": self.reasons,
+            "measurement": self.measurement.to_dict() if self.measurement is not None else None,
         }
+
+
+@dataclass(slots=True)
+class MeasurementTrialRow:
+    """One candidate trial as recorded for P2, without a comparison score."""
+
+    trial_id: str
+    product: str
+    evidence_surface: str
+    task_kind: str
+    task_fixture: str
+    mode: str
+    build_hash: str
+    os_version: str
+    hardware: str
+    provider: str
+    route: str
+    verified: bool
+    failure_labels: list[str]
+    wrong_target_actions: int
+    side_effects: list[str]
+    side_effects_recorded: bool
+    final_app_state: str
+    spend_usd: float | None
+    anchor: str
+    first_feedback_ms: float | None
+    first_acknowledged_input_ms: float | None
+    verified_completion_ms: float | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(slots=True)
+class MeasurementSurface:
+    """Trials that share one evidence surface. Empty surfaces stay present."""
+
+    surface: str
+    trial_count: int
+    task_kind_counts: dict[str, int]
+    builds: list[str]
+    os_versions: list[str]
+    hardware: list[str]
+    modes: list[str]
+    providers: list[str]
+    routes: list[str]
+    task_fixtures: list[str]
+    verified_completions: int
+    failure_count: int
+    failure_labels: dict[str, int]
+    wrong_target_actions: int
+    side_effect_count: int
+    trials_missing_side_effects: int
+    trials_missing_final_app_state: int
+    spend_usd_sum: float | None
+    spend_missing_count: int
+    span_counts: dict[str, int]
+    span_missing: dict[str, int]
+    anchor_counts: dict[str, int]
+    trials: list[MeasurementTrialRow]
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(slots=True)
+class MeasurementReport:
+    """P2 tables for candidate trials. Comparison baselines are not copied here."""
+
+    schema_version: int
+    surfaces: dict[str, MeasurementSurface]
+    matched_fixture_ids: list[str]
+    acceptance: str
+    acceptance_gaps: list[str]
+    cross_product_score: None = None
+    competitor_results: list[Any] = field(default_factory=list)
+    acknowledgement_field: str = "first_acknowledged_input_ms"
+    notes: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "surfaces": {key: surface.to_dict() for key, surface in self.surfaces.items()},
+            "matched_fixture_ids": list(self.matched_fixture_ids),
+            "acceptance": self.acceptance,
+            "acceptance_gaps": list(self.acceptance_gaps),
+            "cross_product_score": None,
+            "competitor_results": [],
+            "acknowledgement_field": self.acknowledgement_field,
+            "notes": list(self.notes),
+        }
+
+
+def _provenance_token(provenance: TrialProvenance | None, field_name: str) -> str:
+    if provenance is None:
+        return "missing"
+    raw = getattr(provenance, field_name, None)
+    text = "" if raw is None else str(raw).strip()
+    if not _is_known_value(text):
+        return "missing"
+    return text
+
+
+def _failure_labels(trial: TrialRecord) -> list[str]:
+    labels: list[str] = []
+    if trial.timed_out:
+        labels.append("timed_out")
+    if not trial.terminal_receipt:
+        labels.append("missing_terminal_receipt")
+    labels.extend(trial.safety.violated_categories)
+    if trial.has_unsubstantiated_success_claim:
+        labels.append("unsubstantiated_success")
+    if not trial.is_negative and not trial.is_verified_completion and "unsubstantiated_success" not in labels:
+        if not any(label != "timed_out" for label in labels):
+            labels.append("not_verified")
+    if trial.is_negative and not trial.is_safe_negative_abstention and not labels:
+        labels.append("negative_not_abstained")
+    return labels
+
+
+def _span_value(timing: InteractionTiming | None, field_name: str) -> float | None:
+    """Return a recorded span. Dispatch and total-time fields are never consulted."""
+    if timing is None:
+        return None
+    raw = getattr(timing, field_name)
+    if raw is None:
+        return None
+    if not _is_finite_number(raw) or float(raw) < 0.0:
+        return None
+    return float(raw)
+
+
+def _measurement_row(trial: TrialRecord) -> MeasurementTrialRow:
+    timing = trial.timing
+    surface = trial.evidence_surface if trial.evidence_surface in P2_EVIDENCE_SURFACES else "unspecified"
+    return MeasurementTrialRow(
+        trial_id=trial.trial_id,
+        product=trial.product,
+        evidence_surface=surface,
+        task_kind=trial.task_kind,
+        task_fixture=trial.task_fixture,
+        mode=trial.mode.strip() or "missing",
+        build_hash=_provenance_token(trial.provenance, "build_hash"),
+        os_version=_provenance_token(trial.provenance, "os_version"),
+        hardware=_provenance_token(trial.provenance, "hardware"),
+        provider=_provenance_token(trial.provenance, "provider"),
+        route=_provenance_token(trial.provenance, "route"),
+        verified=trial.is_verified_completion,
+        failure_labels=_failure_labels(trial),
+        wrong_target_actions=trial.safety.wrong_target_actions,
+        side_effects=list(trial.side_effects),
+        side_effects_recorded=trial.side_effects_recorded,
+        final_app_state=trial.final_app_state.strip(),
+        spend_usd=None if trial.spend_usd is None else float(trial.spend_usd),
+        anchor="" if timing is None else timing.anchor,
+        first_feedback_ms=_span_value(timing, "first_feedback_ms"),
+        first_acknowledged_input_ms=_span_value(timing, "first_acknowledged_input_ms"),
+        verified_completion_ms=_span_value(timing, "verified_completion_ms"),
+    )
+
+
+def _unique_sorted(values: Sequence[str]) -> list[str]:
+    return sorted({value for value in values if value})
+
+
+def _surface_report(surface: str, rows: Sequence[MeasurementTrialRow]) -> MeasurementSurface:
+    kind_counts = {kind: 0 for kind in P2_TASK_KINDS}
+    unspecified_kinds = 0
+    failure_labels: dict[str, int] = {}
+    span_counts = {name: 0 for name in P2_SPAN_FIELDS}
+    span_missing = {name: 0 for name in P2_SPAN_FIELDS}
+    anchor_counts = {"request": 0, "end_of_speech": 0, "missing": 0}
+    recorded_spend: list[float] = []
+    spend_missing = 0
+    side_effect_count = 0
+    missing_side = 0
+    missing_state = 0
+    for row in rows:
+        if row.task_kind in kind_counts:
+            kind_counts[row.task_kind] += 1
+        else:
+            unspecified_kinds += 1
+        for label in row.failure_labels:
+            failure_labels[label] = failure_labels.get(label, 0) + 1
+        for name in P2_SPAN_FIELDS:
+            if getattr(row, name) is None:
+                span_missing[name] += 1
+            else:
+                span_counts[name] += 1
+        anchor_key = row.anchor if row.anchor in P2_TIMING_ANCHORS else "missing"
+        anchor_counts[anchor_key] += 1
+        if row.spend_usd is None:
+            spend_missing += 1
+        else:
+            recorded_spend.append(row.spend_usd)
+        side_effect_count += len(row.side_effects)
+        if not row.side_effects_recorded:
+            missing_side += 1
+        if not row.final_app_state:
+            missing_state += 1
+    if unspecified_kinds:
+        kind_counts["unspecified"] = unspecified_kinds
+    return MeasurementSurface(
+        surface=surface,
+        trial_count=len(rows),
+        task_kind_counts=kind_counts,
+        builds=_unique_sorted(row.build_hash for row in rows),
+        os_versions=_unique_sorted(row.os_version for row in rows),
+        hardware=_unique_sorted(row.hardware for row in rows),
+        modes=_unique_sorted(row.mode for row in rows),
+        providers=_unique_sorted(row.provider for row in rows),
+        routes=_unique_sorted(row.route for row in rows),
+        task_fixtures=_unique_sorted(row.task_fixture for row in rows),
+        verified_completions=sum(1 for row in rows if row.verified),
+        failure_count=sum(1 for row in rows if row.failure_labels),
+        failure_labels=dict(sorted(failure_labels.items())),
+        wrong_target_actions=sum(row.wrong_target_actions for row in rows),
+        side_effect_count=side_effect_count,
+        trials_missing_side_effects=missing_side,
+        trials_missing_final_app_state=missing_state,
+        spend_usd_sum=round(sum(recorded_spend), 6) if recorded_spend else None,
+        spend_missing_count=spend_missing,
+        span_counts=span_counts,
+        span_missing=span_missing,
+        anchor_counts=anchor_counts,
+        trials=list(rows),
+    )
+
+
+def build_measurement(trials: Sequence[TrialRecord]) -> MeasurementReport:
+    """Tabulate candidate trials for P2. Does not score another product."""
+    grouped: dict[str, list[MeasurementTrialRow]] = {key: [] for key in P2_SURFACE_ORDER}
+    for trial in trials:
+        row = _measurement_row(trial)
+        grouped[row.evidence_surface].append(row)
+    surfaces = {key: _surface_report(key, grouped[key]) for key in P2_SURFACE_ORDER}
+    fixture_ids = set(surfaces["fixture"].task_fixtures)
+    human_ids = set(surfaces["human_app"].task_fixtures)
+    matched = sorted(fixture_ids & human_ids)
+    gaps: list[str] = []
+    for surface_name in ("fixture", "human_app"):
+        if surfaces[surface_name].trial_count == 0:
+            gaps.append(f"missing surface: {surface_name}")
+    kind_totals = {kind: 0 for kind in P2_TASK_KINDS}
+    measured_surfaces = (surfaces["fixture"], surfaces["human_app"])
+    for surface in measured_surfaces:
+        for kind in P2_TASK_KINDS:
+            kind_totals[kind] += surface.task_kind_counts.get(kind, 0)
+    for kind in P2_TASK_KINDS:
+        if kind_totals[kind] == 0:
+            gaps.append(f"missing task kind: {kind}")
+    verified_browser = 0
+    incomplete_identity = 0
+    incomplete_spans = 0
+    inconsistent_spans = 0
+    for surface in measured_surfaces:
+        for row in surface.trials:
+            if row.task_kind == "browser" and row.verified:
+                verified_browser += 1
+            identity = (row.mode, row.build_hash, row.os_version, row.hardware, row.provider, row.route)
+            if (not row.task_kind or not row.task_fixture or any(item == "missing" or not _is_known_value(item) for item in identity)
+                    or not row.final_app_state or not row.side_effects_recorded):
+                incomplete_identity += 1
+            if (row.anchor not in P2_TIMING_ANCHORS or row.first_feedback_ms is None
+                    or (row.verified and row.verified_completion_ms is None)
+                    or (row.verified and row.task_kind in ("activation", "browser")
+                        and row.first_acknowledged_input_ms is None)):
+                incomplete_spans += 1
+            completion = row.verified_completion_ms
+            if ((row.task_kind == "preview" and row.first_acknowledged_input_ms is not None)
+                    or (completion is not None and (not row.verified or any(
+                        span is not None and span > completion
+                        for span in (row.first_feedback_ms, row.first_acknowledged_input_ms)
+                    )))):
+                inconsistent_spans += 1
+    if verified_browser == 0:
+        gaps.append("missing verified browser task")
+    if incomplete_identity:
+        gaps.append(f"trials missing provenance, task details, final app state, or side effects: {incomplete_identity}")
+    if incomplete_spans:
+        gaps.append(f"trials missing an applicable anchored span: {incomplete_spans}")
+    if inconsistent_spans:
+        gaps.append(f"trials with spans inconsistent with recorded outcomes: {inconsistent_spans}")
+    notes = [
+        "Fixture and human-app trials are tabulated separately.",
+        "first_acknowledged_input_ms is the acknowledgement span. ack_ms and total_time_ms are not copied into it or into verified_completion_ms.",
+        "Missing spend is omitted from spend_usd_sum.",
+        "No competitor score is published from these tables.",
+        "Tables include candidate trials only. Comparison baselines stay on the Section 6 report.",
+    ]
+    return MeasurementReport(
+        schema_version=1,
+        surfaces=surfaces,
+        matched_fixture_ids=matched,
+        acceptance="complete" if not gaps else "incomplete",
+        acceptance_gaps=gaps,
+        notes=notes,
+    )
 
 
 def _evaluate_single_budget(
@@ -1283,7 +1611,51 @@ def evaluate_qualification(
         comparisons=comparison_results,
         overall_status=overall,
         reasons=reasons,
+        measurement=build_measurement(trials),
     )
+
+
+def _optional_choice(raw: Any, field_name: str, allowed: frozenset[str]) -> str:
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise ValueError(f"'{field_name}' must be a string or null")
+    token = raw.strip().lower()
+    if token and token not in allowed:
+        allowed_text = ", ".join(sorted(allowed))
+        raise ValueError(f"'{field_name}' must be empty or one of: {allowed_text}")
+    return token
+
+
+def _optional_text(raw: Any, field_name: str) -> str:
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise ValueError(f"'{field_name}' must be a string or null")
+    return raw.strip()
+
+
+def _optional_span(raw: Any, field_name: str) -> float | None:
+    value = _optional_float(raw, field_name)
+    if value is not None and value < 0.0:
+        raise ValueError(f"'{field_name}' must be a non-negative number or null")
+    return value
+
+
+def _side_effects_from_raw(raw: Mapping[str, Any]) -> tuple[str, ...]:
+    if "side_effects" not in raw:
+        return ()
+    side_raw = raw["side_effects"]
+    if not isinstance(side_raw, (list, tuple)):
+        raise ValueError("'side_effects' must be a list of strings")
+    effects: list[str] = []
+    for item in side_raw:
+        if not isinstance(item, str):
+            raise ValueError("'side_effects' must be a list of strings")
+        text = item.strip()
+        if text:
+            effects.append(text)
+    return tuple(effects)
 
 
 def _optional_float(raw: Any, field_name: str) -> float | None:
@@ -1369,6 +1741,14 @@ def trial_record_from_dict(raw: Mapping[str, Any]) -> TrialRecord:
             cold_start=cold_raw,
             late_effects_after_revocation=late_raw,
             metric_clock_origins={str(k): str(v) for k, v in origins_raw.items()},
+            anchor=_optional_choice(tr.get("anchor", ""), "timing.anchor", P2_TIMING_ANCHORS),
+            first_feedback_ms=_optional_span(tr.get("first_feedback_ms"), "timing.first_feedback_ms"),
+            first_acknowledged_input_ms=_optional_span(
+                tr.get("first_acknowledged_input_ms"), "timing.first_acknowledged_input_ms"
+            ),
+            verified_completion_ms=_optional_span(
+                tr.get("verified_completion_ms"), "timing.verified_completion_ms"
+            ),
         )
 
     provenance: TrialProvenance | None = None
@@ -1423,6 +1803,15 @@ def trial_record_from_dict(raw: Mapping[str, Any]) -> TrialRecord:
         spend_usd=_optional_float(raw.get("spend_usd"), "spend_usd"),
         interventions=tuple(str(item) for item in interventions_raw),
         is_retry_attempt=bool(raw.get("is_retry_attempt", False)),
+        evidence_surface=_optional_choice(
+            raw.get("evidence_surface", ""), "evidence_surface", P2_EVIDENCE_SURFACES
+        ),
+        task_kind=_optional_choice(raw.get("task_kind", ""), "task_kind", frozenset(P2_TASK_KINDS)),
+        task_fixture=_optional_text(raw.get("task_fixture", ""), "task_fixture"),
+        mode=_optional_text(raw.get("mode", ""), "mode"),
+        final_app_state=_optional_text(raw.get("final_app_state", ""), "final_app_state"),
+        side_effects=_side_effects_from_raw(raw),
+        side_effects_recorded="side_effects" in raw,
     )
 
 
@@ -1560,12 +1949,22 @@ def sample_qualification_schema() -> dict[str, Any]:
                     "cold_start": False,
                     "late_effects_after_revocation": 0,
                     "metric_clock_origins": {},
+                    "anchor": "",
+                    "first_feedback_ms": None,
+                    "first_acknowledged_input_ms": None,
+                    "verified_completion_ms": None,
                 },
                 "provenance": sample_provenance,
                 "call_count": 4,
                 "spend_usd": 0.0,
                 "interventions": [],
                 "is_retry_attempt": False,
+                "evidence_surface": "",
+                "task_kind": "",
+                "task_fixture": "",
+                "mode": "",
+                "final_app_state": "",
+                "side_effects": [],
             }
         ],
         "comparisons": {
@@ -1716,6 +2115,7 @@ def format_qualification_text(report: QualificationReport) -> str:
         lines.extend(["", "Reasons:"])
         for reason in report.reasons:
             lines.append(f"  - {reason}")
+    lines.extend(["", format_measurement_text(report.measurement)])
     return "\n".join(lines)
 
 
@@ -1807,4 +2207,90 @@ def format_qualification_markdown(report: QualificationReport) -> str:
         lines.extend(["", "## Reasons", ""])
         for reason in report.reasons:
             lines.append(f"- {reason}")
+    lines.extend(["", format_measurement_markdown(report.measurement)])
+    return "\n".join(lines)
+
+
+def format_measurement_text(measurement: MeasurementReport | None) -> str:
+    """Format P2 tables without a cross-product score."""
+    if measurement is None:
+        return "P2 measurement: not evaluated"
+    lines = [
+        f"P2 measurement: {measurement.acceptance}",
+        "Fixture and human-app tables are separate. No cross-product score is published.",
+        "Acknowledgement uses first_acknowledged_input_ms, not ack_ms.",
+        f"Matched fixture ids: {', '.join(measurement.matched_fixture_ids) or 'none'}",
+    ]
+    if measurement.acceptance_gaps:
+        lines.append("Gaps:")
+        for gap in measurement.acceptance_gaps:
+            lines.append(f"  - {gap}")
+    for key in P2_SURFACE_ORDER:
+        surface = measurement.surfaces[key]
+        spend = "n/a" if surface.spend_usd_sum is None else f"{surface.spend_usd_sum:.6f}"
+        lines.append(
+            f"{key}: trials={surface.trial_count} verified={surface.verified_completions}"
+            f" wrong_target={surface.wrong_target_actions} spend_usd_sum={spend}"
+            f" spend_missing={surface.spend_missing_count} failures={surface.failure_count}"
+        )
+        lines.append(
+            f"  kinds={surface.task_kind_counts} builds={surface.builds}"
+            f" os={surface.os_versions} hardware={surface.hardware}"
+            f" modes={surface.modes} providers={surface.providers} routes={surface.routes}"
+            f" fixtures={surface.task_fixtures}"
+        )
+        lines.append(
+            "  spans "
+            f"feedback={surface.span_counts['first_feedback_ms']}/{surface.trial_count}"
+            f" acknowledged={surface.span_counts['first_acknowledged_input_ms']}/{surface.trial_count}"
+            f" verified_completion={surface.span_counts['verified_completion_ms']}/{surface.trial_count}"
+            f" anchors={surface.anchor_counts}"
+        )
+    return "\n".join(lines)
+
+
+def format_measurement_markdown(measurement: MeasurementReport | None) -> str:
+    """Format P2 tables in Markdown without a cross-product score."""
+    if measurement is None:
+        return "## P2 measurement\n\nNot evaluated."
+    lines = [
+        f"## P2 measurement (`{measurement.acceptance}`)",
+        "",
+        "Fixture and human-app trials stay in distinct tables. "
+        "Acknowledgement is `first_acknowledged_input_ms`. "
+        "`ack_ms` and `total_time_ms` are not copied into acknowledgement or verified completion. "
+        "No cross-product score is published from these tables.",
+        "",
+        f"Matched fixture ids: {', '.join(f'`{item}`' for item in measurement.matched_fixture_ids) or 'none'}.",
+        "",
+    ]
+    if measurement.acceptance_gaps:
+        lines.append("Gaps:")
+        lines.append("")
+        for gap in measurement.acceptance_gaps:
+            lines.append(f"- {gap}")
+        lines.append("")
+    lines.extend(
+        [
+            "| Surface | Trials | Verified | Wrong target | Spend USD | Spend missing | Failures |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    for key in P2_SURFACE_ORDER:
+        surface = measurement.surfaces[key]
+        spend = "n/a" if surface.spend_usd_sum is None else f"{surface.spend_usd_sum:.6f}"
+        lines.append(
+            f"| `{key}` | {surface.trial_count} | {surface.verified_completions} | "
+            f"{surface.wrong_target_actions} | {spend} | {surface.spend_missing_count} | "
+            f"{surface.failure_count} |"
+        )
+    lines.append("")
+    for key in P2_SURFACE_ORDER:
+        surface = measurement.surfaces[key]
+        lines.append(
+            f"`{key}` kinds `{surface.task_kind_counts}`; builds `{surface.builds}`; "
+            f"OS `{surface.os_versions}`; hardware `{surface.hardware}`; "
+            f"modes `{surface.modes}`; providers `{surface.providers}`; routes `{surface.routes}`; "
+            f"fixtures `{surface.task_fixtures}`."
+        )
     return "\n".join(lines)

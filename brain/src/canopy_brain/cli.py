@@ -32,6 +32,8 @@ from .egress.policy import EgressViolation
 from .subscription import bridge
 from .qualification import (
     evaluate_qualification_payload,
+    format_measurement_markdown,
+    format_measurement_text,
     format_qualification_markdown,
     format_qualification_text,
     sample_qualification_schema,
@@ -454,6 +456,7 @@ def _cmd_qualify(
     input_path: Path | None,
     output_format: str = "text",
     sample_schema: bool = False,
+    measurement_only: bool = False,
 ) -> int:
     if sample_schema:
         print(json.dumps(sample_qualification_schema(), indent=2, ensure_ascii=False))
@@ -468,6 +471,17 @@ def _cmd_qualify(
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         print(f"Error loading qualification input '{input_path}': {exc}", file=sys.stderr)
         return 2
+
+    if measurement_only:
+        measurement = report.measurement
+        if output_format == "json":
+            payload = measurement.to_dict() if measurement is not None else None
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        elif output_format == "markdown":
+            print(format_measurement_markdown(measurement))
+        else:
+            print(format_measurement_text(measurement))
+        return 0
 
     if output_format == "json":
         print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
@@ -572,6 +586,12 @@ def main(argv: list[str] | None = None) -> int:
         "--sample-schema",
         action="store_true",
         help="Print the example Section 6 qualification JSON schema and exit",
+    )
+    p_qualify.add_argument(
+        "--measurement-only",
+        action="store_true",
+        help="Print P2 fixture and human-app tables and exit 0 when the input loads. "
+        "Does not change the default qualify exit code. Does not publish a cross-product score.",
     )
 
     args = parser.parse_args(argv)
@@ -686,6 +706,7 @@ def main(argv: list[str] | None = None) -> int:
             input_path=args.input,
             output_format=args.output_format,
             sample_schema=args.sample_schema,
+            measurement_only=args.measurement_only,
         )
     return 1
 

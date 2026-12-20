@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Thin CLI wrapper invoking `canopy_brain.cli qualify` for Section 6 evaluation."""
+"""Run Section 6 qualification and the separate P2 measurement tables.
+
+Forwards every argument to ``canopy_brain.cli qualify``. ``--measurement-only``
+prints fixture and human-app tables and exits 0 when the input loads. The
+default qualify exit code is unchanged. Missing timings stay missing, and
+``ack_ms`` is not treated as acknowledgement. This script does not invent
+comparison scores.
+"""
 
 from __future__ import annotations
 
