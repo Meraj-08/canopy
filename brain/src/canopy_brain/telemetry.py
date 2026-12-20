@@ -68,7 +68,7 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}\b"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"),
-    re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{12,}"),
+    re.compile(r"(?i)(bearer\s+)[^\s\"',;]+"),
     re.compile(
         r"""(?i)\b([A-Z_]*(?:API_KEY|TOKEN|SECRET|PASSWORD)[A-Z_]*\s*[=:]\s*)(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s"',;]+)"""
     ),
@@ -567,6 +567,69 @@ def validate_comparability(
     return issues
 
 
+def _normalize_non_negative_ms(value: Any) -> float | None:
+    """Return float ms for finite non-negative numbers, else `None` (never keep negative durations)."""
+    if not _is_valid_number(value):
+        return None
+    f = float(value)
+    return None if f < 0 else f
+
+
+def _milestone_stats(samples: list[ClockSample], milestone: str) -> dict[str, Any]:
+    """Aggregate milestone stats once per `(goal_id, revision, admission_ns)` when provenance exists.
+
+    Multi-step plans copy the same `admission` timestamp onto every step trace; taking the
+    earliest valid value per group prevents counting later steps as separate "first actions".
+    Samples without `goal_id` or `admission` remain independent.
+    """
+    groups: dict[tuple[str, int | None, int] | tuple[str, int], list[ClockSample]] = {}
+    for idx, sample in enumerate(samples):
+        adm = sample.boundaries_ns.get("admission")
+        if sample.goal_id and adm is not None and _is_valid_number(adm):
+            key: tuple[str, int | None, int] | tuple[str, int] = (sample.goal_id, sample.revision, int(adm))
+        else:
+            key = ("__independent__", idx)
+        groups.setdefault(key, []).append(sample)
+
+    all_values: list[float | None] = []
+    cold_values: list[float] = []
+    warm_values: list[float] = []
+    routes_set: set[str] = set()
+    for group in groups.values():
+        measured_in_group = [
+            float(v)
+            for s in group
+            if _is_valid_number(v := compute_milestone_ms(s, milestone))
+        ]
+        value: float | None = min(measured_in_group) if measured_in_group else None
+        all_values.append(value)
+        for s in group:
+            if s.route:
+                routes_set.add(s.route)
+        if value is not None:
+            cold_flags = [s.cold_start for s in group if s.cold_start is not None]
+            if any(cold_flags):
+                cold_values.append(value)
+            elif cold_flags and all(f is False for f in cold_flags):
+                warm_values.append(value)
+
+    measured = [float(v) for v in all_values if _is_valid_number(v)]
+    missing_count = len(all_values) - len(measured)
+    return {
+        "sample_count": len(measured),
+        "missing_count": missing_count,
+        "p50_ms": percentile(measured, 50),
+        "p95_ms": percentile(measured, 95),
+        "cold_count": len(cold_values),
+        "warm_count": len(warm_values),
+        "cold_p50_ms": percentile(cold_values, 50),
+        "cold_p95_ms": percentile(cold_values, 95),
+        "warm_p50_ms": percentile(warm_values, 50),
+        "warm_p95_ms": percentile(warm_values, 95),
+        "routes": sorted(routes_set),
+    }
+
+
 def _sample_from_dict(obj: dict[str, Any]) -> ClockSample:
     """Build a `ClockSample` from a parsed JSONL object, preserving `None` vs `0.0`."""
     known = {f.name for f in fields(ClockSample)}
@@ -577,6 +640,16 @@ def _sample_from_dict(obj: dict[str, Any]) -> ClockSample:
     for list_field in ("anomalies", "intervals_ms"):
         if list_field in filtered and not isinstance(filtered[list_field], list):
             raise ValueError(f"field '{list_field}' must be a list")
+    if "spans_ms" in filtered:
+        filtered["spans_ms"] = {
+            k: _normalize_non_negative_ms(v)
+            for k, v in filtered["spans_ms"].items()
+        }
+    for legacy_field in LEGACY_CLOCK_FIELDS:
+        if legacy_field in filtered:
+            filtered[legacy_field] = _normalize_non_negative_ms(filtered[legacy_field])
+    if "end_to_end_ms" in filtered:
+        filtered["end_to_end_ms"] = _normalize_non_negative_ms(filtered["end_to_end_ms"])
     if "intervals_ms" in filtered:
         parsed_intervals: list[tuple[float, float]] = []
         for pair in filtered["intervals_ms"]:
@@ -827,7 +900,7 @@ class TelemetryRecorder:
         effective_origin = origins[0] if len(origins) == 1 else (self.clock_origin if not self.samples else None)
 
         milestones = {
-            name: _metric_stats(self.samples, lambda s, m=name: compute_milestone_ms(s, m))
+            name: _milestone_stats(self.samples, name)
             for name in MILESTONE_DEFINITIONS
         }
         spans = {
@@ -843,7 +916,7 @@ class TelemetryRecorder:
             by_route[route] = {
                 "count": len(rs),
                 "milestones": {
-                    name: _metric_stats(rs, lambda s, m=name: compute_milestone_ms(s, m))
+                    name: _milestone_stats(rs, name)
                     for name in MILESTONE_DEFINITIONS
                 },
                 "spans": {

@@ -131,6 +131,66 @@ class TestLatencyReplayCore(unittest.TestCase):
             self.assertEqual(report["clock_origin"], "client.monotonic")
             self.assertEqual(report["summary"]["clock_origin"], "client.monotonic")
 
+    def test_multi_step_plan_aggregates_first_action_once_per_goal_admission(self) -> None:
+        rec = TelemetryRecorder()
+        adm_ns = 1_000_000_000
+        # Two steps sharing the exact same goal_id, revision, and admission timestamp
+        rec.record(ClockSample(
+            cmd_id="s1", command="step 1", mode="drive", provider="fake:demo", ok=True,
+            goal_id="g_plan", revision=1, attempt_id="a1",
+            clock_origin="brain.monotonic", route="planner:fake:demo",
+            boundaries_ns={"admission": adm_ns, "observed_effect": adm_ns + 20_000_000},
+        ))
+        rec.record(ClockSample(
+            cmd_id="s2", command="step 2", mode="drive", provider="fake:demo", ok=True,
+            goal_id="g_plan", revision=1, attempt_id="a2",
+            clock_origin="brain.monotonic", route="planner:fake:demo",
+            boundaries_ns={"admission": adm_ns, "observed_effect": adm_ns + 200_000_000},
+        ))
+        # Independent sample without goal_id stays separate
+        rec.record(ClockSample(
+            cmd_id="ind1", command="solo", mode="drive", provider="fake:demo", ok=True,
+            goal_id=None, revision=None, attempt_id=None,
+            clock_origin="brain.monotonic", route="planner:fake:demo",
+            boundaries_ns={"admission": adm_ns, "observed_effect": adm_ns + 100_000_000},
+        ))
+        report = rec.replay_report(strict_clocks=True)
+        top_ack = report["milestones"]["time_to_first_ack_action_ms"]
+        route_ack = report["by_route"]["planner:fake:demo"]["milestones"]["time_to_first_ack_action_ms"]
+        # Grouped values are [20.0, 100.0] -> count=2, p50=20.0, p95=100.0 (NOT 200.0!)
+        for stats in (top_ack, route_ack):
+            self.assertEqual(stats["sample_count"], 2)
+            self.assertEqual(stats["missing_count"], 0)
+            self.assertEqual(stats["p50_ms"], 20.0)
+            self.assertEqual(stats["p95_ms"], 100.0)
+
+    def test_negative_stage_durations_normalized_to_none_on_load(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "neg_span.jsonl"
+            rows = [
+                {
+                    "cmd_id": "n1", "command": "x", "mode": "drive", "provider": "local", "ok": True,
+                    "clock_origin": "brain.monotonic", "route": "instant",
+                    "spans_ms": {"snapshot_ms": -5.0}, "observation_ms": -5.0,
+                },
+                {
+                    "cmd_id": "z1", "command": "y", "mode": "drive", "provider": "local", "ok": True,
+                    "clock_origin": "brain.monotonic", "route": "instant",
+                    "spans_ms": {"snapshot_ms": 0.0}, "observation_ms": 0.0,
+                },
+            ]
+            p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            rec = TelemetryRecorder.load_path(p, strict=True)
+            report = rec.replay_report(strict_clocks=True)
+            snap = report["spans"]["snapshot_ms"]
+            self.assertEqual(snap["sample_count"], 1)
+            self.assertEqual(snap["missing_count"], 1)
+            self.assertEqual(snap["p50_ms"], 0.0)
+            self.assertEqual(snap["p95_ms"], 0.0)
+            self.assertIsNone(report["samples"][0]["spans_ms"]["snapshot_ms"])
+            self.assertIsNone(report["samples"][0]["observation_ms"])
+            self.assertEqual(report["samples"][1]["spans_ms"]["snapshot_ms"], 0.0)
+
     def test_compare_reports_computes_deltas_and_rejects_mixed_clocks(self) -> None:
         base = TelemetryRecorder.load_path(FIXTURES / "valid_run.jsonl", strict=True).replay_report()
         cand = TelemetryRecorder.load_path(FIXTURES / "candidate_compare.jsonl", strict=True).replay_report()
@@ -211,13 +271,13 @@ class TestLatencyReplayCLI(unittest.TestCase):
         self.assertEqual(still_bad.returncode, 2)
         self.assertIn("mixed_clock_origins", still_bad.stderr)
 
-        # Opt-in --include-command still redacts quoted secrets
+        # Opt-in --include-command still redacts quoted secrets and short bearer tokens
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "quoted.jsonl"
             p.write_text(
                 json.dumps({
                     "cmd_id": "q1",
-                    "command": 'login PASSWORD="example value" TOKEN=\'abc 123\'',
+                    "command": 'login Authorization: Bearer abc12345 PASSWORD="example value" TOKEN=\'abc 123\'',
                     "mode": "drive",
                     "provider": "fake:demo",
                     "ok": False,
@@ -228,10 +288,28 @@ class TestLatencyReplayCLI(unittest.TestCase):
             )
             opt_in = self._run("replay", str(p), "--include-command", "--format", "json")
             self.assertEqual(opt_in.returncode, 0, opt_in.stderr)
+            self.assertNotIn("abc12345", opt_in.stdout)
             self.assertNotIn("example value", opt_in.stdout)
             self.assertNotIn("abc 123", opt_in.stdout)
             self.assertNotIn("secret phrase", opt_in.stdout)
             self.assertIn("[REDACTED]", opt_in.stdout)
+
+            p_bearer = Path(tmp) / "bearer.jsonl"
+            p_bearer.write_text(
+                json.dumps({
+                    "cmd_id": "b1",
+                    "command": "Authorization: Bearer abc12345",
+                    "mode": "drive",
+                    "provider": "fake:demo",
+                    "ok": False,
+                    "clock_origin": "brain.monotonic",
+                }) + "\n",
+                encoding="utf-8",
+            )
+            opt_in_txt = self._run("replay", str(p_bearer), "--include-command")
+            self.assertEqual(opt_in_txt.returncode, 0, opt_in_txt.stderr)
+            self.assertNotIn("abc12345", opt_in_txt.stdout)
+            self.assertIn("[REDACTED]", opt_in_txt.stdout)
 
             # Malformed null spans exits 2 with file:line instead of AttributeError
             bad_spans = Path(tmp) / "null_spans.jsonl"
