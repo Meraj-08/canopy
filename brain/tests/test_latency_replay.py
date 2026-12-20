@@ -134,7 +134,7 @@ class TestLatencyReplayCore(unittest.TestCase):
     def test_multi_step_plan_aggregates_first_action_once_per_goal_admission(self) -> None:
         rec = TelemetryRecorder()
         adm_ns = 1_000_000_000
-        # Two steps sharing the exact same goal_id, revision, and admission timestamp
+        # Two steps sharing the same goal_id and admission timestamp, with advancing observation revisions
         rec.record(ClockSample(
             cmd_id="s1", command="step 1", mode="drive", provider="fake:demo", ok=True,
             goal_id="g_plan", revision=1, attempt_id="a1",
@@ -143,9 +143,23 @@ class TestLatencyReplayCore(unittest.TestCase):
         ))
         rec.record(ClockSample(
             cmd_id="s2", command="step 2", mode="drive", provider="fake:demo", ok=True,
-            goal_id="g_plan", revision=1, attempt_id="a2",
+            goal_id="g_plan", revision=2, attempt_id="a2",
             clock_origin="brain.monotonic", route="planner:fake:demo",
             boundaries_ns={"admission": adm_ns, "observed_effect": adm_ns + 200_000_000},
+        ))
+        # A third step on the same plan with missing observed_effect does not add a missing count
+        rec.record(ClockSample(
+            cmd_id="s3", command="step 3", mode="drive", provider="fake:demo", ok=False,
+            goal_id="g_plan", revision=3, attempt_id="a3",
+            clock_origin="brain.monotonic", route="planner:fake:demo",
+            boundaries_ns={"admission": adm_ns},
+        ))
+        # Same goal_id with a NEW admission timestamp (separate turn/retry) stays separate
+        rec.record(ClockSample(
+            cmd_id="r1", command="retry", mode="drive", provider="fake:demo", ok=True,
+            goal_id="g_plan", revision=4, attempt_id="a4",
+            clock_origin="brain.monotonic", route="planner:fake:demo",
+            boundaries_ns={"admission": adm_ns + 500_000_000, "observed_effect": adm_ns + 560_000_000},
         ))
         # Independent sample without goal_id stays separate
         rec.record(ClockSample(
@@ -157,11 +171,11 @@ class TestLatencyReplayCore(unittest.TestCase):
         report = rec.replay_report(strict_clocks=True)
         top_ack = report["milestones"]["time_to_first_ack_action_ms"]
         route_ack = report["by_route"]["planner:fake:demo"]["milestones"]["time_to_first_ack_action_ms"]
-        # Grouped values are [20.0, 100.0] -> count=2, p50=20.0, p95=100.0 (NOT 200.0!)
+        # Grouped values are [20.0, 60.0, 100.0] -> count=3, missing=0, p50=60.0, p95=100.0 (NOT 200.0!)
         for stats in (top_ack, route_ack):
-            self.assertEqual(stats["sample_count"], 2)
+            self.assertEqual(stats["sample_count"], 3)
             self.assertEqual(stats["missing_count"], 0)
-            self.assertEqual(stats["p50_ms"], 20.0)
+            self.assertEqual(stats["p50_ms"], 60.0)
             self.assertEqual(stats["p95_ms"], 100.0)
 
     def test_negative_stage_durations_normalized_to_none_on_load(self) -> None:

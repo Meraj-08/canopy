@@ -576,19 +576,20 @@ def _normalize_non_negative_ms(value: Any) -> float | None:
 
 
 def _milestone_stats(samples: list[ClockSample], milestone: str) -> dict[str, Any]:
-    """Aggregate milestone stats once per `(goal_id, revision, admission_ns)` when provenance exists.
+    """Aggregate milestone stats once per `(goal_id, admission_ns)` when provenance exists.
 
-    Multi-step plans copy the same `admission` timestamp onto every step trace; taking the
-    earliest valid value per group prevents counting later steps as separate "first actions".
+    Multi-step plans copy the same `goal_id` and `admission` timestamp onto every step trace
+    while advancing `revision` per observation; grouping by `(goal_id, admission_ns)` and
+    taking the earliest valid value prevents counting later steps as separate "first actions".
     Samples without `goal_id` or `admission` remain independent.
     """
-    groups: dict[tuple[str, int | None, int] | tuple[str, int], list[ClockSample]] = {}
+    groups: dict[tuple[str, int] | tuple[str, int, str], list[ClockSample]] = {}
     for idx, sample in enumerate(samples):
         adm = sample.boundaries_ns.get("admission")
         if sample.goal_id and adm is not None and _is_valid_number(adm):
-            key: tuple[str, int | None, int] | tuple[str, int] = (sample.goal_id, sample.revision, int(adm))
+            key: tuple[str, int] | tuple[str, int, str] = (sample.goal_id, int(adm))
         else:
-            key = ("__independent__", idx)
+            key = ("__independent__", idx, "")
         groups.setdefault(key, []).append(sample)
 
     all_values: list[float | None] = []
