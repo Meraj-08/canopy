@@ -21,9 +21,11 @@ public struct CanopyDiagnosticsView: View {
     }
 
     public var body: some View {
+        let shortcutReadiness = (NSApp.delegate as? CanopyAppDelegate)?.shortcut.readiness
         let snapshot = CanopyDiagnosticsModel.snapshot(
             liveSession: liveSession,
-            permissions: local.permissions
+            permissions: local.permissions,
+            shortcut: shortcutReadiness
         )
         VStack(spacing: 0) {
             HStack(alignment: .top) {
@@ -50,6 +52,9 @@ public struct CanopyDiagnosticsView: View {
                         stateRow("App target", value: snapshot.targetTitle)
                         stateRow("Microphone capture", value: snapshot.microphoneCaptureTitle)
                         stateRow("Window capture", value: snapshot.windowCaptureTitle)
+                        if let shortcut = snapshot.shortcut {
+                            stateRow("Global shortcut", value: shortcut.title)
+                        }
                         if snapshot.unresolvedEffectCount > 0 {
                             Label(
                                 "\(snapshot.unresolvedEffectCount) unresolved desktop effect(s) need manual inspection.",

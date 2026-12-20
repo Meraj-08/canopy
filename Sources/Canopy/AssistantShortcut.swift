@@ -63,6 +63,26 @@ final class AssistantShortcutController: NSObject, ObservableObject {
     @Published private(set) var active: AssistantShortcut?
     @Published private(set) var status = ""
 
+    var readiness: CanopyShortcutReadiness {
+        let state: String
+        if preferred == .disabled {
+            state = "disabled"
+        } else if active == preferred {
+            state = "active"
+        } else if active != nil {
+            state = "fallback"
+        } else if handler == nil {
+            state = "unknown"
+        } else {
+            state = "unavailable"
+        }
+        return CanopyShortcutReadiness(
+            preferred: preferred.rawValue,
+            active: active?.rawValue,
+            status: state
+        )
+    }
+
     private let toggle: () -> Void
     private var handler: EventHandlerRef?
     private var hotKey: EventHotKeyRef?

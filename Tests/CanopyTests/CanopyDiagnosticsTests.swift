@@ -326,4 +326,85 @@ struct CanopyDiagnosticsTests {
         )
         #expect(external.plannerRecipient == .external)
     }
+
+    @Test func unavailableShortcutProducesDedicatedRemedy() {
+        var input = CanopyDiagnosticInput()
+        input.permissions = permissions()
+        input.shortcut = CanopyShortcutReadiness(
+            preferred: AssistantShortcut.controlSpace.rawValue,
+            active: nil,
+            status: "unavailable"
+        )
+
+        let snapshot = CanopyDiagnosticsModel.snapshot(input: input)
+
+        #expect(snapshot.issues == [.shortcutUnavailable])
+        #expect(snapshot.issues[0].remedy.contains("Input Sources"))
+        #expect(snapshot.shortcut?.title.contains("Unavailable") == true)
+
+        input.shortcut = CanopyShortcutReadiness(
+            preferred: AssistantShortcut.controlSpace.rawValue,
+            active: AssistantShortcut.controlShiftSpace.rawValue,
+            status: "fallback"
+        )
+        let fallback = CanopyDiagnosticsModel.snapshot(input: input)
+        #expect(fallback.issues.isEmpty)
+        #expect(fallback.shortcut?.title.contains("Fallback") == true)
+    }
+
+    @Test func appReadinessStoreWritesAllowlistedJSONAndExcludesSecrets() throws {
+        let secret = "sk-live-secret-never-persist-9911"
+        let goal = "Email confidential payroll report"
+        let privatePath = "/Users/meraj/Private/payroll.csv"
+        var input = CanopyDiagnosticInput()
+        input.activeMode = .background
+        input.connectionState = .connected
+        input.permissions = permissions(accessibility: false, screen: false, microphone: true, input: false)
+        input.plannerRecipient = .openAI
+        input.speechRecipient = .localWhisper
+        input.target = .bound("com.example.SecretPayroll")
+        input.shortcut = CanopyShortcutReadiness(
+            preferred: AssistantShortcut.controlSpace.rawValue,
+            active: nil,
+            status: "unavailable"
+        )
+        input.statusText = "Brain error: \(goal) at \(privatePath) with \(secret)"
+
+        let snapshot = CanopyDiagnosticsModel.snapshot(input: input)
+        let fixedNow = Date(timeIntervalSince1970: 1_766_200_000)
+        let readiness = CanopyAppReadiness(
+            snapshot: snapshot,
+            now: fixedNow,
+            pid: 4242,
+            bundleIdentifier: "dev.canopy.Canopy",
+            appVersion: "0.2.0"
+        )
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appending(path: "CanopyReadinessTest-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let fileURL = tempDir.appending(path: "readiness.json")
+
+        try CanopyReadinessStore.write(readiness, to: fileURL)
+        let attrs = try FileManager.default.attributesOfItem(atPath: fileURL.path)
+        let mode = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        #expect(mode == 0o600)
+
+        let raw = try String(contentsOf: fileURL, encoding: .utf8)
+        for excluded in [secret, goal, privatePath, "SecretPayroll", "payroll"] {
+            #expect(!raw.contains(excluded))
+        }
+
+        let decoded = try #require(CanopyReadinessStore.read(from: fileURL))
+        #expect(decoded.schemaVersion == CanopyAppReadiness.currentSchemaVersion)
+        #expect(decoded.privacy == "allowlist_only")
+        #expect(decoded.source == "app")
+        #expect(decoded.pid == 4242)
+        #expect(decoded.appTarget == "known")
+        #expect(decoded.permissions.accessibility == false)
+        #expect(decoded.permissions.microphone == true)
+        #expect(decoded.shortcut.status == "unavailable")
+        #expect(decoded.issues.contains("accessibility"))
+        #expect(decoded.issues.contains("shortcut_unavailable"))
+    }
 }
