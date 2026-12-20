@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from contextlib import AsyncExitStack, aclosing
 from itertools import islice
 from typing import TYPE_CHECKING
 
@@ -13,6 +14,8 @@ from .goal_check import (activation_targets, activation_verdict, allows_textedit
                          requests_document, verify_goal)
 from .guardrails import PromptInjectionGuard
 from .protocol import AXElement
+from .providers import ModelRouter
+from .streaming_risk import StreamingRiskPipeline
 from .subscription import SUBSCRIPTION_ROUTES, SubscriptionError
 from .telemetry import DEFAULT_CLOCK_ORIGIN, AttemptTrace, now_monotonic_ns
 
@@ -93,9 +96,103 @@ def describe(session: BrainSession, feedback: list[dict], goal: str) -> str:
     }, ensure_ascii=False)
 
 
+class _LiveTurn:
+    """Own the provider and checks for exactly one observation and one possible action."""
+
+    def __init__(self, session: BrainSession):
+        self.session = session
+        self.risk: StreamingRiskPipeline | None = None
+        self.producer: asyncio.Task | None = None
+        self.ready = asyncio.Event()
+        self.first: tuple[str, Command, float] | None = None
+        self.received_ns: int | None = None
+
+    async def propose(self, stack: AsyncExitStack, prompt: str, frame: bytes | None, redactions: dict):
+        router = self.session.router
+        app = self.session.active_app
+
+        def audit(name: str) -> None:
+            if name.partition(":")[0] not in SUBSCRIPTION_ROUTES:
+                self.session.privacy.record_egress(provider=name, redactions=redactions,
+                                                   frame_included=frame is not None,
+                                                   target_app=app, char_count=len(prompt))
+
+        params = dict(prompt=prompt, system=SYSTEM, frame_jpeg=frame)
+        # A custom batch planner may replace the router's default method. Subscription
+        # routes also produce a single validated batch, with task-local fallback state.
+        stream = getattr(router, "stream_plan_lines", None)
+        overrides = getattr(router, "__dict__", {})
+        if (not callable(stream) or getattr(router, "has_subscription", False)
+                or ("stream_plan" in overrides and "stream_plan_lines" not in overrides)):
+            name, lines, elapsed = await router.stream_plan(**params)
+            audit(name)
+            commands = [cmd for line in lines if (cmd := parse_command(line))]
+            return name, commands[0] if commands else None, elapsed
+
+        if getattr(stream, "__func__", None) is ModelRouter.stream_plan_lines:
+            params["on_submit"] = audit
+        self.risk = await stack.enter_async_context(StreamingRiskPipeline(self.session))
+        self.producer = asyncio.create_task(self._produce(stream(**params)))
+        self.session.planner_producers.add(self.producer)
+        stack.callback(self.session.planner_producers.discard, self.producer)
+        stack.push_async_callback(self._stop_producer)
+        self.producer.add_done_callback(lambda _: self.ready.set())
+        await self.ready.wait()
+        if self.session.stopped:
+            return "", None, 0.0
+        self.check_stream()
+        if self.first is None:
+            raise CommandParseError("Missing planner command")
+        if "on_submit" not in params:
+            audit(self.first[0])
+        await self.risk.wait_for_check(0)
+        self.check_stream()
+        return self.first
+
+    async def _produce(self, stream):
+        try:
+            async with aclosing(stream):
+                async for name, line, elapsed in stream:
+                    if asyncio.current_task().cancelling() or self.session.stopped:
+                        return
+                    if not isinstance(line, str) or len(line) > 16384 or len(line.splitlines()) > 1:
+                        raise CommandParseError("Invalid planner line")
+                    cmd = parse_command(line)
+                    if cmd is None:
+                        continue
+                    if self.first is None:
+                        self.received_ns = now_monotonic_ns()
+                        await self.risk.submit(cmd)
+                        self.first = name, cmd, elapsed
+                        self.ready.set()
+                    else:
+                        # Only look ahead one command. It can never reach dispatch.
+                        await self.risk.submit(cmd)
+                        return
+        except (Exception, asyncio.CancelledError):
+            self.risk.cancel()
+            raise
+
+    def check_stream(self):
+        if self.producer and self.producer.done() and not self.producer.cancelled():
+            self.producer.result()
+
+    async def _stop_producer(self):
+        self.producer.cancel()
+        await asyncio.gather(self.producer, return_exceptions=True)
+
+
 async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, redactions: dict,
                         *, max_turns: int = 10, deadline: float = 90,
                         admission_ns: int | None = None) -> dict:
+    # Cleanup may settle a completed stream or leave an interrupted call reserved.
+    outcome = await _run_live_plan(session, task, goal, redactions, max_turns, deadline, admission_ns)
+    outcome["budget"] = session.budget.report()
+    return outcome
+
+
+async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, redactions: dict,
+                         max_turns: int, deadline: float, admission_ns: int | None) -> dict:
     history, results, receipts = [], [], []
     used = None
     inference = 0.0
@@ -156,7 +253,7 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
             task.commands_blocked += 1
         return dict(task=task.to_dict(), route="planner", provider=used,
                     inference_ms=round(inference, 2), results=results,
-                    turns=turns, budget=session.budget.report())
+                    turns=turns)
 
     async def inspect(app, mode, scope, *, delay=0):
         """Refresh the exact authorized scope. An inspection never becomes an effect receipt."""
@@ -180,8 +277,9 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                 and (session.active_app, session.mode, session.scope_id) == (app, mode, scope))
 
     try:
-        async with asyncio.timeout(deadline):
+        async with asyncio.timeout(deadline), AsyncExitStack() as cleanup:
             for turns in range(1, max_turns + 1):
+                await cleanup.aclose()
                 turn_admission_ns = goal_admission_ns if turns == 1 else now_monotonic_ns()
                 active_turn_recorded = False
                 revision = session.observation_id
@@ -201,12 +299,15 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                 app = session.active_app
                 mode = session.mode
                 scope = session.scope_id
+                binding = session.current_capture_binding()
+                target = session.target_app
                 if session.observation_invalidated.is_set():
                     if not app or rejected >= 2 or not await inspect(app, mode, scope):
                         return finish("stale", "Could not refresh the authorized target")
                     rejected += 1
                     continue
                 refs = {e.ref for e in _visible_controls(session) if e.enabled and not e.ambiguous}
+                snapshot = session._subscription_snapshot()
                 prompt = describe(session, history, goal)
                 # A pre-action image is stale after desktop input, even when AX is fresh.
                 frame = (
@@ -223,9 +324,9 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                 active_turn_ctx["snapshot_ready_ns"] = snapshot_ready_ns
                 if hasattr(session.router, "last_timing"):
                     session.router.last_timing = None
+                turn = _LiveTurn(session)
                 try:
-                    used, lines, latency = await session.router.stream_plan(
-                        prompt=prompt, system=SYSTEM, frame_jpeg=frame)
+                    used, cmd, latency = await turn.propose(cleanup, prompt, frame, redactions)
                 except Exception:
                     last_timing = getattr(session.router, "last_timing", None)
                     if isinstance(last_timing, dict):
@@ -234,14 +335,16 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                         if isinstance(last_timing.get("provider"), str):
                             used = last_timing["provider"]
                     raise
-                proposal_done_ns = now_monotonic_ns()
+                if session.stopped:
+                    return finish("stopped", "Stopped")
+                proposal_done_ns = turn.received_ns or now_monotonic_ns()
                 last_timing = getattr(session.router, "last_timing", None)
                 first_output_ns = None
                 external_intervals = {}
                 if isinstance(last_timing, dict) and last_timing.get("clock_origin") == DEFAULT_CLOCK_ORIGIN:
                     if last_timing.get("first_output_ns") is not None:
                         first_output_ns = int(last_timing["first_output_ns"])
-                    if last_timing.get("completed_ns") is not None:
+                    if turn.received_ns is None and last_timing.get("completed_ns") is not None:
                         proposal_done_ns = int(last_timing["completed_ns"])
                 else:
                     external_intervals["provider_reported_inference_ms"] = {
@@ -256,15 +359,9 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                     external_intervals=external_intervals,
                 )
                 inference += latency
-                if used.partition(":")[0] not in SUBSCRIPTION_ROUTES:
-                    session.privacy.record_egress(provider=used, redactions=redactions,
-                                                  frame_included=frame is not None,
-                                                  target_app=app, char_count=len(prompt))
                 if used.startswith("fake:"):
                     return finish("blocked", "Configure a planner for non-local commands")
-                if session.stopped:
-                    return finish("stopped", "Stopped")
-                if not app or (session.active_app, session.mode, session.scope_id) != (app, mode, scope):
+                if not app or (session.active_app, session.mode, session.scope_id, session.target_app) != (app, mode, scope, target):
                     return finish("stale", "Authorized target or mode changed during planning")
                 if revision != session.observation_id or session.observation_invalidated.is_set():
                     # No action was issued. Inspect a local hold before using any new refs.
@@ -277,11 +374,10 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                     history.append(dict(action="observe", app=app, status="stale",
                                         evidence="Layout changed. Use only current controls."))
                     continue
-                commands = [c for line in lines if (c := parse_command(line))]
-                if not commands:
+                if binding != session.current_capture_binding():
+                    return finish("stale", "Capture binding changed during planning")
+                if cmd is None:
                     return finish("blocked", "Empty plan")
-                # A provider may return a speculative suffix. Discard it; never execute blind.
-                cmd = commands[0]
                 destination = normalize_app(cmd)
                 # A loop back to a verified activation is a stop signal. Only a
                 # separate positive review can declare this task complete.
@@ -291,6 +387,12 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                 if cmd.kind == K.DONE or (repeated_open and not activation):
                     if not receipts or history[-1]["status"] != "verified":
                         return finish("unverified", "No verified actions")
+                    await cleanup.aclose()
+                    turn.check_stream()
+                    if session.stopped or asyncio.current_task().cancelling():
+                        return finish("stopped", "Stopped")
+                    if (session._subscription_snapshot() != snapshot or session.current_capture_binding() != binding):
+                        return finish("stale", "Observation changed before goal verification")
                     passed, latency = await verify_goal(session, goal, receipts, redactions)
                     inference += latency
                     active_turn_ctx.setdefault("external_intervals", {})["goal_verification_ms"] = {
@@ -301,7 +403,8 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                     if session.stopped:
                         return finish("stopped", "Stopped")
                     if (session.active_app, session.mode, session.scope_id) != (app, mode, scope) or (
-                            revision != session.observation_id or session.observation_invalidated.is_set()):
+                            revision != session.observation_id or session.observation_invalidated.is_set()
+                            or session.current_capture_binding() != binding):
                         return finish("stale", "Observation changed during goal verification")
                     if not passed:
                         return finish("unverified", "Verified steps do not establish the full goal")
@@ -359,7 +462,7 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                     if (_document_editor(session) != new_editor
                             or (cmd.kind == K.AX_SET and cmd.element_ref != new_editor)):
                         return finish("stale", "New document is no longer the focused editor")
-                    cmd.args["expect"] = "new_document"
+
                 if activation:
                     expected, final = activation
                     if final != expected[-1]:
@@ -375,6 +478,8 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                     if not 50 <= delay <= 1500 or waits >= 2:
                         return finish("blocked", "Wait limit exceeded")
                     waits += 1
+                    await cleanup.aclose()
+                    turn.check_stream()
                     if not await inspect(app, mode, scope, delay=delay):
                         if session.stopped:
                             return finish("stopped", "Stopped")
@@ -395,17 +500,28 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
                     history.append(dict(action=cmd.kind.value, ref=cmd.element_ref, status="stale",
                                         app=app, evidence="No input sent. Use only listed, enabled controls."))
                     continue
+                turn.check_stream()
+                if needs_document and cmd.kind in (K.TYPE, K.AX_SET):
+                    cmd.args["expect"] = "new_document"
                 previous_refs = set(session.elements)
                 pending_dispatch = not cmd.is_read_only
                 result = await session.process_command(cmd, provider_name=used, task=task,
-                                                       trace_context=active_turn_ctx)
+                                                       trace_context=active_turn_ctx,
+                                                       live_turn=turn if turn.risk else None)
                 active_turn_recorded = True
                 pending_dispatch = False
                 results.append(result)
                 task.commands_dispatched += int(result.get("dispatched", False))
                 if session.stopped:
                     return finish("stopped", "Stopped")
-                fresh = session.observation_id > revision and bool(session.active_app)
+                await cleanup.aclose()
+                turn.check_stream()
+                fresh = (session.observation_id == revision + 1 and bool(session.active_app)
+                         and not session.observation_invalidated.is_set()
+                         and not session.scope_revoked and not session.capture_held)
+                if session.target_app != target or (cmd.kind not in (K.OPEN, K.NEW_DOCUMENT)
+                                                    and session.scope_id != scope):
+                    return finish("stale", "Authorized target changed after dispatch")
                 if not result["ok"]:
                     if not (fresh and result.get("status") not in ("timeout", "stopped")
                             and result.get("dispatch_certainty") == DispatchCertainty.NOT_SENT
@@ -450,6 +566,6 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
         return finish("timeout", "Task time limit reached")
     except SubscriptionError as exc:
         return finish("blocked", f"Subscription planner unavailable ({exc.code}).")
-    except RuntimeError:
+    except (RuntimeError, PermissionError):
         return finish("failed", "Planner unavailable or budget exhausted")
     return finish("blocked", "Planning turn limit reached")
