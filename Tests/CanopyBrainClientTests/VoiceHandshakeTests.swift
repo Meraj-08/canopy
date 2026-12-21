@@ -172,6 +172,10 @@ struct VoiceHandshakeTests {
 
         let discovery = BrainProcessManager.discoverBundledSpeech(in: root)
         #expect(discovery.mode == .legacyPair)
+        var managed: [String: String] = [:]
+        BrainProcessManager.configureBundledSpeech(in: &managed, bundle: root, managedVoiceRoutes: true)
+        #expect(managed["CANOPY_WHISPER_BIN"] == discovery.helperBinaryPath)
+        #expect(managed["CANOPY_WHISPER_MODEL"] == nil)
         #expect(discovery.bundledModelPath == bundledModel.path)
 
         // Invalid external model must NOT silently fall back to bundled model.

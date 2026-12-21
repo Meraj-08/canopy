@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import Security
 
 protocol WhisperModelSelfTest: Sendable {
     func preflight() async throws
@@ -26,10 +27,35 @@ struct BundledWhisperSelfTest: WhisperModelSelfTest {
             == "3e1cf3f3a819a80feeed7833b21a121a04a08593bd22f5f5a119041dce4432e5"
     }
 
+    private func verifyHelper() throws {
+        var code: SecStaticCode?
+        let flags = SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckAllArchitectures).union(.noNetworkAccess)
+        guard SecStaticCodeCreateWithPath(helper as CFURL, SecCSFlags(), &code) == errSecSuccess,
+              let code, SecStaticCodeCheckValidity(code, flags, nil) == errSecSuccess
+        else { throw WhisperBaseError.incompatibleHelper }
+
+        // A legacy signed pair can predate the manifest. Never ignore a bad manifest.
+        let manifest = fixture.deletingLastPathComponent().appendingPathComponent("whisper-helper-manifest.json")
+        var info = stat()
+        guard lstat(manifest.path, &info) == 0 else {
+            if errno == ENOENT { return }
+            throw WhisperBaseError.incompatibleHelper
+        }
+        guard info.st_mode & S_IFMT == S_IFREG, (1...65536).contains(info.st_size),
+              let metadata = try? Data(contentsOf: manifest),
+              let json = try? JSONSerialization.jsonObject(with: metadata) as? [String: Any],
+              json["schema_version"] as? Int == 1,
+              let binary = try? Data(contentsOf: helper, options: .mappedIfSafe),
+              json["binary_size_bytes"] as? Int == binary.count,
+              json["binary_sha256"] as? String == SHA256.hash(data: binary).map({ String(format: "%02x", $0) }).joined()
+        else { throw WhisperBaseError.incompatibleHelper }
+    }
+
     private func checkFiles() throws {
         var info = stat()
         guard lstat(helper.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
               access(helper.path, X_OK) == 0 else { throw WhisperBaseError.missingHelper }
+        try verifyHelper()
         guard lstat(fixture.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
               info.st_size > 44, info.st_size <= 512 * 1024,
               let data = try? Data(contentsOf: fixture), Self.validFixture(data) else { throw WhisperBaseError.missingFixture }

@@ -20,11 +20,15 @@ import time
 import wave
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import httpx
 
 from ..egress.policy import EgressPolicy, EgressViolation
 from ..providers import BudgetGuard
+
+if TYPE_CHECKING:
+    from ..whisper_model import Model as WhisperModel
 
 MAX_CLIP_SECONDS = 30.0
 
@@ -136,7 +140,7 @@ def _local_transcription(segments: object) -> tuple[str, float | None]:
 class LocalWhisperSTT:
     """Offline whisper.cpp subprocess STT with automatic temp-file deletion."""
 
-    require_base = False
+    expected_model: WhisperModel | None = None
 
     def __init__(self, binary_path: Path, model_path: Path, grammar_path: Path | None = None) -> None:
         self.binary_path = binary_path
@@ -188,20 +192,20 @@ class LocalWhisperSTT:
                 raise RuntimeError(f"whisper-cli failed ({proc.returncode})")
             try:
                 body = json.loads(output.with_suffix(".json").read_text(encoding="utf-8", errors="replace"))
-                if self.require_base:
-                    model = body.get("model", {})
-                    if (model.get("type") != "base" or model.get("multilingual") is not True
+                if self.expected_model is not None:
+                    model = body.get("model") if isinstance(body, dict) else None
+                    if (not self.expected_model.matches_metadata(model)
                             or not isinstance(body.get("transcription"), list)):
                         raise RuntimeError("Unexpected Whisper model")
                 text, confidence = _local_transcription(body.get("transcription") if isinstance(body, dict) else None)
                 if "\ufffd" in text:
                     text, confidence = "", None
             except (OSError, ValueError):
-                if self.require_base:
+                if self.expected_model is not None:
                     raise
                 text, confidence = "", None
             return STTResult(
-                text=text if self.require_base else text or stdout.decode("utf-8", errors="replace").strip(),
+                text=text if self.expected_model is not None else text or stdout.decode("utf-8", errors="replace").strip(),
                 language=language_hint,
                 latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 backend="whisper.cpp",

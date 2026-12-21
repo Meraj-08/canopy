@@ -3,6 +3,24 @@ import Testing
 @testable import CanopyBrainClient
 
 struct VoiceRouteTests {
+    @Test func differentArtifactAtSameRevisionCannotEnableAudio() throws {
+        for id in VoiceRoute.allowedModels {
+            let selected = VoiceRoute(selection: UUID(), language: "en", modelID: id)
+            #expect(VoiceRoute(wire: selected.wire) == selected)
+            for other in VoiceRoute.allowedModels where other != id {
+                var wrong = selected.wire
+                wrong["model_id"] = other
+                let echo = try #require(VoiceRoute(wire: wrong))
+                var gate = VoiceGate.pending(selected)
+                _ = gate.receive(.voiceReady(echo))
+                #expect(gate == .closed)
+            }
+            var unavailable = selected.wire
+            unavailable["model_id"] = "not-allowed"
+            #expect(VoiceRoute(wire: unavailable) == nil)
+        }
+    }
+
     @Test func oneRecordingPerSocket() {
         let route = VoiceRoute(selection: UUID(), language: "en")
         let newer = VoiceRoute(selection: route.selection, language: "en")

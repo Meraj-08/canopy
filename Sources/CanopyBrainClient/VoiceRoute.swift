@@ -3,18 +3,21 @@ import Foundation
 /// One live.start per connection. Audio frames belong to this recording until disconnect.
 public struct VoiceRoute: Equatable, Sendable {
     package static let revision = "5359861c739e955e79d9a303bcbc70fb988958b1"
+    package static let allowedModels: Set<String> = ["whisper-base", "whisper-small", "whisper-large-v3-turbo"]
+    package let modelID: String
     package let selection: UUID
     package let recording: UUID
     package let language: String
 
-    package init(selection: UUID, recording: UUID = UUID(), language: String) {
+    package init(selection: UUID, recording: UUID = UUID(), language: String, modelID: String = "whisper-base") {
+        self.modelID = modelID
         self.selection = selection
         self.recording = recording
         self.language = language
     }
 
     var wire: [String: Any] {
-        ["version": 1, "provider": "whisper", "model_id": "whisper-base",
+        ["version": 1, "provider": "whisper", "model_id": modelID,
          "revision": Self.revision, "selection_version": selection.uuidString,
          "recording_id": recording.uuidString, "destination": "local", "language_hint": language]
     }
@@ -22,11 +25,12 @@ public struct VoiceRoute: Equatable, Sendable {
     init?(wire: Any?) {
         guard let data = wire as? [String: Any],
               let version = data["version"] as? NSNumber, CFGetTypeID(version) != CFBooleanGetTypeID(),
+              let model = data["model_id"] as? String, Self.allowedModels.contains(model),
               let saved = data["selection_version"] as? String, let selection = UUID(uuidString: saved),
               let id = data["recording_id"] as? String, let recording = UUID(uuidString: id),
               let language = data["language_hint"] as? String, ["auto", "hi", "en"].contains(language)
         else { return nil }
-        self.init(selection: selection, recording: recording, language: language)
+        self.init(selection: selection, recording: recording, language: language, modelID: model)
         guard NSDictionary(dictionary: self.wire).isEqual(to: data) else { return nil }
     }
 }

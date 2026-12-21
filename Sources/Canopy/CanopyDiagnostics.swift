@@ -24,7 +24,7 @@ enum CanopyDiagnosticRecipient: String, Equatable, Sendable {
         case .demo: "Built-in offline simulation · no external recipient"
         case .localRuntime: "This Mac · configured local runtime"
         case .appleSpeech: "This Mac · Apple Speech"
-        case .localWhisper: "This Mac · Whisper Base"
+        case .localWhisper: "This Mac · Whisper"
         case .openAI: "OpenAI"
         case .googleGemini: "Google Gemini"
         case .anthropic: "Anthropic"

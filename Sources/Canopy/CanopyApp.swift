@@ -101,7 +101,7 @@ private struct MenuBarHost: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(choice.selectionLabel)
                 if let route = liveSession.confirmedVoice {
-                    Text("Listening · Confirmed local Whisper Base · \(VoiceRoute.revision.prefix(8)) · \(route.language)")
+                    Text("Listening · Confirmed local \(route.modelTitle) · \(VoiceRoute.revision.prefix(8)) · \(route.language)")
                 } else if liveSession.micEnabled {
                     Text("Waiting for Brain confirmation · Microphone off")
                 } else if reviewed.isActive {

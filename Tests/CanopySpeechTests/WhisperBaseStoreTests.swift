@@ -15,6 +15,43 @@ struct WhisperBaseStoreTests {
 
     private static let bytes = Data("offline Base fixture".utf8)
 
+    @Test func independentLeasesAndDownloads() async throws {
+        let setup = try Fixture()
+        let base = setup.store(ResponseQueue([.init(body: Self.bytes, status: 200)]))
+        let first = try await base.prepare()
+        for model in [WhisperModel.small, .turbo] {
+            var pin = setup.pin
+            pin.model = model
+            let transport = ResponseQueue([.init(body: Self.bytes, status: 200)])
+            let store = WhisperBaseStore(home: setup.home, pin: pin, transport: transport, selfTest: SelfTest())
+            do {
+                let next = try await store.prepare()
+                #expect(next.id == model.id)
+                #expect(next.url.lastPathComponent == model.filename)
+                #expect(await transport.requests.first?.url == pin.source)
+                await #expect(throws: WhisperBaseError.busy) { try await store.remove() }
+                #expect(next.isCurrent && first.isCurrent)
+            }
+            try await store.remove()
+            #expect(!(await store.hasManagedCopy()))
+            #expect(first.isCurrent)
+        }
+    }
+
+    @Test func unsignedHelperIsRejectedBeforeDownload() async throws {
+        let setup = try Fixture()
+        let helper = setup.home.appendingPathComponent("unsigned")
+        try Data("not a signed executable".utf8).write(to: helper)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: helper.path)
+        let identity = try HelperIdentity(url: helper)
+        let queue = ResponseQueue([])
+        let store = setup.store(queue, selfTest: BundledWhisperSelfTest(helper: helper, fixture: helper))
+        await #expect(throws: WhisperBaseError.incompatibleHelper) { try await store.prepare() }
+        #expect(await queue.requests.isEmpty)
+        try Data("changed".utf8).write(to: helper)
+        #expect(!identity.isCurrent)
+    }
+
     @Test func retryAfterRestartUsesStrongValidatorAndPublishesOneCopy() async throws {
         let setup = try Fixture()
         let old = ResponseQueue([.init(body: Self.bytes.prefix(7), status: 200)])

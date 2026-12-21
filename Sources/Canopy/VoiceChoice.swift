@@ -2,33 +2,40 @@ import CanopyBrainClient
 import CanopySpeech
 import SwiftUI
 
+extension VoiceRoute {
+    var modelTitle: String { WhisperModel(rawValue: modelID)?.title ?? "Unknown Whisper model" }
+}
+
 @MainActor
 final class VoiceChoice: ObservableObject {
     static let key = "canopy.voice.selection.v1"
     @Published private(set) var selection: VoiceSelection
     @Published private(set) var status = ""
     @Published private(set) var busy = false
-    @Published private(set) var installedBytes: Int64?
+    @Published private(set) var preparing: WhisperModel?
+    @Published private(set) var installed: Set<WhisperModel> = []
     @Published private(set) var lease: WhisperBaseLease?
     var beforeChange: () -> Void = {}
     private let defaults: UserDefaults
-    private let store: WhisperBaseStore
+    private let stores: [WhisperModel: WhisperBaseStore]
     private let environment: [String: String]
     private var job: Task<Void, Never>?
     private var operation = UUID()
     let helper: URL?
 
-    init(defaults: UserDefaults, store: WhisperBaseStore = WhisperBaseStore(),
+    init(defaults: UserDefaults, stores: [WhisperModel: WhisperBaseStore] = [:],
          environment: [String: String] = ProcessInfo.processInfo.environment,
          helper: URL? = BrainProcessManager.whisperSelfTestFixture() == nil ? nil : BrainProcessManager.whisperHelper()) {
         self.defaults = defaults
-        self.store = store
+        self.stores = Dictionary(uniqueKeysWithValues: WhisperModel.allCases.map {
+            ($0, stores[$0] ?? WhisperBaseStore(model: $0))
+        })
         self.environment = environment
         self.helper = helper
         selection = defaults.data(forKey: Self.key).flatMap { try? JSONDecoder().decode(VoiceSelection.self, from: $0) }
             ?? VoiceSelection(.typing, language: .english)
-        if selection.provider == .whisper {
-            prepare(download: false, restoring: true)
+        if selection.provider == .whisper, let model = selection.model, selection.revision == model.revision {
+            prepare(model, download: false, restoring: true)
         }
     }
 
@@ -38,7 +45,7 @@ final class VoiceChoice: ObservableObject {
         case .apple: return "Selected · Apple Speech · Review only · \(selection.language.name)"
         case .whisper:
             let pin = selection.revision?.prefix(8) ?? ""
-            return "Selected · Whisper Base · \(pin) · \(selection.language.name)"
+            return "Selected · \(selection.model?.title ?? "Unknown Whisper model") · \(pin) · \(selection.language.name)"
         }
     }
 
@@ -47,11 +54,11 @@ final class VoiceChoice: ObservableObject {
         return lease?.url.path
     }
 
-    func permitted(_ provider: VoiceSelection.Provider) -> Bool {
-        let candidate = VoiceSelection(provider, language: selection.language)
+    func permitted(_ provider: VoiceSelection.Provider, model: WhisperModel = .base) -> Bool {
+        let candidate = VoiceSelection(provider, language: selection.language, model: model)
         let managed = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/Canopy/SpeechModels/ggml-base.bin")
-        return !candidate.conflict(environment: environment, helper: helper, model: lease?.url ?? managed)
+            .appendingPathComponent("Library/Application Support/Canopy/SpeechModels/\(model.filename)")
+        return !candidate.conflict(environment: environment, helper: helper, model: managed)
     }
 
     var conflict: Bool {
@@ -66,14 +73,14 @@ final class VoiceChoice: ObservableObject {
     }
 
     private var verifiedRevision: String? {
-        guard helper != nil, let lease, lease.isCurrent, lease.revision == VoiceRoute.revision else { return nil }
+        guard helper != nil, let lease, lease.isCurrent, lease.id == selection.modelID, lease.revision == VoiceRoute.revision else { return nil }
         return lease.revision
     }
 
     func liveRoute(recording: UUID = UUID()) -> VoiceRoute? {
-        guard !conflict, selection.available(continuous: true, appleOnDevice: false,
+        guard let model = selection.model, !conflict, selection.available(continuous: true, appleOnDevice: false,
                                              verifiedRevision: verifiedRevision) else { return nil }
-        return VoiceRoute(selection: selection.id, recording: recording, language: selection.language.whisperCode)
+        return VoiceRoute(selection: selection.id, recording: recording, language: selection.language.whisperCode, modelID: model.id)
     }
 
     func choose(_ provider: VoiceSelection.Provider, language: VoiceLanguage) {
@@ -82,7 +89,8 @@ final class VoiceChoice: ObservableObject {
             return
         }
         if provider == .whisper && verifiedRevision == nil { return }
-        commit(VoiceSelection(provider, language: language, revision: provider == .whisper ? verifiedRevision : nil),
+        commit(VoiceSelection(provider, language: language, revision: provider == .whisper ? verifiedRevision : nil,
+                              model: selection.model ?? .base),
                candidate: provider == .whisper ? lease : nil)
     }
 
@@ -100,24 +108,28 @@ final class VoiceChoice: ObservableObject {
     }
 
     func inspect() async {
-        guard !busy, lease == nil else { return }
+        guard !busy else { return }
         let token = operation
-        let installed = try? await store.installed()
-        guard token == operation else { return }
-        installedBytes = installed?.byteCount
+        for model in WhisperModel.allCases {
+            guard !Task.isCancelled, token == operation, let store = stores[model] else { return }
+            let present = await store.hasManagedCopy()
+            guard token == operation else { return }
+            if present { installed.insert(model) } else { installed.remove(model) }
+        }
     }
 
-    func prepare(download: Bool, restoring: Bool = false) {
-        guard !busy, helper != nil else { return }
-        guard permitted(.whisper) else {
-            status = "Launch speech settings conflict with Whisper Base. Check CANOPY_STT and Whisper overrides."
+    func prepare(_ model: WhisperModel = .base, download: Bool, restoring: Bool = false) {
+        guard !busy, helper != nil, let store = stores[model] else { return }
+        guard permitted(.whisper, model: model) else {
+            status = "Launch speech settings conflict with \(model.title). Check CANOPY_STT and Whisper overrides."
             return
         }
         let saved = selection
         let token = UUID()
         operation = token
         busy = true
-        status = "Checking Whisper Base…"
+        preparing = model
+        status = "Checking \(model.title)…"
         job = Task { [weak self, store] in
             defer { self?.finish(token) }
             do {
@@ -125,21 +137,21 @@ final class VoiceChoice: ObservableObject {
                     Task { @MainActor in self?.update(progress, token: token, selectionID: saved.id) }
                 }
                 guard let self, operation == token, !Task.isCancelled else { return }
-                installedBytes = candidate.byteCount
+                installed.insert(model)
                 guard selection.id == saved.id else {
-                    status = "Whisper Base installed. Your newer choice is unchanged."
+                    status = "\(model.title) installed. Your newer choice is unchanged."
                     return
                 }
-                guard candidate.id == "whisper-base", candidate.revision == VoiceRoute.revision,
+                guard candidate.id == model.id, candidate.revision == VoiceRoute.revision,
                       candidate.isCurrent else { throw WhisperBaseError.integrity }
                 if restoring {
-                    guard saved.available(continuous: true, appleOnDevice: false, verifiedRevision: candidate.revision),
+                    guard saved.model == model, saved.available(continuous: true, appleOnDevice: false, verifiedRevision: candidate.revision),
                           !saved.conflict(environment: environment, helper: helper, model: candidate.url)
                     else { throw WhisperBaseError.integrity }
                     lease = candidate
-                    status = "Whisper Base is ready. Click the mic to start."
+                    status = "\(model.title) is ready. Click the mic to start."
                 } else {
-                    commit(VoiceSelection(.whisper, language: saved.language, revision: candidate.revision), candidate: candidate)
+                    commit(VoiceSelection(.whisper, language: saved.language, revision: candidate.revision, model: model), candidate: candidate)
                 }
             } catch {
                 guard let self, operation == token, selection.id == saved.id else { return }
@@ -151,11 +163,12 @@ final class VoiceChoice: ObservableObject {
 
     private func update(_ progress: WhisperBaseProgress, token: UUID, selectionID: UUID) {
         guard busy, operation == token, selection.id == selectionID else { return }
+        guard let model = preparing else { return }
         switch progress {
         case let .downloading(bytes, total):
-            status = "Downloading · \(bytes / 1_000_000) MB of \((total + 999_999) / 1_000_000) MB"
-        case .verifying: status = "Verifying…"
-        case .testingModel: status = "Testing model offline…"
+            status = "Downloading \(model.title) · \(bytes / 1_000_000) MB of \((total + 999_999) / 1_000_000) MB"
+        case .verifying: status = "Verifying \(model.title)…"
+        case .testingModel: status = "Testing \(model.title) offline…"
         case .ready: break // The returned lease is the load acknowledgement.
         }
     }
@@ -171,18 +184,19 @@ final class VoiceChoice: ObservableObject {
         guard operation == token else { return }
         operation = UUID()
         busy = false
+        preparing = nil
         job = nil
     }
 
-    func remove() async {
-        guard !busy, selection.provider != .whisper, lease == nil else { return }
+    func remove(_ model: WhisperModel) async {
+        guard !busy, selection.model != model, lease?.id != model.id, let store = stores[model] else { return }
         busy = true
         operation = UUID()
         defer { busy = false }
         do {
             try await store.remove()
-            installedBytes = nil
-            status = "Managed copy removed."
+            installed.remove(model)
+            status = "\(model.title) removed."
         } catch { status = error.localizedDescription }
     }
 }
@@ -191,20 +205,25 @@ struct VoiceOptions: View {
     @ObservedObject var choice: VoiceChoice
     var compact = false
     var continuous = false
+    var showCatalog = false
     var keepTyping: () -> Void = {}
+    @SetupState private var pendingModel: WhisperModel?
+    @SetupState private var expanded = false
 
     var body: some View {
         let language = choice.selection.language
+        let models = WhisperModel.allCases.filter { choice.permitted(.whisper, model: $0) }
+        let selected = choice.preparing ?? pendingModel ?? choice.selection.model
         VStack(alignment: .leading, spacing: 6) {
-            if choice.conflict || (!choice.permitted(.whisper) && !choice.permitted(.apple)) {
+            if choice.conflict || (models.isEmpty && !choice.permitted(.apple)) {
                 Text("Speech launch overrides conflict with this choice. Voice is blocked.")
             }
-            if choice.liveRoute() != nil {
-                Text("Whisper Base · Local · \(VoiceRoute.revision.prefix(8)) · \(language.name)")
+            if choice.liveRoute() != nil, let model = choice.selection.model {
+                Text("\(model.title) · Local · \(VoiceRoute.revision.prefix(8)) · \(language.name)")
             } else if choice.selection.provider == .apple && choice.reviewed != nil {
                 Text("Apple Speech · On device · Reviewed only · \(language.name)")
             } else if choice.selection.provider == .whisper && !choice.busy {
-                Text("Whisper Base unavailable. Verify it again or keep typing.")
+                Text("\(choice.selection.model?.title ?? "Saved voice") unavailable. Verify it again or keep typing.")
             }
             if !choice.status.isEmpty && (choice.busy || choice.lease?.isCurrent != false) {
                 Text(choice.status).fixedSize(horizontal: false, vertical: true)
@@ -219,28 +238,45 @@ struct VoiceOptions: View {
                 if !continuous && choice.selection.provider != .apple && choice.permitted(.apple) && language.onDevice {
                     Button("Use Apple Speech for review") { choice.choose(.apple, language: language) }
                 }
-                if let bytes = choice.installedBytes {
-                    Text("Whisper Base · \(bytes.formatted()) bytes on disk")
-                }
-                if choice.helper != nil && choice.permitted(.whisper) {
+                if choice.helper != nil, let model = models.first(where: { $0 == selected }) ?? models.first {
+                    Picker("Local model", selection: Binding(get: { model }, set: { pendingModel = $0 })) {
+                        ForEach(models) { item in
+                            Text("\(item.title) · \(ByteCountFormatter.string(fromByteCount: item.byteCount, countStyle: .file))").tag(item)
+                        }
+                    }
+                    .disabled(choice.busy)
                     if choice.busy {
-                        Button("Cancel preparation") { choice.cancel() }
-                    } else if choice.liveRoute() == nil {
-                        Button(choice.installedBytes == nil ? "Download and use Whisper Base · 148 MB" : "Use installed Whisper Base") {
-                            choice.prepare(download: choice.installedBytes == nil)
+                        if choice.preparing != nil { Button("Cancel preparation") { choice.cancel() } }
+                    } else if choice.liveRoute()?.modelID != model.id {
+                        let present = choice.installed.contains(model)
+                        if !present && compact {
+                            Text("Download from Hugging Face. No audio is sent.").fixedSize(horizontal: false, vertical: true)
+                        }
+                        Button(present ? "Verify and use \(model.title)" : "Download and use \(model.title)") {
+                            choice.prepare(model, download: !present)
                         }
                     }
                     if !compact {
-                        Text("English, Hindi and mixed commands. Downloads contact Hugging Face without audio.")
-                        if let lease = choice.lease {
-                            Text("Last verified \(lease.verifiedAt.formatted())")
+                        Text("\(model.byteCount.formatted()) bytes · MIT · Multilingual whisper.cpp · \(model.revision.prefix(8))")
+                        Text("Downloads contact Hugging Face without audio. Each model is tested locally before use.")
+                        if let lease = choice.lease, lease.id == model.id, lease.isCurrent {
+                            Text("Verified \(lease.verifiedAt.formatted())")
+                        } else if choice.installed.contains(model) {
+                            Text("Managed copy on disk")
+                            if choice.selection.model != model && !choice.busy {
+                                Button("Remove \(model.title)", role: .destructive) { Task { await choice.remove(model) } }
+                            }
                         }
                     }
                 } else if choice.helper == nil && (!compact || continuous) {
                     Text("The bundled Whisper helper or test audio is missing. You can keep typing.")
                 }
-                if !compact && !choice.busy && choice.installedBytes != nil && choice.selection.provider != .whisper {
-                    Button("Remove managed copy", role: .destructive) { Task { await choice.remove() } }
+                if showCatalog {
+                    DisclosureGroup("Other local models · unavailable", isExpanded: $expanded) {
+                        ForEach(LocalASRCatalog.candidates, id: \.id) { item in
+                            Text("\(item.title) · \(item.availability)").fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
                 }
                 Button("Keep typing") {
                     choice.choose(.typing, language: language)
@@ -251,7 +287,8 @@ struct VoiceOptions: View {
             }
         }
         .font(.caption)
-        .task { await choice.inspect() }
+        .task(id: choice.busy) { await choice.inspect() }
+        .onChange(of: choice.selection.model) { _, _ in pendingModel = nil }
     }
 }
 

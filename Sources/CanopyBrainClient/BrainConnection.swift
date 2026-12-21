@@ -598,7 +598,7 @@ public actor BrainConnection {
             voiceGate = .closed
             return try await sendEnvelope(type: "live.stop", data: [:])
         }
-        guard let route, voiceGate == .idle, authority?.isActive == true else {
+        guard let route, VoiceRoute.allowedModels.contains(route.modelID), voiceGate == .idle, authority?.isActive == true else {
             throw BrainProtocolError.invalidEnvelope("A new authenticated voice session is required")
         }
         voiceGate = .pending(route)

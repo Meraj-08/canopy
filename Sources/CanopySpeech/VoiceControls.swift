@@ -321,7 +321,7 @@ package final class VoiceSession: ObservableObject {
             }
             self.recognizer = recognizer
         } else if route.selection.provider != .whisper || route.helper == nil || route.model == nil {
-            return fail("Whisper Base is unavailable. Check Voice settings or keep typing.")
+            return fail("The selected Whisper model is unavailable. Check Voice settings or keep typing.")
         }
 
         let authorized: Bool
