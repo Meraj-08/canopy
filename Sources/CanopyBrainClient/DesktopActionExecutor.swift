@@ -828,14 +828,17 @@ public final class DesktopActionExecutor {
         guard authority.mode == .drive, !authority.hasUnresolvedWrite, let revision = authority.activeRevision,
               let (bound, generation) = visualFrame, let stream = visualStream,
               let permit = action.permit, permit.frameSeq == Int(bound.seq),
-              let appearance = gestureAppearance, let frame = stream.latest(since: bound.timestamp),
-              frame.scope == bound.scope, frame.captureGeneration == bound.captureGeneration,
-              frame.imageSizePx == bound.imageSizePx, frame.sample == bound.sample,
-              appearance.matches(frame, revision: stream.currentLayoutRevision), stream.isCurrent(frame),
+              let appearance = gestureAppearance, gestureConsent?() == true,
+              permit.expiresAt > Date().timeIntervalSince1970 else { return .refused("Missing scoped visual review") }
+        let identity = binding
+        guard let frame = await appearance.reviewFrame(
+                  bound: bound, cached: stream.latest(since: bound.timestamp),
+                  refresh: { try await stream.frame(since: $0) }),
+              binding == identity, visualFrame?.0.seq == bound.seq, visualFrame?.1 == generation,
+              stream.currentLayoutRevision == appearance.revision, stream.isCurrent(frame),
               let preview = GesturePreview(action, frame: frame), let operation = preview.operation,
               let points = preview.points, let reviewGesture else { return .refused("Missing scoped visual review") }
         let scope = frame.scope
-        let identity = binding
         let probe = WindowPlanProbe(frame, layoutRevision: appearance.revision)
         func authorized() -> Bool {
             !Task.isCancelled && gestureConsent?() == true && authority.activeRevision == revision &&

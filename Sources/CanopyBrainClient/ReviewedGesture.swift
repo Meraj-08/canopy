@@ -15,8 +15,24 @@ struct GestureAppearance {
     func matches(_ frame: CapturedObservationFrame, revision: UInt64) -> Bool {
         self.revision == revision && !frame.jpeg.isEmpty && digest == SHA256.hash(data: frame.jpeg)
     }
-}
 
+    /// An idle stream can age out while planning. Refresh only a missing frame,
+    /// never a changed one, and keep the original signed observation as anchor.
+    @MainActor func reviewFrame(
+        bound: VisualFrameBinding, cached: CapturedObservationFrame?,
+        refresh: @MainActor (Double) async throws -> CapturedObservationFrame?
+    ) async -> CapturedObservationFrame? {
+        guard !Task.isCancelled, revision == bound.layoutRevision else { return nil }
+        let frame: CapturedObservationFrame
+        if let cached { frame = cached }
+        else if let still = try? await refresh(bound.timestamp) { frame = still }
+        else { return nil }
+        guard !Task.isCancelled, frame.timestamp >= bound.timestamp, frame.scope == bound.scope,
+              frame.captureGeneration == bound.captureGeneration, frame.imageSizePx == bound.imageSizePx,
+              frame.sample == bound.sample, matches(frame, revision: bound.layoutRevision) else { return nil }
+        return frame
+    }
+}
 
 /// Image and coordinates travel only from the native frame cache to the local panel.
 package struct GesturePreview: Sendable {

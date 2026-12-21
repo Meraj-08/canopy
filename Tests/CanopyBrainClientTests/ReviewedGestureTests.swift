@@ -30,6 +30,40 @@ struct ReviewedGestureTests {
         #expect(!GestureAppearance(frame(), revision: 4).matches(frame(), revision: 4))
     }
 
+    @MainActor @Test func idleWindowRefreshesOnlyAnExpiredPreview() async throws {
+        let scope = frame().scope
+        let cache = WindowFrameCache(scope: scope, generation: 2, layoutRevision: 4)
+        func sample(_ seq: UInt32, _ time: Double, byte: UInt8 = 1, generation: UInt64 = 2) -> CapturedObservationFrame {
+            CapturedObservationFrame(seq: seq, jpeg: Data([byte]), captureGeneration: generation,
+                                     scope: scope, sample: Array(repeating: 10, count: 256), timestamp: time)
+        }
+        let original = sample(8, 10)
+        let still = sample(9, 12)
+        let bound = VisualFrameBinding(original, layoutRevision: 4)
+        let appearance = GestureAppearance(original, revision: 4)
+        try #require(cache.publishStill(original))
+        let expired = cache.latest(now: 12, since: bound.timestamp)
+        try #require(expired == nil)
+        var requests: [Double] = []
+        let refreshed = await appearance.reviewFrame(bound: bound, cached: expired) { cutoff in
+            requests.append(cutoff)
+            cache.publishStill(still)
+            return cache.latest(now: 12, since: cutoff)
+        }
+        #expect(requests == [10])
+        #expect(refreshed == still)
+        for changed in [sample(10, 12, byte: 2), sample(10, 12, generation: 3), sample(10, 9)] {
+            let result = await appearance.reviewFrame(bound: bound, cached: nil) { _ in changed }
+            #expect(result == nil)
+        }
+        let rejected = await appearance.reviewFrame(bound: bound, cached: sample(10, 12, byte: 2)) { cutoff in
+            requests.append(cutoff)
+            return still
+        }
+        #expect(rejected == nil)
+        #expect(requests == [10])
+    }
+
     @Test func windowAndGeneration() throws {
         let click = try #require(try preview("7", "17"))
         #expect(click.points == [CGPoint(x: -900, y: 360)])
@@ -60,7 +94,8 @@ struct ReviewedGestureTests {
 
         for interruption in ["none", "decline", "stop", "takeover", "changed"] {
             let gate = LiveExecutionAuthority(mode: .drive)
-            #expect(gate.admit(startMonitor: { { true } }))
+            let admitted = gate.admit(startMonitor: { { true } })
+            #expect(admitted)
             var refreshes: UInt32 = 0
             let changed = try image(0.2)
             let result = await click.approvedFrame(current: { gate.isActive }, refresh: {
