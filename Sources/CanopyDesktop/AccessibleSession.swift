@@ -112,6 +112,8 @@ public final class AccessibleSession: @unchecked Sendable {
     private let lock = NSLock()
     private let application: AXUIElement
     private let process: NSRunningApplication
+    private let processLaunchDate: Date?
+    private let bundleIdentifier: String
     private let window: AXUIElement
     private var reviewed: Review?
     private var pending: Review?
@@ -123,6 +125,8 @@ public final class AccessibleSession: @unchecked Sendable {
         let active = NSRunningApplication.runningApplications(withBundleIdentifier: app.bundle).filter(\.isActive)
         guard active.count == 1, let process = active.first else { throw DesktopError.focus }
         self.process = process
+        processLaunchDate = process.launchDate
+        bundleIdentifier = app.bundle
         application = AXUIElementCreateApplication(process.processIdentifier)
         guard AXUIElementSetMessagingTimeout(application, 0.35) == .success else { throw DesktopError.focus }
         window = try application.element(kAXFocusedWindowAttribute)
@@ -131,8 +135,11 @@ public final class AccessibleSession: @unchecked Sendable {
 
     private func validate() throws {
         try Task.checkCancellation()
-        guard !process.isTerminated, process.isActive,
-              NSRunningApplication(processIdentifier: process.processIdentifier) == process,
+        let pid = process.processIdentifier
+        guard pid > 0, !process.isTerminated, process.isActive,
+              let current = NSRunningApplication(processIdentifier: pid), current == process,
+              current.bundleIdentifier == bundleIdentifier, current.launchDate == processLaunchDate,
+              application.owned(by: pid), window.owned(by: pid),
               try application.attribute(kAXFrontmostAttribute) as? Bool == true,
               CFEqual(try application.element(kAXFocusedWindowAttribute), window),
               try window.attribute(kAXModalAttribute) as? Bool == false,
@@ -175,7 +182,7 @@ public final class AccessibleSession: @unchecked Sendable {
             try validate()
             let document = try documentIdentity()
             let fresh = try resolveCandidate(operation, label: label)
-            guard try documentIdentity() == document else { throw ControlError.stale }
+            guard try targetDocument(fresh.item) == document else { throw ControlError.stale }
             try validate()
             let approval = NativeActionApproval(control: fresh.control)
             let target = ObservedNativeTarget(control: fresh.control, document: document)
@@ -209,9 +216,9 @@ public final class AccessibleSession: @unchecked Sendable {
             case (.press, .document): write = nil
             default: throw ControlError.blocked
             }
-            let target = ObservedNativeTarget(control: current.control, document: try documentIdentity())
-            guard review.target.matches(target, sameElement: CFEqual(old.item, current.item)),
-                  try current.item.belongs(to: window) else { throw ControlError.stale }
+            let target = ObservedNativeTarget(control: current.control, document: try targetDocument(current.item))
+            guard review.target.matches(target, sameElement: CFEqual(old.item, current.item))
+            else { throw ControlError.stale }
             try validate()
             let result: AXError
             if let write {
@@ -232,26 +239,29 @@ public final class AccessibleSession: @unchecked Sendable {
             let operation = review.operation
             let original = review.candidate
             try validate()
-            if operation != .press, try documentIdentity() != review.target.document { throw ControlError.stale }
+            if operation != .press, try targetDocument(original.item) != review.target.document { throw ControlError.stale }
             let result: Bool
             switch (operation, original.before) {
             case (.press, .document(let previous)):
                 result = try documentIdentity().map { $0 != previous } ?? false
             case (.search(let query), .search):
-                guard try original.item.belongs(to: window),
-                      try original.item.attribute(kAXSubroleAttribute) as? String == kAXSearchFieldSubrole
+                guard try original.item.attribute(kAXSubroleAttribute) as? String == kAXSearchFieldSubrole
                 else { throw ControlError.stale }
                 result = try original.item.attribute(kAXValueAttribute) as? String == query
             case (.scrollUp, .scroll(let baseline)), (.scrollDown, .scroll(let baseline)):
-                guard try original.item.belongs(to: window),
-                      let current = try original.item.scrollRange() else { throw ControlError.stale }
+                guard let current = try original.item.scrollRange() else { throw ControlError.stale }
                 result = baseline.moved(to: current, operation: operation)
             default: throw ControlError.stale
             }
-            if operation != .press, try documentIdentity() != review.target.document { throw ControlError.stale }
+            if operation != .press, try targetDocument(original.item) != review.target.document { throw ControlError.stale }
             try validate()
             return result
         }
+    }
+
+    private func targetDocument(_ item: AXUIElement) throws -> String? {
+        guard item.owned(by: process.processIdentifier), try item.belongs(to: window) else { throw ControlError.stale }
+        return try documentIdentity()
     }
 
     private func documentIdentity() throws -> String? {
@@ -288,6 +298,7 @@ public final class AccessibleSession: @unchecked Sendable {
     }
 
     private func candidate(_ item: AXUIElement, role: String, toolbar: Bool) throws -> Candidate? {
+        guard item.owned(by: process.processIdentifier) else { throw ControlError.stale }
         let label: String
         let kind: String
         let evidence: Evidence
@@ -322,6 +333,11 @@ public final class AccessibleSession: @unchecked Sendable {
 }
 
 private extension AXUIElement {
+    func owned(by pid: pid_t) -> Bool {
+        var owner: pid_t = 0
+        return AXUIElementGetPid(self, &owner) == .success && owner == pid
+    }
+
     func attribute(_ key: String) throws -> CFTypeRef? {
         try Task.checkCancellation()
         var value: CFTypeRef?
