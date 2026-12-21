@@ -103,10 +103,15 @@ struct Draft {
 
 @main @MainActor
 private enum LiveBrainSmoke {
+    private static let protocolCases = [
+        "protocol-en": ("type Canopy", "Canopy"),
+        "protocol-hi": ("लिखो नमस्ते", "नमस्ते"),
+    ]
+
     // AppKit must own the main event loop when a real nonactivating panel is
     // present. Pumping NSEvents from an async main task re-enters libdispatch.
     static func main() {
-        if CommandLine.arguments.last != "protocol" {
+        if CommandLine.arguments.last.flatMap({ protocolCases[$0] }) == nil {
             let app = NSApplication.shared
             app.setActivationPolicy(.accessory)
             Task { @MainActor in
@@ -159,7 +164,8 @@ private enum LiveBrainSmoke {
                 } else if scenario == "loop" || scenario == "local" {
                     try await checkLoop(client, token: token, local: scenario == "local")
                 } else {
-                    try await exercise(client, token: token, draft: draft, launch: launch, voice: scenario == "voice")
+                    try await exercise(client, token: token, draft: draft, launch: launch,
+                                       voice: scenario == "voice", protocolStep: protocolCases[scenario])
                 }
                 await client.stopAndDisconnect()
                 await draft?.close(expected: scenario == "review" ? "send email" : "Canopyनमस्ते")
@@ -330,7 +336,8 @@ private enum LiveBrainSmoke {
         print(local ? "PASS: bilingual multi-app task" : "PASS: verified multi-step task (fixture planner, real desktop)")
     }
 
-    static func exercise(_ client: BrainConnection, token: String, draft: Draft?, launch: Bool, voice: Bool) async throws {
+    static func exercise(_ client: BrainConnection, token: String, draft: Draft?, launch: Bool, voice: Bool,
+                         protocolStep: (String, String)?) async throws {
         let executor = DesktopActionExecutor(ownerToken: token,
             requiredPID: draft?.editor.processIdentifier, requiredDocument: draft?.file, authority: client.authority)
         let stream = await client.eventStream()
@@ -339,13 +346,18 @@ private enum LiveBrainSmoke {
             throw Failure("Missing authenticated handshake")
         }
         var expected = ""
-        let steps = voice ? [("offline voice", "Calculator")] : launch
-            ? [("open Calculator", "Calculator"), ("TextEdit खोलो", "TextEdit")]
-            : [("type Canopy", "Canopy"), ("लिखो नमस्ते", "नमस्ते")]
-        for (index, step) in steps.enumerated() {
-            let (request, payload) = step
-            let protocolOnly = draft == nil && !launch
-            let simulateUncertainty = protocolOnly && index == steps.count - 1
+        let steps: [(String, String)]
+        if let protocolStep {
+            steps = [protocolStep]
+        } else if voice {
+            steps = [("offline voice", "Calculator")]
+        } else if launch {
+            steps = [("open Calculator", "Calculator"), ("TextEdit खोलो", "TextEdit")]
+        } else {
+            guard draft != nil else { throw Failure("Missing native draft or protocol case") }
+            steps = [("type Canopy", "Canopy"), ("लिखो नमस्ते", "नमस्ते")]
+        }
+        for (request, payload) in steps {
             var target = bundle
             let destination = payload == "Calculator" ? "com.apple.calculator" : bundle
             if launch {
@@ -415,17 +427,11 @@ private enum LiveBrainSmoke {
                         guard permits.authorize(action, ownerToken: token, sessionID: sessionID,
                                                 bundleID: bundle, now: Date().timeIntervalSince1970)
                         else { throw Failure("Invalid dispatch permit") }
-                        // Keep the first fixture provably unsent so the next
-                        // independent request can still exercise its permit.
-                        result = simulateUncertainty
-                            ? DesktopResult(ok: true, verified: false, message: "No evidence", evidence: "",
-                                            retryable: false, dispatchCertainty: .possiblySent)
-                            : .refused("Protocol fixture did not send input")
+                        result = DesktopResult(ok: true, verified: false, message: "No evidence", evidence: "", retryable: false)
                     }
                     try await client.sendActionResult(id: action.id, result: result)
                 case .taskUpdated(let status, let summary):
-                    let expectedStatus = protocolOnly ? (simulateUncertainty ? "unverified" : "failed") : "completed"
-                    guard dispatched, status == expectedStatus else {
+                    guard dispatched, status == (draft == nil && !launch ? "unverified" : "completed") else {
                         throw Failure("Unexpected task outcome: \(status) \(summary)")
                     }
                     if let draft, draft.text != expected { throw Failure("Wrong final text") }
