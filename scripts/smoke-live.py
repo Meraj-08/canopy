@@ -109,16 +109,23 @@ async def exercise(runner: Path, scenario: str, model: str | None = None) -> int
                     expected = ["PASS: TextEdit approved edit"]
                 return int(code != 0 or [line for line in lines if line.startswith("PASS:")] != expected
                            or any("Live smoke failed:" in line for line in lines))
-        child = await asyncio.create_subprocess_exec(
-            runner, str(port), scenario,
-            env={**os.environ, "CANOPY_OWNER_TOKEN": token},
-        )
-        try:
-            return await asyncio.wait_for(child.wait(), timeout=105 if model else 45)
-        finally:
-            if child.returncode is None:
-                child.kill()
-                await child.wait()
+        # Each synthetic write ends without readback and fences that session.
+        # Run each case in a disposable connection to the same local server.
+        cases = ("protocol-en", "protocol-hi") if scenario == "protocol" else (scenario,)
+        for case in cases:
+            child = await asyncio.create_subprocess_exec(
+                runner, str(port), case,
+                env={**os.environ, "CANOPY_OWNER_TOKEN": token},
+            )
+            try:
+                code = await asyncio.wait_for(child.wait(), timeout=105 if model else 45)
+            finally:
+                if child.returncode is None:
+                    child.kill()
+                    await child.wait()
+            if code:
+                return code
+        return 0
 
 
 def main() -> int:
