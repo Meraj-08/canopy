@@ -215,10 +215,14 @@ struct FreshObservationTests {
         #expect(cache.conflicts(with: probe))
         let pixels = cache.latestPixels(now: 10.2)
         #expect(pixels?.sample == changed)
-        #expect(!probe.inspect(sample: changed, at: 10.2))
-        #expect(!probe.inspect(sample: sample, at: 10.3))
-        #expect(!probe.inspect(sample: changed, at: 10.4))
-        #expect(probe.inspect(sample: changed, at: 10.4))
+        let firstChange = probe.inspect(sample: changed, at: 10.2)
+        let reset = probe.inspect(sample: sample, at: 10.3)
+        let firstAfterReset = probe.inspect(sample: changed, at: 10.4)
+        let confirmedChange = probe.inspect(sample: changed, at: 10.4)
+        #expect(!firstChange)
+        #expect(!reset)
+        #expect(!firstAfterReset)
+        #expect(confirmedChange)
     }
 
     @MainActor @Test func restartRequiresUnchangedConsentGenerationAndNoReplacementSource() {
