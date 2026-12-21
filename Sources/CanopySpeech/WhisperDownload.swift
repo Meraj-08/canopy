@@ -125,7 +125,7 @@ struct WhisperDownload {
     func install(
         in directory: ModelDirectory, selfTest: any WhisperModelSelfTest,
         progress: @escaping @Sendable (WhisperBaseProgress) -> Void
-    ) async throws {
+    ) async throws -> ModelFingerprint {
         let file = try directory.openIfPresent(pin.partialName, flags: O_RDWR)
             ?? directory.open(pin.partialName, flags: O_RDWR | O_CREAT | O_EXCL)
         var retained = false
@@ -149,11 +149,12 @@ struct WhisperDownload {
         progress(.testingModel)
         try await selfTest.run(model: directory.path(of: file))
         try Task.checkCancellation()
-        try file.checkVerified()
+        let verified = try file.checkVerified()
         try DownloadValidator.store(nil, on: file.fd)
         guard fsync(file.fd) == 0 else { throw WhisperBaseError.fileOperation(errno) }
-        try directory.publish(file)
+        let fingerprint = try directory.publish(file, verified: verified)
         retained = true
+        return fingerprint
     }
 
     private func transfer(

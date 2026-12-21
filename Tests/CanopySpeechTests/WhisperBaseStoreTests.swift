@@ -127,6 +127,42 @@ struct WhisperBaseStoreTests {
         #expect(await queue.requests.isEmpty)
     }
 
+    @Test func restartChecksFixtureWithoutDownloading() async throws {
+        let setup = try Fixture()
+        let queue = ResponseQueue([])
+        let store = setup.store(queue)
+        await #expect(throws: WhisperBaseError.missingModel) {
+            try await store.prepare(allowDownload: false)
+        }
+        #expect(!FileManager.default.fileExists(atPath: setup.directory.path))
+        try FileManager.default.createDirectory(at: setup.directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        try Self.bytes.write(to: setup.model)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: setup.model.path)
+        let failing = setup.store(queue, selfTest: SelfTest(error: .selfTest))
+        await #expect(throws: WhisperBaseError.selfTest) { try await failing.prepare(allowDownload: false) }
+        let lease = try await store.prepare(allowDownload: false)
+        #expect(lease.isCurrent)
+        #expect(await queue.requests.isEmpty)
+    }
+
+    @Test(arguments: [false, true]) func editOrReplacementInvalidatesLease(replace: Bool) async throws {
+        let setup = try Fixture()
+        let store = setup.store(ResponseQueue([.init(body: Self.bytes, status: 200)]))
+        let lease = try await store.prepare()
+        #expect(lease.isCurrent)
+        if replace {
+            try FileManager.default.moveItem(at: setup.model, to: setup.directory.appendingPathComponent("old"))
+            try Self.bytes.write(to: setup.model)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: setup.model.path)
+        } else {
+            let file = try FileHandle(forWritingTo: setup.model)
+            try file.write(contentsOf: Data([0]))
+            try file.close()
+        }
+        #expect(!lease.isCurrent)
+    }
+
     private final class Fixture {
         let home: URL
         var directory: URL { home.appendingPathComponent("Library/Application Support/Canopy/SpeechModels") }
