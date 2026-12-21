@@ -48,15 +48,17 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - name: Run Swift 6 test suite
-        run: |
-          swift test --filter "AppNotesTests|BrainClientTests|Sprint3ClientTests|MilestoneATests|DeepRuntimeTests|CanopyOverlayTests|PipEventTests|DesktopActionTests|VoiceHandshakeTests|WindowPlacementTests|AXControlPolicyTests|AXPresentationPolicyTests|EditReviewTests|WindowExecutionTests|WindowCaptureScopeTests|VideoResultTests"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Verify Swift and Python action signatures and missing-evidence handling
+      - name: Install Python Brain dependencies for offline bridge tests
+        run: python3 -m pip install httpx websockets
+      - name: Run full offline Swift 6 test suite
+        env:
+          PYTHONPATH: brain/src
         run: |
-          python3 -m pip install httpx websockets
-          python3 scripts/smoke-live.py --protocol-only
+          CANOPY_TEST_BRAIN_PYTHON="$(python3 -c 'import sys; print(sys.executable)')" swift test
+      - name: Verify Swift and Python action signatures and missing-evidence handling
+        run: python3 scripts/smoke-live.py --protocol-only
       - name: Build Canopy macOS product
         run: swift build --product Canopy
