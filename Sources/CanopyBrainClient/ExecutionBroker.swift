@@ -14,6 +14,17 @@ public final class ExecutionBroker {
         fileprivate let caller, request, digest: Data
         fileprivate var commands: [Data: Data] = [:]
         fileprivate var activationRevision: UInt64?
+        fileprivate var uncertaintyAcknowledged: Bool?
+    }
+
+    package struct UnresolvedIntentReview {
+        package struct Item {
+            package let id: UUID
+            package let commandCount: Int
+        }
+        package let items: [Item]
+        fileprivate let nonce: UUID
+        fileprivate let snapshot: [UUID: Receipt]
     }
     public struct Grant: Equatable {
         public let id: UUID
@@ -40,6 +51,7 @@ public final class ExecutionBroker {
     private let epoch = UUID()
     private var receipts: [UUID: Receipt]
     private var active: Grant?
+    private var unresolvedReviewNonce: UUID?
     private var draining = false
     private var healthy = true
 
@@ -108,8 +120,43 @@ public final class ExecutionBroker {
 
     public var unresolved: [Receipt] { receipts.values.filter { $0.state == .unresolved } }
 
-    private var canAdmitWrites: Bool {
-        healthy && !receipts.values.contains { $0.state == .unresolved }
+    private var blockingReceipts: [UUID: Receipt] {
+        receipts.filter { $0.value.state == .unresolved && $0.value.uncertaintyAcknowledged != true }
+    }
+
+    private var canAdmitWrites: Bool { healthy && blockingReceipts.isEmpty }
+
+    /// Only the foreground Drive composer calls this entry. The snapshot is
+    /// kept in memory and the panel receives only opaque IDs and counts.
+    package func beginUnresolvedIntentReview() -> UnresolvedIntentReview? {
+        guard healthy, active == nil, !draining else { return nil }
+        let snapshot = blockingReceipts
+        guard !snapshot.isEmpty else { return nil }
+        let nonce = UUID()
+        unresolvedReviewNonce = nonce
+        let items = snapshot.values.sorted { $0.id.uuidString < $1.id.uuidString }.map {
+            UnresolvedIntentReview.Item(id: $0.id, commandCount: $0.commands.count)
+        }
+        return UnresolvedIntentReview(items: items, nonce: nonce, snapshot: snapshot)
+    }
+
+    package func cancelUnresolvedIntentReview(_ review: UnresolvedIntentReview) {
+        if unresolvedReviewNonce == review.nonce { unresolvedReviewNonce = nil }
+    }
+
+    package func acknowledgeUnresolvedIntent(_ review: UnresolvedIntentReview, manuallyInspected: Bool) throws {
+        guard unresolvedReviewNonce == review.nonce else { throw Failure.revoked }
+        unresolvedReviewNonce = nil
+        guard manuallyInspected, healthy, active == nil, !draining,
+              blockingReceipts == review.snapshot else { throw Failure.revoked }
+        for id in review.snapshot.keys {
+            receipts[id]?.uncertaintyAcknowledged = true
+        }
+        do { try persist() }
+        catch {
+            for (id, prior) in review.snapshot { receipts[id] = prior }
+            throw error
+        }
     }
 
     func activeTaskID(caller: String) -> UUID? {
@@ -210,7 +257,8 @@ public final class ExecutionBroker {
     /// proof. The stopped grant stays spent and no loaded receipt can use it.
     func reconcileInterruptedEdit(_ grant: Grant) -> Bool {
         guard healthy, grant.epoch == epoch, active == nil || active == grant,
-              receipts[grant.id]?.state == .unresolved else { return false }
+              receipts[grant.id]?.state == .unresolved,
+              receipts[grant.id]?.uncertaintyAcknowledged != true else { return false }
         receipts[grant.id]?.state = .stopped
         if active == grant { active = nil }
         do {

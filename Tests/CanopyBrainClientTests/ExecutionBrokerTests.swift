@@ -82,6 +82,98 @@ struct ExecutionBrokerTests {
         }
     }
 
+    private func unresolvedGrant(_ owner: ExecutionBroker) throws -> ExecutionBroker.Grant {
+        guard case .accepted(let grant) = try owner.admit(caller: "local", request: "old", body: "private goal") else {
+            throw ExecutionBroker.Failure.unavailable
+        }
+        try owner.consume(grant, command: "private command", body: Data([1]))
+        owner.returned(grant, verified: false)
+        owner.finish(grant, stopped: true)
+        return grant
+    }
+
+    @Test func acknowledgmentPersistsUncertaintyWithoutRevivingGrant() throws {
+        let path = directory
+        let old: ExecutionBroker.Grant
+        do {
+            let owner = try ExecutionBroker(directory: path)
+            old = try unresolvedGrant(owner)
+        }
+        do {
+            let owner = try ExecutionBroker(directory: path)
+            let review = try #require(owner.beginUnresolvedIntentReview())
+            #expect(review.items.map(\.id) == [old.id])
+            #expect(review.items.map(\.commandCount) == [1])
+            try owner.acknowledgeUnresolvedIntent(review, manuallyInspected: true)
+            #expect(throws: ExecutionBroker.Failure.revoked) {
+                try owner.acknowledgeUnresolvedIntent(review, manuallyInspected: true)
+            }
+        }
+        let restarted = try ExecutionBroker(directory: path)
+        #expect(restarted.beginUnresolvedIntentReview() == nil)
+        #expect(restarted.unresolved.map(\.id) == [old.id])
+        guard case .existing(let prior) = try restarted.admit(caller: "local", request: "old", body: "private goal")
+        else { Issue.record("Original request was readmitted"); return }
+        #expect(prior.state == .unresolved)
+        #expect(throws: ExecutionBroker.Failure.revoked) {
+            try restarted.consume(old, command: "new", body: Data([2]))
+        }
+        guard case .accepted(let fresh) = try restarted.admit(caller: "local", request: "new", body: "new goal")
+        else { Issue.record("Expected separate new grant"); return }
+        #expect(fresh.id != old.id)
+    }
+
+    @Test func cancelAndMissingInspectionLeaveBlockInPlace() throws {
+        let owner = try ExecutionBroker(directory: directory)
+        _ = try unresolvedGrant(owner)
+        let cancelled = try #require(owner.beginUnresolvedIntentReview())
+        owner.cancelUnresolvedIntentReview(cancelled)
+        #expect(throws: ExecutionBroker.Failure.revoked) {
+            try owner.acknowledgeUnresolvedIntent(cancelled, manuallyInspected: true)
+        }
+        let unconfirmed = try #require(owner.beginUnresolvedIntentReview())
+        #expect(throws: ExecutionBroker.Failure.revoked) {
+            try owner.acknowledgeUnresolvedIntent(unconfirmed, manuallyInspected: false)
+        }
+        #expect(owner.goalAdmissionStatus(available: true) == "unavailable")
+    }
+
+    @Test func rejectsChangedReceiptAndSupersededReview() throws {
+        let owner = try ExecutionBroker(directory: directory)
+        let grant = try unresolvedGrant(owner)
+        let superseded = try #require(owner.beginUnresolvedIntentReview())
+        let current = try #require(owner.beginUnresolvedIntentReview())
+        // A dismissed older panel must not cancel its replacement.
+        owner.cancelUnresolvedIntentReview(superseded)
+        #expect(throws: ExecutionBroker.Failure.revoked) {
+            try owner.acknowledgeUnresolvedIntent(superseded, manuallyInspected: true)
+        }
+        #expect(owner.reconcileInterruptedEdit(grant))
+        #expect(throws: ExecutionBroker.Failure.revoked) {
+            try owner.acknowledgeUnresolvedIntent(current, manuallyInspected: true)
+        }
+        #expect(owner.status(caller: "local", id: grant.id)?.state == .stopped)
+    }
+
+    @Test func pairedCallerCannotAcknowledgeUnresolvedIntent() throws {
+        let owner = try ExecutionBroker(directory: directory)
+        let grant = try unresolvedGrant(owner)
+        let token = String(repeating: "a", count: 32)
+        let port = LocalGoalPort(owner: owner, pairs: [], submit: { _, _ in
+            Issue.record("Unexpected paired dispatch")
+        }, cancel: { _ in Issue.record("Unexpected paired cancellation") })
+        try #require(port.registerScopedToken(token))
+        func call(_ operation: String) throws -> [String: String] {
+            port.handle(try JSONEncoder().encode(["token": token, "operation": operation,
+                "taskID": grant.id.uuidString, "requestID": "fresh", "text": "goal",
+                "manuallyInspected": "true"]))
+        }
+        #expect(try call("acknowledge") == ["error": "Unsupported"])
+        #expect(try call("cancel") == ["error": "Unknown task"])
+        #expect(try call("submit") == ["error": "Read-only"])
+        #expect(owner.goalAdmissionStatus(available: true) == "unavailable")
+    }
+
     @Test func pairedClients() throws {
         let owner = try ExecutionBroker(directory: directory)
         let a = String(repeating: "a", count: 32), b = String(repeating: "b", count: 32)
