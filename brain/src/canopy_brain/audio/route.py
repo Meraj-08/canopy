@@ -2,14 +2,20 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import io
 import os
+import re
 import stat
 import uuid
+import wave
+from contextlib import contextmanager
 from pathlib import Path
 
 from .. import whisper_model
 from .stt import LocalWhisperSTT, STTResult
 
+FIXTURE_SHA256 = "3e1cf3f3a819a80feeed7833b21a121a04a08593bd22f5f5a119041dce4432e5"
 BASE = {
     "version": 1, "provider": "whisper", "model_id": "whisper-base",
     "revision": "5359861c739e955e79d9a303bcbc70fb988958b1", "destination": "local",
@@ -50,6 +56,11 @@ class VerifiedWhisper(LocalWhisperSTT):
             raise ValueError
         binary = Path(os.environ["CANOPY_WHISPER_BIN"])
         resources = binary.parent.parent / "Resources"
+        # A packaged Brain must use its own signed bundle, even if an override
+        # points at another executable with the same name and directory layout.
+        bundled = Path(__file__).resolve().parents[4]
+        if bundled.parts[-2:] == ("Contents", "Resources") and resources != bundled:
+            raise ValueError
         managed = whisper_model._directory() / "ggml-base.bin"
         model = Path(os.environ.get("CANOPY_WHISPER_MODEL", str(managed)))
         if (not binary.is_absolute() or binary.parts[-3:] != ("Contents", "MacOS", "whisper-cli")
@@ -57,7 +68,8 @@ class VerifiedWhisper(LocalWhisperSTT):
             raise ValueError
         super().__init__(binary, model)
         self.identity = self._files()
-        if model == managed:
+        self.managed = model == managed
+        if self.managed:
             for parent in (model.parent, *model.parent.parents):
                 if parent == Path.home():
                     break
@@ -66,27 +78,58 @@ class VerifiedWhisper(LocalWhisperSTT):
                     raise ValueError
             if model.parent.stat().st_mode & 0o077 or model.stat().st_mode & 0o177 or model.stat().st_uid != os.getuid():
                 raise ValueError
-        with whisper_model._regular(model) as source:
+        with self._lease(), whisper_model._regular(model) as source:
             whisper_model._verify(source)
             info = os.fstat(source.fileno())
             if self.identity[1] != (info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns):
                 raise ValueError
 
+    @contextmanager
+    def _lease(self):
+        if not self.managed:
+            yield
+            return
+        import fcntl
+
+        fd = os.open(self.model_path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            yield
+        finally:
+            os.close(fd)
+
     def _files(self):
         return _identity(self.binary_path), _identity(self.model_path)
 
     async def transcribe(self, pcm16: bytes, *, sample_rate: int, language_hint: str) -> STTResult:
-        if self.identity != self._files():
-            raise ValueError
-        result = await super().transcribe(pcm16, sample_rate=sample_rate, language_hint=language_hint)
-        if self.identity != self._files() or result.backend != "whisper.cpp" or result.partial:
-            raise ValueError
-        return result
+        with self._lease():
+            if self.identity != self._files():
+                raise ValueError
+            result = await super().transcribe(pcm16, sample_rate=sample_rate, language_hint=language_hint)
+            if self.identity != self._files() or result.backend != "whisper.cpp" or result.partial:
+                raise ValueError
+            return result
+
+
+def _probe_audio(recognizer: VerifiedWhisper) -> bytes | None:
+    fixture = recognizer.binary_path.parent.parent / "Resources" / "whisper-self-test.wav"
+    if not recognizer.managed and not os.path.lexists(fixture):
+        return None  # Older paired bundles predate the packaged speech fixture.
+    if _identity(fixture)[2] > 512 * 1024:
+        raise ValueError
+    data = fixture.read_bytes()
+    if hashlib.sha256(data).hexdigest() != FIXTURE_SHA256:
+        raise ValueError
+    with wave.open(io.BytesIO(data)) as audio:
+        return audio.readframes(audio.getnframes())
 
 
 async def prepare() -> VerifiedWhisper:
     recognizer = await asyncio.to_thread(VerifiedWhisper)
-    # Force the same CLI and JSON parser used for live audio to load the weights.
-    # This silent probe is independent of the store's speech accuracy fixture.
-    await recognizer.transcribe(bytes(32000), sample_rate=16000, language_hint="en")
+    pcm = await asyncio.to_thread(_probe_audio, recognizer)
+    result = await recognizer.transcribe(pcm if pcm is not None else bytes(32000),
+                                        sample_rate=16000, language_hint="en")
+    if pcm is not None and re.findall(r"[a-z]+", result.text.lower()) != (
+            "the quick brown fox jumps over the lazy dog".split()):
+        raise ValueError
     return recognizer

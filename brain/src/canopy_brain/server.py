@@ -1205,7 +1205,7 @@ class CanopyBrainServer:
             reply["capabilities"].append("task.started")
             if self.owner_token and "voice.observe" in requested:
                 reply["capabilities"].append("voice.observe")
-                if "voice.route.v1" in requested:
+                if "voice.route.v1" in requested and self.host in LOOPBACK_HOSTS:
                     reply["capabilities"].append("voice.route.v1")
         if self.owner_token:
             if (len(self.owner_token) >= 32 and self.host in LOOPBACK_HOSTS
@@ -1479,7 +1479,7 @@ class CanopyBrainServer:
             selected = recognizer = None
             if verified:
                 try:
-                    if not refresh_voice:
+                    if not refresh_voice or not route_required or self.host not in LOOPBACK_HOSTS:
                         raise ValueError
                     selected = route.validate(data)
                     recognizer = await route.prepare()
@@ -1599,7 +1599,10 @@ class CanopyBrainServer:
                     task_events = "task.started" in reply["capabilities"]
                     session.tracked_observations = task_events
                     refresh_voice = "voice.observe" in reply["capabilities"]
-                    route_required = "voice.route.v1" in reply["capabilities"]
+                    requested = env.data.get("capabilities")
+                    route_required = isinstance(requested, list) and "voice.route.v1" in requested
+                    if route_required:
+                        session.mic_authorized = False
                     switch_enabled = "planner.model.switch" in reply["capabilities"]
                     if switch_enabled:
                         session.router.before_planner_turn = apply_model_switch

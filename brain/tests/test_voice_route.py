@@ -12,7 +12,7 @@ if __package__:
     from .test_voice_session import VoiceSessionFixture
 else:
     from test_voice_session import VoiceSessionFixture
-from canopy_brain import whisper_model
+from canopy_brain import protocol, whisper_model
 from canopy_brain.audio import route, STTResult
 from canopy_brain.audio.stream import VoiceInput, configured_stt
 
@@ -102,6 +102,10 @@ class TestRoute(VoiceSessionFixture):
         self.approve(key, elements=[self.editor, dict(self.recipient, label="To Bob")])
         self.assertEqual((await self.read("task.updated")).data["task"]["status"], "stale")
 
+    async def test_changed_approval_payload(self):
+        self.approve(await self.review(), command={"kind": "type", "args": {"text": "changed"}})
+        self.assertEqual((await self.read("task.updated")).data["task"]["status"], "stale")
+
     async def test_window_change_invalidates_approval(self):
         self.approve(await self.review(), window_id=10)
         self.assertEqual((await self.read("task.updated")).data["task"]["status"], "stale")
@@ -139,6 +143,27 @@ class TestRoute(VoiceSessionFixture):
         await self.read("task.started")
         await self.read("confirm.request")
 
+    async def test_target_invalidation_retires_delayed_transcript(self):
+        stt = await self.activate()
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def delayed(*args, **kwargs):
+            started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                cancelled.set()
+                return STTResult("Canopy, open Safari", "en", 0, "whisper.cpp", confidence=1)
+
+        stt.transcribe.side_effect = delayed
+        self.feed(1)
+        await asyncio.wait_for(started.wait(), 1)
+        self.submit("ax.invalidated")
+        await asyncio.wait_for(cancelled.wait(), 1)
+        self.submit("live.stop")
+        self.assertEqual((await self.read("live.state")).data["state"], "stopped")
+
     async def test_middle_packet_missing_discards_delayed_clip_and_tail(self):
         stt = await self.activate()
         started = asyncio.Event()
@@ -162,6 +187,12 @@ class TestRoute(VoiceSessionFixture):
 
 
 class TestVerification(unittest.IsolatedAsyncioTestCase):
+    def test_audio_output_is_reserved(self):
+        with self.assertRaises(ValueError):
+            protocol.encode_media_frame(protocol.MediaKind.VOICE_OUT, b"audio", 1)
+        with self.assertRaises(ValueError):
+            protocol.decode_media_frame(protocol.MEDIA_HEADER_STRUCT.pack(3, 1.0, 1) + b"audio")
+
     def test_invalid_contract(self):
         for field, value in (("version", True), ("version", 2), ("revision", "latest"),
                              ("selection_version", 1), ("language_hint", "hi"), ("recording_id", ""),
@@ -170,6 +201,14 @@ class TestVerification(unittest.IsolatedAsyncioTestCase):
             data["voice_route"][field] = value
             with self.assertRaises(ValueError):
                 route.validate(data)
+
+    async def test_wrong_fixture_transcript_fails_closed(self):
+        recognizer = object.__new__(route.VerifiedWhisper)
+        recognizer.transcribe = AsyncMock(return_value=STTResult("wrong", "en", 0, "whisper.cpp"))
+        with patch.object(route, "VerifiedWhisper", return_value=recognizer), patch.object(
+                route, "_probe_audio", return_value=bytes(32)):
+            with self.assertRaises(ValueError):
+                await route.prepare()
 
     async def test_overrides_and_replacement(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve() / "Contents"
@@ -191,15 +230,25 @@ class TestVerification(unittest.IsolatedAsyncioTestCase):
             await route.prepare()
         self.enterContext(patch.multiple(whisper_model, _SIZE=3, _SHA256=hashlib.sha256(b"pin").hexdigest()))
         clips = []
+        model_type = "tiny"
 
         async def spawn(*args, **kwargs):
             clips.append(Path(args[args.index("-f") + 1]))
             output = Path(args[args.index("--output-file") + 1])
             output.with_suffix(".json").write_text(
-                '{"model":{"type":"base","multilingual":true},"transcription":[]}')
+                '{"model":{"type":"%s","multilingual":true},"transcription":[]}' % model_type)
             return AsyncMock(returncode=0, communicate=AsyncMock(return_value=(b"", b"")))
 
         with patch("asyncio.create_subprocess_exec", spawn):
+            with self.assertRaises(RuntimeError):
+                await route.prepare()
+            self.assertFalse(clips.pop().parent.exists())
+            model_type = "base"
+            fixture = model.parent / "whisper-self-test.wav"
+            fixture.write_bytes(b"invalid")
+            with self.assertRaises(ValueError):
+                await route.prepare()
+            fixture.unlink()
             ready = await route.prepare()
             self.assertFalse(clips[0].parent.exists())
             model.write_bytes(b"bad")
