@@ -173,6 +173,27 @@ Developer ID certificate and a clean macOS 14+ machine/VM:
 5. **TCC permissions & upgrade persistence**: grant Accessibility, Screen Recording,
    Microphone, and Camera for the installed bundle identity, then perform a manual
    upgrade and confirm grants persist.
-6. **Optional local Whisper STT**: if bundling `CANOPY_WHISPER_DIR`, verify
-   `ggml-base.bin` SHA-1 matches the pinned hash and confirm `whisper-cli` is
-   signed and executes on target architecture (`arm64` / `x86_64`).
+6. **Optional local Whisper STT (V04 helper-only or legacy pair)**:
+   - **No-voice** (default): neither `whisper-cli` nor `ggml-base.bin` is bundled.
+   - **Helper-only (V04)**: pass `--whisper-helper-dir <dir>` (or `CANOPY_WHISPER_HELPER_DIR` /
+     `CANOPY_WHISPER_HELPER_ONLY=1`) to bundle a signed `Contents/MacOS/whisper-cli`,
+     `Contents/Resources/whisper-license.txt`, and `Contents/Resources/whisper-helper-manifest.json`
+     without `ggml-base.bin`. Optional `CANOPY_WHISPER_SHA256`, `CANOPY_WHISPER_VERSION`, and
+     `CANOPY_WHISPER_COMMIT` pin and record helper build provenance. `scripts/bundle.sh --verify-only`
+     checks `otool -L` dependencies (failing on non-system `/opt/homebrew`, `/usr/local`, or `/Users`
+     absolute library paths unless `--allow-dev-paths` is passed) and validates manifest SHA-256 and mode.
+   - **Legacy helper + model pair**: set `CANOPY_WHISPER_DIR` without `--whisper-helper-only` to
+     verify `ggml-base.bin` SHA-1 (`465707469ff3a37a2b9b8d8f89f2f99de7299dac`), bundle both files,
+     sign `whisper-cli`, and write `whisper-helper-manifest.json` with `mode: "legacy-pair"`.
+   - If `scripts/fixtures/whisper-self-test.wav` exists when staging, `scripts/bundle.sh` copies it
+     to `Contents/Resources/whisper-self-test.wav` and records `fixture_file` in
+     `whisper-helper-manifest.json`.
+   - At launch, `BrainProcessManager.whisperHelper(in:)` returns `Contents/MacOS/whisper-cli`,
+     `BrainProcessManager.whisperSelfTestFixture(in:)` returns
+     `Contents/Resources/whisper-self-test.wav`, and `BrainProcessManager.discoverBundledSpeech(in:)`
+     reports `.none`, `.helperOnly`, or `.legacyPair`. All lookups are dynamic (no stale cache).
+     `BrainProcessManager.configureBundledSpeech(in:bundle:verifiedExternalModelPath:)` pairs a
+     helper-only bundle with a verified external regular-file model path without overriding
+     explicit `CANOPY_STT`, `CANOPY_WHISPER_BIN`, or `CANOPY_WHISPER_MODEL` variables.
+   - **Clean-Mac human gate**: verify the real signed `whisper-cli` executes on target architecture
+     (`arm64` / `x86_64`) without Homebrew or Xcode installed.

@@ -10,6 +10,7 @@ import json
 import os
 import platform
 import shutil
+import stat
 import subprocess
 import sys
 from collections.abc import Callable, Mapping
@@ -139,8 +140,31 @@ def _check_bundle_layout(bundle_path: Path) -> tuple[bool, list[str]]:
             issues.append(f"missing {path.relative_to(bundle_path)}")
     w_bin = bundle_path / "Contents" / "MacOS" / "whisper-cli"
     w_model = bundle_path / "Contents" / "Resources" / "ggml-base.bin"
-    if w_bin.exists() != w_model.exists():
-        issues.append("incomplete whisper helper pair (need both whisper-cli and ggml-base.bin)")
+    bin_present = os.path.lexists(w_bin)
+    model_present = os.path.lexists(w_model)
+
+    if model_present and not bin_present:
+        issues.append("incomplete whisper bundle (ggml-base.bin present without whisper-cli)")
+    if bin_present:
+        try:
+            bin_stat = w_bin.lstat()
+        except OSError:
+            issues.append("cannot inspect whisper-cli helper")
+        else:
+            if not stat.S_ISREG(bin_stat.st_mode):
+                issues.append("unsafe whisper-cli helper (expected regular non-symlink file)")
+            elif not os.access(w_bin, os.X_OK):
+                issues.append("whisper-cli helper is not executable")
+    if model_present:
+        try:
+            model_stat = w_model.lstat()
+        except OSError:
+            issues.append("cannot inspect ggml-base.bin model")
+        else:
+            if not stat.S_ISREG(model_stat.st_mode):
+                issues.append("unsafe ggml-base.bin model (expected regular non-symlink file)")
+            elif model_stat.st_size <= 0 or not os.access(w_model, os.R_OK):
+                issues.append("ggml-base.bin model is empty or unreadable")
     return (len(issues) == 0, issues)
 
 
