@@ -1,28 +1,48 @@
-<p align="center">
-  <img src="Resources/CanopyIcon.png" width="128" height="128" alt="Canopy’s blue macOS icon with Pip, a peach-colored cloud">
-</p>
+# ![Canopy — A desktop assistant for macOS](docs/images/canopy-banner.png)
 
-<h1 align="center">Canopy</h1>
+<p align="center">Ask Pip by voice or text. Get a written answer, follow on-screen guidance, or let Canopy act in a window you choose.</p>
 
-<p align="center"><strong>A desktop assistant that shows its work.</strong></p>
-<p align="center">Ask Pip in English or Hindi. Read the reply, follow a guide on screen, or authorize a supported action on your Mac.</p>
 <p align="center">
-  <a href="#quick-start">Quick start</a> ·
-  <a href="#use-canopy">Use Canopy</a> ·
+  <a href="#run-the-offline-demo">Offline demo</a> ·
+  <a href="#build-and-open-the-mac-app">Build for Mac</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#use-canopy">Controls</a> ·
   <a href="#privacy-and-storage">Privacy</a> ·
-  <a href="#models-voice-and-integrations">Models and tools</a> ·
-  <a href="#evidence-and-limits">Evidence</a> ·
   <a href="#development">Development</a>
 </p>
+
+## Features
+
+- **Preview before acting.** Try a request without sending desktop input. Switch to Guide for help finding a control.
+- **Work in the background.** Ask Pip to scroll a supported document while you keep control of the pointer.
+- **Review proposed edits.** Inspect the target and text, then approve once or decline.
+- **Check the result.** Open Task history to see what Canopy verified and return to the conversation.
+
+![How Canopy works. Pip matches “scroll down” to a local shortcut. The Mac checks the mode, risk and target window before allowing one scroll.](docs/images/canopy-scroll.png)
+
+In **Background** mode, `scroll down` skips the planner. Canopy checks that the same scrollbar moved down before marking the step **Verified**. [Try this example](#follow-one-request-from-intent-to-result).
+
+<details>
+<summary><strong>See the other path — editing a note</strong></summary>
+
+![A planner proposes adding a rain plan to Weekend notes. Canopy pauses for review and leaves the note unchanged.](docs/images/canopy-edit.png)
+
+Ask Pip to **“Add the rain plan below the meeting point.”** When a supported edit needs approval, choose **Review** to inspect the change. Canopy rechecks the editor after approval. Switching windows while review is pending invalidates the request.
 
 <p align="center">
   <img src="website/assets/tour/panel-approval-dark.png" width="640" alt="Pip above the command panel, which is waiting for approval to add a rain plan to a document. Review and Stop are available.">
 </p>
 <p align="center"><em>The live command panel pauses a proposed edit so you can review it or stop.</em></p>
 
-Build the native app from source on macOS 14+ or try the offline terminal demo without an account, API key or desktop access.
+</details>
+
+To cancel pending work, choose **Stop** or press **Esc twice** with the input monitor enabled. Stopping cannot undo an action that already took effect.
+
+[Modes and shortcuts](#use-canopy) · [Models and tools](#models-voice-and-integrations) · [Evidence and limits](#evidence-and-limits)
 
 ## Quick start
+
+Build the native app from source on macOS 14+ or try the offline terminal demo without an account, API key or desktop access.
 
 ### Run the offline demo
 
@@ -37,14 +57,19 @@ python -m pip install httpx websockets
 make demo
 ```
 
-Look for two preview lines. The `0ms` prefix is a printed label. Measured timings appear in the table that follows and vary by machine.
+Look for two preview lines with `route=instant` and `route=planner`. The demo simulates a Calculator shortcut and a scripted guide without using the microphone, capturing the screen or controlling your desktop.
+
+<details>
+<summary>Expected terminal output</summary>
+
+The `0ms` prefix is a printed label. Measured timings appear in the table that follows and vary by machine.
 
 ```text
 [1] 0ms Hindi Instant Path: Preview only: 2 command(s) (route=instant)
 [2] Streaming Planner + Overlay: Preview only: 4 command(s) (route=planner)
 ```
 
-The first previews `कैलकुलेटर खोलो`. The second uses a scripted planner to demonstrate written guidance. Both use simulated execution without a microphone, screenshot or desktop input.
+</details>
 
 ### Build and open the Mac app
 
@@ -70,7 +95,7 @@ Bring the intended app and window forward before opening the panel for an app-sp
 | **Preview** (Dry run) | Shows the proposed effect without posting desktop input. A configured planner can still receive context. | Type `scroll down`. The target document should stay unchanged. |
 | **Guide** | Points out a supported control or gives written directions for you to follow. | With an accessible scrollable document in front, ask for guidance on scrolling. If the control cannot be located, expect a refusal or written guidance. |
 | **Background** | Uses qualified Accessibility actions in the observed app without taking over your pointer. | Type `scroll down` in a disposable document with a supported scrollbar. Check the scroll position changed in that document. |
-| **Drive** | Can change focus or use approved input. Enable it in Settings and ensure the input monitor works. Your input can interrupt it. | Try `कैलकुलेटर खोलो`. Verify Calculator becomes frontmost. For a two-app sequence, try `open Calculator फिर टेक्स्ट एडिट खोलो` and check Calculator then TextEdit. |
+| **Drive** | Can change focus or use approved input. Enable it in Settings and ensure the input monitor works. Your input can interrupt it. | Try `open Calculator`. Check that Calculator becomes the frontmost app. |
 
 The examples use recognized commands and need no model key. The demo planner cannot authorize desktop actions from generated plans. Free-form planning needs a configured provider. Supported desktop operations include named app launches, window placement, vertical scrolling, qualified text editing and selected presentation controls. Availability depends on what the target exposes. [Action inventory and recorded Mac checks](docs/live-execution.md#supported-actions).
 
@@ -150,9 +175,9 @@ Use **Advanced route configuration → Provider Chain** to inspect or configure 
 
 ### Speak and review
 
-- **Voice input → Record → Review transcript** gives you an editable draft. Try “Canopy, scroll down” or “कैनोपी, कैलकुलेटर खोलो”. Check the recognized text before submitting. Replies and recognition feedback are written.
+- **Voice input → Record → Review transcript** gives you an editable draft. Try “Canopy, scroll down”. Check the recognized text before submitting. Replies and recognition feedback are written.
 - **Hold to talk and review** is opt-in under **Shortcut**. Hold the active shortcut until **Listening**, speak, then release Space while still holding the modifiers. Check the draft and submit it yourself. Keep tapping the shortcut for the ordinary toggle. [Hold-to-talk controls](docs/hold-to-talk.md).
-- **Voice (Mic)** is a separate live session control. A recognized command can enter the active mode. Standalone “Stop”, “रुको” or “ruko” can cancel after recognition. Use **Stop** or double-Esc if the microphone or recognizer is unreliable. Continuous dictation requires additional opt-in and an eligible editor.
+- **Voice (Mic)** is a separate live session control. A recognized command can enter the active mode. A standalone “Stop” can cancel after recognition. Use **Stop** or double-Esc if the microphone or recognizer is unreliable. Continuous dictation requires additional opt-in and an eligible editor.
 - Apple Speech and local Whisper are supported for reviewed input, subject to the selected route and installed resources. Explicit cloud transcription is a different configuration. Validate real microphone behavior for your device and language. [Voice qualification](docs/voice-qualification.md) · [Local model setup](docs/whisper-model.md) · [Live STT settings](brain/src/canopy_brain/audio/README.md).
 
 ### Connect another agent
@@ -180,7 +205,7 @@ In a disposable, scrollable document, choose **Background**, enter exactly `scro
 | **Observed result** | The executor reads the control again and returns evidence tied to that command. A position that did not change cannot prove that the document scrolled. |
 | **Changed window or Stop** | If the target changes before dispatch or you stop before input, Canopy invalidates pending work. If input already landed, inspect the document for the effect. A lost acknowledgement or an uncertain effect does not trigger a repeat. |
 
-The panel screenshot shows a different request, **“Add the rain plan below the meeting point.”** It illustrates the expected behavior when the planner proposes a supported edit in a disposable document. The panel says **Waiting for your review**. Choose **Review** to inspect the proposed change, then **Approve once** or **Decline**. Before writing, Canopy rechecks the process, window, editor, selection and original text. Switching windows or pressing **Stop** while the review is pending invalidates it. The screenshot shows the pause. The [recorded interactive TextEdit retest](docs/live-execution.md#p0-test-results) stopped before the write because it could not revalidate its blank target.
+For the [note edit](#features), Canopy rechecks the process, window, editor, selection and original text before writing. The screenshot shows the review pause. The [recorded interactive TextEdit retest](docs/live-execution.md#p0-test-results) stopped before the write because it could not revalidate its blank target.
 
 ### Where planning and execution happen
 
@@ -243,7 +268,7 @@ This table describes documented features. It provides no parity, speed or safety
 
 | Product | Desktop scope | Interaction | Account-free demo |
 | --- | --- | --- | --- |
-| **Canopy** | macOS 14+ source build. Windows and Linux preview clients have separate readiness and fixture checks. | Written replies, English and Hindi input, Preview, Guide, Background and Drive. | Scripted terminal demo and local Setup preview. |
+| **Canopy** | macOS 14+ source build. Windows and Linux preview clients have separate readiness and fixture checks. | Written replies, voice and text input, Preview, Guide, Background and Drive. | Scripted terminal demo and local Setup preview. |
 | [Freefall v0.3.0](https://github.com/walidboulanouar/freefall/releases/tag/v0.3.0) | Apple-silicon Mac package, Windows and Linux preview packages. | Four modes, spoken replies and opt-in Live voice preview. | Scripted offline demo. [Freefall README](https://github.com/walidboulanouar/freefall/blob/67d375713405aab12cea4bc5eadab121d822af71/README.md) |
 | [OpenAI Skydive](https://help.openai.com/en/articles/20001745-using-skydive-on-mac-and-windows) | ChatGPT desktop on macOS 26+ and Windows, subject to plan and region. | Typed or spoken requests, on-screen guidance and permissioned actions. | Unverified. |
 | [HeyClicky](https://www.heyclicky.com/for-mac) | macOS 14.2+ and Windows 10+. | Desktop guidance and dictation. See the vendor for current features and access. | Unverified. |
