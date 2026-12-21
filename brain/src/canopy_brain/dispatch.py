@@ -66,10 +66,10 @@ class DesktopDispatch:
         except TimeoutError:
             # Ambiguous delivery is never retried. The desktop may already have mutated.
             return {"ok": False, "status": "timeout", "reason": "No action result. Check the desktop.",
-                    "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT}
+                    "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT, "_delivery_unknown": True}
         except (OSError, ConnectionClosed):
             return {"ok": False, "status": "unverified", "reason": "Action delivery is uncertain. Check the desktop.",
-                    "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT}
+                    "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT, "_delivery_unknown": True}
         finally:
             self.pending = None
 

@@ -183,6 +183,22 @@ class AXDispatchClosureTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await session.process_command(command))["status"], "handoff")
                 self.assertEqual(len(sent), 1)
 
+    async def test_first_party_placement_stays_fenced_when_no_receipt_arrives(self):
+        session = self.session()
+        sent = []
+
+        async def transport(raw):
+            sent.append(Envelope.from_json(raw))
+            raise ConnectionError
+
+        session.desktop = DesktopDispatch(session.session_id, transport, 1)
+        command = parse_command("move_window Notes left")
+        result = await session.process_command(command, provider_name="instant:local")
+        self.assertEqual(result["dispatch_certainty"], "possibly_sent")
+        self.assertEqual((await session.process_command(
+            command, provider_name="instant:local"))["status"], "handoff")
+        self.assertEqual(len(sent), 1)
+
     async def test_cancelled_typed_write_cannot_authorize_a_correction_by_late_reply(self):
         session = self.session()
         sent = asyncio.Queue()
