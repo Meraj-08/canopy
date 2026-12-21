@@ -18,6 +18,11 @@ final class AssistantPanelController: NSObject, ObservableObject {
     private var layoutPending = false
     private var focusPending = false
     private var display: NSScreen?
+    private var motionTask: Task<Void, Never>?
+    private var pose = HUDTransition.Pose.rest
+    private var revealPending = false
+    private var restingFrame = NSRect.zero
+    private var downwardRoom: CGFloat = 60
 
     init(liveSession: LiveSessionController, openWorkspace: @escaping () -> Void,
          openSetup: @escaping () -> Void, openSettings: @escaping () -> Void) {
@@ -36,7 +41,7 @@ final class AssistantPanelController: NSObject, ObservableObject {
     }
 
     func stop() {
-        hide()
+        hide(animated: false)
         NotificationCenter.default.removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
@@ -58,28 +63,86 @@ final class AssistantPanelController: NSObject, ObservableObject {
         setExpanded(true)
     }
 
-    func hide() {
-        guard isVisible else { return }
+    func hide(animated: Bool = true) {
+        guard isVisible else {
+            if !animated { finishHiding() }
+            return
+        }
         liveSession.setHUDVisible(false)
         isVisible = false
         focusPending = false
+        revealPending = false
         state.expanded = false
         panel?.allowsKey = false
-        panel?.orderOut(nil)
-        panel?.contentView = nil
-        host = nil
-        panel = nil
         state.editor.panelDidHide()
         display = nil
         if let globalMouseMonitor { NSEvent.removeMonitor(globalMouseMonitor) }
         if let localMouseMonitor { NSEvent.removeMonitor(localMouseMonitor) }
         globalMouseMonitor = nil
         localMouseMonitor = nil
+
+        guard animated, !reduceMotion, let panel, panel.isVisible else {
+            finishHiding()
+            return
+        }
+        panel.ignoresMouseEvents = true
+        let top = restingFrame.maxY
+        var start = pose
+        start.offset = top - panel.frame.maxY
+        let center = panel.frame.midX
+        if panel.isKeyWindow { panel.orderOut(nil) }
+        // Release the live controls and private content before presenting the exit.
+        let exit = NSHostingView(rootView: AssistantExitPip(state: state))
+        host = nil
+        panel.contentView = exit
+        let frame = NSRect(x: center - 36, y: top - 57, width: 72, height: 57)
+        apply(start, to: frame)
+        if !panel.isVisible { panel.orderFrontRegardless() }
+        animate(.dismiss, from: start) { [weak self] next in
+            self?.apply(next, to: frame)
+        }
+    }
+
+    private var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+
+    private func finishHiding() {
+        motionTask?.cancel()
+        motionTask = nil
+        panel?.orderOut(nil)
+        panel?.contentView = nil
+        host = nil
+        panel = nil
+        pose = .rest
+    }
+
+    private func apply(_ next: HUDTransition.Pose, to frame: NSRect, downwardRoom: CGFloat = 60) {
+        pose = next
+        panel?.alphaValue = next.opacity
+        let projected = next.windowFrame(at: frame, downwardRoom: downwardRoom)
+        if let panel, panel.frame != projected { panel.setFrame(projected, display: true) }
+        if state.scale != next.scale { state.scale = next.scale }
+    }
+
+    private func animate(_ direction: HUDTransition.Direction, from start: HUDTransition.Pose,
+                         update: @escaping @MainActor (HUDTransition.Pose) -> Void) {
+        motionTask?.cancel()
+        let transition = HUDTransition(direction: direction, start: start)
+        motionTask = Task { [weak self] in
+            let completed = await transition.play(reduceMotion: { self?.reduceMotion ?? true }, update: update)
+            guard completed, let self else { return }
+            self.motionTask = nil
+            if direction == .dismiss { self.finishHiding() }
+        }
     }
 
     private func show() {
         guard !isVisible else { return }
-        if panel == nil { makePanel() }
+        let returning = panel != nil
+        let start = returning ? pose : .arrival
+        finishHiding()
+        makePanel()
+        pose = reduceMotion ? .rest : start
+        revealPending = !reduceMotion
         liveSession.setHUDVisible(true)
         isVisible = true
         display = pointerDisplay()
@@ -125,7 +188,7 @@ final class AssistantPanelController: NSObject, ObservableObject {
     }
 
     fileprivate func setExpanded(_ value: Bool) {
-        guard expanded != value, let panel else { return }
+        guard isVisible, expanded != value, let panel else { return }
         if value { display = pointerDisplay() }
         // Establish key status before SwiftUI applies the composer's FocusState.
         panel.allowsKey = value
@@ -137,6 +200,8 @@ final class AssistantPanelController: NSObject, ObservableObject {
         }
         focusPending = value && !panel.isKeyWindow
         state.expanded = value
+        // Reorder in this turn so focus release does not blink out the compact Pip.
+        layout()
         scheduleLayout()
     }
 
@@ -186,7 +251,16 @@ final class AssistantPanelController: NSObject, ObservableObject {
             size: size, display: screen.frame, visible: screen.visibleFrame,
             safeTopInset: screen.safeAreaInsets.top
         )
-        if panel.frame != frame { panel.setFrame(frame, display: true) }
+        restingFrame = frame
+        downwardRoom = frame.minY - screen.visibleFrame.minY
+        apply(pose, to: frame, downwardRoom: downwardRoom)
+        if revealPending {
+            revealPending = false
+            animate(.reveal, from: pose) { [weak self] next in
+                guard let self, self.isVisible else { return }
+                self.apply(next, to: self.restingFrame, downwardRoom: self.downwardRoom)
+            }
+        }
         if !panel.isVisible { panel.orderFrontRegardless() }
         if focusPending {
             focusPending = false
@@ -198,8 +272,20 @@ final class AssistantPanelController: NSObject, ObservableObject {
 @MainActor
 private final class AssistantPanelState: ObservableObject {
     @Published var expanded = false
+    @Published var scale: CGFloat = 1
     @Published var maximumExpandedSize = CGSize(width: 446, height: 600)
     let editor = HUDEditor()
+}
+
+private struct AssistantExitPip: View {
+    @ObservedObject var state: AssistantPanelState
+
+    var body: some View {
+        CanopyHUDCloud(activity: .idle)
+            .frame(width: 72, height: 57)
+            .scaleEffect(state.scale)
+            .accessibilityHidden(true)
+    }
 }
 
 private struct AssistantHUDHost: View {
@@ -217,6 +303,7 @@ private struct AssistantHUDHost: View {
             get: { state.expanded }, set: { setExpanded($0) }
         ), openWorkspace: openWorkspace, openSettings: openSettings, editor: state.editor,
            hideAssistant: hideAssistant, openSetup: openSetup, maximumExpandedSize: state.maximumExpandedSize)
+        .scaleEffect(state.scale)
     }
 }
 
