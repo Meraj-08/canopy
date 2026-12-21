@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import BinaryIO, Iterator
 
 # Git LFS pointer in ggerganov/whisper.cpp at 5359861c739e955e79d9a303bcbc70fb988958b1.
+MODEL_ID = "whisper-base"
+MODEL_REVISION = "5359861c739e955e79d9a303bcbc70fb988958b1"
 _MODEL = "ggml-base.bin"
 _SIZE = 147_951_465
 _SHA256 = "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe"
@@ -28,7 +30,7 @@ def _directory() -> Path:
 
 
 @contextmanager
-def _store(*, create: bool) -> Iterator[int]:
+def _store(*, create: bool, exclusive: bool = True) -> Iterator[int]:
     """Walk from home without following links. Serialize operations on the directory."""
     import fcntl
 
@@ -52,7 +54,11 @@ def _store(*, create: bool) -> Iterator[int]:
                 raise ModelError("Unsafe owner or permissions in the support directory.")
         if info.st_mode & 0o077:
             raise ModelError("SpeechModels must be private to your account.")
-        fcntl.flock(directory, fcntl.LOCK_EX)
+        mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        try:
+            fcntl.flock(directory, mode | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ModelError("Whisper Base is in use or another model operation is running.") from exc
         yield directory
 
 
@@ -120,7 +126,7 @@ def _install(source: BinaryIO, directory: int) -> None:
 
 
 def _manage(action: str) -> None:
-    with _store(create=False) as directory, _regular(_MODEL, directory=directory) as model:
+    with _store(create=False, exclusive=action == "remove") as directory, _regular(_MODEL, directory=directory) as model:
         _verify(model)
         current = os.stat(_MODEL, dir_fd=directory, follow_symlinks=False)
         if not os.path.samestat(os.fstat(model.fileno()), current) or current.st_nlink != 1:
