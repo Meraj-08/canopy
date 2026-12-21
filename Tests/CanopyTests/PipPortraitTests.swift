@@ -20,7 +20,7 @@ struct PipPortraitTests {
             #expect(activity.label.title == title)
             #expect(activity.hidesSessionDetails == hidesDetails)
             // Measure the intrinsic view rather than imposing the button dimensions.
-            let renderer = ImageRenderer(content: CanopyHUDCloud(activity: activity))
+            let renderer = ImageRenderer(content: CanopyHUDCloud(activity: activity, animatesPoses: true))
             renderer.scale = CGFloat(scale)
             let image = NSBitmapImageRep(cgImage: try #require(renderer.cgImage))
             #expect(image.pixelsWide <= 72 * scale && image.pixelsHigh <= 57 * scale)
@@ -43,8 +43,8 @@ struct PipPortraitTests {
         try check(.resolve(companion: model, voice: .listening), "Listening", hidesDetails: true)
         try check(.resolve(companion: model, voice: .listening, hasSound: true), "Listening", hidesDetails: true)
         let reduced = HUDActivity.resolve(companion: model, voice: .listening, hasSound: true, reduceMotion: true)
-        let still = try render(CanopyHUDCloud(activity: reduced), scale: CGFloat(scale))
-        let quiet = try render(CanopyHUDCloud(activity: .listening), scale: CGFloat(scale))
+        let still = try render(CanopyHUDCloud(activity: reduced, animatesPoses: true), scale: CGFloat(scale))
+        let quiet = try render(CanopyHUDCloud(activity: .listening, animatesPoses: true), scale: CGFloat(scale))
         #expect(still.tiffRepresentation == quiet.tiffRepresentation)
 
         for (phase, title): (CompanionState, String) in [
@@ -61,7 +61,7 @@ struct PipPortraitTests {
     }
 
     @Test func settledThinkingBubbleHasBothOuterEdges() throws {
-        let image = try render(CanopyHUDCloud(activity: .thinking))
+        let image = try render(CanopyHUDCloud(activity: .thinking, animatesPoses: true))
         // At 2× the largest disk is centered at (125.5, 13) with radius 9.6.
         // The previous 60-point canvas ended near x=131, inside the disk.
         for x in 117...133 {
@@ -73,7 +73,7 @@ struct PipPortraitTests {
     @Test(arguments: [1, 2])
     func accessoriesClearButtonEdgesEvenOnHover(scale: Int) throws {
         for activity in [HUDActivity.listening, .microphone, .thinking] {
-            let image = try render(CanopyHUDCloud(activity: activity).scaleEffect(1.035), scale: CGFloat(scale))
+            let image = try render(CanopyHUDCloud(activity: activity, animatesPoses: true).scaleEffect(1.035), scale: CGFloat(scale))
             #expect(image.pixelsWide == 72 * scale)
             #expect(image.pixelsHigh == 57 * scale)
             // Permit the body's faint shadow, but no solid part of a pad or bubble.
@@ -87,8 +87,8 @@ struct PipPortraitTests {
     }
 
     @Test func listeningKeepsBothOrangePadsWhileReactingToSound() throws {
-        let quiet = try render(CanopyHUDCloud(activity: .listening))
-        let sound = try render(CanopyHUDCloud(activity: .microphone))
+        let quiet = try render(CanopyHUDCloud(activity: .listening, animatesPoses: true))
+        let sound = try render(CanopyHUDCloud(activity: .microphone, animatesPoses: true))
         let nod = try render(PipPortrait(activity: .microphone, thought: 0, sound: 0.5).scaleEffect(1.2))
         for image in [quiet, nod, sound] {
             for range in [10..<28, 116..<134] {
@@ -119,11 +119,11 @@ struct PipPortraitTests {
             return count
         }
         let middle = try render(PipPortrait(activity: .thinking, thought: 0.5, sound: 0).scaleEffect(1.2))
-        let final = try render(CanopyHUDCloud(activity: .thinking))
+        let final = try render(CanopyHUDCloud(activity: .thinking, animatesPoses: true))
         #expect(bubblePixels(middle) > 0)
         #expect(bubblePixels(final) > 3 * bubblePixels(middle))
         for activity in [HUDActivity.working, .transcribing, .idle] {
-            let image = try render(CanopyHUDCloud(activity: activity))
+            let image = try render(CanopyHUDCloud(activity: activity, animatesPoses: true))
             #expect(bubblePixels(image) == 0)
         }
     }

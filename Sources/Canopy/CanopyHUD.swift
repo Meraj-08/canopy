@@ -217,7 +217,7 @@ struct CanopyHUD: View {
 
     private var cloudButton: some View {
         Button { expanded.toggle() } label: {
-            CanopyHUDCloud(activity: phase)
+            CanopyHUDCloud(activity: phase, animatesPoses: true)
                 .scaleEffect(editor.hovering && !reduceMotion ? 1.035 : 1)
                 // Keep the overlapping lip decorative so Stop receives the entire press.
                 .contentShape(CloudOutline().intersection(Rectangle().offset(x: 0, y: compactActivity ? -8 : 0)))

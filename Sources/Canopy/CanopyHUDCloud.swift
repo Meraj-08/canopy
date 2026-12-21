@@ -3,12 +3,14 @@ import SwiftUI
 
 struct CanopyHUDCloud: View {
     let activity: HUDActivity
+    var animatesPoses = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let thinking = activity == .thinking
         let sound = activity == .microphone && !reduceMotion
-        PipPortrait(activity: activity, thought: thinking ? 1 : 0, sound: sound ? 1 : 0)
+        PipPortrait(activity: activity, thought: thinking ? 1 : 0, sound: sound ? 1 : 0,
+                    motion: animatesPoses ? PipMotion(activity) : nil)
             .animation(reduceMotion ? nil : .easeInOut(duration: thinking ? 0.48 : 0.18), value: thinking)
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: sound)
             .scaleEffect(1.2)
@@ -24,6 +26,8 @@ struct PipPortrait: View, Animatable {
     nonisolated var thought: CGFloat
     nonisolated var sound: CGFloat
 
+    var motion: PipMotion? = nil
+
     nonisolated var animatableData: AnimatablePair<CGFloat, CGFloat> {
         get { AnimatablePair(thought, sound) }
         set { thought = newValue.first; sound = newValue.second }
@@ -37,28 +41,32 @@ struct PipPortrait: View, Animatable {
         // Reserve space for the accessories inside the existing button, even on hover.
         let fit: CGFloat = listening ? 0.835 : (thinking ? 1 - 0.14 * thought : 1)
         ZStack {
-            if listening { headband.frame(width: 56, height: 42) }
-            CloudBody()
-                .shadow(color: .black.opacity(0.24), radius: 1.7, y: 1.1)
-                .compositingGroup()
-                .opacity(0.9)
-            if listening || thinking {
-                attentiveFace(listening: listening, nod: nod)
-                if listening { headphones.frame(width: 56, height: 42) }
-            } else if activity.expression == .neutral {
-                // The icon's gaze sits just right of center and below the shoulders.
-                HStack(spacing: 5.4) { eye; eye }
-                    .offset(x: 0.75, y: 3.1)
-                if activity != .idle {
-                    Image(systemName: activity.label.icon)
-                        .font(.system(size: 8, weight: .bold))
-                        .foregroundStyle(Color(cloud: 0x623449))
-                        .offset(x: 15.5, y: 7)
-                }
+            if let motion {
+                MovingPip(motion: motion).id(activity)
             } else {
-                PipFace(expression: activity.expression)
-                    .scaleEffect(56.0 / 60)
-                    .offset(x: 0.75, y: 0.5)
+                if listening { headband.frame(width: 56, height: 42) }
+                CloudBody()
+                    .shadow(color: .black.opacity(0.24), radius: 1.7, y: 1.1)
+                    .compositingGroup()
+                    .opacity(0.9)
+                if listening || thinking {
+                    attentiveFace(listening: listening, nod: nod)
+                    if listening { headphones.frame(width: 56, height: 42) }
+                } else if activity.expression == .neutral {
+                    // The icon's gaze sits just right of center and below the shoulders.
+                    HStack(spacing: 5.4) { eye; eye }
+                        .offset(x: 0.75, y: 3.1)
+                    if activity != .idle {
+                        Image(systemName: activity.label.icon)
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundStyle(Color(cloud: 0x623449))
+                            .offset(x: 15.5, y: 7)
+                    }
+                } else {
+                    PipFace(expression: activity.expression)
+                        .scaleEffect(56.0 / 60)
+                        .offset(x: 0.75, y: 0.5)
+                }
             }
         }
         .frame(width: 56, height: 42)
@@ -174,7 +182,8 @@ struct PipPortrait: View, Animatable {
     }
 }
 
-private struct CloudBody: View {
+struct CloudBody: View {
+    var crownShift: CGFloat = 0
     // Stable half-point flecks keep the soft surface still as expressions change.
     private static let grain = Path { path in
         var seed: UInt32 = 41
@@ -189,7 +198,7 @@ private struct CloudBody: View {
 
     var body: some View {
         Canvas { context, size in
-            let silhouette = CloudOutline().path(in: CGRect(origin: .zero, size: size))
+            let silhouette = CloudOutline(crownShift: crownShift).path(in: CGRect(origin: .zero, size: size))
             context.clip(to: silhouette)
             context.scaleBy(x: size.width / 56, y: size.height / 42)
             let bounds = Path(CGRect(x: 0, y: 0, width: 56, height: 42))
@@ -207,7 +216,7 @@ private struct CloudBody: View {
             ]), startPoint: CGPoint(x: 51, y: 12), endPoint: CGPoint(x: 43, y: 21)))
 
             // The upper lobe overlaps the shoulders and melts into the face.
-            let crown = Path(ellipseIn: CGRect(x: 11.6, y: 0, width: 32.5, height: 39))
+            let crown = Path(ellipseIn: CGRect(x: 11.6 + crownShift, y: 0, width: 32.5, height: 39))
             context.fill(crown, with: .linearGradient(Gradient(stops: [
                 .init(color: Color(cloud: 0xffe3dd), location: 0),
                 .init(color: Color(cloud: 0xffbb91), location: 0.51),
@@ -253,6 +262,8 @@ private extension Color {
 }
 
 struct CloudOutline: Shape {
+    var crownShift: CGFloat = 0
+
     func path(in rect: CGRect) -> Path {
         func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
             CGPoint(x: rect.minX + x * rect.width / 56, y: rect.minY + y * rect.height / 42)
@@ -260,9 +271,9 @@ struct CloudOutline: Shape {
         return Path { path in
             path.move(to: point(17, 42))
             path.addCurve(to: point(0, 25.5), control1: point(7.7, 42), control2: point(0, 34.6))
-            path.addCurve(to: point(14.1, 9.7), control1: point(0, 17.4), control2: point(6.4, 10.3))
-            path.addCurve(to: point(28.2, 0), control1: point(16.8, 3.8), control2: point(22.1, 0))
-            path.addCurve(to: point(42.1, 9.75), control1: point(34.1, 0), control2: point(39.6, 4))
+            path.addCurve(to: point(14.1 + crownShift, 9.7), control1: point(0, 17.4), control2: point(6.4, 10.3))
+            path.addCurve(to: point(28.2 + crownShift, 0), control1: point(16.8 + crownShift, 3.8), control2: point(22.1 + crownShift, 0))
+            path.addCurve(to: point(42.1 + crownShift, 9.75), control1: point(34.1 + crownShift, 0), control2: point(39.6 + crownShift, 4))
             path.addCurve(to: point(56, 25.5), control1: point(50, 10.4), control2: point(56, 17.3))
             path.addCurve(to: point(38.5, 42), control1: point(56, 34.6), control2: point(47.8, 42))
             path.closeSubpath()
