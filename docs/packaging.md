@@ -185,9 +185,15 @@ Developer ID certificate and a clean macOS 14+ machine/VM:
    - **Legacy helper + model pair**: set `CANOPY_WHISPER_DIR` without `--whisper-helper-only` to
      verify `ggml-base.bin` SHA-1 (`465707469ff3a37a2b9b8d8f89f2f99de7299dac`), bundle both files,
      sign `whisper-cli`, and write `whisper-helper-manifest.json` with `mode: "legacy-pair"`.
-   - At launch, `BrainProcessManager.discoverBundledSpeech(in:)` reports `.none`, `.helperOnly`, or
-     `.legacyPair`. `BrainProcessManager.configureBundledSpeech(in:bundle:verifiedExternalModelPath:)`
-     pairs a helper-only bundle with a verified external regular-file model path without overriding
+   - If `scripts/fixtures/whisper-self-test.wav` exists when staging, `scripts/bundle.sh` copies it
+     to `Contents/Resources/whisper-self-test.wav` and records `fixture_file` in
+     `whisper-helper-manifest.json`.
+   - At launch, `BrainProcessManager.whisperHelper(in:)` returns `Contents/MacOS/whisper-cli`,
+     `BrainProcessManager.whisperSelfTestFixture(in:)` returns
+     `Contents/Resources/whisper-self-test.wav`, and `BrainProcessManager.discoverBundledSpeech(in:)`
+     reports `.none`, `.helperOnly`, or `.legacyPair`. All lookups are dynamic (no stale cache).
+     `BrainProcessManager.configureBundledSpeech(in:bundle:verifiedExternalModelPath:)` pairs a
+     helper-only bundle with a verified external regular-file model path without overriding
      explicit `CANOPY_STT`, `CANOPY_WHISPER_BIN`, or `CANOPY_WHISPER_MODEL` variables.
    - **Clean-Mac human gate**: verify the real signed `whisper-cli` executes on target architecture
      (`arm64` / `x86_64`) without Homebrew or Xcode installed.

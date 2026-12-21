@@ -101,19 +101,22 @@ public struct BundledSpeechDiscovery: Sendable, Equatable {
     public let bundledModelPath: String?
     public let hasLicense: Bool
     public let hasHelperManifest: Bool
+    public let hasSelfTestFixture: Bool
 
     public init(
         mode: SpeechHelperMode,
         helperBinaryPath: String?,
         bundledModelPath: String?,
         hasLicense: Bool,
-        hasHelperManifest: Bool = false
+        hasHelperManifest: Bool = false,
+        hasSelfTestFixture: Bool = false
     ) {
         self.mode = mode
         self.helperBinaryPath = helperBinaryPath
         self.bundledModelPath = bundledModelPath
         self.hasLicense = hasLicense
         self.hasHelperManifest = hasHelperManifest
+        self.hasSelfTestFixture = hasSelfTestFixture
     }
 }
 
@@ -507,6 +510,19 @@ public actor BrainProcessManager {
         )
     }
 
+    /// Returns the bundled executable `Contents/MacOS/whisper-cli` URL if present.
+    /// Evaluated dynamically so post-install changes are visible without caching.
+    public static func whisperHelper(in bundle: URL = Bundle.main.bundleURL) -> URL? {
+        let helperURL = bundle.appendingPathComponent("Contents/MacOS/whisper-cli")
+        return FileManager.default.isExecutableFile(atPath: helperURL.path) ? helperURL : nil
+    }
+
+    /// Returns the bundled non-personal `Contents/Resources/whisper-self-test.wav` fixture URL if present.
+    public static func whisperSelfTestFixture(in bundle: URL = Bundle.main.bundleURL) -> URL? {
+        let fixtureURL = bundle.appendingPathComponent("Contents/Resources/whisper-self-test.wav")
+        return FileManager.default.isReadableFile(atPath: fixtureURL.path) ? fixtureURL : nil
+    }
+
     /// Inspects a Canopy app bundle's local Whisper helper layout without modifying state
     /// or touching unverified external paths. Supports no-voice, helper-only (V04), and
     /// legacy helper+model pair configurations.
@@ -516,11 +532,13 @@ public actor BrainProcessManager {
         let model = bundle.appendingPathComponent("Contents/Resources/ggml-base.bin").path
         let license = bundle.appendingPathComponent("Contents/Resources/whisper-license.txt").path
         let manifest = bundle.appendingPathComponent("Contents/Resources/whisper-helper-manifest.json").path
+        let fixture = bundle.appendingPathComponent("Contents/Resources/whisper-self-test.wav").path
 
         let hasBinary = fm.isExecutableFile(atPath: binary)
         let hasModel = fm.isReadableFile(atPath: model)
         let hasLicense = fm.isReadableFile(atPath: license)
         let hasManifest = fm.isReadableFile(atPath: manifest)
+        let hasFixture = fm.isReadableFile(atPath: fixture)
 
         if hasBinary && hasModel {
             return BundledSpeechDiscovery(
@@ -528,7 +546,8 @@ public actor BrainProcessManager {
                 helperBinaryPath: binary,
                 bundledModelPath: model,
                 hasLicense: hasLicense,
-                hasHelperManifest: hasManifest
+                hasHelperManifest: hasManifest,
+                hasSelfTestFixture: hasFixture
             )
         }
         if hasBinary {
@@ -537,7 +556,8 @@ public actor BrainProcessManager {
                 helperBinaryPath: binary,
                 bundledModelPath: nil,
                 hasLicense: hasLicense,
-                hasHelperManifest: hasManifest
+                hasHelperManifest: hasManifest,
+                hasSelfTestFixture: hasFixture
             )
         }
         return BundledSpeechDiscovery(
@@ -545,7 +565,8 @@ public actor BrainProcessManager {
             helperBinaryPath: nil,
             bundledModelPath: nil,
             hasLicense: hasLicense,
-            hasHelperManifest: hasManifest
+            hasHelperManifest: hasManifest,
+            hasSelfTestFixture: hasFixture
         )
     }
 

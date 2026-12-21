@@ -580,11 +580,13 @@ write_whisper_helper_manifest() {
     deps_json="$(collect_whisper_deps_json "$bin_path")"
     local has_license=0
     [[ -s "$res_dir/whisper-license.txt" ]] && has_license=1
-    /usr/bin/python3 - "$bin_path" "$res_dir/whisper-helper-manifest.json" "$helper_mode" "$version" "$commit" "$archs" "$deps_json" "$has_license" <<'PY'
+    local has_fixture=0
+    [[ -s "$res_dir/whisper-self-test.wav" ]] && has_fixture=1
+    /usr/bin/python3 - "$bin_path" "$res_dir/whisper-helper-manifest.json" "$helper_mode" "$version" "$commit" "$archs" "$deps_json" "$has_license" "$has_fixture" <<'PY'
 import hashlib, json, os, sys
 from pathlib import Path
 
-bin_path, out_path, mode, version, commit, archs, deps_raw, has_lic = sys.argv[1:]
+bin_path, out_path, mode, version, commit, archs, deps_raw, has_lic, has_fix = sys.argv[1:]
 p = Path(bin_path)
 h = hashlib.sha256()
 with p.open("rb") as fh:
@@ -602,6 +604,7 @@ manifest = {
     "model_bundled": mode == "legacy-pair",
     "model_sha1": "465707469ff3a37a2b9b8d8f89f2f99de7299dac" if mode == "legacy-pair" else None,
     "license_file": "Contents/Resources/whisper-license.txt" if has_lic == "1" else None,
+    "fixture_file": "Contents/Resources/whisper-self-test.wav" if has_fix == "1" else None,
     "dependencies": json.loads(deps_raw),
 }
 Path(out_path).write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -616,6 +619,14 @@ verify_bundled_whisper_helper() {
         record_check "helper_whisper_license" "warn" \
             "Bundled whisper-cli helper is missing Contents/Resources/whisper-license.txt." \
             "Copy the whisper LICENSE file into Contents/Resources/whisper-license.txt."
+    fi
+
+    if [[ -s "$res_dir/whisper-self-test.wav" ]]; then
+        record_check "helper_whisper_fixture" "pass" "Bundled whisper-self-test.wav fixture is present."
+    else
+        record_check "helper_whisper_fixture" "warn" \
+            "Bundled whisper-cli helper is missing Contents/Resources/whisper-self-test.wav." \
+            "Copy scripts/fixtures/whisper-self-test.wav into Contents/Resources/whisper-self-test.wav for offline self-test."
     fi
 
     if command -v codesign >/dev/null 2>&1; then
@@ -1030,6 +1041,9 @@ PLIST
                 }
             fi
             mkdir -p "$bundle/Contents/Resources"
+            if [[ -f "$REPO_ROOT/scripts/fixtures/whisper-self-test.wav" ]]; then
+                cp "$REPO_ROOT/scripts/fixtures/whisper-self-test.wav" "$bundle/Contents/Resources/whisper-self-test.wav"
+            fi
             if [[ "$WHISPER_HELPER_ONLY" -eq 1 ]]; then
                 [[ -s "$effective_whisper_dir/LICENSE" ]] || { echo "Missing LICENSE in $effective_whisper_dir for helper-only bundle." >&2; exit 1; }
                 [[ ! -e "$bundle/Contents/Resources/ggml-base.bin" ]] || {

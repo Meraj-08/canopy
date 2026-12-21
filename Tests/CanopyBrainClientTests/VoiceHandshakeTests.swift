@@ -120,6 +120,13 @@ struct VoiceHandshakeTests {
         #expect(discovery.bundledModelPath == nil)
         #expect(discovery.hasLicense)
         #expect(discovery.hasHelperManifest)
+        #expect(!discovery.hasSelfTestFixture)
+        #expect(BrainProcessManager.whisperHelper(in: root) == binary)
+        #expect(BrainProcessManager.whisperSelfTestFixture(in: root) == nil)
+        let fixture = root.appendingPathComponent("Contents/Resources/whisper-self-test.wav")
+        try Data("RIFF".utf8).write(to: fixture)
+        #expect(BrainProcessManager.whisperSelfTestFixture(in: root) == fixture)
+        #expect(BrainProcessManager.discoverBundledSpeech(in: root).hasSelfTestFixture)
 
         // No external model -> env stays unset (no unverified/missing path).
         var env: [String: String] = [:]
