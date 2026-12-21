@@ -20,7 +20,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
-from .commands import Command, CommandKind, SLIDER_PERCENT, is_selection_shortcut
+from .commands import (Command, CommandKind, REVIEWED_GESTURES, SLIDER_PERCENT,
+                       is_selection_shortcut, valid_gesture)
 from .goal_check import APP_NAMES
 from .protocol import AXElement, ExecutionMode
 
@@ -96,6 +97,31 @@ _VIEW_COMMAND = re.compile(
     r"(?:Show|Hide) (?:Toolbar|Sidebar|Status Bar|Path Bar|Tab Bar|Ruler|Grid|"
     r"Invisibles|Line Numbers|Preview|Bookmarks Bar|Favorites Bar|Formatting Bar|Bookmarks Sidebar|Navigator)"
 )
+
+
+def _reviewable_gesture(cmd: Command, app: str, elements: dict[int, AXElement]) -> bool:
+    """Match GesturePreview.operation. Native hit testing and readback remain mandatory."""
+    if (cmd.element_ref is not None or cmd.options or cmd.draw_id is not None
+            or not valid_gesture(cmd.kind, cmd.args) or any(e.secure for e in elements.values())):
+        return False
+    target, effect = cmd.args["target"], cmd.args["expect"]
+    if cmd.kind == CommandKind.REVIEWED_CLICK:
+        if app == "com.apple.calculator":
+            return bool(re.fullmatch("[0-9]", target) and re.fullmatch("[0-9]{1,9}", effect)
+                        and effect.endswith(target))
+        return (app in {"com.apple.finder", "com.apple.Preview", "com.apple.TextEdit"}
+                and bool(_VIEW_COMMAND.fullmatch(target))
+                and effect == ("Hide" if target.startswith("Show") else "Show") + target[4:])
+    if target == "selection":
+        focused = [e for e in elements.values() if e.focused]
+        return (app == "com.apple.TextEdit" and len(focused) == 1
+                and focused[0].role == "AXTextArea" and focused[0].enabled and not focused[0].ambiguous
+                and "@" not in effect and not CONFIRM_ELEMENT_LABELS.search(effect))
+    sliders = [e for e in elements.values() if e.label == target]
+    return (target in {"Zoom", "Magnification", "Text Size", "Icon Size", "Font Size", "Thumbnail Size"}
+            and bool(SLIDER_PERCENT.fullmatch(effect))
+            and len(sliders) == 1 and sliders[0].role == "AXSlider"
+            and sliders[0].enabled and not sliders[0].ambiguous)
 
 
 class SafetyGate:
@@ -192,6 +218,11 @@ class SafetyGate:
             if cmd.kind in (CommandKind.CLICK, CommandKind.DOUBLE, CommandKind.DRAG, CommandKind.SELECT):
                 if cmd.element_ref is None:
                     return RiskAssessment(SafetyDecision.DENY, "observed_control_required")
+            if cmd.kind in REVIEWED_GESTURES:
+                if (mode != ExecutionMode.DRIVE or not self.confirmations_enabled or not active_app
+                        or not _reviewable_gesture(cmd, active_app, elements or {})):
+                    return RiskAssessment(SafetyDecision.DENY, "unsupported_visual_gesture")
+                return RiskAssessment(SafetyDecision.CONFIRM, "visual_review_required", countdown_s=30)
             if cmd.kind == CommandKind.VISUAL_CLICK:
                 title = cmd.args.get("target")
                 matches = [e for e in (elements or {}).values() if e.label == title]
@@ -474,6 +505,7 @@ class PermitIssuer:
         target_app: str,
         frame_seq: int,
         now: float | None = None,
+        reviewed_gesture: bool = False,
         capture_generation: int | None = None,
         window_id: int | None = None,
         display_id: int | None = None,
@@ -481,7 +513,8 @@ class PermitIssuer:
     ) -> DispatchPermit:
         t = time.time() if now is None else now
         pid = secrets.token_hex(12)
-        exp = t + self.ttl_s
+        # Only the native visual path holds a signed proposal across its 30s review.
+        exp = t + (35.0 if reviewed_gesture else self.ttl_s)
         sig = self._sign(
             pid,
             session_id,

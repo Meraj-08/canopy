@@ -24,7 +24,8 @@ from .audio import route
 from .audio.stream import VoiceInput
 from .audio.utterance import VoiceContext, VoiceIntentKind, classify_utterance
 from .dispatch import DesktopDispatch
-from .commands import Command, CommandKind, CommandStreamGuard, CommandParseError, parse_command
+from .commands import (Command, CommandKind, CommandStreamGuard, CommandParseError,
+                       REVIEWED_GESTURES, parse_command)
 from .decider import DecisionConfig, DecisionEngine, DecisionKind
 from .egress.policy import EgressPolicy, LOOPBACK_HOSTS
 from .goal_check import APP_NAMES, normalize_app
@@ -250,6 +251,8 @@ class BrainSession:
         self.stream_guard = CommandStreamGuard()
         self.lesson_document = None
         self.lesson_status_verified = False
+        self.visual_review = False
+        self.visual_binding_complete = False
         self.review_enabled = confirmations
         self.safety = SafetyGate(
             confirmations_enabled=True,
@@ -423,6 +426,18 @@ class BrainSession:
                 return "missing_matched_frame"
         return None
 
+    def can_review_gesture(self) -> bool:
+        """Only advertise and sign proposals the current native session can review."""
+        return (self.visual_review and self.review_enabled and self.review is None
+                and self.mode == ExecutionMode.DRIVE and self.safety.drive_consent
+                and self.integration_mode == "canopy_uses_planner" and self.tracked_observations
+                and self.active_app is not None and self.scope_id is not None
+                and self.scan_status == "complete" and not self.transient_layer
+                and self.visual_binding_complete and self.observed_window_id == self.bound_window_id
+                and self.media_requirement == MediaRequirement.IMAGE_REQUIRED and self.screen_authorized
+                and self.latest_frame_seq > 0 and not self.is_visual_turn_blocked()
+                and not self.observation_invalidated.is_set() and not challenge_visible(self.elements))
+
     def update_elements(
         self,
         elements: list[AXElement],
@@ -470,8 +485,17 @@ class BrainSession:
         ):
             self.capture_generation += 1
 
-        # Permit metadata may outlive the latest AX observation. It cannot prove
-        # which window actually supplied a result or a follow-up request.
+        # Unlike legacy permit metadata, every visual binding field must come
+        # from this observation, never a previously cached window or display.
+        self.visual_binding_complete = (
+            type(capture_generation) is int and capture_generation == self.capture_generation > 0
+            and type(window_id) is int and window_id > 0
+            and type(display_id) is int and display_id > 0
+            and type(display_scale) in (float, int) and 0 < display_scale <= 8
+            and window_bounds is not None and len(window_bounds) == 4
+            and all(math.isfinite(n) for n in window_bounds) and min(window_bounds[2:]) > 0
+            and media_requirement == MediaRequirement.IMAGE_REQUIRED
+        )
         self.observed_window_id = window_id
         if window_id is not None:
             self.bound_window_id = int(window_id)
@@ -592,6 +616,8 @@ class BrainSession:
         return trace
 
     async def process_command(self, cmd: Command, *, provider_name: str = "direct",
+                              gesture_deadline: float | None = None,
+                              gesture_frame: tuple[int, bytes | None] | None = None,
                               lesson_review: PendingReview | None = None,
                               task: TaskRecord | None = None, literal_input: bool = False,
                               trace_context: dict[str, Any] | None = None,
@@ -638,6 +664,19 @@ class BrainSession:
         if not cmd.is_read_only and self.observation_invalidated.is_set():
             record_outcome(pending_id, False, failed_reason="stale")
             return {"ok": False, "status": "stale", "reason": "Observation needs inspection"}
+        gesture = cmd.kind in REVIEWED_GESTURES
+
+        def gesture_ready() -> bool:
+            return (task is not None and self.can_review_gesture()
+                    and provider_name.partition(":")[0] not in ("", "fake", "direct", "routine", "instant")
+                    and gesture_frame is not None and gesture_frame[0] == self.latest_frame_seq
+                    and gesture_frame[1] is self.latest_frame_jpeg
+                    and isinstance(cmd.args.get("expect"), str)
+                    and not self.privacy.scrub_text(cmd.args["expect"])[1])
+
+        if gesture and not gesture_ready():
+            record_outcome(pending_id, False, failed_reason="blocked")
+            return {"ok": False, "status": "blocked", "reason": "Current image and local gesture review required"}
         if cmd.kind == CommandKind.VISUAL_CLICK and (
             self.media_requirement != MediaRequirement.IMAGE_REQUIRED or not self.screen_authorized
             or not self.bound_window_id or not self.bound_display_id or not self.bound_display_scale
@@ -697,7 +736,7 @@ class BrainSession:
         )
         if live_turn is not None:
             if check_age and assessment.decision != SafetyDecision.DENY:
-                if mandatory_edit or assessment.decision == SafetyDecision.CONFIRM:
+                if not gesture and (mandatory_edit or assessment.decision == SafetyDecision.CONFIRM):
                     if exclusion := review_exclusion():
                         return exclusion
                     if reviewable_editor(self, cmd, self.target_app or self.active_app) is None:
@@ -771,7 +810,15 @@ class BrainSession:
         # Planner/routine writes always require review. Other risky actions
         # remain blocked even when the user disables interactive prompts.
         review = mandatory_edit or assessment.decision == SafetyDecision.CONFIRM
-        if lesson_press:
+        if gesture:
+            # The signed kind selects mandatory inline Mac review of the exact
+            # image and endpoints. No editor lease or generic click fallback.
+            if (assessment.decision != SafetyDecision.CONFIRM or not gesture_ready()
+                    or target != self.active_app or cmd != parse_command(cmd.raw)):
+                record_outcome(pending_id, False, failed_reason="stale")
+                return {"ok": False, "status": "stale", "reason": "Gesture review context changed"}
+            cmd_id = self.next_cmd_id()
+        elif lesson_press:
             # Only Lesson.press can supply this local, expiring decision. The
             # reviewed control and document were reobserved after the reply.
             if (time.monotonic() >= lesson_review.deadline or self.stopped
@@ -811,13 +858,18 @@ class BrainSession:
             live_turn.check_stream()
         # Review intentionally holds and releases capture, advancing generation.
         # The actual window, display, target and observation must still match.
-        if review and not lesson_press:
+        if review and not lesson_press and not gesture:
             binding = replace(binding, capture_generation=self.capture_generation)
         if (not cmd.is_read_only or live_turn is not None) and (
                 self.observation_invalidated.is_set() or binding != self.current_capture_binding()
                 or proposed_revision != (self.observation_id, self.active_app, self.mode, self.scope_id, self.target_app)):
             record_outcome(cmd_id, False, failed_reason="stale")
             return {"ok": False, "status": "stale", "reason": "Observation changed before dispatch"}
+        # Check after all awaited policy work, immediately before signing.
+        if gesture and (gesture_deadline is None or not isinstance(self.desktop, DesktopDispatch)
+                        or gesture_deadline - asyncio.get_running_loop().time() <= self.desktop.gesture_timeout):
+            record_outcome(cmd_id, False, failed_reason="blocked")
+            return {"ok": False, "status": "blocked", "reason": "Insufficient time for visual review"}
         command = cmd.to_wire(cmd_id)
         bind_capture = (
             self.capture_generation > 0
@@ -830,6 +882,7 @@ class BrainSession:
             cmd_id=cmd_id,
             target_app=target,
             frame_seq=self.latest_frame_seq,
+            reviewed_gesture=gesture,
             capture_generation=self.capture_generation if bind_capture else None,
             window_id=self.bound_window_id,
             display_id=self.bound_display_id,
@@ -1315,6 +1368,12 @@ class CanopyBrainServer:
                 if (self.realtime_hints_connector is not None and not local_only and self.host in LOOPBACK_HOSTS
                         and isinstance(requested, list) and HINTS_CAPABILITY in requested):
                     reply["capabilities"].append(HINTS_CAPABILITY)
+                if (self.host in LOOPBACK_HOSTS and isinstance(requested, list)
+                        and all(c in requested for c in ("task.started", "capture.invalidation", "visual.review.v1"))
+                        and mode == ExecutionMode.DRIVE and session.safety.drive_consent
+                        and integration_mode == "canopy_uses_planner" and data.get("confirmations") is True):
+                    session.visual_review = True
+                    reply["capabilities"].append("visual.review.v1")
                 session.permits = PermitIssuer(secret=key)
                 session.desktop = DesktopDispatch(session.session_id, websocket.send, self.action_timeout)
                 reply["capabilities"].extend(["permits.hmac", "action.execute", "live"])

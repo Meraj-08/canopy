@@ -20,6 +20,8 @@ class CommandKind(str, Enum):
     MOVE = "move"
     CLICK = "click"
     VISUAL_CLICK = "visual_click"
+    REVIEWED_CLICK = "reviewed_click"
+    REVIEWED_DRAG = "reviewed_drag"
     LESSON_PRESS = "lesson_press"
     DOUBLE = "double"
     DRAG = "drag"
@@ -92,6 +94,21 @@ DRAW_KINDS = frozenset({
     CommandKind.CLEAR,
     CommandKind.ANSWER,
 })
+
+REVIEWED_GESTURES = frozenset({CommandKind.REVIEWED_CLICK, CommandKind.REVIEWED_DRAG})
+
+
+def valid_gesture(kind: CommandKind, args: dict[str, Any]) -> bool:
+    # dx/dy are absolute end pixels here. All four fields are already signed.
+    points = ("x", "y", "dx", "dy") if kind == CommandKind.REVIEWED_DRAG else ("x", "y")
+    return (kind in REVIEWED_GESTURES and set(args) == {*points, "target", "expect"}
+            and all(type(args[key]) is int and 0 <= args[key] < 4096 for key in points)
+            and (kind != CommandKind.REVIEWED_DRAG
+                 or (args["x"], args["y"]) != (args["dx"], args["dy"]))
+            and all(isinstance(args[k], str) and 0 < len(args[k]) <= 96
+                    and args[k].isprintable() and args[k].strip() == args[k]
+                    for k in ("target", "expect")))
+
 
 READ_ONLY_KINDS = frozenset({
     CommandKind.INSPECT,
@@ -259,6 +276,16 @@ def parse_command(line: str) -> Command | None:
         if len(rest) != 2:
             raise CommandParseError("move expects: move X Y")
         return Command(CommandKind.MOVE, stripped, {"x": _parse_int(rest[0], "X"), "y": _parse_int(rest[1], "Y")})
+
+    if verb in REVIEWED_GESTURES:
+        kind = CommandKind(verb)
+        points = ("x", "y", "dx", "dy") if kind == CommandKind.REVIEWED_DRAG else ("x", "y")
+        if len(rest) != len(points) + 2 or not all(re.fullmatch(r"[0-9]{1,4}", n) for n in rest[:-2]):
+            raise CommandParseError(f"{verb} requires image pixels, a target and an expected effect")
+        args = dict(zip(points, map(int, rest[:-2]), strict=True), target=rest[-2], expect=rest[-1])
+        if not valid_gesture(kind, args):
+            raise CommandParseError("Invalid visual target, coordinates or expected effect")
+        return Command(kind, stripped, args)
 
     if verb == "visual_click":
         if (len(rest) != 4 or not all(re.fullmatch(r"[0-9]{1,5}", n) for n in rest[:2])
@@ -630,7 +657,8 @@ class CommandStreamGuard:
         t = time.monotonic() if now is None else now
 
         # Deduplicate mutating pointer/AX clicks within the retry window
-        if cmd.kind in {CommandKind.CLICK, CommandKind.VISUAL_CLICK, CommandKind.DOUBLE, CommandKind.AX_PRESS}:
+        if cmd.kind in {CommandKind.CLICK, CommandKind.VISUAL_CLICK, CommandKind.DOUBLE,
+                        CommandKind.AX_PRESS, *REVIEWED_GESTURES}:
             fp = cmd.fingerprint
             prev = self._recent_actions.get(fp)
             if prev is not None and (t - prev) < self.dedupe_window_s:

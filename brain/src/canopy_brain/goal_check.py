@@ -237,6 +237,17 @@ def receipt(
         row["keys"] = cmd.args["keys"][:50]
     elif cmd.kind == K.SCROLL:
         row["dy"] = cmd.args["dy"]
+    elif cmd.kind == K.REVIEWED_DRAG and cmd.args["target"] == "selection":
+        # Report which requested literal was selected without disclosing document text.
+        row["selection"] = True
+        row["matching_literal_ids"] = [
+            i for i, match in enumerate(_QUOTED.finditer(goal)) if match[0][1:-1] == cmd.args["expect"]
+        ]
+        row["literal_in_goal"] = cmd.args["expect"] in goal
+    elif cmd.kind == K.REVIEWED_DRAG:
+        row.update(target=cmd.args["target"], percent=int(cmd.args["expect"]))
+    elif cmd.kind == K.REVIEWED_CLICK:
+        row.update(target=cmd.args["target"], effect=cmd.args["expect"])
     elif cmd.kind == K.DRAG and cmd.element_ref is not None:
         row["percent"] = int(cmd.args["value"])
 
@@ -442,7 +453,9 @@ def _matches_parameters(index: int, part: str, row: dict) -> bool:
         return type(dy) is int and dy != 0 and not ((down and dy > 0) or (up and dy < 0))
     elif action == "press":
         return row.get("keys") in {"cmd+a", "command+a"}
-    elif action == "drag":
+    elif action in {"drag", "reviewed_drag"}:
+        if row.get("selection"):
+            return False
         percent = re.search(r"(?<!\d)(\d{1,3})%", part)
         return percent is not None and row.get("percent") == int(percent[1])
     return True
@@ -500,6 +513,7 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
     remaining = iter(receipts)
     scope = None
     placements = {}
+    calculator_display = None
     for index, clause in enumerate(clauses):
         part = clause.lower()
         if not part:
@@ -532,6 +546,26 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
             # An unquoted app name can itself be the dictated text.
             destination = _WRITE_TARGET.search(part)
             target = _APPS[destination[1]] if destination else None
+            number = re.fullmatch(r"enter ([0-9]{1,9})(?: (?:in|into|to) (?:the )?calculator)?", part)
+            if number and (target or scope or receipts[0]["before"]) == "com.apple.calculator":
+                scope = "com.apple.calculator"
+                # A nonzero initial display can already supply the leading digits.
+                display = ""
+                for digit in remaining:
+                    if digit["action"] != "reviewed_click" or digit["after"] != scope:
+                        continue
+                    value = digit.get("effect")
+                    if (not isinstance(value, str) or not value or not number[1].startswith(value)
+                            or digit.get("target") != value[-1]
+                            or (display and value != display + digit["target"])):
+                        return False
+                    display = value
+                    if display == number[1]:
+                        break
+                if display != number[1]:
+                    return False
+                calculator_display = display
+                continue
             actions = _WRITES
         elif re.match(r"^(?:maximize|maximise|full screen|fullscreen)\b", part):
             actions = _LAYOUT
@@ -542,7 +576,7 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
         elif re.match(r"^(?:select all|सब चुनो|सभी चुनें|sab chuno)(?: |$)", part):
             actions = {"press"}
         elif re.match(r"^(?:drag|set (?:the )?(?:zoom|slider|size))\b", part) and "%" in part:
-            actions = {"drag"}
+            actions = {"drag", "reviewed_drag"}
         elif re.match(r"^(?:move|place|snap|position|arrange|tile|resize)\b", part) or (
                 target and _POSITION.search(part)):
             actions = {"move_window"}
@@ -557,11 +591,17 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
         if target:
             scope = target
         row = next((r for r in remaining if r["action"] in actions and
+                    not (r["action"] == "reviewed_drag" and r.get("selection")) and
                     (scope is None or r["after"] == scope)), None)
         if row is None or not _matches_parameters(index, part, row):
             return False
         if row["action"] in _LAYOUT:
             placements[row["after"]] = (row["action"], row.get("position"))
+    if calculator_display is not None:
+        last_digit = next(r for r in reversed(receipts)
+                          if r["action"] == "reviewed_click" and r["after"] == "com.apple.calculator")
+        if last_digit.get("effect") != calculator_display:
+            return False
     # A later move can undo a verified placement. Check the last one per app.
     for app, expected in placements.items():
         last = next(r for r in reversed(receipts) if r["after"] == app and r["action"] in _LAYOUT)

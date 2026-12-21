@@ -1283,7 +1283,8 @@ final class LiveSessionController: ObservableObject {
             do {
                 try await conn.connect(
                     mode: mode, driveConsent: driveConsent, confirmations: confirmations,
-                    reportTaskStarts: true, refreshVoice: true, lessons: !external, micAuthorized: micEnabled,
+                    reportTaskStarts: true, refreshVoice: true, lessons: !external, visualReview: !external,
+                    micAuthorized: micEnabled,
                     screenAuthorized: screenCaptureEnabled, maxSpendUSD: maxSpendUSD,
                     localOnly: localOnly, integrationMode: integrationMode,
                     expectedRouteDigest: expectedDigest, expectedProviders: selectedProviders
@@ -2201,6 +2202,33 @@ final class LiveSessionController: ObservableObject {
         }
         frameProbe = nil
         if ["move_window", "maximize"].contains(action.kind) { windowStream?.prepareForPlacement() }
+        if ["reviewed_click", "reviewed_drag"].contains(action.kind) {
+            guard let detector = takeoverDetector, let gate = authority, activeMode == .drive,
+                  !external, screenCaptureEnabled, detector.isMonitoring else {
+                return emergencyStop(reason: "Visual review requires local Drive and screen sharing")
+            }
+            executor.passiveOverlayID = { [weak self] in self?.overlayController.passiveWindowID }
+            executor.gestureConsent = { [weak self] in
+                guard let self else { return false }
+                return self.connection === conn && self.authority === gate && gate.isActive &&
+                    self.screenCaptureEnabled && self.activeMode == .drive &&
+                    self.defaults.bool(forKey: "canopy.driveConsent") && detector.isArmed && detector.isMonitoring
+            }
+            executor.reviewGesture = { [weak self, weak executor] preview in
+                guard let self, let executor else { return false }
+                self.pendingApproval = "Review the marked target"
+                self.companion.transition(to: .confirming, text: "Review the marked target")
+                defer { if self.connection === conn { self.pendingApproval = nil } }
+                return await self.reviewPanel.confirmGesture(preview, detector: detector) {
+                    executor.gestureConsent?() == true
+                }
+            }
+        }
+        defer {
+            executor.reviewGesture = nil
+            executor.passiveOverlayID = nil
+            executor.gestureConsent = nil
+        }
         let previousWrite = authority?.lastWriteTimestamp
         let result = await executor.execute(action, sessionID: sid, mode: activeMode, grant: grant)
         let completed = Date().timeIntervalSince1970
@@ -2242,6 +2270,10 @@ final class LiveSessionController: ObservableObject {
                                     after: action.id, capture: action.kind != "inspect" && result.ok, frameSince: cutoff)
             guard connection === conn, authority?.isActive == true, !Task.isCancelled else { return await reconcile() }
             try await conn.sendActionResult(id: action.id, result: result)
+            if ["reviewed_click", "reviewed_drag"].contains(action.kind),
+               result.dispatchCertainty == .possiblySent, connection === conn {
+                emergencyStop(reason: "Visual effect uncertain. Check the window before continuing.", interrupted: true)
+            }
         } catch {
             if error is CancellationError, authority?.isActive == false, executor.interruptedEdit != nil {
                 await reconcile()

@@ -49,6 +49,19 @@ While Drive is paused for an edit review, the per-move cutoff still applies and 
 
 The separate Python `WorkflowRunner` holds one paused run in memory. Pass the returned report and pending step ID to `runner.approve_and_resume(report, step_id)` for one attempt, or call `runner.cancel(report)` to abandon it. Keep the new report if another step needs approval. Cancellation leaves completed steps in place. A new runner has no record of them.
 
+### Reviewing visual actions in Drive
+
+Choose **Drive**, enable confirmations, and share the foreground window with the planner. Keep the whole window on one display. Ask for a single visible change, such as selecting a short phrase in the focused TextEdit document. The local panel shows the window, marked points, full-size crops, and the proposed effect. Check them before choosing **Allow once**. Decline if the location or result is wrong. Reviews expire after 30 seconds. The bridge adds 30 seconds to the ordinary action timeout for this review.
+
+The following commands describe planner proposals in top-left JPEG pixels. The second point is an absolute endpoint. Each proposal requires an authenticated local session with `visual.review.v1`, a signed single-use permit and a fresh image matching the preview before and after approval.
+
+- `reviewed_click X Y "7" "17"` requires a visible Calculator keypad digit and an initial display of 1. Local text recognition must see 17 after the click. Only simple integer displays qualify.
+- `reviewed_click X Y "Show Sidebar" "Hide Sidebar"` requires a unique, visible reversible view control in Finder, TextEdit or Preview. The hit must resolve to an enabled Accessibility button with that exact title outside file rows and document content. The inverse title must appear at the target.
+- `reviewed_drag X Y END_X END_Y "selection" "sample"` selects text in a focused TextEdit text area. Aim at the first and last characters, inclusively. Canopy checks the exact range and confirms the document text stayed unchanged.
+- `reviewed_drag X Y END_X END_Y "Zoom" "75"` adjusts an accessible horizontal presentation slider from its current position to the marked percentage. Canopy reads the value back.
+
+Selection and slider changes use one Accessibility write with no held mouse button. File dragging and arbitrary pointer paths remain unsupported. Changed pixels, including a blinking caret, may invalidate a preview. A covered target, unavailable OCR, ambiguous evidence or Stop can also interrupt a request. If Canopy cannot verify a sent action, inspect the window before starting another task. The offline fixtures do not establish live compatibility with every macOS version or layout.
+
 ### Supported actions
 
 | Request or planner command | Scope |
