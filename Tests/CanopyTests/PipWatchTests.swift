@@ -42,6 +42,21 @@ struct PipWatchTests {
         #expect(PipWatchReader.acceptsStatus(role: "AXProgressIndicator", statusParent: false, titlesProgress: false))
     }
 
+    @Test func gridCannotHideASecondDownload() throws {
+        for role in ["AXToolbar", "AXGrid", "AXCell"] {
+            #expect(PipWatchReader.isContainer(role))
+        }
+        let first = try PipWatchReader.candidate(kind: .download, labels: ["Downloading"], alreadyMatched: false)
+        #expect(throws: (any Error).self) {
+            try PipWatchReader.candidate(kind: .download, labels: ["Downloading"], alreadyMatched: first != nil)
+        }
+        let clip = CGRect(x: 0, y: 0, width: 100, height: 80)
+        #expect(throws: (any Error).self) {
+            try PipWatchReader.validateUnknownChildren(frame: clip, clip: clip)
+        }
+        try PipWatchReader.validateUnknownChildren(frame: clip.offsetBy(dx: 100, dy: 0), clip: clip)
+    }
+
     @Test func clippedRowsAreSkippedButBadGeometryFails() throws {
         let clip = CGRect(x: 0, y: 0, width: 120, height: 80)
         let rows = [0, 80, 120].map { CGRect(x: 0, y: $0, width: 120, height: 40) }

@@ -140,6 +140,19 @@ struct PipWatchReader: Sendable {
         return progress
     }
 
+    static func isContainer(_ role: String) -> Bool {
+        ["AXWindow", "AXGroup", "AXToolbar", "AXSplitGroup", "AXTabGroup", "AXScrollArea",
+         "AXGrid", "AXList", "AXRow", "AXCell", "AXTable", "AXOutline", "AXLayoutArea", "AXStatusBar"]
+            .contains(role)
+    }
+
+    // A visible subtree we cannot inspect makes any apparent single match ambiguous.
+    static func validateUnknownChildren(frame: CGRect, clip: CGRect) throws {
+        if try clippedRegion(frame, within: clip) != nil {
+            throw Failure.unavailable
+        }
+    }
+
     private func visit(_ node: AXUIElement, depth: Int, clip: CGRect, statusParent: Bool = false,
                        remaining: inout Int,
                        match: inout PipWatchReading?) throws {
@@ -150,9 +163,7 @@ struct PipWatchReader: Sendable {
               !["AXSheet", "AXDialog", "AXWebArea", "AXApplication"].contains(role),
               try depth == 0 || sameWindow(node, kAXWindowAttribute) else { throw Failure.unavailable }
         remaining -= 1
-        let container = ["AXWindow", "AXGroup", "AXToolbar", "AXSplitGroup", "AXTabGroup", "AXScrollArea",
-                         "AXList", "AXRow", "AXCell", "AXTable", "AXOutline", "AXLayoutArea", "AXStatusBar"]
-            .contains(role)
+        let container = Self.isContainer(role)
         // AXChildren can expose both rows and direct status leaves outside the viewport.
         // Establish visibility before checking any label for duplicate matches.
         let leaf = role == kAXStaticTextRole || role == kAXProgressIndicatorRole
@@ -182,7 +193,6 @@ struct PipWatchReader: Sendable {
             return
         }
 
-        guard container else { return }
         let status = try role == "AXStatusBar" ||
             (role == kAXGroupRole && attribute(node, kAXSubroleAttribute) as? String == "AXStatusBar")
         let key = kAXChildrenAttribute as CFString
@@ -194,6 +204,10 @@ struct PipWatchReader: Sendable {
         default: throw Failure.unavailable
         }
         guard count > 0 else { return }
+        guard container else {
+            try Self.validateUnknownChildren(frame: bounds(node), clip: clip)
+            return
+        }
         var raw: CFArray?
         guard count <= remaining,
               AXUIElementCopyAttributeValues(node, key, 0, count, &raw) == .success,
