@@ -361,8 +361,10 @@ def activation_verdict(goal: str, receipts: list[dict], final_app: str | None) -
 # Mask quoted content before splitting. A dictated "then open Safari" is data.
 _QUOTED = re.compile(r'''"[^"]*"|“[^”]*”|‘[^’]*’|(?<!\w)'[^']*'(?!\w)''')
 _SPLIT = re.compile(r"[,;.!?।] | (?:and then|then|and|फिर|और|phir|aur) ", re.I)
-_APPS = {alias: bundle for bundle, name in APP_NAMES.items()
-         for alias, canonical in APP_ALIASES.items() if name == canonical}
+_BUNDLES_BY_NAME = {name: bundle for bundle, name in APP_NAMES.items()}
+_APPS = {name.casefold(): bundle for name, bundle in _BUNDLES_BY_NAME.items()} | {
+    alias: _BUNDLES_BY_NAME[name] for alias, name in APP_ALIASES.items() if name in _BUNDLES_BY_NAME
+}
 _NAMED = re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, sorted(_APPS, key=len, reverse=True))) + r")(?!\w)")
 _POSITION = re.compile(r"\b((?:(?:top|bottom)[ -])?(?:left|right)|center)(?: half| side| corner)?"
                        r"(?: on (?:display|monitor) ([1-9]\d?))?\b")
