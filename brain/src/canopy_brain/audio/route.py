@@ -1,0 +1,92 @@
+"""Authenticated continuous voice v1. Never infer a route from a client path."""
+from __future__ import annotations
+
+import asyncio
+import os
+import stat
+import uuid
+from pathlib import Path
+
+from .. import whisper_model
+from .stt import LocalWhisperSTT, STTResult
+
+BASE = {
+    "version": 1, "provider": "whisper", "model_id": "whisper-base",
+    "revision": "5359861c739e955e79d9a303bcbc70fb988958b1", "destination": "local",
+}
+
+
+def validate(data: dict) -> dict:
+    route = data.get("voice_route")
+    hint = data.get("language_hint")
+    if not isinstance(route, dict) or hint not in ("auto", "hi", "en"):
+        raise ValueError
+    expected = {**BASE, "language_hint": hint}
+    for key in ("selection_version", "recording_id"):
+        value = route.get(key)
+        if not isinstance(value, str) or str(uuid.UUID(value)) != value.lower():
+            raise ValueError
+        expected[key] = value
+    if type(route.get("version")) is not int or route != expected:
+        raise ValueError
+    return expected
+
+
+def _identity(path: Path) -> tuple[int, ...]:
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_mode & 0o022
+            or info.st_uid not in (os.getuid(), 0) or path.resolve(strict=True) != path):
+        raise ValueError
+    return info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns
+
+
+class VerifiedWhisper(LocalWhisperSTT):
+    """Pin the files used by the offline test for the recording lifetime."""
+
+    require_base = True
+
+    def __init__(self) -> None:
+        if os.getenv("CANOPY_STT", "local").strip().lower() != "local":
+            raise ValueError
+        binary = Path(os.environ["CANOPY_WHISPER_BIN"])
+        resources = binary.parent.parent / "Resources"
+        managed = whisper_model._directory() / "ggml-base.bin"
+        model = Path(os.environ.get("CANOPY_WHISPER_MODEL", str(managed)))
+        if (not binary.is_absolute() or binary.parts[-3:] != ("Contents", "MacOS", "whisper-cli")
+                or not os.access(binary, os.X_OK) or model not in (managed, resources / "ggml-base.bin")):
+            raise ValueError
+        super().__init__(binary, model)
+        self.identity = self._files()
+        if model == managed:
+            for parent in (model.parent, *model.parent.parents):
+                if parent == Path.home():
+                    break
+                info = parent.lstat()
+                if info.st_uid != os.getuid() or info.st_mode & 0o022:
+                    raise ValueError
+            if model.parent.stat().st_mode & 0o077 or model.stat().st_mode & 0o177 or model.stat().st_uid != os.getuid():
+                raise ValueError
+        with whisper_model._regular(model) as source:
+            whisper_model._verify(source)
+            info = os.fstat(source.fileno())
+            if self.identity[1] != (info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns):
+                raise ValueError
+
+    def _files(self):
+        return _identity(self.binary_path), _identity(self.model_path)
+
+    async def transcribe(self, pcm16: bytes, *, sample_rate: int, language_hint: str) -> STTResult:
+        if self.identity != self._files():
+            raise ValueError
+        result = await super().transcribe(pcm16, sample_rate=sample_rate, language_hint=language_hint)
+        if self.identity != self._files() or result.backend != "whisper.cpp" or result.partial:
+            raise ValueError
+        return result
+
+
+async def prepare() -> VerifiedWhisper:
+    recognizer = await asyncio.to_thread(VerifiedWhisper)
+    # Force the same CLI and JSON parser used for live audio to load the weights.
+    # This silent probe is independent of the store's speech accuracy fixture.
+    await recognizer.transcribe(bytes(32000), sample_rate=16000, language_hint="en")
+    return recognizer

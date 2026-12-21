@@ -136,6 +136,8 @@ def _local_transcription(segments: object) -> tuple[str, float | None]:
 class LocalWhisperSTT:
     """Offline whisper.cpp subprocess STT with automatic temp-file deletion."""
 
+    require_base = False
+
     def __init__(self, binary_path: Path, model_path: Path, grammar_path: Path | None = None) -> None:
         self.binary_path = binary_path
         self.model_path = model_path
@@ -186,13 +188,20 @@ class LocalWhisperSTT:
                 raise RuntimeError(f"whisper-cli failed ({proc.returncode})")
             try:
                 body = json.loads(output.with_suffix(".json").read_text(encoding="utf-8", errors="replace"))
+                if self.require_base:
+                    model = body.get("model", {})
+                    if (model.get("type") != "base" or model.get("multilingual") is not True
+                            or not isinstance(body.get("transcription"), list)):
+                        raise RuntimeError("Unexpected Whisper model")
                 text, confidence = _local_transcription(body.get("transcription") if isinstance(body, dict) else None)
                 if "\ufffd" in text:
                     text, confidence = "", None
             except (OSError, ValueError):
+                if self.require_base:
+                    raise
                 text, confidence = "", None
             return STTResult(
-                text=text or stdout.decode("utf-8", errors="replace").strip(),
+                text=text if self.require_base else text or stdout.decode("utf-8", errors="replace").strip(),
                 language=language_hint,
                 latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 backend="whisper.cpp",
