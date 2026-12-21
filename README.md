@@ -188,7 +188,7 @@ Ask Pip to **“Add the rain plan below the meeting point.”** When a supported
 To cancel pending work, choose **Stop** or press **Esc twice** with the input monitor enabled. Stopping cannot undo an action that already took effect.
 
 <p align="center">
-  <img src="website/assets/tour/panel-approval-dark.png" width="640" alt="Pip above the command panel, which is waiting for approval to add a rain plan to a document. Review and Stop are available.">
+  <img src="website/assets/tour/panel-review-waiting-dark.png" width="640" alt="Pip above the command panel, which is waiting for approval to add a rain plan to a document. Review and Stop are available.">
 </p>
 <p align="center"><em>The live command panel pauses a proposed edit so you can review it or stop.</em></p>
 
