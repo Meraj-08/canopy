@@ -6,6 +6,8 @@ from collections.abc import Awaitable, Callable
 from enum import StrEnum
 from typing import Any
 
+from websockets.exceptions import ConnectionClosed
+
 from .commands import REVIEWED_GESTURES
 from .protocol import Envelope
 
@@ -64,6 +66,9 @@ class DesktopDispatch:
         except TimeoutError:
             # Ambiguous delivery is never retried. The desktop may already have mutated.
             return {"ok": False, "status": "timeout", "reason": "No action result. Check the desktop.",
+                    "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT}
+        except (OSError, ConnectionClosed):
+            return {"ok": False, "status": "unverified", "reason": "Action delivery is uncertain. Check the desktop.",
                     "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT}
         finally:
             self.pending = None

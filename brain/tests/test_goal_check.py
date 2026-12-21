@@ -88,6 +88,40 @@ class GoalCheckTests(unittest.IsolatedAsyncioTestCase):
 class CompoundEvidenceTests(unittest.IsolatedAsyncioTestCase):
     """Model agreement cannot replace missing effects or change their order."""
 
+    async def test_textedit_draft_requires_ordered_bound_native_receipts(self):
+        from canopy_brain.commands import parse_command
+        from canopy_brain.goal_check import receipt, verify_goal
+
+        goal = 'Open TextEdit, create a new blank document, and type "A  café and tea"'
+        app = "com.apple.TextEdit"
+        finder = "com.apple.finder"
+        session = BrainSession(mode=ExecutionMode.DRIVE, drive_consent=True)
+        session.active_app = app
+        session.router.stream_plan = AsyncMock(return_value=("test:review", ["complete"], 2))
+        proof = dict(document_id="draft-7", evidence_source="ax_readback", readback_matched=True)
+        opened = receipt(parse_command("open TextEdit"), finder, app,
+                         "Frontmost application verified: com.apple.TextEdit", goal)
+        created = receipt(parse_command("new_document"), app, app,
+                          "AX verified a new focused blank unsaved TextEdit document", goal, **proof)
+        inserted = receipt(parse_command('type "A  café and tea"'), app, app,
+                           "AX selection replacement matched", goal, **proof)
+        for rows in (
+            [opened],
+            [opened, created],
+            [opened, inserted, created],
+            [opened, dict(created, evidence="AX readback matched"), inserted],
+            [opened, created, dict(inserted, document_id="draft-8")],
+            [opened, created, dict(inserted, document_id=None)],
+            [opened, created, dict(inserted, evidence_source="model_claim")],
+            [opened, created, dict(inserted, exact_document_literal=False)],
+            [opened, created, inserted, inserted],
+        ):
+            with self.subTest(rows=rows):
+                self.assertEqual(await verify_goal(session, goal, rows, {}), (False, 0))
+        session.router.stream_plan.assert_not_called()
+        self.assertEqual(await verify_goal(session, goal, [opened, created, inserted], {}), (True, 2))
+        session.router.stream_plan.assert_awaited_once()
+
     async def check(self, goal, commands, expected, *, final=None):
         from canopy_brain.commands import parse_command
         from canopy_brain.goal_check import normalize_app, receipt, verify_goal

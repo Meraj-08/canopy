@@ -223,6 +223,9 @@ def receipt(
                 i for i, part in enumerate(_clauses(goal))
                 if (m := _DICTATION.fullmatch(part)) and m[1] == literal
             ]
+        if document_id is not None:
+            insertion = document_insertion(goal)
+            row["exact_document_literal"] = insertion is not None and insertion[1] == literal
     elif cmd.kind == K.MOVE_WINDOW:
         pos = cmd.args["position"][:80]
         row["position"] = pos
@@ -380,6 +383,11 @@ _NAMED = re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, sorted(_APPS, key=le
 _POSITION = re.compile(r"\b((?:(?:top|bottom)[ -])?(?:left|right)|center)(?: half| side| corner)?"
                        r"(?: on (?:display|monitor) ([1-9]\d?))?\b")
 _WRITES = {"type", "ax_set"}
+_DOCUMENT_EVIDENCE = {
+    "new_document": "AX verified a new focused blank unsaved TextEdit document",
+    "type": "AX selection replacement matched",
+    "ax_set": "AX field value matched",
+}
 _NEW_DOCUMENT = re.compile(
     r"(?:(?:create|make|start|open)(?: me)? (?:a |an )?(?:(?:new|blank|empty|untitled|fresh) )+"
     r"(?:(?:textedit|text) )?(?:document|doc|file|draft)\b|"
@@ -389,6 +397,7 @@ _NEW_DOCUMENT = re.compile(
 _DICTATION = re.compile(r"(?:type|लिखो|likho) ([\w\-]+(?: [\w\-]+){0,12})", re.I)
 _PREFIX = re.compile(r"^(?:(?:please|first|next|then|finally|and|फिर|और|phir|aur) )+", re.I)
 _WRITE_TARGET = re.compile(r"(?:^| )(?:in|into|to) (?:the )?(" + _NAMED.pattern + ")")
+_DOCUMENT_INSERT = re.compile(r"(?:type|insert|enter|write|append|लिखो|likho) (.+)", re.I)
 _LAYOUT = {"move_window", "maximize"}
 _QUANTITIES = {"both": 2, "two": 2, "three": 3, "four": 4, "2": 2, "3": 3, "4": 4}
 
@@ -424,6 +433,46 @@ def allows_textedit_creation(goal: str) -> bool:
         if named and re.match(r"^(?:bring|open|activate|launch|switch (?:back )?to|focus) ", part):
             scope = _APPS[named[0]]
     return False
+
+
+def document_readback_matches(action: str, evidence: str | None) -> bool:
+    """Use the operation-specific readback emitted by the native v2 executor."""
+    expected = _DOCUMENT_EVIDENCE.get(action)
+    return expected is not None and evidence == expected
+
+
+def document_insertion(goal: str) -> tuple[int, str] | None:
+    """Resolve a single literal write after creation for the native one-use draft binding."""
+    if "\ufffc" in goal:
+        return None
+    clauses = _clauses(goal)
+    create = next((i for i, clause in enumerate(clauses) if _NEW_DOCUMENT.match(clause)), -1)
+    if create < 0:
+        return None
+    writes = [(i, match[1]) for i, clause in enumerate(clauses)
+              if (match := _DOCUMENT_INSERT.fullmatch(clause))]
+    if len(writes) != 1 or writes[0][0] <= create:
+        return None
+    index, value = writes[0]
+    if target := _WRITE_TARGET.search(value.lower()):
+        if _APPS[target[1]] != "com.apple.TextEdit" or target.end() != len(value):
+            return None
+        value = value[:target.start()]
+    if literal := re.fullmatch(r"\ufffc(\d+)", value):
+        return index, list(_QUOTED.finditer(goal))[int(literal[1])][0][1:-1]
+    # An unquoted conjunction may be part of the literal. Require quotes
+    # whenever a following clause could hide part of the requested text.
+    if (index == len(clauses) - 1 and _DICTATION.fullmatch("type " + value)
+            and not re.search(r"[^\S ]| {2,}", goal)):
+        return index, value
+    return None
+
+
+def _verified_document_receipt(row: dict, document_id: str | None) -> bool:
+    return bool(document_id and row.get("document_id") == document_id
+                and row.get("evidence_source") == "ax_readback"
+                and row.get("readback_matched") is True
+                and document_readback_matches(row["action"], row.get("evidence")))
 
 
 def _matches_parameters(index: int, part: str, row: dict) -> bool:
@@ -512,6 +561,8 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
 
     remaining = iter(receipts)
     scope = None
+    document_id = None
+    insertion = document_insertion(goal)
     placements = {}
     calculator_display = None
     for index, clause in enumerate(clauses):
@@ -527,10 +578,12 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
         target = _APPS[named[0]] if named else None
         if _NEW_DOCUMENT.match(part):
             scope = target or scope or "com.apple.TextEdit"
-            if scope != "com.apple.TextEdit" or not any(
-                r["action"] == "new_document" and r["after"] == scope for r in remaining
-            ):
+            created = next((r for r in remaining if r["action"] == "new_document"), None)
+            if (not allows_textedit_creation(goal) or scope != "com.apple.TextEdit"
+                    or created is None or created["after"] != scope
+                    or not _verified_document_receipt(created, created.get("document_id"))):
                 return False
+            document_id = created["document_id"]
             continue
         if (re.match(r"^(?:bring|open|activate|launch|switch (?:back )?to|focus) ", part)
                 or part.endswith((" खोलो", " kholo"))):
@@ -593,7 +646,14 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
         row = next((r for r in remaining if r["action"] in actions and
                     not (r["action"] == "reviewed_drag" and r.get("selection")) and
                     (scope is None or r["after"] == scope)), None)
-        if row is None or not _matches_parameters(index, part, row):
+        if row is None:
+            return False
+        if document_id and row["action"] in _WRITES:
+            if (insertion is None or index != insertion[0] or row["after"] != "com.apple.TextEdit"
+                    or not _verified_document_receipt(row, document_id)
+                    or row.get("exact_document_literal") is not True):
+                return False
+        elif not _matches_parameters(index, part, row):
             return False
         if row["action"] in _LAYOUT:
             placements[row["after"]] = (row["action"], row.get("position"))
@@ -606,6 +666,10 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
     for app, expected in placements.items():
         last = next(r for r in reversed(receipts) if r["after"] == app and r["action"] in _LAYOUT)
         if (last["action"], last.get("position")) != expected:
+            return False
+    if document_id:
+        document_actions = [r["action"] for r in receipts if r["action"] in {"new_document", *_WRITES}]
+        if document_actions[:1] != ["new_document"] or len(document_actions) != (2 if insertion else 1):
             return False
     return True
 

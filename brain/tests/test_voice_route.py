@@ -108,8 +108,10 @@ class TestRoute(VoiceSessionFixture):
                     scope_id=self.scope, window_id=9, scan_status="complete",
                     elements=[dict(self.editor, value=value), recipient or self.recipient])
 
-    async def review(self):
-        await self.activate()
+    async def review(self, *, replacement=None):
+        stt = await self.activate()
+        if replacement is not None:
+            stt.transcribe.side_effect = [stt.transcribe.return_value, replacement]
         await self.observe(1)
         await self.read("task.started")
         return (await self.read("confirm.request")).data["review_id"]
@@ -159,8 +161,8 @@ class TestRoute(VoiceSessionFixture):
         self.approve(await self.review(), window_id=10)
         self.assertEqual((await self.read("task.updated")).data["task"]["status"], "stale")
 
-    async def interrupted_edit(self):
-        self.approve(await self.review())
+    async def interrupted_edit(self, *, replacement=None):
+        self.approve(await self.review(replacement=replacement))
         action = await self.read("action.execute")
         self.feed(2)
         await self.read("task.updated")
@@ -176,7 +178,19 @@ class TestRoute(VoiceSessionFixture):
                     dispatch_certainty="observed_effect", evidence="AX selection replacement matched")
 
     async def test_delayed_write_reobserved_without_replay(self):
-        cmd, query = await self.interrupted_edit()
+        replacement = STTResult("Canopy, dictate Updated notes", "en", 0, "whisper.cpp", confidence=0.99)
+        cmd, query = await self.interrupted_edit(replacement=replacement)
+        controls = [self.editor, self.recipient]
+        self.native_snapshot("ax.elements", cmd_id=cmd, elements=controls)
+        self.native_receipt(cmd)
+        self.native_snapshot("ax.result", request_id=query, elements=controls)
+        self.assertIn("confirmed", (await self.read("error")).data["message"])
+        self.assertIsNone(self.session.pending_effect)
+        self.assertTrue(self.socket.sent.empty())
+
+    async def test_hindi_replacement_cannot_dispatch_after_late_original_receipt(self):
+        replacement = STTResult("Canopy, लिखो संशोधित नोट", "hi", 0, "whisper.cpp", confidence=0.99)
+        cmd, query = await self.interrupted_edit(replacement=replacement)
         controls = [self.editor, self.recipient]
         self.native_snapshot("ax.elements", cmd_id=cmd, elements=controls)
         self.native_receipt(cmd)
