@@ -127,4 +127,41 @@ struct PipPortraitTests {
             #expect(bubblePixels(image) == 0)
         }
     }
+
+    @Test(arguments: [1, 2])
+    func staticFallbacksMatchApprovedStillPosesWithoutCheekHourglass(scale: Int) throws {
+        for activity in [HUDActivity.working, .waiting, .stopped, .blocked, .unverified, .finished] {
+            let motion = try #require(PipMotion(activity))
+            let expected = try render(
+                PipMotionPortrait(motion: motion, pose: motion.pose(at: 0, reduceMotion: true)).scaleEffect(1.2),
+                scale: CGFloat(scale)
+            )
+            let actual = try render(CanopyHUDCloud(activity: activity), scale: CGFloat(scale))
+            #expect(actual.tiffRepresentation == expected.tiffRepresentation,
+                    "Static CanopyHUDCloud(\(activity)) drifted from #24 still pose at \(scale)×")
+            let portrait = try render(PipPortrait(activity: activity, thought: 0, sound: 0).scaleEffect(1.2),
+                                      scale: CGFloat(scale))
+            #expect(portrait.tiffRepresentation == expected.tiffRepresentation,
+                    "Static PipPortrait(\(activity)) drifted from #24 still pose at \(scale)×")
+        }
+
+        // The obsolete .waiting cheek badge sat around (15.5, 7) from center.
+        let waiting = try render(CanopyHUDCloud(activity: .waiting), scale: 2)
+        let cheekBadgeInk = (102...114).contains { x in
+            (72...90).contains { y in
+                guard let c = waiting.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return false }
+                return c.alphaComponent > 0.9 && c.redComponent < 0.45 && c.greenComponent < 0.25
+            }
+        }
+        #expect(!cheekBadgeInk, "Obsolete hourglass cheek badge still rendered for static .waiting")
+
+        // Brand idle remains the static two-eye cloud mark, distinct from PipMotion(.idle).
+        let idleMotion = try #require(PipMotion(.idle))
+        let idleAnimated = try render(
+            PipMotionPortrait(motion: idleMotion, pose: idleMotion.pose(at: 0, reduceMotion: true)).scaleEffect(1.2),
+            scale: CGFloat(scale)
+        )
+        let idleStatic = try render(CanopyHUDCloud(activity: .idle), scale: CGFloat(scale))
+        #expect(idleStatic.tiffRepresentation != idleAnimated.tiffRepresentation)
+    }
 }

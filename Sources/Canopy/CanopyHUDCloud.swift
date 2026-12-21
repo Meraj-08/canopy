@@ -43,6 +43,8 @@ struct PipPortrait: View, Animatable {
         ZStack {
             if let motion {
                 MovingPip(motion: motion).id(activity)
+            } else if activity != .idle, let still = PipMotion(activity) {
+                PipMotionPortrait(motion: still, pose: still.pose(at: 0, reduceMotion: true))
             } else {
                 if listening { headband.frame(width: 56, height: 42) }
                 CloudBody()
