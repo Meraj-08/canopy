@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import CryptoKit
 
 /// The executor never needs to retain the window JPEG.
@@ -24,6 +25,15 @@ struct VisualFrameBinding: Sendable {
 enum VerifiedTarget {
     static let photoshop = "com.adobe.Photoshop"
     private static let salt = SymmetricKey(size: .bits256)
+
+    static func previousReference(for element: AXUIElement, role: String, label: String,
+                                  sameContext: Bool, handles: [Int: AXUIElement],
+                                  snapshots: [Int: AXElementSnapshot]) -> Int? {
+        guard sameContext else { return nil }
+        return handles.first { id, old in
+            old == element && snapshots[id]?.role == role && snapshots[id]?.label == label
+        }?.key
+    }
 
     static func documentID(_ document: String, scope: WindowCaptureScope) -> String? {
         guard scope.bundle == photoshop, scope.windowID > 0, !document.isEmpty else { return nil }
