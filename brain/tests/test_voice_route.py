@@ -97,6 +97,33 @@ class TestRoute(VoiceSessionFixture):
                     elements=[self.editor, self.recipient], window_id=9)
         self.submit("confirm.reply", **{**data, **changes})
 
+    async def duplicate_controls(self):
+        await self.activate()
+        self.feed(1)
+        query = await self.read("ax.query")
+        controls = [self.editor, *(dict(self.recipient, ref=ref, role="AXButton",
+                                       label="Remove", ambiguous=True) for ref in (4, 5))]
+        self.native_snapshot("ax.result", request_id=query.data["request_id"], elements=controls)
+        await self.read("task.started")
+        return (await self.read("confirm.request")).data["review_id"], controls
+
+    async def test_stable_unrelated_duplicate_labels_allow_approval(self):
+        key, controls = await self.duplicate_controls()
+        self.approve(key, elements=controls)
+        self.assertEqual((await self.read("action.execute")).data["kind"], "type")
+
+    async def test_changed_unrelated_ambiguity_blocks_approval(self):
+        key, controls = await self.duplicate_controls()
+        controls[1]["ambiguous"] = False
+        self.approve(key, elements=controls)
+        self.assertEqual((await self.read("task.updated")).data["task"]["status"], "stale")
+
+    async def test_newly_ambiguous_editor_blocks_approval(self):
+        key, controls = await self.duplicate_controls()
+        controls[0] = dict(self.editor, ambiguous=True)
+        self.approve(key, elements=controls)
+        self.assertEqual((await self.read("task.updated")).data["task"]["status"], "stale")
+
     async def test_outbox_changed_recipient(self):
         key = await self.review()
         self.approve(key, elements=[self.editor, dict(self.recipient, label="To Bob")])
@@ -174,6 +201,45 @@ class TestRoute(VoiceSessionFixture):
                              elements=[dict(self.editor, ref=42), self.recipient])
         self.assertIn("uncertain", (await self.read("error")).data["message"])
         self.assertEqual(self.session.pending_effect.command_id, cmd)
+
+    def readback(self, cmd):
+        return dict(cmd_id=cmd, target_app=self.options["target_app"], window_id=9,
+                    scope_id=self.scope, editor_ref=self.editor["ref"], verified=True)
+
+    async def test_read_only_receipt_after_stop_never_renews_authority(self):
+        self.approve(await self.review())
+        cmd = (await self.read("action.execute")).data["cmd_id"]
+        data = self.readback(cmd)
+        self.submit("action.readback", **data)
+        self.assertEqual((await self.read("error")).data["code"], "unexpected_readback")
+        self.submit("task.dismiss")
+        self.assertEqual((await self.read("task.updated")).data["task"]["status"], "stopped")
+        self.session.run_task = AsyncMock()
+        with patch.object(self.session.permits, "issue") as issue:
+            for change in (dict(cmd_id="old"), dict(editor_ref=4), dict(window_id=10),
+                           dict(scope_id=str(uuid.uuid4())), dict(target_app="com.apple.Notes"),
+                           dict(value="private"), dict(verified=1)):
+                self.submit("action.readback", **{**data, **change})
+                self.assertEqual((await self.read("error")).data["code"], "unexpected_readback")
+                self.assertFalse(self.session.pending_effect.confirmed)
+            self.submit("action.readback", **data)
+            self.submit("action.readback", **data)
+            self.assertEqual((await self.read("error")).data["code"], "unexpected_readback")
+            self.assertTrue(self.session.pending_effect.confirmed)
+            self.assertTrue(self.session.stopped)
+            self.assertFalse(self.session.mic_authorized)
+            self.assertIsNone(self.session.desktop.pending)
+            self.session.run_task.assert_not_called()
+            issue.assert_not_called()
+            self.assertTrue(self.socket.sent.empty())
+
+    async def test_interrupted_edit_receipt_requires_fresh_observation(self):
+        cmd, query = await self.interrupted_edit()
+        self.submit("action.readback", **self.readback(cmd))
+        self.native_snapshot("ax.result", request_id=query, elements=[self.editor, self.recipient])
+        self.assertIn("confirmed", (await self.read("error")).data["message"])
+        self.assertIsNone(self.session.pending_effect)
+        self.assertTrue(self.socket.sent.empty())
 
     async def test_stop_after_dispatch_blocks_late_reply(self):
         self.approve(await self.review())
@@ -272,7 +338,12 @@ class TestVerification(unittest.IsolatedAsyncioTestCase):
                                                  "CANOPY_WHISPER_MODEL": str(model)}, clear=True))
         for backend in ("openai", "unknown", "whisper-server"):
             os.environ["CANOPY_STT"] = backend
-            self.assertIsNone(configured_stt(local_only=True))
+            legacy = configured_stt(local_only=True)
+            if backend == "whisper-server":
+                self.assertIsNone(legacy)
+            else:
+                self.assertIsInstance(legacy, route.LocalWhisperSTT)
+                self.assertEqual(legacy.model_path, model)
             with self.assertRaises(ValueError):
                 await route.prepare()
         os.environ["CANOPY_STT"] = "local"

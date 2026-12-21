@@ -99,8 +99,23 @@ class PendingEffect:
     scope: str | None
     editor: AXElement | None
     kind: CommandKind
+    interrupted: bool = False
     snapshot_matched: bool = False
     confirmed: bool = False
+
+    def matches_readback(self, data: dict) -> bool:
+        """One native read-only check after revocation, independent of action.result."""
+        if (not self.interrupted or self.confirmed or not self.editor or self.editor.ambiguous
+                or not self.scope or self.kind not in (CommandKind.TYPE, CommandKind.AX_SET)
+                or type(data.get("editor_ref")) is not int or data.get("verified") is not True):
+            return False
+        expected = dict(cmd_id=self.command_id, editor_ref=self.editor.ref, target_app=self.app,
+                        scope_id=self.scope, verified=True)
+        if self.window is not None:
+            if type(data.get("window_id")) is not int:
+                return False
+            expected["window_id"] = self.window
+        return data == expected
 
     def matches_snapshot(self, data: dict) -> bool:
         # Late AX snapshots may corroborate this edit, never retarget a new task.
@@ -1475,6 +1490,8 @@ class CanopyBrainServer:
         def cancel_worker() -> asyncio.Task | None:
             if not worker or worker.done():
                 return None
+            if session.pending_effect:
+                session.pending_effect = replace(session.pending_effect, interrupted=True)
             worker.cancel()
             if session.review:
                 session.review.invalidate()
@@ -1671,6 +1688,14 @@ class CanopyBrainServer:
                     if voice_ready is not None and not voice_ready.done():
                         voice_ready.set_result(False)
                     await interrupt()
+                elif env.type == "action.readback":
+                    effect = session.pending_effect
+                    if (session.voice_v1 and env.session == session.session_id
+                            and effect and effect.matches_readback(env.data)):
+                        # Do not restart a turn, grant authority or complete the cancelled task.
+                        session.pending_effect = replace(effect, confirmed=True)
+                    else:
+                        await emit("error", {"code": "unexpected_readback", "message": "No matching interrupted edit"})
                 elif env.type == "action.result":
                     if env.data.get("partial_change") is True and (
                         not task_events or env.data.get("cmd_id") != last_observed_command

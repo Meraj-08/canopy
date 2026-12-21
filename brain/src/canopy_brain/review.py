@@ -5,7 +5,7 @@ import asyncio
 import secrets
 import time
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from .commands import Command, CommandKind
@@ -62,28 +62,26 @@ def matches_snapshot(reply: dict, editor: AXElement, controls: dict[int, AXEleme
         ref = raw.get("ref")
         if (type(ref) is not int or ref in refreshed or not isinstance(raw.get("label"), str)
                 or not isinstance(raw.get("role"), str) or not isinstance(raw.get("frame"), list)
+                or type(raw.get("ambiguous", False)) is not bool
                 or any(type(raw.get(k)) is not bool for k in ("secure", "focused", "enabled"))):
             return False
         refreshed[ref] = AXElement(ref, raw["role"], raw["label"], tuple(raw["frame"]),
-                                   raw["enabled"], raw["focused"], raw["secure"])
+                                   raw["enabled"], raw["focused"], raw["secure"],
+                                   ambiguous=raw.get("ambiguous", False))
     if challenge_visible(refreshed) or sum(el.focused for el in refreshed.values()) > 1:
         return False
-    if controls is not None and (refreshed.keys() != controls.keys() or any(
-        element.ambiguous or refreshed[ref] != AXElement(
-            ref, element.role, element.label, element.frame, element.enabled, element.focused, element.secure
-        ) for ref, element in controls.items()
-    )):
+    if controls is not None and refreshed != {
+        ref: replace(element, value_preview=None) for ref, element in controls.items()
+    }:
         return False
-    snapshot = refreshed.get(editor.ref)
-    return snapshot == AXElement(editor.ref, editor.role, editor.label, editor.frame,
-                                 editor.enabled, editor.focused, editor.secure)
+    return not editor.ambiguous and refreshed.get(editor.ref) == replace(editor, value_preview=None)
 
 
 def reviewable_editor(session: BrainSession, cmd: Command, target: str) -> AXElement | None:
     """Check the exact edit before requesting a decision and again before prompting."""
     editor = editor_for(session, cmd)
     value = cmd.args.get("value") if cmd.kind == CommandKind.AX_SET else cmd.args.get("text")
-    if (not editor or not isinstance(value, str) or not value or len(value) > 2048
+    if (not editor or editor.ambiguous or not isinstance(value, str) or not value or len(value) > 2048
             or session.active_app != target or session.review is not None
             or session.privacy.scrub_text(value)[1] or "[REDACTED" in value
             or any(unicodedata.category(ch) in ("Cc", "Cf") for ch in value + editor.label)):
