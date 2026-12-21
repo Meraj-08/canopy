@@ -11,8 +11,12 @@ enum AXEditorEvidence {
         if selectedTextWritable { return kAXSelectedTextAttribute }
         // Only the zero-length edit can use AXValue without replacing existing content.
         guard allowBlankValue, bundle == "com.apple.TextEdit", role == kAXTextAreaRole,
-              text.isEmpty, selection == NSRange(location: 0, length: 0), valueWritable else { return nil }
+              valueWritable, isEmptyInsertion(selection: selection, text: text) else { return nil }
         return kAXValueAttribute
+    }
+
+    static func isEmptyInsertion(selection: NSRange?, text: String?) -> Bool {
+        selection == NSRange(location: 0, length: 0) && text?.isEmpty == true
     }
 
     static func matchesDocument(_ attribute: Any?, required: URL) -> Bool {

@@ -1,6 +1,7 @@
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import ImageIO
 import ScreenCaptureKit
 import Testing
 @testable import CanopyBrainClient
@@ -95,16 +96,14 @@ struct FreshObservationTests {
             scope: photoshopScope,
             generation: 4,
             layoutRevision: 1,
-            minIntervalSeconds: 0.15,
             dedupThreshold: 0.008
         )
         let baseSample = Array(repeating: UInt8(40), count: 256)
         #expect(cache.admit(timestamp: 10.0, sample: baseSample, now: 10.0))
 
-        // Rate-limited and low-noise duplicate frames are rejected before JPEG encoding
+        // Low-noise duplicates are rejected before JPEG encoding.
         var changedSample = baseSample
         for i in 0..<6 { changedSample[i] = 190 }
-        #expect(!cache.admit(timestamp: 10.05, sample: changedSample, now: 10.05))
         #expect(!cache.admit(timestamp: 10.2, sample: baseSample.map { $0 &+ 1 }, now: 10.2))
 
         // Stale generation frame cannot be published or wake waiter
@@ -151,6 +150,76 @@ struct FreshObservationTests {
         try await Task.sleep(for: .milliseconds(15))
         cache.stop()
         #expect(await stoppedWaiter.value == nil)
+    }
+
+    @Test func equivalentFramesKeepTheirJPEGWhileChangedBurstsRetireIt() {
+        let cache = WindowFrameCache(scope: photoshopScope, generation: 4, dedupThreshold: 0.008)
+        func frame(_ timestamp: Double, _ luma: UInt8, seq: UInt32) -> CapturedObservationFrame {
+            .init(seq: seq, jpeg: Data([1]), captureGeneration: 4, scope: photoshopScope,
+                  sample: Array(repeating: luma, count: 256), timestamp: timestamp)
+        }
+        let initial = frame(10, 40, seq: 1)
+        let equivalent = frame(10.02, 41, seq: 2)
+        #expect(cache.admit(timestamp: initial.timestamp, sample: initial.sample, now: 10))
+        #expect(!cache.admit(timestamp: equivalent.timestamp, sample: equivalent.sample, now: 10.02))
+        #expect(cache.publish(initial))
+        #expect(cache.latest(now: 10.02) == initial)
+        #expect(!cache.supersedes(initial))
+        let changed = frame(10.04, 190, seq: 3)
+        #expect(cache.admit(timestamp: changed.timestamp, sample: changed.sample, now: 10.04))
+        #expect(cache.supersedes(initial))
+        #expect(cache.latest(now: 10.04) == nil)
+        #expect(!cache.publishStill(equivalent))
+        #expect(!cache.publish(initial))
+        #expect(cache.publish(changed))
+        #expect(cache.latest(now: 10.04) == changed)
+    }
+
+    @Test func staticWindowWaiterReturnsForZeroAndShortTimeouts() async {
+        let cache = WindowFrameCache(scope: photoshopScope, generation: 4)
+        #expect(await cache.awaitFreshFrame(since: 10, now: 10, timeout: .zero) == nil)
+        #expect(await cache.awaitFreshFrame(since: 10, now: 10, timeout: .nanoseconds(1)) == nil)
+    }
+
+    @Test func aDroppedFrameStillReportsCumulativeChangeAgainstThePlan() {
+        let cache = WindowFrameCache(scope: photoshopScope, generation: 4, dedupThreshold: 0.008)
+        let sample = Array(repeating: UInt8(40), count: 256)
+        let frame = CapturedObservationFrame(seq: 1, jpeg: Data([1]), captureGeneration: 4,
+                                             scope: photoshopScope, sample: sample, timestamp: 10)
+        #expect(cache.admit(timestamp: 10, sample: sample, now: 10))
+        #expect(cache.publish(frame))
+        let probe = WindowPlanProbe(frame)
+        var changed = sample
+        for i in 0..<7 { changed[i] = 140 }
+        #expect(cache.admit(timestamp: 10.1, sample: changed, now: 10.1))
+        #expect(!cache.conflicts(with: probe))
+        changed[7] = 140
+        #expect(!cache.admit(timestamp: 10.2, sample: changed, now: 10.2))
+        #expect(cache.conflicts(with: probe))
+    }
+
+    @MainActor @Test func restartRequiresUnchangedConsentGenerationAndNoReplacementSource() {
+        func eligible(generation: UInt64 = 4, consent: UInt64 = 2, hasSource: Bool = false) -> Bool {
+            WindowFrameStream.restartIsCurrent(expectedGeneration: 4, expectedConsent: 2,
+                                               generation: generation, consent: consent, hasSource: hasSource)
+        }
+        #expect(eligible())
+        #expect(!eligible(consent: 3))
+        #expect(!eligible(generation: 5))
+        #expect(!eligible(hasSource: true))
+    }
+
+    @MainActor @Test func sourceInterruptionAllowsOnlyOneSameScopeReacquisition() {
+        func retry(allowed: Bool = true, generation: UInt64 = 5, consent: UInt64 = 2,
+                   sameScope: Bool = true) -> Bool {
+            WindowFrameStream.canReacquireAfterRestart(allowed: allowed, previousGeneration: 4,
+                generation: generation, previousConsent: 2, consent: consent, sameScope: sameScope)
+        }
+        #expect(retry())
+        #expect(!retry(allowed: false))
+        #expect(!retry(generation: 4))
+        #expect(!retry(consent: 3))
+        #expect(!retry(sameScope: false))
     }
 
     @Test func visualClickMapsScaledWindowImagePixelsToGlobalAXPoints() throws {
@@ -217,6 +286,10 @@ struct FreshObservationTests {
         #expect(stream.currentScope == relocated)
         #expect(stream.currentLayoutRevision == 2)
         #expect(stream.metrics.layoutRecoveryCount == 2)
+        let recoveredFrame = CapturedObservationFrame(seq: 2, jpeg: Data([2]),
+            captureGeneration: stream.currentGeneration, scope: relocated)
+        #expect(stream.owns(WindowPlanProbe(recoveredFrame, layoutRevision: stream.currentLayoutRevision)))
+        #expect(!stream.owns(WindowPlanProbe(recoveredFrame)))
 
         // 4. Reject broadening to a different windowID, zero windowID, or different app
         let otherWindow = WindowCaptureScope(
@@ -298,7 +371,10 @@ struct FreshObservationTests {
         #expect(frame.scope == relocated)
         #expect(frame.scope.windowID == 8801)
         #expect(frame.scope.display == externalDisplay)
-        #expect(frame.imageSizePx.width > 0 && frame.imageSizePx.height > 0)
+        let jpegSource = try #require(CGImageSourceCreateWithData(frame.jpeg as CFData, nil))
+        let decoded = try #require(CGImageSourceCreateImageAtIndex(jpegSource, 0, nil))
+        #expect(frame.imageSizePx == CGSize(width: decoded.width, height: decoded.height))
+        #expect(frame.imageSizePx == CGSize(width: 32, height: 32))
 
         // Attempting to recover onto a different windowID fails closed
         let wrongWindow = WindowCaptureScope(
@@ -315,5 +391,52 @@ struct FreshObservationTests {
             imageProvider: { img }
         )
         #expect(rejected == .blocked(.scopeRevoked))
+    }
+
+    @Test func recoveryCannotPublishThroughAConcurrentHoldOrStop() async throws {
+        let image = try makeImage(luma: 120)
+        let scope = photoshopScope
+        let candidate = WindowCaptureScope.Candidate(
+            pid: scope.pid, bundle: scope.bundle, bounds: scope.bounds, layer: 0,
+            windowID: scope.windowID, display: scope.display, title: "Poster"
+        )
+        for stop in [false, true] {
+            let capturer = LiveScreenCapturer()
+            await capturer.authorizeScope(scope)
+            let result = try await capturer.recoverLayoutIfSameWindow(
+                candidateScope: scope, candidates: [candidate], hasScreenAccess: true,
+                imageProvider: {
+                    if stop { await capturer.stop() }
+                    else { await capturer.beginHold() }
+                    return image
+                }
+            )
+            guard case .blocked = result else {
+                Issue.record("Recovery published after consent changed")
+                continue
+            }
+            #expect(await capturer.isRevoked == stop)
+            #expect(await capturer.isHeld == !stop)
+        }
+    }
+
+    @Test func layoutRecoveryCannotResumeARevokedEncodingPipeline() async throws {
+        let pipeline = ScreenFramePipeline()
+        let capturer = LiveScreenCapturer(pipeline: pipeline)
+        let scope = photoshopScope
+        let candidate = WindowCaptureScope.Candidate(
+            pid: scope.pid, bundle: scope.bundle, bounds: scope.bounds, layer: 0,
+            windowID: scope.windowID, display: scope.display, title: "Poster"
+        )
+        let image = try makeImage(luma: 140)
+        await capturer.authorizeScope(scope)
+        let revocation = await pipeline.revokeAndPurge()
+        let result = try await capturer.recoverLayoutIfSameWindow(
+            candidateScope: scope, candidates: [candidate], hasScreenAccess: true, imageProvider: { image }
+        )
+        #expect(result == .blocked(.scopeRevoked))
+        #expect(await pipeline.isRevoked)
+        #expect(await pipeline.generation == revocation.generation)
+        #expect(await pipeline.drainLatestFrame() == nil)
     }
 }
