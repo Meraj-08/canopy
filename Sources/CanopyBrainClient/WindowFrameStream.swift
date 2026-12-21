@@ -956,6 +956,16 @@ package final class WindowFrameStream {
         since: Double = 0,
         timeout: Duration = .milliseconds(450)
     ) async throws -> FreshObservationOutcome {
+        try await observeFreshFrame(since: since, timeout: timeout, canReacquire: true)
+    }
+
+    static func canReacquireAfterRestart(allowed: Bool, previousGeneration: UInt64, generation: UInt64,
+                                         previousConsent: UInt64, consent: UInt64, sameScope: Bool) -> Bool {
+        allowed && previousGeneration != generation && previousConsent == consent && sameScope
+    }
+
+    private func observeFreshFrame(since: Double, timeout: Duration, canReacquire: Bool) async throws
+        -> FreshObservationOutcome {
         let scope: WindowCaptureScope
         var recoveredDuringCheck = false
         switch evaluateScope() {
@@ -1075,7 +1085,14 @@ package final class WindowFrameStream {
             }
         }
 
-        guard consentRevision == consent, selectionGeneration == generation, reviewedScope() == resolved else {
+        let scopeStillMatches = reviewedScope() == resolved
+        if Self.canReacquireAfterRestart(allowed: canReacquire, previousGeneration: selectionGeneration,
+            generation: generation, previousConsent: consent, consent: consentRevision, sameScope: scopeStillMatches) {
+            // The retired source's waiter may resume after the replacement is
+            // scheduled. Reacquire once without waiting on a second stream.
+            return try await observeFreshFrame(since: since, timeout: .zero, canReacquire: false)
+        }
+        guard consentRevision == consent, selectionGeneration == generation, scopeStillMatches else {
             return FreshObservationOutcome(
                 status: .unavailable,
                 frame: nil,

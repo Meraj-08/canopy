@@ -209,6 +209,19 @@ struct FreshObservationTests {
         #expect(!eligible(hasSource: true))
     }
 
+    @MainActor @Test func sourceInterruptionAllowsOnlyOneSameScopeReacquisition() {
+        func retry(allowed: Bool = true, generation: UInt64 = 5, consent: UInt64 = 2,
+                   sameScope: Bool = true) -> Bool {
+            WindowFrameStream.canReacquireAfterRestart(allowed: allowed, previousGeneration: 4,
+                generation: generation, previousConsent: 2, consent: consent, sameScope: sameScope)
+        }
+        #expect(retry())
+        #expect(!retry(allowed: false))
+        #expect(!retry(generation: 4))
+        #expect(!retry(consent: 3))
+        #expect(!retry(sameScope: false))
+    }
+
     @Test func visualClickMapsScaledWindowImagePixelsToGlobalAXPoints() throws {
         // 1280x800 @ 2.0x Retina window at origin (40, 60) -> maxDimension 1440 encodes as 1440x900
         let imageSize = LiveScreenCapturer.pixelSize(for: photoshopScope, maxDimension: 1440)
