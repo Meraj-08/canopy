@@ -64,6 +64,10 @@ Keep the developer bundle under `dist/` in the checkout so Canopy can find its P
 
 In Setup, use **More practice tools and troubleshooting → Preview a request locally → Preview locally** for a simulation. For the regular assistant, click Pip, keep **Preview** selected, type `scroll down` and submit. Use the demo route with microphone and window sharing off for the offline path.
 
+## Pricing
+
+![Canopy costs $0 per month. No Canopy subscription. No mandatory cloud account. Bring your own subscription or model. Run a model locally, use a supported subscription, or connect your own API key. Provider limits and charges may apply.](docs/images/canopy-pricing.png)
+
 ## Use Canopy
 
 ### Choose how much it can do
@@ -108,27 +112,6 @@ Choose **New Chat** or **Search conversations** in the sidebar. Type into **Send
 ### Try a bounded browser lookup
 
 In the workspace, open **Add tools → Browser lookup…**. Enter search terms and the exact YouTube title. **Search YouTube** sends the terms to YouTube in an embedded, nonpersistent WebKit view. A single matching visible title yields a source and destination for review. Choose **Open reviewed result** to make a separate navigation and verify both the video ID and title. **Stop** or close the sheet to discard its state. Canopy refuses ambiguous or stale results and does not retry an uncertain open automatically. The exact-title and destination checks have offline fixture coverage. [Browser behavior and live qualification limits](docs/browser-qualification.md).
-
-## Example requests
-
-### Scrolling a document
-
-In **Background** mode, `scroll down` skips the planner. Canopy checks that the same scrollbar moved down before marking the step **Verified**. [Try this example](#follow-one-request-from-intent-to-result).
-
-![How Canopy works. Pip matches “scroll down” to a local shortcut. The Mac checks the mode, risk and target window before allowing one scroll.](docs/images/canopy-scroll.png)
-
-### Editing a note
-
-Ask Pip to **“Add the rain plan below the meeting point.”** When a supported edit needs approval, choose **Review** to inspect the change. Canopy rechecks the editor after approval. Switching windows while review is pending invalidates the request.
-
-![A planner proposes adding a rain plan to Weekend notes. Canopy pauses for review and leaves the note unchanged.](docs/images/canopy-edit.png)
-
-To cancel pending work, choose **Stop** or press **Esc twice** with the input monitor enabled. Stopping cannot undo an action that already took effect.
-
-<p align="center">
-  <img src="website/assets/tour/panel-approval-dark.png" width="640" alt="Pip above the command panel, which is waiting for approval to add a rain plan to a document. Review and Stop are available.">
-</p>
-<p align="center"><em>The live command panel pauses a proposed edit so you can review it or stop.</em></p>
 
 ## Privacy and storage
 
@@ -187,6 +170,27 @@ PYTHONPATH=brain/src python -m canopy_brain.cli mcp
 Unpaired requests simulate. A paired host supplies `text` and a stable `request_id` to `canopy_run_task`. Canopy asks for native approval in the selected mode. The originating host can query `canopy_task_status` or call `canopy_stop` using the returned ID. A retry with the same text and ID recovers the same task in the current session. After a restart, inspect unresolved effects before submitting again. [Pairing, revocation and standalone Claude Code setup](docs/setup.md#pair-an-agent-over-mcp).
 
 **Claude Code…** also opens an optional Agent Client Protocol (ACP) session from the workspace. Canopy launches your installed CLI and adapter after you opt in. Choose a trusted workspace and review the handoff before sharing a goal, target and action evidence. **Cancel Turn** stops a response. **Stop Session** ends the bridge and its scoped pairing. [External-agent setup and permissions](docs/setup.md#run-claude-code-as-an-external-agent).
+
+## Example requests
+
+### Scrolling a document
+
+In **Background** mode, `scroll down` skips the planner. Canopy checks that the same scrollbar moved down before marking the step **Verified**. [Try this example](#follow-one-request-from-intent-to-result).
+
+![How Canopy works. Pip matches “scroll down” to a local shortcut. The Mac checks the mode, risk and target window before allowing one scroll.](docs/images/canopy-scroll.png)
+
+### Editing a note
+
+Ask Pip to **“Add the rain plan below the meeting point.”** When a supported edit needs approval, choose **Review** to inspect the change. Canopy rechecks the editor after approval. Switching windows while review is pending invalidates the request.
+
+![A planner proposes adding a rain plan to Weekend notes. Canopy pauses for review and leaves the note unchanged.](docs/images/canopy-edit.png)
+
+To cancel pending work, choose **Stop** or press **Esc twice** with the input monitor enabled. Stopping cannot undo an action that already took effect.
+
+<p align="center">
+  <img src="website/assets/tour/panel-approval-dark.png" width="640" alt="Pip above the command panel, which is waiting for approval to add a rain plan to a document. Review and Stop are available.">
+</p>
+<p align="center"><em>The live command panel pauses a proposed edit so you can review it or stop.</em></p>
 
 ## Evidence and limits
 
