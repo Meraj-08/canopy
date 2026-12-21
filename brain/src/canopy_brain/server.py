@@ -1692,8 +1692,12 @@ class CanopyBrainServer:
                     effect = session.pending_effect
                     if (session.voice_v1 and env.session == session.session_id
                             and effect and effect.matches_readback(env.data)):
-                        # Do not restart a turn, grant authority or complete the cancelled task.
+                        # Speech onset can interrupt an edit before the replacement
+                        # utterance ends. Retire capture and any queued replacement
+                        # before echoing the strictly validated, value-free binding.
+                        await shutdown("readback")
                         session.pending_effect = replace(effect, confirmed=True)
+                        await emit("action.readback.ack", env.data)
                     else:
                         await emit("error", {"code": "unexpected_readback", "message": "No matching interrupted edit"})
                 elif env.type == "action.result":

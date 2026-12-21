@@ -118,7 +118,7 @@ struct OnboardingView: View {
         case .agent: SetupAgentPage(model: model)
         case .share: SetupSharingPage(model: model)
         case .permissions: SetupPermissionsPage(model: model)
-        case .voice: SetupVoicePage(model: model, supportedLocales: voiceLocales)
+        case .voice: SetupVoicePage(model: model, choice: session.voiceChoice, supportedLocales: voiceLocales)
         case .practice: SetupPracticePage(model: model)
         }
     }

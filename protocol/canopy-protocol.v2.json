@@ -124,6 +124,7 @@
         "action.execute",
         "action.result",
         "action.readback",
+        "action.readback.ack",
         "budget.update",
         "budget.report",
         "clock.report",

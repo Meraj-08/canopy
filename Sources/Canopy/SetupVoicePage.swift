@@ -3,12 +3,23 @@ import CanopyBrainClient
 import Speech
 import SwiftUI
 
-/// Voice preferences that already exist: typed input, an explicit microphone
-/// opt-in, and the transcription route. Replies stay written. Nothing records,
-/// speaks, downloads, or sends while this page is shown.
+/// Voice selection is shared with Settings. No microphone permission is requested here.
 @MainActor
 public struct SetupVoicePage: View {
     @ObservedObject public var model: FirstRunSetupModel
+    var choice: VoiceChoice?
+    @SetupState private var choosingProvider = false
+
+    var voiceInputEnabled: Bool {
+        guard let choice else { return model.inputPreferences.microphoneOptIn }
+        return choice.selection.provider != .typing || choosingProvider
+    }
+
+    private func useTextOnly() {
+        choosingProvider = false
+        SetupVoiceChoice.useTextOnly(model)
+        if let choice { choice.choose(.typing, language: choice.selection.language) }
+    }
     private let supportedLocalesOverride: [String]?
     private let whisperToolOverride: Bool?
     private let whisperModelOverride: Bool?
@@ -25,6 +36,11 @@ public struct SetupVoicePage: View {
         self.whisperModelOverride = whisperModel
     }
 
+    init(model: FirstRunSetupModel, choice: VoiceChoice, supportedLocales: [String]?) {
+        self.init(model: model, supportedLocales: supportedLocales)
+        self.choice = choice
+    }
+
     private var supportedLocales: [String] {
         supportedLocalesOverride ?? SFSpeechRecognizer.supportedLocales().map(\.identifier)
     }
@@ -38,6 +54,25 @@ public struct SetupVoicePage: View {
     }
 
     public var body: some View {
+        if let choice {
+            SharedPage(choice: choice, page: self)
+        } else {
+            content
+        }
+    }
+
+    // The standalone preview initializer has no shared voice controller.
+    private struct SharedPage: View {
+        @ObservedObject var choice: VoiceChoice
+        let page: SetupVoicePage
+
+        var body: some View {
+            page.content
+                .onChange(of: choice.selection.provider) { _, _ in page.choosingProvider = false }
+        }
+    }
+
+    private var content: some View {
         VStack(alignment: .leading, spacing: 10) {
             VStack(spacing: 0) {
                 textOnlyRow
@@ -51,15 +86,11 @@ public struct SetupVoicePage: View {
                 .font(.body).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            DisclosureGroup("Speech recognition preferences") {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("These choices guide setup checks. They do not install tools or switch the assistant’s speech engine.")
-                        .font(.callout).foregroundStyle(.secondary)
-                    ForEach(RouteCatalog.options(for: .transcription)) { option in
-                        divider
-                        routeRow(option)
-                    }
-                }.padding(.top, 6)
+            if let choice, voiceInputEnabled {
+                VoiceOptions(choice: choice) {
+                    choosingProvider = false
+                    SetupVoiceChoice.useTextOnly(model)
+                }
             }
             DisclosureGroup("Language support on this Mac") {
                 languageList.padding(.top, 6)
@@ -71,18 +102,8 @@ public struct SetupVoicePage: View {
         }
     }
 
-    private func routeDescription(_ option: RoleRouteConfiguration) -> String {
-        if option.providerSpec.isEmpty { return "Skip speech recognition checks." }
-        if option.providerSpec == RouteCatalog.localWhisper().providerSpec {
-            return whisperTool && whisperModel
-                ? "Local tool and model files found. Recognition has not been tested."
-                : "The local tool or model files are missing. No download will start."
-        }
-        return option.costBasis.summary
-    }
-
     private var textOnlyRow: some View {
-        let inUse = !model.inputPreferences.microphoneOptIn && model.inputPreferences.typedInputEnabled
+        let inUse = !voiceInputEnabled && (choice != nil || model.inputPreferences.typedInputEnabled)
         return HStack(spacing: 10) {
             Image(systemName: inUse ? "checkmark.circle.fill" : "keyboard")
                 .foregroundStyle(inUse ? .green : .secondary)
@@ -100,7 +121,7 @@ public struct SetupVoicePage: View {
                 statusTag("Selected", label: "Text only: selected")
             } else {
                 Button("Use") {
-                    SetupVoiceChoice.useTextOnly(model)
+                    useTextOnly()
                 }
                 .accessibilityHint("Turns microphone input off and keeps typed commands. Does not record or send.")
             }
@@ -110,7 +131,7 @@ public struct SetupVoicePage: View {
     }
 
     private var microphoneRow: some View {
-        let optedIn = model.inputPreferences.microphoneOptIn
+        let optedIn = voiceInputEnabled
         let granted = model.permissions.microphone
         return HStack(spacing: 10) {
             Image(systemName: "mic.fill")
@@ -129,12 +150,13 @@ public struct SetupVoicePage: View {
             }
             Spacer(minLength: 8)
             Toggle(isOn: Binding(get: {
-                model.inputPreferences.microphoneOptIn
+                voiceInputEnabled
             }, set: { value in
                 if value {
+                    choosingProvider = choice != nil
                     SetupVoiceChoice.optInToMicrophone(model)
                 } else {
-                    SetupVoiceChoice.useTextOnly(model)
+                    useTextOnly()
                 }
             })) {
                 Text(optedIn ? "On" : "Off")
@@ -144,36 +166,6 @@ public struct SetupVoicePage: View {
             .accessibilityLabel("Microphone input")
             .accessibilityValue(optedIn ? "On" : "Off")
             .accessibilityHint("Opts in to voice input. Does not start the microphone or request access by itself.")
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 12)
-    }
-
-    private func routeRow(_ option: RoleRouteConfiguration) -> some View {
-        let selected = model.roleRoutes[.transcription]?.providerSpec == option.providerSpec
-        let name = option.providerSpec.isEmpty ? "None" : option.displayName
-        return HStack(spacing: 10) {
-            Image(systemName: selected ? "checkmark.circle.fill" : "waveform")
-                .foregroundStyle(selected ? .green : .secondary)
-                .frame(width: 22)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(name)
-                    .font(.body.weight(.semibold))
-                Text(routeDescription(option))
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 8)
-            if selected {
-                statusTag("Selected", label: "\(name): selected")
-            } else {
-                Button("Select") {
-                    model.selectRoute(option, for: .transcription)
-                }
-                .accessibilityHint("Returns to sharing for review. No recording or download starts.")
-            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 12)

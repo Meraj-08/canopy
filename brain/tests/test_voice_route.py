@@ -9,9 +9,9 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 if __package__:
-    from .test_voice_session import VoiceSessionFixture
+    from .test_voice_session import SPEECH, VoiceSessionFixture
 else:
-    from test_voice_session import VoiceSessionFixture
+    from test_voice_session import SPEECH, VoiceSessionFixture
 from canopy_brain import protocol, whisper_model
 from canopy_brain.audio import route, STTResult
 from canopy_brain.audio.stream import VoiceInput, configured_stt
@@ -223,6 +223,7 @@ class TestRoute(VoiceSessionFixture):
                 self.assertEqual((await self.read("error")).data["code"], "unexpected_readback")
                 self.assertFalse(self.session.pending_effect.confirmed)
             self.submit("action.readback", **data)
+            self.assertEqual((await self.read("action.readback.ack")).data, data)
             self.submit("action.readback", **data)
             self.assertEqual((await self.read("error")).data["code"], "unexpected_readback")
             self.assertTrue(self.session.pending_effect.confirmed)
@@ -233,13 +234,44 @@ class TestRoute(VoiceSessionFixture):
             issue.assert_not_called()
             self.assertTrue(self.socket.sent.empty())
 
-    async def test_interrupted_edit_receipt_requires_fresh_observation(self):
+    async def test_interrupted_edit_cancels_already_queued_replacement(self):
         cmd, query = await self.interrupted_edit()
-        self.submit("action.readback", **self.readback(cmd))
+        data = self.readback(cmd)
+        self.submit("action.readback", **data)
+        self.assertEqual((await self.read("action.readback.ack")).data, data)
         self.native_snapshot("ax.result", request_id=query, elements=[self.editor, self.recipient])
-        self.assertIn("confirmed", (await self.read("error")).data["message"])
-        self.assertIsNone(self.session.pending_effect)
-        self.assertTrue(self.socket.sent.empty())
+        self.assertEqual((await self.read("error")).data["code"], "unexpected_observation")
+        self.assertTrue(self.session.stopped)
+        self.assertIsNone(self.session.desktop.pending)
+
+    async def test_speech_onset_then_mic_off_finishes_readback_without_new_utterance(self):
+        self.approve(await self.review())
+        cmd = (await self.read("action.execute")).data["cmd_id"]
+        # Only onset, no trailing silence. The native client stops capture
+        # before sending a receipt. No further PCM or AX query is needed.
+        self.feed(2, samples=SPEECH)
+        self.assertEqual((await self.read("task.updated")).data["task"]["status"], "stopped")
+        data = self.readback(cmd)
+        self.session.run_task = AsyncMock()
+        with patch.object(self.session.permits, "issue") as issue:
+            self.submit("action.readback", **{**data, "scope_id": str(uuid.uuid4())})
+            self.assertEqual((await self.read("error")).data["code"], "unexpected_readback")
+            self.assertFalse(self.session.pending_effect.confirmed)
+            self.submit("action.readback", **data)
+            ack = await self.read("action.readback.ack")
+            self.assertEqual(ack.session, self.sid)
+            self.assertEqual(ack.data, data)
+            self.assertTrue(self.session.pending_effect.confirmed)
+            self.assertFalse(self.session.mic_authorized)
+            self.assertTrue(self.session.stopped)
+            self.assertIsNone(self.session.desktop.pending)
+            self.submit("action.readback", **data)
+            self.assertEqual((await self.read("error")).data["code"], "unexpected_readback")
+            self.submit("input.text.append", text="repeat")
+            self.assertEqual((await self.read("error")).data["code"], "inactive")
+            self.session.run_task.assert_not_called()
+            issue.assert_not_called()
+            self.assertTrue(self.socket.sent.empty())
 
     async def test_stop_after_dispatch_blocks_late_reply(self):
         self.approve(await self.review())

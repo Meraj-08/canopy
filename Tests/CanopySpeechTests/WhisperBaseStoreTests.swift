@@ -4,6 +4,15 @@ import Testing
 @testable import CanopySpeech
 
 struct WhisperBaseStoreTests {
+    @Test func fixtureMatchesBrainPinAndRejectsAlteration() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        var bytes = try Data(contentsOf: root.appendingPathComponent("scripts/fixtures/whisper-self-test.wav"))
+        #expect(BundledWhisperSelfTest.validFixture(bytes))
+        bytes[bytes.count - 1] ^= 1
+        #expect(!BundledWhisperSelfTest.validFixture(bytes))
+    }
+
     private static let bytes = Data("offline Base fixture".utf8)
 
     @Test func retryAfterRestartUsesStrongValidatorAndPublishesOneCopy() async throws {

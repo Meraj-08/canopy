@@ -92,7 +92,7 @@ public struct MenuBarPopoverView: View {
             }
 
             HStack {
-                Toggle("Voice (Mic)", isOn: $micEnabled)
+                Toggle("Continuous listening", isOn: $micEnabled)
                     .toggleStyle(.switch)
                     .controlSize(.small)
                     .disabled(isRunning && !micEnabled)

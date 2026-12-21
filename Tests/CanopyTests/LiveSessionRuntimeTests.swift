@@ -10,6 +10,26 @@ struct LiveSessionRuntimeTests {
     private let domain = "CanopyRuntimeTests." + UUID().uuidString
     private var settings: UserDefaults { UserDefaults(suiteName: domain)! }
 
+    @Test func queuedAudioFailureOnlyStopsTheOriginalActiveCapture() async {
+        for afterSend in [nil, 7, 8] as [Int?] {
+            for cancelled in [true, false] {
+                var active: Int? = 7
+                var sends = 0
+                var stopped = false
+                await LiveSessionController.sendCapturedAudio(generation: 7, activeGeneration: { active }, send: {
+                    sends += 1
+                    await Task.yield()
+                    // nil represents reconciliation with a retained receipt socket.
+                    active = afterSend
+                    if cancelled { throw CancellationError() }
+                    throw URLError(.networkConnectionLost)
+                }, onFailure: { stopped = true })
+                #expect(sends == 1)
+                #expect(stopped == (afterSend == 7))
+            }
+        }
+    }
+
     @Test func demoReflectsSelectedPlannerWithoutPromotingTheMode() {
         let defaults = settings
         defer { defaults.removePersistentDomain(forName: domain) }

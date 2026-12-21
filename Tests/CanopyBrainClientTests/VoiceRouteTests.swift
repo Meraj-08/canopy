@@ -1,0 +1,47 @@
+import Foundation
+import Testing
+@testable import CanopyBrainClient
+
+struct VoiceRouteTests {
+    @Test func oneRecordingPerSocket() {
+        let route = VoiceRoute(selection: UUID(), language: "en")
+        let newer = VoiceRoute(selection: route.selection, language: "en")
+        var gate = VoiceGate.pending(route)
+        #expect(gate.receive(.voiceReady(route)) == .voiceReady(route))
+        #expect(gate == .listening(route))
+        _ = gate.receive(.voiceReady(route))
+        #expect(gate == .closed)
+        for event in [BrainServerEvent.voiceReady(newer), .liveState("listening"), .voiceStopped(message: "Stop"),
+                      .disconnected, .voiceUnavailable("Failed")] {
+            gate = .pending(route)
+            _ = gate.receive(event)
+            #expect(gate == .closed)
+            _ = gate.receive(.voiceReady(route))
+            #expect(gate == .closed)
+        }
+    }
+
+    @Test func onlyExactIdentityConfirmsCapture() throws {
+        let route = VoiceRoute(selection: UUID(), language: "auto")
+        func parse(_ fields: [String: Any], provider: String = "whisper.cpp") throws -> BrainServerEvent? {
+            let data = try JSONSerialization.data(withJSONObject: [
+                "type": "live.state", "session": "s", "data": ["state": "listening", "provider": provider, "voice_route": fields]
+            ])
+            return BrainServerEvent.parse(jsonString: String(decoding: data, as: UTF8.self), expectedSession: "s")
+        }
+        #expect(try parse(route.wire) == .voiceReady(route))
+        #expect(try parse(route.wire, provider: "other") != .voiceReady(route))
+        for key in route.wire.keys {
+            var altered = route.wire
+            altered[key] = "other"
+            #expect(try parse(altered) != .voiceReady(route))
+            altered[key] = nil
+            #expect(try parse(altered) != .voiceReady(route))
+        }
+        var invalid = route.wire
+        invalid["version"] = true
+        #expect(try parse(invalid) != .voiceReady(route))
+        let retry = VoiceRoute(selection: route.selection, language: route.language)
+        #expect(try parse(route.wire) != .voiceReady(retry))
+    }
+}

@@ -125,7 +125,7 @@ private struct CanopyDiagnosticsContent: View {
                             recipient: snapshot.speechRecipient,
                             detail: snapshot.speechRecipient == .openAI
                                 ? "With live OpenAI transcription, captured audio is sent before wake-word filtering. Nothing is sent while microphone capture is off."
-                                : "Receives microphone audio only when speech capture is active. Nothing is sent while microphone capture is off."
+                                : "Local speech keeps audio on this Mac. Submitted transcripts can go to the planner. Replies are written."
                         )
                         recipientRow(
                             "Window images",

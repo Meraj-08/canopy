@@ -47,6 +47,7 @@ public struct CanopySettingsView: View {
     public var body: some View {
         let mode = BrainIntegrationMode(rawValue: integrationModeRaw) ?? .canopyUsesPlanner
         Form {
+            Section("Voice") { VoiceOptions(choice: liveSession.voiceChoice) }
             Section("Integration Direction") {
                 Picker("Mode", selection: $integrationModeRaw) {
                     ForEach(BrainIntegrationMode.allCases, id: \.rawValue) { item in

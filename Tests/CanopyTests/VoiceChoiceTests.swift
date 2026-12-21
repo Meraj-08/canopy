@@ -1,0 +1,102 @@
+import CanopyBrainClient
+import CryptoKit
+import Foundation
+import Testing
+@testable import CanopySpeech
+@testable import Canopy
+
+@MainActor
+struct VoiceChoiceTests {
+    private struct Offline: WhisperDownloadTransport, WhisperModelSelfTest {
+        func response(for request: URLRequest) async throws -> WhisperDownloadResponse {
+            Issue.record("Unexpected download")
+            throw WhisperBaseError.invalidResponse
+        }
+        func preflight() async throws {}
+        func run(model: URL) async throws {
+            #expect(try Data(contentsOf: model) == Data("fixture".utf8))
+        }
+    }
+
+    private func finish(_ choice: VoiceChoice) async throws {
+        for _ in 0..<200 where choice.busy { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(!choice.busy)
+    }
+
+    @Test func activationRestartAndSupersededCompletion() async throws {
+        let id = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: id))
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(id)
+        defer {
+            try? FileManager.default.removeItem(at: home)
+            defaults.removePersistentDomain(forName: id)
+        }
+        let directory = home.appendingPathComponent("Library/Application Support/Canopy/SpeechModels")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let model = directory.appendingPathComponent("ggml-base.bin")
+        let bytes = Data("fixture".utf8)
+        try bytes.write(to: model)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: model.path)
+        func make(revision: String = VoiceRoute.revision, environment: [String: String] = [:]) -> VoiceChoice {
+            let pin = WhisperBasePin(revision: revision, byteCount: Int64(bytes.count),
+                                     sha256: SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined())
+            let store = WhisperBaseStore(home: home, pin: pin, transport: Offline(), selfTest: Offline())
+            return VoiceChoice(defaults: defaults, store: store, environment: environment, helper: home)
+        }
+        let choice = make()
+        choice.prepare(download: false)
+        choice.choose(.typing, language: .hinglish)
+        let typing = choice.selection
+        try await finish(choice)
+        #expect(choice.selection == typing)
+        #expect(choice.liveRoute() == nil)
+        #expect(choice.reviewed == nil)
+        let overridden = make(environment: ["CANOPY_STT": "openai"])
+        overridden.prepare(download: true)
+        #expect(!overridden.busy)
+        #expect(!overridden.permitted(.apple))
+        #expect(overridden.selection == typing)
+        #expect(overridden.managedModelPath == nil)
+        let mismatch = make(revision: "wrong")
+        mismatch.prepare(download: false)
+        try await finish(mismatch)
+        #expect(mismatch.selection == typing)
+        choice.prepare(download: false)
+        try await finish(choice)
+        let route = try #require(choice.liveRoute())
+        #expect(route.language == "auto")
+        #expect(choice.managedModelPath == model.path)
+        #expect(choice.reviewed?.selection.id == route.selection)
+        let restarted = make()
+        #expect(restarted.liveRoute() == nil)
+        try await finish(restarted)
+        #expect(restarted.liveRoute()?.selection == route.selection)
+        #expect(restarted.liveRoute()?.recording != route.recording)
+        restarted.choose(.whisper, language: .usEnglish)
+        #expect(restarted.liveRoute()?.language == "en")
+        #expect(restarted.reviewed?.selection.provider == .whisper)
+        try FileManager.default.removeItem(at: model)
+        #expect(restarted.liveRoute() == nil)
+        #expect(restarted.reviewed == nil)
+        let missing = make()
+        try await finish(missing)
+        #expect(missing.liveRoute() == nil)
+    }
+
+    @Test func editedDraftInvalidatesEvenIfRestored() throws {
+        let name = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        session.draft.text = "keep"
+        let valid = session.reviewedVoice.contextGuard()
+        #expect(valid())
+        session.draft.text = "changed"
+        session.draft.text = "keep"
+        #expect(!valid())
+        session.setMicrophoneEnabled(true)
+        #expect(!session.micEnabled)
+        #expect(session.draft.text == "keep")
+    }
+}

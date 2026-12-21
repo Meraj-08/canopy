@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -20,12 +21,18 @@ struct BundledWhisperSelfTest: WhisperModelSelfTest {
         self.fixture = fixture
     }
 
+    static func validFixture(_ data: Data) -> Bool {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            == "3e1cf3f3a819a80feeed7833b21a121a04a08593bd22f5f5a119041dce4432e5"
+    }
+
     private func checkFiles() throws {
         var info = stat()
         guard lstat(helper.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
               access(helper.path, X_OK) == 0 else { throw WhisperBaseError.missingHelper }
         guard lstat(fixture.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-              info.st_size > 44, info.st_size <= 512 * 1024 else { throw WhisperBaseError.missingFixture }
+              info.st_size > 44, info.st_size <= 512 * 1024,
+              let data = try? Data(contentsOf: fixture), Self.validFixture(data) else { throw WhisperBaseError.missingFixture }
     }
 
     func preflight() async throws {

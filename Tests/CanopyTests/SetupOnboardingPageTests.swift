@@ -1,4 +1,5 @@
 import CanopyBrainClient
+import CanopySpeech
 import Foundation
 import Testing
 @testable import Canopy
@@ -38,6 +39,22 @@ struct SetupOnboardingPageTests {
         #expect(SetupVoiceChoice.hindiNote(appleListed: true, whisperTool: false, whisperModel: false).contains("lists Hindi"))
         #expect(SetupVoiceChoice.hindiNote(appleListed: false, whisperTool: false, whisperModel: false).contains("does not list Hindi"))
         #expect(SetupVoiceChoice.hindiNote(appleListed: false, whisperTool: true, whisperModel: false).contains("Nothing is downloaded"))
+    }
+
+    @Test @MainActor func reopeningVoiceUsesSharedProviderOverOldSetupOptIn() throws {
+        let (model, defaults, suite) = try makeModel()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        SetupVoiceChoice.useTextOnly(model)
+        let saved = VoiceSelection(.whisper, language: .hinglish, revision: VoiceRoute.revision)
+        defaults.set(try JSONEncoder().encode(saved), forKey: VoiceChoice.key)
+        let choice = VoiceChoice(defaults: defaults, environment: [:], helper: nil)
+        let page = SetupVoicePage(model: model, choice: choice, supportedLocales: [])
+        #expect(page.voiceInputEnabled)
+        #expect(!model.inputPreferences.microphoneOptIn)
+        SetupVoiceChoice.optInToMicrophone(model)
+        choice.choose(.typing, language: .english)
+        #expect(!page.voiceInputEnabled)
+        #expect(!SetupVoicePage(model: model, choice: choice, supportedLocales: []).voiceInputEnabled)
     }
 
     @Test @MainActor func textOnlyKeepsTypedInputAndDropsTheMicrophoneOptIn() throws {

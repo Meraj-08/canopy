@@ -125,17 +125,15 @@ enum SetupVoiceChoice {
             return "Apple Speech does not list Hindi. whisper-cli and ggml-base.bin are present. This page does not start them."
         }
         if whisperTool {
-            return "Apple Speech does not list Hindi. whisper-cli is installed, and no bundled ggml-base.bin was found. Nothing is downloaded here."
+            return "Apple Speech does not list Hindi. whisper-cli is installed, and no bundled ggml-base.bin was found. Nothing is downloaded automatically."
         }
-        return "Apple Speech does not list Hindi (hi-IN) on this Mac. Typed Hindi still works. Nothing is downloaded here."
+        return "Apple Speech does not list Hindi (hi-IN) on this Mac. Typed Hindi still works. Nothing is downloaded automatically."
     }
 }
 
 enum SetupLocalSpeechFiles {
     static var whisperToolInstalled: Bool {
-        if Bundle.main.url(forAuxiliaryExecutable: "whisper-cli") != nil { return true }
-        return ["/opt/homebrew/bin/whisper-cli", "/usr/local/bin/whisper-cli"]
-            .contains { FileManager.default.isExecutableFile(atPath: $0) }
+        BrainProcessManager.whisperHelper() != nil
     }
 
     static var bundledWhisperModelPresent: Bool {

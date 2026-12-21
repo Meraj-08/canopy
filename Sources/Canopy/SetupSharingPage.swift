@@ -110,7 +110,7 @@ struct SetupSharingPage: View {
         if model.noRemoteSharing {
             return "\(input) Cloud transcription is off."
         }
-        return "\(input) Speech recognition is local by default. If you configure OpenAI speech, OpenAI can receive microphone audio."
+        return "\(input) Speech recognition stays on this Mac."
     }
 
     private func disclosure(_ destinations: SetupSharingDestinations) -> String {

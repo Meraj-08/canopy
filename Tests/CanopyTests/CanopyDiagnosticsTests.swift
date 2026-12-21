@@ -312,7 +312,8 @@ struct CanopyDiagnosticsTests {
         )
 
         #expect(snapshot.plannerRecipient == .openAI)
-        #expect(snapshot.speechRecipient == .openAI)
+        // Legacy setup metadata cannot activate an audio recipient.
+        #expect(snapshot.speechRecipient == .unavailable)
         #expect(snapshot.windowCapture == .off)
         #expect(snapshot.windowRecipientTitle.contains("sharing is off"))
         #expect(!snapshot.supportReport.contains("private-model-name"))
