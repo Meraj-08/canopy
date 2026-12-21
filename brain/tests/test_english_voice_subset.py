@@ -5,7 +5,7 @@ import importlib.util
 import math
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "run-english-voice-subset.py"
@@ -66,23 +66,55 @@ class EnglishVoiceSubsetTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["events"], [{"route": "stop", "message": "Stopped.", "live_state": "stopped",
                                             "late_pcm_recognition_delta": 0}])
 
-    async def test_continuous_idle_packets_keep_watchdog_from_cancelling_slow_fixture_recognition(self):
-        from canopy_brain.audio import FakeStreamingSTT
-
-        class SlowStopRecognizer(FakeStreamingSTT):
-            async def transcribe(self, pcm16, **kwargs):
-                await asyncio.sleep(0.22)
-                return await super().transcribe(pcm16, **kwargs)
+    async def test_idle_packets_renew_watchdog_only_before_deadline(self):
+        from canopy_brain.audio import FakeStreamingSTT, stream
 
         samples = [round(4000 * math.sin(i * math.pi / 40)) for i in range(4800)]
         pcm = runner.acoustic_fixture(samples, "vt-en-025", "quiet")
-        with patch.object(runner, "LocalWhisperSTT", return_value=SlowStopRecognizer("Stop.")), \
-                patch.object(runner.VoiceInput, "AUDIO_GAP_TIMEOUT", 0.12):
-            result = await runner.recognize_continuous(
-                pcm, Path("unused-helper"), Path("unused-model"), keep_stream_open=True,
-            )
-        self.assertEqual(result["events"][0]["route"], "stop")
-        self.assertEqual(result["events"][0]["late_pcm_recognition_delta"], 0)
+        last_packet = math.ceil(len(pcm) / runner.FRAME_BYTES)
+        gap = runner.VoiceInput.AUDIO_GAP_TIMEOUT
+        loop = asyncio.get_running_loop()
+        for delay, expected in ((gap - 0.001, "stop"), (gap, "stream_stopped"),
+                                (gap + 0.001, "stream_stopped")):
+            with self.subTest(delay=delay):
+                release = asyncio.Event()
+                now = 0.0
+                idle_packets = []
+
+                class PendingStop(FakeStreamingSTT):
+                    async def transcribe(self, pcm16, **kwargs):
+                        await release.wait()
+                        return await super().transcribe(pcm16, **kwargs)
+
+                class ClockedInput(runner.VoiceInput):
+                    def feed(self, seq, packet):
+                        nonlocal now
+                        if seq > last_packet and not release.is_set() and self._enabled:
+                            idle_packets.append(packet)
+                            # Advance immediately before admission. At equality the
+                            # packet must fail even before the timer callback runs.
+                            now += delay
+                        super().feed(seq, packet)
+                        if len(idle_packets) == 2:
+                            release.set()
+
+                # Only the stream sees virtual time. Real asyncio waits and the
+                # production watchdog interval, VAD and Stop logic stay intact.
+                clock = Mock(wraps=loop)
+                clock.time.side_effect = lambda: now
+                clock.call_later.side_effect = lambda seconds, callback: asyncio.TimerHandle(
+                    now + seconds, callback, (), loop)
+                timers = Mock(wraps=asyncio)
+                timers.get_running_loop.return_value = clock
+                with patch.object(stream, "asyncio", timers), patch.object(runner, "VoiceInput", ClockedInput), \
+                        patch.object(runner, "LocalWhisperSTT", return_value=PendingStop("Stop.")):
+                    result = await runner.recognize_continuous(
+                        pcm, Path("unused-helper"), Path("unused-model"), keep_stream_open=True,
+                    )
+                count = 2 if expected == "stop" else 1
+                self.assertEqual(idle_packets, [bytes(runner.FRAME_BYTES)] * count)
+                self.assertEqual(result["events"][0]["route"], expected)
+                self.assertEqual(result["events"][0]["late_pcm_recognition_delta"], 0)
 
     def test_scoring_requires_matching_deterministic_target(self):
         request = runner.english_requests()[1]
