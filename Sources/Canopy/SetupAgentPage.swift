@@ -174,6 +174,7 @@ struct SetupChoiceButton: View {
 
 struct SetupAgentPage: View {
     @SetupState private var browser = SetupModelBrowser()
+    @SetupState private var savedKeyAccounts: Set<String> = []
     @ObservedObject var model: FirstRunSetupModel
     @Environment(\.colorScheme) private var scheme
     private var blue: Color { .canopySetupBlue(scheme) }
@@ -184,6 +185,7 @@ struct SetupAgentPage: View {
     var body: some View {
         let selected = SetupModelChoice.selected(for: planning)
         VStack(alignment: .leading, spacing: 12) {
+            SetupRecommendationCard(model: model, browser: $browser, savedKeyAccounts: savedKeyAccounts)
             if selected == nil {
                 Label(planning.providerSpec.isEmpty ? "No planning model selected" : "Custom model · \(planning.displayName)",
                       systemImage: "slider.horizontal.3")
@@ -227,8 +229,11 @@ struct SetupAgentPage: View {
                 }
             }
             if let account = planning.keyEnvVar, browser.browsing == nil || browser.browsing == selected {
-                SetupAgentKeyEditor(account: account, model: model)
-                    .id(account)
+                SetupAgentKeyEditor(account: account, model: model) { savedAccount in
+                    SetupSessionSavedKeys.record(savedAccount, for: model)
+                    savedKeyAccounts.insert(savedAccount)
+                }
+                .id(account)
             }
             DisclosureGroup("Advanced routing") {
                 advancedOptions.padding(.top, 8)
@@ -236,6 +241,9 @@ struct SetupAgentPage: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .onChange(of: planning.providerSpec) { _, _ in browser.browsing = nil }
+        .onAppear {
+            savedKeyAccounts = SetupSessionSavedKeys.accounts(for: model)
+        }
     }
 
     private var advancedOptions: some View {
@@ -282,8 +290,11 @@ struct SetupAgentPage: View {
                         Text(account).tag(account)
                     }
                 }
-                SetupAgentKeyEditor(account: model.keyEnvName, model: model)
-                    .id(model.keyEnvName)
+                SetupAgentKeyEditor(account: model.keyEnvName, model: model) { savedAccount in
+                    SetupSessionSavedKeys.record(savedAccount, for: model)
+                    savedKeyAccounts.insert(savedAccount)
+                }
+                .id(model.keyEnvName)
             }
         }
     }
@@ -339,6 +350,7 @@ struct SetupAgentKeyEditor: View {
 
     let account: String
     @ObservedObject var model: FirstRunSetupModel
+    var onKeySaved: ((String) -> Void)? = nil
     @SetupState private var draft = ""
     @SetupState private var status: String?
 
@@ -362,6 +374,7 @@ struct SetupAgentKeyEditor: View {
         if Self.save(draft, account: account, model: model) {
             status = "Saved in Keychain. Provider verification is pending."
             draft = ""
+            onKeySaved?(account)
         } else {
             status = "Could not save to Keychain. Try again."
         }
