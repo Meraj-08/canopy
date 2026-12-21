@@ -107,6 +107,35 @@ struct AdaptiveLessonTests {
         #expect(sample([toolbar, sidebar], bundle: "com.apple.TextEdit") == nil)
     }
 
+    @Test func movedControlRequiresBrainRecheckBeforeHandoff() throws {
+        func sidebar(_ ref: Int, x: Double, generation: UInt64) throws -> LessonSample {
+            try #require(LessonSample(scope: scope, document: "opaque",
+                binding: .init(captureGeneration: generation, windowID: 8),
+                elements: [button(.showSidebar, ref: ref, x: x)], statusVerified: false,
+                workflow: .showSidebar, bundle: finder))
+        }
+        for (ref, x) in [(7, 120.0), (9, 100.0)] {
+            var lesson = PhotoshopLesson(id: id, workflow: .showSidebar)
+            let first = try sidebar(7, x: 100, generation: 1)
+            let same = try sidebar(7, x: 100, generation: 2)
+            let moved = try sidebar(ref, x: x, generation: 3)
+            let checked = try sidebar(ref, x: x, generation: 4)
+            try #require(lesson.observe(first) == true)
+            try #require(try lesson.accept(update("waiting_user", ref: 7, workflow: .showSidebar)) == true)
+            #expect(lesson.recheck(same) == false)
+            try #require(lesson.refresh(same) == true)
+            #expect(lesson.refresh(moved) == false)
+            try #require(lesson.recheck(moved) == true)
+            #expect(lesson.handoff() == false)
+            try #require(lesson.observe(checked) == true)
+            #expect(lesson.handoff() == false)
+            try #require(try lesson.accept(update("waiting_user", ref: ref, workflow: .showSidebar)) == true)
+            try #require(lesson.handoff() == true)
+            #expect(try lesson.observe(sidebar(ref, x: x + 1, generation: 5)) == false)
+            #expect(try lesson.observe(sidebar(ref, x: x, generation: 6)) == true)
+        }
+    }
+
     @Test func existingDriveHandoffRequiresOneFreshReviewedPressAndInverse() throws {
         let opening = button(.showSidebar, ref: 7, x: 100)
         let closing = button(.hideSidebar, ref: 8, x: 100)

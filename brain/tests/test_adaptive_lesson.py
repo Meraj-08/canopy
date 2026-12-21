@@ -148,6 +148,23 @@ class TestAdaptiveLesson(AdaptiveFixture):
         self.submit("action.result", cmd_id=action["cmd_id"], ok=True, verified=True,
                     dispatch_certainty=certainty, evidence="synthetic control readback")
 
+    async def test_rechecked_moved_control_can_be_reviewed_but_cannot_move_again(self):
+        await self.scan(button("Show Sidebar"), text=SIDEBAR)
+        moved = button("Show Sidebar", 9, frame=[60, 10, 90, 22])
+        self.assertEqual((await self.scan(moved))["ref"], 9)
+        self.submit("lesson.handoff", lesson_id=self.identifier)
+        self.assertTrue((await self.read("task.started")).data["handoff"])
+        query = (await self.read("ax.query")).data
+        self.submit("ax.result", request_id=query["request_id"], **self.evidence(moved))
+        review = (await self.read("lesson.approval")).data
+        self.assertEqual(review["command"]["element"], 9)
+        self.submit("confirm.reply", review_id=review["review_id"], approved=True)
+        query = (await self.read("ax.query")).data
+        self.assertTrue(query["revalidate"])
+        changed = dict(moved, frame=[61, 10, 90, 22])
+        self.submit("ax.result", request_id=query["request_id"], **self.evidence(changed))
+        await self.outcome("blocked")
+
     async def test_signed_handoff(self):
         await self.receipt(button("Hide Sidebar", 8))
         await self.outcome("completed")

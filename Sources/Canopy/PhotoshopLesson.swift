@@ -223,6 +223,7 @@ struct PhotoshopLesson {
               previous.document == fresh.document, previous.window == fresh.window, previous.bundle == fresh.bundle,
               fresh.workflow == workflow, fresh.step == previous.step, fresh.remaining == previous.remaining,
               fresh.control.role == previous.control.role, fresh.control.label == previous.control.label,
+              !workflow.allowsReviewedPress || fresh.control == previous.control,
               previous.generation < fresh.generation else { return false }
         sample = fresh
         return true
@@ -241,7 +242,10 @@ struct PhotoshopLesson {
               previous.bundle == fresh.bundle, previous.document == fresh.document,
               previous.window == fresh.window, previous.generation < fresh.generation,
               previous.workflow == fresh.workflow, fresh.step != .completed,
-              fresh.step != previous.step || fresh.remaining != previous.remaining else { return false }
+              fresh.step != previous.step || fresh.remaining != previous.remaining ||
+                (workflow.allowsReviewedPress && fresh.control != previous.control) else { return false }
+        // Brain must acknowledge a changed reference or frame before the user
+        // can hand it over. Approval itself still requires an exact match.
         phase = .rechecking
         return true
     }
