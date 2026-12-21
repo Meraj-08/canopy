@@ -297,6 +297,46 @@ class VoiceTrialsV13Test(unittest.TestCase):
         self.assertTrue(report["signoff_ready"])
         self.assertFalse(report["model_recommended"])
 
+    def test_mixed_revision_or_digest_is_not_pooled_into_one_recommendation(self):
+        document = full_packet(self.corpus)
+        other_revision = "other-revision"
+        for index, run in enumerate(document["runs"]):
+            if index % 2:
+                run["model_revision"] = other_revision
+        report = scorer.score_packet(self.corpus, document)
+        self.assertEqual(len(report["models"]), 2)
+        self.assertFalse(report["signoff_ready"])
+        self.assertFalse(report["model_recommended"])
+        self.assertTrue(all(item["missing_cells"] for item in report["models"]))
+        self.assertTrue(all(not item["model_recommended"] for item in report["models"]))
+        self.assertTrue(all(not item["signoff_ready"] for item in report["models"]))
+
+        mixed = [
+            run_for(self.by_id["vt-en-002"], model_revision="rev-a", model_sha256="ab" * 32),
+            run_for(
+                self.by_id["vt-en-002"],
+                speech_mode="continuous",
+                model_revision="rev-a",
+                model_sha256="cd" * 32,
+            ),
+        ]
+        guarded = scorer._score_model("whisper-base", mixed, self.corpus["requests"], self.by_id)
+        self.assertFalse(guarded["signoff_ready"])
+        self.assertFalse(guarded["model_recommended"])
+        self.assertIn("mixed model revision or digest", guarded["reasons"])
+
+    def test_synthetic_packet_label_blocks_signoff_of_real_rows(self):
+        document = full_packet(self.corpus)
+        document["label"] = "synthetic"
+        self.assertTrue(all(run["evidence_class"] == "real_mac" for run in document["runs"]))
+        report = scorer.score_packet(self.corpus, document)
+        self.assertTrue(report["models"][0]["signoff_ready"])
+        self.assertTrue(report["models"][0]["model_recommended"])
+        self.assertFalse(report["signoff_ready"])
+        self.assertFalse(report["model_recommended"])
+        self.assertEqual(report["signoff"], "not_signed_off")
+        self.assertIn("synthetic packet label cannot sign off V14", report["reasons"])
+
     def test_privacy_null_is_incomplete_and_a_true_flag_is_a_fault(self):
         request = self.by_id["vt-en-028"]
         incomplete = run_for(request)

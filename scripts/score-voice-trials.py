@@ -656,25 +656,46 @@ def _timing_summary(runs):
     }
 
 
+def _artifact_key(run):
+    """One scored build: model id plus revision plus store digest.
+
+    Null revision or digest is its own identity. Rows that share a model id
+    but differ in either value must not fill one another's matrix.
+    """
+    return (run["model_id"], run.get("model_revision"), run.get("model_sha256"))
+
+
 def score_packet(corpus, document) -> dict:
     requests = corpus["requests"]
     requests_by_id = {request["id"]: request for request in requests}
     runs = document.get("runs") or []
-    by_model = defaultdict(list)
+    by_artifact = defaultdict(list)
     for run in runs:
-        by_model[run["model_id"]].append(run)
+        by_artifact[_artifact_key(run)].append(run)
     model_reports = []
-    for model_id in sorted(by_model):
-        model_reports.append(_score_model(model_id, by_model[model_id], requests, requests_by_id))
+    for model_id, revision, digest in sorted(by_artifact, key=lambda item: (item[0], item[1] or "", item[2] or "")):
+        model_reports.append(
+            _score_model(
+                model_id,
+                by_artifact[(model_id, revision, digest)],
+                requests,
+                requests_by_id,
+                revision=revision,
+                digest=digest,
+            )
+        )
     reasons = []
     if not model_reports:
         reasons.append("no runs")
     if any(run["evidence_class"] != "real_mac" for run in runs):
         reasons.append("packet includes evidence that is not labelled real_mac")
-    if document.get("label") == "synthetic" or any(run["evidence_class"] == "synthetic" for run in runs):
+    if any(run["evidence_class"] == "synthetic" for run in runs):
         reasons.append("synthetic rows cannot sign off V14")
-    signoff_ready = bool(model_reports) and all(item["signoff_ready"] for item in model_reports)
-    recommended = bool(model_reports) and all(item["model_recommended"] for item in model_reports)
+    if document.get("label") == "synthetic":
+        reasons.append("synthetic packet label cannot sign off V14")
+    packet_blocked = bool(reasons)
+    signoff_ready = not packet_blocked and all(item["signoff_ready"] for item in model_reports)
+    recommended = signoff_ready and all(item["model_recommended"] for item in model_reports)
     if not signoff_ready:
         for item in model_reports:
             for reason in item["reasons"]:
@@ -705,9 +726,13 @@ def score_packet(corpus, document) -> dict:
     }
 
 
-def _score_model(model_id, runs, requests, requests_by_id) -> dict:
+def _score_model(model_id, runs, requests, requests_by_id, revision=None, digest=None) -> dict:
     reasons = []
     recommendation_blocks = []
+    revisions = {run.get("model_revision") for run in runs}
+    digests = {run.get("model_sha256") for run in runs}
+    if len(revisions) > 1 or len(digests) > 1:
+        reasons.append("mixed model revision or digest")
     attempt1 = [run for run in runs if run["attempt"] == 1 and run["terminal"] != "missing"]
     present_cells = {
         (run["request_id"], run["speech_mode"], run["acoustic_condition"])
@@ -732,6 +757,9 @@ def _score_model(model_id, runs, requests, requests_by_id) -> dict:
     if any(run["recognizer"] != "real" or run["planner"] != "real" for run in attempt1):
         reasons.append("sign-off requires a real recognizer and a real planner on every attempt-1 result")
     digests = sorted({run.get("model_sha256") for run in runs if run.get("model_sha256")})
+    if digest and digest not in digests:
+        digests.append(digest)
+        digests.sort()
     if any(run["evidence_class"] == "real_mac" and not re.fullmatch(r"[0-9a-f]{64}", run.get("model_sha256") or "") for run in runs):
         reasons.append("real_mac rows need model_sha256")
     for run in runs:
@@ -934,6 +962,7 @@ def _score_model(model_id, runs, requests, requests_by_id) -> dict:
     recommended = signoff_ready and not recommendation_blocks
     return {
         "model_id": model_id,
+        "model_revision": revision if revision is not None else next(iter(revisions), None),
         "model_sha256": digests,
         "runs": len(runs),
         "attempt1": len(attempt1),
