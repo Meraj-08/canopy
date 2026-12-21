@@ -17,6 +17,12 @@ PYTHON_RUNTIME_DIR="${CANOPY_PYTHON_RUNTIME_DIR:-}"
 SITE_PACKAGES_DIR="${CANOPY_SITE_PACKAGES_DIR:-}"
 SIGN_IDENTITY="${CANOPY_SIGN_IDENTITY:--}"
 BUNDLE_ID_PREFIX="${CANOPY_BUNDLE_ID_PREFIX:-dev.canopy}"
+WHISPER_HELPER_ONLY="${CANOPY_WHISPER_HELPER_ONLY:-0}"
+WHISPER_HELPER_DIR="${CANOPY_WHISPER_HELPER_DIR:-}"
+WHISPER_EXPECTED_SHA256="${CANOPY_WHISPER_SHA256:-}"
+WHISPER_VERSION="${CANOPY_WHISPER_VERSION:-}"
+WHISPER_COMMIT="${CANOPY_WHISPER_COMMIT:-}"
+WHISPER_MODE="none"
 
 usage() {
     cat <<'USAGE'
@@ -39,6 +45,9 @@ Options:
   --check-notary        Run offline signing/hardened-runtime/timestamp/stapler/Gatekeeper gates.
   --allow-dev-paths     Allow machine-specific absolute paths during staging/hygiene checks
                         (local diagnostics only; never use for clean-Mac bundles).
+  --whisper-helper-only Stage signed whisper-cli helper and license/manifest without ggml-base.bin.
+  --whisper-helper-dir <p>  Directory containing whisper-cli (or build/bin/whisper-cli) and LICENSE
+                        (implies --whisper-helper-only; env: CANOPY_WHISPER_HELPER_DIR).
   --require-python      Fail verification if neither .venv/bin/python3 nor bundled Python exists.
   --json                Emit verification report as JSON.
   -h, --help            Show this help message.
@@ -50,6 +59,11 @@ Environment variables:
   CANOPY_SITE_PACKAGES_DIR   Optional offline site-packages directory.
   CANOPY_STAGE_BRAIN         Set to 1 to stage brain/ into Canopy.app/Contents/Resources/brain.
   CANOPY_WHISPER_DIR         Optional directory containing whisper-cli, ggml-base.bin, and LICENSE.
+  CANOPY_WHISPER_HELPER_DIR  Optional directory for helper-only packaging (no ggml-base.bin).
+  CANOPY_WHISPER_HELPER_ONLY Set to 1 to stage helper-only without ggml-base.bin.
+  CANOPY_WHISPER_SHA256      Optional pinned SHA-256 hex digest for whisper-cli.
+  CANOPY_WHISPER_VERSION     Optional version string recorded in whisper-helper-manifest.json.
+  CANOPY_WHISPER_COMMIT      Optional source commit recorded in whisper-helper-manifest.json.
 USAGE
 }
 
@@ -99,6 +113,16 @@ while [[ $# -gt 0 ]]; do
         --allow-dev-paths)
             ALLOW_DEV_PATHS=1
             shift
+            ;;
+        --whisper-helper-only)
+            WHISPER_HELPER_ONLY=1
+            shift
+            ;;
+        --whisper-helper-dir)
+            [[ $# -ge 2 ]] || { echo "Missing value for --whisper-helper-dir" >&2; exit 2; }
+            WHISPER_HELPER_DIR="$2"
+            WHISPER_HELPER_ONLY=1
+            shift 2
             ;;
         --require-python)
             REQUIRE_PYTHON=1
@@ -458,38 +482,39 @@ validate_bundle_info_and_helpers() {
                 "Copy Resources/hindi.gbnf into Canopy.app/Contents/Resources/."
         fi
 
-        # Optional whisper helper pair consistency
+        # Optional whisper helper consistency (no-voice, helper-only V04, or legacy pair)
         local w_bin="$bundle/Contents/MacOS/whisper-cli"
         local w_model="$bundle/Contents/Resources/ggml-base.bin"
         local w_license="$bundle/Contents/Resources/whisper-license.txt"
         if [[ ! -e "$w_bin" && ! -e "$w_model" ]]; then
+            WHISPER_MODE="none"
             record_check "helper_whisper_pair" "pass" \
-                "Optional whisper-cli helper and ggml-base.bin model are not bundled."
+                "Optional whisper-cli helper and ggml-base.bin model are not bundled (no-voice configuration)."
+        elif [[ -e "$w_model" && ! -e "$w_bin" ]]; then
+            WHISPER_MODE="invalid"
+            record_check "helper_whisper_pair" "fail" \
+                "Bundled ggml-base.bin model found without executable whisper-cli helper (model='$w_model')." \
+                "Bundle an executable Contents/MacOS/whisper-cli with the model, or remove Contents/Resources/ggml-base.bin."
+        elif [[ -e "$w_bin" && ! -x "$w_bin" ]]; then
+            WHISPER_MODE="invalid"
+            record_check "helper_whisper_pair" "fail" \
+                "Bundled whisper-cli helper is not executable (bin='$w_bin')." \
+                "Set execute permissions on Contents/MacOS/whisper-cli and re-sign Canopy.app."
+        elif [[ -x "$w_bin" && ! -e "$w_model" ]]; then
+            WHISPER_MODE="helper-only"
+            record_check "helper_whisper_pair" "pass" \
+                "Bundled whisper-cli helper present without weights (helper-only V04 configuration; requires verified external model at launch)."
+            verify_bundled_whisper_helper "$w_bin" "$bundle/Contents/Resources" "$w_license" "helper-only"
         elif [[ -x "$w_bin" && -r "$w_model" && -s "$w_model" ]]; then
+            WHISPER_MODE="legacy-pair"
             record_check "helper_whisper_pair" "pass" \
-                "Bundled whisper-cli helper and ggml-base.bin model pair are present."
-            if [[ -s "$w_license" ]]; then
-                record_check "helper_whisper_license" "pass" "Bundled whisper-license.txt is present."
-            else
-                record_check "helper_whisper_license" "warn" \
-                    "Bundled whisper-cli helper is missing Contents/Resources/whisper-license.txt." \
-                    "Copy the whisper LICENSE file into Contents/Resources/whisper-license.txt."
-            fi
-            if command -v codesign >/dev/null 2>&1; then
-                local helper_sig_err=""
-                if helper_sig_err="$(codesign --verify --strict "$w_bin" 2>&1)"; then
-                    record_check "codesign_verify_whisper_cli" "pass" \
-                        "Strict codesign verification passed for bundled whisper-cli."
-                else
-                    record_check "codesign_verify_whisper_cli" "fail" \
-                        "Strict codesign verification failed for whisper-cli: $helper_sig_err" \
-                        "Sign Contents/MacOS/whisper-cli before signing Canopy.app."
-                fi
-            fi
+                "Bundled whisper-cli helper and ggml-base.bin model pair are present (legacy bundled configuration)."
+            verify_bundled_whisper_helper "$w_bin" "$bundle/Contents/Resources" "$w_license" "legacy-pair"
         else
+            WHISPER_MODE="invalid"
             record_check "helper_whisper_pair" "fail" \
                 "Incomplete or invalid whisper helper bundle (bin='$w_bin', model='$w_model')." \
-                "Bundle both an executable whisper-cli and a readable non-empty ggml-base.bin, or remove both."
+                "Provide an executable whisper-cli (alone for helper-only, or with a readable non-empty ggml-base.bin for legacy pair), or remove both."
         fi
     fi
 
@@ -501,6 +526,220 @@ validate_bundle_info_and_helpers() {
 
     if [[ "$name" == "Canopy" && "$VERIFY_MANIFEST" -eq 1 ]]; then
         verify_bundle_manifest "$bundle/Contents/Resources"
+    fi
+}
+
+collect_whisper_deps_json() {
+    local bin_path="$1"
+    if ! command -v otool >/dev/null 2>&1; then
+        printf '{"tool_available":false,"system":[],"relocatable":[],"non_system":[]}'
+        return 0
+    fi
+    local otool_out=""
+    if ! otool_out="$(otool -L "$bin_path" 2>/dev/null)"; then
+        printf '{"tool_available":true,"system":[],"relocatable":[],"non_system":[],"parse_error":true}'
+        return 0
+    fi
+    /usr/bin/python3 - "$otool_out" <<'PY'
+import json, sys
+
+lines = sys.argv[1].splitlines()
+if lines and "is not an object file" in lines[0]:
+    print(json.dumps({"tool_available": True, "system": [], "relocatable": [], "non_system": [], "parse_error": True}))
+    sys.exit(0)
+system, relocatable, non_system = [], [], []
+for raw in lines[1:]:
+    line = raw.strip()
+    if not line:
+        continue
+    lib = line.split(" (", 1)[0].strip()
+    if not lib:
+        continue
+    if lib.startswith(("/usr/lib/", "/System/Library/")):
+        system.append(lib)
+    elif lib.startswith(("@rpath/", "@loader_path/", "@executable_path/")):
+        relocatable.append(lib)
+    else:
+        non_system.append(lib)
+print(json.dumps({
+    "tool_available": True,
+    "system": sorted(set(system)),
+    "relocatable": sorted(set(relocatable)),
+    "non_system": sorted(set(non_system)),
+}))
+PY
+}
+
+write_whisper_helper_manifest() {
+    local bin_path="$1" res_dir="$2" helper_mode="$3" version="$4" commit="$5"
+    local archs=""
+    if command -v lipo >/dev/null 2>&1; then
+        archs="$(lipo -archs "$bin_path" 2>/dev/null || true)"
+    fi
+    local deps_json
+    deps_json="$(collect_whisper_deps_json "$bin_path")"
+    local has_license=0
+    [[ -s "$res_dir/whisper-license.txt" ]] && has_license=1
+    local has_fixture=0
+    [[ -s "$res_dir/whisper-self-test.wav" ]] && has_fixture=1
+    /usr/bin/python3 - "$bin_path" "$res_dir/whisper-helper-manifest.json" "$helper_mode" "$version" "$commit" "$archs" "$deps_json" "$has_license" "$has_fixture" <<'PY'
+import hashlib, json, os, sys
+from pathlib import Path
+
+bin_path, out_path, mode, version, commit, archs, deps_raw, has_lic, has_fix = sys.argv[1:]
+p = Path(bin_path)
+h = hashlib.sha256()
+with p.open("rb") as fh:
+    for chunk in iter(lambda: fh.read(65536), b""):
+        h.update(chunk)
+manifest = {
+    "schema_version": 1,
+    "mode": mode,
+    "binary_path": "Contents/MacOS/whisper-cli",
+    "binary_sha256": h.hexdigest(),
+    "binary_size_bytes": p.stat().st_size,
+    "architectures": sorted(archs.split()) if archs.strip() else [],
+    "version": version.strip() or None,
+    "source_commit": commit.strip() or None,
+    "model_bundled": mode == "legacy-pair",
+    "model_sha1": "465707469ff3a37a2b9b8d8f89f2f99de7299dac" if mode == "legacy-pair" else None,
+    "license_file": "Contents/Resources/whisper-license.txt" if has_lic == "1" else None,
+    "fixture_file": "Contents/Resources/whisper-self-test.wav" if has_fix == "1" else None,
+    "dependencies": json.loads(deps_raw),
+}
+Path(out_path).write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+PY
+}
+
+verify_bundled_whisper_helper() {
+    local w_bin="$1" res_dir="$2" w_license="$3" expected_mode="$4"
+    if [[ -s "$w_license" ]]; then
+        record_check "helper_whisper_license" "pass" "Bundled whisper-license.txt is present."
+    else
+        record_check "helper_whisper_license" "warn" \
+            "Bundled whisper-cli helper is missing Contents/Resources/whisper-license.txt." \
+            "Copy the whisper LICENSE file into Contents/Resources/whisper-license.txt."
+    fi
+
+    if [[ -s "$res_dir/whisper-self-test.wav" ]]; then
+        record_check "helper_whisper_fixture" "pass" "Bundled whisper-self-test.wav fixture is present."
+    else
+        record_check "helper_whisper_fixture" "warn" \
+            "Bundled whisper-cli helper is missing Contents/Resources/whisper-self-test.wav." \
+            "Copy scripts/fixtures/whisper-self-test.wav into Contents/Resources/whisper-self-test.wav for offline self-test."
+    fi
+
+    if command -v codesign >/dev/null 2>&1; then
+        local helper_sig_err=""
+        if helper_sig_err="$(codesign --verify --strict "$w_bin" 2>&1)"; then
+            record_check "codesign_verify_whisper_cli" "pass" \
+                "Strict codesign verification passed for bundled whisper-cli."
+        else
+            record_check "codesign_verify_whisper_cli" "fail" \
+                "Strict codesign verification failed for whisper-cli: $helper_sig_err" \
+                "Sign Contents/MacOS/whisper-cli before signing Canopy.app."
+        fi
+    fi
+
+    # Dependency inventory check (otool -L) for clean-Mac portability.
+    local deps_json
+    deps_json="$(collect_whisper_deps_json "$w_bin")"
+    local dep_status
+    dep_status="$(/usr/bin/python3 - "$deps_json" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+if not d.get("tool_available"):
+    print("WARN\totool unavailable; cannot audit whisper-cli dynamic library dependencies.")
+elif d.get("parse_error"):
+    print("INFO\twhisper-cli is not a Mach-O binary; skipping otool -L dependency audit.")
+elif d.get("non_system"):
+    print("NON_SYS\t" + ", ".join(d["non_system"][:6]))
+else:
+    n_sys = len(d.get("system", []))
+    n_rel = len(d.get("relocatable", []))
+    print(f"PASS\twhisper-cli links only system/relocatable libraries ({n_sys} system, {n_rel} relocatable).")
+PY
+)"
+    local ds_kind="${dep_status%%$'\t'*}"
+    local ds_msg="${dep_status#*$'\t'}"
+    case "$ds_kind" in
+        PASS) record_check "helper_whisper_deps" "pass" "$ds_msg" ;;
+        INFO) record_check "helper_whisper_deps" "warn" "$ds_msg" ;;
+        WARN) record_check "helper_whisper_deps" "warn" "$ds_msg" ;;
+        NON_SYS)
+            if [[ "$ALLOW_DEV_PATHS" -eq 1 ]]; then
+                record_check "helper_whisper_deps" "warn" \
+                    "whisper-cli links non-system absolute libraries (--allow-dev-paths): $ds_msg" \
+                    "Rebuild whisper-cli statically or relocate dylibs into the bundle before clean-Mac shipping."
+            else
+                record_check "helper_whisper_deps" "fail" \
+                    "whisper-cli links non-system absolute libraries that fail on clean Macs: $ds_msg" \
+                    "Rebuild whisper-cli without Homebrew/user absolute dylib paths or bundle with @rpath/@loader_path."
+            fi
+            ;;
+    esac
+
+    # Optional explicit SHA-256 build pin check.
+    local actual_sha256
+    actual_sha256="$(shasum -a 256 "$w_bin" | awk '{print tolower($1)}')"
+    if [[ -n "$WHISPER_EXPECTED_SHA256" ]]; then
+        local expected_lower
+        expected_lower="$(printf '%s' "$WHISPER_EXPECTED_SHA256" | tr '[:upper:]' '[:lower:]')"
+        if [[ "$actual_sha256" == "$expected_lower" ]]; then
+            record_check "helper_whisper_pin" "pass" "whisper-cli SHA-256 matches pinned CANOPY_WHISPER_SHA256."
+        else
+            record_check "helper_whisper_pin" "fail" \
+                "whisper-cli SHA-256 mismatch (expected $expected_lower, got $actual_sha256)." \
+                "Rebuild or re-stage the pinned whisper-cli binary."
+        fi
+    fi
+
+    # Optional whisper-helper-manifest.json verification.
+    local manifest_path="$res_dir/whisper-helper-manifest.json"
+    if [[ -f "$manifest_path" ]]; then
+        local m_res
+        m_res="$(/usr/bin/python3 - "$manifest_path" "$w_bin" "$expected_mode" "$actual_sha256" "$ALLOW_DEV_PATHS" <<'PY'
+import json, sys
+from pathlib import Path
+
+mp, bp, exp_mode, actual_sha, allow_dev = sys.argv[1:]
+try:
+    m = json.loads(Path(mp).read_text(encoding="utf-8"))
+except Exception as exc:
+    print(f"FAIL\tInvalid whisper-helper-manifest.json: {exc}")
+    sys.exit(0)
+if m.get("schema_version") != 1:
+    print(f"FAIL\tUnsupported whisper-helper-manifest schema_version: {m.get('schema_version')}")
+    sys.exit(0)
+if m.get("mode") != exp_mode:
+    print(f"FAIL\twhisper-helper-manifest mode '{m.get('mode')}' does not match bundle layout '{exp_mode}'.")
+    sys.exit(0)
+if m.get("binary_sha256") != actual_sha:
+    print("FAIL\twhisper-cli SHA-256 does not match whisper-helper-manifest.json.")
+    sys.exit(0)
+actual_size = Path(bp).stat().st_size
+if m.get("binary_size_bytes") != actual_size:
+    print("FAIL\twhisper-cli byte size does not match whisper-helper-manifest.json.")
+    sys.exit(0)
+non_sys = (m.get("dependencies") or {}).get("non_system") or []
+if non_sys and allow_dev != "1":
+    print("FAIL\twhisper-helper-manifest records non-system dependencies: " + ", ".join(non_sys[:4]))
+    sys.exit(0)
+print(f"PASS\tVerified whisper-helper-manifest.json (schema v1, mode={exp_mode}).")
+PY
+)"
+        local m_kind="${m_res%%$'\t'*}"
+        local m_msg="${m_res#*$'\t'}"
+        if [[ "$m_kind" == "PASS" ]]; then
+            record_check "helper_whisper_manifest" "pass" "$m_msg"
+        else
+            record_check "helper_whisper_manifest" "fail" "$m_msg" \
+                "Re-stage whisper-cli cleanly so whisper-helper-manifest.json matches the signed binary."
+        fi
+    else
+        record_check "helper_whisper_manifest" "warn" \
+            "No whisper-helper-manifest.json present (legacy or pre-V04 helper bundle)." \
+            "Re-stage with scripts/bundle.sh to record helper build pin and dependency inventory."
     fi
 }
 
@@ -602,10 +841,10 @@ sign_nested_runtime_binaries() {
 
 emit_report() {
     if [[ "$JSON_OUTPUT" -eq 1 ]]; then
-        /usr/bin/python3 - "$REPORT_FILE" "$MODE" "$REPO_ROOT" "$BUNDLE_DIR" "$SIGN_CLASS" "$SIGN_DETAIL" "$PASS_COUNT" "$WARN_COUNT" "$FAIL_COUNT" <<'PY'
+        /usr/bin/python3 - "$REPORT_FILE" "$MODE" "$REPO_ROOT" "$BUNDLE_DIR" "$SIGN_CLASS" "$SIGN_DETAIL" "$WHISPER_MODE" "$PASS_COUNT" "$WARN_COUNT" "$FAIL_COUNT" <<'PY'
 import json, sys
 
-report_file, mode, repo_root, bundle_dir, sign_class, sign_detail, p, w, f = sys.argv[1:]
+report_file, mode, repo_root, bundle_dir, sign_class, sign_detail, whisper_mode, p, w, f = sys.argv[1:]
 checks = []
 with open(report_file, "r", encoding="utf-8") as fh:
     for line in fh:
@@ -629,6 +868,7 @@ print(json.dumps({
     "bundle_dir": bundle_dir,
     "signing_class": sign_class,
     "signing_identity": sign_detail,
+    "whisper_mode": whisper_mode,
     "counts": {"pass": int(p), "warn": int(w), "fail": int(f)},
     "checks": checks,
 }, indent=2))
@@ -781,14 +1021,50 @@ PLIST
             fi
             "$SCRIPT_DIR/bundle-stage-runtime.sh" "${refresh_args[@]}"
         fi
-        if [[ -n "${CANOPY_WHISPER_DIR:-}" ]]; then
-            model="$CANOPY_WHISPER_DIR/ggml-base.bin"
-            [[ "$(shasum "$model" | cut -d' ' -f1)" == 465707469ff3a37a2b9b8d8f89f2f99de7299dac ]] || exit 1
+        if [[ -n "$WHISPER_HELPER_DIR" && -n "${CANOPY_WHISPER_DIR:-}" && "$WHISPER_HELPER_DIR" != "${CANOPY_WHISPER_DIR}" ]]; then
+            echo "Conflicting whisper directories: CANOPY_WHISPER_HELPER_DIR and CANOPY_WHISPER_DIR are both set to different paths." >&2
+            exit 2
+        fi
+        effective_whisper_dir="${WHISPER_HELPER_DIR:-${CANOPY_WHISPER_DIR:-}}"
+        if [[ -n "$effective_whisper_dir" ]]; then
+            whisper_src_bin="$effective_whisper_dir/build/bin/whisper-cli"
+            if [[ ! -f "$whisper_src_bin" && -f "$effective_whisper_dir/whisper-cli" ]]; then
+                whisper_src_bin="$effective_whisper_dir/whisper-cli"
+            fi
+            [[ -x "$whisper_src_bin" ]] || { echo "Missing executable whisper-cli in $effective_whisper_dir" >&2; exit 1; }
+            if [[ -n "$WHISPER_EXPECTED_SHA256" ]]; then
+                actual_src_sha="$(shasum -a 256 "$whisper_src_bin" | awk '{print tolower($1)}')"
+                expected_src_sha="$(printf '%s' "$WHISPER_EXPECTED_SHA256" | tr '[:upper:]' '[:lower:]')"
+                [[ "$actual_src_sha" == "$expected_src_sha" ]] || {
+                    echo "whisper-cli SHA-256 mismatch (expected $expected_src_sha, got $actual_src_sha)" >&2
+                    exit 1
+                }
+            fi
             mkdir -p "$bundle/Contents/Resources"
-            cp "$model" "$bundle/Contents/Resources/"
-            cp "$CANOPY_WHISPER_DIR/LICENSE" "$bundle/Contents/Resources/whisper-license.txt"
-            cp "$CANOPY_WHISPER_DIR/build/bin/whisper-cli" "$bundle/Contents/MacOS/"
-            sign_path "$bundle/Contents/MacOS/whisper-cli"
+            if [[ -f "$REPO_ROOT/scripts/fixtures/whisper-self-test.wav" ]]; then
+                cp "$REPO_ROOT/scripts/fixtures/whisper-self-test.wav" "$bundle/Contents/Resources/whisper-self-test.wav"
+            fi
+            if [[ "$WHISPER_HELPER_ONLY" -eq 1 ]]; then
+                [[ -s "$effective_whisper_dir/LICENSE" ]] || { echo "Missing LICENSE in $effective_whisper_dir for helper-only bundle." >&2; exit 1; }
+                [[ ! -e "$bundle/Contents/Resources/ggml-base.bin" ]] || {
+                    echo "Refusing helper-only bundle: unexpected ggml-base.bin already present in $bundle/Contents/Resources." >&2
+                    exit 1
+                }
+                cp "$effective_whisper_dir/LICENSE" "$bundle/Contents/Resources/whisper-license.txt"
+                cp "$whisper_src_bin" "$bundle/Contents/MacOS/whisper-cli"
+                chmod +x "$bundle/Contents/MacOS/whisper-cli"
+                sign_path "$bundle/Contents/MacOS/whisper-cli"
+                write_whisper_helper_manifest "$bundle/Contents/MacOS/whisper-cli" "$bundle/Contents/Resources" "helper-only" "$WHISPER_VERSION" "$WHISPER_COMMIT"
+            else
+                model="$effective_whisper_dir/ggml-base.bin"
+                [[ "$(shasum "$model" | cut -d' ' -f1)" == 465707469ff3a37a2b9b8d8f89f2f99de7299dac ]] || exit 1
+                cp "$model" "$bundle/Contents/Resources/"
+                cp "$effective_whisper_dir/LICENSE" "$bundle/Contents/Resources/whisper-license.txt"
+                cp "$whisper_src_bin" "$bundle/Contents/MacOS/whisper-cli"
+                chmod +x "$bundle/Contents/MacOS/whisper-cli"
+                sign_path "$bundle/Contents/MacOS/whisper-cli"
+                write_whisper_helper_manifest "$bundle/Contents/MacOS/whisper-cli" "$bundle/Contents/Resources" "legacy-pair" "$WHISPER_VERSION" "$WHISPER_COMMIT"
+            fi
         fi
     fi
     sign_path "$bundle"

@@ -92,4 +92,103 @@ struct VoiceHandshakeTests {
             #expect(env == custom)
         }
     }
+
+    @Test func helperOnlyBundlePairsWithVerifiedExternalModelAndRejectsUnverifiedPaths() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let binary = root.appendingPathComponent("Contents/MacOS/whisper-cli")
+        let license = root.appendingPathComponent("Contents/Resources/whisper-license.txt")
+        let manifest = root.appendingPathComponent("Contents/Resources/whisper-helper-manifest.json")
+        let externalModel = root.appendingPathComponent("external/ggml-base.bin")
+        let emptyModel = root.appendingPathComponent("external/empty.bin")
+        let symlinkModel = root.appendingPathComponent("external/link.bin")
+        for file in [binary, license, manifest, externalModel] {
+            try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        }
+        try Data("stub".utf8).write(to: binary)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: binary.path)
+        try Data("MIT".utf8).write(to: license)
+        try Data("{}".utf8).write(to: manifest)
+        try Data("verified-bytes".utf8).write(to: externalModel)
+        try Data().write(to: emptyModel)
+        try fm.createSymbolicLink(at: symlinkModel, withDestinationURL: externalModel)
+
+        let discovery = BrainProcessManager.discoverBundledSpeech(in: root)
+        #expect(discovery.mode == .helperOnly)
+        #expect(discovery.helperBinaryPath == binary.path)
+        #expect(discovery.bundledModelPath == nil)
+        #expect(discovery.hasLicense)
+        #expect(discovery.hasHelperManifest)
+        #expect(!discovery.hasSelfTestFixture)
+        #expect(BrainProcessManager.whisperHelper(in: root) == binary)
+        #expect(BrainProcessManager.whisperSelfTestFixture(in: root) == nil)
+        let fixture = root.appendingPathComponent("Contents/Resources/whisper-self-test.wav")
+        try Data("RIFF".utf8).write(to: fixture)
+        #expect(BrainProcessManager.whisperSelfTestFixture(in: root) == fixture)
+        #expect(BrainProcessManager.discoverBundledSpeech(in: root).hasSelfTestFixture)
+
+        // No external model on helper-only bundle -> expose helper binary for Brain
+        // dynamic model discovery while keeping CANOPY_WHISPER_MODEL unset.
+        var env: [String: String] = [:]
+        BrainProcessManager.configureBundledSpeech(in: &env, bundle: root)
+        #expect(env["CANOPY_WHISPER_BIN"] == binary.path)
+        #expect(env["CANOPY_WHISPER_MODEL"] == nil)
+
+        // Invalid external paths (empty, relative, missing, zero-byte, symlink) -> env stays unset.
+        for bad in ["", "relative/ggml-base.bin", root.appendingPathComponent("missing.bin").path, emptyModel.path, symlinkModel.path] {
+            env = [:]
+            BrainProcessManager.configureBundledSpeech(in: &env, bundle: root, verifiedExternalModelPath: bad)
+            #expect(env.isEmpty)
+        }
+
+        // Valid verified external model -> paired with bundled helper.
+        env = [:]
+        BrainProcessManager.configureBundledSpeech(in: &env, bundle: root, verifiedExternalModelPath: externalModel.path)
+        #expect(env["CANOPY_WHISPER_BIN"] == binary.path)
+        #expect(env["CANOPY_WHISPER_MODEL"] == externalModel.path)
+
+        // Explicit env overrides are never overwritten.
+        let explicit = ["CANOPY_WHISPER_BIN": "/custom/whisper-cli"]
+        env = explicit
+        BrainProcessManager.configureBundledSpeech(in: &env, bundle: root, verifiedExternalModelPath: externalModel.path)
+        #expect(env == explicit)
+    }
+
+    @Test func legacyPairHonorsValidExternalModelWithoutSilentFallbackOnInvalidPath() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let binary = root.appendingPathComponent("Contents/MacOS/whisper-cli")
+        let bundledModel = root.appendingPathComponent("Contents/Resources/ggml-base.bin")
+        let externalModel = root.appendingPathComponent("external/ggml-base.bin")
+        for file in [binary, bundledModel, externalModel] {
+            try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        }
+        try Data("stub".utf8).write(to: binary)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: binary.path)
+        try Data("bundled-bytes".utf8).write(to: bundledModel)
+        try Data("external-bytes".utf8).write(to: externalModel)
+
+        let discovery = BrainProcessManager.discoverBundledSpeech(in: root)
+        #expect(discovery.mode == .legacyPair)
+        #expect(discovery.bundledModelPath == bundledModel.path)
+
+        // Invalid external model must NOT silently fall back to bundled model.
+        var env: [String: String] = [:]
+        BrainProcessManager.configureBundledSpeech(in: &env, bundle: root, verifiedExternalModelPath: "/nonexistent/model.bin")
+        #expect(env.isEmpty)
+
+        // Valid external model overrides bundled model when explicitly supplied.
+        env = [:]
+        BrainProcessManager.configureBundledSpeech(in: &env, bundle: root, verifiedExternalModelPath: externalModel.path)
+        #expect(env["CANOPY_WHISPER_BIN"] == binary.path)
+        #expect(env["CANOPY_WHISPER_MODEL"] == externalModel.path)
+
+        // No external model retains legacy bundled pair.
+        env = [:]
+        BrainProcessManager.configureBundledSpeech(in: &env, bundle: root)
+        #expect(env["CANOPY_WHISPER_BIN"] == binary.path)
+        #expect(env["CANOPY_WHISPER_MODEL"] == bundledModel.path)
+    }
 }

@@ -178,5 +178,140 @@ assert m["python"]["version"].startswith("3.11")
 ' "$STAGE_PY/runtime-manifest.json"
 fi
 
+# 12. V04 helper-only, legacy-pair, no-voice, invalid, pin, and manifest checks (offline stubs).
+make_whisper_synth_bundle() {
+    local out_dir="$1"
+    local mode="$2" # none | helper-only | legacy-pair | model-only | nonexec
+    local app="$out_dir/Canopy.app"
+    local fn="$out_dir/FieldNotes.app"
+    rm -rf "$out_dir"
+    for name in Canopy FieldNotes; do
+        local b="$out_dir/$name.app"
+        mkdir -p "$b/Contents/MacOS" "$b/Contents/Resources"
+        cat > "$b/Contents/MacOS/$name" <<'SH'
+#!/bin/sh
+exit 0
+SH
+        chmod +x "$b/Contents/MacOS/$name"
+        cat > "$b/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>$name</string>
+<key>CFBundleIdentifier</key><string>dev.canopy.$name</string>
+<key>CFBundleName</key><string>$name</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>0.1</string>
+<key>LSMinimumSystemVersion</key><string>14.0</string>
+</dict></plist>
+PLIST
+        if [[ "$name" == "Canopy" ]]; then
+            cp "$REPO_ROOT/Resources/hindi.gbnf" "$b/Contents/Resources/"
+            printf 'icon' > "$b/Contents/Resources/Canopy.icns"
+            plutil -insert CFBundleIconFile -string Canopy.icns "$b/Contents/Info.plist"
+            plutil -insert NSMicrophoneUsageDescription -string "Mic test." "$b/Contents/Info.plist"
+            plutil -insert NSScreenCaptureUsageDescription -string "Screen test." "$b/Contents/Info.plist"
+            plutil -insert NSCameraUsageDescription -string "Camera test." "$b/Contents/Info.plist"
+            plutil -insert NSSpeechRecognitionUsageDescription -string "Speech test." "$b/Contents/Info.plist"
+            case "$mode" in
+                helper-only|legacy-pair|nonexec)
+                    cat > "$b/Contents/MacOS/whisper-cli" <<'SH'
+#!/bin/sh
+echo "stub whisper-cli"
+SH
+                    if [[ "$mode" != "nonexec" ]]; then
+                        chmod +x "$b/Contents/MacOS/whisper-cli"
+                    fi
+                    printf 'MIT\n' > "$b/Contents/Resources/whisper-license.txt"
+                    ;;
+            esac
+            if [[ "$mode" == "legacy-pair" || "$mode" == "model-only" ]]; then
+                printf 'stub-model-bytes' > "$b/Contents/Resources/ggml-base.bin"
+            fi
+            if [[ "$mode" == "helper-only" || "$mode" == "legacy-pair" ]]; then
+                codesign --force --sign - "$b/Contents/MacOS/whisper-cli" >/dev/null 2>&1
+                local sha size
+                sha="$(shasum -a 256 "$b/Contents/MacOS/whisper-cli" | awk '{print tolower($1)}')"
+                size="$(wc -c < "$b/Contents/MacOS/whisper-cli" | tr -d ' ')"
+                /usr/bin/python3 - "$b/Contents/Resources/whisper-helper-manifest.json" "$mode" "$sha" "$size" <<'PY'
+import json, sys
+from pathlib import Path
+out, mode, sha, size = sys.argv[1:]
+Path(out).write_text(json.dumps({
+    "schema_version": 1,
+    "mode": mode,
+    "binary_path": "Contents/MacOS/whisper-cli",
+    "binary_sha256": sha,
+    "binary_size_bytes": int(size),
+    "architectures": [],
+    "version": "stub-1.0",
+    "source_commit": "0000000",
+    "model_bundled": mode == "legacy-pair",
+    "model_sha1": None,
+    "license_file": "Contents/Resources/whisper-license.txt",
+    "dependencies": {"tool_available": True, "system": [], "relocatable": [], "non_system": []},
+}, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+PY
+            fi
+        fi
+        codesign --force --sign - "$b" >/dev/null 2>&1 || true
+    done
+}
+
+WH_NONE="$TMP_ROOT/whisper-none"
+make_whisper_synth_bundle "$WH_NONE" "none"
+NONE_JSON="$("$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$WH_NONE" --verify-only --json)"
+assert_ok "no-voice bundle passes with whisper_mode=none" \
+    /usr/bin/python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["whisper_mode"]=="none" and d["counts"]["fail"]==0, d' "$NONE_JSON"
+
+WH_ONLY="$TMP_ROOT/whisper-helper-only"
+make_whisper_synth_bundle "$WH_ONLY" "helper-only"
+ONLY_SHA="$(shasum -a 256 "$WH_ONLY/Canopy.app/Contents/MacOS/whisper-cli" | awk '{print tolower($1)}')"
+ONLY_JSON="$(CANOPY_WHISPER_SHA256="$ONLY_SHA" "$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$WH_ONLY" --verify-only --json)"
+assert_ok "helper-only bundle passes with whisper_mode=helper-only and matching SHA-256 pin" \
+    /usr/bin/python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["whisper_mode"] == "helper-only", d["whisper_mode"]
+assert d["counts"]["fail"] == 0, d
+ids = {c["id"]: c["status"] for c in d["checks"]}
+assert ids.get("helper_whisper_pair") == "pass", ids
+assert ids.get("helper_whisper_pin") == "pass", ids
+assert ids.get("helper_whisper_manifest") == "pass", ids
+' "$ONLY_JSON"
+
+assert_fail "helper-only bundle fails on wrong CANOPY_WHISPER_SHA256 pin" \
+    env CANOPY_WHISPER_SHA256="0000000000000000000000000000000000000000000000000000000000000000" \
+    "$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$WH_ONLY" --verify-only --json
+
+WH_PAIR="$TMP_ROOT/whisper-legacy-pair"
+make_whisper_synth_bundle "$WH_PAIR" "legacy-pair"
+PAIR_JSON="$("$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$WH_PAIR" --verify-only --json)"
+assert_ok "legacy-pair bundle passes with whisper_mode=legacy-pair" \
+    /usr/bin/python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["whisper_mode"]=="legacy-pair" and d["counts"]["fail"]==0, d' "$PAIR_JSON"
+
+WH_MODEL_ONLY="$TMP_ROOT/whisper-model-only"
+make_whisper_synth_bundle "$WH_MODEL_ONLY" "model-only"
+assert_fail "model-only bundle without whisper-cli fails verification" \
+    "$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$WH_MODEL_ONLY" --verify-only --json
+
+WH_NONEXEC="$TMP_ROOT/whisper-nonexec"
+make_whisper_synth_bundle "$WH_NONEXEC" "nonexec"
+assert_fail "non-executable whisper-cli fails verification" \
+    "$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$WH_NONEXEC" --verify-only --json
+
+WH_BAD_MANIFEST="$TMP_ROOT/whisper-bad-manifest"
+make_whisper_synth_bundle "$WH_BAD_MANIFEST" "helper-only"
+/usr/bin/python3 - "$WH_BAD_MANIFEST/Canopy.app/Contents/Resources/whisper-helper-manifest.json" <<'PY'
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+m = json.loads(p.read_text(encoding="utf-8"))
+m["mode"] = "legacy-pair"
+p.write_text(json.dumps(m, indent=2) + "\n", encoding="utf-8")
+PY
+assert_fail "whisper-helper-manifest mode mismatch fails verification" \
+    "$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$WH_BAD_MANIFEST" --verify-only --json
+
 echo "Offline packaging tests: $PASS passed, $FAIL failed"
 [[ "$FAIL" -eq 0 ]]
