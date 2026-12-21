@@ -152,8 +152,11 @@ def load_json(path: Path):
         return json.load(handle)
 
 
+_LOAD_FAILED = object()
+
+
 def read_input(path: Path):
-    """Load JSON or return None after reporting a decode error on stderr."""
+    """Keep a decoded JSON null distinct from a failed read."""
     try:
         return load_json(path)
     except json.JSONDecodeError as exc:
@@ -161,7 +164,11 @@ def read_input(path: Path):
             f"{path}: invalid JSON ({exc.msg}) at line {exc.lineno} column {exc.colno}",
             file=sys.stderr,
         )
-        return None
+    except UnicodeDecodeError:
+        print(f"{path}: invalid UTF-8", file=sys.stderr)
+    except OSError as exc:
+        print(f"{path}: {exc.strerror}", file=sys.stderr)
+    return _LOAD_FAILED
 
 
 def _keys(value):
@@ -318,8 +325,11 @@ def validate_corpus(document) -> list[str]:
             errors.append(f"{request_id} literals must be a list of strings")
         if not _string_dict(request.get("critical_arguments")):
             errors.append(f"{request_id} critical_arguments must be a string map")
+        intent = request.get("intent")
+        if not isinstance(intent, str) or not intent.strip():
+            errors.append(f"{request_id} intent must be a nonempty string")
         target = request.get("target_app")
-        if target is not None and not isinstance(target, str):
+        if "target_app" not in request or (target is not None and not isinstance(target, str)):
             errors.append(f"{request_id} target_app must be a string or null")
         if type(request.get("target_ambiguous")) is not bool:
             errors.append(f"{request_id} target_ambiguous must be a boolean")
@@ -1143,12 +1153,12 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.write("\n")
         return 0
     corpus = read_input(args.corpus)
-    if corpus is None:
+    if corpus is _LOAD_FAILED:
         return 2
     errors = validate_corpus(corpus)
     if errors:
         for error in errors:
-            print(error, file=sys.stderr)
+            print(f"{args.corpus}: {error}", file=sys.stderr)
         return 2
     if args.check_corpus:
         print(f"corpus ok: {len(corpus['requests'])} requests")
@@ -1157,12 +1167,12 @@ def main(argv: list[str] | None = None) -> int:
         print("pass --runs, --check-corpus, or --schema", file=sys.stderr)
         return 2
     document = read_input(args.runs)
-    if document is None:
+    if document is _LOAD_FAILED:
         return 2
     errors = validate_runs(document, corpus)
     if errors:
         for error in errors:
-            print(error, file=sys.stderr)
+            print(f"{args.runs}: {error}", file=sys.stderr)
         return 2
     report = score_packet(corpus, document)
     if args.format == "json":

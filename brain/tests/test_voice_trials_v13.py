@@ -245,6 +245,54 @@ class VoiceTrialsV13Test(unittest.TestCase):
                 self.assertEqual(scorer.main(["--check-corpus", "--corpus", str(corpus_path)]), 2)
             self.assertIn(str(corpus_path), stderr.getvalue())
 
+    def assert_input_error(self, path, message, args):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(scorer.main(args), 2)
+        self.assertIn(str(path), stderr.getvalue())
+        if message:
+            self.assertIn(message, stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+
+    def test_invalid_utf8_null_and_missing_files_identify_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for option in ("--corpus", "--runs"):
+                path = Path(tmp) / (option[2:] + ".json")
+                args = [option, str(path)]
+                if option == "--corpus":
+                    args.append("--check-corpus")
+                self.assert_input_error(path, "", args)
+                for payload, message in ((b"\xff", "invalid UTF-8"), (b"null", "must be an object")):
+                    with self.subTest(option=option, payload=payload):
+                        path.write_bytes(payload)
+                        self.assert_input_error(path, message, args)
+
+    def test_required_reference_fields_checked_before_scoring(self):
+        corpus = json.loads(json.dumps(self.corpus))
+        request = next(row for row in corpus["requests"] if row["target_app"] is None)
+        run = run_for(request)
+        self.assertTrue(scorer._intent_match(request, run))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "corpus.json"
+            runs = Path(tmp) / "runs.json"
+            runs.write_text(json.dumps({"runs": [run]}), encoding="utf-8")
+            missing = object()
+            for field, invalid in (
+                ("intent", (missing, None, [], {}, 42, False, "  ")),
+                ("target_app", (missing, [], {}, 42, False)),
+            ):
+                original = request[field]
+                for value in invalid:
+                    with self.subTest(field=field, row_value=value):
+                        if value is missing:
+                            del request[field]
+                        else:
+                            request[field] = value
+                        path.write_text(json.dumps(corpus), encoding="utf-8")
+                        for mode in (["--check-corpus"], ["--runs", str(runs)]):
+                            self.assert_input_error(path, field, ["--corpus", str(path), *mode])
+                        request[field] = original
+
     def test_conflicting_environment_digest_blocks_signoff(self):
         document = full_packet(self.corpus)
         document["runs"][0]["environment"]["model_sha256"] = "cd" * 32
