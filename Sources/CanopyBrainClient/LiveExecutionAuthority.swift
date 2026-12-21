@@ -48,7 +48,7 @@ public final class LiveExecutionAuthority: Sendable {
     /// A correction fences even commands already queued for the previous turn.
     func received(_ event: BrainServerEvent) {
         switch event {
-        case .disconnected, .liveState("stopped"), .voiceStopped:
+        case .disconnected, .liveState, .voiceStopped, .voiceUnavailable:
             revoke()
         case .taskUpdated("stopped", _):
             state.withLock {
@@ -83,6 +83,8 @@ public final class LiveExecutionAuthority: Sendable {
         checkMonitor()
         return state.withLock { $0.active ? $0.revision : nil }
     }
+
+    var isRevoked: Bool { state.withLock { $0.revoked } }
 
     public var isActive: Bool { activeRevision != nil }
 

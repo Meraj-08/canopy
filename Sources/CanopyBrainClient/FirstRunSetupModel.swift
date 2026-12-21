@@ -921,8 +921,9 @@ public final class FirstRunSetupModel: ObservableObject {
             )
         )
 
-        // 6. Model capabilities & optional consented test payload
-        for role in RouteRole.allCases {
+        // Speech is optional and confirmed separately at capture. Legacy transcription
+        // metadata must neither block typing nor identify an active audio destination.
+        for role in RouteRole.allCases where role != .transcription {
             let route = roleRoutes[role] ?? RouteCatalog.unconfigured(for: role)
             let itemStatus: PreflightItemStatus
             let fix: String?
@@ -1066,7 +1067,7 @@ public final class FirstRunSetupModel: ObservableObject {
     @discardableResult
     public func generateWrittenReadinessSummary() -> String {
         let connectionLine = practiceState.connectionKind.badgeLabel
-        let routeLines = RouteRole.allCases.map { role -> String in
+        let routeLines = RouteRole.allCases.filter { $0 != .transcription }.map { role -> String in
             let r = roleRoutes[role] ?? RouteCatalog.unconfigured(for: role)
             return "- \(role.title): \(r.modelID.isEmpty ? "unconfigured" : r.modelID) [\(r.readiness.status.displayLabel)] (\(r.readiness.reason))"
         }.joined(separator: "\n")
@@ -1078,6 +1079,7 @@ public final class FirstRunSetupModel: ObservableObject {
         Remote Sharing: \(noRemoteSharing ? "Disabled (local-only default)" : "Opted in") · Spend Cap: $\(String(format: "%.2f", maxSpendUSD))
         Usable Modes: \(usableModes)
         AX Read Access: \(permissions.accessibility ? "Granted" : "Not granted") · Drive Input Authority: \(practiceState.liveAuthorityActive ? "Active" : "Inactive")
+        Speech: Check Voice in Settings. Typing remains available.
         Routes:
         \(routeLines)
         Preflight: \(preflightReport?.summaryLine ?? "Not run yet")

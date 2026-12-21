@@ -172,6 +172,8 @@ public enum VoiceControlActivity: Equatable, Sendable {
 package final class VoiceSession: ObservableObject {
     package var resolve: @MainActor () -> ReviewedRoute? = { nil }
     package var contextGuard: @MainActor () -> (@MainActor () -> Bool) = { { true } }
+    package var onEnd: @MainActor () -> Void = {}
+    private var contextWatch: Task<Void, Never>?
     private var validContext: (@MainActor () -> Bool)?
     private var route: ReviewedRoute?
     @Published package private(set) var status = ""
@@ -210,6 +212,8 @@ package final class VoiceSession: ObservableObject {
     func cancel(_ message: String = "", activity: VoiceControlActivity = .idle) {
         hasSound = false
         stoppedActivity = activity
+        if validContext != nil { onEnd() }
+        contextWatch?.cancel()
         state.cancel()
         route = nil
         validContext = nil
@@ -270,6 +274,16 @@ package final class VoiceSession: ObservableObject {
         guard let token = state.begin() else { return nil }
         route = resolve()
         validContext = contextGuard()
+        contextWatch = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+                guard let self, self.state.id == token else { return }
+                if self.validContext?() != true {
+                    self.cancel("The draft or target changed. Record again or keep typing.", activity: .cancelled)
+                    return
+                }
+            }
+        }
         status = "Checking permissions…"
         self.deliver = deliver
         self.requiresWake = requiresWake

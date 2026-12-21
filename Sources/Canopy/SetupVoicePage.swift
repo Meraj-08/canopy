@@ -3,9 +3,7 @@ import CanopyBrainClient
 import Speech
 import SwiftUI
 
-/// Voice preferences that already exist: typed input, an explicit microphone
-/// opt-in, and the transcription route. Replies stay written. Nothing records,
-/// speaks, downloads, or sends while this page is shown.
+/// Voice selection is shared with Settings. No microphone permission is requested here.
 @MainActor
 public struct SetupVoicePage: View {
     @ObservedObject public var model: FirstRunSetupModel
@@ -57,8 +55,8 @@ public struct SetupVoicePage: View {
                 .font(.body).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            if let choice {
-                VoiceOptions(choice: choice)
+            if let choice, model.inputPreferences.microphoneOptIn {
+                VoiceOptions(choice: choice) { SetupVoiceChoice.useTextOnly(model) }
             }
             DisclosureGroup("Language support on this Mac") {
                 languageList.padding(.top, 6)

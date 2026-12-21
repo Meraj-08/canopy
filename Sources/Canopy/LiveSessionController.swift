@@ -174,6 +174,7 @@ final class LiveSessionController: ObservableObject {
         invalidateGuidance: { [weak self] in self?.invalidateGuidance() }
     )
     private let inputDriver = LiveCGEventDriver()
+    private let reviewStop = LiveCGEventDriver()
     private let keychain: any SecretStoring
 
     private var annotationStore = AnnotationStore()
@@ -295,8 +296,14 @@ final class LiveSessionController: ObservableObject {
             if self.reviewedVoice.isActive { self.reviewedVoice.stop() }
         }
         reviewedVoice.resolve = { [weak self] in self?.voiceChoice.reviewed }
+        reviewedVoice.onEnd = { [weak self] in self?.reviewStop.removeEscapeMonitors() }
         reviewedVoice.contextGuard = { [weak self] in
             guard let self else { return { false } }
+            if production {
+                self.reviewStop.installDoubleEscapeMonitor { [weak self] in
+                    self?.reviewedVoice.stop()
+                }
+            }
             let generation = self.generation
             let draftRevision = self.draft.revision
             let target = self.foreground()
@@ -635,6 +642,7 @@ final class LiveSessionController: ObservableObject {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard hudVisible != false, !trimmed.isEmpty, !isRunning, !nativeActionPending,
               grant == nil, !reviewedVoice.isActive else { return false }
+        if micEnabled { emergencyStop(reason: "Switched to typed input") }
         let target = foreground()
         if let (review, selected) = notes {
             guard mode == .dryRun, !liveEnabled,
@@ -1261,7 +1269,7 @@ final class LiveSessionController: ObservableObject {
         do {
             try await observeTarget(on: conn, target: boundTarget)
             guard connection === conn, current == mediaGeneration, micEnabled, !Task.isCancelled else { return }
-            guard voiceChoice.liveRoute(recording: route.recording) == route else {
+            guard authority?.isActive == true, voiceChoice.liveRoute(recording: route.recording) == route else {
                 return emergencyStop(reason: "Voice model no longer available.")
             }
             guard inputMonitor.start(onInterruption: { [weak self] in
@@ -1514,7 +1522,7 @@ final class LiveSessionController: ObservableObject {
             emergencyStop(reason: "Live voice and screen stopped")
 
         case .liveState:
-            break
+            emergencyStop(reason: "Unexpected live voice state.")
 
         case .observationHeld:
             overlayController.clearGuidance()

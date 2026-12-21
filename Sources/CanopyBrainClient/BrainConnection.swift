@@ -225,7 +225,8 @@ public actor BrainConnection {
     public private(set) var routeHandshake: BrainRouteHandshake?
     public private(set) var supportsPlannerSwitch = false
     private var receiveLoopTask: Task<Void, Never>?
-    private var voiceRefreshUnavailable = false
+    private var voiceRefreshUnavailable = true
+    private var voiceGate = VoiceGate.idle
 
     public init(url: URL = URL(string: "ws://127.0.0.1:8765/v1/session")!, ownerToken: String? = nil,
                 authority: LiveExecutionAuthority? = nil) {
@@ -409,8 +410,9 @@ public actor BrainConnection {
                         case .string(let text):
                             if let event = BrainServerEvent.parse(jsonString: text, expectedSession: self.sessionID) {
                                 if case .sessionCreated = event { continue }
-                                authority?.received(event)
-                                continuation.yield(event)
+                                let checked = voiceGate.receive(event)
+                                authority?.received(checked)
+                                continuation.yield(checked)
                             }
                         case .data(let raw):
                             if let frame = try? BinaryMediaFrame.decode(raw), frame.kind == .voiceOut {
@@ -548,6 +550,8 @@ public actor BrainConnection {
 
     public func sendAudioPCM16(_ pcm: Data, seq: UInt32, timestamp: Double = Date().timeIntervalSince1970) async throws {
         guard let task else { throw BrainProtocolError.invalidEnvelope("Not connected") }
+        guard case .listening = voiceGate, state == .connected, !Task.isCancelled,
+              authority?.isRevoked == false else { throw CancellationError() }
         let frame = BinaryMediaFrame(kind: .audioIn, timestamp: timestamp, seq: seq, payload: pcm)
         try await task.send(.data(frame.encode()))
     }
@@ -579,8 +583,14 @@ public actor BrainConnection {
         guard !enabled || !voiceRefreshUnavailable else {
             throw BrainProtocolError.invalidEnvelope("Update Canopy Brain to confirm the voice route before listening")
         }
-        guard enabled else { return try await sendEnvelope(type: "live.stop", data: [:]) }
-        guard let route else { throw BrainProtocolError.invalidEnvelope("Voice selection required") }
+        guard enabled else {
+            voiceGate = .closed
+            return try await sendEnvelope(type: "live.stop", data: [:])
+        }
+        guard let route, voiceGate == .idle, authority?.isActive == true else {
+            throw BrainProtocolError.invalidEnvelope("A new authenticated voice session is required")
+        }
+        voiceGate = .pending(route)
         try await sendEnvelope(type: "live.start", data: ["language_hint": route.language, "voice_route": route.wire])
     }
 
@@ -589,6 +599,7 @@ public actor BrainConnection {
     }
 
     public func stopAndDisconnect() async {
+        voiceGate = .closed
         authority?.revoke()
         receiveLoopTask?.cancel()
         receiveLoopTask = nil

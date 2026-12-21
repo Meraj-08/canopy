@@ -186,7 +186,7 @@ struct CanopyDiagnosticSnapshot: Equatable, Sendable {
         switch microphoneCapture {
         case .off: "Off"
         case .enabled: "Enabled · audio streaming has not started"
-        case .active: "Active · live audio is streaming"
+        case .active: "Active · microphone audio is being captured"
         case .held: "Held"
         case .unknown: "Unknown · inconsistent session state"
         }
@@ -315,8 +315,8 @@ enum CanopyDiagnosticsModel {
             plannerRecipient: planner,
             plannerFallbackRecipient: fallback,
             speechRecipient: liveSession.speechRecipient,
-            microphoneEnabled: liveSession.micEnabled,
-            microphoneStreaming: liveSession.isLiveStreaming,
+            microphoneEnabled: liveSession.micEnabled || liveSession.reviewedVoice.activity == .listening,
+            microphoneStreaming: liveSession.isLiveStreaming || liveSession.reviewedVoice.activity == .listening,
             windowSharingEnabled: liveSession.screenCaptureEnabled,
             target: target,
             localOnly: defaults.bool(forKey: "canopy.localOnly"),

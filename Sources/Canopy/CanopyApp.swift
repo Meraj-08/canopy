@@ -1,5 +1,6 @@
 import AppKit
 import CanopyBrainClient
+import CanopySpeech
 import SwiftUI
 
 @main
@@ -15,7 +16,8 @@ struct CanopyApp: App {
     var body: some Scene {
         // Keep launch free of restorable window scenes, including Settings.
         MenuBarExtra("Canopy", systemImage: "leaf.fill") {
-            MenuBarHost(draft: delegate.liveSession.draft, liveSession: delegate.liveSession, assistant: delegate.assistant,
+            MenuBarHost(draft: delegate.liveSession.draft, liveSession: delegate.liveSession,
+                        choice: delegate.liveSession.voiceChoice, reviewed: delegate.liveSession.reviewedVoice, assistant: delegate.assistant,
                         shortcut: delegate.shortcut, openWorkspace: delegate.openWorkspace,
                         openSetup: delegate.openSetup, openSettings: delegate.openSettings)
         }
@@ -45,6 +47,8 @@ private final class MenuBarPresentation: ObservableObject {
 private struct MenuBarHost: View {
     @ObservedObject var draft: GoalDraft
     @ObservedObject var liveSession: LiveSessionController
+    @ObservedObject var choice: VoiceChoice
+    @ObservedObject var reviewed: VoiceSession
     @ObservedObject var assistant: AssistantPanelController
     @ObservedObject var shortcut: AssistantShortcutController
     var openWorkspace: () -> Void
@@ -94,9 +98,19 @@ private struct MenuBarHost: View {
                     presentation.choosingVoice = false
                 }.padding(.horizontal, 14)
             }
-            if let route = liveSession.confirmedVoice {
-                Text("Listening · Whisper Base · \(VoiceRoute.revision.prefix(8)) · \(route.language)").font(.caption)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(choice.selectionLabel)
+                if let route = liveSession.confirmedVoice {
+                    Text("Listening · Confirmed local Whisper Base · \(VoiceRoute.revision.prefix(8)) · \(route.language)")
+                } else if liveSession.micEnabled {
+                    Text("Waiting for Brain confirmation · Microphone off")
+                } else if reviewed.isActive {
+                    Button("Stop reviewed input") { reviewed.stop() }
+                }
             }
+            .font(.caption)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 14)
             PlannerModelPicker(session: liveSession)
                 .controlSize(.small)
                 .frame(maxWidth: .infinity, alignment: .leading)

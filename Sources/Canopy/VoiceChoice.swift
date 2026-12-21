@@ -32,6 +32,16 @@ final class VoiceChoice: ObservableObject {
         }
     }
 
+    var selectionLabel: String {
+        switch selection.provider {
+        case .typing: return "Voice off · Typing"
+        case .apple: return "Selected · Apple Speech · Review only · \(selection.language.name)"
+        case .whisper:
+            let pin = selection.revision?.prefix(8) ?? ""
+            return "Selected · Whisper Base · \(pin) · \(selection.language.name)"
+        }
+    }
+
     var conflict: Bool {
         selection.conflict(environment: environment, helper: helper, model: lease?.url)
     }
@@ -56,7 +66,7 @@ final class VoiceChoice: ObservableObject {
 
     func choose(_ provider: VoiceSelection.Provider, language: VoiceLanguage) {
         if provider == .apple && !language.onDevice {
-            status = "Apple Speech is unavailable on device for this language."
+            status = "Apple Speech is unavailable for this language. Choose typing or Whisper first."
             return
         }
         if provider == .whisper && verifiedRevision == nil { return }
@@ -135,6 +145,7 @@ final class VoiceChoice: ObservableObject {
     }
 
     func cancel() {
+        guard job != nil else { return }
         job?.cancel()
         finish(operation)
         status = "Cancelled. Your previous choice is unchanged."
@@ -179,15 +190,17 @@ struct VoiceOptions: View {
             } else if choice.selection.provider == .whisper && !choice.busy {
                 Text("Whisper Base unavailable. Verify it again or keep typing.")
             }
-            if !choice.status.isEmpty { Text(choice.status).fixedSize(horizontal: false, vertical: true) }
+            if !choice.status.isEmpty && (choice.busy || choice.lease?.isCurrent != false) {
+                Text(choice.status).fixedSize(horizontal: false, vertical: true)
+            }
             if !compact || (continuous ? choice.liveRoute() == nil : choice.reviewed == nil) {
                 Picker("Language", selection: Binding(get: { language }, set: { next in
                     let provider = choice.selection.provider
-                    choice.choose(provider == .apple && !next.onDevice ? .typing : provider, language: next)
+                    choice.choose(provider, language: next)
                 })) {
                     ForEach(VoiceLanguage.allCases, id: \.self) { Text($0.name).tag($0) }
                 }
-                if !continuous && language.onDevice && choice.selection.provider != .apple {
+                if !continuous && choice.selection.provider != .apple && language.onDevice {
                     Button("Use Apple Speech for review") { choice.choose(.apple, language: language) }
                 }
                 if choice.helper != nil {
