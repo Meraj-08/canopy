@@ -350,7 +350,21 @@ class VoiceInput:
             elif intent.kind == VoiceIntentKind.DESKTOP_COMMAND and intent.payload:
                 await self.on_command(intent.payload)
             elif intent.kind == VoiceIntentKind.GOAL_CORRECTION and intent.payload and goal is self.live.goal and goal:
-                goal.correct_date(intent.payload)
+                correction = goal.correct_date(intent.payload)
+                if correction.kind == "corrected":
+                    await self.on_error(intent.written_reply)
+                elif correction.kind == "review_required":
+                    await self.on_error(written_reply(
+                        intent.language, "The date changed. Review the previous effect in writing before continuing.",
+                        "तारीख़ बदल गई है। आगे बढ़ने से पहले पिछले बदलाव की जाँच करें।",
+                        "Date badal gayi hai. Aage badhne se pehle pichla badlav review karein.",
+                    ))
+                else:
+                    await self.on_error(written_reply(
+                        intent.language, "I can’t replace a date in this goal. Type the full corrected request.",
+                        "इस लक्ष्य में तारीख़ नहीं बदल सकती। पूरा संशोधित अनुरोध लिखें।",
+                        "Is goal mein date replace nahi ho sakti. Puri corrected request type karein.",
+                    ))
             elif intent.reason == "no_dictation_target" and self.on_dictation:
                 await self.on_dictation(result.text, context)
             else:

@@ -152,6 +152,7 @@ struct VoiceTests {
 
     @Test(arguments: [
         "Please stop now!", "Hey Canopy, cancel the current task.", "I’ll take over.",
+        "Canopy, please, halt.", "I will take it from here.", "Stop voice capture.",
         "कैनोपी, कृपया रुको।", "रद्द करो।", "मैं संभाल लूँगी।",
         "Canopy, ruko abhi!", "Cancel karo", "main sambhal lunga."
     ])
@@ -161,10 +162,18 @@ struct VoiceTests {
 
     @Test(arguments: [
         "Stop by the store.", "Do not stop.", "She said stop.", "Dictate stop.",
+        "Please type the word stop.", "Tell them I will take it from here.", "I'll take it from here tomorrow.",
         "रुको मत।", "लिखो रुको।", "Ruko mat.", "Canopy", "Open Safari"
     ])
     func surroundingSpeechDoesNotBecomeAnInterrupt(_ transcript: String) {
         #expect(!SpokenInterrupt.matches(transcript))
+    }
+
+    @Test func conversationalTakeoverWaitsForTheFinalTranscript() {
+        #expect(SpokenInterrupt.matches("Stop.", isFinal: false))
+        #expect(!SpokenInterrupt.matches("I will take it from here", isFinal: false))
+        #expect(SpokenInterrupt.matches("I will take it from here", isFinal: true))
+        #expect(!SpokenInterrupt.matches("I will take it from here tomorrow", isFinal: true))
     }
 
     @Test func wakeAddressMustStartTheRequestAndPreservesThePayload() {

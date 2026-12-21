@@ -44,8 +44,8 @@ class TestContinuousVoiceSafety(VoiceSessionFixture):
         self.session.run_task = AsyncMock()
         await self.listen()
         for seq, (text, confidence, reply) in enumerate((
-            ("Open Safari.", 0.99, "Please confirm your request in writing."),
-            ("Canopy, open Safari.", None, "Please confirm your request in writing."),
+            ("Open Safari.", 0.99, "Start with “Canopy” and repeat, or type your request."),
+            ("Canopy, open Safari.", None, "I couldn’t verify the speech. Record again or type your request."),
             ("कैनोपी, सफारी खोलो।", 0.81, "कृपया अपना अनुरोध लिखकर पुष्टि करें।"),
             ("Canopy, shayad Safari kholo.", 0.99, "Apni request likhkar confirm karein."),
             ("कैनोपी, माँ, सफारी खोलो।", 0.99, "कृपया अपना अनुरोध लिखकर पुष्टि करें।"),
@@ -55,7 +55,7 @@ class TestContinuousVoiceSafety(VoiceSessionFixture):
                 self.recognition(text, confidence=confidence)
                 self.feed(seq)
                 notice = await self.read("error")
-                self.assertEqual(notice.data, {"code": "voice_error", "message": reply})
+                self.assertEqual(notice.data, {"code": "voice_feedback", "message": reply})
                 await self.assert_no_action()
         self.session.run_task.assert_not_called()
 
@@ -69,7 +69,7 @@ class TestContinuousVoiceSafety(VoiceSessionFixture):
         for seq, amplitude in enumerate((350, 700, 1000, 1000), 1):
             self.feed(seq, wave(amplitude) * 45)
         self.feed(5, wave(2750) * 10 + bytes(26 * 960))
-        self.assertEqual((await self.read("error")).data["message"], "Please confirm your request in writing.")
+        self.assertEqual((await self.read("error")).data["message"], "The microphone audio was unclear. Try a quieter spot or type your request.")
         self.stt.transcribe.assert_awaited_once()
         await self.assert_no_action()
 
@@ -85,6 +85,45 @@ class TestContinuousVoiceSafety(VoiceSessionFixture):
         await self.read("task.updated")
         await self.read("budget.update")
         self.session.run_task.assert_awaited_once_with("Safari kholo")
+
+    async def test_written_clarification_allows_a_fresh_addressed_retry_on_the_same_socket(self):
+        self.session.run_task = AsyncMock(return_value={"task": {"status": "preview"}})
+        await self.listen()
+        self.recognition("Canopy, open Calculator", confidence=0.63)
+        self.feed(1)
+        notice = (await self.read("error")).data
+        self.assertEqual(notice["code"], "voice_feedback")
+        self.assertIn("couldn’t verify the words", notice["message"])
+        self.assertTrue(self.session.mic_authorized)
+        await self.assert_no_action()
+
+        self.recognition("Canopy, open Calculator")
+        self.feed(2)
+        request = (await self.read("ax.query")).data["request_id"]
+        self.session.run_task.assert_not_called()
+        self.observe(request)
+        await self.read("task.started")
+        await self.read("task.updated")
+        await self.read("budget.update")
+        self.session.run_task.assert_awaited_once_with("open Calculator")
+
+    async def test_polite_dictation_of_stop_is_reviewed_as_literal_only(self):
+        self.recognition("Canopy, please type the word stop")
+        self.session.run_task = AsyncMock()
+        await self.listen()
+        self.feed(1)
+        request = (await self.read("ax.query")).data["request_id"]
+        self.observe(request)
+        await self.read("task.started")
+        review = (await self.read("confirm.request")).data
+        self.assertEqual(review["command"]["args"], {"text": "stop"})
+        self.assertIsNone(self.session.desktop.pending)
+        self.assertTrue(self.session.mic_authorized)
+        self.submit("confirm.reply", review_id=review["review_id"], approved=False,
+                    target_app=self.app, elements=[self.editor])
+        self.assertEqual((await self.read("task.updated")).data["task"]["status"], "declined")
+        await self.read("budget.update")
+        self.session.run_task.assert_not_called()
 
     async def test_literal_dictation_cannot_become_planner_commands(self):
         literal = 'Open Safari; then cancel.  शुक्रिया'
@@ -135,7 +174,9 @@ class TestContinuousVoiceSafety(VoiceSessionFixture):
                 self.feed(seq)
                 key = (await self.read("ax.query")).data["request_id"]
                 self.observe(key, **overrides)
-                self.assertEqual((await self.read("error")).data["message"], "Apni request likhkar confirm karein.")
+                self.assertEqual((await self.read("error")).data, {
+                    "code": "voice_error", "message": "Apni request likhkar confirm karein.",
+                })
                 await self.assert_no_action()
         self.feed(len(cases) + 1)
         key = (await self.read("ax.query")).data["request_id"]
@@ -209,6 +250,7 @@ class TestContinuousVoiceSafety(VoiceSessionFixture):
             while goal.date != "Friday":
                 await asyncio.sleep(0)
         self.assertEqual(goal.revision, 2)
+        self.assertEqual((await self.read("error")).data["code"], "voice_feedback")
         await self.assert_no_action()
 
     async def test_packet_gap_discards_pending_result_even_if_transcriber_returns_on_cancel(self):

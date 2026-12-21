@@ -41,10 +41,11 @@ _WAKE_PREFIX = re.compile(
     r"^(?:(?:hey|ok|okay|हे|अरे)\s+)?(?:canopy|कैनोपी|कैनेपी)(?:[,.:!?।\s]+|$)", re.I,
 )
 _URGENT_STOP = re.compile(
-    r"(?:(?:please|कृपया) )?"
+    r"(?:(?:please|कृपया)[ ,]+)?"
     r"(?:stop(?: listening| recording| the (?:current )?task)?|"
     r"cancel(?: (?:it|that|recording|the (?:current )?task))?|"
     r"abort|halt|take ?over|(?:i'll|i will|let me) take over|"
+    r"(?P<final_only>stop voice capture|(?:i'll|i will|let me) take it from here)|"
     r"ruko|ruk jao|rok do|band karo|cancel karo|main sambhal lunga|main sambhal lungi|"
     r"रोको|रुको|रुक जाओ|रोक दो|बंद करो|रद्द करो|मैं संभाल लूँगा|मैं संभाल लूँगी)"
     r"(?:[ ,]+(?:now|please|अभी|abhi))?",
@@ -57,11 +58,12 @@ def split_wake_prefix(text: str) -> tuple[str, bool]:
     return command, bool(count)
 
 
-def is_urgent_stop(text: str) -> bool:
-    """A standalone interrupt, including when recognized on a partial transcript."""
+def is_urgent_stop(text: str, *, is_final: bool = True) -> bool:
+    """Match a standalone interrupt. Longer conversational aliases require a final."""
     command, _ = split_wake_prefix(text)
     cleaned = " ".join(command.replace("’", "'").split()).rstrip(" .,!?:।")
-    return _URGENT_STOP.fullmatch(cleaned) is not None
+    match = _URGENT_STOP.fullmatch(cleaned)
+    return match is not None and (is_final or match["final_only"] is None)
 
 
 UNDO_PATTERNS = (
@@ -101,8 +103,8 @@ _WEEKDAYS = {
     for alias in (day.lower(), hindi, roman, roman.replace("var", "war"))
 }
 _DATE_CHANGE = re.compile(
-    r"(?:(?:actually|instead|नहीं|nahi|nahin)[, ]+)?"
-    r"(?:(?P<use>use|make it|change (?:it|the date) to) )?"
+    r"(?:(?:actually|instead|no|नहीं|nahi|nahin)[, ]+)?"
+    r"(?:(?P<use>use|make it|(?:change|switch) (?:it|the date) to) )?"
     r"(?P<day>[^ ]+)"
     r"(?P<suffix> instead| (?:का |को |के लिए |ka |ko |ke liye )?"
     r"(?:कर दो|करो|kar do|karo))?"

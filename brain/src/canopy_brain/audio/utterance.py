@@ -43,7 +43,10 @@ class VoiceIntent:
     editor: str | None = None
 
 
-_DICTATION_PREFIX = re.compile(r"^(?:dictate|type|लिखो|लिखिए|likho|likh do)(?:\s+|$)", re.I)
+_DICTATION_PREFIX = re.compile(
+    r"^(?:(?P<english>(?:please[, ]+)?(?:dictate|type))|लिखो|लिखिए|likho|likh do)(?:\s+|$)", re.I,
+)
+_DICTATION_LABEL = re.compile(r"^the (?:word|phrase|sentence|line)(?:\s+|[.!?]*$)", re.I)
 _BYSTANDER = re.compile(
     r"^(?:(?:hey |hi )?(?:mom|dad|guys|bro|everyone)|माँ|मां|पापा|दोस्तों|"
     r"mummy|papa|yaar)(?=$|[\s,.!?।])", re.I,
@@ -72,7 +75,24 @@ _UNRESOLVED_TARGET = re.compile(
     r"(?:it|this|that|something|things?|whatever|the (?:app|button|file|window|thing))|"
     r"(?:ये|वो|इसे|उसे|यह|वह|ye|woh|isko|usko) (?:खोलो|दिखाओ|kholo|dikhao))$", re.I,
 )
+_CONSEQUENTIAL_REQUEST = re.compile(
+    r"^(?:please[, ]+)?(?:send|publish|post|delete|buy|purchase|pay|transfer|submit)\s+\S", re.I,
+)
 _COMMAND_NEGATION = re.compile(r"(?:^| )(?:नहीं|मत|nahi|nahin|mat)$", re.I)
+
+
+# These messages remain written-only and describe the next step without
+# repeating an untrusted transcript or suggesting that any action was sent.
+_ENGLISH_RECOVERY = {
+    "voice_gate_closed": "Start with “Canopy” and repeat, or type your request.",
+    "low_confidence": "I couldn’t verify the words. Repeat after “Canopy” or type your request.",
+    "noise_floor": "The microphone audio was unclear. Try a quieter spot or type your request.",
+    "missing_voice_evidence": "I couldn’t verify the speech. Record again or type your request.",
+    "invalid_voice_evidence": "I couldn’t verify the speech. Record again or type your request.",
+    "no_dictation_target": "Focus the intended editable field and repeat, or enter the text yourself.",
+    "no_active_goal": "There’s no active voice goal to correct. State the full request in writing.",
+    "compound_command": "Give one spoken command at a time, or type the full request.",
+}
 
 
 def classify_utterance(
@@ -85,11 +105,12 @@ def classify_utterance(
 
     def confirm(reason: str) -> VoiceIntent:
         return VoiceIntent(VoiceIntentKind.WRITTEN_CONFIRMATION, language, written_reply(
-            language, "Please confirm your request in writing.", "कृपया अपना अनुरोध लिखकर पुष्टि करें।",
+            language, _ENGLISH_RECOVERY.get(reason, "Please confirm your request in writing."),
+            "कृपया अपना अनुरोध लिखकर पुष्टि करें।",
             "Apni request likhkar confirm karein.",
         ), reason)
 
-    if is_urgent_stop(transcript):
+    if is_urgent_stop(transcript, is_final=is_final):
         return VoiceIntent(VoiceIntentKind.URGENT_STOP, language, written_reply(
             language, "Stopped.", "रोक दिया गया है।", "Rok diya gaya hai.",
         ), "urgent_stop")
@@ -104,6 +125,12 @@ def classify_utterance(
     lesson_turn = (lesson == "teach" and addressed) or (lesson in ("handoff", "pause", "resume") and context.lesson_active)
     if not (awake or context.push_to_talk or context.dictating or lesson_turn):
         return confirm("voice_gate_closed")
+    # An exact risky verb or unresolved target can only tighten the route.
+    # Dictation without an address remains literal and still needs full evidence.
+    if (awake or context.push_to_talk) and (
+        _UNRESOLVED_TARGET.fullmatch(clean) or _CONSEQUENTIAL_REQUEST.match(clean)
+    ):
+        return confirm("requires_written_confirmation")
     if reason := context.evidence.rejection_reason():
         return confirm(reason)
     if _UNCERTAIN.search(text):
@@ -114,7 +141,11 @@ def classify_utterance(
     directed = awake or context.push_to_talk
     if prefix := _DICTATION_PREFIX.match(text):
         literal = text[prefix.end():]
-        if not context.focused_editor or not literal.strip():
+        if prefix["english"] and (label := _DICTATION_LABEL.match(literal)):
+            literal = literal[label.end():]
+        if not literal.strip():
+            return confirm("ambiguous_request")
+        if not context.focused_editor:
             return confirm("no_dictation_target")
         return VoiceIntent(VoiceIntentKind.DICTATION, language, "", "explicit_dictation",
                            payload=literal, editor=context.focused_editor)
@@ -135,7 +166,7 @@ def classify_utterance(
         ), "date_correction", payload=day)
 
     if (not directed or clean.endswith("?") or TRAILING_INCOMPLETE_RE.search(clean)
-            or _UNRESOLVED_TARGET.fullmatch(clean) or _COMMAND_NEGATION.search(clean)):
+            or _COMMAND_NEGATION.search(clean)):
         return confirm("ambiguous_request")
     if _COMPOUND_COMMAND.search(text):
         return confirm("compound_command")
@@ -197,7 +228,7 @@ class UtteranceTracker:
         self._speculative_sent_text = None
 
     def on_partial(self, text: str, *, now: float | None = None) -> EndpointDecision:
-        if is_urgent_stop(text):
+        if is_urgent_stop(text, is_final=False):
             self.reset()
             intent = classify_utterance(text, is_final=False)
             return EndpointDecision(EndpointState.URGENT_STOP, text, intent.reason, 0.0, intent=intent)

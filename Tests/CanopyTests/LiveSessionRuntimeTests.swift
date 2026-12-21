@@ -30,6 +30,25 @@ struct LiveSessionRuntimeTests {
         }
     }
 
+    @Test func continuousVoiceClarificationStaysVisibleWithoutChangingTaskOrCapture() {
+        let session = LiveSessionController(defaults: settings, foreground: { nil })
+        defer { settings.removePersistentDomain(forName: domain) }
+        let feedback = "Start with Canopy and repeat, or type your request."
+        session.presentVoiceFeedback(feedback)
+        #expect(session.statusLine != feedback)
+
+        session.isLiveStreaming = true
+        let previousState = session.companion.state
+        let previousOutcome = session.companion.outcome
+        session.presentVoiceFeedback(feedback)
+        #expect(session.statusLine == feedback)
+        #expect(session.companion.statusText == feedback)
+        #expect(session.companion.state == previousState && session.companion.outcome == previousOutcome)
+        #expect(session.isLiveStreaming && !session.isRunning)
+        let activity = HUDActivity.resolve(companion: session.companion, liveMic: true)
+        #expect(activity == .reply && !activity.hidesSessionDetails)
+    }
+
     @Test func demoReflectsSelectedPlannerWithoutPromotingTheMode() {
         let defaults = settings
         defer { defaults.removePersistentDomain(forName: domain) }

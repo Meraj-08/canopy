@@ -60,6 +60,7 @@ public enum BrainServerEvent: Sendable, Equatable {
     case voiceReady(VoiceRoute)
     case voiceStopped(message: String)
     case voiceUnavailable(String)
+    case voiceFeedback(String)
     case voiceOut(pcm16: Data, seq: UInt32)
     case observationHeld(generation: UInt64, reason: String)
     case plannerModelSwitch(id: UUID, status: String, model: PlannerModelSelection?, code: String?)
@@ -214,11 +215,15 @@ public enum BrainServerEvent: Sendable, Equatable {
             return .plannerModelActive(model)
 
         case "error":
-            if data["code"] as? String == "voice_unavailable" {
-                return .voiceUnavailable(data["message"] as? String ?? "Voice input unavailable")
+            let message = data["message"] as? String
+            switch data["code"] as? String {
+            case "voice_unavailable":
+                return .voiceUnavailable(message ?? "Voice input unavailable")
+            case "voice_feedback":
+                return .voiceFeedback(message ?? "Repeat the voice request or type it.")
+            default:
+                return .error(message ?? "Unknown brain error")
             }
-            let msg = (data["message"] as? String) ?? "Unknown brain error"
-            return .error(msg)
 
         default:
             return nil

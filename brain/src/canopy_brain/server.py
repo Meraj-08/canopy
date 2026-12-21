@@ -1782,12 +1782,16 @@ class CanopyBrainServer:
         async def voice_error(message: str) -> None:
             await emit("error", {"code": "voice_error", "message": message})
 
+        async def voice_feedback(message: str) -> None:
+            # No target observation or native grant was admitted for this feedback.
+            await emit("error", {"code": "voice_feedback", "message": message})
+
         async def voice_dictation(text: str, context: VoiceContext) -> None:
             nonlocal worker
             if not session.mic_authorized or current_lesson:
                 return
             if not refresh_voice or session.mode not in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND):
-                await voice_error(classify_utterance(text, context).written_reply)
+                await voice_feedback(classify_utterance(text, context).written_reply)
             elif worker and not worker.done():
                 await emit("error", {"code": "busy", "message": "A task is already running"})
             else:
@@ -1813,7 +1817,7 @@ class CanopyBrainServer:
                 on_command=lambda text: start(text, speech=True),
                 lesson_active=lambda: current_lesson is not None,
                 on_interrupt=interrupt,
-                on_error=voice_error,
+                on_error=voice_feedback,
                 on_stop=spoken_stop,
                 on_dictation=voice_dictation,
                 **({"stt": recognizer} if recognizer else {}),

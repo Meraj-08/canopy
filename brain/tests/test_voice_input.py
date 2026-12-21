@@ -206,6 +206,18 @@ class TestVoiceInput(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(self.commands.empty())
 
     @unittest.skipUnless(os.name == "posix", "Uses a shebang-based mock CLI")
+    async def test_invalid_local_output_never_treats_stdout_as_a_spoken_stop(self):
+        from canopy_brain.audio import LocalWhisperSTT
+
+        with tempfile.TemporaryDirectory() as td:
+            model = Path(td, "model")
+            model.touch()
+            binary = Path(td, "recognizer")
+            binary.write_text(f"#!{sys.executable}\nprint('Stop')\n")
+            binary.chmod(0o700)
+            with self.assertRaisesRegex(RuntimeError, "Invalid local Whisper transcript"):
+                await LocalWhisperSTT(binary, model).transcribe(SENTENCE, sample_rate=24000, language_hint="en")
+
     async def test_whisper_subprocess_receives_mono_16khz_and_deletes_temporary_clip(self):
         with tempfile.TemporaryDirectory() as td:
             model = Path(td, "model")

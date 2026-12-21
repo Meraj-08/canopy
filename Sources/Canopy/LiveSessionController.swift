@@ -1445,7 +1445,7 @@ final class LiveSessionController: ObservableObject {
             case .lesson, .sessionCreated, .plannerModelActive, .budgetUpdate, .privacyRedacted, .disconnected, .observationHeld,
                  .voiceStopped, .liveState, .voiceUnavailable: break
             case .execute(let command) where command.kind == "lesson_press" && lesson?.phase == .ready: break
-            case .statusUpdate, .assistantText, .drawAnnotation, .drawElement, .voiceOut: return
+            case .statusUpdate, .assistantText, .drawAnnotation, .drawElement, .voiceOut, .voiceFeedback: return
             default:
                 return emergencyStop(reason: "Lesson interrupted. Check the target.")
             }
@@ -1672,6 +1672,9 @@ final class LiveSessionController: ObservableObject {
             // Live replies are text only. PCM neither plays nor drives the face.
             break
 
+        case .voiceFeedback(let message):
+            presentVoiceFeedback(message)
+
         case .error(let msg):
             overlayController.clearGuidance()
             statusLine = "Error: \(msg)"
@@ -1689,6 +1692,14 @@ final class LiveSessionController: ObservableObject {
         }
     }
 
+
+    func presentVoiceFeedback(_ message: String) {
+        guard isLiveStreaming,
+              !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        statusLine = message
+        companion.displayVoiceFeedback(message)
+        overlayController.update(annotations: annotationStore.items, companion: companion)
+    }
 
     // MARK: - Interactive teaching
 
