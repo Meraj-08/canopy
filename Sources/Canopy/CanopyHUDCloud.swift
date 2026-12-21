@@ -117,6 +117,9 @@ struct PipPortrait: View, Animatable {
 
     private var bubbles: some View {
         Canvas { context, _ in
+            // Keep the original 60-point coordinates centered, with room for the
+            // largest sphere's right edge at 62.15 even when the renderer clips.
+            context.translateBy(x: 4, y: 0)
             let spheres: [(CGFloat, CGFloat, CGFloat)] = [(46, 16, 1.95), (51, 12.5, 3.08), (57.5, 8.5, 4.65)]
             for (index, sphere) in spheres.enumerated() {
                 let (x, y, radius) = sphere
@@ -129,7 +132,7 @@ struct PipPortrait: View, Animatable {
                              center: CGPoint(x: x - 0.34 * r, y: rect.midY - 0.46 * r),
                              startRadius: 0, endRadius: 1.35 * r))
             }
-        }.frame(width: 60, height: 60)
+        }.frame(width: 68, height: 60).clipped()
     }
 
     private func attentiveFace(listening: Bool, nod: CGFloat) -> some View {

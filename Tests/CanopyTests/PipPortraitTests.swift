@@ -1,4 +1,5 @@
 import AppKit
+import CanopyOverlay
 import SwiftUI
 import Testing
 @testable import Canopy
@@ -9,6 +10,64 @@ struct PipPortraitTests {
         let renderer = ImageRenderer(content: content.frame(width: 72, height: 57))
         renderer.scale = scale
         return NSBitmapImageRep(cgImage: try #require(renderer.cgImage))
+    }
+
+    @Test(arguments: [1, 2])
+    func nineCompactPortraitsStayDistinctAndMatchTheirDisclosures(scale: Int) throws {
+        var model = CompanionModel()
+        var silhouettes = Set<Set<Int>>()
+        func check(_ activity: HUDActivity, _ title: String, hidesDetails: Bool = false) throws {
+            #expect(activity.label.title == title)
+            #expect(activity.hidesSessionDetails == hidesDetails)
+            // Measure the intrinsic view rather than imposing the button dimensions.
+            let renderer = ImageRenderer(content: CanopyHUDCloud(activity: activity))
+            renderer.scale = CGFloat(scale)
+            let image = NSBitmapImageRep(cgImage: try #require(renderer.cgImage))
+            #expect(image.pixelsWide <= 72 * scale && image.pixelsHigh <= 57 * scale)
+            // Compare visible dark marks, ignoring changes in grain, shadow and PNG metadata.
+            var ink = Set<Int>()
+            for y in 0..<image.pixelsHigh {
+                for x in 0..<image.pixelsWide {
+                    guard let pixel = image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                    if pixel.alphaComponent > 0.8 && max(pixel.redComponent, pixel.greenComponent, pixel.blueComponent) < 0.55 {
+                        ink.insert(y * image.pixelsWide + x)
+                    }
+                }
+            }
+            #expect(ink.count > 20 * scale * scale)
+            let distinct = silhouettes.insert(ink).inserted
+            #expect(distinct, "Duplicate portrait for \(title)")
+        }
+
+        try check(.resolve(companion: model), "Ready")
+        try check(.resolve(companion: model, voice: .listening), "Listening", hidesDetails: true)
+        try check(.resolve(companion: model, voice: .listening, hasSound: true), "Listening", hidesDetails: true)
+        let reduced = HUDActivity.resolve(companion: model, voice: .listening, hasSound: true, reduceMotion: true)
+        let still = try render(CanopyHUDCloud(activity: reduced), scale: CGFloat(scale))
+        let quiet = try render(CanopyHUDCloud(activity: .listening), scale: CGFloat(scale))
+        #expect(still.tiffRepresentation == quiet.tiffRepresentation)
+
+        for (phase, title): (CompanionState, String) in [
+            (.thinking, "Thinking"), (.acting, "Working"), (.confirming, "Waiting for review")
+        ] {
+            model.transition(to: phase)
+            try check(.resolve(companion: model, running: true), title)
+        }
+        for (receipt, title) in [("stopped", "Stopped"), ("blocked", "Blocked"),
+                                 ("unverified", "Unverified"), ("completed", "Finished")] {
+            model.finishTask(status: receipt, text: "Waiting for review", listening: false)
+            try check(.resolve(companion: model), title)
+        }
+    }
+
+    @Test func settledThinkingBubbleHasBothOuterEdges() throws {
+        let image = try render(CanopyHUDCloud(activity: .thinking))
+        // At 2× the largest disk is centered at (125.5, 13) with radius 9.6.
+        // The previous 60-point canvas ended near x=131, inside the disk.
+        for x in 117...133 {
+            let pixel = try #require(image.colorAt(x: x, y: 13)?.usingColorSpace(.sRGB))
+            #expect(pixel.alphaComponent > 0.9 && pixel.blueComponent > 0.85, "Missing bubble at x=\(x)")
+        }
     }
 
     @Test(arguments: [1, 2])
