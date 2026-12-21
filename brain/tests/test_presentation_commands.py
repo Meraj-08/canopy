@@ -1,10 +1,18 @@
-"""Protocol coverage for native controls. No desktop driver or provider calls."""
+"""Protocol coverage for native controls. No desktop driver or provider calls.
+
+After reviewing an intentional selection grammar change, regenerate with
+python3 brain/tests/test_presentation_commands.py --write-fixture
+and run both this suite and AXPresentationPolicyTests.
+"""
+import json
 from pathlib import Path
 import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from canopy_brain.commands import CommandKind, CommandParseError, SELECTION_KEYS, parse_command
+from canopy_brain.commands import (
+    CommandKind, CommandParseError, SELECTION_KEYS, _REPEATABLE_KEYS, is_selection_shortcut, parse_command,
+)
 from canopy_brain.instant import match_instant_command
 from canopy_brain.protocol import AXElement, ExecutionMode
 from canopy_brain.safety import SafetyDecision, SafetyGate
@@ -18,6 +26,26 @@ ELEMENTS = {
     3: AXElement(3, "AXButton", "Show Sidebar", (1, 2, 3, 4)),
     4: AXElement(4, "AXTextArea", "Document", (1, 2, 3, 4), focused=True),
 }
+
+PRESS_FIXTURE = Path(__file__).resolve().parents[2] / "protocol" / "press-selection.json"
+INVALID_REPEATS = {
+    "right x0", "up x1", "up x01", "down x21", "cmd+a x2", "cmd+right x2",
+    "return x2", "cmd+v x2", "left x2 x3", "shift+shift+right x2", "option+cmd+left x5",
+    "option+left x2;",
+}
+
+
+def press_fixture() -> bytes:
+    # Derive cases from the grammar, never from the validator's verdict.
+    accepted = SELECTION_KEYS | {f"{key} x{n}" for key in _REPEATABLE_KEYS for n in (2, 20)}
+    rejected = INVALID_REPEATS | {f"{key} x2" for key in SELECTION_KEYS - _REPEATABLE_KEYS} | {
+        "left x1", "right x01", "right x21", "right x+2", "option+cmd+up",
+        "shift+right x2 x3", "shift+shift+up", "down x2\ncmd+w", "shift+right  x2",
+        "right x999999999999999999999", "cmd+q", "cmd+v", "cmd+c", "cmd+w", "cmd+tab",
+        "cmd+a+return", "cmd+z", "return",
+    }
+    cases = {"accepted": sorted(accepted), "rejected": sorted(rejected)}
+    return (json.dumps(cases, indent=2) + "\n").encode()
 
 
 class PresentationGrammarTests(unittest.TestCase):
@@ -72,9 +100,7 @@ class PresentationGrammarTests(unittest.TestCase):
                 self.assertEqual(match.commands[0].to_wire("c")["args"], {"keys": expected})
 
     def test_repeats_cannot_escape_selection_grammar(self):
-        for invalid in ["right x0", "up x1", "up x01", "down x21", "cmd+a x2",
-                        "cmd+right x2", "return x2", "cmd+v x2", "left x2 x3",
-                        "shift+shift+right x2", "option+cmd+left x5", "option+left x2;"]:
+        for invalid in sorted(INVALID_REPEATS):
             with self.subTest(invalid=invalid):
                 with self.assertRaises(CommandParseError):
                     parse_command("press " + invalid)
@@ -95,6 +121,29 @@ class PresentationGrammarTests(unittest.TestCase):
 class PresentationScopeTests(unittest.TestCase):
     def setUp(self):
         self.gate = SafetyGate(target_app=APP, drive_consent=True)
+
+    def test_press_selection_contract(self):
+        fixture = PRESS_FIXTURE.read_bytes()
+        self.assertEqual(fixture, press_fixture(),
+                         "Regenerate with python3 brain/tests/test_presentation_commands.py --write-fixture")
+        cases = json.loads(fixture)
+        for keys in cases["accepted"]:
+            with self.subTest(keys=keys):
+                self.assertTrue(is_selection_shortcut(keys))
+                command = parse_command("press #4 " + keys)
+                wire = command.to_wire("c")
+                self.assertEqual((wire["kind"], wire["element"], wire["args"]), ("press", 4, {"keys": keys}))
+                result = self.gate.evaluate(command, mode=ExecutionMode.BACKGROUND, elements=ELEMENTS, active_app=APP)
+                self.assertEqual(result.decision, SafetyDecision.ALLOW)
+        for keys in cases["rejected"]:
+            with self.subTest(keys=keys):
+                self.assertFalse(is_selection_shortcut(keys))
+                # Bypass parser normalization to check the exact wire value.
+                command = parse_command("press #4 right")
+                command.args["keys"] = keys
+                result = self.gate.evaluate(command, mode=ExecutionMode.BACKGROUND, elements=ELEMENTS, active_app=APP)
+                # Global shortcuts such as cmd+q may require confirmation instead.
+                self.assertNotEqual(result.decision, SafetyDecision.ALLOW)
 
     def evaluate(self, line, app=APP, mode=ExecutionMode.BACKGROUND, elements=None):
         return self.gate.evaluate(parse_command(line), mode=mode,
@@ -157,3 +206,10 @@ class PresentationDispatchTests(unittest.IsolatedAsyncioTestCase):
             task = (await session.run_task(line))["task"]
             self.assertEqual(task["status"], "denied")
             self.assertEqual(task["commands_dispatched"], 0)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--write-fixture"]:
+        PRESS_FIXTURE.write_bytes(press_fixture())
+    else:
+        unittest.main()

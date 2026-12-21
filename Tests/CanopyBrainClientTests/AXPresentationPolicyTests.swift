@@ -220,23 +220,37 @@ struct AXPresentationPolicyTests {
                 NSRange(location: 0, length: 0))
     }
 
-    @Test func rejectMalformedOrOutOfBoundsRepeats() {
+    @Test func pressSelectionContract() throws {
+        struct Cases: Decodable {
+            let accepted, rejected: [String]
+        }
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let data = try Data(contentsOf: root.appending(path: "protocol/press-selection.json"))
+        let cases = try JSONDecoder().decode(Cases.self, from: data)
+        try #require(!cases.accepted.isEmpty && !cases.rejected.isEmpty)
+
+        // Keep 20+ words and lines on each side so a text boundary cannot mask a bad chord.
+        let side = String(repeating: "word\n", count: 21)
+        let value = side + "one two" + side
+        let caret = NSRange(location: side.utf16.count + 4, length: 0)
+        for keys in cases.accepted {
+            #expect(Policy.selection(keys: keys, value: value, current: caret) != nil, "Rejected \(keys)")
+        }
+        for keys in cases.rejected {
+            #expect(Policy.selection(keys: keys, value: value, current: caret) == nil, "Accepted \(keys)")
+        }
+    }
+
+    @Test func selectionAtTextBoundaries() {
         let value = String(repeating: "a", count: 20)
         let start = NSRange(location: 0, length: 0)
         #expect(Policy.selection(keys: "right x20", value: value, current: start) ==
                 NSRange(location: 20, length: 0))
-        for keys in ["cmd+a x2", "right x0", "left x1", "right x01", "right x21", "right x+2",
-                     "option+cmd+up", "shift+right x2 x3", "return x2", "shift+shift+up",
-                     "down x2\ncmd+w", "shift+right  x2", "right x999999999999999999999"] {
-            #expect(Policy.selection(keys: keys, value: value, current: start) == nil)
-        }
+        #expect(Policy.selection(keys: "left", value: value, current: start) == nil)
     }
 
-    @Test func noGlobalInputOrInvalidRanges() {
-        let caret = NSRange(location: 0, length: 0)
-        for keys in ["cmd+q", "cmd+v", "cmd+c", "cmd+w", "cmd+tab", "cmd+a+return", "cmd+z", "return", "left"] {
-            #expect(Policy.selection(keys: keys, value: "Hello", current: caret) == nil)
-        }
+    @Test func rejectInvalidEditorRanges() {
         for range in [NSRange(location: NSNotFound, length: 0), NSRange(location: 1, length: Int.max),
                       NSRange(location: 1, length: 0), NSRange(location: 3, length: 0)] {
             #expect(Policy.selection(keys: "cmd+a", value: "👋", current: range) == nil)
