@@ -1280,7 +1280,9 @@ class CanopyBrainServer:
                 if (len(self.owner_token) >= 32 and self.host in LOOPBACK_HOSTS
                         and isinstance(requested, list) and "planner.model.switch" in requested):
                     reply["capabilities"].append("planner.model.switch")
-                if (not local_only and self.host in LOOPBACK_HOSTS
+                # No verified Live route currently supports the required written-only
+                # output. Shared media remains available only to injected fixtures.
+                if (self.realtime_hints_connector is not None and not local_only and self.host in LOOPBACK_HOSTS
                         and isinstance(requested, list) and HINTS_CAPABILITY in requested):
                     reply["capabilities"].append(HINTS_CAPABILITY)
                 session.permits = PermitIssuer(secret=key)
@@ -1378,6 +1380,9 @@ class CanopyBrainServer:
                 return
             if hints is not None and (hints.is_active or (hint_job and not hint_job.done())):
                 await emit_hints_error("busy", "Realtime hints are already running.")
+                return
+            if data.get("allow_audio_input") is True and not session.mic_authorized:
+                await emit_hints_error("capture_blocked", "Microphone access is required.")
                 return
             if data.get("allow_screen_frames") is True and (
                 not screen_binding or not session.screen_authorized or session.capture_held
@@ -1901,7 +1906,7 @@ class CanopyBrainServer:
                     if not (session.desktop and session.desktop.receive(env)) and not confirmed:
                         await emit("error", {"code": "unexpected_result", "message": "No matching action"})
                 elif env.type == "ax.invalidated":
-                    if bind_observation and self.owner_token and env.session == session.session_id:
+                    if (bind_observation or hints_enabled) and self.owner_token and env.session == session.session_id:
                         accept_screen = False
                         session.invalidate_observation()
                         screen_binding = None
@@ -1985,6 +1990,8 @@ class CanopyBrainServer:
                         voice.supersede()
                     if "mic_authorized" in env.data:
                         session.mic_authorized = env.data.get("mic_authorized") is True
+                        if not session.mic_authorized and hints and hints.config.allow_audio_input:
+                            await stop_hints("microphone_revoked")
                     if "screen_authorized" in env.data:
                         session.screen_authorized = env.data.get("screen_authorized") is True
                     bounds_raw = env.data.get("window_bounds")

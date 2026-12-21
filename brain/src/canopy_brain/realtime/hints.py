@@ -301,21 +301,8 @@ class RealtimeHintEvent:
         }
 
 
-async def _default_ws_connector(url: str, headers: dict[str, str], max_size: int) -> AsyncWebSocket:
-    """Production WebSocket connector (TLS verified, no implicit proxy, bounded frame size)."""
-    return await websockets.connect(
-        url,
-        additional_headers=headers or None,
-        proxy=None,
-        max_size=max_size,
-        max_queue=8,
-        open_timeout=10.0,
-        close_timeout=3.0,
-    )
-
-
 class RealtimeHintsController:
-    """Production opt-in bidirectional WebSocket controller for Pip written hints."""
+    """One-shot HTTPS questions. Shared media requires an injected fixture transport."""
 
     def __init__(
         self,
@@ -339,7 +326,7 @@ class RealtimeHintsController:
         self.feature_budget = BudgetGuard(max_usd=max(0.0, float(config.max_session_usd)), strict_cap=True)
         self.privacy = privacy if privacy is not None else PrivacyShield()
         self.injection_guard = injection_guard if injection_guard is not None else PromptInjectionGuard()
-        self._ws_connector: WSConnector = ws_connector or _default_ws_connector
+        self._ws_connector = ws_connector
         self._on_hint = on_hint
         self._on_state = on_state
         self._on_error = on_error
@@ -543,7 +530,7 @@ class RealtimeHintsController:
                 or not self._question_only or self.provider_name != WRITTEN_PROVIDER
                 or not isinstance(question, str) or not question.strip()
                 or len(question.encode()) > 512
-                or any(unicodedata.category(ch).startswith("C") for ch in question)):
+                or any(unicodedata.category(ch).startswith("C") or ch in "\u2028\u2029" for ch in question)):
             raise HintsConsentError("Invalid written question")
         scrubbed, _ = self.privacy.scrub_text(question)
         _, findings = self.injection_guard.quarantine(question)
@@ -572,12 +559,24 @@ class RealtimeHintsController:
                     if self.bytes_received > self.config.max_inbound_bytes:
                         raise ValueError("Oversized written response")
                     data.extend(chunk)
-        candidate, = json.loads(data)["candidates"]
+        response_data = json.loads(data)
+        candidate, = response_data["candidates"]
         parts = candidate["content"]["parts"]
         if (candidate.get("finishReason") != "STOP" or not parts
                 or any(set(part) - {"text", "thoughtSignature"} or not isinstance(part.get("text"), str)
                        for part in parts)):
             raise ValueError("Expected a final text response")
+        # Total includes any billed thinking. The display text is deliberately truncated
+        # and cannot establish spend. Keep both reservations pending for unknown usage.
+        usage = response_data.get("usageMetadata") or {}
+        prompt = usage.get("promptTokenCount")
+        total = usage.get("totalTokenCount")
+        if type(prompt) is int and type(total) is int and 0 < prompt < total:
+            self.bridge.settle_turn(prompt, total - prompt)
+            self._settle_parent_budget(prompt, total - prompt)
+        else:
+            self.bridge.release_turn("usage_unavailable")
+            self._release_parent_budget("usage_unavailable")
         self._partial_buffer.append("".join(part["text"] for part in parts))
         await self._flush_hint(turn_complete=True, expected_epoch=0, expected_gen=1)
         if not self.hints_emitted:
@@ -608,6 +607,8 @@ class RealtimeHintsController:
             await self._emit_state("ready")
             return self.state_payload("ready")
 
+        if self._ws_connector is None:
+            raise HintsConsentError("Shared media hints are unavailable without a verified text-output Live route")
         if url_override is not None:
             # Used for local loopback fixture servers only; still validated by EgressPolicy.
             url = url_override
@@ -851,11 +852,11 @@ class RealtimeHintsController:
         if len(self._emitted_hints) > 64:
             self._emitted_hints.pop(0)
         if turn_complete:
-            # Estimate conservative token usage from text length for settlement.
-            est_out = max(1, len(sanitized) // 4)
-            est_in = min(self.config.max_in_tokens_per_turn, max(16, self.bytes_sent // 32))
-            self.bridge.settle_turn(est_in, est_out)
-            self._settle_parent_budget(est_in, est_out)
+            if not self._question_only:
+                est_out = max(1, len(sanitized) // 4)
+                est_in = min(self.config.max_in_tokens_per_turn, max(16, self.bytes_sent // 32))
+                self.bridge.settle_turn(est_in, est_out)
+                self._settle_parent_budget(est_in, est_out)
             self._reset_partial_buffer()
             if self.bridge.state == RealtimeSessionState.ACTIVE:
                 self.bridge.state = RealtimeSessionState.READY
@@ -996,6 +997,9 @@ class RealtimeHintsController:
         info = self.bridge.stop(reason=reason)
         self._stopped_event.set()
 
+        # A stalled media send must be cancelled before yielding to send a stop frame.
+        if self._sender_task and self._sender_task is not asyncio.current_task():
+            self._sender_task.cancel()
         ws = self._ws
         self._ws = None
         cancel_payload = info.get("cancel_payload")
