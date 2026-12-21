@@ -50,6 +50,41 @@ struct PipWatchTests {
         #expect(throws: (any Error).self) { try PipWatchReader.clippedRegion(.zero, within: clip) }
     }
 
+    @Test func clippedIndicatorDoesNotConflictInEitherOrder() throws {
+        let viewport = CGRect(x: 0, y: 0, width: 200, height: 80)
+        let inside = CGRect(x: 5, y: 5, width: 100, height: 20)
+        let outside = inside.offsetBy(dx: 0, dy: 90)
+        for frames in [[inside, outside], [outside, inside]] {
+            var found = false
+            for frame in frames {
+                guard try PipWatchReader.clippedRegion(frame, within: viewport) != nil else { continue }
+                found = try PipWatchReader.candidate(kind: .download, labels: ["Downloading"],
+                                                     alreadyMatched: found) == .running
+            }
+            #expect(found)
+        }
+    }
+
+    @Test func reusedLabelCannotConfirmAnotherProgressControl() async throws {
+        let window = try target()
+        let label = AXUIElementCreateApplication(100_003)
+        let first = PipWatchHandle(label, progress: AXUIElementCreateApplication(100_004))
+        let next = PipWatchHandle(label, progress: AXUIElementCreateApplication(100_005))
+        #expect(first != next)
+        #expect(first != PipWatchHandle(label))
+        var reads = 0
+        let watch = PipWatchController(wait: {}, observeFocus: { _, _ in {} }, read: { _, _ in
+            reads += 1
+            return PipWatchReading(handle: reads == 1 ? first : next, signal: reads == 1 ? .running : .completed)
+        })
+        watch.prepare(window)
+        let task = try #require(watch.start(.download, hints: false) { window })
+        await task.value
+        #expect(reads == 2)
+        guard case .notice(let message) = watch.phase else { Issue.record("Expected stop"); return }
+        #expect(message.hasPrefix("Watch stopped"))
+    }
+
     @Test func focusRoundTripBetweenPollsRevokesWatch() async throws {
         let window = try target()
         var changed: PipWatchFocus.Callback?

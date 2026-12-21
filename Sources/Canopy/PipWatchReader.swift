@@ -6,8 +6,16 @@ import Foundation
 // Immutable AX identity only. Reads run serially off the UI actor; no AX writes or actions.
 struct PipWatchHandle: @unchecked Sendable, Equatable {
     let element: AXUIElement
-    init(_ element: AXUIElement) { self.element = element }
-    static func == (lhs: Self, rhs: Self) -> Bool { CFEqual(lhs.element, rhs.element) }
+    let progress: AXUIElement?
+
+    init(_ element: AXUIElement, progress: AXUIElement? = nil) {
+        self.element = element
+        self.progress = progress
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        CFEqual(lhs.element, rhs.element) && lhs.progress == rhs.progress
+    }
 }
 
 struct PipWatchReading: Sendable {
@@ -123,13 +131,13 @@ struct PipWatchReader: Sendable {
         role == kAXProgressIndicatorRole || (role == kAXStaticTextRole && (statusParent || titlesProgress))
     }
 
-    private func titlesProgress(_ node: AXUIElement) throws -> Bool {
+    private func linkedProgress(_ node: AXUIElement) throws -> AXUIElement? {
         guard let links = try attribute(node, kAXServesAsTitleForUIElementsAttribute) as? [AXUIElement],
               links.count == 1, let progress = links.first,
               try sameWindow(progress, kAXWindowAttribute),
-              try attribute(progress, kAXRoleAttribute) as? String == kAXProgressIndicatorRole else { return false }
+              try attribute(progress, kAXRoleAttribute) as? String == kAXProgressIndicatorRole else { return nil }
         _ = try safeLabels(progress, role: kAXProgressIndicatorRole)
-        return true
+        return progress
     }
 
     private func visit(_ node: AXUIElement, depth: Int, clip: CGRect, statusParent: Bool = false,
@@ -145,29 +153,31 @@ struct PipWatchReader: Sendable {
         let container = ["AXWindow", "AXGroup", "AXToolbar", "AXSplitGroup", "AXTabGroup", "AXScrollArea",
                          "AXList", "AXRow", "AXCell", "AXTable", "AXOutline", "AXLayoutArea", "AXStatusBar"]
             .contains(role)
-        // AXChildren includes offscreen rows. Skip only after successfully reading their bounds.
+        // AXChildren can expose both rows and direct status leaves outside the viewport.
+        // Establish visibility before checking any label for duplicate matches.
+        let leaf = role == kAXStaticTextRole || role == kAXProgressIndicatorRole
+        let frame = try (container || leaf) ? bounds(node) : nil
         let region: CGRect
-        if container {
-            guard let visible = try Self.clippedRegion(bounds(node), within: clip) else { return }
+        if let frame {
+            guard let visible = try Self.clippedRegion(frame, within: clip) else { return }
             region = visible
         } else {
             region = clip
         }
         let (title, description) = try safeLabels(node, role: role)
         guard try attribute(node, "AXVisible") as? Bool != false else { throw Failure.unavailable }
-        if role == kAXStaticTextRole || role == kAXProgressIndicatorRole {
-            let linked = try role == kAXStaticTextRole && !statusParent && titlesProgress(node)
-            guard Self.acceptsStatus(role: role, statusParent: statusParent, titlesProgress: linked) else { return }
+        if leaf, let frame {
+            let linked = try role == kAXStaticTextRole ? linkedProgress(node) : nil
+            guard Self.acceptsStatus(role: role, statusParent: statusParent, titlesProgress: linked != nil) else { return }
             let value = try attribute(node, kAXValueAttribute) as? String ?? ""
             if let signal = try Self.candidate(kind: kind, labels: [title, description, value],
                                                alreadyMatched: match != nil) {
-                let frame = try bounds(node)
                 var display = CGDirectDisplayID()
                 var count: UInt32 = 0
                 guard clip.contains(frame),
                       CGGetDisplaysWithPoint(CGPoint(x: frame.midX, y: frame.midY), 1, &display, &count) == .success,
                       count == 1, CGDisplayBounds(display).contains(frame) else { throw Failure.unavailable }
-                match = PipWatchReading(handle: .init(node), signal: signal)
+                match = PipWatchReading(handle: .init(node, progress: linked), signal: signal)
             }
             return
         }
