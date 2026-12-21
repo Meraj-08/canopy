@@ -67,9 +67,17 @@ public final class WhisperBaseLease: Sendable {
     public let verifiedAt: Date
 
     private let directory: ModelDirectory
+    private let fingerprint: ModelFingerprint
 
-    fileprivate init(directory: ModelDirectory, pin: WhisperBasePin) {
+    /// A cheap check before capture. A stale lease must be discarded and verified again.
+    public var isCurrent: Bool {
+        var info = stat()
+        return lstat(url.path, &info) == 0 && fingerprint.matches(info)
+    }
+
+    fileprivate init(directory: ModelDirectory, pin: WhisperBasePin, fingerprint: ModelFingerprint) {
         self.directory = directory
+        self.fingerprint = fingerprint
         url = directory.url.appendingPathComponent(WhisperBasePin.filename)
         revision = pin.revision
         sha256 = pin.sha256
@@ -102,6 +110,7 @@ public actor WhisperBaseStore {
     }
 
     public func prepare(
+        allowDownload: Bool = true,
         progress: @escaping @Sendable (WhisperBaseProgress) -> Void = { _ in }
     ) async throws -> WhisperBaseLease {
         guard job == nil else { throw WhisperBaseError.busy }
@@ -116,10 +125,9 @@ public actor WhisperBaseStore {
                 try model.verify(pin)
                 progress(.testingModel)
                 try await selfTest.run(model: directory.path(of: model))
-                try model.checkVerified()
-                try directory.path(of: model)
-                lease = WhisperBaseLease(directory: directory, pin: pin)
+                lease = try directory.lease(for: model, pin: pin)
             } catch WhisperBaseError.missingModel {
+                guard allowDownload else { throw WhisperBaseError.missingModel }
                 let directory = try ModelDirectory(home: home, create: true, exclusive: true)
                 // An offline import may have won the lock before us.
                 if let model = try directory.openIfPresent(WhisperBasePin.filename) {
@@ -128,15 +136,15 @@ public actor WhisperBaseStore {
                     progress(.testingModel)
                     try await selfTest.run(model: directory.path(of: model))
                     try directory.readLock()
-                    try model.checkVerified()
-                    try directory.path(of: model)
+                    lease = try directory.lease(for: model, pin: pin)
                 } else {
-                    try await WhisperDownload(transport: transport, pin: pin)
+                    let fingerprint = try await WhisperDownload(transport: transport, pin: pin)
                         .install(in: directory, selfTest: selfTest, progress: progress)
+                    lease = WhisperBaseLease(directory: directory, pin: pin, fingerprint: fingerprint)
                 }
-                lease = WhisperBaseLease(directory: directory, pin: pin)
             }
             try Task.checkCancellation()
+            guard lease.isCurrent else { throw WhisperBaseError.unsafePath }
             progress(.ready)
             return lease
         }
@@ -159,8 +167,7 @@ public actor WhisperBaseStore {
             let directory = try ModelDirectory(home: home, create: false, exclusive: false)
             let model = try directory.open(WhisperBasePin.filename)
             try model.verify(pin)
-            try directory.path(of: model)
-            return WhisperBaseLease(directory: directory, pin: pin)
+            return try directory.lease(for: model, pin: pin)
         }.value
     }
 
@@ -261,7 +268,14 @@ final class ModelDirectory: Sendable {
         guard unlinkat(fd, file.name, 0) == 0 else { throw WhisperBaseError.fileOperation(errno) }
     }
 
-    func publish(_ file: ModelFile) throws {
+    func lease(for file: ModelFile, pin: WhisperBasePin) throws -> WhisperBaseLease {
+        try path(of: file)
+        let lease = try WhisperBaseLease(directory: self, pin: pin, fingerprint: file.checkVerified())
+        guard lease.isCurrent else { throw WhisperBaseError.unsafePath }
+        return lease
+    }
+
+    func publish(_ file: ModelFile, verified: ModelFingerprint) throws -> ModelFingerprint {
         try check(file)
         guard renameatx_np(fd, file.name, fd, WhisperBasePin.filename, UInt32(RENAME_EXCL)) == 0 else {
             throw WhisperBaseError.fileOperation(errno)
@@ -270,13 +284,14 @@ final class ModelDirectory: Sendable {
         try check(file, name: WhisperBasePin.filename)
         var published = stat()
         let destination = url.appendingPathComponent(WhisperBasePin.filename)
-        guard lstat(destination.path, &published) == 0, file.identity.matches(published) else {
+        guard lstat(destination.path, &published) == 0, verified.matches(published, afterRename: true) else {
             throw WhisperBaseError.unsafePath
         }
+        return ModelFingerprint(published)
     }
 }
 
-struct ModelIdentity {
+struct ModelIdentity: Sendable {
     let device: dev_t
     let inode: ino_t
 
@@ -287,6 +302,28 @@ struct ModelIdentity {
 
     func matches(_ info: stat) -> Bool {
         device == info.st_dev && inode == info.st_ino
+    }
+}
+
+struct ModelFingerprint: Sendable {
+    private let identity: ModelIdentity
+    private let size: off_t
+    private let change: timespec
+    private let modification: timespec
+
+    init(_ info: stat) {
+        identity = ModelIdentity(info)
+        size = info.st_size
+        change = info.st_ctimespec
+        modification = info.st_mtimespec
+    }
+
+    func matches(_ info: stat, afterRename: Bool = false) -> Bool {
+        ModelFile.safe(info) && identity.matches(info) && size == info.st_size &&
+            modification.tv_sec == info.st_mtimespec.tv_sec &&
+            modification.tv_nsec == info.st_mtimespec.tv_nsec &&
+            (afterRename || (change.tv_sec == info.st_ctimespec.tv_sec &&
+                             change.tv_nsec == info.st_ctimespec.tv_nsec))
     }
 }
 
@@ -346,13 +383,11 @@ final class ModelFile {
         verified = after
     }
 
-    func checkVerified() throws {
+    @discardableResult
+    func checkVerified() throws -> ModelFingerprint {
         guard let verified else { throw WhisperBaseError.integrity }
-        let now = try Self.stat(fd)
-        guard Self.safe(now), now.st_size == verified.st_size,
-              now.st_ctimespec.tv_sec == verified.st_ctimespec.tv_sec,
-              now.st_ctimespec.tv_nsec == verified.st_ctimespec.tv_nsec else {
-            throw WhisperBaseError.integrity
-        }
+        let fingerprint = ModelFingerprint(verified)
+        guard try fingerprint.matches(Self.stat(fd)) else { throw WhisperBaseError.integrity }
+        return fingerprint
     }
 }
