@@ -230,6 +230,7 @@ struct SetupAgentPage: View {
             }
             if let account = planning.keyEnvVar, browser.browsing == nil || browser.browsing == selected {
                 SetupAgentKeyEditor(account: account, model: model) { savedAccount in
+                    SetupSessionSavedKeys.record(savedAccount, for: model)
                     savedKeyAccounts.insert(savedAccount)
                 }
                 .id(account)
@@ -240,6 +241,9 @@ struct SetupAgentPage: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .onChange(of: planning.providerSpec) { _, _ in browser.browsing = nil }
+        .onAppear {
+            savedKeyAccounts = SetupSessionSavedKeys.accounts(for: model)
+        }
     }
 
     private var advancedOptions: some View {
@@ -287,6 +291,7 @@ struct SetupAgentPage: View {
                     }
                 }
                 SetupAgentKeyEditor(account: model.keyEnvName, model: model) { savedAccount in
+                    SetupSessionSavedKeys.record(savedAccount, for: model)
                     savedKeyAccounts.insert(savedAccount)
                 }
                 .id(model.keyEnvName)

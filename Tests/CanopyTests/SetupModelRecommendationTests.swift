@@ -197,4 +197,38 @@ struct SetupModelRecommendationTests {
         #expect(savedResult.primary.route.providerSpec == geminiSpec)
         #expect(savedResult.primary.status == .keyStoredUnverified)
     }
+
+    @Test @MainActor func sessionSavedKeysPersistAcrossPageRecreationAndStayIsolated() {
+        let suiteA = "canopy.setup.session.a.\(UUID().uuidString)"
+        let suiteB = "canopy.setup.session.b.\(UUID().uuidString)"
+        let defaultsA = UserDefaults(suiteName: suiteA)!
+        let defaultsB = UserDefaults(suiteName: suiteB)!
+        defer {
+            defaultsA.removePersistentDomain(forName: suiteA)
+            defaultsB.removePersistentDomain(forName: suiteB)
+        }
+
+        let modelA = FirstRunSetupModel(defaults: defaultsA, checkStoredKeys: false)
+        let modelB = FirstRunSetupModel(defaults: defaultsB, checkStoredKeys: false)
+
+        SetupSessionSavedKeys.record("GEMINI_API_KEY", for: modelA)
+        #expect(SetupSessionSavedKeys.accounts(for: modelA) == ["GEMINI_API_KEY"])
+        #expect(SetupSessionSavedKeys.accounts(for: modelB).isEmpty)
+
+        // While cloud sharing is off, saved keys remain suppressed from recommendation.
+        let blockedEvidence = SetupLocalEvidence(
+            installedRuntimes: [],
+            storedKeyEnvVars: SetupSessionSavedKeys.accounts(for: modelA),
+            physicalMemoryBytes: 16 * 1_073_741_824,
+            measurements: [:],
+            keyCheckPerformed: false
+        )
+        let geminiSpec = RouteCatalog.geminiFlash(for: .planning).providerSpec
+        let blocked = SetupModelRecommendationEngine.recommend(
+            currentRoute: RouteCatalog.unconfigured(for: .planning),
+            noRemoteSharing: true,
+            evidence: blockedEvidence
+        )
+        #expect(blocked.allRanked.first { $0.route.providerSpec == geminiSpec }?.status == .blockedByPrivacyPolicy)
+    }
 }

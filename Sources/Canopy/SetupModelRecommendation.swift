@@ -383,6 +383,34 @@ enum SetupModelRecommendationEngine {
     }
 }
 
+/// In-memory per-setup-session tracker for API key account names saved during onboarding.
+/// Keyed weakly by `FirstRunSetupModel` so entries survive `OnboardingView` page switches
+/// (and `.id(model.page)` view recreation) without leaking across sessions or touching Keychain.
+@MainActor
+enum SetupSessionSavedKeys {
+    private final class Box {
+        var accounts: Set<String> = []
+    }
+
+    private static let table = NSMapTable<FirstRunSetupModel, Box>.weakToStrongObjects()
+
+    static func record(_ account: String, for model: FirstRunSetupModel) {
+        let trimmed = account.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if let existing = table.object(forKey: model) {
+            existing.accounts.insert(trimmed)
+        } else {
+            let box = Box()
+            box.accounts.insert(trimmed)
+            table.setObject(box, forKey: model)
+        }
+    }
+
+    static func accounts(for model: FirstRunSetupModel) -> Set<String> {
+        table.object(forKey: model)?.accounts ?? []
+    }
+}
+
 /// Compact, privacy-preserving recommendation & readiness card for SetupAgentPage.
 /// Never auto-applies a route, never reads Keychain secrets in `body`, and never performs
 /// network/account verification.
@@ -418,9 +446,10 @@ struct SetupRecommendationCard: View {
                 keyCheckPerformed: base.keyCheckPerformed
             )
         }
+        let sessionKeys = SetupSessionSavedKeys.accounts(for: model).union(savedKeyAccounts)
         return SetupLocalEvidence(
             installedRuntimes: base.installedRuntimes,
-            storedKeyEnvVars: base.storedKeyEnvVars.union(savedKeyAccounts),
+            storedKeyEnvVars: base.storedKeyEnvVars.union(sessionKeys),
             physicalMemoryBytes: base.physicalMemoryBytes,
             measurements: base.measurements,
             keyCheckPerformed: base.keyCheckPerformed
@@ -428,9 +457,10 @@ struct SetupRecommendationCard: View {
     }
 
     private var recommendation: SetupRecommendationResult {
+        let sessionKeys = SetupSessionSavedKeys.accounts(for: model).union(savedKeyAccounts)
         let evidence = cachedEvidence ?? SetupLocalEvidence(
             installedRuntimes: [],
-            storedKeyEnvVars: model.noRemoteSharing ? [] : savedKeyAccounts,
+            storedKeyEnvVars: model.noRemoteSharing ? [] : sessionKeys,
             physicalMemoryBytes: ProcessInfo.processInfo.physicalMemory,
             measurements: [:],
             keyCheckPerformed: false
