@@ -124,9 +124,10 @@ struct PhotoshopLessonTests {
         }
         let old = try sample(.quickActions, 1)
         #expect(try sample(.quickActions, 1, scopeID: UUID()).matchesAfterSwitch(old))
-        #expect(try !sample(.properties, 1).matchesAfterSwitch(old))
-        #expect(try !sample(.quickActions, 1, document: "other").matchesAfterSwitch(old))
-        #expect(try !sample(.quickActions, 1, x: 50).matchesAfterSwitch(old))
+        #expect(try !sample(.quickActions, 2).matchesAfterSwitch(old))
+        #expect(try !sample(.properties, 1, scopeID: UUID()).matchesAfterSwitch(old))
+        #expect(try !sample(.quickActions, 1, document: "other", scopeID: UUID()).matchesAfterSwitch(old))
+        #expect(try !sample(.quickActions, 1, x: 50, scopeID: UUID()).matchesAfterSwitch(old))
     }
 
     @Test func handoffRequiresExactReviewAndNewScanThenConsumesOnce() throws {
