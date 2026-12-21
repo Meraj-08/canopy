@@ -5,7 +5,7 @@ import asyncio
 import secrets
 import time
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from .commands import Command, CommandKind
@@ -49,7 +49,7 @@ def editor_for(session: BrainSession, cmd: Command) -> AXElement | None:
     return editor
 
 
-def matches_snapshot(reply: dict, editor: AXElement) -> bool:
+def matches_snapshot(reply: dict, editor: AXElement, controls: dict[int, AXElement] | None = None) -> bool:
     # No field values travel back to the brain. The native executor compares
     # the old contents and selection locally, immediately before the write.
     elements = reply.get("elements")
@@ -62,22 +62,26 @@ def matches_snapshot(reply: dict, editor: AXElement) -> bool:
         ref = raw.get("ref")
         if (type(ref) is not int or ref in refreshed or not isinstance(raw.get("label"), str)
                 or not isinstance(raw.get("role"), str) or not isinstance(raw.get("frame"), list)
+                or type(raw.get("ambiguous", False)) is not bool
                 or any(type(raw.get(k)) is not bool for k in ("secure", "focused", "enabled"))):
             return False
         refreshed[ref] = AXElement(ref, raw["role"], raw["label"], tuple(raw["frame"]),
-                                   raw["enabled"], raw["focused"], raw["secure"])
+                                   raw["enabled"], raw["focused"], raw["secure"],
+                                   ambiguous=raw.get("ambiguous", False))
     if challenge_visible(refreshed) or sum(el.focused for el in refreshed.values()) > 1:
         return False
-    snapshot = refreshed.get(editor.ref)
-    return snapshot == AXElement(editor.ref, editor.role, editor.label, editor.frame,
-                                 editor.enabled, editor.focused, editor.secure)
+    if controls is not None and refreshed != {
+        ref: replace(element, value_preview=None) for ref, element in controls.items()
+    }:
+        return False
+    return not editor.ambiguous and refreshed.get(editor.ref) == replace(editor, value_preview=None)
 
 
 def reviewable_editor(session: BrainSession, cmd: Command, target: str) -> AXElement | None:
     """Check the exact edit before requesting a decision and again before prompting."""
     editor = editor_for(session, cmd)
     value = cmd.args.get("value") if cmd.kind == CommandKind.AX_SET else cmd.args.get("text")
-    if (not editor or not isinstance(value, str) or not value or len(value) > 2048
+    if (not editor or editor.ambiguous or not isinstance(value, str) or not value or len(value) > 2048
             or session.active_app != target or session.review is not None
             or session.privacy.scrub_text(value)[1] or "[REDACTED" in value
             or any(unicodedata.category(ch) in ("Cc", "Cf") for ch in value + editor.label)):
@@ -91,6 +95,7 @@ async def review_edit(session: BrainSession, task: TaskRecord, cmd: Command, tar
     if editor is None:
         return "blocked", "No safe, unambiguous editor available for review"
     mode = session.mode
+    binding = session.current_capture_binding()
     review = PendingReview(secrets.token_hex(16), session.observation_id,
                            time.monotonic() + session.review_timeout,
                            asyncio.get_running_loop().create_future())
@@ -116,10 +121,19 @@ async def review_edit(session: BrainSession, task: TaskRecord, cmd: Command, tar
             return "stale", "Target changed during review"
         if reply.get("approved") is not True:
             return "declined", "Edit declined"
-        if (reply.get("target_app") != target or not matches_snapshot(reply, editor)
+        if (reply.get("target_app") != target or not matches_snapshot(
+                reply, editor, session.elements if session.voice_v1 else None)
                 or editor_for(session, cmd) != editor or challenge_visible(session.elements)
                 or session.has_secure_control()):
             return "stale", "Could not revalidate the reviewed editor"
+        for key in ("window_id", "display_id", "display_scale"):
+            expected = getattr(binding, key)
+            if (expected is not None or key in reply) and (
+                type(reply.get(key)) not in (int, float) or reply[key] != expected
+            ):
+                return "stale", "Reviewed desktop target changed"
+        if session.voice_v1 and "command" in reply and reply["command"] != request.data["command"]:
+            return "stale", "Reviewed payload changed"
         reply_gen = reply.get("capture_generation")
         if reply_gen is not None:
             if type(reply_gen) is not int or reply_gen <= session.capture_generation:

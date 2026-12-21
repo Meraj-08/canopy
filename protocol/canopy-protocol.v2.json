@@ -17,7 +17,7 @@
     "kinds": {
       "1": {"name": "screen_frame", "direction": "client-to-brain", "payload": "JPEG"},
       "2": {"name": "audio_in", "direction": "client-to-brain", "payload": "PCM16 24kHz mono"},
-      "3": {"name": "voice_out", "direction": "brain-to-client", "payload": "PCM16 24kHz mono"}
+      "3": {"name": "reserved", "description": "Reply audio is forbidden"}
     }
   },
   "x-modes": ["dry-run", "guide", "background", "drive"],
@@ -28,7 +28,7 @@
     "ax.invalidated",
     "ax.verify",
     "live",
-    "voice.out",
+    "voice.route.v1",
     "voice.observe",
     "draw",
     "draw.visible",
@@ -123,6 +123,7 @@
         "privacy.audit",
         "action.execute",
         "action.result",
+        "action.readback",
         "budget.update",
         "budget.report",
         "clock.report",

@@ -43,6 +43,21 @@ class PartialUndoTests(VoiceSessionFixture):
         self.assertEqual((await self.read("task.updated")).data["task"]["status"], "undo_empty")
         await self.read("budget.update")
 
+    async def test_voice_partial_placement_allows_checked_undo(self):
+        self.session.voice_v1 = True
+        await self.finish(await self.begin("maximize TextEdit"))
+        self.assertIsNone(self.session.pending_effect)
+        await self.finish(await self.begin(None), "verified", ok=True, verified=True,
+                          partial_change=False, retryable=False, evidence="Restored")
+        self.assertFalse(self.session.undo_stack)
+
+    async def test_voice_unobserved_placement_stays_uncertain(self):
+        self.session.voice_v1 = True
+        cmd = await self.begin()
+        await self.finish(cmd, observe=False)
+        self.assertEqual(self.session.pending_effect.command_id, cmd)
+        self.assertFalse(self.session.undo_stack)
+
     async def test_partial_move_and_partial_restore_need_two_explicit_undos(self):
         move = await self.begin()
         outcome = await self.finish(move)

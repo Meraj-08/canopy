@@ -1,0 +1,77 @@
+# Continuous voice v1
+
+On an authenticated loopback connection request `task.started`, `voice.observe`
+and `voice.route.v1`. Require all three in `session.created`. Send one
+`live.start` per connection. Its data looks like this.
+
+```json
+{
+  "language_hint": "auto",
+  "voice_route": {
+    "version": 1,
+    "provider": "whisper",
+    "model_id": "whisper-base",
+    "revision": "5359861c739e955e79d9a303bcbc70fb988958b1",
+    "selection_version": "6A959DE7-102A-42A5-90BF-471F91D49085",
+    "recording_id": "581794DE-7518-4999-97EA-64D32DC63900",
+    "destination": "local",
+    "language_hint": "auto"
+  }
+}
+```
+
+Both language hints must match and be `auto`, `hi` or `en`. Generate a new
+recording UUID on each attempt. The selection UUID belongs to the saved
+choice. Start hardware only after `live.state` reports `listening`, provider
+`whisper.cpp` and the identical nested route for this attempt. Reject old
+acks. On device or selection change, stop and disconnect before restarting.
+
+| Speech configuration | v1 result |
+| --- | --- |
+| Local CLI, verified managed Base, matching bundled fixture | Ready after the fixture transcript and CLI model metadata match |
+| Legacy bundled Base with no fixture | Ready after pinned file verification and a silent CLI load with matching metadata |
+| Apple, remote STT, loopback server, conflicting override or missing identity | Blocked, including when remote planning is allowed |
+| Missing route after negotiating v1 | Blocked |
+
+Failure returns `voice_unavailable` and leaves typing available. Clients
+without the v1 capability retain their legacy route and receive no verified
+identity. Legacy local-only clients can use a configured local CLI and model
+when policy excludes OpenAI. Never treat a legacy response as v1 readiness.
+
+Audio goes to the local helper. A local speech choice alone allows a separate
+planner to receive the command and permitted screen context. Use session
+`local_only` to block remote planning as well. Replies are written. Binary
+kind 3 is reserved. Temporary clips and JSON outputs share a private directory
+removed on completion, cancellation or failure.
+
+The socket binds PCM packets to one recording. Each short utterance gets one
+final recognition result. A gap stops v1 capture. Long commands are rejected
+without splitting or joining recognizer results. Native Stop remains necessary
+while recognition is busy.
+
+A replacement request gets a fresh correlated observation. A challenge pauses
+execution. Review binds one decision to one editor, payload and target.
+
+## Interrupted edits
+
+The ordinary command-tagged AX snapshot and verified `action.result` can
+arrive late if the Mac sent them before processing an interruption. Stop can
+revoke native authority before either message is sent. A missing receipt
+does not establish whether the edit landed.
+
+A Mac with read-only reconciliation support can instead check the original
+field and expected edit locally after revocation. On a match, send one
+`action.readback` on the same authenticated socket. Its data contains only
+`cmd_id`, `editor_ref` (integer), `target_app`, `scope_id`, `verified` (true)
+and `window_id` (integer, only when bound). Never send field contents.
+Brain accepts a matching receipt only for an interrupted v1 edit. It records
+the evidence without restarting planning, issuing a permit, replaying input
+or changing the stopped task. A replacement voice request still needs a
+fresh observation of the same app, scope, editor and any bound window.
+That request performs no action.
+
+A disconnected client cannot deliver this receipt. Clients without the
+read-only sender can reconcile only ordinary receipts already sent.
+Uncertainty is session-local. Missing or ambiguous evidence requires manual
+inspection. Never automatically retry a write on reconnect. A correlated
+partial window placement retains its checked inverse for explicit Undo.

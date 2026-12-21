@@ -27,7 +27,7 @@ class ExecutionMode(str, Enum):
 class MediaKind(int, Enum):
     SCREEN_FRAME = 1  # JPEG client -> brain
     AUDIO_IN = 2      # PCM16 24kHz mono client -> brain
-    VOICE_OUT = 3     # PCM16 24kHz mono brain -> client
+    VOICE_OUT = 3     # Reserved legacy kind. Reply audio is forbidden.
 
 
 class MediaRequirement(str, Enum):
@@ -57,6 +57,8 @@ class BinaryFrame:
 
 def encode_media_frame(kind: MediaKind, payload: bytes, seq: int, ts: float | None = None) -> bytes:
     """Pack a binary media frame with the 13-byte big-endian header (>BdI)."""
+    if kind == MediaKind.VOICE_OUT:
+        raise ValueError("Replies must be written")
     stamp = time.time() if ts is None else ts
     return MEDIA_HEADER_STRUCT.pack(int(kind), float(stamp), int(seq) & 0xFFFFFFFF) + payload
 
@@ -70,6 +72,8 @@ def decode_media_frame(raw: bytes) -> BinaryFrame:
         kind = MediaKind(kind_int)
     except ValueError as exc:
         raise ValueError(f"Unknown media frame kind: {kind_int}") from exc
+    if kind == MediaKind.VOICE_OUT:
+        raise ValueError("Replies must be written")
     return BinaryFrame(kind=kind, ts=ts, seq=seq, payload=raw[MEDIA_HEADER_BYTES:])
 
 

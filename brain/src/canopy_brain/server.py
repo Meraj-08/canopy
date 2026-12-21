@@ -9,6 +9,7 @@ Orchestrates the full agent loop:
 from __future__ import annotations
 
 import asyncio
+from copy import deepcopy
 import hmac
 import math
 import time
@@ -18,6 +19,7 @@ from typing import Any
 
 import websockets
 
+from .audio import route
 from .audio.stream import VoiceInput
 from .audio.utterance import VoiceContext, VoiceIntentKind, classify_utterance
 from .dispatch import DesktopDispatch
@@ -88,6 +90,72 @@ class UndoEntry:
     ts: float = field(default_factory=time.time)
 
 
+@dataclass(frozen=True, slots=True)
+class PendingEffect:
+    command_id: str
+    revision: int
+    app: str
+    window: int | None
+    scope: str | None
+    editor: AXElement | None
+    kind: CommandKind
+    interrupted: bool = False
+    snapshot_matched: bool = False
+    confirmed: bool = False
+
+    def matches_readback(self, data: dict) -> bool:
+        """One native read-only check after revocation, independent of action.result."""
+        if (not self.interrupted or self.confirmed or not self.editor or self.editor.ambiguous
+                or not self.scope or self.kind not in (CommandKind.TYPE, CommandKind.AX_SET)
+                or type(data.get("editor_ref")) is not int or data.get("verified") is not True):
+            return False
+        expected = dict(cmd_id=self.command_id, editor_ref=self.editor.ref, target_app=self.app,
+                        scope_id=self.scope, verified=True)
+        if self.window is not None:
+            if type(data.get("window_id")) is not int:
+                return False
+            expected["window_id"] = self.window
+        return data == expected
+
+    def matches_snapshot(self, data: dict) -> bool:
+        # Late AX snapshots may corroborate this edit, never retarget a new task.
+        # AX-only observations can omit a screen capture ID. Native scope and
+        # editor references are stable only on the same AX surface.
+        if (not self.editor or not self.scope
+                or data.get("active_app") != self.app or data.get("scope_id") != self.scope
+                or (self.window is not None and type(data.get("window_id")) is not int)
+                or data.get("window_id") != self.window or data.get("scan_status") != "complete"
+                or data.get("transient_layer") or data.get("capture_held") or data.get("scope_revoked")
+                or not CanopyBrainServer._valid_voice_controls(data.get("elements"))):
+            return False
+        return any(el["ref"] == self.editor.ref and el["role"] == self.editor.role
+                   and el["label"] == self.editor.label and not el.get("secure")
+                   and not el.get("ambiguous") for el in data["elements"])
+
+    def matches_receipt(self, data: dict) -> bool:
+        # AXDesktopEffect checks the exact replacement locally, including the
+        # original selection for insertions. No editor contents cross the wire.
+        evidence = {CommandKind.TYPE: "AX selection replacement matched",
+                    CommandKind.AX_SET: "AX field value matched"}.get(self.kind)
+        return bool(self.snapshot_matched and evidence and not self.confirmed
+                    and data.get("cmd_id") == self.command_id and data.get("ok") is True
+                    and data.get("verified") is True and data.get("partial_change") is False
+                    and data.get("dispatch_certainty") == "observed_effect"
+                    and data.get("evidence") == evidence)
+
+    def observed(self, session: BrainSession) -> bool:
+        if (not self.confirmed or session.observation_id <= self.revision
+                or session.observation_invalidated.is_set()
+                or session.observed_window_id != self.window
+                or self.app != session.active_app or not self.scope or self.scope != session.scope_id
+                or session.scan_status != "complete" or session.transient_layer
+                or not session.current_capture_binding().is_actionable or challenge_visible(session.elements)
+                or not self.editor or self.editor.ambiguous):
+            return False
+        current = session.elements.get(self.editor.ref)
+        return current is not None and replace(current, value_preview=None) == self.editor
+
+
 class BrainSession:
     """Stateful session backing both WebSocket clients and MCP/CLI runs."""
 
@@ -142,6 +210,8 @@ class BrainSession:
         self.stopped: bool = False
         self.planner_producers: set[asyncio.Task] = set()
         self.tracked_observations = False
+        self.voice_v1 = False
+        self.pending_effect: PendingEffect | None = None
 
         specs = providers or [parse_provider_spec("fake:demo")]
         self.egress = egress if egress is not None else EgressPolicy(local_only_mode=local_only)
@@ -545,6 +615,10 @@ class BrainSession:
             record_outcome(pending_id, False, failed_reason="stopped")
             return {"ok": False, "status": "stopped", "reason": "session_stopped"}
 
+        if not cmd.is_read_only and self.pending_effect:
+            record_outcome(pending_id, False, failed_reason="handoff")
+            return {"ok": False, "status": "handoff", "reason": "Check the previous action before continuing."}
+
         if not cmd.is_read_only and challenge_visible(self.elements):
             record_outcome(pending_id, False, failed_reason="handoff")
             return {"ok": False, "status": "handoff", "reason": "Complete human verification first"}
@@ -672,8 +746,7 @@ class BrainSession:
         if review:
             if exclusion := review_exclusion():
                 return exclusion
-            frozen = cmd.to_wire("")
-            frozen["args"] = dict(cmd.args)
+            frozen = deepcopy(cmd.to_wire(""))
             decision, detail = await review_edit(self, task, cmd, target)
             if decision != "approved":
                 record_outcome(pending_id, False, failed_reason=decision)
@@ -730,6 +803,14 @@ class BrainSession:
         trace.mark("local_authorization")
         revision = self.observation_id
         dispatch_ns = now_monotonic_ns()
+        # Retain uncertainty through timeout, cancellation and lost native replies.
+        mutation = self.voice_v1 and not cmd.is_read_only
+        if mutation:
+            editor = editor_for(self, cmd)
+            self.pending_effect = PendingEffect(
+                cmd_id, revision, target, self.observed_window_id, self.scope_id,
+                replace(editor, value_preview=None) if editor else None, cmd.kind,
+            )
         result = await self.desktop.execute(command, permit.to_dict())
         certainty = result.get("dispatch_certainty")
         if certainty != "not_sent":
@@ -740,7 +821,9 @@ class BrainSession:
         # tagged with this pending action's ID. A partial change is never a
         # success, even when native readback supports an explicit Undo.
         partial = result.get("partial_change") is True
-        if partial and (self.stopped or self.active_app != target or self.observation_id != revision + 1):
+        if partial and (self.stopped or self.active_app != target or self.observation_id != revision + 1
+                        or self.observation_invalidated.is_set()
+                        or (binding.window_id is not None and self.observed_window_id != binding.window_id)):
             result = dict(ok=False, status="stale", reason="Cannot verify the partially changed window")
             partial = False
         # A delivery acknowledgement cannot establish which app now owns focus.
@@ -752,6 +835,9 @@ class BrainSession:
             or self.active_app != (destination or target)
         ):
             result = dict(ok=False, status="stale", reason="Expected application was not observed")
+        if mutation and (partial or certainty == "not_sent" or (
+                result["ok"] and certainty == "observed_effect" and self.observation_id == revision + 1)):
+            self.pending_effect = None
         record_outcome(cmd_id, result["ok"], failed_reason=(None if result["ok"] else result.get("status")))
         if partial or result["status"] == "verified":
             if undoing:
@@ -1165,6 +1251,8 @@ class CanopyBrainServer:
             reply["capabilities"].append("task.started")
             if self.owner_token and "voice.observe" in requested:
                 reply["capabilities"].append("voice.observe")
+                if "voice.route.v1" in requested and self.host in LOOPBACK_HOSTS:
+                    reply["capabilities"].append("voice.route.v1")
         if self.owner_token:
             if (len(self.owner_token) >= 32 and self.host in LOOPBACK_HOSTS
                     and isinstance(requested, list) and "planner.model.switch" in requested):
@@ -1184,6 +1272,8 @@ class CanopyBrainServer:
         voice: VoiceInput | None = None
         task_events = False
         refresh_voice = False
+        route_required = False
+        preparation: asyncio.Task | None = None
         voice_query: str | None = None
         voice_ready: asyncio.Future[bool] | None = None
         voice_frame: int | None = None
@@ -1364,6 +1454,16 @@ class CanopyBrainServer:
                 voice_requires_editor = False
                 accept_screen = False
                 accept_screen_gen = None
+            if valid and challenge_visible(session.elements):
+                await voice_error("Complete human verification, then repeat your request.")
+                return
+            if valid and session.pending_effect:
+                if session.pending_effect.observed(session):
+                    session.pending_effect = None
+                    await voice_error("The Mac confirmed the previous edit. No new action was sent.")
+                else:
+                    await voice_error("The previous action is uncertain. Check the desktop before reconnecting.")
+                return
             if not valid:
                 if dictation_context is not None:
                     await voice_error(classify_utterance(text, dictation_context).written_reply)
@@ -1390,6 +1490,8 @@ class CanopyBrainServer:
         def cancel_worker() -> asyncio.Task | None:
             if not worker or worker.done():
                 return None
+            if session.pending_effect:
+                session.pending_effect = replace(session.pending_effect, interrupted=True)
             worker.cancel()
             if session.review:
                 session.review.invalidate()
@@ -1420,6 +1522,49 @@ class CanopyBrainServer:
             else:
                 worker = asyncio.create_task(run_speech(text, context))
 
+        async def begin_voice(data: dict, *, verified: bool) -> None:
+            nonlocal voice
+            selected = recognizer = None
+            if verified:
+                try:
+                    if not refresh_voice or not route_required or self.host not in LOOPBACK_HOSTS:
+                        raise ValueError
+                    selected = route.validate(data)
+                    recognizer = await route.prepare()
+                except Exception:
+                    await emit("error", {"code": "voice_unavailable",
+                                         "message": "Cannot verify local Whisper Base. Check speech overrides or type instead."})
+                    return
+                if session.stopped or asyncio.current_task().cancelling():
+                    return
+            voice = VoiceInput(
+                session.live,
+                on_command=lambda text: start(text, speech=True),
+                on_interrupt=interrupt,
+                on_error=voice_error,
+                on_stop=spoken_stop,
+                on_dictation=voice_dictation,
+                **({"stt": recognizer} if recognizer else {}),
+                local_only=session.local_only,
+                egress=session.egress,
+                budget=session.budget,
+            )
+            session.live.config.live_provider = voice.provider
+            state = session.live.start()
+            if not voice.start(str(data.get("language_hint", "auto")),
+                               dictation=data.get("dictation") is True):
+                await voice.stop()
+                voice = None
+                session.live.stop("unavailable")
+                await emit("error", {"code": "voice_unavailable",
+                                     "message": "Configure a local Whisper model and whisper-cli to enable voice."})
+                return
+            session.mic_authorized = True
+            if selected:
+                session.voice_v1 = True
+                state.data["voice_route"] = selected
+            await emit("live.state", state.data)
+
         async def shutdown(reason: str, *, written_reply: str | None = None) -> None:
             nonlocal voice, pending_model
             model, pending_model = pending_model, None
@@ -1430,10 +1575,15 @@ class CanopyBrainServer:
             session.scroll_memory = ScrollFollowupMemory()
             pending = cancel_worker()
             jobs = voice.cancel() if voice else set()
+            if preparation and not preparation.done() and preparation is not asyncio.current_task():
+                preparation.cancel()
+                jobs.add(preparation)
             voice = None
             session.latest_frame_jpeg = None
             session.latest_frame_seq = 0
             live_stop = reason in ("live.stop", "voice_stop")
+            if session.pending_effect and live_stop:
+                written_reply = "Stopped. An action may have reached the desktop. Check it before repeating."
             if live_stop:
                 state = session.live.stop("voice_stop" if reason == "voice_stop" else "client_stop")
             else:
@@ -1464,11 +1614,17 @@ class CanopyBrainServer:
                         try:
                             frame = decode_media_frame(message)
                         except ValueError:
+                            if voice and preparation:
+                                await shutdown("live.stop", written_reply="Invalid recording. Please repeat the request.")
+                                continue
                             await emit("error", {"code": "bad_frame", "message": "Bad media packet"})
                             continue
                         if frame.kind == MediaKind.AUDIO_IN:
                             if voice and session.mic_authorized:
-                                voice.feed(frame.seq, frame.payload)
+                                if preparation and voice.damaged(frame.seq, frame.payload):
+                                    await shutdown("live.stop", written_reply="Audio interrupted. Please repeat the request.")
+                                else:
+                                    voice.feed(frame.seq, frame.payload)
                         elif frame.kind == MediaKind.SCREEN_FRAME and voice_ready is not None:
                             if not voice_ready.done() and frame.seq == voice_frame:
                                 result = session.ingest_binary_frame(message, expected_generation=voice_frame_gen)
@@ -1491,6 +1647,10 @@ class CanopyBrainServer:
                     task_events = "task.started" in reply["capabilities"]
                     session.tracked_observations = task_events
                     refresh_voice = "voice.observe" in reply["capabilities"]
+                    requested = env.data.get("capabilities")
+                    route_required = isinstance(requested, list) and "voice.route.v1" in requested
+                    if route_required:
+                        session.mic_authorized = False
                     switch_enabled = "planner.model.switch" in reply["capabilities"]
                     if switch_enabled:
                         session.router.before_planner_turn = apply_model_switch
@@ -1504,6 +1664,11 @@ class CanopyBrainServer:
                 # Live planning always requires a command-tagged snapshot, even
                 # when the client did not subscribe to task lifecycle events.
                 bind_observation = session.tracked_observations
+                if voice and env.type in ("input.text.append", "undo.request", "planner.model.switch",
+                                          "observation.held", "ax.invalidated"):
+                    voice.supersede()
+                    if preparation and env.type in ("planner.model.switch", "ax.invalidated"):
+                        await interrupt()
                 if env.type == "planner.model.switch":
                     await request_model_switch(env)
                 elif env.type == "confirm.reply":
@@ -1523,6 +1688,14 @@ class CanopyBrainServer:
                     if voice_ready is not None and not voice_ready.done():
                         voice_ready.set_result(False)
                     await interrupt()
+                elif env.type == "action.readback":
+                    effect = session.pending_effect
+                    if (session.voice_v1 and env.session == session.session_id
+                            and effect and effect.matches_readback(env.data)):
+                        # Do not restart a turn, grant authority or complete the cancelled task.
+                        session.pending_effect = replace(effect, confirmed=True)
+                    else:
+                        await emit("error", {"code": "unexpected_readback", "message": "No matching interrupted edit"})
                 elif env.type == "action.result":
                     if env.data.get("partial_change") is True and (
                         not task_events or env.data.get("cmd_id") != last_observed_command
@@ -1537,7 +1710,14 @@ class CanopyBrainServer:
                         # A success acknowledgement cannot substitute for the
                         # post-action AX snapshot, including on single-step tasks.
                         env.data["verified"] = False
-                    if not session.desktop or not session.desktop.receive(env):
+                    effect = session.pending_effect
+                    confirmed = (voice and effect and last_observed_command == effect.command_id
+                                 and effect.matches_receipt(env.data))
+                    if confirmed:
+                        # Preserve the readback even if the worker is cancelled
+                        # before it can consume the native result.
+                        session.pending_effect = replace(effect, confirmed=True)
+                    if not (session.desktop and session.desktop.receive(env)) and not confirmed:
                         await emit("error", {"code": "unexpected_result", "message": "No matching action"})
                 elif env.type == "ax.invalidated":
                     if bind_observation and self.owner_token and env.session == session.session_id:
@@ -1584,6 +1764,9 @@ class CanopyBrainServer:
                                 or (voice_requires_editor and any(
                                     not {"enabled", "focused", "secure"} <= element.keys() for element in controls
                                 ))
+                                or (preparation and session.active_app and session.active_app != observed)
+                                or (preparation and session.bound_window_id is not None
+                                    and session.bound_window_id != env.data.get("window_id"))
                                 or (session.target_app and observed != session.target_app)
                                 or (session.mode == ExecutionMode.BACKGROUND and observed != session.active_app)
                                 or (seq is not None and (type(seq) is not int or not 0 <= seq <= 0xFFFFFFFF))
@@ -1594,6 +1777,13 @@ class CanopyBrainServer:
                         voice_frame_gen = obs_gen
                     elif bind_observation and (busy or cmd_id is not None):
                         pending = session.desktop.pending if session.desktop else None
+                        effect = session.pending_effect
+                        if (voice and effect and cmd_id == effect.command_id and cmd_id != last_observed_command
+                                and effect.matches_snapshot(env.data)):
+                            session.pending_effect = replace(effect, snapshot_matched=True)
+                            if not pending or pending[1].done():
+                                last_observed_command = cmd_id
+                                continue
                         if (not busy or not pending or pending[1].done() or env.session != session.session_id
                                 or cmd_id != pending[0] or cmd_id == last_observed_command):
                             await emit("error", {"code": "unexpected_observation",
@@ -1607,6 +1797,8 @@ class CanopyBrainServer:
                         session.update_elements([])
                         await interrupt()
                         continue
+                    if voice and not speech and cmd_id is None:
+                        voice.supersede()
                     if "mic_authorized" in env.data:
                         session.mic_authorized = env.data.get("mic_authorized") is True
                     if "screen_authorized" in env.data:
@@ -1669,29 +1861,12 @@ class CanopyBrainServer:
                     if not self.owner_token or session.stopped or voice:
                         await emit("error", {"code": "inactive", "message": "Requires an idle authenticated session"})
                         continue
-                    voice = VoiceInput(
-                        session.live,
-                        on_command=lambda text: start(text, speech=True),
-                        on_interrupt=interrupt,
-                        on_error=voice_error,
-                        on_stop=spoken_stop,
-                        on_dictation=voice_dictation,
-                        local_only=session.local_only,
-                        egress=session.egress,
-                        budget=session.budget,
-                    )
-                    session.live.config.live_provider = voice.provider
-                    state = session.live.start()
-                    if not voice.start(str(env.data.get("language_hint", "auto")),
-                                       dictation=env.data.get("dictation") is True):
-                        await voice.stop()
-                        voice = None
-                        session.live.stop("unavailable")
-                        await emit("error", {"code": "voice_unavailable",
-                                             "message": "Configure a local Whisper model and whisper-cli to enable voice."})
-                        continue
-                    session.mic_authorized = True
-                    await emit("live.state", state.data)
+                    if preparation is not None:
+                        await emit("error", {"code": "inactive", "message": "Reconnect before recording again."})
+                    elif route_required or "voice_route" in env.data:
+                        preparation = asyncio.create_task(begin_voice(env.data, verified=True))
+                    else:
+                        await begin_voice(env.data, verified=False)
                 elif env.type in ("live.stop", "task.dismiss"):
                     await shutdown(env.type)
                 elif env.type == "undo.request":
