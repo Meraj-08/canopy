@@ -33,7 +33,7 @@ class EnglishReliabilityTests(unittest.TestCase):
         self.assertEqual(result.kind, VoiceIntentKind.DICTATION)
         self.assertEqual(result.payload, punctuation)
         self.assertEqual(result.editor, "notes:1")
-        for utterance in ("Please type the word stop.", "Canopy, please type"):
+        for utterance in ("Please type the word stop.", "Canopy, please type", "Canopy, type the word."):
             result = classify_utterance(utterance, editor)
             self.assertEqual(result.kind, VoiceIntentKind.WRITTEN_CONFIRMATION)
             self.assertIsNone(result.payload)

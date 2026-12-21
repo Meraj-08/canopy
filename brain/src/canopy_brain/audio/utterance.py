@@ -44,9 +44,9 @@ class VoiceIntent:
 
 
 _DICTATION_PREFIX = re.compile(
-    r"^(?:(?:please[, ]+)?(?:dictate|type)(?:\s+the (?:word|phrase|sentence|line)(?=\s))?"
-    r"|लिखो|लिखिए|likho|likh do)(?:\s+|$)", re.I,
+    r"^(?:(?:please[, ]+)?(?:dictate|type)|लिखो|लिखिए|likho|likh do)(?:\s+|$)", re.I,
 )
+_DICTATION_LABEL = re.compile(r"^the (?:word|phrase|sentence|line)(?:\s+|[.!?]*$)", re.I)
 _BYSTANDER = re.compile(
     r"^(?:(?:hey |hi )?(?:mom|dad|guys|bro|everyone)|माँ|मां|पापा|दोस्तों|"
     r"mummy|papa|yaar)(?=$|[\s,.!?।])", re.I,
@@ -132,6 +132,8 @@ def classify_utterance(
     directed = awake or context.push_to_talk
     if prefix := _DICTATION_PREFIX.match(text):
         literal = text[prefix.end():]
+        if language == "en" and (label := _DICTATION_LABEL.match(literal)):
+            literal = literal[label.end():]
         if not literal.strip():
             return confirm("ambiguous_request")
         if not context.focused_editor:
