@@ -998,7 +998,11 @@ class ModelRouter:
         last_err: Exception | None = None
         egress_err: EgressViolation | None = None
 
-        est_in = max(1, (len(prompt) + len(system)) // 4) + (256 if frame_jpeg else 0)
+        image_allowance = 256 if frame_jpeg else 0
+        est_in = max(1, (len(prompt) + len(system)) // 4) + image_allowance
+        # Use a conservative text allowance for admission. Provider framing
+        # and image tokenization can still vary.
+        input_allowance = max(1, len(prompt.encode("utf-8")) + len(system.encode("utf-8"))) + image_allowance
 
         start = self._task_route.get() or 0
         end = len(adapters)
@@ -1036,7 +1040,7 @@ class ModelRouter:
             # 2. Reserve upper-bound spend before any bytes leave.
             res = self.budget.reserve(
                 adapter.spec.vendor,
-                est_in,
+                input_allowance,
                 _MAX_OUTPUT_TOKENS,
                 model=adapter.spec.model,
                 role=role,
@@ -1150,7 +1154,8 @@ class ModelRouter:
                 # A consumer intentionally took a prefix. The server may already
                 # have generated the suffix, so account for the entire reservation.
                 out = (output_chars + 3) // 4 if is_subscription else _MAX_OUTPUT_TOKENS
-                self.budget.settle(res, est_in, out)
+                settled_input = est_in if is_subscription else input_allowance
+                self.budget.settle(res, settled_input, out)
                 timing["ok"] = True
                 self._circuits[name] = _CircuitState()
                 raise

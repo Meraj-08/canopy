@@ -127,7 +127,9 @@ class PlannerStreaming(unittest.IsolatedAsyncioTestCase):
                 body = Body(*(bytes([b]) for b in wire), gate, delta("1\n", vendor))
                 router = self.router(body, vendor)
                 router.on_planner_success = AsyncMock()
-                async with aclosing(router.stream_plan_lines(prompt="test")) as stream:
+                prompt = "न" * 30
+                system = "文" * 10
+                async with aclosing(router.stream_plan_lines(prompt=prompt, system=system)) as stream:
                     async with asyncio.timeout(1):
                         provider, line, ms = await anext(stream)
                     self.assertEqual((provider, line), (vendor + ":test", 'answer "हé💡"'))
@@ -143,8 +145,11 @@ class PlannerStreaming(unittest.IsolatedAsyncioTestCase):
                 self.assertGreaterEqual(timing["completed_ns"], timing["first_line_ns"])
                 self.assertEqual(router.budget.calls, 1)
                 self.assertEqual(router.budget.reserved_tokens, 0)
+                self.assertEqual(router.budget.input_tokens, 120)
                 self.assertEqual(router.budget.output_tokens, 512)
-                self.assertEqual(router.budget.reservations[0].status, "settled")
+                reservation = router.budget.reservations[0]
+                self.assertEqual(reservation.actual_usd, reservation.reserved_usd)
+                self.assertEqual(reservation.status, "settled")
 
     async def test_batch_order_and_final_line_require_positive_completion(self):
         for vendor, end in (

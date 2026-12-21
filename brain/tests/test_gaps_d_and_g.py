@@ -110,8 +110,10 @@ class TestGapDEgressAndBudget(unittest.IsolatedAsyncioTestCase):
             return _sse_response([{"choices": [{"delta": {"content": 'done "ok"'}}]}])
 
         # For openai: (2.50 in, 10.00 out) per 1M.
-        # Reserve for est_in=10, est_out=512 => (10*2.5 + 512*10)/1e6 = 0.005145 USD.
-        exact_needed = (10 * 2.50 + 512 * 10.00) / 1_000_000.0
+        prompt = "न" * 30
+        system = "文" * 10
+        input_allowance = len(prompt.encode("utf-8")) + len(system.encode("utf-8"))
+        exact_needed = (input_allowance * 2.50 + 512 * 10.00) / 1_000_000.0
         # One microdollar ($0.000001) short must block BEFORE transmission.
         budget = BudgetGuard(max_usd=exact_needed - 0.000001)
         router = ModelRouter(
@@ -121,7 +123,7 @@ class TestGapDEgressAndBudget(unittest.IsolatedAsyncioTestCase):
         )
         with patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}):
             with self.assertRaises(BudgetExceededError):
-                await router.stream_plan(prompt="a" * 40, system="")
+                await router.stream_plan(prompt=prompt, system=system)
         self.assertEqual(sent, 0)
         self.assertEqual(budget.calls, 0)
 
