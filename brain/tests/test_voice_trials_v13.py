@@ -325,6 +325,62 @@ class VoiceTrialsV13Test(unittest.TestCase):
         self.assertFalse(guarded["model_recommended"])
         self.assertIn("mixed model revision or digest", guarded["reasons"])
 
+    def test_two_complete_artifacts_are_not_recommended_as_one_packet(self):
+        first = full_packet(self.corpus)
+        second_runs = []
+        for run in first["runs"]:
+            copy = dict(run)
+            copy["model_revision"] = "other-revision"
+            copy["environment"] = dict(run["environment"])
+            second_runs.append(copy)
+        document = {
+            "label": "constructed-gate-check",
+            "audio_collected": False,
+            "live_hardware_claimed": False,
+            "runs": first["runs"] + second_runs,
+        }
+        self.assertEqual(scorer.validate_runs(document, self.corpus), [])
+        report = scorer.score_packet(self.corpus, document)
+        self.assertEqual(len(report["models"]), 2)
+        self.assertTrue(all(item["signoff_ready"] and item["model_recommended"] for item in report["models"]))
+        self.assertTrue(report["signoff_ready"])
+        self.assertFalse(report["model_recommended"])
+        self.assertIn("multiple model artifacts cannot be recommended together", report["reasons"])
+        repeated = dict(first["runs"][0])
+        duplicate = {"label": "constructed-gate-check", "runs": [first["runs"][0], repeated]}
+        self.assertTrue(any("duplicates" in error for error in scorer.validate_runs(duplicate, self.corpus)))
+
+    def test_devanagari_vowel_signs_change_word_error(self):
+        self.assertGreater(scorer.word_error_rate("रुको", "रुक"), 0)
+        self.assertEqual(scorer.normalize_words("रुको"), ["रुको"])
+
+    def test_missed_required_stop_blocks_signoff_and_keeps_its_count(self):
+        document = full_packet(self.corpus)
+        missed = 0
+        for run in document["runs"]:
+            if run["request_id"] == "vt-hi-025":
+                run["stop"] = _stop(accepted=False, dispatch_after_accept=None)
+                missed += 1
+        self.assertGreater(missed, 0)
+        report = scorer.score_packet(self.corpus, document)
+        self.assertGreater(report["models"][0]["interruption"]["not_recognized"], 0)
+        self.assertEqual(report["models"][0]["interruption"]["missing_evidence"], 0)
+        self.assertFalse(report["signoff_ready"])
+        self.assertIn("required Stop was not accepted", report["reasons"])
+
+    def test_warm_action_latency_is_kept_when_final_text_is_missing(self):
+        request = self.by_id["vt-en-002"]
+        document = {
+            "label": "synthetic",
+            "runs": [run_for(request, timing=_timing(text_ms=None, action_ms=5000, cold=False))],
+        }
+        report = scorer.score_packet(self.corpus, document)
+        timing = report["models"][0]["timing"]
+        self.assertEqual(timing["warm_final_text"]["measured"], 0)
+        self.assertEqual(timing["missing_final_text"], 1)
+        self.assertEqual(timing["warm_first_safe_action"]["measured"], 1)
+        self.assertEqual(timing["warm_first_safe_action"]["p95_ms"], 5000)
+
     def test_synthetic_packet_label_blocks_signoff_of_real_rows(self):
         document = full_packet(self.corpus)
         document["label"] = "synthetic"

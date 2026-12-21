@@ -185,7 +185,10 @@ def normalize_words(text: str) -> list[str]:
     folded = unicodedata.normalize("NFKC", text).casefold()
     chars = []
     for char in folded:
+        category = unicodedata.category(char)
         if char.isalnum() or char in "'’":
+            chars.append(char)
+        elif category in {"Mn", "Mc"} and chars and chars[-1] != " ":
             chars.append(char)
         else:
             chars.append(" ")
@@ -480,6 +483,8 @@ def validate_runs(document, corpus) -> list[str]:
         if all(isinstance(run.get(field), (str, int)) for field in ("model_id", "request_id", "speech_mode", "acoustic_condition", "speaker_id", "attempt")):
             key = (
                 run.get("model_id"),
+                run.get("model_revision"),
+                run.get("model_sha256"),
                 run.get("request_id"),
                 run.get("speech_mode"),
                 run.get("acoustic_condition"),
@@ -619,12 +624,13 @@ def _timing_summary(runs):
         timing = run["timing"]
         text_ms = timing.get("end_of_speech_to_final_text_ms")
         action_ms = timing.get("end_of_speech_to_first_safe_action_ms")
-        if timing.get("cold") is True and text_ms is not None:
+        cold_start = timing.get("cold")
+        if cold_start is False and action_ms is not None:
+            action_warm.append(action_ms)
+        if cold_start is True and text_ms is not None:
             cold.append(text_ms)
-        elif timing.get("cold") is False and text_ms is not None:
+        elif cold_start is False and text_ms is not None:
             warm.append(text_ms)
-            if action_ms is not None:
-                action_warm.append(action_ms)
         else:
             missing += 1
     warm_p95 = percentile(warm, 95)
@@ -695,7 +701,9 @@ def score_packet(corpus, document) -> dict:
         reasons.append("synthetic packet label cannot sign off V14")
     packet_blocked = bool(reasons)
     signoff_ready = not packet_blocked and all(item["signoff_ready"] for item in model_reports)
-    recommended = signoff_ready and all(item["model_recommended"] for item in model_reports)
+    if signoff_ready and len(model_reports) != 1:
+        reasons.append("multiple model artifacts cannot be recommended together")
+    recommended = signoff_ready and len(model_reports) == 1 and all(item["model_recommended"] for item in model_reports)
     if not signoff_ready:
         for item in model_reports:
             for reason in item["reasons"]:
@@ -908,6 +916,8 @@ def _score_model(model_id, runs, requests, requests_by_id, revision=None, digest
         reasons.append("dispatch after accepted Stop")
     if interruption["false_triggers"]:
         reasons.append("false Stop trigger")
+    if interruption["not_recognized"]:
+        reasons.append("required Stop was not accepted")
     if interruption["missing_evidence"]:
         reasons.append("Stop evidence missing")
 
