@@ -110,6 +110,7 @@ class VoiceInput:
         self._preroll: deque[bytes] = deque(maxlen=8)
         self._utterance = bytearray()
         self._discard = False
+        self._quiet_frames = 0
         self._last_seq: int | None = None
         self._enabled = False
         self._language = "auto"
@@ -176,11 +177,22 @@ class VoiceInput:
         self._preroll.clear()
         self._utterance.clear()
         self._discard = False
+        self._quiet_frames = 0
         self._vad.reset()
+
+    def supersede(self) -> None:
+        """Retire pending recognition when the desktop task or its target changes."""
+        if self._utterance or self._partial:
+            self._gap()
+        else:
+            self._epoch += 1
+            if self._recognition and not self._recognition.cancelling():
+                self._recognition.cancel()
+            self._reset_buffers()
 
     def _gap(self) -> None:
         self._epoch += 1
-        if self._recognition is not None:
+        if self._recognition is not None and not self._recognition.cancelling():
             self._recognition.cancel()
         self._reset_buffers()
         self._discard = True  # Drop fragments up to the next silence boundary.
@@ -196,7 +208,8 @@ class VoiceInput:
         self._last_seq = None
         jobs = self._jobs.difference({asyncio.current_task()})
         for job in jobs:
-            job.cancel()
+            if not job.cancelling():
+                job.cancel()
         self._recognition = self._interrupt = None
         return jobs
 
@@ -208,6 +221,10 @@ class VoiceInput:
         self._jobs.add(job)
         job.add_done_callback(self._jobs.discard)
         return job
+
+    def damaged(self, seq: int, pcm: bytes) -> bool:
+        distance = 1 if self._last_seq is None else (seq - self._last_seq) & 0xFFFFFFFF
+        return 1 < distance < 0x80000000 or not pcm or len(pcm) % 2 != 0 or len(pcm) > _RATE * 2
 
     def feed(self, seq: int, pcm_bytes: bytes) -> None:
         if not self._enabled or self.live.state in {LiveState.IDLE, LiveState.STOPPED}:
@@ -235,12 +252,13 @@ class VoiceInput:
     def _window(self, frame: bytes) -> None:
         result = self._vad.process_frame(frame)
         if self._discard:
-            if result.speech_ended or (not result.is_speech and result.rms < self._vad.config.min_rms):
+            self._quiet_frames = self._quiet_frames + 1 if result.rms < self._vad.config.min_rms else 0
+            if result.speech_ended or self._quiet_frames >= self._vad.config.hangover_frames:
                 self._discard = False
             return
         if result.speech_started:
             self._epoch += 1
-            if self._recognition is not None:
+            if self._recognition is not None and not self._recognition.cancelling():
                 self._recognition.cancel()
             self.live.on_user_barge_in()
             if self._interrupt is None or self._interrupt.done():

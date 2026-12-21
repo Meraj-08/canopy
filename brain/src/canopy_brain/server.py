@@ -9,6 +9,7 @@ Orchestrates the full agent loop:
 from __future__ import annotations
 
 import asyncio
+from copy import deepcopy
 import hmac
 import math
 import time
@@ -89,6 +90,29 @@ class UndoEntry:
     ts: float = field(default_factory=time.time)
 
 
+@dataclass(frozen=True, slots=True)
+class PendingEffect:
+    command_id: str
+    revision: int
+    app: str
+    window: int | None
+    scope: str | None
+    editor: AXElement | None
+    expected: str | None = field(repr=False)
+
+    def observed(self, session: BrainSession) -> bool:
+        # A preview cannot prove which operation produced it. Only report that
+        # the requested content is present, never infer a successful dispatch.
+        if (session.observation_id <= self.revision or session.observation_invalidated.is_set()
+                or not self.window or session.observed_window_id != self.window
+                or self.app != session.active_app or not self.scope or self.scope != session.scope_id
+                or session.scan_status != "complete" or session.transient_layer
+                or not session.current_capture_binding().is_actionable or challenge_visible(session.elements)
+                or not self.editor or not self.expected or self.editor.value_preview == self.expected):
+            return False
+        return session.elements.get(self.editor.ref) == replace(self.editor, value_preview=self.expected)
+
+
 class BrainSession:
     """Stateful session backing both WebSocket clients and MCP/CLI runs."""
 
@@ -143,6 +167,8 @@ class BrainSession:
         self.stopped: bool = False
         self.planner_producers: set[asyncio.Task] = set()
         self.tracked_observations = False
+        self.voice_v1 = False
+        self.pending_effect: PendingEffect | None = None
 
         specs = providers or [parse_provider_spec("fake:demo")]
         self.egress = egress if egress is not None else EgressPolicy(local_only_mode=local_only)
@@ -546,6 +572,10 @@ class BrainSession:
             record_outcome(pending_id, False, failed_reason="stopped")
             return {"ok": False, "status": "stopped", "reason": "session_stopped"}
 
+        if not cmd.is_read_only and self.pending_effect:
+            record_outcome(pending_id, False, failed_reason="handoff")
+            return {"ok": False, "status": "handoff", "reason": "Check the previous action before continuing."}
+
         if not cmd.is_read_only and challenge_visible(self.elements):
             record_outcome(pending_id, False, failed_reason="handoff")
             return {"ok": False, "status": "handoff", "reason": "Complete human verification first"}
@@ -673,8 +703,7 @@ class BrainSession:
         if review:
             if exclusion := review_exclusion():
                 return exclusion
-            frozen = cmd.to_wire("")
-            frozen["args"] = dict(cmd.args)
+            frozen = deepcopy(cmd.to_wire(""))
             decision, detail = await review_edit(self, task, cmd, target)
             if decision != "approved":
                 record_outcome(pending_id, False, failed_reason=decision)
@@ -731,6 +760,13 @@ class BrainSession:
         trace.mark("local_authorization")
         revision = self.observation_id
         dispatch_ns = now_monotonic_ns()
+        # Retain uncertainty through timeout, cancellation and lost native replies.
+        mutation = self.voice_v1 and not cmd.is_read_only
+        if mutation:
+            self.pending_effect = PendingEffect(
+                cmd_id, revision, target, self.observed_window_id, self.scope_id,
+                editor_for(self, cmd), cmd.args.get("text" if cmd.kind == CommandKind.TYPE else "value"),
+            )
         result = await self.desktop.execute(command, permit.to_dict())
         certainty = result.get("dispatch_certainty")
         if certainty != "not_sent":
@@ -753,6 +789,9 @@ class BrainSession:
             or self.active_app != (destination or target)
         ):
             result = dict(ok=False, status="stale", reason="Expected application was not observed")
+        if mutation and (certainty == "not_sent" or (
+                result["ok"] and certainty == "observed_effect" and self.observation_id == revision + 1)):
+            self.pending_effect = None
         record_outcome(cmd_id, result["ok"], failed_reason=(None if result["ok"] else result.get("status")))
         if partial or result["status"] == "verified":
             if undoing:
@@ -1369,6 +1408,16 @@ class CanopyBrainServer:
                 voice_requires_editor = False
                 accept_screen = False
                 accept_screen_gen = None
+            if valid and challenge_visible(session.elements):
+                await voice_error("Complete human verification, then repeat your request.")
+                return
+            if valid and session.pending_effect:
+                if session.pending_effect.observed(session):
+                    session.pending_effect = None
+                    await voice_error("The requested text is already visible. No new action was sent.")
+                else:
+                    await voice_error("The previous action is uncertain. Check the desktop before reconnecting.")
+                return
             if not valid:
                 if dictation_context is not None:
                     await voice_error(classify_utterance(text, dictation_context).written_reply)
@@ -1464,6 +1513,7 @@ class CanopyBrainServer:
                 return
             session.mic_authorized = True
             if selected:
+                session.voice_v1 = True
                 state.data["voice_route"] = selected
             await emit("live.state", state.data)
 
@@ -1484,6 +1534,8 @@ class CanopyBrainServer:
             session.latest_frame_jpeg = None
             session.latest_frame_seq = 0
             live_stop = reason in ("live.stop", "voice_stop")
+            if session.pending_effect and live_stop:
+                written_reply = "Stopped. An action may have reached the desktop. Check it before repeating."
             if live_stop:
                 state = session.live.stop("voice_stop" if reason == "voice_stop" else "client_stop")
             else:
@@ -1514,11 +1566,17 @@ class CanopyBrainServer:
                         try:
                             frame = decode_media_frame(message)
                         except ValueError:
+                            if voice and preparation:
+                                await shutdown("live.stop", written_reply="Invalid recording. Please repeat the request.")
+                                continue
                             await emit("error", {"code": "bad_frame", "message": "Bad media packet"})
                             continue
                         if frame.kind == MediaKind.AUDIO_IN:
                             if voice and session.mic_authorized:
-                                voice.feed(frame.seq, frame.payload)
+                                if preparation and voice.damaged(frame.seq, frame.payload):
+                                    await shutdown("live.stop", written_reply="Audio interrupted. Please repeat the request.")
+                                else:
+                                    voice.feed(frame.seq, frame.payload)
                         elif frame.kind == MediaKind.SCREEN_FRAME and voice_ready is not None:
                             if not voice_ready.done() and frame.seq == voice_frame:
                                 result = session.ingest_binary_frame(message, expected_generation=voice_frame_gen)
@@ -1555,6 +1613,11 @@ class CanopyBrainServer:
                 # Live planning always requires a command-tagged snapshot, even
                 # when the client did not subscribe to task lifecycle events.
                 bind_observation = session.tracked_observations
+                if voice and env.type in ("input.text.append", "undo.request", "planner.model.switch",
+                                          "observation.held", "ax.invalidated"):
+                    voice.supersede()
+                    if preparation and env.type in ("planner.model.switch", "ax.invalidated"):
+                        await interrupt()
                 if env.type == "planner.model.switch":
                     await request_model_switch(env)
                 elif env.type == "confirm.reply":
@@ -1635,6 +1698,9 @@ class CanopyBrainServer:
                                 or (voice_requires_editor and any(
                                     not {"enabled", "focused", "secure"} <= element.keys() for element in controls
                                 ))
+                                or (preparation and session.active_app and session.active_app != observed)
+                                or (preparation and session.bound_window_id is not None
+                                    and session.bound_window_id != env.data.get("window_id"))
                                 or (session.target_app and observed != session.target_app)
                                 or (session.mode == ExecutionMode.BACKGROUND and observed != session.active_app)
                                 or (seq is not None and (type(seq) is not int or not 0 <= seq <= 0xFFFFFFFF))
@@ -1658,6 +1724,8 @@ class CanopyBrainServer:
                         session.update_elements([])
                         await interrupt()
                         continue
+                    if voice and not speech and cmd_id is None:
+                        voice.supersede()
                     if "mic_authorized" in env.data:
                         session.mic_authorized = env.data.get("mic_authorized") is True
                     if "screen_authorized" in env.data:
