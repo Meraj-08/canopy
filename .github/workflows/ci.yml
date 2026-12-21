@@ -20,6 +20,8 @@ jobs:
       - name: Run Python Brain test suite
         run: |
           PYTHONPATH=brain/src python3 -m unittest discover -s brain/tests -v
+      - name: Test offline local speech CLI and artifact checks
+        run: python3 -m unittest discover -s scripts -p test_local_asr.py -v
       - name: Run 6-clock latency benchmark suite
         run: |
           PYTHONPATH=brain/src python3 -m canopy_brain.benchmark_suite
