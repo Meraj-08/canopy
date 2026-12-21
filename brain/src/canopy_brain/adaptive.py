@@ -36,6 +36,12 @@ class Goal:
         return ((f"{action.title()} {feature.title()}", f"{inverse.title()} {feature.title()}"),)
 
 
+def permits(app: str, target: str, expected: str) -> bool:
+    """Only concrete inverse pairs can reach a signed, reviewed press."""
+    return any(bundle == app and (target, expected) == Goal(bundle, f"{action}_{feature}").pairs[0]
+               for bundle, features in APPS.values() for feature in features for action in ("show", "hide"))
+
+
 def parse(text: str, current_app: str | None) -> Goal | None:
     phrase = clean(text)
     prefix = PREFIX.match(phrase)

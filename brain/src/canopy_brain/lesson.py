@@ -118,7 +118,7 @@ class Lesson:
         old = self.current
         if old and (old.scope != fresh.scope or old.window != fresh.window or old.document != fresh.document):
             raise Unverified
-        if after_press and (not old or fresh.step != old.step + 1):
+        if after_press and (not old or fresh.step != (3 if self.goal else old.step + 1)):
             raise Unverified
         if fresh.step == 3 and (resuming or not old or old.step != (0 if self.goal else 2)):
             raise Unverified
@@ -147,7 +147,7 @@ class Lesson:
             task["ref"] = self.current.control.ref
         return {"route": "lesson", "task": task}
 
-    def control(self, intent):
+    def control(self, intent, session):
         """Local controls never start a turn or request another capture."""
         if intent == "resume" and not self.paused:
             return self.state("The lesson is not paused.", "unavailable")
@@ -160,7 +160,11 @@ class Lesson:
             outcome["task"].update(status="paused", summary="Lesson paused.")
             return outcome
         if self.goal and intent == "handoff":
-            return self.state("This lesson supports manual guidance only.", "unavailable")
+            if len(self.goal.pairs) != 1:
+                return self.state("This lesson supports manual guidance only.", "unavailable")
+            if (session.mode != ExecutionMode.DRIVE or session.target_app != self.app
+                    or not session.safety.drive_consent or not session.review_enabled):
+                return self.state("Start a Drive lesson in this app before handing over.", "unavailable")
         return None
 
     async def turn(self, session, intent, observe, emit):
@@ -172,9 +176,11 @@ class Lesson:
                     self.observe(session, resuming=self.paused)
                     self.paused = False
                     return self.state()
-                fresh = Observation.read(session)
+                fresh = Observation.read(session, self.goal)
                 if not self.current or fresh != self.current or fresh.step == 3:
                     raise Unverified
+                if self.goal and (session.mode != ExecutionMode.DRIVE or session.target_app != self.app):
+                    return self.state("Start a Drive lesson in this app before handing over.", "unavailable")
                 if session.mode in (ExecutionMode.GUIDE, ExecutionMode.DRY_RUN):
                     outcome = self.state("Switch to Drive and review this step before I can press it.")
                     outcome["task"]["switch_required"] = True
@@ -191,12 +197,18 @@ class Lesson:
             return self.state("I can’t verify the current step. Check the same window before continuing.")
 
     async def press(self, session, fresh, observe, emit):
+        if self.goal:
+            if len(self.goal.pairs) != 1 or fresh.control.label != self.goal.pairs[0][0]:
+                raise Unverified
+            expected = self.goal.pairs[0][1]
+        else:
+            expected = LABELS[fresh.step + 1]
         review = PendingReview(uuid.uuid4().hex, session.observation_id,
                                time.monotonic() + session.review_timeout,
                                asyncio.get_running_loop().create_future())
         command_id = "review-" + review.identifier
         cmd = Command(CommandKind.LESSON_PRESS, f"lesson_press #{fresh.control.ref}", {
-            "target": fresh.control.label, "expect": LABELS[fresh.step + 1], "value": review.identifier,
+            "target": fresh.control.label, "expect": expected, "value": review.identifier,
         }, fresh.control.ref)
         generation = session.capture_generation
         session.review = review
@@ -204,7 +216,7 @@ class Lesson:
             async with asyncio.timeout(session.review_timeout):
                 await emit("lesson.approval", dict(
                     review_id=review.identifier, lesson_id=self.id, command=cmd.to_wire(command_id),
-                    target_app=APP, window_id=fresh.window, scope_id=fresh.scope,
+                    target_app=self.app, window_id=fresh.window, scope_id=fresh.scope,
                     lesson_document_id=fresh.document, label=fresh.control.label))
                 reply = await review.response
         finally:
@@ -214,12 +226,13 @@ class Lesson:
             return False
         if (session.observation_id != review.revision or session.observation_invalidated.is_set()
                 or not await observe(True) or session.capture_generation <= generation
-                or Observation.read(session) != fresh or time.monotonic() >= review.deadline):
+                or Observation.read(session, self.goal) != fresh or time.monotonic() >= review.deadline):
             raise Unverified
         # Reserve before awaiting dispatch. Cancellation and lost receipts never retry.
         self.attempted.add(fresh.step)
         revision = session.observation_id
         result = await session.process_command(cmd, lesson_review=review)
-        if result.get("status") != "verified" or session.observation_id != revision + 1:
+        if (result.get("status") != "verified" or session.observation_id != revision + 1
+                or result.get("dispatch_certainty") != "observed_effect" or result.get("partial_change")):
             raise Unverified
         return True

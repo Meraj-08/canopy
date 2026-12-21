@@ -4,6 +4,7 @@ import uuid
 
 from canopy_brain import adaptive, lesson
 from canopy_brain.audio.stt import STTResult
+from canopy_brain.protocol import ExecutionMode
 
 if __package__:
     from .test_voice_session import VoiceSessionFixture
@@ -100,7 +101,7 @@ class TestAdaptiveLesson(AdaptiveFixture):
                         dict(scan_status="incomplete"), dict(capture_generation=1), dict(active_app="wrong")):
             await self.scan(hide, status="blocked", **changes)
 
-    async def test_pause_resume_manual_only_and_stop(self):
+    async def test_pause_resume_and_stop(self):
         await self.scan(button("Show Sidebar"), text=SIDEBAR)
         self.submit("input.text.append", text="Pause lesson")
         self.assertNotIn("ref", await self.outcome("paused"))
@@ -108,10 +109,91 @@ class TestAdaptiveLesson(AdaptiveFixture):
         await self.outcome("blocked")
         await self.scan(button("Hide Sidebar"), text="Resume lesson", origin="resume", status="blocked")
         await self.scan(button("Show Sidebar", 8), text="Resume lesson", origin="resume")
-        self.submit("lesson.handoff", lesson_id=self.identifier)
-        await self.outcome("blocked")
         self.submit("input.text.append", text="Stop")
         self.assertEqual((await self.read("task.updated")).data["task"]["status"], "stopped")
+
+    def evidence(self, *elements):
+        self.generation += 1
+        return dict(active_app=FINDER, scope_id=self.scope, window_id=4, scan_status="complete",
+                    lesson_document_id="bound", capture_generation=self.generation, elements=list(elements))
+
+    async def review(self):
+        await self.scan(button("Show Sidebar"), text=SIDEBAR)
+        self.submit("input.text.append", text="Actually, you do it.")
+        self.assertTrue((await self.read("task.started")).data["handoff"])
+        query = (await self.read("ax.query")).data
+        self.submit("ax.result", request_id=query["request_id"], **self.evidence(button("Show Sidebar")))
+        review = (await self.read("lesson.approval")).data
+        self.assertEqual(review["target_app"], FINDER)
+        self.assertEqual(review["command"]["args"]["expect"], "Hide Sidebar")
+        return review["review_id"]
+
+    async def approve(self, *, ref=1):
+        review_id = await self.review()
+        self.submit("confirm.reply", review_id=review_id, approved=True)
+        query = (await self.read("ax.query")).data
+        self.assertTrue(query["revalidate"])
+        self.submit("ax.result", request_id=query["request_id"], **self.evidence(button("Show Sidebar", ref)))
+        return review_id
+
+    async def receipt(self, *controls, certainty="observed_effect"):
+        review_id = await self.approve()
+        action = (await self.read("action.execute")).data
+        self.assertEqual(action["cmd_id"], "review-" + review_id)
+        self.assertEqual(action["kind"], "lesson_press")
+        self.assertEqual(action["permit"]["target_app"], FINDER)
+        self.assertEqual(action["args"]["value"], review_id)
+        self.assertTrue(action["action_proof"])
+        self.submit("ax.elements", cmd_id=action["cmd_id"], **self.evidence(*controls))
+        self.submit("action.result", cmd_id=action["cmd_id"], ok=True, verified=True,
+                    dispatch_certainty=certainty, evidence="synthetic control readback")
+
+    async def test_signed_handoff(self):
+        await self.receipt(button("Hide Sidebar", 8))
+        await self.outcome("completed")
+
+    async def test_handoff_requires_unique_inverse(self):
+        await self.receipt(button("Show Sidebar"), button("Hide Sidebar", 8))
+        await self.outcome("blocked")
+        await self.scan(button("Show Sidebar"), text="Actually, you do it.", status="blocked")
+
+    async def test_handoff_rejects_uncertainty(self):
+        await self.receipt(button("Hide Sidebar"), certainty="possibly_sent")
+        await self.outcome("blocked")
+
+    async def test_missing_delivery_status_cannot_verify_lesson(self):
+        await self.receipt(button("Hide Sidebar"), certainty=None)
+        await self.outcome("blocked")
+
+    async def test_changed_ref_invalidates_review(self):
+        await self.approve(ref=9)
+        await self.outcome("blocked")
+
+    async def test_no_elevation_or_missing_consent(self):
+        await self.scan(button("Show Sidebar"), text=SIDEBAR)
+        for mode in (ExecutionMode.GUIDE, ExecutionMode.DRIVE):
+            self.session.set_mode(mode, drive_consent=False)
+            self.submit("lesson.handoff", lesson_id=self.identifier)
+            self.assertNotIn("switch_required", await self.outcome("blocked"))
+
+    async def test_revocation_while_reviewing(self):
+        await self.review()
+        self.session.set_mode(ExecutionMode.GUIDE, drive_consent=False)
+        await self.outcome("blocked")
+
+    async def test_denied_review(self):
+        self.submit("confirm.reply", review_id=await self.review(), approved=False)
+        await self.outcome("blocked")
+
+    async def test_stop_during_review(self):
+        await self.review()
+        self.submit("input.text.append", text="Stop")
+        self.assertEqual((await self.read("task.updated")).data["task"]["status"], "stopped")
+
+    async def test_workspace_is_manual(self):
+        await self.scan(button("Show Toolbar"), button("Show Sidebar", 2), text=WORKSPACE)
+        self.submit("lesson.handoff", lesson_id=self.identifier)
+        await self.outcome("blocked")
 
     async def test_voice_lesson(self):
         await self.listen()

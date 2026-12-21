@@ -670,7 +670,10 @@ class BrainSession:
 
         lesson_press = cmd.kind == CommandKind.LESSON_PRESS
         if lesson_press and (not lesson_review or self.mode != ExecutionMode.DRIVE
-                             or not self.review_enabled or self.active_app != lesson.APP
+                             or not self.review_enabled
+                             or (self.active_app != lesson.APP and (
+                                 self.active_app != self.target_app or not adaptive.permits(
+                                     self.active_app, cmd.args.get("target"), cmd.args.get("expect"))))
                              or cmd.args.get("value") != lesson_review.identifier):
             return {"ok": False, "status": "blocked", "reason": "Lesson approval required"}
         mandatory_edit = cmd.kind == CommandKind.AX_SET or (cmd.kind == CommandKind.TYPE and not literal_input)
@@ -1601,7 +1604,7 @@ class CanopyBrainServer:
                     await emit("task.updated", current_lesson.state("Stop this lesson before switching.", "changed"))
                     return
             active = current_lesson
-            if control := active.control(intent):
+            if control := active.control(intent, session):
                 await emit("task.updated", control)
                 await emit("budget.update", session.budget.report())
                 return
