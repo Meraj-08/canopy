@@ -1258,6 +1258,17 @@ final class LiveSessionController: ObservableObject {
         }
     }
 
+    // The socket may outlive its capture to confirm an interrupted edit.
+    static func sendCapturedAudio(generation: Int, activeGeneration: () -> Int?,
+                                  send: () async throws -> Void, onFailure: () -> Void) async {
+        guard activeGeneration() == generation else { return }
+        do { try await send() }
+        catch {
+            guard activeGeneration() == generation else { return }
+            onFailure()
+        }
+    }
+
     // A missing speech provider must never leave the microphone running.
     private func beginCapture(_ route: VoiceRoute) async throws {
         guard micEnabled, !isLiveStreaming, requestedVoice == route,
@@ -1288,7 +1299,7 @@ final class LiveSessionController: ObservableObject {
             voiceWatch = Task { [weak self] in
                 while !Task.isCancelled {
                     do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
-                    guard let self, self.requestedVoice == route else { return }
+                    guard let self, self.requestedVoice == route, current == self.mediaGeneration else { return }
                     guard self.lastAudio.duration(to: .now) < .seconds(3),
                           self.voiceChoice.liveRoute(recording: route.recording) == route else {
                         self.emergencyStop(reason: "Voice interrupted. Start again or keep typing.")
@@ -1308,10 +1319,13 @@ final class LiveSessionController: ObservableObject {
                         self.lastAudio = .now
                         self.companion.updateAudioLevel(rms)
                         self.overlayController.update(annotations: self.annotationStore.items, companion: self.companion)
-                        do { try await conn.sendAudioPCM16(pcm, seq: seq) }
-                        catch {
-                            if self.connection === conn { self.emergencyStop(reason: "Voice connection lost.") }
-                        }
+                        await Self.sendCapturedAudio(generation: current, activeGeneration: {
+                            self.connection === conn && self.isLiveStreaming ? self.mediaGeneration : nil
+                        }, send: {
+                            try await conn.sendAudioPCM16(pcm, seq: seq)
+                        }, onFailure: {
+                            self.emergencyStop(reason: "Voice connection lost.")
+                        })
                     }
                 }
             }
@@ -1635,7 +1649,8 @@ final class LiveSessionController: ObservableObject {
                 self.reviewPanel.dismiss()
                 do { try await conn.invalidateAXObservation() }
                 catch {
-                    if self.connection === conn { self.emergencyStop(reason: "Could not invalidate the observation") }
+                    guard !Task.isCancelled, self.connection === conn else { return }
+                    self.emergencyStop(reason: "Could not invalidate the observation")
                     return
                 }
             }
@@ -1724,6 +1739,8 @@ final class LiveSessionController: ObservableObject {
                 return
             }
             interruptedEdit = edit
+            mediaGeneration &+= 1
+            observationWatch?.cancel()
             isLiveStreaming = false
             micEnabled = false
             inputMonitor.stop()
