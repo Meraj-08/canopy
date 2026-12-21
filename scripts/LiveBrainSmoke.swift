@@ -342,7 +342,10 @@ private enum LiveBrainSmoke {
         let steps = voice ? [("offline voice", "Calculator")] : launch
             ? [("open Calculator", "Calculator"), ("TextEdit खोलो", "TextEdit")]
             : [("type Canopy", "Canopy"), ("लिखो नमस्ते", "नमस्ते")]
-        for (request, payload) in steps {
+        for (index, step) in steps.enumerated() {
+            let (request, payload) = step
+            let protocolOnly = draft == nil && !launch
+            let simulateUncertainty = protocolOnly && index == steps.count - 1
             var target = bundle
             let destination = payload == "Calculator" ? "com.apple.calculator" : bundle
             if launch {
@@ -412,11 +415,17 @@ private enum LiveBrainSmoke {
                         guard permits.authorize(action, ownerToken: token, sessionID: sessionID,
                                                 bundleID: bundle, now: Date().timeIntervalSince1970)
                         else { throw Failure("Invalid dispatch permit") }
-                        result = DesktopResult(ok: true, verified: false, message: "No evidence", evidence: "", retryable: false)
+                        // Keep the first fixture provably unsent so the next
+                        // independent request can still exercise its permit.
+                        result = simulateUncertainty
+                            ? DesktopResult(ok: true, verified: false, message: "No evidence", evidence: "",
+                                            retryable: false, dispatchCertainty: .possiblySent)
+                            : .refused("Protocol fixture did not send input")
                     }
                     try await client.sendActionResult(id: action.id, result: result)
                 case .taskUpdated(let status, let summary):
-                    guard dispatched, status == (draft == nil && !launch ? "unverified" : "completed") else {
+                    let expectedStatus = protocolOnly ? (simulateUncertainty ? "unverified" : "failed") : "completed"
+                    guard dispatched, status == expectedStatus else {
                         throw Failure("Unexpected task outcome: \(status) \(summary)")
                     }
                     if let draft, draft.text != expected { throw Failure("Wrong final text") }
