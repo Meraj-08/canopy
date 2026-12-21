@@ -67,8 +67,9 @@ final class LiveSessionController: ObservableObject {
         hudVisible != false && draft.pendingTranscript == nil && !isRunning && !liveEnabled && !nativeActionPending && !reviewedVoice.isActive
     }
     var canSubmitDraft: Bool {
-        hudVisible != false && draft.pendingTranscript == nil && !isRunning && !nativeActionPending && !reviewedVoice.isActive &&
-            !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        hudVisible != false && draft.pendingTranscript == nil && !nativeActionPending && !reviewedVoice.isActive &&
+            !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            (!isRunning || PhotoshopLesson.acceptsTypedHandoff(draft.text, waitingForClick: waitingForLessonClick))
     }
     var canRequestUndo: Bool {
         canRecord && connectionState == .connected && boundTarget != nil &&
@@ -89,7 +90,7 @@ final class LiveSessionController: ObservableObject {
     }
 
     func reviewAppNotes() -> AppNotes.Review? {
-        guard activeMode == .dryRun, canSubmitDraft, !liveEnabled, !conversations.isPrivate else { return nil }
+        guard activeMode == .dryRun, !isRunning, canSubmitDraft, !liveEnabled, !conversations.isPrivate else { return nil }
         return appNotes.review(target: foreground(), goal: draft.text, isPrivate: conversations.isPrivate)
     }
 
@@ -462,7 +463,15 @@ final class LiveSessionController: ObservableObject {
 
     var canSelectPlannerModel: Bool {
         guard plannerSwitch.pending == nil, !external else { return false }
-        return (!isRunning && !liveEnabled) || (taskStarted && plannerSwitchSupported)
+        return Self.plannerSelectionAllowed(idle: !isRunning && !liveEnabled,
+                                            switchAvailable: taskStarted && plannerSwitchSupported,
+                                            lesson: lesson, resuming: lessonResume)
+    }
+
+    static func plannerSelectionAllowed(idle: Bool, switchAvailable: Bool,
+                                        lesson: PhotoshopLesson?, resuming lessonResume: LessonSample?) -> Bool {
+        guard lesson == nil && lessonResume == nil else { return false }
+        return idle || switchAvailable
     }
 
     func canSelectPlannerModel(_ model: PlannerModelSelection) -> Bool {
@@ -673,8 +682,7 @@ final class LiveSessionController: ObservableObject {
 
     @discardableResult
     func sendCommand(_ text: String, mode: BrainExecutionMode) -> Bool {
-        if waitingForLessonClick, mode == activeMode,
-           text.range(of: #"(?i)^\s*(?:pip[, ]+)?actually,?\s+you do it[.!]?\s*$"#, options: .regularExpression) != nil {
+        if mode == activeMode, PhotoshopLesson.acceptsTypedHandoff(text, waitingForClick: waitingForLessonClick) {
             requestLessonHandoff()
             return lessonHandoffRequested
         }
@@ -1099,7 +1107,7 @@ final class LiveSessionController: ObservableObject {
            scope.invalidationReason(comparedTo: frame.scope) == nil, stream.isCurrent(frame) {
             executor.bindVisualFrame(frame, stream: stream)
             let binding = executor.currentCaptureBinding
-            frameProbe = WindowPlanProbe(frame)
+            frameProbe = WindowPlanProbe(frame, layoutRevision: stream.currentLayoutRevision)
             if let voiceQuery {
                 try await conn.replyToVoiceQuery(
                     voiceQuery,
@@ -1682,7 +1690,7 @@ final class LiveSessionController: ObservableObject {
     @Published private var lesson: PhotoshopLesson?
     private var lessonTurn: LessonEvent.Start?
     private var lessonResume: LessonSample?
-    private var lessonHandoffRequested = false
+    @Published private var lessonHandoffRequested = false
     private var lessonMouse: Any?
     private var lessonWatch: Task<Void, Never>?
     private var lessonRevision: UUID?
@@ -1944,8 +1952,9 @@ final class LiveSessionController: ObservableObject {
                 requestLessonHandoff()
                 return
             }
-            guard overlayController.showGuidePip(nearAXFrame: sample.frame, revision: revision,
-                                                  phase: done ? .verified : .waitingForClick) else { return stop() }
+            let cueShown = overlayController.showGuidePip(nearAXFrame: sample.frame, revision: revision,
+                                                          phase: done ? .verified : .waitingForClick)
+            guard sample.canContinue(cueShown: cueShown) else { return stop() }
             statusLine = done ? "Photoshop reports that the background was removed." : "Click \(sample.step.label)"
             if done {
                 clearLesson()
@@ -1991,7 +2000,7 @@ final class LiveSessionController: ObservableObject {
                 var invalid = executor.pollInvalidation(mode: self.activeMode)
                 if !invalid, .now >= nextSample, let probe = self.frameProbe, let stream = self.windowStream {
                     nextSample = .now + .milliseconds(500)
-                    invalid = !stream.owns(probe)
+                    invalid = !stream.owns(probe) || stream.hasPixelConflict(with: probe)
                     var candidate = stream.latest()
                     if !invalid, !stream.isStreaming {
                         let revision = self.observationGeneration

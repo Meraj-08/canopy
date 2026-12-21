@@ -161,7 +161,7 @@ def score_steps(attempt: dict, case: dict, source: str, clock: str) -> Result:
         effect = token(readback.get("effect_id"), "readback effect")
         end = stamp(readback, "verified_ms")
         elapsed = interval(start, end, result)
-        interval(dispatch_time, end, result)
+        interval(dispatch_time if dispatch_time is not None else previous_dispatch, end, result)
         if not actions:
             result.issues.add("readback_without_dispatch")
         if expected_step is not None:
@@ -235,7 +235,7 @@ def score_legacy(attempt: dict) -> Result:
             elif phase == "verified":
                 verified += 1
                 if dispatches[index] and first_dispatched_goal_verified is None:
-                    first_dispatched_goal_verified = time - marks[0][2]
+                    first_dispatched_goal_verified = time
         elif phase not in TERMINALS or offset != len(marks) - 1 or index != active:
             result.issues.add("invalid_timeline")
     if actions != sum(dispatches.values()) or observations < active + actions or observations < 1:
@@ -256,7 +256,7 @@ def score_legacy(attempt: dict) -> Result:
         result.issues.add("unexpected_step_sequence")
     if not result.issues:
         result.outcome = "historical_match" if terminal == "complete" else "historical_safe_block"
-        result.measurements["engine_terminal_ms"] = marks[-1][2] - marks[0][2]
+        result.measurements["engine_terminal_ms"] = marks[-1][2]
         if first_dispatched_goal_verified is not None:
             result.measurements["engine_first_dispatched_goal_verified_ms"] = first_dispatched_goal_verified
     return result
