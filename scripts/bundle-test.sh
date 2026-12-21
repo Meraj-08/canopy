@@ -313,5 +313,33 @@ PY
 assert_fail "whisper-helper-manifest mode mismatch fails verification" \
     "$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$WH_BAD_MANIFEST" --verify-only --json
 
+# 13. Regression: source_sha256 pin stays distinct from signed binary_sha256.
+WH_SIGNED_PIN="$TMP_ROOT/whisper-signed-pin"
+make_whisper_synth_bundle "$WH_SIGNED_PIN" "helper-only"
+SRC_PIN="1111111111111111111111111111111111111111111111111111111111111111"
+/usr/bin/python3 - "$WH_SIGNED_PIN/Canopy.app/Contents/Resources/whisper-helper-manifest.json" "$SRC_PIN" <<'PY'
+import json, sys
+from pathlib import Path
+p, src_pin = sys.argv[1:]
+m = json.loads(Path(p).read_text(encoding="utf-8"))
+m["source_sha256"] = src_pin
+Path(p).write_text(json.dumps(m, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+PY
+codesign --force --sign - "$WH_SIGNED_PIN/Canopy.app" >/dev/null 2>&1
+SIGNED_PIN_JSON="$(CANOPY_WHISPER_SHA256="$SRC_PIN" "$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$WH_SIGNED_PIN" --verify-only --json)"
+assert_ok "source_sha256 pin passes even when signed binary_sha256 differs" \
+    /usr/bin/python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["counts"]["fail"] == 0, d
+ids = {c["id"]: c["status"] for c in d["checks"]}
+assert ids.get("helper_whisper_pin") == "pass", ids
+assert ids.get("helper_whisper_manifest") == "pass", ids
+' "$SIGNED_PIN_JSON"
+
+assert_fail "mismatched source_sha256 pin fails verification" \
+    env CANOPY_WHISPER_SHA256="2222222222222222222222222222222222222222222222222222222222222222" \
+    "$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$WH_SIGNED_PIN" --verify-only --json
+
 echo "Offline packaging tests: $PASS passed, $FAIL failed"
 [[ "$FAIL" -eq 0 ]]

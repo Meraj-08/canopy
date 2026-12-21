@@ -148,6 +148,10 @@ if [[ -n "$PYTHON_RUNTIME_DIR" ]]; then
     STAGE_BRAIN=1
 fi
 
+if [[ -n "$WHISPER_HELPER_DIR" ]]; then
+    WHISPER_HELPER_ONLY=1
+fi
+
 if [[ -z "$BUNDLE_DIR" ]]; then
     BUNDLE_DIR="$REPO_ROOT/dist"
 fi
@@ -571,7 +575,7 @@ PY
 }
 
 write_whisper_helper_manifest() {
-    local bin_path="$1" res_dir="$2" helper_mode="$3" version="$4" commit="$5"
+    local bin_path="$1" res_dir="$2" helper_mode="$3" version="$4" commit="$5" source_sha256="${6:-}"
     local archs=""
     if command -v lipo >/dev/null 2>&1; then
         archs="$(lipo -archs "$bin_path" 2>/dev/null || true)"
@@ -582,11 +586,11 @@ write_whisper_helper_manifest() {
     [[ -s "$res_dir/whisper-license.txt" ]] && has_license=1
     local has_fixture=0
     [[ -s "$res_dir/whisper-self-test.wav" ]] && has_fixture=1
-    /usr/bin/python3 - "$bin_path" "$res_dir/whisper-helper-manifest.json" "$helper_mode" "$version" "$commit" "$archs" "$deps_json" "$has_license" "$has_fixture" <<'PY'
+    /usr/bin/python3 - "$bin_path" "$res_dir/whisper-helper-manifest.json" "$helper_mode" "$version" "$commit" "$archs" "$deps_json" "$has_license" "$has_fixture" "$source_sha256" <<'PY'
 import hashlib, json, os, sys
 from pathlib import Path
 
-bin_path, out_path, mode, version, commit, archs, deps_raw, has_lic, has_fix = sys.argv[1:]
+bin_path, out_path, mode, version, commit, archs, deps_raw, has_lic, has_fix, src_sha = sys.argv[1:]
 p = Path(bin_path)
 h = hashlib.sha256()
 with p.open("rb") as fh:
@@ -598,6 +602,7 @@ manifest = {
     "binary_path": "Contents/MacOS/whisper-cli",
     "binary_sha256": h.hexdigest(),
     "binary_size_bytes": p.stat().st_size,
+    "source_sha256": src_sha.strip().lower() or None,
     "architectures": sorted(archs.split()) if archs.strip() else [],
     "version": version.strip() or None,
     "source_commit": commit.strip() or None,
@@ -679,23 +684,42 @@ PY
             ;;
     esac
 
-    # Optional explicit SHA-256 build pin check.
-    local actual_sha256
+    # Keep the input pin (source_sha256) distinct from the signed binary digest (binary_sha256).
+    local actual_sha256 manifest_path="$res_dir/whisper-helper-manifest.json" manifest_source_sha256=""
     actual_sha256="$(shasum -a 256 "$w_bin" | awk '{print tolower($1)}')"
+    if [[ -f "$manifest_path" ]]; then
+        manifest_source_sha256="$(/usr/bin/python3 - "$manifest_path" <<'PY'
+import json, sys
+from pathlib import Path
+try:
+    m = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    val = m.get("source_sha256")
+    print(val.strip().lower() if isinstance(val, str) else "")
+except Exception:
+    print("")
+PY
+)"
+    fi
     if [[ -n "$WHISPER_EXPECTED_SHA256" ]]; then
-        local expected_lower
+        local expected_lower pin_actual pin_label
         expected_lower="$(printf '%s' "$WHISPER_EXPECTED_SHA256" | tr '[:upper:]' '[:lower:]')"
-        if [[ "$actual_sha256" == "$expected_lower" ]]; then
-            record_check "helper_whisper_pin" "pass" "whisper-cli SHA-256 matches pinned CANOPY_WHISPER_SHA256."
+        if [[ -n "$manifest_source_sha256" ]]; then
+            pin_actual="$manifest_source_sha256"
+            pin_label="source_sha256"
+        else
+            pin_actual="$actual_sha256"
+            pin_label="binary"
+        fi
+        if [[ "$pin_actual" == "$expected_lower" ]]; then
+            record_check "helper_whisper_pin" "pass" "whisper-cli $pin_label SHA-256 matches pinned CANOPY_WHISPER_SHA256."
         else
             record_check "helper_whisper_pin" "fail" \
-                "whisper-cli SHA-256 mismatch (expected $expected_lower, got $actual_sha256)." \
+                "whisper-cli $pin_label SHA-256 mismatch (expected $expected_lower, got $pin_actual)." \
                 "Rebuild or re-stage the pinned whisper-cli binary."
         fi
     fi
 
     # Optional whisper-helper-manifest.json verification.
-    local manifest_path="$res_dir/whisper-helper-manifest.json"
     if [[ -f "$manifest_path" ]]; then
         local m_res
         m_res="$(/usr/bin/python3 - "$manifest_path" "$w_bin" "$expected_mode" "$actual_sha256" "$ALLOW_DEV_PATHS" <<'PY'
@@ -1032,8 +1056,8 @@ PLIST
                 whisper_src_bin="$effective_whisper_dir/whisper-cli"
             fi
             [[ -x "$whisper_src_bin" ]] || { echo "Missing executable whisper-cli in $effective_whisper_dir" >&2; exit 1; }
+            actual_src_sha="$(shasum -a 256 "$whisper_src_bin" | awk '{print tolower($1)}')"
             if [[ -n "$WHISPER_EXPECTED_SHA256" ]]; then
-                actual_src_sha="$(shasum -a 256 "$whisper_src_bin" | awk '{print tolower($1)}')"
                 expected_src_sha="$(printf '%s' "$WHISPER_EXPECTED_SHA256" | tr '[:upper:]' '[:lower:]')"
                 [[ "$actual_src_sha" == "$expected_src_sha" ]] || {
                     echo "whisper-cli SHA-256 mismatch (expected $expected_src_sha, got $actual_src_sha)" >&2
@@ -1054,7 +1078,7 @@ PLIST
                 cp "$whisper_src_bin" "$bundle/Contents/MacOS/whisper-cli"
                 chmod +x "$bundle/Contents/MacOS/whisper-cli"
                 sign_path "$bundle/Contents/MacOS/whisper-cli"
-                write_whisper_helper_manifest "$bundle/Contents/MacOS/whisper-cli" "$bundle/Contents/Resources" "helper-only" "$WHISPER_VERSION" "$WHISPER_COMMIT"
+                write_whisper_helper_manifest "$bundle/Contents/MacOS/whisper-cli" "$bundle/Contents/Resources" "helper-only" "$WHISPER_VERSION" "$WHISPER_COMMIT" "$actual_src_sha"
             else
                 model="$effective_whisper_dir/ggml-base.bin"
                 [[ "$(shasum "$model" | cut -d' ' -f1)" == 465707469ff3a37a2b9b8d8f89f2f99de7299dac ]] || exit 1
@@ -1063,7 +1087,7 @@ PLIST
                 cp "$whisper_src_bin" "$bundle/Contents/MacOS/whisper-cli"
                 chmod +x "$bundle/Contents/MacOS/whisper-cli"
                 sign_path "$bundle/Contents/MacOS/whisper-cli"
-                write_whisper_helper_manifest "$bundle/Contents/MacOS/whisper-cli" "$bundle/Contents/Resources" "legacy-pair" "$WHISPER_VERSION" "$WHISPER_COMMIT"
+                write_whisper_helper_manifest "$bundle/Contents/MacOS/whisper-cli" "$bundle/Contents/Resources" "legacy-pair" "$WHISPER_VERSION" "$WHISPER_COMMIT" "$actual_src_sha"
             fi
         fi
     fi
