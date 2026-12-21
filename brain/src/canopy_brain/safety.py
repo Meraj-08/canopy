@@ -192,6 +192,17 @@ class SafetyGate:
             if cmd.kind in (CommandKind.CLICK, CommandKind.DOUBLE, CommandKind.DRAG, CommandKind.SELECT):
                 if cmd.element_ref is None:
                     return RiskAssessment(SafetyDecision.DENY, "observed_control_required")
+            if cmd.kind == CommandKind.VISUAL_CLICK:
+                title = cmd.args.get("target")
+                matches = [e for e in (elements or {}).values() if e.label == title]
+                if (mode != ExecutionMode.DRIVE or cmd.element_ref is not None
+                        or set(cmd.args) != {"x", "y", "target", "expect"}
+                        or any(type(cmd.args[k]) is not int or not 0 <= cmd.args[k] < 100000 for k in ("x", "y"))
+                        or not isinstance(title, str) or not _VIEW_COMMAND.fullmatch(title)
+                        or cmd.args["expect"] != ("Hide" if title.startswith("Show") else "Show") + title[4:]
+                        or len(matches) != 1 or matches[0].role != "AXButton" or matches[0].secure
+                        or not matches[0].enabled or matches[0].ambiguous):
+                    return RiskAssessment(SafetyDecision.DENY, "unique_reversible_visual_button_required")
             if cmd.kind == CommandKind.MENU:
                 if cmd.args.get("target") != "View" or not _VIEW_COMMAND.fullmatch(cmd.args.get("value", "")):
                     return RiskAssessment(SafetyDecision.DENY, "unsupported_menu_action")
@@ -249,7 +260,11 @@ class SafetyGate:
                         risk_score=0.8,
                         countdown_s=15,
                     )
-            if live and (not is_selection_shortcut(combo) or cmd.element_ref is not None or set(cmd.args) != {"keys"}):
+            if live and cmd.element_ref is not None:
+                editor = (elements or {}).get(cmd.element_ref)
+                if not editor or not editor.focused or editor.role not in {"AXTextField", "AXTextArea", "AXComboBox"}:
+                    return RiskAssessment(SafetyDecision.DENY, "focused_editor_required")
+            if live and (not is_selection_shortcut(combo) or set(cmd.args) != {"keys"}):
                 return RiskAssessment(SafetyDecision.DENY, "unsupported_shortcut")
 
         # Label-based confirmation for sends/deletes/payments

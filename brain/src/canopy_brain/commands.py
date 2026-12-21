@@ -19,6 +19,8 @@ class CommandKind(str, Enum):
     # Pointer & mouse
     MOVE = "move"
     CLICK = "click"
+    VISUAL_CLICK = "visual_click"
+    LESSON_PRESS = "lesson_press"
     DOUBLE = "double"
     DRAG = "drag"
     SCROLL = "scroll"
@@ -258,6 +260,13 @@ def parse_command(line: str) -> Command | None:
             raise CommandParseError("move expects: move X Y")
         return Command(CommandKind.MOVE, stripped, {"x": _parse_int(rest[0], "X"), "y": _parse_int(rest[1], "Y")})
 
+    if verb == "visual_click":
+        if (len(rest) != 4 or not all(re.fullmatch(r"[0-9]{1,5}", n) for n in rest[:2])
+                or not all(0 < len(s) <= 96 and s.isprintable() for s in rest[2:])):
+            raise CommandParseError('visual_click expects X Y "button" "inverse title"')
+        return Command(CommandKind.VISUAL_CLICK, stripped,
+                       dict(x=int(rest[0]), y=int(rest[1]), target=rest[2], expect=rest[3]))
+
     if verb == "click":
         if not rest:
             raise CommandParseError("click expects coordinates or #N element ref")
@@ -348,6 +357,11 @@ def parse_command(line: str) -> Command | None:
         return Command(CommandKind.TYPE, stripped, {"text": " ".join(rest)})
 
     if verb == "press":
+        if rest and (ref := _parse_ref(rest[0])) is not None:
+            keys = " ".join(rest[1:]).lower()
+            if not is_selection_shortcut(keys):
+                raise CommandParseError("Targeted press requires a selection shortcut")
+            return Command(CommandKind.PRESS, stripped, {"keys": keys}, element_ref=ref)
         keys = " ".join(rest).lower()
         if len(rest) == 2 and is_selection_shortcut(keys):
             return Command(CommandKind.PRESS, stripped, {"keys": keys})
@@ -616,7 +630,7 @@ class CommandStreamGuard:
         t = time.monotonic() if now is None else now
 
         # Deduplicate mutating pointer/AX clicks within the retry window
-        if cmd.kind in {CommandKind.CLICK, CommandKind.DOUBLE, CommandKind.AX_PRESS}:
+        if cmd.kind in {CommandKind.CLICK, CommandKind.VISUAL_CLICK, CommandKind.DOUBLE, CommandKind.AX_PRESS}:
             fp = cmd.fingerprint
             prev = self._recent_actions.get(fp)
             if prev is not None and (t - prev) < self.dedupe_window_s:

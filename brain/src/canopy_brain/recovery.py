@@ -42,7 +42,10 @@ minimize "App", focus #N, ax_set #N "text", type "text", scroll 640 400 0 -420,
 ax_press #N (presentation checkbox, radio or Show/Hide button), inspect "App",
 verify "exact label", menu "View" "Show Toolbar", select #N "Large" (appearance
 popup), drag #N 75 (zoom/size slider percentage), press cmd+a or press shift+left
-(editor navigation or selection only, e.g. press option+shift+right x2).
+(editor navigation or selection only, prefer press #N option+shift+right x2 on focused editor).
+With a current window image in Drive, visual_click X Y "Show Sidebar" "Hide Sidebar"
+targets a unique observed AXButton at top-left-origin JPEG pixels. Only reversible
+Show/Hide view buttons and their exact inverse title qualify. Never guess pixels.
 If a control is still loading, use wait 500 to refresh this app without input
 (50 to 1500 ms, twice per task). Use the new refs. Waiting never proves success.
 For window placement use a half, quadrant,
@@ -57,7 +60,7 @@ CHALLENGE = re.compile(r"\b((?:re|h)?captcha|(?:verify|confirm) (?:that )?you(?:
                        r"checking your browser|human verification|security challenge|i['’]m not a robot)\b"
                        r"|आप इंसान हैं|मैं रोबोट नहीं", re.I)
 ALLOWED = {K.OPEN, K.NEW_DOCUMENT, K.MOVE_WINDOW, K.MAXIMIZE, K.MINIMIZE, K.FOCUS, K.AX_SET,
-           K.TYPE, K.SCROLL, K.AX_PRESS, K.CLICK, K.INSPECT, K.VERIFY,
+           K.TYPE, K.SCROLL, K.AX_PRESS, K.CLICK, K.VISUAL_CLICK, K.INSPECT, K.VERIFY,
            K.MENU, K.SELECT, K.PRESS, K.DRAG, K.WAIT}
 GUARD = PromptInjectionGuard()
 
@@ -458,6 +461,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     return finish("completed", f"Goal checked against {len(receipts)} verified actions")
                 if cmd.kind in (K.SAY, K.ANSWER):
                     return finish("handoff", session.privacy.scrub_text(cmd.args.get("text", ""))[0][:240])
+                if cmd.kind == K.VISUAL_CLICK and not frame:
+                    return finish("blocked", "Visual targeting needs the current window image")
                 if cmd.kind not in ALLOWED:
                     return finish("blocked", "Unsupported planner action")
                 if cmd.kind in (K.CLICK, K.AX_PRESS, K.DRAG, K.SELECT) and cmd.element_ref is None:
