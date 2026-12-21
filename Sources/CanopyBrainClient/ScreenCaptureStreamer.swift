@@ -418,7 +418,7 @@ public actor ScreenFramePipeline {
 
     public static func encodeJPEG(_ image: CGImage, maxDimension: Int, quality: Double) -> Data? {
         let size = jpegPixelSize(image, maxDimension: maxDimension)
-        guard !size.isEmpty else { return nil }
+        guard size.width > 0, size.height > 0 else { return nil }
         let targetW = Int(size.width)
         let targetH = Int(size.height)
 
