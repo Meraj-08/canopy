@@ -261,6 +261,11 @@ verify_bundle_dir() {
     local context="$2"
     local canopy_app="$target_dir/Canopy.app"
 
+    local fieldnotes="$target_dir/FieldNotes.app"
+    if [[ -L "$canopy_app" || -L "$fieldnotes" || ( -e "$fieldnotes" && ! -d "$fieldnotes" ) ]]; then
+        record_check "${context}_app_layout" "fail" "Each included app must be a real directory inside $target_dir."
+        return 1
+    fi
     if [[ ! -d "$canopy_app" ]]; then
         record_check "${context}_app_exists" "fail" \
             "Missing Canopy.app in $target_dir." \
@@ -587,11 +592,19 @@ if ! "$HDIUTIL_BIN" create -volname "$VOLUME_NAME" -srcfolder "$STAGE_ROOT" -ov 
     exit 1
 fi
 
-mv -f "$TMP_DMG" "$OUTPUT_DMG"
-DMG_SHA256="$(shasum -a 256 "$OUTPUT_DMG" | awk '{print tolower($1)}')"
-printf '%s  %s\n' "$DMG_SHA256" "$(basename "$OUTPUT_DMG")" > "${OUTPUT_DMG}.sha256"
-record_check "dmg_create" "pass" "Created compressed UDZO DMG and SHA-256 sidecar at $OUTPUT_DMG."
+DMG_SHA256="$(shasum -a 256 "$TMP_DMG" | awk '{print tolower($1)}')"
+printf '%s  %s\n' "$DMG_SHA256" "$(basename "$OUTPUT_DMG")" > "${TMP_DMG}.sha256"
+record_check "dmg_create" "pass" "Staged compressed UDZO DMG and SHA-256 sidecar."
 
-verify_dmg_contents "$OUTPUT_DMG" || true
+# Preserve any previous output until the new pair passes mounted verification.
+if verify_dmg_contents "$TMP_DMG" && [[ "$FAIL_COUNT" -eq 0 ]]; then
+    if [[ -d "$OUTPUT_DMG" || -d "${OUTPUT_DMG}.sha256" ]]; then
+        record_check "dmg_publish" "fail" "DMG and checksum paths must not be directories."
+    else
+        mv -f "$TMP_DMG" "$OUTPUT_DMG"
+        mv -f "${TMP_DMG}.sha256" "${OUTPUT_DMG}.sha256"
+        record_check "dmg_publish" "pass" "Published verified DMG and SHA-256 sidecar at $OUTPUT_DMG."
+    fi
+fi
 emit_report
 [[ "$FAIL_COUNT" -eq 0 ]] || exit 1

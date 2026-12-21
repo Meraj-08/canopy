@@ -156,6 +156,16 @@ mkdir "$PASSIVE/FieldNotes.app"
 passive_report
 assert_ok "included FieldNotes checked" grep -q 'FieldNotes' "$TMP_ROOT/report.json"
 
+LINKED="$TMP_ROOT/linked"
+mkdir "$LINKED"
+ln -s "$B_OK/Canopy.app" "$LINKED/Canopy.app"
+assert_fail "reject linked Canopy root" env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" \
+    "$DMG_SCRIPT" --bundle-dir "$LINKED" --output "$DMG_DRY" --mode ad-hoc --dry-run
+ln -s "$B_OK/Canopy.app" "$B_OK/FieldNotes.app"
+assert_fail "reject linked FieldNotes root" env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" \
+    "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$DMG_DRY" --mode ad-hoc --dry-run
+unlink "$B_OK/FieldNotes.app"
+
 # 2. Missing Canopy.app refused
 B_EMPTY="$TMP_ROOT/bundle-empty"
 mkdir -p "$B_EMPTY"
@@ -222,6 +232,33 @@ assert_fail "detach failure fails verification" \
     "$DMG_SCRIPT" --verify-only --output "$DMG_ADHOC" --mode ad-hoc --json
 assert_ok "exit trap retried detach" test "$(wc -l < "$TMP_ROOT/detach")" -ge 3
 assert_ok "mounted image requests passive checks" test -e "$TMP_ROOT/metadata"
+
+# Fake only the disk operations to exercise a mounted symlink and failed rebuild.
+cat > "$TMP_ROOT/linked-hdiutil" <<'STUB'
+#!/bin/bash
+set -eu
+case "$1" in
+    create) printf replacement > "${9}" ;;
+    attach)
+        ln -s "$HOST_APP" "$4/Canopy.app"
+        ln -s /Applications "$4/Applications"
+        echo local > "$4/INSTALL-ADHOC.txt"
+        ;;
+    verify|detach) exit 0 ;;
+    *) exit 1 ;;
+esac
+STUB
+chmod +x "$TMP_ROOT/linked-hdiutil"
+cp "$DMG_ADHOC" "$TMP_ROOT/original"
+cp "$DMG_ADHOC.sha256" "$TMP_ROOT/original.sha256"
+if env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" CANOPY_DMG_HDIUTIL="$TMP_ROOT/linked-hdiutil" \
+    HOST_APP="$B_OK/Canopy.app" "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$DMG_ADHOC" --mode ad-hoc --json > "$TMP_ROOT/rebuild.json"; then
+    echo "Unexpectedly accepted linked app on mounted image"
+    exit 1
+fi
+assert_ok "reject mounted symlink" grep -q mounted_app_layout "$TMP_ROOT/rebuild.json"
+assert_ok "failed rebuild preserves image" cmp "$TMP_ROOT/original" "$DMG_ADHOC"
+assert_ok "failed rebuild preserves checksum" cmp "$TMP_ROOT/original.sha256" "$DMG_ADHOC.sha256"
 
 # 9. Tampered DMG fails SHA-256 sidecar check
 printf 'tamper' >> "$DMG_ADHOC"
