@@ -904,9 +904,16 @@ public final class DesktopActionExecutor {
                         let baseline = AXEditorIdentity(pid: target.processIdentifier, scope: scopeID,
                             window: window, field: field, focus: focused, selection: selection, text: prior,
                             writeAttribute: attribute)
-                        return baseline == lease.identity && lease.permits(action, mode: mode, bundle: bundle,
-                            current: editorIdentity(lease.review))
+                        guard baseline == lease.identity, lease.permits(action, mode: mode, bundle: bundle,
+                            current: editorIdentity(lease.review)) else { return false }
                     }
+                    if inserting && attribute == kAXValueAttribute {
+                        // The AX walk above may have raced with user typing in
+                        // Background. Check the emptiness evidence last.
+                        return stillCurrent() && field.accepts(attribute) &&
+                            AXEditorEvidence.isEmptyInsertion(selection: field.selectedRange, text: field.editorText)
+                    }
+                    if lease != nil { return true }
                     return field.accepts(attribute) && field.editorText?.utf8.elementsEqual(prior.utf8) == true &&
                         field.selectedRange == selection && root.element(kAXFocusedUIElementAttribute) == field &&
                         stillCurrent()
