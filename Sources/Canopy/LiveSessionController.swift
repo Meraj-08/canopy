@@ -463,7 +463,15 @@ final class LiveSessionController: ObservableObject {
 
     var canSelectPlannerModel: Bool {
         guard plannerSwitch.pending == nil, !external else { return false }
-        return (!isRunning && !liveEnabled) || (taskStarted && plannerSwitchSupported)
+        return Self.plannerSelectionAllowed(idle: !isRunning && !liveEnabled,
+                                            switchAvailable: taskStarted && plannerSwitchSupported,
+                                            lesson: lesson, resuming: lessonResume)
+    }
+
+    static func plannerSelectionAllowed(idle: Bool, switchAvailable: Bool,
+                                        lesson: PhotoshopLesson?, resuming lessonResume: LessonSample?) -> Bool {
+        guard lesson == nil && lessonResume == nil else { return false }
+        return idle || switchAvailable
     }
 
     func canSelectPlannerModel(_ model: PlannerModelSelection) -> Bool {
