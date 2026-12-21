@@ -575,6 +575,12 @@ public actor BrainConnection {
         try await sendEnvelope(type: "confirm.reply", data: reply)
     }
 
+    package func sendInterruptedEdit(_ receipt: InterruptedEdit.Receipt, session: String) async throws {
+        guard state == .connected, sessionID == session, authority?.isRevoked == true,
+              !Task.isCancelled else { throw CancellationError() }
+        try await sendEnvelope(type: "action.readback", data: receipt.wire)
+    }
+
     public func sendActionResult(id: String, result: DesktopResult) async throws {
         try await sendEnvelope(type: "action.result", data: result.wire(id: id))
     }

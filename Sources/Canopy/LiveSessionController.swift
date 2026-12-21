@@ -17,6 +17,7 @@ final class LiveSessionController: ObservableObject {
     let reviewedVoice = VoiceSession()
     let voiceChoice: VoiceChoice
     private var requestedVoice: VoiceRoute?
+    private var interruptedEdit: InterruptedEdit?
     private var voiceWatch: Task<Void, Never>?
     private var lastAudio = ContinuousClock.now
     var confirmedVoice: VoiceRoute? { isLiveStreaming ? requestedVoice : nil }
@@ -863,6 +864,7 @@ final class LiveSessionController: ObservableObject {
 
     func emergencyStop(reason: String = "Stopped (Esc×2)", interrupted: Bool = false) {
         authority?.revoke()
+        interruptedEdit = nil
         let unresolved = authority?.hasUnresolvedWrite == true || currentTurn?.uncertain == true
         let reason = unresolved
             ? reason + ". A desktop change may have occurred. Check the target." : reason
@@ -1320,6 +1322,30 @@ final class LiveSessionController: ObservableObject {
     }
 
     private func handleServerEvent(_ event: BrainServerEvent) async {
+        // Only a fresh, scoped read may follow an interrupted edit. The writer
+        // remains permanently revoked, even after a matching receipt.
+        if let edit = interruptedEdit {
+            switch event.lifecycleEvent {
+            case .taskUpdated("stopped", _): return
+            case .voiceObservation(let id):
+                guard let conn = connection, let session = await conn.sessionID,
+                      connection === conn, interruptedEdit === edit,
+                      let fresh = edit.recheck(session: session) else {
+                    if interruptedEdit === edit { emergencyStop(reason: "Edit target changed") }
+                    return
+                }
+                do {
+                    try await conn.replyToVoiceQuery(id, observation: fresh.observation, binding: fresh.binding)
+                } catch {
+                    if connection === conn { emergencyStop(reason: "Could not confirm edit") }
+                }
+            case .error(let detail): emergencyStop(reason: detail)
+            case .disconnected, .voiceStopped, .liveState, .voiceUnavailable, .observationHeld:
+                emergencyStop(reason: "Voice stopped")
+            default: break
+            }
+            return
+        }
         switch event.lifecycleEvent {
         case .sessionCreated(let sid):
             statusLine = "Connected (\(sid.prefix(8)))"
@@ -1676,7 +1702,10 @@ final class LiveSessionController: ObservableObject {
             return
         }
         nativeActionPending = true
-        defer { nativeActionPending = false }
+        defer {
+            nativeActionPending = false
+            executor.interruptedEdit = nil
+        }
         frameProbe = nil
         if ["move_window", "maximize"].contains(action.kind) { windowStream?.prepareForPlacement() }
         let previousWrite = authority?.lastWriteTimestamp
@@ -1686,15 +1715,41 @@ final class LiveSessionController: ObservableObject {
         let cutoff = lastWrite == previousWrite ? completed : (lastWrite ?? completed)
         conversation?.record(id: action.id, kind: action.kind, verified: result.verified, certainty: result.dispatchCertainty)
         if localGoal && handoffRunID == runID { recordExecutedAction(action, result: result) }
-        guard connection === conn, authority?.isActive == true, !Task.isCancelled else { return }
+        func reconcile() async {
+            guard connection === conn, !Task.isCancelled, isLiveStreaming, let gate = authority,
+                  let edit = executor.interruptedEdit else { return }
+            guard let receipt = edit.receipt(command: action.id, session: sid, authority: gate) else {
+                emergencyStop(reason: "Interrupted edit could not be verified", interrupted: true)
+                return
+            }
+            interruptedEdit = edit
+            isLiveStreaming = false
+            micEnabled = false
+            inputMonitor.stop()
+            audio.stop()
+            endSharing()
+            voiceWatch?.cancel()
+            voiceWatch = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                guard self?.interruptedEdit === edit else { return }
+                self?.emergencyStop(reason: "Edit confirmation timed out", interrupted: true)
+            }
+            do { try await conn.sendInterruptedEdit(receipt, session: sid) }
+            catch { if connection === conn { emergencyStop(reason: "Could not deliver edit evidence") } }
+        }
+        guard connection === conn, authority?.isActive == true, !Task.isCancelled else { return await reconcile() }
         do {
             try await observeTarget(on: conn, target: executor.targetAfter(action, result: result),
                                     allowWindowChange: result.verified && ["new_document", "minimize"].contains(action.kind),
                                     after: action.id, capture: action.kind != "inspect" && result.ok, frameSince: cutoff)
-            guard connection === conn, authority?.isActive == true, !Task.isCancelled else { return }
+            guard connection === conn, authority?.isActive == true, !Task.isCancelled else { return await reconcile() }
             try await conn.sendActionResult(id: action.id, result: result)
         } catch {
-            if connection === conn { emergencyStop(reason: "Could not deliver verification") }
+            if error is CancellationError, authority?.isActive == false, executor.interruptedEdit != nil {
+                await reconcile()
+            } else if connection === conn {
+                emergencyStop(reason: "Could not deliver verification")
+            }
         }
     }
 

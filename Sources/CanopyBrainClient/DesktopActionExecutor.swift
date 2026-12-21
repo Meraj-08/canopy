@@ -115,6 +115,7 @@ public final class DesktopActionExecutor {
     private var layerStatus = AXScanStatus.unavailable
     private var scanStatus = AXScanStatus.unavailable
     private var selectedTabs: [AXUIElement: Bool] = [:]
+    package var interruptedEdit: InterruptedEdit?
     private var invalidated = false
     private var visualHold = false
     private var sampleOffset = 0
@@ -639,6 +640,7 @@ public final class DesktopActionExecutor {
 
     public func execute(_ action: DesktopAction, sessionID: String, mode: BrainExecutionMode,
                         grant: ExecutionBroker.Grant? = nil) async -> DesktopResult {
+        interruptedEdit = nil
         guard let authority, authority.mode == mode, authority.isActive else {
             clearReview()
             return .refused("Execution revoked")
@@ -873,6 +875,7 @@ public final class DesktopActionExecutor {
             } else {
                 expected = replacement
             }
+            guard let revision = authority.activeRevision else { return .refused("Stopped") }
             guard !prior.utf8.elementsEqual(expected.utf8) else { return .refused("Editor already matches") }
             return await AXDesktopEffect.apply(action, authority: authority,
                 evidence: inserting ? "AX selection replacement matched" : "AX field value matched",
@@ -889,7 +892,25 @@ public final class DesktopActionExecutor {
                     return field.editorText?.utf8.elementsEqual(prior.utf8) == true &&
                         field.selectedRange == selection && root.element(kAXFocusedUIElementAttribute) == field
                 }, write: {
-                    AXUIElementSetAttributeValue(field, attribute as CFString, replacement as CFString) == .success
+                    guard AXUIElementSetAttributeValue(field, attribute as CFString, replacement as CFString) == .success
+                    else { return false }
+                    if let ref = lease?.review.editorRef, let editor = snapshots[ref] {
+                        interruptedEdit = InterruptedEdit(action: action, revision: revision, scope: scopeID,
+                                                          editor: editor) { [weak self] in
+                            guard let self, self.app == target, !target.isTerminated,
+                                  mode == .background || target.isActive,
+                                  self.window == window, self.handles[ref] == field,
+                                  self.activeLayer == nil, self.scanStatus == .complete,
+                                  !self.requiresHuman, !self.visualHold, self.guidanceFrame(ref: ref) != nil,
+                                  self.snapshots[ref] == editor, field.editable,
+                                  field.element(kAXWindowAttribute) == window,
+                                  field.editorText?.utf8.elementsEqual(expected.utf8) == true,
+                                  self.bindingMatches(root: root, window: window) else { return nil }
+                            return (DesktopObservation(bundleID: bundle, elements: [editor], scopeID: self.scopeID),
+                                    self.currentCaptureBinding)
+                        }
+                    }
+                    return true
                 }, readback: { field.editorText?.utf8.elementsEqual(expected.utf8) == true })
         case "focus":
             guard let el = referenced, stillCurrent()

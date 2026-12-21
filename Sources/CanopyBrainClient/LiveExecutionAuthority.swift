@@ -8,6 +8,7 @@ public final class LiveExecutionAuthority: Sendable {
         var admitted = false
         var revoked = false
         var interruptions = 0
+        var remoteStop = false
         var revision: UInt64 = 0
         var active: Bool { admitted && !revoked && interruptions == 0 }
         var monitorHealthy: (@Sendable () -> Bool)?
@@ -41,14 +42,22 @@ public final class LiveExecutionAuthority: Sendable {
     }
 
     public func revoke() {
-        state.withLock { $0.revoked = true }
+        state.withLock {
+            $0.remoteStop = false
+            $0.revoked = true
+        }
     }
 
     /// Called by the socket reader before buffering for the main actor.
     /// A correction fences even commands already queued for the previous turn.
     func received(_ event: BrainServerEvent) {
         switch event {
-        case .disconnected, .liveState, .voiceStopped, .voiceUnavailable:
+        case .voiceStopped, .liveState("stopped"):
+            state.withLock {
+                $0.remoteStop = !$0.revoked
+                $0.revoked = true
+            }
+        case .disconnected, .liveState, .voiceUnavailable:
             revoke()
         case .taskUpdated("stopped", _):
             state.withLock {
@@ -57,6 +66,18 @@ public final class LiveExecutionAuthority: Sendable {
             }
         default:
             break
+        }
+    }
+
+    /// A stopped edit can return evidence, never resume this writer.
+    func sealInterruptedEdit(revision: UInt64) -> Bool {
+        state.withLock {
+            guard (!$0.revoked || $0.remoteStop), $0.interruptions == 1,
+                  $0.revision == revision &+ 1 else { return false }
+            $0.remoteStop = false
+            $0.revoked = true
+            $0.unresolved = true
+            return true
         }
     }
 
