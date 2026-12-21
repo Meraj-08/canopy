@@ -182,6 +182,8 @@ class VoiceInput:
 
     def supersede(self) -> None:
         """Retire pending recognition when the desktop task or its target changes."""
+        if self._discard:
+            return  # Keep the current silence boundary across consecutive supersessions.
         if self._utterance or self._partial:
             self._gap()
         else:

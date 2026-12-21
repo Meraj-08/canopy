@@ -88,6 +88,20 @@ class TestVoiceInput(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         self.assertTrue(self.commands.empty())
 
+    async def test_repeated_supersession_discards_speech_tail_until_silence(self):
+        self.start()
+        self.stt.transcribe = AsyncMock(wraps=self.stt.transcribe)
+        self.voice.feed(1, NOTE * 10)
+        await asyncio.sleep(0)
+        self.voice.supersede()  # ax.elements
+        self.voice.supersede()  # input.text.append before the next packet
+        self.voice.feed(2, SENTENCE)
+        self.assertIsNone(self.voice._recognition)
+        self.interrupt.assert_awaited_once()
+        self.voice.feed(3, SENTENCE)
+        self.assertEqual(await asyncio.wait_for(self.commands.get(), 1), "नीचे स्क्रॉल करो")
+        self.stt.transcribe.assert_awaited_once()
+
     async def test_damaged_packet_drops_inflight_utterance_then_recovers(self):
         self.start()
         self.voice.feed(1, NOTE * 10)
