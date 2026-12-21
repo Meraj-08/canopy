@@ -184,6 +184,7 @@ struct SetupAgentPage: View {
     var body: some View {
         let selected = SetupModelChoice.selected(for: planning)
         VStack(alignment: .leading, spacing: 12) {
+            SetupRecommendationCard(model: model, browser: $browser)
             if selected == nil {
                 Label(planning.providerSpec.isEmpty ? "No planning model selected" : "Custom model · \(planning.displayName)",
                       systemImage: "slider.horizontal.3")
