@@ -585,7 +585,7 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(commands.empty())
         self.assertEqual(
             await asyncio.wait_for(errors.get(), 1),
-            "Please confirm your request in writing.",
+            "Give one spoken command at a time, or type the full request.",
         )
 
     async def test_low_probability_does_not_dispatch(self) -> None:
