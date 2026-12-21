@@ -9,8 +9,6 @@ final class HUDEditor: ObservableObject {
     @Published var showsRunDetails = false
     @Published var hovering = false
     @Published var hoveringPanel = false
-    @Published var arrived = false
-    @Published var composerVisible = false
 
     func showsHideButton(expanded: Bool) -> Bool {
         hovering || (!expanded && hoveringPanel)
@@ -19,8 +17,6 @@ final class HUDEditor: ObservableObject {
     func panelDidHide() {
         hovering = false
         hoveringPanel = false
-        arrived = false
-        composerVisible = false
         voiceOpen = false
         showsRunDetails = false
     }
@@ -39,12 +35,17 @@ struct CanopyHUD: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @AppStorage("canopy.driveConsent") private var driveConsent = false
     @FocusState private var fieldFocused: Bool
     @ObservedObject private var voice: VoiceSession
     @ObservedObject var editor: HUDEditor
     @ObservedObject private var draft: GoalDraft
     @ObservedObject private var appNotes: AppNotes
+    private typealias ComposerPoseState = SwiftUI.State<HUDTransition.Pose>
+    private typealias ComposerSizeState = SwiftUI.State<CGSize>
+    @ComposerPoseState private var composerPose = .lowered
+    @ComposerSizeState private var composerSize = .zero
     @StateObject private var appNotesEditor = AppNotesReviewEditor()
 
     init(liveSession: LiveSessionController, expanded: Binding<Bool>, openWorkspace: @escaping () -> Void,
@@ -125,64 +126,15 @@ struct CanopyHUD: View {
     }
 
     var body: some View {
-        VStack(spacing: expanded ? 5 : 2) {
-            cloudButton
-                .contextMenu { Button("Open Setup…", action: openSetup) }
-                .zIndex(compactActivity ? 1 : 0)
-                .offset(y: reduceMotion || editor.arrived ? 0 : 3)
-                .opacity(reduceMotion || editor.arrived ? 1 : 0.15)
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.19), value: editor.arrived)
-            if expanded {
-                composer
-                    .scaleEffect(reduceMotion || editor.composerVisible ? 1 : 0.96, anchor: .top)
-                    .opacity(reduceMotion || editor.composerVisible ? 1 : 0.6)
-                    .onAppear {
-                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
-                            editor.composerVisible = true
-                        }
-                    }
-                    .onDisappear { editor.composerVisible = false }
-            } else {
-                if let activity, canStop {
-                    HStack(spacing: 1) {
-                        Text(activity.title).font(.callout.weight(.medium))
-                        Button(role: .destructive, action: stop) {
-                            RoundedRectangle(cornerRadius: 1.2)
-                                .fill(.black)
-                                .frame(width: 6, height: 6)
-                                .frame(width: 16, height: 16)
-                                .background(.white, in: Circle())
-                                .frame(width: 27, height: 27)
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Stop")
-                        .help("Stop the current activity")
-                    }
-                    .padding(.leading, 10)
-                    .padding(.trailing, 1)
-                    .padding(.vertical, 1)
-                    .background(.regularMaterial, in: Capsule())
-                    .overlay { Capsule().strokeBorder(.primary.opacity(0.12)).allowsHitTesting(false) }
-                    // Pip's 60×45 canvas extends a little beyond the neutral 56×42 body.
-                    .padding(.top, phase.expression == .neutral ? -11 : -9)
-                } else if let activity {
-                    pill {
-                        Label(activity.title, systemImage: activity.icon)
-                    }
-                }
-                if let voiceStatus, voiceStatus != activity?.title {
-                    detailPill(voiceStatus, icon: voice.activity == .blocked ? "exclamationmark.circle" : "waveform")
-                }
-                if let sessionStatus {
-                    detailPill(sessionStatus, icon: nil)
-                }
-            }
+        hudLayout
+        .task(id: ComposerMotionRequest(expanded: expanded, reduceMotion: reduceMotion)) {
+            let direction: HUDTransition.Direction = expanded ? .reveal : .dismiss
+            guard composerPose != direction.end else { return }
+            _ = await HUDTransition(direction: direction, start: composerPose)
+                .play(reduceMotion: { reduceMotion }) { composerPose = $0 }
         }
-        .fixedSize()
         .onHover { editor.hoveringPanel = $0 }
         .onAppear {
-            editor.arrived = true
             updateAppNotesTarget()
             focusComposer()
         }
@@ -215,6 +167,87 @@ struct CanopyHUD: View {
             appNotesEditor.reset()
             editor.voiceOpen = false
             editor.showsRunDetails = false
+        }
+    }
+
+    private var hudLayout: some View {
+        VStack(spacing: expanded ? 5 : 2) {
+            cloudButton
+                .contextMenu { Button("Open Setup…", action: openSetup) }
+                .zIndex(compactActivity ? 1 : 0)
+            if expanded {
+                composer
+                    .onGeometryChange(for: CGSize.self, of: { $0.size }) { composerSize = $0 }
+                    .modifier(ComposerPresentation(pose: reduceMotion ? .rest : composerPose,
+                                                   height: composerSize.height))
+            } else if showsComposerExit || showsCompactDetails {
+                ZStack(alignment: .top) {
+                    if showsComposerExit {
+                        // Only the surface departs. Draft, review and voice controls
+                        // leave the layout and accessibility tree on collapse.
+                        let shape = RoundedRectangle(cornerRadius: 21)
+                        shape.fill(LiveCommandPanel<EmptyView, EmptyView>.surface(
+                            for: scheme, reduceTransparency: reduceTransparency))
+                            .overlay { shape.strokeBorder(.primary.opacity(0.13)) }
+                            .padding(.horizontal, 3)
+                            .padding(.bottom, 4)
+                            .frame(width: composerSize.width, height: composerSize.height)
+                            .modifier(ComposerPresentation(pose: composerPose, height: composerSize.height))
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                            .padding(.top, 3)
+                    }
+                    if showsCompactDetails { compactDetails }
+                }
+            }
+        }
+        .fixedSize()
+    }
+
+    private var showsComposerExit: Bool {
+        !reduceMotion && composerPose.opacity > 0 && composerSize != .zero
+    }
+
+    private var showsCompactDetails: Bool {
+        activity != nil || voiceStatus != nil || sessionStatus != nil
+    }
+
+    private var compactDetails: some View {
+        VStack(spacing: 2) {
+            if let activity, canStop {
+                HStack(spacing: 1) {
+                    Text(activity.title).font(.callout.weight(.medium))
+                    Button(role: .destructive, action: stop) {
+                        RoundedRectangle(cornerRadius: 1.2)
+                            .fill(.black)
+                            .frame(width: 6, height: 6)
+                            .frame(width: 16, height: 16)
+                            .background(.white, in: Circle())
+                            .frame(width: 27, height: 27)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Stop")
+                    .help("Stop the current activity")
+                }
+                .padding(.leading, 10)
+                .padding(.trailing, 1)
+                .padding(.vertical, 1)
+                .background(.regularMaterial, in: Capsule())
+                .overlay { Capsule().strokeBorder(.primary.opacity(0.12)).allowsHitTesting(false) }
+                // Pip's 60×45 canvas extends a little beyond the neutral 56×42 body.
+                .padding(.top, phase.expression == .neutral ? -11 : -9)
+            } else if let activity {
+                pill {
+                    Label(activity.title, systemImage: activity.icon)
+                }
+            }
+            if let voiceStatus, voiceStatus != activity?.title {
+                detailPill(voiceStatus, icon: voice.activity == .blocked ? "exclamationmark.circle" : "waveform")
+            }
+            if let sessionStatus {
+                detailPill(sessionStatus, icon: nil)
+            }
         }
     }
 
@@ -595,5 +628,25 @@ struct CanopyHUD: View {
             expanded = true
             focusComposer()
         }
+    }
+}
+
+
+private struct ComposerMotionRequest: Equatable {
+    let expanded: Bool
+    let reduceMotion: Bool
+}
+
+private struct ComposerPresentation: ViewModifier {
+    let pose: HUDTransition.Pose
+    let height: CGFloat
+
+    func body(content: Content) -> some View {
+        let scale = min(1, pose.scale)
+        // The scaled card stays inside its original layout bounds.
+        let space = height * (1 - scale)
+        content.scaleEffect(scale, anchor: .top)
+            .offset(y: min(max(0, pose.offset), 24, space * 0.9))
+            .opacity(pose.opacity)
     }
 }

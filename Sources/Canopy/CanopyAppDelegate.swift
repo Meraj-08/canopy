@@ -59,6 +59,7 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        assistant.rememberDockReopen(at: NSEvent.mouseLocation)
         assistant.showCompact()
         return false
     }
