@@ -237,6 +237,17 @@ def receipt(
         row["keys"] = cmd.args["keys"][:50]
     elif cmd.kind == K.SCROLL:
         row["dy"] = cmd.args["dy"]
+    elif cmd.kind == K.REVIEWED_DRAG and cmd.args["target"] == "selection":
+        # Report which requested literal was selected without disclosing document text.
+        row["selection"] = True
+        row["matching_literal_ids"] = [
+            i for i, match in enumerate(_QUOTED.finditer(goal)) if match[0][1:-1] == cmd.args["expect"]
+        ]
+        row["literal_in_goal"] = cmd.args["expect"] in goal
+    elif cmd.kind == K.REVIEWED_DRAG:
+        row.update(target=cmd.args["target"], percent=int(cmd.args["expect"]))
+    elif cmd.kind == K.REVIEWED_CLICK:
+        row.update(target=cmd.args["target"], effect=cmd.args["expect"])
     elif cmd.kind == K.DRAG and cmd.element_ref is not None:
         row["percent"] = int(cmd.args["value"])
 

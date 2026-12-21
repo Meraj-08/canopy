@@ -6,7 +6,20 @@ from collections.abc import Awaitable, Callable
 from enum import StrEnum
 from typing import Any
 
+from .commands import REVIEWED_GESTURES
 from .protocol import Envelope
+
+
+def _gesture_evidence(command: dict[str, Any], app: str) -> str:
+    """Exact native readback messages. A click acknowledgement or pixel diff is insufficient."""
+    args = command["args"]
+    if command["kind"] == "reviewed_click":
+        if app == "com.apple.calculator":
+            return "Calculator display matched the reviewed number"
+        return "Visible button changed to " + args["expect"]
+    if args["target"] == "selection":
+        return "Selected the reviewed text without changing the document"
+    return f"Reviewed slider reached {args['expect']}%"
 
 
 class DispatchCertainty(StrEnum):
@@ -38,7 +51,9 @@ class DesktopDispatch:
         self.pending = command["cmd_id"], result
         event = Envelope("action.execute", {**command, "permit": permit}, session=self.session_id)
         try:
-            async with asyncio.timeout(self.timeout):
+            gesture = command["kind"] in REVIEWED_GESTURES
+            # The native executor prompts inline before it may send any input.
+            async with asyncio.timeout(self.timeout + (30 if gesture else 0)):
                 await self.send(event.to_json())
                 data = await result
         except TimeoutError:
@@ -68,6 +83,10 @@ class DesktopDispatch:
                     "reason": str(data.get("message", "Desktop rejected the action"))[:300],
                     "retryable": certainty == DispatchCertainty.NOT_SENT and data.get("retryable") is True,
                     "dispatch_certainty": certainty}
+        if gesture and (certainty != DispatchCertainty.OBSERVED_EFFECT
+                        or evidence != _gesture_evidence(command, permit["target_app"])):
+            return {"ok": False, "status": "unverified", "reason": "Missing reviewed gesture readback",
+                    "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT}
         if (data.get("ok") is not True or data.get("verified") is not True
                 or not isinstance(evidence, str) or not evidence.strip()
                 or (certainty is not None and certainty != DispatchCertainty.OBSERVED_EFFECT
