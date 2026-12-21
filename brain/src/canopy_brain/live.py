@@ -112,7 +112,7 @@ class LiveSession:
         return self._emit("state", {"state": self.state.value, "reason": reason})
 
     def on_user_barge_in(self) -> LiveEvent:
-        """Immediately halt TTS voice output when the user speaks or touches mouse/keyboard."""
+        """Pause the current goal when the user interrupts."""
         if self.state in {LiveState.IDLE, LiveState.STOPPED}:
             return self._emit("state", {"state": self.state.value})
         self._epoch += 1
@@ -193,7 +193,7 @@ class LiveSession:
                     "intent": instant.intent,
                     "language": instant.language,
                     "commands": [c.raw for c in instant.commands] if is_final else [],
-                    "spoken_reply": instant.spoken_reply,
+                    "written_reply": instant.spoken_reply,
                     "final": is_final,
                 },
             )

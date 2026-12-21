@@ -49,7 +49,7 @@ def editor_for(session: BrainSession, cmd: Command) -> AXElement | None:
     return editor
 
 
-def matches_snapshot(reply: dict, editor: AXElement) -> bool:
+def matches_snapshot(reply: dict, editor: AXElement, controls: dict[int, AXElement] | None = None) -> bool:
     # No field values travel back to the brain. The native executor compares
     # the old contents and selection locally, immediately before the write.
     elements = reply.get("elements")
@@ -67,6 +67,12 @@ def matches_snapshot(reply: dict, editor: AXElement) -> bool:
         refreshed[ref] = AXElement(ref, raw["role"], raw["label"], tuple(raw["frame"]),
                                    raw["enabled"], raw["focused"], raw["secure"])
     if challenge_visible(refreshed) or sum(el.focused for el in refreshed.values()) > 1:
+        return False
+    if controls is not None and (refreshed.keys() != controls.keys() or any(
+        element.ambiguous or refreshed[ref] != AXElement(
+            ref, element.role, element.label, element.frame, element.enabled, element.focused, element.secure
+        ) for ref, element in controls.items()
+    )):
         return False
     snapshot = refreshed.get(editor.ref)
     return snapshot == AXElement(editor.ref, editor.role, editor.label, editor.frame,
@@ -91,6 +97,7 @@ async def review_edit(session: BrainSession, task: TaskRecord, cmd: Command, tar
     if editor is None:
         return "blocked", "No safe, unambiguous editor available for review"
     mode = session.mode
+    binding = session.current_capture_binding()
     review = PendingReview(secrets.token_hex(16), session.observation_id,
                            time.monotonic() + session.review_timeout,
                            asyncio.get_running_loop().create_future())
@@ -116,10 +123,19 @@ async def review_edit(session: BrainSession, task: TaskRecord, cmd: Command, tar
             return "stale", "Target changed during review"
         if reply.get("approved") is not True:
             return "declined", "Edit declined"
-        if (reply.get("target_app") != target or not matches_snapshot(reply, editor)
+        if (reply.get("target_app") != target or not matches_snapshot(
+                reply, editor, session.elements if session.voice_v1 else None)
                 or editor_for(session, cmd) != editor or challenge_visible(session.elements)
                 or session.has_secure_control()):
             return "stale", "Could not revalidate the reviewed editor"
+        for key in ("window_id", "display_id", "display_scale"):
+            expected = getattr(binding, key)
+            if (expected is not None or key in reply) and (
+                type(reply.get(key)) not in (int, float) or reply[key] != expected
+            ):
+                return "stale", "Reviewed desktop target changed"
+        if session.voice_v1 and "command" in reply and reply["command"] != request.data["command"]:
+            return "stale", "Reviewed payload changed"
         reply_gen = reply.get("capture_generation")
         if reply_gen is not None:
             if type(reply_gen) is not int or reply_gen <= session.capture_generation:
