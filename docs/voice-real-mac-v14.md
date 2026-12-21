@@ -14,7 +14,7 @@ Write one JSON object per attempt. Null means the instrument did not measure tha
 
 On every real row, set `evidence_class` to `real_mac`, `recognizer` and `planner` to `real` or `simulated` as they actually were, and include:
 
-- `model_id`, `model_revision`, and `model_sha256` (64 lowercase hex of the file that ran)
+- `model_id`, `model_revision`, and `model_sha256` for the file that ran. For the pinned Base lease those are `whisper-base`, `5359861c739e955e79d9a303bcbc70fb988958b1`, and `60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe`. The wire supplies the id and the revision. The hash is the store pin.
 - `environment.commit`, `os_version`, `mac_model`, `engine`, `model_sha256`, `planner_name`
 - optional `memory_gb`, `microphone_label` (a generic label such as `built-in`), `build_id`, `language`, `speech_mode`
 

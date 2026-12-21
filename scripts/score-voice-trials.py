@@ -134,9 +134,9 @@ TRIAL_SCHEMA = {
     "optional_resources": list(RESOURCE_FIELDS),
     "environment_allowlist": list(ENVIRONMENT_FIELDS),
     "identity": {
-        "model_id": "model family or file id agreed with the store owner",
-        "model_revision": "optional revision string",
-        "model_sha256": "64 lowercase hex when the bytes were verified, else null",
+        "model_id": "WhisperBaseLease.id. Pinned Base id is whisper-base.",
+        "model_revision": "WhisperBaseLease.revision. Pinned Base revision is 5359861c739e955e79d9a303bcbc70fb988958b1. Live wire carries this as revision. Null when unknown.",
+        "model_sha256": "WhisperBaseLease.sha256 store pin, absent from the live wire. Pinned Base hash is 60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe. Null on synthetic rows.",
     },
     "rules": [
         "attempt 1 is the scored trial. Later attempts are retries and do not replace it.",

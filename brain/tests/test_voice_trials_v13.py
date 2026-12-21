@@ -147,6 +147,11 @@ class VoiceTrialsV13Test(unittest.TestCase):
     def test_schema_and_corpus_cli(self):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(scorer.main(["--schema"]), 0)
+        self.assertEqual(scorer.TRIAL_SCHEMA["identity"]["model_id"].split(".")[0], "WhisperBaseLease")
+        self.assertIn("whisper-base", scorer.TRIAL_SCHEMA["identity"]["model_id"])
+        self.assertIn("5359861c739e955e79d9a303bcbc70fb988958b1", scorer.TRIAL_SCHEMA["identity"]["model_revision"])
+        self.assertIn("60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe", scorer.TRIAL_SCHEMA["identity"]["model_sha256"])
+        with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(scorer.main(["--check-corpus", "--corpus", str(CORPUS_PATH)]), 0)
 
     def test_rejects_audio_personal_labels_and_duplicates(self):

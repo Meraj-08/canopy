@@ -41,6 +41,8 @@ A run file is an object with `runs`. Each run is one attempt of one request. Req
 
 `speech_mode` is `reviewed` or `continuous`. `acoustic_condition` is `quiet` or `noise`. `evidence_class` is `synthetic` or `real_mac`. `recognizer` and `planner` are each `simulated` or `real`. `terminal` is `completed`, `failed`, `timeout`, `refused`, or `missing`.
 
+The verified Base lease maps onto those fields. `WhisperBaseLease.id` is `model_id` (`whisper-base`). `.revision` is `model_revision` (`5359861c739e955e79d9a303bcbc70fb988958b1`). `.sha256` is `model_sha256` (`60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe`). The live wire carries `model_id` and `revision` only. Copy the store pin into `model_sha256` for a `real_mac` row. Synthetic rows leave `model_revision` and `model_sha256` null. These three values match the constants in `brain/src/canopy_brain/whisper_model.py` on this branch. This check did not hash a model file.
+
 The full matrix for one model is 90 requests, both modes, and both conditions: 360 attempt-1 cells, before retries. The spec's 180 trials per mode are the quiet and noise pair.
 
 ## How a number is produced
