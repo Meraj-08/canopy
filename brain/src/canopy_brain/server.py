@@ -899,6 +899,14 @@ class BrainSession:
         revision = self.observation_id
         dispatch_ns = now_monotonic_ns()
         # Retain uncertainty through timeout, cancellation and lost native replies.
+        # First-party navigation and placement are target-bound by the native
+        # executor. Their failed receipts still stop the current plan, and
+        # ambiguous placement invalidates Brain's Undo history below.
+        first_party_navigation = (
+            provider_name in ("direct", "instant:local")
+            and cmd.kind in (CommandKind.OPEN, CommandKind.SCROLL,
+                             CommandKind.MOVE_WINDOW, CommandKind.MAXIMIZE)
+        )
         mutation = not cmd.is_read_only
         if mutation:
             editor = editor_for(self, cmd) if self.voice_v1 else None
@@ -906,7 +914,16 @@ class BrainSession:
                 cmd_id, revision, target, self.observed_window_id, self.scope_id,
                 replace(editor, value_preview=None) if editor else None, cmd.kind,
             )
-        result = await self.desktop.execute(command, permit.to_dict())
+        try:
+            result = await self.desktop.execute(command, permit.to_dict())
+        except asyncio.CancelledError:
+            # Background target loss revokes the scroll's old surface. A
+            # separate app can take a fresh scroll request.
+            if (first_party_navigation and not self.voice_v1 and cmd.kind == CommandKind.SCROLL
+                    and self.mode == ExecutionMode.BACKGROUND and self.active_app is None):
+                self.pending_effect = None
+            raise
+        delivery_unknown = result.pop("_delivery_unknown", False)
         certainty = result.get("dispatch_certainty")
         if certainty != "not_sent":
             trace.mark("native_commit", monotonic_ns=dispatch_ns)
@@ -930,7 +947,8 @@ class BrainSession:
             or self.active_app != (destination or target)
         ):
             result = dict(ok=False, status="stale", reason="Expected application was not observed")
-        if mutation and (partial or certainty == "not_sent" or (
+        acknowledged_navigation = first_party_navigation and not self.voice_v1 and not delivery_unknown
+        if mutation and (partial or certainty == "not_sent" or acknowledged_navigation or (
                 not defer_document_receipt and result["ok"]
                 and result["status"] == "verified" and certainty == "observed_effect"
                 and (not (self.voice_v1 or self.tracked_observations) or self.observation_id == revision + 1))):
