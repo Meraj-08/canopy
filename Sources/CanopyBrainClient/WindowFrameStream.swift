@@ -162,6 +162,7 @@ final class WindowFrameCache: Sendable {
         var stopped = false
         var newest = -Double.infinity
         var lastSeen = -Double.infinity
+        var observedSample: [UInt8] = []
         var sample: [UInt8] = []
         var latest: CapturedObservationFrame?
         var waiters: [UUID: Waiter] = [:]
@@ -220,6 +221,7 @@ final class WindowFrameCache: Sendable {
         let pendingWaiters = state.withLock { state -> [Waiter] in
             state.stopped = true
             state.sample = []
+            state.observedSample = []
             state.latest = nil
             let drained = Array(state.waiters.values)
             state.waiters.removeAll(keepingCapacity: false)
@@ -240,9 +242,11 @@ final class WindowFrameCache: Sendable {
             guard now - timestamp <= Self.maxAge else {
                 $0.newest = timestamp
                 $0.sample = []
+                $0.observedSample = []
                 $0.latest = nil
                 return false
             }
+            $0.observedSample = sample
             // ScreenCaptureKit owns the minimum interval. A meaningfully changed
             // frame must retire the previous pixels even if callbacks arrive in a burst.
             if !$0.sample.isEmpty, now - $0.newest <= Self.maxAge,
@@ -315,7 +319,10 @@ final class WindowFrameCache: Sendable {
                 state.supersededCount += 1
                 return nil
             }
-            state.lastSeen = max(state.lastSeen, frame.timestamp)
+            if frame.timestamp >= state.lastSeen {
+                state.lastSeen = frame.timestamp
+                state.observedSample = frame.sample
+            }
             state.newest = frame.timestamp
             state.sample = frame.sample
             state.latest = frame
@@ -405,8 +412,8 @@ final class WindowFrameCache: Sendable {
     func conflicts(with probe: WindowPlanProbe) -> Bool {
         state.withLock {
             $0.stopped || generation != probe.generation || layoutRevision != probe.layoutRevision
-                || ($0.newest.isFinite && $0.sample.isEmpty)
-                || probe.differs(sample: $0.sample, at: $0.newest)
+                || ($0.lastSeen.isFinite && $0.observedSample.isEmpty)
+                || probe.differs(sample: $0.observedSample, at: $0.lastSeen)
         }
     }
 
@@ -840,7 +847,7 @@ package final class WindowFrameStream {
                     scope: scope,
                     sample: sample.sample,
                     timestamp: sample.timestamp,
-                    imageSizePx: LiveScreenCapturer.pixelSize(for: scope, maxDimension: self.config.maxDimensionPx)
+                    imageSizePx: ScreenFramePipeline.jpegPixelSize(sample.image, maxDimension: self.config.maxDimensionPx)
                 )
                 if cache.publish(frame) {
                     self.emitWakeup(.freshSnapshot(frame, layoutChanged: self.layoutRevision != expectedLayoutRevision))
@@ -913,7 +920,11 @@ package final class WindowFrameStream {
 
     package func allowsPlan(_ probe: WindowPlanProbe) -> Bool {
         guard consentIsCurrent, owns(probe) else { return false }
-        return output?.cache.conflicts(with: probe) != true
+        return !hasPixelConflict(with: probe)
+    }
+
+    package func hasPixelConflict(with probe: WindowPlanProbe) -> Bool {
+        output?.cache.conflicts(with: probe) == true
     }
 
     package func isCurrent(_ frame: CapturedObservationFrame) -> Bool {
@@ -1128,7 +1139,7 @@ package final class WindowFrameStream {
             scope: resolved,
             sample: ScreenFramePipeline.lumaSample16x16(image),
             timestamp: timestamp,
-            imageSizePx: LiveScreenCapturer.pixelSize(for: resolved, maxDimension: config.maxDimensionPx)
+            imageSizePx: ScreenFramePipeline.jpegPixelSize(image, maxDimension: config.maxDimensionPx)
         )
         guard let cache = output?.cache else {
             return FreshObservationOutcome(

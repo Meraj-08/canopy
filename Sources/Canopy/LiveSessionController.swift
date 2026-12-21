@@ -1626,7 +1626,7 @@ final class LiveSessionController: ObservableObject {
                 var invalid = executor.pollInvalidation(mode: self.activeMode)
                 if !invalid, .now >= nextSample, let probe = self.frameProbe, let stream = self.windowStream {
                     nextSample = .now + .milliseconds(500)
-                    invalid = !stream.owns(probe)
+                    invalid = !stream.owns(probe) || stream.hasPixelConflict(with: probe)
                     var candidate = stream.latest()
                     if !invalid, !stream.isStreaming {
                         let revision = self.observationGeneration

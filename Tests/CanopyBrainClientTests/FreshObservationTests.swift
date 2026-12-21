@@ -1,6 +1,7 @@
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import ImageIO
 import ScreenCaptureKit
 import Testing
 @testable import CanopyBrainClient
@@ -180,6 +181,23 @@ struct FreshObservationTests {
         #expect(await cache.awaitFreshFrame(since: 10, now: 10, timeout: .nanoseconds(1)) == nil)
     }
 
+    @Test func aDroppedFrameStillReportsCumulativeChangeAgainstThePlan() {
+        let cache = WindowFrameCache(scope: photoshopScope, generation: 4, dedupThreshold: 0.008)
+        let sample = Array(repeating: UInt8(40), count: 256)
+        let frame = CapturedObservationFrame(seq: 1, jpeg: Data([1]), captureGeneration: 4,
+                                             scope: photoshopScope, sample: sample, timestamp: 10)
+        #expect(cache.admit(timestamp: 10, sample: sample, now: 10))
+        #expect(cache.publish(frame))
+        let probe = WindowPlanProbe(frame)
+        var changed = sample
+        for i in 0..<7 { changed[i] = 140 }
+        #expect(cache.admit(timestamp: 10.1, sample: changed, now: 10.1))
+        #expect(!cache.conflicts(with: probe))
+        changed[7] = 140
+        #expect(!cache.admit(timestamp: 10.2, sample: changed, now: 10.2))
+        #expect(cache.conflicts(with: probe))
+    }
+
     @MainActor @Test func restartRequiresUnchangedConsentGenerationAndNoReplacementSource() {
         func eligible(generation: UInt64 = 4, consent: UInt64 = 2, hasSource: Bool = false) -> Bool {
             WindowFrameStream.restartIsCurrent(expectedGeneration: 4, expectedConsent: 2,
@@ -340,7 +358,10 @@ struct FreshObservationTests {
         #expect(frame.scope == relocated)
         #expect(frame.scope.windowID == 8801)
         #expect(frame.scope.display == externalDisplay)
-        #expect(frame.imageSizePx.width > 0 && frame.imageSizePx.height > 0)
+        let jpegSource = try #require(CGImageSourceCreateWithData(frame.jpeg as CFData, nil))
+        let decoded = try #require(CGImageSourceCreateImageAtIndex(jpegSource, 0, nil))
+        #expect(frame.imageSizePx == CGSize(width: decoded.width, height: decoded.height))
+        #expect(frame.imageSizePx == CGSize(width: 32, height: 32))
 
         // Attempting to recover onto a different windowID fails closed
         let wrongWindow = WindowCaptureScope(
@@ -384,5 +405,25 @@ struct FreshObservationTests {
             #expect(await capturer.isRevoked == stop)
             #expect(await capturer.isHeld == !stop)
         }
+    }
+
+    @Test func layoutRecoveryCannotResumeARevokedEncodingPipeline() async throws {
+        let pipeline = ScreenFramePipeline()
+        let capturer = LiveScreenCapturer(pipeline: pipeline)
+        let scope = photoshopScope
+        let candidate = WindowCaptureScope.Candidate(
+            pid: scope.pid, bundle: scope.bundle, bounds: scope.bounds, layer: 0,
+            windowID: scope.windowID, display: scope.display, title: "Poster"
+        )
+        let image = try makeImage(luma: 140)
+        await capturer.authorizeScope(scope)
+        let revocation = await pipeline.revokeAndPurge()
+        let result = try await capturer.recoverLayoutIfSameWindow(
+            candidateScope: scope, candidates: [candidate], hasScreenAccess: true, imageProvider: { image }
+        )
+        #expect(result == .blocked(.scopeRevoked))
+        #expect(await pipeline.isRevoked)
+        #expect(await pipeline.generation == revocation.generation)
+        #expect(await pipeline.drainLatestFrame() == nil)
     }
 }

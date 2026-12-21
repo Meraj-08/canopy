@@ -189,6 +189,7 @@ public actor LiveScreenCapturer {
         }
 
         let sample: [UInt8]
+        let imageSize: CGSize
         let captured: (seq: UInt32, jpeg: Data, matchedWindowID: UInt32, matchedDisplay: DisplayGeometry?)?
         if let candidates {
             guard let index = scope.match(candidates, filter: privacy) else {
@@ -207,6 +208,7 @@ public actor LiveScreenCapturer {
                 return .blocked(.windowAmbiguousOrMissing)
             }
             sample = ScreenFramePipeline.lumaSample16x16(image)
+            imageSize = ScreenFramePipeline.jpegPixelSize(image, maxDimension: pipeline.config.maxDimensionPx)
             captured = (processed.0, processed.1, matched.windowID, matched.display ?? scope.display)
         } else {
             guard let (image, id, resolvedDisplay) = try await Self.capture(scope: scope, pipeline: pipeline,
@@ -215,6 +217,7 @@ public actor LiveScreenCapturer {
                 return .blocked(.windowAmbiguousOrMissing)
             }
             sample = ScreenFramePipeline.lumaSample16x16(image)
+            imageSize = ScreenFramePipeline.jpegPixelSize(image, maxDimension: pipeline.config.maxDimensionPx)
             captured = (processed.0, processed.1, id, resolvedDisplay ?? scope.display)
         }
 
@@ -235,7 +238,7 @@ public actor LiveScreenCapturer {
             scope: effectiveScope,
             display: captured.matchedDisplay,
             sample: sample,
-            imageSizePx: Self.pixelSize(for: effectiveScope, maxDimension: pipeline.config.maxDimensionPx)
+            imageSizePx: imageSize
         ))
     }
 
@@ -273,10 +276,10 @@ public actor LiveScreenCapturer {
                 return .blocked(reason)
             }
         }
-        let recovery = authorizeScope(candidateScope)
-        await pipeline.resetForNewSession()
-        guard !Task.isCancelled, recovery == generation, activeScope == candidateScope,
+        guard await pipeline.advanceLayoutIfActive() else { return .blocked(.scopeRevoked) }
+        guard !Task.isCancelled, request == generation, activeScope == previous,
               !isHeld, !isRevoked else { return .blocked(.staleGeneration) }
+        _ = authorizeScope(candidateScope)
         return try await captureIfAuthorized(
             scope: candidateScope,
             candidates: candidates,
