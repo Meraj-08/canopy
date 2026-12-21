@@ -16,8 +16,62 @@ public struct LessonEvidence: Sendable {
     }
 }
 
+public enum LessonWorkflow: String, Codable, Sendable, CaseIterable {
+    case photoshop
+    case showSidebar = "show_sidebar", hideSidebar = "hide_sidebar"
+    case showToolbar = "show_toolbar", hideToolbar = "hide_toolbar"
+    case showInspector = "show_inspector", hideInspector = "hide_inspector"
+    case showPreview = "show_preview", hidePreview = "hide_preview"
+    case showRuler = "show_ruler", hideRuler = "hide_ruler"
+    case showWorkspace = "show_workspace"
+
+    public func supports(_ bundle: String) -> Bool {
+        switch self {
+        case .photoshop: bundle == "com.adobe.Photoshop"
+        case .showSidebar, .hideSidebar, .showWorkspace:
+            ["com.apple.finder", "com.apple.Preview", "com.apple.Safari"].contains(bundle)
+        case .showToolbar, .hideToolbar:
+            ["com.apple.finder", "com.apple.Preview", "com.apple.Safari", "com.apple.TextEdit"].contains(bundle)
+        case .showInspector, .hideInspector: bundle == "com.apple.Preview"
+        case .showPreview, .hidePreview: bundle == "com.apple.finder"
+        case .showRuler, .hideRuler: bundle == "com.apple.TextEdit"
+        }
+    }
+
+    public var allowsReviewedPress: Bool { self != .showWorkspace }
+
+    public var buttons: [LessonStep] {
+        if self == .showWorkspace { return [.showToolbar, .showSidebar] }
+        return LessonStep(rawValue: rawValue).map { [$0] } ?? []
+    }
+}
+
 public enum LessonStep: String, Sendable, CaseIterable {
     case properties, quickActions = "quick_actions", removeBackground = "remove_background", completed
+
+    case showSidebar = "show_sidebar", hideSidebar = "hide_sidebar"
+    case showToolbar = "show_toolbar", hideToolbar = "hide_toolbar"
+    case showInspector = "show_inspector", hideInspector = "hide_inspector"
+
+    case showPreview = "show_preview", hidePreview = "hide_preview"
+    case showRuler = "show_ruler", hideRuler = "hide_ruler"
+    case adaptive
+
+    public var inverse: Self? {
+        switch self {
+        case .showSidebar: .hideSidebar
+        case .hideSidebar: .showSidebar
+        case .showToolbar: .hideToolbar
+        case .hideToolbar: .showToolbar
+        case .showInspector: .hideInspector
+        case .hideInspector: .showInspector
+        case .showPreview: .hidePreview
+        case .hidePreview: .showPreview
+        case .showRuler: .hideRuler
+        case .hideRuler: .showRuler
+        default: nil
+        }
+    }
 
     public var label: String {
         switch self {
@@ -25,6 +79,17 @@ public enum LessonStep: String, Sendable, CaseIterable {
         case .quickActions: "Quick Actions"
         case .removeBackground: "Remove Background"
         case .completed: "Background Removed"
+        case .showSidebar: "Show Sidebar"
+        case .hideSidebar: "Hide Sidebar"
+        case .showToolbar: "Show Toolbar"
+        case .hideToolbar: "Hide Toolbar"
+        case .showInspector: "Show Inspector"
+        case .hideInspector: "Hide Inspector"
+        case .showPreview: "Show Preview"
+        case .hidePreview: "Hide Preview"
+        case .showRuler: "Show Ruler"
+        case .hideRuler: "Hide Ruler"
+        case .adaptive: ""
         }
     }
 
@@ -33,7 +98,7 @@ public enum LessonStep: String, Sendable, CaseIterable {
         case .properties: .quickActions
         case .quickActions: .removeBackground
         case .removeBackground: .completed
-        case .completed: nil
+        default: nil
         }
     }
 }
@@ -44,6 +109,7 @@ public enum LessonEvent: Equatable, Sendable {
         public let lesson_id: UUID
         public let mode: BrainExecutionMode
         public let target_app: String
+        public let workflow: LessonWorkflow?
         public let origin: String
         public let handoff: Bool
     }
@@ -69,12 +135,14 @@ public enum LessonEvent: Equatable, Sendable {
         public let status: String
         public let ref: Int?
         public let switch_required: Bool?
+        public let workflow: LessonWorkflow?
+        public let reason: String?
     }
 
     case started(Start), query(Query), approval(Review), updated(Update)
 
     static func parse(_ type: String, data: [String: Any]) -> BrainServerEvent {
-        let invalid = BrainServerEvent.error("Invalid Photoshop lesson message")
+        let invalid = BrainServerEvent.error("Invalid lesson message")
         func token(_ id: String) -> Bool {
             id.utf8.count == 32 && id.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
         }
@@ -84,7 +152,10 @@ public enum LessonEvent: Equatable, Sendable {
             switch type {
             case "task.started":
                 let start = try decoder.decode(Start.self, from: bytes)
-                guard Origin(rawValue: start.origin) != nil else { return invalid }
+                let workflow = start.workflow ?? .photoshop
+                guard Origin(rawValue: start.origin) != nil, workflow.supports(start.target_app),
+                      !start.handoff || workflow == .photoshop ||
+                        (workflow.allowsReviewedPress && start.mode == .drive) else { return invalid }
                 return .lesson(.started(start))
             case "ax.query":
                 let query = try decoder.decode(Query.self, from: bytes)
@@ -101,7 +172,11 @@ public enum LessonEvent: Equatable, Sendable {
                 return .lesson(.approval(review))
             case "task.updated":
                 let update = try decoder.decode(Update.self, from: bytes)
-                guard ["waiting_user", "blocked", "completed"].contains(update.status) else { return invalid }
+                guard ["waiting_user", "blocked", "completed", "paused"].contains(update.status),
+                      (update.workflow ?? .photoshop) == .photoshop
+                        ? [.properties, .quickActions, .removeBackground, .completed].contains(update.step)
+                        : update.step == .adaptive || update.step == .completed
+                else { return invalid }
                 return .lesson(.updated(update))
             default: return invalid
             }

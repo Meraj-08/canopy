@@ -31,10 +31,10 @@ final class EditReviewPanel {
     }
 
     func presentLesson(document: String, step: String, effect: String, switchMode: Bool,
-                       reply: @escaping @MainActor (Bool) -> Void) {
-        present(title: "Canopy · Photoshop", reply: reply) { finish in
+                       appName: String = "Photoshop", reply: @escaping @MainActor (Bool) -> Void) {
+        present(title: "Canopy · " + appName, reply: reply) { finish in
             VStack(alignment: .leading, spacing: 14) {
-                Text(switchMode ? "Switch from Guide to Drive?" : "Press “\(step)” in Photoshop?")
+                Text(switchMode ? "Switch from Guide to Drive?" : "Press “\(step)” in \(appName)?")
                     .font(.title3.bold())
                 Text(verbatim: document).lineLimit(3).truncationMode(.middle)
                 Text(switchMode

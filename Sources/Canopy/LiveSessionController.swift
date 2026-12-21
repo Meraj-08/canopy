@@ -69,7 +69,7 @@ final class LiveSessionController: ObservableObject {
     var canSubmitDraft: Bool {
         hudVisible != false && draft.pendingTranscript == nil && !nativeActionPending && !reviewedVoice.isActive &&
             !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-            (!isRunning || PhotoshopLesson.acceptsTypedHandoff(draft.text, waitingForClick: waitingForLessonClick))
+            (!isRunning || PhotoshopLesson.acceptsTypedHandoff(draft.text, waitingForClick: canHandoffLesson))
     }
     var canRequestUndo: Bool {
         canRecord && connectionState == .connected && boundTarget != nil &&
@@ -682,7 +682,7 @@ final class LiveSessionController: ObservableObject {
 
     @discardableResult
     func sendCommand(_ text: String, mode: BrainExecutionMode) -> Bool {
-        if mode == activeMode, PhotoshopLesson.acceptsTypedHandoff(text, waitingForClick: waitingForLessonClick) {
+        if mode == activeMode, PhotoshopLesson.acceptsTypedHandoff(text, waitingForClick: canHandoffLesson) {
             requestLessonHandoff()
             return lessonHandoffRequested
         }
@@ -1028,7 +1028,8 @@ final class LiveSessionController: ObservableObject {
         }
         guard let target, pinnedBackground || allowWindowChange || foreground() == target,
               let observation = executor.observe(mediaRequirement: mediaRequirement, matching: target,
-                                                 allowWindowChange: allowWindowChange),
+                                                 allowWindowChange: allowWindowChange,
+                                                 adaptiveLesson: lesson.map { $0.workflow != .photoshop } ?? false),
               let observed = executor.observedTarget, pinnedBackground || foreground() == observed
         else {
             if mediaRequirement == .imageRequired {
@@ -1060,9 +1061,12 @@ final class LiveSessionController: ObservableObject {
         func evidence() throws -> LessonEvidence? {
             guard lesson != nil else { return nil }
             let approved = lesson?.phase == .approved
+            let dispatched = lesson?.phase == .dispatched
             guard let revision, let sample = lessonSample(observation, executor),
+                  sample.workflow == .photoshop || (!approved && !dispatched) ||
+                    executor.nativeLessonControl(ref: sample.control.ref),
                   lesson?.observe(sample, revalidate: approved) == true else {
-                throw BrainProtocolError.invalidEnvelope("The current Photoshop step could not be verified")
+                throw BrainProtocolError.invalidEnvelope("The current lesson step could not be verified")
             }
             lessonRevision = revision
             return LessonEvidence(documentID: sample.document, statusVerified: executor.lessonStatusVerified)
@@ -1442,7 +1446,7 @@ final class LiveSessionController: ObservableObject {
             case .execute(let command) where command.kind == "lesson_press" && lesson?.phase == .ready: break
             case .statusUpdate, .assistantText, .drawAnnotation, .drawElement, .voiceOut: return
             default:
-                return emergencyStop(reason: "Photoshop lesson interrupted. Check the document.")
+                return emergencyStop(reason: "Lesson interrupted. Check the target.")
             }
         }
         switch event.lifecycleEvent {
@@ -1695,7 +1699,27 @@ final class LiveSessionController: ObservableObject {
     private var lessonWatch: Task<Void, Never>?
     private var lessonRevision: UUID?
     private var lessonDeadline: Task<Void, Never>?
-    var waitingForLessonClick: Bool { lesson?.phase == .waiting && !lessonHandoffRequested }
+    @Published private var lessonControlPending = false
+    var waitingForLessonClick: Bool { lesson?.phase == .waiting && !lessonHandoffRequested && !lessonControlPending }
+    var canHandoffLesson: Bool {
+        guard waitingForLessonClick, let workflow = lesson?.workflow else { return false }
+        return PhotoshopLesson.canOfferHandoff(workflow, mode: activeMode,
+                                               consent: driveLessonEnabled, granted: grant != nil)
+    }
+    var lessonPaused: Bool { lesson?.phase == .paused && !lessonControlPending }
+
+    func toggleLessonPause() {
+        guard waitingForLessonClick || lessonPaused, let conn = connection else { return }
+        let request = lessonPaused ? "resume lesson" : "pause lesson"
+        lessonControlPending = true
+        stopWaitingForClick()
+        overlayController.clearGuidance()
+        limitLessonTurn()
+        Task {
+            do { try await conn.sendTextRequest(request) }
+            catch { if connection === conn { emergencyStop(reason: "Couldn’t update the lesson") } }
+        }
+    }
 
     private var driveLessonEnabled: Bool {
         defaults.bool(forKey: "canopy.driveConsent") &&
@@ -1716,6 +1740,7 @@ final class LiveSessionController: ObservableObject {
         lessonTurn = nil
         lessonResume = nil
         lessonHandoffRequested = false
+        lessonControlPending = false
         lesson = nil
         lessonRevision = nil
         authority?.setLessonWaiting(false, detector: takeoverDetector)
@@ -1725,16 +1750,16 @@ final class LiveSessionController: ObservableObject {
         lessonDeadline?.cancel()
         lessonDeadline = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
-            self?.emergencyStop(reason: "The Photoshop lesson timed out. Check the document before continuing.")
+            self?.emergencyStop(reason: "The lesson timed out. Check the target before continuing.")
         }
     }
 
     private func lessonTargetCurrent(_ sample: LessonSample) -> Bool {
-        guard let executor, targetIsCurrent, authority?.isActive == true,
+        guard let executor, targetIsCurrent, boundTarget?.bundle == sample.bundle, authority?.isActive == true,
               executor.lessonDocumentID == sample.document, !executor.hasSecureControl,
               executor.currentCaptureBinding.windowID == sample.window,
               executor.captureGeneration == sample.generation,
-              executor.guidanceFrame(ref: sample.control.ref) == sample.frame,
+              sample.liveControlsMatch({ executor.lessonGuidanceFrame(ref: $0) }),
               windowStream?.consentIsCurrent != false else { return false }
         return true
     }
@@ -1757,22 +1782,24 @@ final class LiveSessionController: ObservableObject {
             let point = cg.location
             MainActor.assumeIsolated {
                 guard let self, self.connection === conn, self.lesson?.sample == sample,
-                      self.waitingForLessonClick, self.targetIsCurrent, self.lessonCueCurrent(sample),
+                      self.waitingForLessonClick, self.lessonTargetCurrent(sample), self.lessonCueCurrent(sample),
+                      let next = sample.clickedStep(at: point), let clicked = sample.clickTargets[next],
+                      self.executor?.lessonGuidanceFrame(ref: clicked.ref) == LessonSample.frame(of: clicked),
                       self.lesson?.click(window: window, point: point) == true else { return }
                 self.stopWaitingForClick()
                 self.overlayController.clearGuidance()
                 self.limitLessonTurn()
-                self.statusLine = "Checking Photoshop…"
+                self.statusLine = "Checking what changed…"
                 self.lessonWatch = Task { @MainActor in
                     do {
                         guard self.connection === conn, let executor = self.executor,
-                              let expected = sample.step.next?.label,
-                              await executor.waitForLessonEffect(expected) != nil,
+                              let expected = sample.expectedEffect(after: next),
+                              await executor.waitForLessonEffect(expected, replacing: clicked.label) != nil,
                               self.connection === conn, let id = self.lesson?.id, self.lesson?.phase == .clicked
                         else { throw CancellationError() }
                         try await conn.checkLesson(id)
                     } catch {
-                        if self.connection === conn { self.emergencyStop(reason: "Couldn’t check Photoshop") }
+                        if self.connection === conn { self.emergencyStop(reason: "I couldn’t verify the effect. Check the target before continuing.") }
                     }
                 }
             }
@@ -1784,20 +1811,35 @@ final class LiveSessionController: ObservableObject {
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
                 guard let self, self.connection === conn, self.waitingForLessonClick else { return }
-                guard self.lessonCueCurrent(sample), self.lessonTargetCurrent(sample),
-                      self.guidanceObservationIsCurrent() else {
-                    return self.emergencyStop(reason: "The Photoshop control changed. Check the current window.")
+                guard self.targetIsCurrent, self.guidanceObservationIsCurrent() else {
+                    return self.emergencyStop(reason: "The active window changed. Return to the original window to continue.")
                 }
-                if .now >= refresh {
+                if .now >= refresh || !self.lessonTargetCurrent(sample) || !self.lessonCueCurrent(sample) {
                     // Renew only after a fresh AX scan of the exact same control.
                     guard let executor = self.executor, let target = self.boundTarget,
-                          let observation = executor.observe(matching: target),
+                          let observation = executor.observe(matching: target, adaptiveLesson: sample.workflow != .photoshop),
                           let updated = self.lessonSample(observation, executor),
-                          self.lesson?.refresh(updated) == true,
+                          self.lessonTargetCurrent(updated) else {
+                        return self.emergencyStop(reason: "The control is no longer visible. Check the current window.")
+                    }
+                    if self.lesson?.recheck(updated) == true {
+                        self.stopWaitingForClick()
+                        self.overlayController.clearGuidance()
+                        self.limitLessonTurn()
+                        self.statusLine = "The controls changed. I’ll check the next step."
+                        guard let id = self.lesson?.id else { return }
+                        Task { @MainActor [weak self] in
+                            guard let self, self.connection === conn, self.lesson?.phase == .rechecking else { return }
+                            do { try await conn.checkLesson(id) }
+                            catch { if self.connection === conn { self.emergencyStop(reason: "Couldn’t refresh the lesson") } }
+                        }
+                        return
+                    }
+                    guard self.lesson?.refresh(updated) == true,
                           self.lessonTargetCurrent(updated),
                           let revision = self.overlayController.beginGuidance(),
-                          self.overlayController.showGuidePip(nearAXFrame: updated.frame, revision: revision)
-                    else { return self.emergencyStop(reason: "The Photoshop step is no longer visible") }
+                          self.overlayController.showGuidePip(nearAXFrame: updated.frame, revision: revision, caption: updated.cue)
+                    else { return self.emergencyStop(reason: "The control changed or is no longer visible. Check the current window.") }
                     self.lessonRevision = revision
                     self.waitForLessonClick(updated, renewal: true)
                     return
@@ -1807,10 +1849,14 @@ final class LiveSessionController: ObservableObject {
     }
 
     func requestLessonHandoff() {
-        guard let conn = connection, waitingForLessonClick, let sample = lesson?.sample,
+        guard let conn = connection, canHandoffLesson, let sample = lesson?.sample,
               lessonTargetCurrent(sample) else { return }
         guard driveLessonEnabled else {
             statusLine = "Enable Drive consent and confirmations in Settings before handing over."
+            return
+        }
+        guard sample.workflow == .photoshop || executor?.nativeLessonControl(ref: sample.control.ref) == true else {
+            statusLine = "I can point to this control. Press it manually to continue."
             return
         }
         stopWaitingForClick()
@@ -1825,7 +1871,8 @@ final class LiveSessionController: ObservableObject {
     }
 
     private func switchLessonToDrive(_ sample: LessonSample) {
-        guard driveLessonEnabled, let document = executor?.observedDocument, let target = boundTarget,
+        guard sample.workflow == .photoshop, driveLessonEnabled, let document = executor?.observedDocument,
+              let target = boundTarget,
               lessonTargetCurrent(sample) else {
             return emergencyStop(reason: "Check Photoshop, Drive consent and confirmations before handing over.")
         }
@@ -1848,22 +1895,30 @@ final class LiveSessionController: ObservableObject {
     }
 
     private func lessonSample(_ observation: DesktopObservation, _ executor: DesktopActionExecutor) -> LessonSample? {
-        guard observation.bundleID == LessonSample.app, observation.scanStatus == "complete",
-              observation.layer == nil, let document = executor.lessonDocumentID else { return nil }
-        return LessonSample(scope: observation.scopeID, document: document, binding: executor.currentCaptureBinding,
-                            elements: observation.elements, statusVerified: executor.lessonStatusVerified)
+        guard let workflow = lesson?.workflow, workflow.supports(observation.bundleID), observation.scanStatus == "complete",
+              observation.layer == nil, let document = executor.lessonDocumentID,
+              let sample = LessonSample(scope: observation.scopeID, document: document,
+                                        binding: executor.currentCaptureBinding, elements: observation.elements,
+                                        statusVerified: executor.lessonStatusVerified, workflow: workflow,
+                                        bundle: observation.bundleID),
+              sample.liveControlsMatch({ executor.lessonGuidanceFrame(ref: $0) }) else { return nil }
+        return sample
     }
 
     private func handleLesson(_ event: LessonEvent) async {
         guard !external, let conn = connection, let gate = authority, gate.isActive,
-              let executor, let target = boundTarget, target.bundle == LessonSample.app,
+              let executor, let target = boundTarget,
               target.window != nil, targetIsCurrent, hudVisible != false else {
-            return emergencyStop(reason: "Focus an accessible Photoshop document to start a lesson.")
+            return emergencyStop(reason: "Focus a supported app window to continue the lesson.")
         }
-        func stop() { emergencyStop(reason: "I couldn’t verify this Photoshop step. Check the document before continuing.") }
+        func stop() { emergencyStop(reason: "I couldn’t verify this lesson step. Check the same window before continuing.") }
         switch event {
         case .started(let start):
-            guard !taskStarted, start.mode == activeMode, start.target_app == target.bundle,
+            let workflow = start.workflow ?? .photoshop
+            guard !taskStarted, start.mode == activeMode, start.target_app == target.bundle, workflow.supports(target.bundle),
+                  lesson == nil || lesson?.workflow == workflow,
+                  workflow == .photoshop || (foreground() == target &&
+                      (!start.handoff || (workflow.allowsReviewedPress && activeMode == .drive && grant != nil))),
                   lesson == nil || start.lesson_id == lesson?.id,
                   start.origin != "voice" || (micEnabled && isLiveStreaming) else { return stop() }
             if lesson == nil {
@@ -1875,7 +1930,7 @@ final class LiveSessionController: ObservableObject {
                     isRunning = true
                     beginHandoffProgress(goal: "", mode: activeMode)
                 }
-                lesson = PhotoshopLesson(id: start.lesson_id)
+                lesson = PhotoshopLesson(id: start.lesson_id, workflow: workflow)
             } else if start.handoff {
                 guard (lessonHandoffRequested || start.origin == "voice"),
                       lesson?.handoff() == true, let sample = lesson?.sample,
@@ -1887,9 +1942,11 @@ final class LiveSessionController: ObservableObject {
                     return emergencyStop(reason: "Enable Drive consent and confirmations before handing over.")
                 }
             } else {
-                guard start.origin == "check", lesson?.phase == .clicked else { return stop() }
+                guard (start.origin == "check" && (lesson?.phase == .clicked || lesson?.phase == .rechecking))
+                    || (start.origin == "resume" && lesson?.phase == .paused) else { return stop() }
             }
             taskStarted = true
+            lessonControlPending = false
             lessonTurn = start
             overlayController.show()
             limitLessonTurn()
@@ -1906,22 +1963,34 @@ final class LiveSessionController: ObservableObject {
         case .approval(let review):
             guard taskStarted, lessonTurn?.handoff == true, activeMode == .drive, grant != nil,
                   driveLessonEnabled, lesson?.offer(review) == true, let sample = lesson?.sample,
-                  let effect = sample.step.next?.label, let document = executor.observedDocument,
+                  let effect = sample.expectedEffect,
                   lessonTargetCurrent(sample), validateVisualPlan(),
-                  executor.prepareLessonPress(ref: sample.control.ref, target: sample.step.label,
-                                              expect: effect, reviewID: review.review_id) else { return stop() }
+                  executor.prepareLessonPress(ref: sample.control.ref, target: sample.control.label,
+                                              expect: effect, reviewID: review.review_id,
+                                              workflow: sample.workflow) else { return stop() }
+            let appName = sample.appName
+            let location: String
+            if sample.workflow == .photoshop {
+                guard let document = executor.observedDocument else { return stop() }
+                location = document
+            } else {
+                location = "Current window in \(appName)"
+            }
             gate.setLessonWaiting(true, detector: takeoverDetector)
             limitLessonTurn(seconds: 33)
-            pendingApproval = "Review “\(sample.step.label)” in Photoshop"
+            pendingApproval = "Review “\(sample.control.label)” in \(appName)"
             statusLine = pendingApproval ?? ""
             companion.transition(to: .confirming, text: statusLine)
-            reviewPanel.presentLesson(document: document, step: sample.step.label, effect: effect, switchMode: false) {
+            reviewPanel.presentLesson(document: location, step: sample.control.label, effect: effect,
+                                      switchMode: false, appName: appName) {
                 [weak self] approved in
                 guard let self, self.connection === conn, self.lesson?.review == review else { return }
                 self.pendingApproval = nil
                 self.takeoverDetector?.setReviewWindow(nil)
                 let allowed = approved && self.driveLessonEnabled && self.lessonTargetCurrent(sample) &&
-                    self.guidanceObservationIsCurrent() && self.lesson?.approve(review) == true
+                    self.guidanceObservationIsCurrent() &&
+                    (sample.workflow == .photoshop || executor.nativeLessonControl(ref: sample.control.ref)) &&
+                    self.lesson?.approve(review) == true
                 self.limitLessonTurn()
                 if allowed { gate.setLessonWaiting(false, detector: self.takeoverDetector) }
                 Task {
@@ -1933,11 +2002,33 @@ final class LiveSessionController: ObservableObject {
             takeoverDetector?.setReviewWindow(reviewPanel.windowNumber)
 
         case .updated(let update):
+            if update.status == "paused" {
+                guard !taskStarted, lesson?.pause(update) == true else { return stop() }
+                lessonControlPending = false
+                stopWaitingForClick()
+                overlayController.clearGuidance()
+                // Keep the existing no-write fence until the same lesson resumes or stops.
+                limitLessonTurn(seconds: 90)
+                statusLine = "Lesson paused. Resume when you’re ready."
+                companion.transition(to: .guiding, text: statusLine)
+                return
+            }
             if taskStarted, lessonTurn?.handoff == true, let sample = lesson?.sample,
                lesson?.canSwitchToDrive(update, mode: activeMode) == true {
                 taskStarted = false
                 lessonTurn = nil
                 return switchLessonToDrive(sample)
+            }
+            if update.status == "blocked", update.lesson_id == lesson?.id,
+               (update.workflow ?? .photoshop) == lesson?.workflow {
+                let message = switch update.reason {
+                case "changed": "The lesson target changed. Start again in the intended window."
+                case "denied": "The handoff ended without approval."
+                case "consent": "Drive consent and confirmations are required to hand over."
+                case "unavailable": "That instruction is unavailable at this step. Start a new lesson to change the goal."
+                default: "I couldn’t find one clear matching control in this window. Check that it’s visible and try again."
+                }
+                return emergencyStop(reason: message)
             }
             guard taskStarted, lesson?.accept(update) == true, let sample = lesson?.sample,
                   lessonTargetCurrent(sample), guidanceObservationIsCurrent(), let revision = lessonRevision else {
@@ -1952,10 +2043,14 @@ final class LiveSessionController: ObservableObject {
                 requestLessonHandoff()
                 return
             }
-            let cueShown = overlayController.showGuidePip(nearAXFrame: sample.frame, revision: revision,
-                                                          phase: done ? .verified : .waitingForClick)
-            guard sample.canContinue(cueShown: cueShown) else { return stop() }
-            statusLine = done ? "Photoshop reports that the background was removed." : "Click \(sample.step.label)"
+            let showedCue = overlayController.showGuidePip(nearAXFrame: sample.frame, revision: revision,
+                                                           phase: done ? .verified : .waitingForClick,
+                                                           caption: sample.cue)
+            guard sample.canContinue(cueShown: showedCue) else { return stop() }
+            statusLine = done
+                ? (sample.workflow == .photoshop ? "Photoshop reports that the background was removed."
+                                                : "Verified in the same window.")
+                : sample.waitingMessage
             if done {
                 clearLesson()
                 finishTurn(.completed, summary: statusLine)
@@ -2096,7 +2191,7 @@ final class LiveSessionController: ObservableObject {
             guard activeMode == .drive, driveLessonEnabled, grant != nil,
                   let sample = lesson?.sample, lessonTargetCurrent(sample),
                   lesson?.consume(action) == true, executor.approveLessonPress(action) else {
-                return emergencyStop(reason: "Missing or stale Photoshop approval")
+                return emergencyStop(reason: "Missing or stale lesson approval")
             }
         }
         nativeActionPending = true
@@ -2139,7 +2234,7 @@ final class LiveSessionController: ObservableObject {
         }
         guard connection === conn, authority?.isActive == true, !Task.isCancelled else { return await reconcile() }
         if action.kind == "lesson_press", !result.verified {
-            return emergencyStop(reason: "Photoshop did not confirm the effect. Check the document before continuing.")
+            return emergencyStop(reason: "I couldn’t confirm the effect in the original window. Check it before continuing.")
         }
         do {
             try await observeTarget(on: conn, target: executor.targetAfter(action, result: result),

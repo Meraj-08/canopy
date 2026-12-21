@@ -66,9 +66,28 @@ class TestLesson(VoiceSessionFixture):
         await self.outcome("completed")
         self.assertEqual(self.session._cmd_counter, 0)
 
+    async def test_passive_skip_and_backtrack_never_assume_completion(self):
+        await self.teach(0)
+        for step in (2, 1, 0):
+            await self.begin(None, step)
+            self.assertEqual((await self.outcome("waiting_user"))["ref"], step + 1)
+        await self.begin(None, 3)
+        await self.outcome("blocked")
+        self.assertEqual(self.session._cmd_counter, 0)
+
+    async def test_passive_skip_does_not_weaken_approved_step(self):
+        await self.teach(0)
+        await self.begin(HANDOFF, 0)
+        await self.approve(0)
+        action = (await self.read("action.execute")).data
+        self.submit("ax.elements", cmd_id=action["cmd_id"], **self.snapshot(2))
+        self.submit("action.result", cmd_id=action["cmd_id"], ok=True, verified=True,
+                    dispatch_certainty="observed_effect", evidence="unexpected advance")
+        self.assertEqual((await self.outcome("blocked"))["step"], "properties")
+
     async def test_bad_observations(self):
         await self.teach(0)
-        for step, changes in [(2, {}), (1, dict(window_id=6)), (1, dict(scan_status="ambiguous")),
+        for step, changes in [(3, {}), (1, dict(window_id=6)), (1, dict(scan_status="ambiguous")),
                               (1, dict(capture_generation=0)), (1, dict(elements=[])),
                               (1, dict(scope_id=str(uuid.uuid4()))), (1, dict(lesson_document_id="doc-b")),
                               (1, dict(active_app="wrong")), (1, dict(window_id=None))]:

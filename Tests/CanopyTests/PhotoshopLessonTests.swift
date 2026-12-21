@@ -48,8 +48,22 @@ struct PhotoshopLessonTests {
         }
     }
 
+    @Test func typedHandoffRespectsAdaptiveEligibility() {
+        func accepts(_ workflow: LessonWorkflow, _ mode: BrainExecutionMode = .drive,
+                     consent: Bool = true, granted: Bool = true) -> Bool {
+            let eligible = PhotoshopLesson.canOfferHandoff(workflow, mode: mode, consent: consent, granted: granted)
+            return PhotoshopLesson.acceptsTypedHandoff("Actually, you do it", waitingForClick: eligible)
+        }
+        #expect(accepts(.photoshop, .guide))
+        #expect(accepts(.showSidebar))
+        #expect(!accepts(.showWorkspace))
+        #expect(!accepts(.showSidebar, .guide))
+        #expect(!accepts(.showSidebar, consent: false))
+        #expect(!accepts(.showSidebar, granted: false))
+    }
+
     @Test func onlyVerifiedCompletionCanProceedWithoutAnOverlayCue() throws {
-        for step in LessonStep.allCases {
+        for step in [LessonStep.properties, .quickActions, .removeBackground, .completed] {
             let current = try sample(step, 1)
             #expect(current.canContinue(cueShown: true))
             #expect(current.canContinue(cueShown: false) == (step == .completed))
@@ -78,7 +92,7 @@ struct PhotoshopLessonTests {
     @Test func clickThenNewEvidenceForEachStep() throws {
         var lesson = PhotoshopLesson(id: id)
         #expect(try lesson.observe(sample(.completed, 1)) == false)
-        for (index, step) in LessonStep.allCases.enumerated() {
+        for (index, step) in [LessonStep.properties, .quickActions, .removeBackground, .completed].enumerated() {
             let current = try sample(step, UInt64(index + 1))
             try #require(lesson.observe(current) == true)
             let event = try update(step)

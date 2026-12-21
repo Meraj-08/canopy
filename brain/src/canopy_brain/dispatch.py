@@ -70,6 +70,7 @@ class DesktopDispatch:
                     "dispatch_certainty": certainty}
         if (data.get("ok") is not True or data.get("verified") is not True
                 or not isinstance(evidence, str) or not evidence.strip()
+                or (command["kind"] == "lesson_press" and certainty != DispatchCertainty.OBSERVED_EFFECT)
                 or (certainty is not None and certainty != DispatchCertainty.OBSERVED_EFFECT
                     and not (certainty == DispatchCertainty.NOT_SENT and command["kind"] in ("inspect", "verify")))):
             return {"ok": False, "status": "unverified", "reason": "Missing desktop evidence",

@@ -41,9 +41,31 @@ enum VerifiedTarget {
         return Data(HMAC<SHA256>.authenticationCode(for: Data(identity.utf8), using: salt)).base64EncodedString()
     }
 
+    static func lessonIdentity(document: String?, scope: WindowCaptureScope) -> String? {
+        if scope.bundle == photoshop {
+            return document.flatMap { documentID($0, scope: scope) }
+        }
+        guard scope.windowID > 0, LessonWorkflow.allCases.contains(where: { $0.supports(scope.bundle) }),
+              resolve(scope) == scope else { return nil }
+        let identity = "\(scope.bundle)|\(scope.pid)|\(scope.windowID)"
+        return Data(HMAC<SHA256>.authenticationCode(for: Data(identity.utf8), using: salt)).base64EncodedString()
+    }
+
+    static func adaptiveAXScope(_ scope: WindowCaptureScope, resolving: (WindowCaptureScope) -> WindowCaptureScope? = resolve)
+        -> WindowCaptureScope? {
+        guard scope.bundle != photoshop, LessonWorkflow.allCases.contains(where: { $0.supports(scope.bundle) }) else {
+            return nil
+        }
+        return resolving(scope)
+    }
+
     static func resolve(_ scope: WindowCaptureScope) -> WindowCaptureScope? {
         guard let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                     kCGNullWindowID) as? [[String: Any]] else { return nil }
+        return resolve(scope, rows: rows)
+    }
+
+    static func resolve(_ scope: WindowCaptureScope, rows: [[String: Any]]) -> WindowCaptureScope? {
         let ids = rows.compactMap { row -> UInt32? in
             guard row[kCGWindowOwnerPID as String] as? pid_t == scope.pid,
                   row[kCGWindowLayer as String] as? Int == 0,
@@ -87,18 +109,37 @@ enum VerifiedTarget {
         return roles.dropFirst().dropLast().allSatisfy { ["AXGroup", "AXStatusBar", "AXStatusItem"].contains($0) }
     }
 
-    static func lesson(target: String, expect: String, nonce: String) -> Bool {
-        let steps = ["Properties": "Quick Actions", "Quick Actions": "Remove Background",
-                     "Remove Background": "Background Removed"]
-        return steps[target] == expect && nonce.utf8.count == 32 &&
-            nonce.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    static func adaptiveLessonAncestry(_ roles: [String]) -> Bool {
+        roles.first == "AXButton" && roles.last == "AXWindow" && !roles.contains("AXWebArea")
     }
 
-    static func matches(_ action: DesktopAction, ref: Int, target: String, expect: String, nonce: String) -> Bool {
+    static func nativeLessonAncestry(_ roles: [String]) -> Bool {
+        guard adaptiveLessonAncestry(roles) else { return false }
+        let containers = roles.dropFirst().dropLast()
+        return containers.contains("AXToolbar") &&
+            containers.allSatisfy { $0 == "AXToolbar" || $0 == "AXGroup" }
+    }
+
+    static func lesson(target: String, expect: String, nonce: String,
+                       workflow: LessonWorkflow = .photoshop, bundle: String = photoshop) -> Bool {
+        guard workflow.supports(bundle), workflow.allowsReviewedPress,
+              nonce.utf8.count == 32,
+              nonce.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return false }
+        if workflow == .photoshop {
+            let steps = ["Properties": "Quick Actions", "Quick Actions": "Remove Background",
+                         "Remove Background": "Background Removed"]
+            return steps[target] == expect
+        }
+        guard let step = workflow.buttons.first else { return false }
+        return step.label == target && step.inverse?.label == expect
+    }
+
+    static func matches(_ action: DesktopAction, ref: Int, target: String, expect: String, nonce: String,
+                        workflow: LessonWorkflow = .photoshop, bundle: String = photoshop) -> Bool {
         let a = action.args
         return action.kind == "lesson_press" && action.id == "review-" + nonce && action.element == ref &&
             a.value == nonce && a.target == target && a.expect == expect && a.onlyTargetFields &&
-            a.x == nil && a.y == nil && lesson(target: target, expect: expect, nonce: nonce)
+            a.x == nil && a.y == nil && lesson(target: target, expect: expect, nonce: nonce, workflow: workflow, bundle: bundle)
     }
 }
 

@@ -19,7 +19,7 @@ from typing import Any
 
 import websockets
 
-from . import lesson
+from . import adaptive, lesson
 from .audio import route
 from .audio.stream import VoiceInput
 from .audio.utterance import VoiceContext, VoiceIntentKind, classify_utterance
@@ -670,7 +670,10 @@ class BrainSession:
 
         lesson_press = cmd.kind == CommandKind.LESSON_PRESS
         if lesson_press and (not lesson_review or self.mode != ExecutionMode.DRIVE
-                             or not self.review_enabled or self.active_app != lesson.APP
+                             or not self.review_enabled
+                             or (self.active_app != lesson.APP and (
+                                 self.active_app != self.target_app or not adaptive.permits(
+                                     self.active_app, cmd.args.get("target"), cmd.args.get("expect"))))
                              or cmd.args.get("value") != lesson_review.identifier):
             return {"ok": False, "status": "blocked", "reason": "Lesson approval required"}
         mandatory_edit = cmd.kind == CommandKind.AX_SET or (cmd.kind == CommandKind.TYPE and not literal_input)
@@ -1616,17 +1619,32 @@ class CanopyBrainServer:
                 accept_screen_gen = None
             return valid
 
-        async def run_lesson(intent, origin):
+        async def run_lesson(intent, origin, text=""):
             nonlocal current_lesson
             if not teaching or (not current_lesson and intent != "teach"):
-                await emit("task.updated", {"task": {"status": "blocked", "summary": "Start a verified Photoshop lesson first."}})
+                await emit("task.updated", {"task": {"status": "blocked", "summary": "Start a supported lesson first."}})
                 return
-            if not current_lesson:
-                current_lesson = lesson.Lesson()
+            if intent == "teach":
+                goal = None
+                if origin != "resume" and not lesson.TEACH.fullmatch(adaptive.clean(text)):
+                    goal = adaptive.parse(text, session.target_app or session.active_app)
+                    if not goal:
+                        await emit("task.updated", {"task": {"status": "blocked",
+                            "summary": "I can’t verify that lesson. Try teaching a sidebar or toolbar change."}})
+                        return
+                if not current_lesson:
+                    current_lesson = lesson.Lesson(goal=goal)
+                elif current_lesson.goal != goal:
+                    await emit("task.updated", current_lesson.state("Stop this lesson before switching.", "changed"))
+                    return
             active = current_lesson
-            fields = dict(origin=origin, handoff=intent == "handoff")
-            await emit("task.started", dict(mode=session.mode.value, target_app=lesson.APP,
-                                            lesson_id=active.id, **fields))
+            if control := active.control(intent, session):
+                await emit("task.updated", control)
+                await emit("budget.update", session.budget.report())
+                return
+            fields = dict(origin="resume" if intent == "resume" else origin, handoff=intent == "handoff")
+            await emit("task.started", dict(mode=session.mode.value, target_app=active.app,
+                                            workflow=active.workflow, lesson_id=active.id, **fields))
 
             async def observe(revalidate):
                 return await observe_target(purpose="lesson", revalidate=revalidate, **fields)
@@ -1667,6 +1685,9 @@ class CanopyBrainServer:
             nonlocal worker
             if speech and not session.mic_authorized:
                 return
+            if current_lesson and lesson.request(text) == "pause":
+                if pending := cancel_worker():
+                    await asyncio.gather(pending, return_exceptions=True)
             if worker and not worker.done():
                 await emit("error", {"code": "busy", "message": "A task is already running"})
             elif session.stopped or not text.strip():
@@ -1674,7 +1695,7 @@ class CanopyBrainServer:
             else:
                 intent = lesson.request(text)
                 if intent or current_lesson:
-                    worker = asyncio.create_task(run_lesson(intent or "check", "voice" if speech else "typed"))
+                    worker = asyncio.create_task(run_lesson(intent or "check", "voice" if speech else "typed", text))
                 else:
                     worker = asyncio.create_task(run_speech(text) if speech and refresh_voice else run(text))
 

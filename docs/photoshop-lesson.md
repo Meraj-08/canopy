@@ -52,3 +52,39 @@ Send a fresh `ax.elements` with the same evidence fields and `cmd_id`, then
 a verified `action.result` for that command. Only a verified transition
 permits the next offer. No attempted step is dispatched twice. Stop or
 disconnect cancels the pending work. An uncertain effect needs inspection.
+
+## Adaptive lessons
+
+The same local protocol accepts a constrained request such as “Pip, teach me
+how to show the sidebar and toolbar in Finder” or “Show me how to hide the
+ruler in TextEdit.” An omitted app uses the bound or observed app. The client
+and Brain both check the bundle, workflow, window, opaque surface identity
+and fresh control evidence. These lessons bypass the planner. The two-control workspace
+lesson stays manual. A single Show or Hide step can be handed over only
+in an existing Drive session bound to that app. This requires the same
+review, fresh revalidation and one-use signed action as Photoshop. The
+Mac must verify native toolbar ancestry before pressing and check the
+inverse control afterwards. Brain requires a new correlated observation,
+the old label absent, a unique inverse and a verified observed effect.
+An ambiguous receipt cannot authorize another press.
+
+| Bundle | Supported Show and Hide controls |
+| --- | --- |
+| com.apple.finder | Sidebar, Toolbar, Preview |
+| com.apple.Preview | Sidebar, Toolbar, Inspector |
+| com.apple.Safari | Sidebar, Toolbar |
+| com.apple.TextEdit | Ruler, Toolbar |
+
+The workflow field on the start and task update is `photoshop`,
+`show_workspace` for both sidebar and toolbar, or a pair such as
+`hide_ruler`. Adaptive steps use `adaptive` until `completed`. Each feature
+requires exactly one visible, enabled AXButton with its exact English
+Show or Hide label. App versions and layouts without these controls cannot
+be verified. For the workspace lesson either control may be used first.
+Brain recomputes the remaining controls on every check. Completion requires
+an earlier incomplete sample and every inverse button visible together.
+
+“Pause lesson” returns a paused update without a reference or observation
+request. “Resume lesson” starts a fresh turn with the same ID and origin
+`resume`. A completed-looking resume sample cannot prove a transition.
+Stop the current lesson before choosing another workflow.
