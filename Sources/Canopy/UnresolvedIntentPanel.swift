@@ -54,9 +54,10 @@ final class UnresolvedIntentPanel: NSObject, NSWindowDelegate {
 }
 
 private struct UnresolvedIntentReviewView: View {
+    private typealias InspectionState = SwiftUI.State<Bool>
     let items: [ExecutionBroker.UnresolvedIntentReview.Item]
     let finish: (Bool) -> Void
-    @State private var inspected = false
+    @InspectionState private var inspected = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
