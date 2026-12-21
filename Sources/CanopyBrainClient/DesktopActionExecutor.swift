@@ -141,7 +141,7 @@ public final class DesktopActionExecutor {
     private var preparedLesson: LessonReview?
     private var approvedLesson: (LessonReview, DesktopAction)?
     private var usedReviews = Set<String>()
-    private var visualFrame: (CapturedObservationFrame, UInt64)?
+    private var visualFrame: (VisualFrameBinding, UInt64)?
     private weak var visualStream: WindowFrameStream?
     package private(set) var lessonStatusVerified = false
 
@@ -158,7 +158,7 @@ public final class DesktopActionExecutor {
     package func bindVisualFrame(_ frame: CapturedObservationFrame, stream: WindowFrameStream) {
         let generation = bindObservationScope(frame.scope, mediaRequirement: .imageRequired,
                                               hasSecureControl: hasSecureControl)
-        visualFrame = (frame, generation)
+        visualFrame = (VisualFrameBinding(frame, layoutRevision: stream.currentLayoutRevision), generation)
         visualStream = stream
     }
 
@@ -281,6 +281,7 @@ public final class DesktopActionExecutor {
 
     @discardableResult
     public func holdCapture() -> UInt64 {
+        visualFrame = nil
         captureGeneration &+= 1
         captureHeld = true
         return captureGeneration
@@ -298,6 +299,7 @@ public final class DesktopActionExecutor {
 
     @discardableResult
     public func revokeCaptureScope() -> UInt64 {
+        visualFrame = nil
         captureGeneration &+= 1
         scopeRevoked = true
         boundScope = nil
@@ -349,8 +351,7 @@ public final class DesktopActionExecutor {
               bindingMatches(root: AXUIElementCreateApplication(app.processIdentifier), window: window),
               let chain = path(handle, through: activeLayer ?? window), chain == ancestry[ref],
               !handle.sensitive, handle.string(kAXRoleAttribute) == snapshot.role,
-              let frame = AXTreeCrawler.frameAttribute(handle),
-              snapshot.frame == [frame.minX, frame.minY, frame.width, frame.height] else { return nil }
+              let frame = AXTreeCrawler.frameAttribute(handle) else { return nil }
         if snapshot.role == kAXStaticTextRole {
             guard lessonStatusVerified, lessonDocumentID != nil, app.isActive, activeLayer == nil,
                   currentCaptureBinding.isActionable, let scope = boundScope,
@@ -358,8 +359,8 @@ public final class DesktopActionExecutor {
                   AXTreeCrawler.frameAttribute(window) == scope.bounds,
                   chain.allSatisfy({ $0.bool("AXHidden") != true }),
                   VerifiedTarget.status(snapshot, value: handle.string(kAXValueAttribute),
-                                        roles: chain.map { $0.string(kAXRoleAttribute) }) else { return nil }
-        } else if label(handle) != snapshot.label {
+                                        roles: chain.map { $0.string(kAXRoleAttribute) }, frame: frame) else { return nil }
+        } else if snapshot.frame != [frame.minX, frame.minY, frame.width, frame.height] || label(handle) != snapshot.label {
             return nil
         } else if app.bundleIdentifier == VerifiedTarget.photoshop, snapshot.role == kAXButtonRole {
             guard app.isActive, let scope = boundScope, VerifiedTarget.resolve(scope) == scope,
@@ -683,6 +684,7 @@ public final class DesktopActionExecutor {
     }
 
     public func holdForVisualInspection() {
+        visualFrame = nil
         visualHold = true
         invalidated = true
         clearReview()
@@ -702,6 +704,9 @@ public final class DesktopActionExecutor {
         let changed = (mode != .background && !app.isActive) || !bindingMatches(root: root, window: window)
             || sample.contains { ref in
                 guard let el = handles[ref], let snapshot = snapshots[ref] else { return true }
+                // Status text is identified by AXValue and status ancestry.
+                // Neither a button title nor AXEnabled is required.
+                if snapshot.role == kAXStaticTextRole { return guidanceFrame(ref: ref) == nil }
                 let frame = AXTreeCrawler.frameAttribute(el) ?? .zero
                 return label(el) != snapshot.label || (el.bool(kAXEnabledAttribute) != false) != snapshot.enabled
                     || snapshot.frame != [frame.minX, frame.minY, frame.width, frame.height]
@@ -973,20 +978,18 @@ public final class DesktopActionExecutor {
                   AXTreeCrawler.frameAttribute(window) == scope.bounds,
                   AXIsProcessTrusted()
             else { return .refused("Button changed or obscured") }
-            if !lesson {
-                guard let (frame, _) = visualFrame, let stream = visualStream,
-                      stream.allowsPlan(WindowPlanProbe(frame)),
-                      let latest = stream.latest(since: frame.timestamp),
-                      latest.scope == frame.scope, latest.captureGeneration == frame.captureGeneration,
-                      latest.sample == frame.sample, stream.isCurrent(latest)
-                else { return .refused("Window image changed or expired") }
-            }
             guard stillCurrent(), hit(control, point: point), control.rawLabel == button.label,
                   control.bool(kAXEnabledAttribute) == true, AXTreeCrawler.frameAttribute(control) == rect,
                   currentCaptureBinding.isActionable, !invalidated, !visualHold, !requiresHuman,
                   permit.captureGeneration == captureGeneration, permit.windowID == scope.windowID,
-                  permit.expiresAt > Date().timeIntervalSince1970, target.isActive, AXIsProcessTrusted(),
-                  authority.activeRevision == revision, authority.commitWrite()
+                  target.isActive, AXIsProcessTrusted(), authority.activeRevision == revision
+            else { return .refused("Window authorization expired") }
+            if !lesson {
+                guard let (frame, generation) = visualFrame, generation == captureGeneration,
+                      visualStream?.matches(frame) == true
+                else { return .refused("Window image changed or expired") }
+            }
+            guard permit.expiresAt > Date().timeIntervalSince1970, authority.commitWrite()
             else { return .refused("Window authorization expired") }
             visualFrame = nil
             guard AXUIElementPerformAction(control, kAXPressAction as CFString) == .success else {

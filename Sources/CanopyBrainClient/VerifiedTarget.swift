@@ -1,6 +1,26 @@
 import AppKit
 import CryptoKit
 
+/// The executor never needs to retain the window JPEG.
+struct VisualFrameBinding: Sendable {
+    let seq: UInt32
+    let scope: WindowCaptureScope
+    let captureGeneration, layoutRevision: UInt64
+    let timestamp: Double
+    let imageSizePx: CGSize
+    let sample: [UInt8]
+
+    init(_ frame: CapturedObservationFrame, layoutRevision: UInt64) {
+        seq = frame.seq
+        scope = frame.scope
+        captureGeneration = frame.captureGeneration
+        self.layoutRevision = layoutRevision
+        timestamp = frame.timestamp
+        imageSizePx = frame.imageSizePx
+        sample = frame.sample
+    }
+}
+
 enum VerifiedTarget {
     static let photoshop = "com.adobe.Photoshop"
     private static let salt = SymmetricKey(size: .bits256)
@@ -45,8 +65,9 @@ enum VerifiedTarget {
         return CGRect(x: f[0], y: f[1], width: f[2], height: f[3]).contains(point) ? control : nil
     }
 
-    static func status(_ snapshot: AXElementSnapshot, value: String, roles: [String]) -> Bool {
+    static func status(_ snapshot: AXElementSnapshot, value: String, roles: [String], frame: CGRect) -> Bool {
         snapshot.role == "AXStaticText" && !snapshot.enabled && !snapshot.secure &&
+            snapshot.frame == [frame.minX, frame.minY, frame.width, frame.height] &&
             snapshot.label == "Background Removed" && value == snapshot.label && statusPath(roles)
     }
 

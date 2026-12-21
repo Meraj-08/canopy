@@ -98,6 +98,37 @@ struct WindowFrameStreamTests {
         #expect(buffer.latest(now: 10) == nil)
     }
 
+    @Test func visualPressRechecksSampleAfterHitTest() {
+        let buffer = cache
+        let first = frame(1, luma: 12)
+        let selected = VisualFrameBinding(first, layoutRevision: 0)
+        buffer.publishStill(first)
+        #expect(buffer.matches(selected, now: 1))
+        #expect(!buffer.matches(VisualFrameBinding(first, layoutRevision: 1), now: 1))
+        #expect(!buffer.matches(selected, now: 2.6))
+
+        // A new sample arrives during AX reads, before its JPEG is available.
+        let changed = frame(2, luma: 160)
+        #expect(buffer.admit(timestamp: 2, sample: changed.sample, now: 2))
+        #expect(!buffer.matches(selected, now: 2))
+        buffer.publish(changed)
+        #expect(!buffer.matches(selected, now: 2))
+        let next = VisualFrameBinding(changed, layoutRevision: 0)
+        #expect(buffer.matches(next, now: 2))
+        buffer.stop()
+        #expect(!buffer.matches(next, now: 2))
+    }
+
+    @Test func visuallySimilarSampleStillRetiresExactButtonSelection() {
+        let buffer = WindowFrameCache(scope: scope, generation: 8, dedupThreshold: 0.01)
+        let first = frame(1, luma: 12)
+        buffer.publishStill(first)
+        let selected = VisualFrameBinding(first, layoutRevision: 0)
+        #expect(!buffer.admit(timestamp: 2, sample: frame(2, luma: 13).sample, now: 2))
+        #expect(buffer.latest(now: 2) == first)
+        #expect(!buffer.matches(selected, now: 2))
+    }
+
     @MainActor @Test func dispatchAndSendFenceChangesBeforeJPEGPublication() {
         let buffer = cache
         let frozen = frame(1, luma: 12)
