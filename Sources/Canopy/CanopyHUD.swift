@@ -186,17 +186,21 @@ struct CanopyHUD: View {
             updateAppNotesTarget()
             focusComposer()
         }
-        .onDisappear { appNotesEditor.reset() }
+        .onDisappear { appNotesEditor.reset(); liveSession.pipWatch.dismiss() }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didActivateApplicationNotification)) { _ in
+            liveSession.pipWatch.dismiss()
             appNotesEditor.reset()
             updateAppNotesTarget()
         }
         .onChange(of: appNotes.library) { _, _ in appNotesEditor.reset() }
         .onChange(of: draft.text) { _, _ in appNotesEditor.reset() }
-        .onChange(of: canStop) { _, _ in appNotesEditor.reset() }
+        .onChange(of: canStop) { _, busy in
+            if busy { liveSession.pipWatch.dismiss() }
+            appNotesEditor.reset()
+        }
         .onChange(of: liveSession.activeMode) { _, _ in appNotesEditor.reset() }
         .onChange(of: expanded) { _, expanded in
-            if !expanded { appNotesEditor.reset() }
+            if !expanded { appNotesEditor.reset(); liveSession.pipWatch.dismiss() }
             focusComposer()
         }
         .onChange(of: voiceAvailable) { _, available in
@@ -263,6 +267,7 @@ struct CanopyHUD: View {
 
     private var composer: some View {
         LiveCommandPanel(maximumHUDSize: maximumExpandedSize) {
+            PipWatchPanel(session: liveSession, watch: liveSession.pipWatch)
             LiveCommandStatus(
                 store: liveSession.conversations,
                 entryID: liveSession.activeEntryID,
@@ -368,6 +373,10 @@ struct CanopyHUD: View {
 
     private var optionsMenu: some View {
         Menu {
+            Button("Watch progress…") {
+                liveSession.pipWatch.prepare(liveSession.pipWatchTarget())
+            }
+            .disabled(canStop)
             Button("Task History") { handoffToWorkspace(showHistory: true) }
             if liveSession.activeEntryID != nil || editor.showsRunDetails {
                 Button(editor.showsRunDetails ? "Hide task details" : "Show task details") {
