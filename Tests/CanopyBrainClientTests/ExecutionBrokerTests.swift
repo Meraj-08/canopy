@@ -22,8 +22,8 @@ struct ExecutionBrokerTests {
             #expect(throws: ExecutionBroker.Failure.busy) {
                 try owner.admit(caller: "competitor", request: "2", body: "goal")
             }
-            owner.returned(grant, verified: true)
-            #expect(owner.status(caller: source, id: grant.id)?.state == .unresolved)
+            owner.returned(grant, result: .refused("Stopped before dispatch"))
+            #expect(owner.status(caller: source, id: grant.id)?.state == .stopped)
         }
     }
 
@@ -41,17 +41,45 @@ struct ExecutionBrokerTests {
             if boundary == 2 { effects += 1 }
         }
         let second = try ExecutionBroker(directory: path)
-        #expect(second.unresolved.map(\.id) == [grant.id])
+        #expect(second.unresolved.map(\.id) == (boundary == 0 ? [] : [grant.id]))
+        #expect(second.status(caller: "A", id: grant.id)?.state == (boundary == 0 ? .stopped : .unresolved))
         #expect(second.status(caller: "B", id: grant.id) == nil)
         #expect(throws: ExecutionBroker.Failure.revoked) {
             try second.consume(grant, command: "one", body: Data())
         }
         if case .accepted = try second.admit(caller: "A", request: "1", body: "private goal") { effects += 1 }
         #expect(effects == (boundary == 2 ? 1 : 0))
+        if boundary > 0 {
+            #expect(second.goalAdmissionStatus(available: true) == "unavailable")
+            #expect(throws: ExecutionBroker.Failure.unavailable) {
+                try second.admit(caller: "B", request: "fresh", body: "different goal")
+            }
+            #expect(!second.reconcileInterruptedEdit(grant))
+        } else {
+            #expect(second.goalAdmissionStatus(available: true) == "available")
+        }
         #expect(throws: ExecutionBroker.Failure.conflict) {
             try second.admit(caller: "A", request: "1", body: "changed")
         }
         #expect(try !String(contentsOf: path.appending(path: "receipts.json"), encoding: .utf8).contains("private goal"))
+    }
+
+    @Test func interruptedEditProofSettlesOnlyTheStoppedGrant() throws {
+        let path = directory
+        let owner = try ExecutionBroker(directory: path)
+        guard case .accepted(let grant) = try owner.admit(caller: "local", request: "1", body: "edit")
+        else { Issue.record("Missing admission"); return }
+        try owner.consume(grant, command: "edit", body: Data([1]))
+        owner.finish(grant, stopped: true)
+        owner.returned(grant, result: .failure("Interrupted"))
+        #expect(owner.goalAdmissionStatus(available: true) == "unavailable")
+        #expect(owner.reconcileInterruptedEdit(grant))
+        #expect(!owner.reconcileInterruptedEdit(grant))
+        #expect(owner.status(caller: "local", id: grant.id)?.state == .stopped)
+        #expect(owner.goalAdmissionStatus(available: true) == "available")
+        #expect(throws: ExecutionBroker.Failure.revoked) {
+            try owner.consume(grant, command: "new", body: Data([2]))
+        }
     }
 
     @Test func pairedClients() throws {

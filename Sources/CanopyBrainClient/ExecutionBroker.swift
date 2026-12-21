@@ -31,7 +31,7 @@ public final class ExecutionBroker {
     /// A preflight must not acquire the writer lock or create its journal.
     public static var sharedAvailability: Bool? {
         guard attemptedInitialization else { return nil }
-        return shared?.healthy ?? false
+        return shared?.canAdmitWrites ?? false
     }
 
     private let lock: FileHandle
@@ -54,6 +54,8 @@ public final class ExecutionBroker {
                       O_RDWR | O_CREAT | O_EXLOCK | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw Failure.unavailable }
         lock = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        guard fstat(fd, &info) == 0, info.st_uid == geteuid(), info.st_nlink == 1,
+              info.st_mode & S_IFMT == S_IFREG, info.st_mode & 0o077 == 0 else { throw Failure.unavailable }
         journal = directory.appending(path: "receipts.json")
         let secret = directory.appending(path: "comparison.key")
         if fm.fileExists(atPath: secret.path) {
@@ -68,9 +70,14 @@ public final class ExecutionBroker {
             try key.withUnsafeBytes { try Data($0).write(to: secret, options: .withoutOverwriting) }
             try JSONEncoder().encode(receipts).write(to: journal, options: .atomic)
         }
+        var recovered = false
         for (id, receipt) in receipts where receipt.state == .admitted || receipt.state == .dispatching {
-            receipts[id]?.state = .unresolved
+            // Only dispatching can leave an effect in flight. A recovered
+            // admission remains a receipt for deduplication, without a grant.
+            receipts[id]?.state = receipt.state == .dispatching ? .unresolved : .stopped
+            recovered = true
         }
+        if recovered { try persist() }
     }
 
     private func fingerprint(_ data: Data) -> Data {
@@ -83,6 +90,11 @@ public final class ExecutionBroker {
             let file = try FileHandle(forWritingTo: journal)
             defer { try? file.close() }
             try file.synchronize()
+            let directory = open(journal.deletingLastPathComponent().path,
+                                 O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard directory >= 0 else { throw Failure.unavailable }
+            defer { Darwin.close(directory) }
+            guard fsync(directory) == 0 else { throw Failure.unavailable }
         } catch {
             healthy = false
             throw Failure.unavailable
@@ -96,6 +108,10 @@ public final class ExecutionBroker {
 
     public var unresolved: [Receipt] { receipts.values.filter { $0.state == .unresolved } }
 
+    private var canAdmitWrites: Bool {
+        healthy && !receipts.values.contains { $0.state == .unresolved }
+    }
+
     func activeTaskID(caller: String) -> UUID? {
         guard let active else { return nil }
         return status(caller: caller, id: active.id)?.id
@@ -103,7 +119,9 @@ public final class ExecutionBroker {
 
     func goalAdmissionStatus(available: Bool) -> String {
         guard healthy else { return "unavailable" }
-        return active == nil && available ? "available" : "busy"
+        guard active == nil else { return "busy" }
+        guard canAdmitWrites else { return "unavailable" }
+        return available ? "available" : "busy"
     }
 
     public func admit(caller: String, request: String, body: String, available: Bool = true) throws -> Admission {
@@ -114,7 +132,11 @@ public final class ExecutionBroker {
             return .existing(prior)
         }
         guard healthy else { throw Failure.unavailable }
-        guard active == nil, available else { throw Failure.busy }
+        guard active == nil else { throw Failure.busy }
+        // The journal has no target identity. Every new writer could overlap
+        // with the unknown effect, regardless of caller or request identifier.
+        guard canAdmitWrites else { throw Failure.unavailable }
+        guard available else { throw Failure.busy }
         let grant = Grant(id: UUID(), epoch: epoch, nonce: UUID())
         receipts[grant.id] = Receipt(id: grant.id, state: .admitted, caller: client, request: requestID, digest: digest)
         do { try persist() }
@@ -179,9 +201,25 @@ public final class ExecutionBroker {
         if advanceActivation && !draining, let receipt = receipts[grant.id] {
             receipts[grant.id]?.activationRevision = (receipt.activationRevision ?? 0) &+ 1
         }
-        receipts[grant.id]?.state = verified && !draining ? .admitted : .unresolved
+        receipts[grant.id]?.state = verified ? (draining ? .stopped : .admitted) : .unresolved
         if draining { active = nil; draining = false }
         try? persist()
+    }
+
+    /// The executor installs this path only for its in-memory interrupted-edit
+    /// proof. The stopped grant stays spent and no loaded receipt can use it.
+    func reconcileInterruptedEdit(_ grant: Grant) -> Bool {
+        guard healthy, grant.epoch == epoch, active == nil || active == grant,
+              receipts[grant.id]?.state == .unresolved else { return false }
+        receipts[grant.id]?.state = .stopped
+        if active == grant { active = nil }
+        do {
+            try persist()
+            return true
+        } catch {
+            receipts[grant.id]?.state = .unresolved
+            return false
+        }
     }
 
     public func finish(_ grant: Grant, stopped: Bool = false, uncertain: Bool = false) {

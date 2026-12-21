@@ -700,9 +700,11 @@ class BrainSession:
                     self.undo_stack[-1].bundle != self.active_app or self.active_app not in APP_NAMES):
                 record_outcome(pending_id, False, failed_reason="undo_empty")
                 return {"ok": False, "status": "undo_empty", "reason": "No verified window change for this app"}
-            # Geometry and the AX window handle stay in the native executor.
+            # Sign the origin alongside the placement request. Only native
+            # history owns the window handle and inverse geometry.
             cmd = Command(CommandKind.MOVE_WINDOW, "undo",
-                          {"app": APP_NAMES[self.active_app], "position": "undo"})
+                          {"app": APP_NAMES[self.active_app], "position": "undo",
+                           "value": self.undo_stack[-1].cmd_id})
         elif cmd.kind == CommandKind.MOVE_WINDOW and cmd.args.get("position", "").strip().lower() == "undo":
             record_outcome(pending_id, False, failed_reason="blocked")
             return {"ok": False, "status": "blocked", "reason": "Request undo explicitly"}

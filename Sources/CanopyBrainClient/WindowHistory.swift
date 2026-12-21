@@ -24,6 +24,10 @@ import ApplicationServices
             else { return nil }
             return display
         }
+
+        func hasDisplays(_ other: Context) -> Bool {
+            displays.count == other.displays.count && displays.allSatisfy { other.displays.contains($0) }
+        }
     }
 
     struct Snapshot {
@@ -31,14 +35,19 @@ import ApplicationServices
         let pid: pid_t
         let bundle: String
         let frame: CGRect
+        let launchedAt: Date?
+        let windowID: UInt32?
         let display: WindowDisplay?
         let focused: Bool?
 
-        init(window: AXUIElement, pid: pid_t, bundle: String, frame: CGRect, context: Context? = nil) {
+        init(window: AXUIElement, pid: pid_t, bundle: String, frame: CGRect,
+             launchedAt: Date? = nil, windowID: UInt32? = nil, context: Context? = nil) {
             self.window = window
             self.pid = pid
             self.bundle = bundle
             self.frame = frame
+            self.launchedAt = launchedAt
+            self.windowID = windowID
             display = context?.display(for: frame)
             focused = context?.focusedWindow.map { CFEqual($0, window) }
         }
@@ -50,29 +59,45 @@ import ApplicationServices
         }
 
         func identifies(_ other: Snapshot) -> Bool {
-            pid == other.pid && bundle == other.bundle && CFEqual(window, other.window)
+            pid == other.pid && bundle == other.bundle && launchedAt == other.launchedAt && windowID == other.windowID &&
+                CFEqual(window, other.window)
         }
 
         func sampled(in context: Context) -> Snapshot {
-            Snapshot(window: window, pid: pid, bundle: bundle, frame: frame, context: context)
+            Snapshot(window: window, pid: pid, bundle: bundle, frame: frame,
+                     launchedAt: launchedAt, windowID: windowID, context: context)
         }
     }
 
     struct Change {
+        let originID: String
+        let sessionID: String
         let before: Snapshot
         let after: Snapshot
+        let context: Context?
         var original: CGRect { before.frame }
         var applied: CGRect { after.frame }
 
-        init(before: Snapshot, after: Snapshot) {
+        init(originID: String, sessionID: String, before: Snapshot, after: Snapshot,
+             context: Context? = nil) {
+            self.originID = originID
+            self.sessionID = sessionID
             self.before = before
             self.after = after
+            self.context = context
         }
 
         // WindowPlacement reads both frames from the same validated AX handle.
-        init(window: AXUIElement, pid: pid_t, bundle: String, original: CGRect, applied: CGRect) {
-            before = Snapshot(window: window, pid: pid, bundle: bundle, frame: original)
-            after = Snapshot(window: window, pid: pid, bundle: bundle, frame: applied)
+        init(originID: String, sessionID: String, window: AXUIElement, pid: pid_t, bundle: String,
+             original: CGRect, applied: CGRect, launchedAt: Date? = nil, windowID: UInt32? = nil) {
+            self.init(
+                originID: originID,
+                sessionID: sessionID,
+                before: Snapshot(window: window, pid: pid, bundle: bundle, frame: original,
+                                 launchedAt: launchedAt, windowID: windowID),
+                after: Snapshot(window: window, pid: pid, bundle: bundle, frame: applied,
+                                launchedAt: launchedAt, windowID: windowID)
+            )
         }
     }
 
@@ -80,7 +105,7 @@ import ApplicationServices
     private let capture: @MainActor () -> Context
     private var start: Context?
     private var changes: [Change] = []
-    private var selected: Int?
+    private var selected = false
     private(set) var busy = false
 
     init(capacity: Int = 32, capture: @escaping @MainActor () -> Context = Context.current) {
@@ -91,50 +116,69 @@ import ApplicationServices
     func begin() -> Bool {
         guard !busy else { return false }
         busy = true
-        selected = nil
+        selected = false
         start = capture()
         return true
     }
 
     func finish() {
         start = nil
-        selected = nil
+        selected = false
         busy = false
     }
 
-    func record(_ change: Change) {
-        selected = nil
+    @discardableResult
+    func record(_ change: Change) -> Bool {
+        selected = false
         let before = change.before, after = change.after
-        guard before.valid, after.valid, before.identifies(after), before.frame != after.frame else { return }
+        guard !change.originID.isEmpty, !change.sessionID.isEmpty, before.valid, after.valid, before.identifies(after),
+              before.frame != after.frame else { return false }
         if let start {
-            changes.append(Change(before: before.sampled(in: start), after: after.sampled(in: capture())))
+            let end = capture()
+            guard start.hasDisplays(end), start.display(for: before.frame) != nil,
+                  end.display(for: after.frame) != nil,
+                  WindowDisplay.canRestore(before.frame, displays: start.displays) else { return false }
+            changes.append(Change(originID: change.originID, sessionID: change.sessionID, before: before.sampled(in: start),
+                                  after: after.sampled(in: end), context: end))
         } else {
             changes.append(change)
         }
         if changes.count > capacity { changes.removeFirst() }
+        return true
     }
 
-    func pending(window: AXUIElement, pid: pid_t, bundle: String, frame: CGRect) -> Change? {
-        selected = nil
-        let current = Snapshot(window: window, pid: pid, bundle: bundle, frame: frame, context: start)
-        // Select by identity first. Never search past a manual edit for an
-        // older matching frame, or use placement's rounding tolerance here.
-        guard current.valid, let index = changes.lastIndex(where: { $0.after.identifies(current) }) else { return nil }
-        let change = changes[index]
-        guard change.applied == frame, change.after.display == current.display else { return nil }
+    func pending(originID: String?, sessionID: String, window: AXUIElement, pid: pid_t, bundle: String,
+                 frame: CGRect, launchedAt: Date? = nil, windowID: UInt32? = nil) -> Change? {
+        selected = false
+        let current = Snapshot(window: window, pid: pid, bundle: bundle, frame: frame,
+                               launchedAt: launchedAt, windowID: windowID, context: start)
+        guard let originID, let change = changes.last, change.originID == originID, change.sessionID == sessionID,
+              current.valid, change.after.identifies(current),
+              change.applied == frame, change.after.display == current.display else { return nil }
         if let start {
-            guard let original = change.before.display, change.after.display != nil,
+            guard let context = change.context, start.hasDisplays(context),
+                  let original = change.before.display, change.after.display != nil,
                   start.display(for: change.original) == original,
                   WindowDisplay.canRestore(change.original, displays: start.displays) else { return nil }
         } else if change.before.display != nil { return nil }
-        selected = index
+        selected = true
         return change
+    }
+
+    func invalidate() {
+        changes.removeAll()
+        selected = false
+    }
+
+    func displaysUnchanged() -> Bool {
+        guard let start else { return false }
+        return start.hasDisplays(capture())
     }
 
     // Called only after WindowPlacement verifies the original frame by AX read-back.
     func restored() {
-        guard let selected else { return }
-        changes.remove(at: selected)
-        self.selected = nil
+        guard selected else { return }
+        changes.removeLast()
+        selected = false
     }
 }
