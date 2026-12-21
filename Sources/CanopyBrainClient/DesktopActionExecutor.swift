@@ -141,7 +141,7 @@ public final class DesktopActionExecutor {
     private var preparedLesson: LessonReview?
     private var approvedLesson: (LessonReview, DesktopAction)?
     private var usedReviews = Set<String>()
-    private var visualFrame: (CapturedObservationFrame, UInt64)?
+    private var visualFrame: (VisualFrameBinding, UInt64)?
     private weak var visualStream: WindowFrameStream?
     package private(set) var lessonStatusVerified = false
 
@@ -158,7 +158,7 @@ public final class DesktopActionExecutor {
     package func bindVisualFrame(_ frame: CapturedObservationFrame, stream: WindowFrameStream) {
         let generation = bindObservationScope(frame.scope, mediaRequirement: .imageRequired,
                                               hasSecureControl: hasSecureControl)
-        visualFrame = (frame, generation)
+        visualFrame = (VisualFrameBinding(frame, layoutRevision: stream.currentLayoutRevision), generation)
         visualStream = stream
     }
 
@@ -281,6 +281,7 @@ public final class DesktopActionExecutor {
 
     @discardableResult
     public func holdCapture() -> UInt64 {
+        visualFrame = nil
         captureGeneration &+= 1
         captureHeld = true
         return captureGeneration
@@ -298,6 +299,7 @@ public final class DesktopActionExecutor {
 
     @discardableResult
     public func revokeCaptureScope() -> UInt64 {
+        visualFrame = nil
         captureGeneration &+= 1
         scopeRevoked = true
         boundScope = nil
@@ -342,26 +344,36 @@ public final class DesktopActionExecutor {
         return (binding, frame)
     }
 
+    /// Polling must keep working while an edit review holds capture.
+    private func statusFrame(_ snapshot: AXElementSnapshot, handle: AXUIElement, window: AXUIElement) -> CGRect? {
+        guard !handle.sensitive, let chain = path(handle, through: window), chain == ancestry[snapshot.ref],
+              chain.allSatisfy({ $0.bool("AXHidden") != true }),
+              let frame = AXTreeCrawler.frameAttribute(handle),
+              AXTreeCrawler.frameAttribute(window)?.intersects(frame) == true,
+              VerifiedTarget.status(snapshot, value: handle.string(kAXValueAttribute),
+                                    roles: chain.map { $0.string(kAXRoleAttribute) }, frame: frame) else { return nil }
+        return frame
+    }
+
     /// Reject a control that moved or changed while the planner was running.
     public func guidanceFrame(ref: Int) -> CGRect? {
         guard !invalidated, !visualHold, let handle = handles[ref], let snapshot = snapshots[ref],
               snapshot.ambiguous != true, let app, let window,
-              bindingMatches(root: AXUIElementCreateApplication(app.processIdentifier), window: window),
-              let chain = path(handle, through: activeLayer ?? window), chain == ancestry[ref],
-              !handle.sensitive, handle.string(kAXRoleAttribute) == snapshot.role,
-              let frame = AXTreeCrawler.frameAttribute(handle),
-              snapshot.frame == [frame.minX, frame.minY, frame.width, frame.height] else { return nil }
+              bindingMatches(root: AXUIElementCreateApplication(app.processIdentifier), window: window) else { return nil }
         if snapshot.role == kAXStaticTextRole {
             guard lessonStatusVerified, lessonDocumentID != nil, app.isActive, activeLayer == nil,
                   currentCaptureBinding.isActionable, let scope = boundScope,
-                  VerifiedTarget.resolve(scope) == scope, scope.bounds.intersects(frame),
-                  AXTreeCrawler.frameAttribute(window) == scope.bounds,
-                  chain.allSatisfy({ $0.bool("AXHidden") != true }),
-                  VerifiedTarget.status(snapshot, value: handle.string(kAXValueAttribute),
-                                        roles: chain.map { $0.string(kAXRoleAttribute) }) else { return nil }
-        } else if label(handle) != snapshot.label {
-            return nil
-        } else if app.bundleIdentifier == VerifiedTarget.photoshop, snapshot.role == kAXButtonRole {
+                  VerifiedTarget.resolve(scope) == scope, AXTreeCrawler.frameAttribute(window) == scope.bounds,
+                  let frame = statusFrame(snapshot, handle: handle, window: window),
+                  scope.bounds.intersects(frame) else { return nil }
+            return frame
+        }
+        guard let chain = path(handle, through: activeLayer ?? window), chain == ancestry[ref],
+              !handle.sensitive, handle.string(kAXRoleAttribute) == snapshot.role,
+              let frame = AXTreeCrawler.frameAttribute(handle),
+              snapshot.frame == [frame.minX, frame.minY, frame.width, frame.height],
+              label(handle) == snapshot.label else { return nil }
+        if app.bundleIdentifier == VerifiedTarget.photoshop, snapshot.role == kAXButtonRole {
             guard app.isActive, let scope = boundScope, VerifiedTarget.resolve(scope) == scope,
                   AXTreeCrawler.frameAttribute(window) == scope.bounds, scope.bounds.contains(frame),
                   handle.bool(kAXEnabledAttribute) == true, chain.allSatisfy({ $0.bool("AXHidden") != true })
@@ -505,6 +517,15 @@ public final class DesktopActionExecutor {
         let status = layer.1 == .complete ? selectedScan.status : layer.1
         scanStatus = status
         let layerRole = activeLayer?.string(kAXRoleAttribute)
+        let sameContext = previousScope == current && previousTabs == selectedTabs && previousLayer == layer.0
+        func reference(for element: AXUIElement, role: String, label: String) -> Int {
+            if let previous = VerifiedTarget.previousReference(for: element, role: role, label: label,
+                sameContext: sameContext, handles: previousHandles, snapshots: previousSnapshots) {
+                return previous
+            }
+            defer { nextReference += 1 }
+            return nextReference
+        }
         var elements: [AXElementSnapshot] = []
         for element in visible {
             let role = element.string(kAXRoleAttribute)
@@ -528,23 +549,18 @@ public final class DesktopActionExecutor {
                chain.allSatisfy({ $0.bool("AXHidden") != true }),
                let frame = AXTreeCrawler.frameAttribute(element), !frame.isEmpty,
                AXTreeCrawler.frameAttribute(win)?.intersects(frame) == true {
-                let marker = AXElementSnapshot(ref: nextReference, role: role, label: "Background Removed",
+                let ref = reference(for: element, role: role, label: "Background Removed")
+                let marker = AXElementSnapshot(ref: ref, role: role, label: "Background Removed",
                                                frame: [frame.minX, frame.minY, frame.width, frame.height], enabled: false)
-                snapshots[nextReference] = marker
-                handles[nextReference] = element
-                ancestry[nextReference] = chain
-                nextReference += 1
+                snapshots[ref] = marker
+                handles[ref] = element
+                ancestry[ref] = chain
                 elements.append(marker)
             }
             if controls.contains(element) {
                 let frame = AXTreeCrawler.frameAttribute(element) ?? .zero
                 let name = label(element)
-                let previous = previousHandles.first { id, old in
-                    previousScope == current && previousTabs == selectedTabs && previousLayer == layer.0 &&
-                    old == element && previousSnapshots[id]?.role == role && previousSnapshots[id]?.label == name
-                }
-                let ref = previous?.key ?? nextReference
-                if previous == nil { nextReference += 1 }
+                let ref = reference(for: element, role: role, label: name)
                 let snapshot = AXElementSnapshot(
                     ref: ref, role: role, label: name,
                     frame: [frame.minX, frame.minY, frame.width, frame.height],
@@ -683,6 +699,7 @@ public final class DesktopActionExecutor {
     }
 
     public func holdForVisualInspection() {
+        visualFrame = nil
         visualHold = true
         invalidated = true
         clearReview()
@@ -702,6 +719,11 @@ public final class DesktopActionExecutor {
         let changed = (mode != .background && !app.isActive) || !bindingMatches(root: root, window: window)
             || sample.contains { ref in
                 guard let el = handles[ref], let snapshot = snapshots[ref] else { return true }
+                // Status text is identified by AXValue and status ancestry.
+                // Neither a button title nor AXEnabled is required.
+                if snapshot.role == kAXStaticTextRole {
+                    return statusFrame(snapshot, handle: el, window: window) == nil
+                }
                 let frame = AXTreeCrawler.frameAttribute(el) ?? .zero
                 return label(el) != snapshot.label || (el.bool(kAXEnabledAttribute) != false) != snapshot.enabled
                     || snapshot.frame != [frame.minX, frame.minY, frame.width, frame.height]
@@ -801,12 +823,15 @@ public final class DesktopActionExecutor {
             return .refused("Execution revoked")
         }
         guard let grant, let broker = ExecutionBroker.shared else { return .refused("Execution disabled") }
+        let sourceBundle = app?.bundleIdentifier
         do {
-            try broker.consume(grant, command: action.id, body: action.signedContent(signature: sessionID))
+            try broker.consumeDesktopAction(grant, action: action, sessionID: sessionID, sourceBundle: sourceBundle)
         } catch { return .refused("Missing or spent native grant") }
         let result = await dispatch(action, sessionID: sessionID, mode: mode, authority: authority)
         if result.verified { authority.verified() }
-        broker.returned(grant, result: result)
+        let destination = action.args.target.flatMap { DesktopAppLauncher.applications[$0.lowercased()] }
+        broker.returned(grant, result: result, verifiedAppTransition: action.kind == "open" &&
+            sourceBundle != nil && destination != nil && sourceBundle != destination)
         return result
     }
 
@@ -973,20 +998,18 @@ public final class DesktopActionExecutor {
                   AXTreeCrawler.frameAttribute(window) == scope.bounds,
                   AXIsProcessTrusted()
             else { return .refused("Button changed or obscured") }
-            if !lesson {
-                guard let (frame, _) = visualFrame, let stream = visualStream,
-                      stream.allowsPlan(WindowPlanProbe(frame)),
-                      let latest = stream.latest(since: frame.timestamp),
-                      latest.scope == frame.scope, latest.captureGeneration == frame.captureGeneration,
-                      latest.sample == frame.sample, stream.isCurrent(latest)
-                else { return .refused("Window image changed or expired") }
-            }
             guard stillCurrent(), hit(control, point: point), control.rawLabel == button.label,
                   control.bool(kAXEnabledAttribute) == true, AXTreeCrawler.frameAttribute(control) == rect,
                   currentCaptureBinding.isActionable, !invalidated, !visualHold, !requiresHuman,
                   permit.captureGeneration == captureGeneration, permit.windowID == scope.windowID,
-                  permit.expiresAt > Date().timeIntervalSince1970, target.isActive, AXIsProcessTrusted(),
-                  authority.activeRevision == revision, authority.commitWrite()
+                  target.isActive, AXIsProcessTrusted(), authority.activeRevision == revision
+            else { return .refused("Window authorization expired") }
+            if !lesson {
+                guard let (frame, generation) = visualFrame, generation == captureGeneration,
+                      visualStream?.matches(frame) == true
+                else { return .refused("Window image changed or expired") }
+            }
+            guard permit.expiresAt > Date().timeIntervalSince1970, authority.commitWrite()
             else { return .refused("Window authorization expired") }
             visualFrame = nil
             guard AXUIElementPerformAction(control, kAXPressAction as CFString) == .success else {
@@ -1121,12 +1144,21 @@ public final class DesktopActionExecutor {
                         let baseline = AXEditorIdentity(pid: target.processIdentifier, scope: scopeID,
                             window: window, field: field, focus: focused, selection: selection, text: prior,
                             writeAttribute: attribute)
-                        return baseline == lease.identity && lease.permits(action, mode: mode, bundle: bundle,
-                            current: editorIdentity(lease.review))
+                        guard baseline == lease.identity, lease.permits(action, mode: mode, bundle: bundle,
+                            current: editorIdentity(lease.review)) else { return false }
                     }
-                    return field.accepts(attribute) && field.editorText?.utf8.elementsEqual(prior.utf8) == true &&
-                        field.selectedRange == selection && root.element(kAXFocusedUIElementAttribute) == field &&
-                        stillCurrent()
+                    if inserting && attribute == kAXValueAttribute {
+                        // The AX walk above may have raced with user typing in
+                        // Background. Check the emptiness evidence last.
+                        guard stillCurrent(), field.accepts(attribute),
+                              AXEditorEvidence.isEmptyInsertion(selection: field.selectedRange, text: field.editorText)
+                        else { return false }
+                        return lease.map { .now < $0.expires } ?? true
+                    }
+                    if let lease { return .now < lease.expires }
+                    return field.accepts(attribute) && stillCurrent() &&
+                        root.element(kAXFocusedUIElementAttribute) == field &&
+                        field.editorText?.utf8.elementsEqual(prior.utf8) == true && field.selectedRange == selection
                 }, write: {
                     guard AXUIElementSetAttributeValue(field, attribute as CFString, replacement as CFString) == .success
                     else { return false }

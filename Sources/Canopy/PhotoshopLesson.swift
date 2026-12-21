@@ -40,6 +40,11 @@ struct LessonSample: Equatable {
         frame = CGRect(x: control.frame[0], y: control.frame[1], width: control.frame[2], height: control.frame[3])
     }
 
+    /// A click needs a visible target. A verified result can stand on its own.
+    func canContinue(cueShown: Bool) -> Bool {
+        step == .completed || cueShown
+    }
+
     /// A new Drive session has new AX references. Only identity, never a
     /// previous reference, permission, or approval, survives this comparison.
     func matchesAfterSwitch(_ previous: Self) -> Bool {
@@ -61,6 +66,11 @@ struct PhotoshopLesson {
     private var deadline: ContinuousClock.Instant?
 
     init(id: UUID) { self.id = id }
+
+    static func acceptsTypedHandoff(_ text: String, waitingForClick: Bool) -> Bool {
+        waitingForClick &&
+            text.range(of: #"(?i)^\s*(?:pip[, ]+)?actually,?\s+you do it[.!]?\s*$"#, options: .regularExpression) != nil
+    }
 
     mutating func observe(_ fresh: LessonSample, revalidate: Bool = false) -> Bool {
         guard revalidate == (phase == .approved) else { return false }
