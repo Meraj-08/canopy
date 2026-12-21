@@ -89,11 +89,61 @@ struct AdaptiveLessonTests {
         #expect(sample([toolbar, sidebar], bundle: "com.apple.TextEdit") == nil)
     }
 
+    @Test func existingDriveHandoffRequiresOneFreshReviewedPressAndInverse() throws {
+        let opening = button(.showSidebar, ref: 7, x: 100)
+        let closing = button(.hideSidebar, ref: 8, x: 100)
+        let nonce = String(repeating: "c", count: 32)
+        func sidebar(_ controls: [AXElementSnapshot], generation: UInt64, window: UInt32 = 8) throws -> LessonSample {
+            try #require(LessonSample(scope: scope, document: "opaque",
+                binding: .init(captureGeneration: generation, windowID: window),
+                elements: controls, statusVerified: false, workflow: .showSidebar, bundle: finder))
+        }
+        let fields = """
+        "cmd_id":"review-\(nonce)","kind":"lesson_press","element":7,
+        "args":{"target":"Show Sidebar","expect":"Hide Sidebar","value":"\(nonce)"}
+        """
+        let json = """
+        {"type":"lesson.approval","data":{"lesson_id":"\(id)","review_id":"\(nonce)",
+        "target_app":"\(finder)","window_id":8,"scope_id":"\(scope)","lesson_document_id":"opaque",
+        "label":"Show Sidebar","command":{\(fields)}}}
+        """
+        guard case .lesson(.approval(let review)) = BrainServerEvent.parse(jsonString: json) else {
+            Issue.record("Expected a review for the exact control")
+            return
+        }
+        let signed = try JSONDecoder().decode(DesktopAction.self, from: Data("""
+        {\(fields),"action_proof":"fixture","permit":{"permit_id":"p","session_id":"fixture",
+        "cmd_id":"review-\(nonce)","target_app":"\(finder)","frame_seq":0,"issued_at":1,"expires_at":2,"signature":"fixture"}}
+        """.utf8))
+        var lesson = PhotoshopLesson(id: id, workflow: .showSidebar)
+        try #require(try lesson.observe(sidebar([opening], generation: 1)))
+        try #require(try lesson.accept(update("waiting_user", ref: 7, workflow: .showSidebar)))
+        #expect(!lesson.offer(review))
+        try #require(lesson.handoff())
+        try #require(try lesson.observe(sidebar([opening], generation: 2)))
+        let switchRequest = try update("blocked", workflow: .showSidebar)
+        #expect(!lesson.canSwitchToDrive(switchRequest, mode: .guide))
+        let now = ContinuousClock.now
+        try #require(lesson.offer(review, now: now))
+        #expect(!lesson.approve(review, now: now + .seconds(31)))
+        try #require(lesson.approve(review, now: now))
+        #expect(!lesson.consume(signed, now: now))
+        #expect(try !lesson.observe(sidebar([opening], generation: 2), revalidate: true))
+        #expect(try !lesson.observe(sidebar([opening], generation: 3, window: 9), revalidate: true))
+        try #require(try lesson.observe(sidebar([opening], generation: 3), revalidate: true))
+        #expect(!lesson.consume(review.command, now: now))
+        try #require(lesson.consume(signed, now: now))
+        #expect(!lesson.consume(signed, now: now))
+        #expect(try !lesson.observe(sidebar([opening], generation: 4)))
+        try #require(try lesson.observe(sidebar([closing], generation: 4)))
+        #expect(try lesson.accept(update("completed", workflow: .showSidebar)))
+    }
+
     @Test func nativeParserBindsWorkflowToSupportedApp() {
-        func start(_ bundle: String) -> BrainServerEvent {
+        func start(_ bundle: String, mode: String = "guide", handoff: Bool = false) -> BrainServerEvent {
             BrainServerEvent.parse(jsonString: """
-            {"type":"task.started","data":{"lesson_id":"\(id)","workflow":"show_sidebar","mode":"guide",
-            "target_app":"\(bundle)","origin":"typed","handoff":false}}
+            {"type":"task.started","data":{"lesson_id":"\(id)","workflow":"show_sidebar","mode":"\(mode)",
+            "target_app":"\(bundle)","origin":"typed","handoff":\(handoff)}}
             """)
         }
         guard case .lesson(.started(let event)) = start("com.apple.Safari") else {
@@ -102,5 +152,13 @@ struct AdaptiveLessonTests {
         }
         #expect(event.workflow == .showSidebar)
         if case .lesson = start("com.apple.TextEdit") { Issue.record("Accepted unsupported app") }
+        if case .lesson = start("com.apple.Safari", handoff: true) { Issue.record("Accepted Guide handoff") }
+        if case .lesson = start("com.apple.Safari", mode: "background", handoff: true) {
+            Issue.record("Accepted Background handoff")
+        }
+        guard case .lesson(.started) = start("com.apple.Safari", mode: "drive", handoff: true) else {
+            Issue.record("Expected Drive's reviewed handoff start")
+            return
+        }
     }
 }

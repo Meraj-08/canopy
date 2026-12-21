@@ -66,18 +66,33 @@ enum VerifiedTarget {
         return roles.dropFirst().dropLast().allSatisfy { ["AXGroup", "AXStatusBar", "AXStatusItem"].contains($0) }
     }
 
-    static func lesson(target: String, expect: String, nonce: String) -> Bool {
-        let steps = ["Properties": "Quick Actions", "Quick Actions": "Remove Background",
-                     "Remove Background": "Background Removed"]
-        return steps[target] == expect && nonce.utf8.count == 32 &&
-            nonce.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    static func nativeLessonAncestry(_ roles: [String]) -> Bool {
+        guard roles.first == "AXButton", roles.last == "AXWindow" else { return false }
+        let containers = roles.dropFirst().dropLast()
+        return containers.contains("AXToolbar") &&
+            containers.allSatisfy { $0 == "AXToolbar" || $0 == "AXGroup" }
     }
 
-    static func matches(_ action: DesktopAction, ref: Int, target: String, expect: String, nonce: String) -> Bool {
+    static func lesson(target: String, expect: String, nonce: String,
+                       workflow: LessonWorkflow = .photoshop, bundle: String = photoshop) -> Bool {
+        guard workflow.supports(bundle), workflow.allowsReviewedPress,
+              nonce.utf8.count == 32,
+              nonce.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return false }
+        if workflow == .photoshop {
+            let steps = ["Properties": "Quick Actions", "Quick Actions": "Remove Background",
+                         "Remove Background": "Background Removed"]
+            return steps[target] == expect
+        }
+        guard let step = workflow.buttons.first else { return false }
+        return step.label == target && step.inverse?.label == expect
+    }
+
+    static func matches(_ action: DesktopAction, ref: Int, target: String, expect: String, nonce: String,
+                        workflow: LessonWorkflow = .photoshop, bundle: String = photoshop) -> Bool {
         let a = action.args
         return action.kind == "lesson_press" && action.id == "review-" + nonce && action.element == ref &&
             a.value == nonce && a.target == target && a.expect == expect && a.onlyTargetFields &&
-            a.x == nil && a.y == nil && lesson(target: target, expect: expect, nonce: nonce)
+            a.x == nil && a.y == nil && lesson(target: target, expect: expect, nonce: nonce, workflow: workflow, bundle: bundle)
     }
 }
 

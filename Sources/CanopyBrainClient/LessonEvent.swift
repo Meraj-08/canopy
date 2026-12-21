@@ -38,6 +38,8 @@ public enum LessonWorkflow: String, Codable, Sendable, CaseIterable {
         }
     }
 
+    public var allowsReviewedPress: Bool { self != .showWorkspace }
+
     public var buttons: [LessonStep] {
         if self == .showWorkspace { return [.showToolbar, .showSidebar] }
         return LessonStep(rawValue: rawValue).map { [$0] } ?? []
@@ -152,7 +154,8 @@ public enum LessonEvent: Equatable, Sendable {
                 let start = try decoder.decode(Start.self, from: bytes)
                 let workflow = start.workflow ?? .photoshop
                 guard Origin(rawValue: start.origin) != nil, workflow.supports(start.target_app),
-                      workflow == .photoshop || !start.handoff else { return invalid }
+                      !start.handoff || workflow == .photoshop ||
+                        (workflow.allowsReviewedPress && start.mode == .drive) else { return invalid }
                 return .lesson(.started(start))
             case "ax.query":
                 let query = try decoder.decode(Query.self, from: bytes)

@@ -132,6 +132,7 @@ public final class DesktopActionExecutor {
     private struct LessonReview {
         let control: AXElementSnapshot
         let handle: AXUIElement
+        let workflow: LessonWorkflow
         let scope: WindowCaptureScope
         let identity, observation: UUID
         let document, expected, nonce: String
@@ -187,19 +188,23 @@ public final class DesktopActionExecutor {
         return nil
     }
 
-    package func prepareLessonPress(ref: Int, target: String, expect: String, reviewID: String) -> Bool {
+    package func prepareLessonPress(ref: Int, target: String, expect: String, reviewID: String,
+                                    workflow: LessonWorkflow = .photoshop) -> Bool {
         preparedLesson = nil
         approvedLesson = nil
         guard authority?.mode == .drive, let revision = authority?.activeRevision,
-              VerifiedTarget.lesson(target: target, expect: expect, nonce: reviewID),
               let scope = boundScope, let document = lessonDocumentID,
+              VerifiedTarget.lesson(target: target, expect: expect, nonce: reviewID,
+                                    workflow: workflow, bundle: scope.bundle),
               scanStatus == .complete, currentCaptureBinding.isActionable, activeLayer == nil,
               !visualHold, !invalidated, !requiresHuman, app?.isActive == true,
               let control = VerifiedTarget.button(target, in: Array(snapshots.values)),
               control.ref == ref, let handle = handles[ref],
               !snapshots.values.contains(where: { $0.label == expect }),
+              workflow == .photoshop || nativeLessonControl(ref: ref),
               usedReviews.insert(reviewID).inserted else { return false }
-        preparedLesson = LessonReview(control: control, handle: handle, scope: scope, identity: scopeID,
+        preparedLesson = LessonReview(control: control, handle: handle, workflow: workflow,
+                                      scope: scope, identity: scopeID,
                                       observation: binding, document: document, expected: expect, nonce: reviewID,
                                       generation: captureGeneration, revision: revision, expires: .now + .seconds(60))
         return true
@@ -212,8 +217,24 @@ public final class DesktopActionExecutor {
             review.identity == scopeID && review.document == lessonDocumentID &&
             snapshots[ref] == review.control && handles[ref] == review.handle &&
             !snapshots.values.contains(where: { $0.label == review.expected }) &&
+            (review.workflow == .photoshop || nativeLessonControl(ref: ref)) &&
             VerifiedTarget.matches(action, ref: ref, target: review.control.label,
-                                   expect: review.expected, nonce: review.nonce)
+                                   expect: review.expected, nonce: review.nonce,
+                                   workflow: review.workflow, bundle: review.scope.bundle)
+    }
+
+    package func nativeLessonControl(ref: Int) -> Bool {
+        guard lessonGuidanceFrame(ref: ref) != nil, let window, let app,
+              let handle = handles[ref], let snapshot = snapshots[ref],
+              handle.rawLabel == snapshot.label,
+              handle.element(kAXWindowAttribute) == window,
+              let chain = path(handle, through: window), chain == ancestry[ref],
+              VerifiedTarget.nativeLessonAncestry(chain.map { $0.string(kAXRoleAttribute) }) else { return false }
+        return chain.allSatisfy { element in
+            var pid: pid_t = 0
+            return AXUIElementGetPid(element, &pid) == .success && pid == app.processIdentifier &&
+                !element.sensitive && !isTransient(element) && element.bool("AXHidden") != true
+        }
     }
 
     package func approveLessonPress(_ action: DesktopAction) -> Bool {
@@ -965,6 +986,7 @@ public final class DesktopActionExecutor {
             let button: AXElementSnapshot
             let point: CGPoint
             let lesson = action.kind == "lesson_press"
+            let nativeLesson = lesson && bundle != VerifiedTarget.photoshop
             if lesson {
                 guard let (review, signed) = approval, signed == action, lessonMatches(review, action),
                       referenced == review.handle else { return .refused("Lesson approval expired") }
@@ -998,6 +1020,7 @@ public final class DesktopActionExecutor {
                 else { return .refused("Window image changed or expired") }
             }
             guard stillCurrent(), hit(control, point: point), control.rawLabel == button.label,
+                  !nativeLesson || nativeLessonControl(ref: id),
                   control.bool(kAXEnabledAttribute) == true, AXTreeCrawler.frameAttribute(control) == rect,
                   currentCaptureBinding.isActionable, !invalidated, !visualHold, !requiresHuman,
                   permit.captureGeneration == captureGeneration, permit.windowID == scope.windowID,
@@ -1010,16 +1033,17 @@ public final class DesktopActionExecutor {
             }
             if lesson {
                 guard sameWindow(), authority.activeRevision == revision,
-                      let fresh = await waitForLessonEffect(expected),
+                      let fresh = await waitForLessonEffect(expected, replacing: button.label),
                       let ref = AXControlPolicy.uniqueRef(matching: expected, in: fresh.elements),
                       let next = handles[ref], let frame = AXTreeCrawler.frameAttribute(next),
                       frame.intersects(scope.bounds), next.bool("AXHidden") != true,
                       expected == "Background Removed" ? guidanceFrame(ref: ref) == frame :
                         VerifiedTarget.button(expected, in: fresh.elements)?.ref == ref,
+                      !nativeLesson || nativeLessonControl(ref: ref),
                       sameWindow(), authority.activeRevision == revision else {
-                    return .failure("Lesson effect unverified. Check Photoshop before continuing.")
+                    return .failure("Lesson effect unverified. Check the target before continuing.")
                 }
-                return .success("New Photoshop control or status observed: " + expected)
+                return .success("New lesson control or status observed: " + expected)
             }
             return await verify("Visual button title changed to " + expected) {
                 sameWindow() && authority.activeRevision == revision && self.currentCaptureBinding.isActionable &&

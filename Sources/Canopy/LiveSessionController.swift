@@ -1052,7 +1052,10 @@ final class LiveSessionController: ObservableObject {
         func evidence() throws -> LessonEvidence? {
             guard lesson != nil else { return nil }
             let approved = lesson?.phase == .approved
+            let dispatched = lesson?.phase == .dispatched
             guard let revision, let sample = lessonSample(observation, executor),
+                  sample.workflow == .photoshop || (!approved && !dispatched) ||
+                    executor.nativeLessonControl(ref: sample.control.ref),
                   lesson?.observe(sample, revalidate: approved) == true else {
                 throw BrainProtocolError.invalidEnvelope("The current lesson step could not be verified")
             }
@@ -1689,7 +1692,11 @@ final class LiveSessionController: ObservableObject {
     private var lessonDeadline: Task<Void, Never>?
     @Published private var lessonControlPending = false
     var waitingForLessonClick: Bool { lesson?.phase == .waiting && !lessonHandoffRequested && !lessonControlPending }
-    var canHandoffLesson: Bool { waitingForLessonClick && lesson?.workflow == .photoshop }
+    var canHandoffLesson: Bool {
+        guard waitingForLessonClick, let workflow = lesson?.workflow else { return false }
+        return workflow == .photoshop ||
+            (workflow.allowsReviewedPress && activeMode == .drive && driveLessonEnabled && grant != nil)
+    }
     var lessonPaused: Bool { lesson?.phase == .paused && !lessonControlPending }
 
     func toggleLessonPause() {
@@ -1839,6 +1846,10 @@ final class LiveSessionController: ObservableObject {
             statusLine = "Enable Drive consent and confirmations in Settings before handing over."
             return
         }
+        guard sample.workflow == .photoshop || executor?.nativeLessonControl(ref: sample.control.ref) == true else {
+            statusLine = "I can point to this control. Press it manually to continue."
+            return
+        }
         stopWaitingForClick()
         overlayController.clearGuidance()
         lessonHandoffRequested = true
@@ -1851,7 +1862,8 @@ final class LiveSessionController: ObservableObject {
     }
 
     private func switchLessonToDrive(_ sample: LessonSample) {
-        guard driveLessonEnabled, let document = executor?.observedDocument, let target = boundTarget,
+        guard sample.workflow == .photoshop, driveLessonEnabled, let document = executor?.observedDocument,
+              let target = boundTarget,
               lessonTargetCurrent(sample) else {
             return emergencyStop(reason: "Check Photoshop, Drive consent and confirmations before handing over.")
         }
@@ -1893,7 +1905,8 @@ final class LiveSessionController: ObservableObject {
             let workflow = start.workflow ?? .photoshop
             guard !taskStarted, start.mode == activeMode, start.target_app == target.bundle, workflow.supports(target.bundle),
                   lesson == nil || lesson?.workflow == workflow,
-                  workflow == .photoshop || (!start.handoff && foreground() == target),
+                  workflow == .photoshop || (foreground() == target &&
+                      (!start.handoff || (workflow.allowsReviewedPress && activeMode == .drive && grant != nil))),
                   lesson == nil || start.lesson_id == lesson?.id,
                   start.origin != "voice" || (micEnabled && isLiveStreaming) else { return stop() }
             if lesson == nil {
@@ -1938,22 +1951,34 @@ final class LiveSessionController: ObservableObject {
         case .approval(let review):
             guard taskStarted, lessonTurn?.handoff == true, activeMode == .drive, grant != nil,
                   driveLessonEnabled, lesson?.offer(review) == true, let sample = lesson?.sample,
-                  let effect = sample.step.next?.label, let document = executor.observedDocument,
+                  let effect = sample.expectedEffect,
                   lessonTargetCurrent(sample), validateVisualPlan(),
-                  executor.prepareLessonPress(ref: sample.control.ref, target: sample.step.label,
-                                              expect: effect, reviewID: review.review_id) else { return stop() }
+                  executor.prepareLessonPress(ref: sample.control.ref, target: sample.control.label,
+                                              expect: effect, reviewID: review.review_id,
+                                              workflow: sample.workflow) else { return stop() }
+            let appName = sample.appName
+            let location: String
+            if sample.workflow == .photoshop {
+                guard let document = executor.observedDocument else { return stop() }
+                location = document
+            } else {
+                location = "Current window in \(appName)"
+            }
             gate.setLessonWaiting(true, detector: takeoverDetector)
             limitLessonTurn(seconds: 33)
-            pendingApproval = "Review “\(sample.step.label)” in Photoshop"
+            pendingApproval = "Review “\(sample.control.label)” in \(appName)"
             statusLine = pendingApproval ?? ""
             companion.transition(to: .confirming, text: statusLine)
-            reviewPanel.presentLesson(document: document, step: sample.step.label, effect: effect, switchMode: false) {
+            reviewPanel.presentLesson(document: location, step: sample.control.label, effect: effect,
+                                      switchMode: false, appName: appName) {
                 [weak self] approved in
                 guard let self, self.connection === conn, self.lesson?.review == review else { return }
                 self.pendingApproval = nil
                 self.takeoverDetector?.setReviewWindow(nil)
                 let allowed = approved && self.driveLessonEnabled && self.lessonTargetCurrent(sample) &&
-                    self.guidanceObservationIsCurrent() && self.lesson?.approve(review) == true
+                    self.guidanceObservationIsCurrent() &&
+                    (sample.workflow == .photoshop || executor.nativeLessonControl(ref: sample.control.ref)) &&
+                    self.lesson?.approve(review) == true
                 self.limitLessonTurn()
                 if allowed { gate.setLessonWaiting(false, detector: self.takeoverDetector) }
                 Task {
@@ -1986,6 +2011,8 @@ final class LiveSessionController: ObservableObject {
                (update.workflow ?? .photoshop) == lesson?.workflow {
                 let message = switch update.reason {
                 case "changed": "The lesson target changed. Start again in the intended window."
+                case "denied": "The handoff ended without approval."
+                case "consent": "Drive consent and confirmations are required to hand over."
                 case "unavailable": "That instruction is unavailable at this step. Start a new lesson to change the goal."
                 default: "I couldn’t find one clear matching control in this window. Check that it’s visible and try again."
                 }
@@ -2150,7 +2177,7 @@ final class LiveSessionController: ObservableObject {
             guard activeMode == .drive, driveLessonEnabled, grant != nil,
                   let sample = lesson?.sample, lessonTargetCurrent(sample),
                   lesson?.consume(action) == true, executor.approveLessonPress(action) else {
-                return emergencyStop(reason: "Missing or stale Photoshop approval")
+                return emergencyStop(reason: "Missing or stale lesson approval")
             }
         }
         nativeActionPending = true
@@ -2193,7 +2220,7 @@ final class LiveSessionController: ObservableObject {
         }
         guard connection === conn, authority?.isActive == true, !Task.isCancelled else { return await reconcile() }
         if action.kind == "lesson_press", !result.verified {
-            return emergencyStop(reason: "Photoshop did not confirm the effect. Check the document before continuing.")
+            return emergencyStop(reason: "I couldn’t confirm the effect in the original window. Check it before continuing.")
         }
         do {
             try await observeTarget(on: conn, target: executor.targetAfter(action, result: result),

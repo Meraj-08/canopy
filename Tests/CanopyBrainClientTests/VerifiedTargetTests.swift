@@ -47,6 +47,25 @@ struct VerifiedTargetTests {
         #expect(!VerifiedTarget.statusPath(["AXStaticText", "AXStatusItem", "AXWebArea", "AXWindow"]))
     }
 
+    @Test func nativeLessonReviewRequiresAnExactInverseAndNativeChrome() throws {
+        let nonce = String(repeating: "b", count: 32)
+        let json = #"{"cmd_id":"review-\#(nonce)","kind":"lesson_press","element":7,"args":{"target":"Show Sidebar","expect":"Hide Sidebar","value":"\#(nonce)"}}"#
+        let action = try decode(json)
+        func allowed(_ workflow: LessonWorkflow, _ bundle: String, _ effect: String = "Hide Sidebar") -> Bool {
+            VerifiedTarget.matches(action, ref: 7, target: "Show Sidebar", expect: effect, nonce: nonce,
+                                   workflow: workflow, bundle: bundle)
+        }
+        #expect(allowed(.showSidebar, "com.apple.Safari"))
+        #expect(!allowed(.showSidebar, "com.apple.Safari", "Hide Toolbar"))
+        #expect(!allowed(.showSidebar, "com.apple.TextEdit"))
+        #expect(!allowed(.showWorkspace, "com.apple.Safari"))
+        #expect(!allowed(.hideSidebar, "com.apple.Safari"))
+        #expect(VerifiedTarget.nativeLessonAncestry(["AXButton", "AXGroup", "AXToolbar", "AXWindow"]))
+        #expect(!VerifiedTarget.nativeLessonAncestry(["AXButton", "AXToolbar", "AXWebArea", "AXWindow"]))
+        #expect(!VerifiedTarget.nativeLessonAncestry(["AXButton", "AXToolbar", "AXScrollArea", "AXWindow"]))
+        #expect(!VerifiedTarget.nativeLessonAncestry(["AXButton", "AXGroup", "AXWindow"]))
+    }
+
     @Test func guidanceRechecksExactStatusValueAndPath() {
         let marker = AXElementSnapshot(ref: 9, role: "AXStaticText", label: "Background Removed",
                                        frame: [10, 20, 130, 14], enabled: false)

@@ -78,6 +78,16 @@ struct LessonSample: Equatable {
         frame = CGRect(x: control.frame[0], y: control.frame[1], width: control.frame[2], height: control.frame[3])
     }
 
+    var appName: String {
+        switch bundle {
+        case "com.apple.finder": "Finder"
+        case "com.apple.Preview": "Preview"
+        case "com.apple.Safari": "Safari"
+        case "com.apple.TextEdit": "TextEdit"
+        default: "Photoshop"
+        }
+    }
+
     func expectedEffect(after clicked: LessonStep) -> String? {
         workflow == .photoshop ? clicked.next?.label : clicked.inverse?.label
     }
@@ -146,8 +156,13 @@ struct PhotoshopLesson {
                 if workflow == .photoshop {
                     guard fresh.step == previous.step.next else { return false }
                 } else {
-                    guard phase == .clicked, let clickedStep, !fresh.remaining.contains(clickedStep),
-                          fresh.remaining.isStrictSubset(of: previous.remaining) else { return false }
+                    if phase == .dispatched {
+                        guard workflow.allowsReviewedPress, fresh.step == .completed,
+                              fresh.control.label == previous.expectedEffect else { return false }
+                    } else {
+                        guard let clickedStep, !fresh.remaining.contains(clickedStep),
+                              fresh.remaining.isStrictSubset(of: previous.remaining) else { return false }
+                    }
                 }
                 phase = phase == .dispatched ? .verified : .initial
                 clickedStep = nil
@@ -213,22 +228,23 @@ struct PhotoshopLesson {
     }
 
     mutating func handoff() -> Bool {
-        guard workflow == .photoshop, phase == .waiting else { return false }
+        guard workflow.allowsReviewedPress, phase == .waiting else { return false }
         phase = .requested
         return true
     }
 
     func canSwitchToDrive(_ update: LessonEvent.Update, mode: BrainExecutionMode) -> Bool {
-        (mode == .guide || mode == .dryRun) && phase == .handoff && update.lesson_id == id &&
+        workflow == .photoshop && (mode == .guide || mode == .dryRun) && phase == .handoff && update.lesson_id == id &&
             (update.workflow ?? .photoshop) == workflow &&
             update.step == sample?.step && update.status == "blocked" && update.switch_required == true
     }
 
     mutating func offer(_ request: LessonEvent.Review, now: ContinuousClock.Instant = .now) -> Bool {
-        guard workflow == .photoshop, phase == .handoff, let sample, request.lesson_id == id,
+        guard workflow.allowsReviewedPress, phase == .handoff, let sample, request.lesson_id == id,
               request.target_app == sample.bundle, request.scope_id == sample.scope,
               request.window_id == sample.window, request.lesson_document_id == sample.document,
-              request.command.element == sample.control.ref, request.label == sample.step.label,
+              request.command.element == sample.control.ref, request.label == sample.control.label,
+              request.command.args.target == sample.control.label,
               request.command.args.expect == sample.expectedEffect,
               used.insert(request.review_id).inserted else { return false }
         review = request
