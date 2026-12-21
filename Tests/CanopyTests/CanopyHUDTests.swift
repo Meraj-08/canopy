@@ -69,6 +69,23 @@ struct CanopyHUDTests {
             let bitmap = NSBitmapImageRep(cgImage: try #require(renderer.cgImage))
             let crown = try #require(bitmap.colorAt(x: 72, y: 33))
             #expect(abs(crown.alphaComponent - 0.9) < 0.01)
+            // At 2× both Thinking eyes look right of center toward the bubbles.
+            // Sample each dark capsule independently, clear of brows and accessories.
+            let centers: [(Int, Int)]
+            switch activity {
+            case .thinking: centers = [(79, 58), (100, 56)]
+            case .listening: centers = [(65, 66), (85, 65)]
+            case .microphone: centers = [(65, 63), (85, 64)]
+            default: centers = []
+            }
+            if !centers.isEmpty {
+                for (x, y) in centers {
+                    let pixel = try #require(bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
+                    #expect(pixel.alphaComponent > 0.99, "Missing opaque eye at \(x), \(y) in \(activity)")
+                    #expect(max(pixel.redComponent, pixel.greenComponent, pixel.blueComponent) < 0.4)
+                }
+                continue
+            }
             let hasOpaqueEye = (50...70).contains { x in
                 (52...68).contains { y in
                     (bitmap.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.99
