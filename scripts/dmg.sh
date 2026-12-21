@@ -1,0 +1,589 @@
+#!/bin/bash
+set -euo pipefail
+
+# Repeatable local macOS DMG packager & verifier for Canopy.
+#
+# Never installs to /Applications, never opens Finder, never touches Keychain or
+# trust settings, never calls the network, never signs or mutates the input app
+# bundle, and never mounts under /Volumes (always uses a private mktemp -d).
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+DEFAULT_REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+REPO_ROOT="$DEFAULT_REPO_ROOT"
+BUNDLE_DIR=""
+OUTPUT_DMG=""
+DMG_MODE="build"         # build | verify-only | dry-run
+SIGN_MODE="release"      # release | ad-hoc
+PRE_NOTARY=0
+ALLOW_DEV_PATHS=0
+JSON_OUTPUT=0
+VOLUME_NAME="Canopy"
+BUNDLE_ID_PREFIX="${CANOPY_BUNDLE_ID_PREFIX:-dev.canopy}"
+
+BUNDLE_SCRIPT="${CANOPY_DMG_BUNDLE_SCRIPT:-$SCRIPT_DIR/bundle.sh}"
+HDIUTIL_BIN="${CANOPY_DMG_HDIUTIL:-/usr/bin/hdiutil}"
+
+usage() {
+    cat <<'USAGE'
+Usage: scripts/dmg.sh [options]
+
+Packages and verifies a self-contained macOS installer disk image (.dmg) with
+an /Applications shortcut, reusing scripts/bundle.sh for bundle, manifest,
+Python runtime, whisper helper/fixture/manifest, and signing verification.
+
+Options:
+  --bundle-dir <path>   Directory containing Canopy.app (required for build/dry-run).
+  --output <path>       Output .dmg path (build/dry-run) or input .dmg path (verify-only).
+  --repo-root <path>    Repository root passed to bundle.sh (default: parent of scripts/).
+  --mode <mode>         Signing expectation: "release" (default) or "ad-hoc" (explicit opt-in).
+  --pre-notary          In release mode, allow missing stapled ticket / Gatekeeper pass
+                        (still requires Developer ID, hardened runtime, and timestamp).
+  --allow-dev-paths     Pass --allow-dev-paths to bundle.sh (local ad-hoc diagnostics only;
+                        rejected in release mode).
+  --verify-only         Non-destructively verify an existing .dmg and its .sha256 sidecar.
+  --dry-run             Validate inputs, signing mode, and planned output without creating a DMG.
+  --volume-name <name>  DMG volume name (default: Canopy).
+  --json                Emit structured JSON report.
+  -h, --help            Show this help message.
+
+Safety guarantees:
+  - Refuses ad-hoc or unsigned bundles in release mode.
+  - Refuses deceptive filenames (e.g. "release", "signed", "notarized") in ad-hoc mode.
+  - Requires self-contained Contents/Resources/python/bin/python3, runtime-manifest.json,
+    SHA256SUMS, and (when whisper-cli is present) whisper-helper-manifest.json,
+    whisper-license.txt, and whisper-self-test.wav.
+  - Never installs, launches Finder, modifies trust/Keychain, signs, or hits the network.
+
+Environment overrides (offline test hooks only; must be direct executable paths):
+  CANOPY_DMG_BUNDLE_SCRIPT  Replacement for scripts/bundle.sh.
+  CANOPY_DMG_HDIUTIL        Replacement for /usr/bin/hdiutil.
+  CANOPY_BUNDLE_ID_PREFIX   Bundle identifier prefix passed to bundle.sh (default: dev.canopy).
+USAGE
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --bundle-dir)
+            [[ $# -ge 2 ]] || { echo "Missing value for --bundle-dir" >&2; exit 2; }
+            BUNDLE_DIR="$2"; shift 2 ;;
+        --output)
+            [[ $# -ge 2 ]] || { echo "Missing value for --output" >&2; exit 2; }
+            OUTPUT_DMG="$2"; shift 2 ;;
+        --repo-root)
+            [[ $# -ge 2 ]] || { echo "Missing value for --repo-root" >&2; exit 2; }
+            REPO_ROOT="$2"; shift 2 ;;
+        --mode)
+            [[ $# -ge 2 ]] || { echo "Missing value for --mode" >&2; exit 2; }
+            SIGN_MODE="$2"; shift 2 ;;
+        --pre-notary)
+            PRE_NOTARY=1; shift ;;
+        --allow-dev-paths)
+            ALLOW_DEV_PATHS=1; shift ;;
+        --verify-only)
+            DMG_MODE="verify-only"; shift ;;
+        --dry-run)
+            DMG_MODE="dry-run"; shift ;;
+        --volume-name)
+            [[ $# -ge 2 ]] || { echo "Missing value for --volume-name" >&2; exit 2; }
+            VOLUME_NAME="$2"; shift 2 ;;
+        --json)
+            JSON_OUTPUT=1; shift ;;
+        -h|--help)
+            usage; exit 0 ;;
+        *)
+            echo "Unknown option: $1" >&2
+            usage >&2
+            exit 2 ;;
+    esac
+done
+
+case "$SIGN_MODE" in
+    release|ad-hoc) ;;
+    *) echo "Invalid --mode '$SIGN_MODE' (expected 'release' or 'ad-hoc')." >&2; exit 2 ;;
+esac
+
+if [[ "$SIGN_MODE" == "release" && "$ALLOW_DEV_PATHS" -eq 1 ]]; then
+    echo "Refusing --allow-dev-paths in release mode." >&2
+    exit 2
+fi
+
+if [[ "$SIGN_MODE" == "ad-hoc" && "$PRE_NOTARY" -eq 1 ]]; then
+    echo "Refusing --pre-notary in ad-hoc mode." >&2
+    exit 2
+fi
+
+validate_tool_path() {
+    local label="$1" p="$2"
+    if [[ -z "$p" ]]; then
+        echo "Invalid empty override for $label." >&2
+        exit 2
+    fi
+    if [[ "$p" != /* || ! -x "$p" || -d "$p" ]]; then
+        echo "Override for $label must be an absolute path to an executable file: $p" >&2
+        exit 2
+    fi
+}
+
+validate_tool_path "CANOPY_DMG_BUNDLE_SCRIPT" "$BUNDLE_SCRIPT"
+validate_tool_path "CANOPY_DMG_HDIUTIL" "$HDIUTIL_BIN"
+
+REPORT_FILE="$(mktemp "${TMPDIR:-/tmp}/canopy-dmg-report.XXXXXX")"
+TMP_WORK="$(mktemp -d "${TMPDIR:-/tmp}/canopy-dmg-work.XXXXXX")"
+ATTACHED_MNT=""
+PASS_COUNT=0
+WARN_COUNT=0
+FAIL_COUNT=0
+DMG_SHA256=""
+APP_VERSION=""
+SIGNING_CLASS=""
+WHISPER_MODE=""
+
+cleanup() {
+    if [[ -n "$ATTACHED_MNT" ]]; then
+        "$HDIUTIL_BIN" detach "$ATTACHED_MNT" -quiet >/dev/null 2>&1 || \
+            "$HDIUTIL_BIN" detach "$ATTACHED_MNT" -force -quiet >/dev/null 2>&1 || true
+        ATTACHED_MNT=""
+    fi
+    rm -f "$REPORT_FILE"
+    rm -rf "$TMP_WORK"
+}
+trap cleanup EXIT
+
+record_check() {
+    local cid="$1" status="$2" msg="$3" rem="${4:-}"
+    printf '%s\t%s\t%s\t%s\n' "$cid" "$status" "$msg" "$rem" >> "$REPORT_FILE"
+    case "$status" in
+        pass) PASS_COUNT=$((PASS_COUNT + 1)) ;;
+        warn) WARN_COUNT=$((WARN_COUNT + 1)) ;;
+        fail) FAIL_COUNT=$((FAIL_COUNT + 1)) ;;
+    esac
+}
+
+emit_report() {
+    if [[ "$JSON_OUTPUT" -eq 1 ]]; then
+        /usr/bin/python3 - "$REPORT_FILE" "$DMG_MODE" "$SIGN_MODE" "$PRE_NOTARY" "$OUTPUT_DMG" "$BUNDLE_DIR" "$DMG_SHA256" "$APP_VERSION" "$SIGNING_CLASS" "$WHISPER_MODE" "$PASS_COUNT" "$WARN_COUNT" "$FAIL_COUNT" <<'PY'
+import json, sys
+
+(report_file, dmg_mode, sign_mode, pre_notary, output_dmg, bundle_dir,
+ dmg_sha256, app_version, signing_class, whisper_mode, p, w, f) = sys.argv[1:]
+
+checks = []
+with open(report_file, "r", encoding="utf-8") as fh:
+    for line in fh:
+        line = line.rstrip("\n")
+        if not line:
+            continue
+        parts = line.split("\t", 3)
+        while len(parts) < 4:
+            parts.append("")
+        cid, status, msg, rem = parts
+        entry = {"id": cid, "status": status, "message": msg}
+        if rem:
+            entry["remediation"] = rem
+        checks.append(entry)
+
+overall = "fail" if int(f) > 0 else ("warn" if int(w) > 0 else "pass")
+print(json.dumps({
+    "mode": dmg_mode,
+    "sign_mode": sign_mode,
+    "pre_notary": pre_notary == "1",
+    "status": overall,
+    "output_dmg": output_dmg,
+    "sidecar_sha256": (output_dmg + ".sha256") if output_dmg else "",
+    "bundle_dir": bundle_dir,
+    "dmg_sha256": dmg_sha256,
+    "app_version": app_version,
+    "signing_class": signing_class,
+    "whisper_mode": whisper_mode,
+    "counts": {"pass": int(p), "warn": int(w), "fail": int(f)},
+    "checks": checks,
+}, indent=2))
+PY
+    else
+        echo "Canopy DMG report (mode=$DMG_MODE, sign_mode=$SIGN_MODE, output=$OUTPUT_DMG)"
+        while IFS=$'\t' read -r cid status msg rem; do
+            [[ -n "${cid:-}" ]] || continue
+            printf '[%s] %s: %s\n' "$(printf '%s' "$status" | tr '[:lower:]' '[:upper:]')" "$cid" "$msg"
+            if [[ -n "${rem:-}" && "$status" != "pass" ]]; then
+                printf '        fix: %s\n' "$rem"
+            fi
+        done < "$REPORT_FILE"
+        echo "Summary: $PASS_COUNT pass, $WARN_COUNT warn, $FAIL_COUNT fail"
+    fi
+}
+
+check_output_label() {
+    local dmg_path="$1"
+    local base
+    base="$(basename "$dmg_path" | tr '[:upper:]' '[:lower:]')"
+    if [[ "$base" != *.dmg ]]; then
+        record_check "output_extension" "fail" \
+            "Output path must end with .dmg: $dmg_path" \
+            "Use a filename ending in .dmg."
+        return 1
+    fi
+    if [[ "$SIGN_MODE" == "ad-hoc" ]]; then
+        if grep -qE '(^|[^a-z])(release|signed|notarized|official|production)([^a-z]|$)' <<< "$base"; then
+            record_check "adhoc_label_honesty" "fail" \
+                "Refusing deceptive filename '$base' for ad-hoc build." \
+                "Rename output to include '-adhoc' (e.g. Canopy-<version>-adhoc.dmg) and remove release/signed/notarized labels."
+            return 1
+        fi
+        if ! grep -qE '(^|[^a-z])(adhoc|ad-hoc|local)([^a-z]|$)' <<< "$base"; then
+            record_check "adhoc_label_honesty" "fail" \
+                "Ad-hoc DMG filename '$base' must clearly indicate ad-hoc/local status." \
+                "Include '-adhoc' (or '-local') in the DMG filename."
+            return 1
+        fi
+        record_check "adhoc_label_honesty" "pass" \
+            "Ad-hoc DMG filename '$base' is honestly labeled."
+    else
+        if grep -qE '(^|[^a-z])(adhoc|ad-hoc|unsigned)([^a-z]|$)' <<< "$base"; then
+            record_check "release_label_honesty" "fail" \
+                "Release DMG filename '$base' must not carry ad-hoc/unsigned labels." \
+                "Use --mode ad-hoc for local ad-hoc builds, or use a release filename for Developer ID signed builds."
+            return 1
+        fi
+        record_check "release_label_honesty" "pass" \
+            "Release DMG filename '$base' is consistent with release mode."
+    fi
+}
+
+verify_bundle_dir() {
+    local target_dir="$1"
+    local context="$2"
+    local canopy_app="$target_dir/Canopy.app"
+
+    if [[ ! -d "$canopy_app" ]]; then
+        record_check "${context}_app_exists" "fail" \
+            "Missing Canopy.app in $target_dir." \
+            "Pass --bundle-dir pointing to a directory containing Canopy.app."
+        return 1
+    fi
+    record_check "${context}_app_exists" "pass" "Found Canopy.app in $target_dir."
+
+    if [[ -f "$canopy_app/Contents/Info.plist" ]]; then
+        APP_VERSION="$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$canopy_app/Contents/Info.plist" 2>/dev/null || true)"
+    fi
+
+    # Require self-contained relocatable Python 3.11+ inside the app bundle.
+    local bundled_py="$canopy_app/Contents/Resources/python/bin/python3"
+    if [[ ! -x "$bundled_py" ]]; then
+        record_check "${context}_bundled_python" "fail" \
+            "Missing self-contained Python runtime at $bundled_py." \
+            "Stage a relocatable Python 3.11+ runtime via scripts/bundle.sh --python-runtime <dir>."
+        return 1
+    fi
+    record_check "${context}_bundled_python" "pass" \
+        "Found bundled Python runtime at Contents/Resources/python/bin/python3."
+
+    # Require runtime manifest and SHA256SUMS inside the app bundle.
+    local res_dir="$canopy_app/Contents/Resources"
+    if [[ ! -s "$res_dir/runtime-manifest.json" || ! -s "$res_dir/SHA256SUMS" ]]; then
+        record_check "${context}_runtime_manifest" "fail" \
+            "Missing Contents/Resources/runtime-manifest.json or SHA256SUMS." \
+            "Re-stage Canopy.app with scripts/bundle.sh --python-runtime <dir>."
+        return 1
+    fi
+    record_check "${context}_runtime_manifest" "pass" \
+        "Found runtime-manifest.json and SHA256SUMS."
+
+    # Delegate full bundle, manifest, hygiene, helper, and signature checks to bundle.sh.
+    local bargs=(
+        --verify-only
+        --bundle-dir "$target_dir"
+        --repo-root "$REPO_ROOT"
+        --verify-manifest
+        --require-python
+        --check-notary
+        --json
+    )
+    if [[ "$ALLOW_DEV_PATHS" -eq 1 ]]; then
+        bargs+=(--allow-dev-paths)
+    fi
+
+    local b_json=""
+    local b_rc=0
+    b_json="$(CANOPY_BUNDLE_ID_PREFIX="$BUNDLE_ID_PREFIX" "$BUNDLE_SCRIPT" "${bargs[@]}" 2>&1)" || b_rc=$?
+
+    local parsed=""
+    if ! parsed="$(/usr/bin/python3 - "$b_json" "$b_rc" "$SIGN_MODE" "$PRE_NOTARY" "$context" <<'PY'
+import json, sys
+
+raw, rc_s, sign_mode, pre_notary_s, ctx = sys.argv[1:]
+rc = int(rc_s)
+pre_notary = pre_notary_s == "1"
+
+try:
+    d = json.loads(raw)
+except Exception:
+    print(f"STATUS=fail\nMSG=bundle.sh did not emit valid JSON (exit={rc}): {raw[:240]}")
+    raise SystemExit(0)
+
+sign_class = str(d.get("signing_class", "unknown"))
+whisper_mode = str(d.get("whisper_mode", "unknown"))
+checks = d.get("checks", [])
+fail_msgs = [f"{c.get('id')}: {c.get('message')}" for c in checks if c.get("status") == "fail"]
+
+print(f"SIGN_CLASS={sign_class}")
+print(f"WHISPER_MODE={whisper_mode}")
+
+if rc != 0 or d.get("counts", {}).get("fail", 0) > 0:
+    msg = "; ".join(fail_msgs[:4]) or f"bundle.sh exited {rc}"
+    print(f"BUNDLE_STATUS=fail\nBUNDLE_MSG={msg}")
+else:
+    print("BUNDLE_STATUS=pass\nBUNDLE_MSG=bundle.sh verification passed with 0 failures.")
+
+if whisper_mode == "invalid":
+    print("WHISPER_STATUS=fail\nWHISPER_MSG=Invalid whisper helper/model configuration.")
+else:
+    print(f"WHISPER_STATUS=pass\nWHISPER_MSG=whisper_mode={whisper_mode}")
+
+def check_status(prefix: str) -> list[str]:
+    return [c.get("status", "missing") for c in checks if str(c.get("id", "")).startswith(prefix)]
+
+if sign_mode == "release":
+    if sign_class != "developer-id":
+        print(f"SIGN_POLICY_STATUS=fail\nSIGN_POLICY_MSG=Release DMG requires signing_class='developer-id', found '{sign_class}'.")
+    else:
+        hr = check_status("notary_hardened_runtime_")
+        ts = check_status("notary_timestamp_")
+        st = check_status("notary_stapler_")
+        gk = check_status("gatekeeper_spctl_")
+        problems = []
+        if not hr or any(s != "pass" for s in hr):
+            problems.append("hardened runtime not verified")
+        if not ts or any(s != "pass" for s in ts):
+            problems.append("secure timestamp not verified")
+        if not pre_notary:
+            if not st or any(s != "pass" for s in st):
+                problems.append("notarization ticket not stapled")
+            if not gk or any(s != "pass" for s in gk):
+                problems.append("Gatekeeper assessment did not pass")
+        if problems:
+            print("SIGN_POLICY_STATUS=fail\nSIGN_POLICY_MSG=Release signing gate failed: " + ", ".join(problems))
+        elif pre_notary and (any(s != "pass" for s in st) or any(s != "pass" for s in gk)):
+            print("SIGN_POLICY_STATUS=warn\nSIGN_POLICY_MSG=Developer ID pre-notary bundle (notarization ticket/Gatekeeper pending).")
+        else:
+            print("SIGN_POLICY_STATUS=pass\nSIGN_POLICY_MSG=Developer ID release signing and notarization gates passed.")
+else:
+    if sign_class == "developer-id":
+        print("SIGN_POLICY_STATUS=warn\nSIGN_POLICY_MSG=Bundle appears Developer ID signed, but --mode ad-hoc was requested; refusing to downgrade label silently.")
+    elif sign_class in ("ad-hoc", "adhoc", "local-dev"):
+        print(f"SIGN_POLICY_STATUS=pass\nSIGN_POLICY_MSG=Ad-hoc/local build verified honestly (signing_class={sign_class}; not Developer ID signed or notarized).")
+    else:
+        print(f"SIGN_POLICY_STATUS=fail\nSIGN_POLICY_MSG=Unexpected signing_class '{sign_class}' for ad-hoc mode.")
+PY
+    )"; then
+        record_check "${context}_bundle_verify" "fail" "Failed to parse bundle.sh JSON report."
+        return 1
+    fi
+
+    local bundle_status="" bundle_msg="" whisper_status="" whisper_msg="" sp_status="" sp_msg=""
+    while IFS='=' read -r k v; do
+        case "$k" in
+            SIGN_CLASS) SIGNING_CLASS="$v" ;;
+            WHISPER_MODE) WHISPER_MODE="$v" ;;
+            BUNDLE_STATUS) bundle_status="$v" ;;
+            BUNDLE_MSG) bundle_msg="$v" ;;
+            WHISPER_STATUS) whisper_status="$v" ;;
+            WHISPER_MSG) whisper_msg="$v" ;;
+            SIGN_POLICY_STATUS) sp_status="$v" ;;
+            SIGN_POLICY_MSG) sp_msg="$v" ;;
+            STATUS) bundle_status="$v" ;;
+            MSG) bundle_msg="$v" ;;
+        esac
+    done <<< "$parsed"
+
+    record_check "${context}_bundle_verify" "${bundle_status:-fail}" "${bundle_msg:-bundle.sh failed}"
+    [[ -n "$whisper_status" ]] && record_check "${context}_whisper_mode" "$whisper_status" "$whisper_msg"
+
+    # When whisper-cli is bundled, explicitly require manifest, license, and self-test fixture.
+    if [[ -e "$canopy_app/Contents/MacOS/whisper-cli" ]]; then
+        local missing_w=()
+        [[ -s "$res_dir/whisper-helper-manifest.json" ]] || missing_w+=("whisper-helper-manifest.json")
+        [[ -s "$res_dir/whisper-license.txt" ]] || missing_w+=("whisper-license.txt")
+        [[ -s "$res_dir/whisper-self-test.wav" ]] || missing_w+=("whisper-self-test.wav")
+        if [[ ${#missing_w[@]} -gt 0 ]]; then
+            record_check "${context}_whisper_artifacts" "fail" \
+                "Missing required whisper helper artifacts in Contents/Resources: ${missing_w[*]}." \
+                "Package whisper-cli with scripts/bundle.sh so manifest, license, and whisper-self-test.wav are staged."
+        else
+            record_check "${context}_whisper_artifacts" "pass" \
+                "Whisper helper manifest, license, and self-test fixture are present."
+        fi
+    fi
+
+    if [[ -n "$sp_status" ]]; then
+        local rem=""
+        if [[ "$sp_status" == "fail" && "$SIGN_MODE" == "release" ]]; then
+            rem="Sign with Developer ID Application (--options runtime --timestamp) and notarize, or pass --mode ad-hoc with an '-adhoc.dmg' filename for local builds."
+        fi
+        record_check "${context}_signing_policy" "$sp_status" "$sp_msg" "$rem"
+    fi
+}
+
+verify_dmg_contents() {
+    local dmg_path="$1"
+    if [[ ! -s "$dmg_path" ]]; then
+        record_check "dmg_exists" "fail" "DMG file missing or empty: $dmg_path."
+        return 1
+    fi
+    record_check "dmg_exists" "pass" "Found DMG file: $dmg_path."
+
+    # Verify SHA-256 sidecar if present (required in verify-only mode).
+    DMG_SHA256="$(shasum -a 256 "$dmg_path" | awk '{print tolower($1)}')"
+    local sidecar="${dmg_path}.sha256"
+    if [[ -f "$sidecar" ]]; then
+        local expected_sha
+        expected_sha="$(awk '{print tolower($1)}' "$sidecar" | head -n 1)"
+        if [[ "$expected_sha" == "$DMG_SHA256" ]]; then
+            record_check "dmg_sha256_sidecar" "pass" "DMG matches SHA-256 sidecar ($DMG_SHA256)."
+        else
+            record_check "dmg_sha256_sidecar" "fail" \
+                "DMG SHA-256 mismatch (expected $expected_sha, actual $DMG_SHA256)." \
+                "Rebuild or re-download the DMG; do not install a modified image."
+            return 1
+        fi
+    else
+        record_check "dmg_sha256_sidecar" "fail" \
+            "Missing SHA-256 sidecar file: $sidecar." \
+            "Generate the sidecar alongside the DMG via scripts/dmg.sh."
+        return 1
+    fi
+
+    if "$HDIUTIL_BIN" verify "$dmg_path" -quiet >/dev/null 2>&1; then
+        record_check "dmg_hdiutil_verify" "pass" "hdiutil verify passed."
+    else
+        record_check "dmg_hdiutil_verify" "fail" "hdiutil verify failed for $dmg_path."
+        return 1
+    fi
+
+    local mnt="$TMP_WORK/mnt"
+    mkdir -p "$mnt"
+    if ! "$HDIUTIL_BIN" attach "$dmg_path" -mountpoint "$mnt" -nobrowse -readonly -noverify -quiet >/dev/null 2>&1; then
+        record_check "dmg_attach" "fail" "Failed to attach DMG read-only at $mnt."
+        return 1
+    fi
+    ATTACHED_MNT="$mnt"
+    record_check "dmg_attach" "pass" "Attached DMG read-only in private temp mountpoint."
+
+    # Verify /Applications symlink points strictly to /Applications.
+    if [[ -L "$mnt/Applications" ]]; then
+        local link_target
+        link_target="$(readlink "$mnt/Applications")"
+        if [[ "$link_target" == "/Applications" ]]; then
+            record_check "dmg_applications_symlink" "pass" "Found /Applications symlink inside DMG."
+        else
+            record_check "dmg_applications_symlink" "fail" \
+                "DMG Applications symlink points to '$link_target' instead of '/Applications'."
+        fi
+    else
+        record_check "dmg_applications_symlink" "fail" \
+            "Missing Applications shortcut symlink inside DMG root." \
+            "Rebuild DMG via scripts/dmg.sh."
+    fi
+
+    # Verify ad-hoc notice matches mode.
+    if [[ "$SIGN_MODE" == "ad-hoc" ]]; then
+        if [[ -s "$mnt/INSTALL-ADHOC.txt" ]]; then
+            record_check "dmg_adhoc_notice" "pass" "INSTALL-ADHOC.txt disclosure present in DMG."
+        else
+            record_check "dmg_adhoc_notice" "fail" "Missing INSTALL-ADHOC.txt in ad-hoc DMG."
+        fi
+    elif [[ -e "$mnt/INSTALL-ADHOC.txt" ]]; then
+        record_check "dmg_release_no_adhoc_notice" "fail" \
+            "Release DMG unexpectedly contains INSTALL-ADHOC.txt."
+    else
+        record_check "dmg_release_no_adhoc_notice" "pass" "Release DMG has no ad-hoc notice."
+    fi
+
+    # Re-verify mounted Canopy.app end-to-end inside the DMG.
+    verify_bundle_dir "$mnt" "mounted"
+
+    "$HDIUTIL_BIN" detach "$ATTACHED_MNT" -quiet >/dev/null 2>&1 || \
+        "$HDIUTIL_BIN" detach "$ATTACHED_MNT" -force -quiet >/dev/null 2>&1 || true
+    ATTACHED_MNT=""
+    record_check "dmg_detach" "pass" "Detached private DMG mountpoint cleanly."
+}
+
+if [[ "$DMG_MODE" == "verify-only" ]]; then
+    if [[ -z "$OUTPUT_DMG" ]]; then
+        echo "Missing required --output <path.dmg> for --verify-only." >&2
+        exit 2
+    fi
+    check_output_label "$OUTPUT_DMG" || true
+    verify_dmg_contents "$OUTPUT_DMG" || true
+    emit_report
+    [[ "$FAIL_COUNT" -eq 0 ]] || exit 1
+    exit 0
+fi
+
+# build or dry-run
+if [[ -z "$BUNDLE_DIR" ]]; then
+    BUNDLE_DIR="$REPO_ROOT/dist"
+fi
+if [[ -z "$OUTPUT_DMG" ]]; then
+    if [[ "$SIGN_MODE" == "ad-hoc" ]]; then
+        OUTPUT_DMG="$REPO_ROOT/dist/Canopy-adhoc.dmg"
+    else
+        OUTPUT_DMG="$REPO_ROOT/dist/Canopy-release.dmg"
+    fi
+fi
+
+check_output_label "$OUTPUT_DMG" || true
+verify_bundle_dir "$BUNDLE_DIR" "source" || true
+
+if [[ "$DMG_MODE" == "dry-run" ]]; then
+    record_check "dry_run_no_write" "pass" "Dry run complete; no DMG created at $OUTPUT_DMG."
+    emit_report
+    [[ "$FAIL_COUNT" -eq 0 ]] || exit 1
+    exit 0
+fi
+
+if [[ "$FAIL_COUNT" -ne 0 ]]; then
+    emit_report
+    exit 1
+fi
+
+# Stage clean DMG root in private temp dir without modifying input bundles.
+STAGE_ROOT="$TMP_WORK/stage"
+mkdir -p "$STAGE_ROOT"
+cp -R "$BUNDLE_DIR/Canopy.app" "$STAGE_ROOT/Canopy.app"
+if [[ -d "$BUNDLE_DIR/FieldNotes.app" ]]; then
+    cp -R "$BUNDLE_DIR/FieldNotes.app" "$STAGE_ROOT/FieldNotes.app"
+fi
+ln -s /Applications "$STAGE_ROOT/Applications"
+
+if [[ "$SIGN_MODE" == "ad-hoc" ]]; then
+    cat > "$STAGE_ROOT/INSTALL-ADHOC.txt" <<EOF
+Canopy Local Ad-Hoc Build
+=========================
+
+This disk image contains a local ad-hoc build (signing_class=${SIGNING_CLASS:-adhoc}).
+It is NOT Developer ID signed or notarized by Apple.
+
+- Do not redistribute this disk image as an official or signed release.
+- Rebuilding changes the CDHash and may reset macOS TCC permissions
+  (Accessibility, Screen Recording, Microphone, Camera).
+- Install manually only if you trust this local build: drag Canopy.app to Applications.
+EOF
+fi
+
+mkdir -p "$(dirname "$OUTPUT_DMG")"
+TMP_DMG="$TMP_WORK/build.dmg"
+if ! "$HDIUTIL_BIN" create -volname "$VOLUME_NAME" -srcfolder "$STAGE_ROOT" -ov -format UDZO "$TMP_DMG" -quiet >/dev/null 2>&1; then
+    record_check "dmg_create" "fail" "hdiutil create failed for $OUTPUT_DMG."
+    emit_report
+    exit 1
+fi
+
+mv -f "$TMP_DMG" "$OUTPUT_DMG"
+DMG_SHA256="$(shasum -a 256 "$OUTPUT_DMG" | awk '{print tolower($1)}')"
+printf '%s  %s\n' "$DMG_SHA256" "$(basename "$OUTPUT_DMG")" > "${OUTPUT_DMG}.sha256"
+record_check "dmg_create" "pass" "Created compressed UDZO DMG and SHA-256 sidecar at $OUTPUT_DMG."
+
+verify_dmg_contents "$OUTPUT_DMG" || true
+emit_report
+[[ "$FAIL_COUNT" -eq 0 ]] || exit 1
