@@ -276,8 +276,12 @@ package struct WindowPlanProbe {
     package mutating func inspect(_ frame: CapturedObservationFrame?, currentLayoutRevision: UInt64 = 0) -> Bool {
         guard let frame else { return false }
         if frame.captureGeneration > generation || currentLayoutRevision > layoutRevision { return true }
-        guard frame.captureGeneration == generation, frame.timestamp > timestamp,
-              frame.scope == scope else { return false }
-        return probe.inspect(sample: frame.sample)
+        guard frame.captureGeneration == generation, frame.scope == scope else { return false }
+        return inspect(sample: frame.sample, at: frame.timestamp)
+    }
+
+    mutating func inspect(sample: [UInt8], at time: Double) -> Bool {
+        guard time > timestamp else { return false }
+        return probe.inspect(sample: sample)
     }
 }

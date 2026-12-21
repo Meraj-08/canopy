@@ -1624,9 +1624,9 @@ final class LiveSessionController: ObservableObject {
                 guard !Task.isCancelled, let self, self.connection === conn, self.taskStarted else { return }
                 guard !self.nativeActionPending, let executor = self.executor else { continue }
                 var invalid = executor.pollInvalidation(mode: self.activeMode)
-                if !invalid, .now >= nextSample, let probe = self.frameProbe, let stream = self.windowStream {
+                if !invalid, .now >= nextSample, var probe = self.frameProbe, let stream = self.windowStream {
                     nextSample = .now + .milliseconds(500)
-                    invalid = !stream.owns(probe) || stream.hasPixelConflict(with: probe)
+                    invalid = !stream.owns(probe)
                     var candidate = stream.latest()
                     if !invalid, !stream.isStreaming {
                         let revision = self.observationGeneration
@@ -1635,9 +1635,11 @@ final class LiveSessionController: ObservableObject {
                               !self.nativeActionPending, self.observationGeneration == revision else { continue }
                         invalid = candidate == nil || !stream.owns(probe)
                     }
-                    if invalid || self.frameProbe?.inspect(candidate) == true {
+                    if invalid || stream.inspectObservedPixels(&probe, fallback: candidate) {
                         executor.holdForVisualInspection()
                         invalid = true
+                    } else {
+                        self.frameProbe = probe
                     }
                 }
                 guard invalid else { continue }

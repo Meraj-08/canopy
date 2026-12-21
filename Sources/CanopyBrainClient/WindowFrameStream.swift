@@ -417,6 +417,14 @@ final class WindowFrameCache: Sendable {
         }
     }
 
+    func latestPixels(now: Double) -> (sample: [UInt8], timestamp: Double)? {
+        state.withLock {
+            guard !$0.stopped, !$0.observedSample.isEmpty, $0.lastSeen <= now,
+                  now - $0.lastSeen <= Self.maxAge else { return nil }
+            return ($0.observedSample, $0.lastSeen)
+        }
+    }
+
     func supersedes(_ frame: CapturedObservationFrame) -> Bool {
         state.withLock {
             $0.stopped || ($0.newest > frame.timestamp && $0.sample != frame.sample)
@@ -927,6 +935,14 @@ package final class WindowFrameStream {
         output?.cache.conflicts(with: probe) == true
     }
 
+    package func inspectObservedPixels(_ probe: inout WindowPlanProbe,
+                                       fallback: CapturedObservationFrame?) -> Bool {
+        if let pixels = output?.cache.latestPixels(now: Date().timeIntervalSince1970) {
+            return probe.inspect(sample: pixels.sample, at: pixels.timestamp)
+        }
+        return probe.inspect(fallback, currentLayoutRevision: layoutRevision)
+    }
+
     package func isCurrent(_ frame: CapturedObservationFrame) -> Bool {
         // The AX walk can take hundreds of milliseconds. Read the clock and
         // the concurrent output queue only AFTER it completes.
@@ -960,8 +976,9 @@ package final class WindowFrameStream {
     }
 
     static func canReacquireAfterRestart(allowed: Bool, previousGeneration: UInt64, generation: UInt64,
-                                         previousConsent: UInt64, consent: UInt64, sameScope: Bool) -> Bool {
-        allowed && previousGeneration != generation && previousConsent == consent && sameScope
+                                         previousConsent: UInt64, consent: UInt64,
+                                         sameScope: @autoclosure () -> Bool) -> Bool {
+        allowed && previousGeneration != generation && previousConsent == consent && sameScope()
     }
 
     private func observeFreshFrame(since: Double, timeout: Duration, canReacquire: Bool) async throws
@@ -1085,14 +1102,17 @@ package final class WindowFrameStream {
             }
         }
 
-        let scopeStillMatches = reviewedScope() == resolved
-        if Self.canReacquireAfterRestart(allowed: canReacquire, previousGeneration: selectionGeneration,
-            generation: generation, previousConsent: consent, consent: consentRevision, sameScope: scopeStillMatches) {
+        func restartAllowsReacquisition() -> Bool {
+            Self.canReacquireAfterRestart(allowed: canReacquire, previousGeneration: selectionGeneration,
+                generation: generation, previousConsent: consent, consent: consentRevision,
+                sameScope: reviewedScope() == resolved)
+        }
+        if restartAllowsReacquisition() {
             // The retired source's waiter may resume after the replacement is
             // scheduled. Reacquire once without waiting on a second stream.
             return try await observeFreshFrame(since: since, timeout: .zero, canReacquire: false)
         }
-        guard consentRevision == consent, selectionGeneration == generation, scopeStillMatches else {
+        guard consentRevision == consent, selectionGeneration == generation, reviewedScope() == resolved else {
             return FreshObservationOutcome(
                 status: .unavailable,
                 frame: nil,
@@ -1107,12 +1127,24 @@ package final class WindowFrameStream {
 
         let request = generation
         let timestamp = Date().timeIntervalSince1970
-        let image = try await SCScreenshotManager.captureImage(
-            contentFilter: SCContentFilter(desktopIndependentWindow: resolvedWindow.window),
-            configuration: LiveScreenCapturer.configuration(scope: resolved, maxDimension: config.maxDimensionPx)
-        )
-        guard request == generation, consentRevision == consent, reviewedScope() == resolved,
-              let jpeg = await encoder.encode(image, config: config),
+        let image: CGImage
+        do {
+            image = try await SCScreenshotManager.captureImage(
+                contentFilter: SCContentFilter(desktopIndependentWindow: resolvedWindow.window),
+                configuration: LiveScreenCapturer.configuration(scope: resolved, maxDimension: config.maxDimensionPx)
+            )
+        } catch {
+            if restartAllowsReacquisition() {
+                return try await observeFreshFrame(since: since, timeout: .zero, canReacquire: false)
+            }
+            throw error
+        }
+        let jpeg = request == generation && consentRevision == consent && reviewedScope() == resolved
+            ? await encoder.encode(image, config: config) : nil
+        if restartAllowsReacquisition() {
+            return try await observeFreshFrame(since: since, timeout: .zero, canReacquire: false)
+        }
+        guard let jpeg,
               request == generation, consentRevision == consent, reviewedScope() == resolved else {
             return FreshObservationOutcome(
                 status: .blocked(.staleGeneration),

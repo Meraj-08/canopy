@@ -188,7 +188,7 @@ struct FreshObservationTests {
                                              scope: photoshopScope, sample: sample, timestamp: 10)
         #expect(cache.admit(timestamp: 10, sample: sample, now: 10))
         #expect(cache.publish(frame))
-        let probe = WindowPlanProbe(frame)
+        var probe = WindowPlanProbe(frame)
         var changed = sample
         for i in 0..<7 { changed[i] = 140 }
         #expect(cache.admit(timestamp: 10.1, sample: changed, now: 10.1))
@@ -196,6 +196,12 @@ struct FreshObservationTests {
         changed[7] = 140
         #expect(!cache.admit(timestamp: 10.2, sample: changed, now: 10.2))
         #expect(cache.conflicts(with: probe))
+        let pixels = cache.latestPixels(now: 10.2)
+        #expect(pixels?.sample == changed)
+        #expect(!probe.inspect(sample: changed, at: 10.2))
+        #expect(!probe.inspect(sample: sample, at: 10.3))
+        #expect(!probe.inspect(sample: changed, at: 10.4))
+        #expect(probe.inspect(sample: changed, at: 10.4))
     }
 
     @MainActor @Test func restartRequiresUnchangedConsentGenerationAndNoReplacementSource() {
