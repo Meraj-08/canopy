@@ -44,11 +44,11 @@ struct WrittenHintPanel: View {
 
     var body: some View {
         if session.writtenHintsAllowed && !localOnly {
-            Button("Ask Google Gemini Live for a hint…") { hints.presented = true }
+            Button("Ask Google Gemini 3.5 Flash-Lite for a hint…") { hints.presented = true }
                 .controlSize(.small)
                 .popover(isPresented: $hints.presented) {
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("Google Gemini Live").font(.headline)
+                        Text("Google Gemini 3.5 Flash-Lite").font(.headline)
                         if let result = hints.result {
                             Text(verbatim: result).fixedSize(horizontal: false, vertical: true)
                         } else {
@@ -60,7 +60,7 @@ struct WrittenHintPanel: View {
                                 .disabled(hints.request != nil)
                             if hints.request == nil {
                                 Text("\(hints.question.utf8.count) / 512 bytes").font(.caption)
-                                Button("Send once to Google Gemini Live") {
+                                Button("Send once to Google Gemini 3.5 Flash-Lite") {
                                     hints.send(toGoogleWithConsent: session)
                                 }
                                 .disabled(hints.question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||

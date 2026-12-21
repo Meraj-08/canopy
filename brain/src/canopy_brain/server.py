@@ -30,7 +30,7 @@ from .goal_check import APP_NAMES, normalize_app
 from .instant import match_instant_command
 from .instant_shortcuts import ScrollFollowupContext, ScrollFollowupMemory
 from .live import LiveConfig, LiveSession, LiveState
-from .realtime.hints import DEFAULT_HINTS_PROVIDER, TEXT_HINT_CAPABILITY
+from .realtime.hints import WRITTEN_PROVIDER, TEXT_HINT_CAPABILITY
 from .realtime import (
     HINTS_CAPABILITY,
     HintsConsentError,
@@ -49,7 +49,7 @@ from .protocol import (
     decode_media_frame,
     verify_owner_proof,
 )
-from .providers import (BudgetGuard, ModelRouter, ProviderSpec, compute_route_digest,
+from .providers import (BudgetExceededError, BudgetGuard, ModelRouter, ProviderSpec, compute_route_digest,
                         parse_provider_spec, SubscriptionPlannerAdapter, validate_subscription_chain)
 from .recovery import _LiveTurn, run_live_plan, challenge_visible, describe
 from .streaming_risk import escalate
@@ -1311,6 +1311,9 @@ class CanopyBrainServer:
         hints_enabled = False
         text_only_hints = False
         hints: RealtimeHintsController | None = None
+        hint_job: asyncio.Task[None] | None = None
+        # Unlike permit metadata, this belongs only to the last complete AX observation.
+        screen_binding: tuple[str, str, int, int] | None = None
         pending_model: tuple[str, list[ProviderSpec], bool] | None = None
         idle_switch: asyncio.Task | None = None
         last_active_model: str | None = None
@@ -1341,19 +1344,47 @@ class CanopyBrainServer:
                 pass
 
         async def stop_hints(reason: str) -> None:
-            nonlocal hints
-            active = hints
-            hints = None
+            nonlocal hints, hint_job
+            active, job = hints, hint_job
+            hints = hint_job = None
+            if job is not None and not job.done() and job is not asyncio.current_task():
+                job.cancel()
+                await asyncio.gather(job, return_exceptions=True)
             if active is not None:
                 await active.stop(reason)
 
-        async def start_hints(data: dict[str, Any]) -> None:
+        async def setup_hints(controller: RealtimeHintsController) -> None:
             nonlocal hints
+            try:
+                await controller.start(question_only=text_only_hints)
+            except Exception:
+                if hints is controller:
+                    hints = None
+                    await emit_hints_error("hints_start_failed", "Could not start opt-in hints.")
+                    await controller.stop("setup_failed")
+
+        async def answer_hint(controller: RealtimeHintsController, question: str) -> None:
+            try:
+                await asyncio.wait_for(controller.send_question(question), 25)
+            except Exception:
+                if hints is controller:
+                    await emit_hints_error("question_rejected", "Written hint unavailable.")
+                    await controller.stop("question_rejected")
+
+        async def start_hints(data: dict[str, Any]) -> None:
+            nonlocal hints, hint_job
             if not hints_enabled or session.local_only or session.stopped:
                 await emit_hints_error("hints_unavailable", "Opt-in realtime hints are unavailable in this session.")
                 return
-            if hints is not None and hints.is_active:
+            if hints is not None and (hints.is_active or (hint_job and not hint_job.done())):
                 await emit_hints_error("busy", "Realtime hints are already running.")
+                return
+            if data.get("allow_screen_frames") is True and (
+                not screen_binding or not session.screen_authorized or session.capture_held
+                or session.scope_revoked or session.observation_invalidated.is_set()
+                or screen_binding != (session.active_app, session.scope_id, session.observed_window_id, session.bound_display_id)
+            ):
+                await emit_hints_error("capture_blocked", "A current complete window observation is required.")
                 return
             if challenge_visible(session.elements) or session.has_secure_control():
                 await emit_hints_error("capture_blocked", "Cannot start realtime hints during secure input or challenge.")
@@ -1381,12 +1412,10 @@ class CanopyBrainServer:
                 await emit_hints_error("hints_rejected", str(exc)[:200])
                 return
             hints = controller
-            try:
-                await controller.start(question_only=text_only_hints)
-            except Exception:
-                if hints is controller:
-                    hints = None
-                await emit_hints_error("hints_start_failed", "Could not start opt-in realtime hints session.")
+            if text_only_hints:
+                await setup_hints(controller)  # local validation only
+            else:
+                hint_job = asyncio.create_task(setup_hints(controller))
 
         async def switch_result(request_id: str, status: str, **data: str) -> None:
             await emit("planner.model.switch.result", {"request_id": request_id, "status": status, **data})
@@ -1728,7 +1757,11 @@ class CanopyBrainServer:
                                 else:
                                     voice.feed(frame.seq, frame.payload)
                             elif hints and hints.config.allow_audio_input and session.mic_authorized:
-                                hints.push_audio(frame.payload, mic_authorized=True)
+                                try:
+                                    hints.push_audio(frame.payload, mic_authorized=True)
+                                except (ValueError, BudgetExceededError):
+                                    await emit_hints_error("input_rejected", "Hint audio exceeded the limit.")
+                                    await stop_hints("input_rejected")
                         elif frame.kind == MediaKind.SCREEN_FRAME and voice_ready is not None:
                             if not voice_ready.done() and frame.seq == voice_frame:
                                 result = session.ingest_binary_frame(message, expected_generation=voice_frame_gen)
@@ -1737,14 +1770,18 @@ class CanopyBrainServer:
                             ingested = session.ingest_binary_frame(message, expected_generation=accept_screen_gen)
                             if (hints and hints.config.allow_screen_frames and session.screen_authorized
                                     and ingested.get("kind") == "screen_frame"):
-                                hints.push_frame(
-                                    frame.payload,
-                                    screen_authorized=True,
-                                    observation_id=session.scope_id,
-                                    capture_held=session.capture_held,
-                                    scope_revoked=session.scope_revoked,
-                                    has_secure_control=session.has_secure_control(),
-                                )
+                                try:
+                                    hints.push_frame(
+                                        frame.payload,
+                                        screen_authorized=True,
+                                        observation_id=session.scope_id,
+                                        capture_held=session.capture_held,
+                                        scope_revoked=session.scope_revoked,
+                                        has_secure_control=session.has_secure_control(),
+                                    )
+                                except (ValueError, BudgetExceededError):
+                                    await emit_hints_error("input_rejected", "Hint frame exceeded the limit.")
+                                    await stop_hints("input_rejected")
                     continue
                 try:
                     env = Envelope.from_json(message)
@@ -1784,7 +1821,7 @@ class CanopyBrainServer:
                     ):
                         return
                     if env.type == "realtime.hints.start" and hints is None and env.data == {
-                        "provider": DEFAULT_HINTS_PROVIDER, "explicit_consent": True, "allow_cloud": True
+                        "provider": WRITTEN_PROVIDER, "explicit_consent": True, "allow_cloud": True
                     } and env.data["explicit_consent"] is True and env.data["allow_cloud"] is True:
                         await start_hints({**env.data, "max_turns_per_session": 1,
                                            "max_hint_chars": 240, "max_duration_s": 30})
@@ -1792,11 +1829,10 @@ class CanopyBrainServer:
                             return
                         continue
                     if env.type == "realtime.hints.text" and hints and set(env.data) == {"text"}:
-                        try:
-                            await hints.send_question(env.data["text"])
-                        except Exception:
-                            await emit_hints_error("question_rejected", "Written hint unavailable.")
+                        if hint_job is not None:
+                            await emit_hints_error("question_rejected", "One question per session.")
                             return
+                        hint_job = asyncio.create_task(answer_hint(hints, env.data["text"]))
                         continue
                     await emit_hints_error("question_rejected", "Written hint unavailable.")
                     return
@@ -1827,8 +1863,7 @@ class CanopyBrainServer:
                     if voice_ready is not None and not voice_ready.done():
                         voice_ready.set_result(False)
                     if hints is not None:
-                        hints.trigger_barge_in(reason)
-                        await emit_hints_state(hints.state_payload(reason))
+                        await stop_hints(reason)
                     await interrupt()
                 elif env.type == "action.readback":
                     effect = session.pending_effect
@@ -1869,9 +1904,9 @@ class CanopyBrainServer:
                     if bind_observation and self.owner_token and env.session == session.session_id:
                         accept_screen = False
                         session.invalidate_observation()
+                        screen_binding = None
                         if hints is not None:
-                            hints.trigger_barge_in("ax_invalidated")
-                            await emit_hints_state(hints.state_payload("ax_invalidated"))
+                            await stop_hints("ax_invalidated")
                 elif env.type in ("ax.elements", "ax.result"):
                     # Typed requests and speech share a socket. A second request
                     # must not retarget a running task before it gets a busy reply.
@@ -1994,10 +2029,17 @@ class CanopyBrainServer:
                         session.hold_capture(omission_str or "capture_held", new_generation=obs_gen)
                     if revoked_flag:
                         session.revoke_capture_scope(omission_str or "scope_revoked")
+                    screen_binding = None
+                    if (isinstance(observed, str) and observed.strip() and observed == session.active_app
+                            and session.scope_id and type(win_id) is int and win_id > 0
+                            and type(disp_id) is int and disp_id > 0 and session.scan_status == "complete"
+                            and not held_flag and not revoked_flag and session.screen_authorized):
+                        screen_binding = (observed, session.scope_id, win_id, disp_id)
                     if hints is not None:
                         if held_flag or revoked_flag or session.has_secure_control() or challenge_visible(session.elements):
                             await stop_hints("capture_blocked")
-                        elif not hints.on_scope_change(session.active_app, session.scope_id, win_id if type(win_id) is int else None):
+                        elif ((hints.config.allow_screen_frames and screen_binding is None)
+                              or not hints.on_scope_change(observed, session.scope_id, win_id, disp_id)):
                             await stop_hints("scope_invalidated")
                     if speech:
                         # Only an intentional AX-only turn (ax_sufficient) may proceed without a frame.
@@ -2028,8 +2070,7 @@ class CanopyBrainServer:
                         await start_hints(env.data)
                 elif env.type == "realtime.hints.pause":
                     if hints is not None and env.session == session.session_id:
-                        hints.trigger_barge_in("client_pause")
-                        await emit_hints_state(hints.state_payload("client_pause"))
+                        await stop_hints("client_pause")
                 elif env.type == "realtime.hints.stop":
                     if env.session == session.session_id:
                         await stop_hints("client_stop")
