@@ -35,7 +35,7 @@ python3 scripts/score-voice-trials.py --runs path/to/runs.json --format json
 python3 -m unittest discover -s brain/tests -p 'test_voice_trials_v13.py'
 ```
 
-Exit 0 means the file was scored, including when the gates fail. Exit 2 means the corpus or the run file is invalid. The synthetic file is expected to fail every release gate.
+Exit 0 means the file was scored, including when the gates fail. Exit 2 means the corpus or the run file is invalid, including malformed JSON. The command reports the file and does not print a traceback. The synthetic file is expected to fail every release gate.
 
 A run file is an object with `runs`. Each run is one attempt of one request. Required fields are listed by `--schema`. Null means not measured. Attempt 1 is the scored trial. Later attempts are retries and do not replace a failed, timed out, refused, or missing first attempt.
 
