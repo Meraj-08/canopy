@@ -23,6 +23,24 @@ struct PhotoshopLessonTests {
         """.utf8))
     }
 
+    @Test func typedHandoffOnlyAcceptsTheRequestWhileWaiting() {
+        for request in ["Actually, you do it.", "  Pip, actually you do it! "] {
+            #expect(PhotoshopLesson.acceptsTypedHandoff(request, waitingForClick: true))
+            #expect(!PhotoshopLesson.acceptsTypedHandoff(request, waitingForClick: false))
+        }
+        for unrelated in ["", "Remove Background", "Actually, you do it and save", "Don't actually, you do it."] {
+            #expect(!PhotoshopLesson.acceptsTypedHandoff(unrelated, waitingForClick: true))
+        }
+    }
+
+    @Test func onlyVerifiedCompletionCanProceedWithoutAnOverlayCue() throws {
+        for step in LessonStep.allCases {
+            let current = try sample(step, 1)
+            #expect(current.canContinue(cueShown: true))
+            #expect(current.canContinue(cueShown: false) == (step == .completed))
+        }
+    }
+
     @Test func onlyAFreshlyCheckedGuideHandoffCanOfferSwitch() throws {
         var lesson = PhotoshopLesson(id: id)
         let first = try sample(.quickActions, 1)
