@@ -277,6 +277,8 @@ Canopy does not implement unrestricted desktop control, arbitrary coordinate cli
 
 ## Development
 
+[Find reusable code, focused tests and upstream license checks](docs/developer-guide.md).
+
 With the project environment active, run the suites you need from the repository root. Swift tests require macOS and the Swift 6 toolchain. Rust client tests require Cargo.
 
 ```sh

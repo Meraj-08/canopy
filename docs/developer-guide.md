@@ -1,0 +1,44 @@
+# Where to change Canopy
+
+Start at [LiveSessionController](../Sources/Canopy/LiveSessionController.swift) for Mac session state and [server.py](../brain/src/canopy_brain/server.py) for Brain events. Check the [wire schema](../protocol/canopy-protocol.v2.json) and both consumers when changing a payload. The six paths below already exist at `e22cca3`. For watch-only hints, start with [PipWatchController.poll](../Sources/Canopy/PipWatch.swift) and `PipWatchTests`.
+
+## Six paths to reuse
+
+From the repository root with the project environment active, substitute a Python module for `test_lesson` or a Swift suite for `PhotoshopLessonTests`. Run both sides of a changed contract.
+
+```sh
+PYTHONPATH=brain/src:brain/tests python3 -B -m unittest test_lesson
+swift test --filter PhotoshopLessonTests
+```
+
+| Change | Start here and preserve this behavior | Focused tests |
+| --- | --- | --- |
+| Teaching and handoff | [Lesson.turn and press](../brain/src/canopy_brain/lesson.py) and [PhotoshopLesson.observe](../Sources/Canopy/PhotoshopLesson.swift) share the [lesson contract](photoshop-lesson.md). Recheck the same document and control at a newer generation after approval. Inspect uncertain effects before any further action. | `test_lesson`, `PhotoshopLessonTests` |
+| Speech selection | [Artifact checks](../Sources/CanopySpeech/LocalASRAdapter.swift) verify local files only. Trace [route.validate and VerifiedWhisper](../brain/src/canopy_brain/audio/route.py) before advertising a runnable recognizer. Keep [WAV experiments](local-asr.md) isolated. | `LocalASRCatalogTests`, `test_voice_route` |
+| Speech boundaries | [AdaptiveVAD](../brain/src/canopy_brain/audio/vad.py) defaults to 20 ms frames at 24 kHz. Replay identical PCM through both detectors and compare missed starts, false interruptions and trailing silence. | `test_audio_pipeline` |
+| Planner transport | [OpenAICompatibleAdapter](../brain/src/canopy_brain/providers.py) already handles streaming. Exercise malformed chunks and unexpected tool calls before adding a [route](../brain/src/canopy_brain/provider_routes.py). Keep [vision readiness](../Sources/CanopyBrainClient/ProviderReadiness.swift) separate from text availability. | `test_provider_streaming`, `test_provider_routes` |
+| Pointing | [TargetResolver.find](../brain/src/canopy_brain/pointer/grounding.py) prefers Accessibility controls. Clear bindings on scope changes. [PointerResult](../brain/src/canopy_brain/pointer/dexter.py) refuses to turn bare coordinates into commands. | `test_verified_target`, `test_realtime_and_pointer` |
+| Browser lookup | [VideoResult.swift](../Sources/CanopyBrowser/VideoResult.swift) and the [lookup sheet](../Sources/CanopyBrowser/VideoLookupView.swift) bind review to a navigation. Reject duplicate matches and require fresh review after replacement even at the same URL. | `VideoResultTests` |
+
+For integration runs see the [Makefile](../Makefile) and [Swift wrapper](../scripts/test.sh). Record the tested commit, fixture, first failure and retry separately. When a contract moves, change its row and regression test together.
+
+## Decisions that still need evidence
+
+* **Speech accuracy.** The [Hindi baseline](acceptance.md) matched 3 of 6 generated clips with a constrained vocabulary. Keep wrong plausible suggestions in the score. The [human trial checklist](voice-real-mac-v14.md) calls for first attempts across speakers and pinned model identities.
+* **Browser reliability.** The [desktop benchmark](../benchmarks/desktop-2026-12-17.json) includes an uncertain train lookup followed by a successful round. The cause remains unknown. Separately, [WebKit fixtures](browser-qualification.md) leave live YouTube title and ID verification open.
+* **Lesson completion.** A protocol pass cannot establish Photoshop exposes the expected controls. Require an observed transition on the same disposable document and a stop test before claiming native success.
+
+## Upstream choices
+
+These are source checks. Before shipping, pin the release, verify the actual artifact and its notices, and record any conversion and model terms separately. A repository license alone cannot establish redistribution rights for downloads or hosted services.
+
+| Candidate and upstream terms | Smallest useful experiment and maintenance cost |
+| --- | --- |
+| [whisper.cpp](https://github.com/ggml-org/whisper.cpp) and [OpenAI Whisper weights](https://github.com/openai/whisper) both MIT | Keep the [verified Base path](whisper-model.md) as control. Recheck helper signing and model hashes on upgrades. |
+| [FluidAudio](https://github.com/FluidInference/FluidAudio) Apache-2.0. [NVIDIA Parakeet v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) and [Core ML conversion](https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml) CC BY 4.0 | Its [manifest](https://raw.githubusercontent.com/FluidInference/FluidAudio/main/Package.swift) matches [Swift 6.0 and macOS 14](../Package.swift). Compare English WAV latency and errors on Apple silicon first. Budget for Core ML caches and retain model attribution and change notices. |
+| [Silero VAD](https://github.com/snakers4/silero-vad) MIT | The [ONNX wrapper](https://raw.githubusercontent.com/snakers4/silero-vad/master/src/silero_vad/utils_vad.py) expects 512 samples at 16 kHz or 256 at 8 kHz. Resample and buffer across frames, reset state between sessions and include runtime size in the comparison. |
+| [llama.cpp](https://github.com/ggml-org/llama.cpp) and [MLX Swift LM](https://github.com/ml-explore/mlx-swift-lm) MIT. Example [Qwen2.5-VL 7B Instruct](https://huggingface.co/Qwen/Qwen2.5-VL-7B-Instruct) Apache-2.0 | Try a loopback llama server against the streaming tests first. Check image support, process shutdown and GGUF provenance. Embedded MLX avoids server lifecycle work but its [manifest](https://raw.githubusercontent.com/ml-explore/mlx-swift-lm/main/Package.swift) requires Swift 6.2. Check each quantization independently. |
+| [Playwright](https://github.com/microsoft/playwright) Apache-2.0 | Add a separate fixture runner only for cross-engine failures. Pin browser builds and check their terms separately. Keep native WebKit navigation tests for app permissions. |
+| [Steelman Labs Dexter](https://github.com/Steelman-Labs/dexter) and [Dexter-1 0.8B](https://huggingface.co/SteelmanLabs/Dexter-1-0.8B) Apache-2.0 | Likely match by name. The configured server identity and compatibility with Canopy's JSON WebSocket messages remain unverified. Test recorded responses offline. Upstream warns of MLX gesture latency. Keep visual predictions Guide-only. |
+| [Freefall](https://github.com/walidboulanouar/freefall) MIT | Use the [pinned routine analysis](freefall-python.md) to design changed-label and missing-acknowledgement fixtures. Preserve the [existing onboarding notice](../Resources/Freefall-LICENSE.txt). Provider and pointer services need independent checks. |
+| [OrchestratorInc agent-orchestrator](https://github.com/OrchestratorInc/agent-orchestrator) Apache-2.0 | Use isolated worktrees and one combined test owner. Record base and head SHAs to catch integration drift. This identification covers the public repository only. Desktop distribution and third-party agent terms remain outside this check. |
