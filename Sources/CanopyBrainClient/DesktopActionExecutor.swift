@@ -823,14 +823,14 @@ public final class DesktopActionExecutor {
             authorized() && stillCurrent() && VerifiedTarget.resolve(scope) == scope &&
                 AXTreeCrawler.frameAttribute(window) == scope.bounds && stream.allowsPlan(probe)
         }
-        guard current(), await reviewGesture(preview), current() else {
-            return .refused("Visual action declined or expired")
+        func refresh() async -> CapturedObservationFrame? {
+            let cutoff = Date().timeIntervalSince1970
+            guard let fresh = try? await stream.frame(since: cutoff), preview.accepts(fresh, since: cutoff),
+                  stream.isCurrent(fresh) else { return nil }
+            return fresh
         }
-        let cutoff = Date().timeIntervalSince1970
-        guard let fresh = try? await stream.frame(since: cutoff), preview.accepts(fresh, since: cutoff),
-              preview.unchanged(fresh), current() else {
-            return .refused("Window appearance changed after review")
-        }
+        guard let fresh = await preview.approvedFrame(current: current, refresh: refresh, review: reviewGesture)
+        else { return .refused("Visual review declined, expired or window changed") }
         func ready() -> Bool {
             current() && stream.isCurrent(fresh) && authorized() && !authority.hasUnresolvedWrite
         }

@@ -46,6 +46,20 @@ package struct GesturePreview: Sendable {
         fresh.timestamp >= since && fresh.timestamp > frame.timestamp
     }
 
+    /// Both observations must match the exact preview. A stop while the
+    /// review panel is open or capture is suspended voids the decision.
+    @MainActor func approvedFrame(
+        current: @MainActor () -> Bool,
+        refresh: @MainActor () async -> CapturedObservationFrame?,
+        review: @MainActor (GesturePreview) async -> Bool
+    ) async -> CapturedObservationFrame? {
+        guard current(), let before = await refresh(), unchanged(before), current(),
+              await review(self), current(), let after = await refresh(),
+              after.seq != before.seq, after.timestamp > before.timestamp, unchanged(after), current()
+        else { return nil }
+        return after
+    }
+
     /// Compare decoded content rather than JPEG metadata or a sparse luma sample.
     func unchanged(_ fresh: CapturedObservationFrame) -> Bool {
         guard let before = Self.pixels(frame), let after = Self.pixels(fresh) else { return false }

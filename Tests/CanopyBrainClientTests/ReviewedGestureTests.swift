@@ -35,7 +35,7 @@ struct ReviewedGestureTests {
         #expect(try preview("7", "17", app: "other")?.operation == nil)
     }
 
-    @Test func imageAppearance() throws {
+    @MainActor @Test func imageAppearance() async throws {
         func image(_ color: CGFloat) throws -> Data {
             let context = try #require(CGContext(data: nil, width: 600, height: 750, bitsPerComponent: 8,
                 bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
@@ -49,6 +49,23 @@ struct ReviewedGestureTests {
         #expect(click.unchanged(frame(seq: 9, jpeg: original)))
         #expect(!click.unchanged(frame(seq: 9, jpeg: try image(0.1))))
         #expect(!click.unchanged(frame(seq: 9)))
+
+        for interruption in ["none", "decline", "stop", "takeover", "changed"] {
+            let gate = LiveExecutionAuthority(mode: .drive)
+            #expect(gate.admit(startMonitor: { { true } }))
+            var refreshes: UInt32 = 0
+            let changed = try image(0.2)
+            let result = await click.approvedFrame(current: { gate.isActive }, refresh: {
+                refreshes += 1
+                if refreshes == 2 && interruption == "takeover" { gate.revoke() }
+                return frame(seq: 8 + refreshes, timestamp: 10 + Double(refreshes),
+                             jpeg: refreshes == 2 && interruption == "changed" ? changed : original)
+            }, review: { _ in
+                if interruption == "stop" { gate.received(.voiceStopped(message: "stop")) }
+                return interruption != "decline"
+            })
+            #expect((result != nil) == (interruption == "none"))
+        }
     }
 
     @Test func uniqueDigitAndExactDisplayTransition() throws {
