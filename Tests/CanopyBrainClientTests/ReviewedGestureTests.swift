@@ -1,0 +1,82 @@
+import AppKit
+import Testing
+@testable import CanopyBrainClient
+
+@Suite("Reviewed window gestures without input")
+struct ReviewedGestureTests {
+    func frame(app: String = "com.apple.calculator", seq: UInt32 = 8, generation: UInt64 = 2,
+               timestamp: Double = 10, jpeg: Data = Data()) -> CapturedObservationFrame {
+        let display = DisplayGeometry(id: 4, widthPt: 1200, heightPt: 800, scale: 2, originX: -1200)
+        let scope = WindowCaptureScope(pid: 55, bundle: app, windowID: 21,
+                                       bounds: CGRect(x: -1000, y: 60, width: 400, height: 500), display: display)
+        return CapturedObservationFrame(seq: seq, jpeg: jpeg, captureGeneration: generation, scope: scope,
+                                        timestamp: timestamp, imageSizePx: CGSize(width: 600, height: 750))
+    }
+
+    func preview(_ target: String, _ effect: String, app: String = "com.apple.calculator",
+                 x: Int = 150, end: Int? = nil, jpeg: Data = Data()) throws -> GesturePreview? {
+        var args: [String: Any] = ["target": target, "expect": effect, "x": x, "y": 450]
+        if let end { args["dx"] = end; args["dy"] = 450 }
+        let wire: [String: Any] = ["cmd_id": "trial", "kind": end == nil ? "reviewed_click" : "reviewed_drag", "args": args]
+        let action = try JSONDecoder().decode(DesktopAction.self, from: JSONSerialization.data(withJSONObject: wire))
+        return GesturePreview(action, frame: frame(app: app, jpeg: jpeg))
+    }
+
+    @Test func windowAndGeneration() throws {
+        let click = try #require(try preview("7", "17"))
+        #expect(click.points == [CGPoint(x: -900, y: 360)])
+        #expect(click.accepts(frame(seq: 9, timestamp: 14), since: 13))
+        #expect(!click.accepts(frame(seq: 9, timestamp: 12), since: 13))
+        #expect(!click.accepts(frame(seq: 8, timestamp: 14), since: 13))
+        #expect(!click.accepts(frame(seq: 9, generation: 3, timestamp: 14), since: 13))
+        #expect(!click.accepts(frame(app: "other", seq: 9, timestamp: 14), since: 13))
+        #expect(try preview("7", "17", x: -1) == nil)
+        #expect(try preview("7", "17", end: 600) == nil)
+        #expect(try preview("7", "17", app: "other")?.operation == nil)
+    }
+
+    @Test func imageAppearance() throws {
+        func image(_ color: CGFloat) throws -> Data {
+            let context = try #require(CGContext(data: nil, width: 600, height: 750, bitsPerComponent: 8,
+                bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+            context.setFillColor(gray: color, alpha: 1)
+            context.fill(CGRect(x: 140, y: 295, width: 20, height: 10))
+            let image = try #require(context.makeImage())
+            return try #require(NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [:]))
+        }
+        let original = try image(0.7)
+        let click = try #require(try preview("7", "17", jpeg: original))
+        #expect(click.unchanged(frame(seq: 9, jpeg: original)))
+        #expect(!click.unchanged(frame(seq: 9, jpeg: try image(0.1))))
+        #expect(!click.unchanged(frame(seq: 9)))
+    }
+
+    @Test func uniqueDigitAndExactDisplayTransition() throws {
+        let click = try #require(try preview("7", "17"))
+        let key = VisualWord(text: "7", rect: CGRect(x: 140, y: 440, width: 30, height: 30))
+        func display(_ value: String) -> VisualWord {
+            VisualWord(text: value, rect: CGRect(x: 480, y: 100, width: 90, height: 40))
+        }
+        #expect(click.button(in: [key, display("1")]) == key.rect)
+        #expect(click.button(in: [key, key, display("1")]) == nil)
+        #expect(click.button(in: [key, display("17")]) == nil)
+        #expect(click.button(in: [key, display("1")], after: true) == nil)
+        #expect(click.button(in: [key, display("17")], after: true) == key.rect)
+        #expect(click.button(in: [key, display("27")], after: true) == nil)
+    }
+
+    @Test func textAndSliderEndpoints() throws {
+        let select = try #require(try preview("selection", "a🙂", app: "com.apple.TextEdit", end: 220))
+        #expect(select.operation == .selection)
+        let a = NSRange(location: 0, length: 1)
+        let emoji = NSRange(location: 1, length: 2)
+        #expect(select.selection("a🙂b", from: emoji, through: a) == NSRange(location: 0, length: 3))
+        #expect(select.selection("b🙂b", from: a, through: emoji) == nil)
+        #expect(select.selection("a🙂b", from: a, through: NSRange(location: 1, length: 1)) == nil)
+        let slider = try #require(try preview("Zoom", "75", x: 150, end: 450))
+        let rect = CGRect(x: -1000, y: 350, width: 400, height: 20)
+        #expect(slider.sliderMatches(.init(minimum: 0, maximum: 100, value: 25), rect: rect))
+        #expect(!slider.sliderMatches(.init(minimum: 0, maximum: 100, value: 30), rect: rect))
+        #expect(!slider.sliderMatches(.init(minimum: 0, maximum: 100, value: 25), rect: rect.offsetBy(dx: 50, dy: 0)))
+    }
+}
