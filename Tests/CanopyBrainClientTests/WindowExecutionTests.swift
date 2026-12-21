@@ -101,21 +101,29 @@ struct WindowExecutionTests {
         #expect(WindowDisplay.canRestore(CGRect(x: -1000, y: -150, width: 600, height: 400), displays: [aboveLeft, main]))
 
         let window = AXUIElementCreateApplication(getpid())
-        let sessionA = WindowHistory()
-        let sessionB = WindowHistory()
+        let context = WindowHistory.Context(displays: [main, aboveLeft], focusedWindow: window)
+        let sessionA = WindowHistory(capture: { context })
+        let sessionB = WindowHistory(capture: { context })
         let bundle = "com.example.test"
         let applied = main.workArea
-        sessionA.record(.init(window: window, pid: getpid(), bundle: bundle, original: initial, applied: applied))
+        let origin = "placement-a"
+        sessionA.record(.init(originID: origin, sessionID: "a", window: window, pid: getpid(),
+                              bundle: bundle, original: initial, applied: applied))
 
         #expect(sessionA.begin())
-        #expect(sessionB.pending(window: window, pid: getpid(), bundle: bundle, frame: applied) == nil)
+        #expect(sessionB.pending(originID: origin, sessionID: "b", window: window, pid: getpid(),
+                                 bundle: bundle, frame: applied) == nil)
         #expect(sessionB.begin())
         sessionB.finish()
         sessionA.finish()
 
         sessionB.restored()
-        #expect(sessionA.pending(window: window, pid: getpid(), bundle: bundle, frame: applied)?.original == initial)
+        #expect(sessionA.pending(originID: origin, sessionID: "b", window: window, pid: getpid(),
+                                 bundle: bundle, frame: applied) == nil)
+        #expect(sessionA.pending(originID: origin, sessionID: "a", window: window, pid: getpid(),
+                                 bundle: bundle, frame: applied)?.original == initial)
         sessionA.restored()
-        #expect(sessionA.pending(window: window, pid: getpid(), bundle: bundle, frame: applied) == nil)
+        #expect(sessionA.pending(originID: origin, sessionID: "a", window: window, pid: getpid(),
+                                 bundle: bundle, frame: applied) == nil)
     }
 }
