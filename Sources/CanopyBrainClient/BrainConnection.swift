@@ -619,9 +619,12 @@ public actor BrainConnection {
     }
 
     public func replyToReview(_ review: EditReview, approval: DesktopObservation?,
-                              binding: CaptureGrantBinding? = nil) async throws {
+                              binding: CaptureGrantBinding? = nil, revision: UInt64? = nil,
+                              deadline: ContinuousClock.Instant? = nil) async throws {
+        if let revision, authority?.activeRevision != revision { throw CancellationError() }
         var reply: [String: Any] = ["review_id": review.reviewID, "approved": false]
-        if let approval, approval.bundleID == review.targetApp {
+        if let approval, approval.bundleID == review.targetApp,
+           deadline.map({ ContinuousClock.now < $0 }) ?? true {
             reply["approved"] = true
             reply["target_app"] = approval.bundleID
             let bytes = try JSONEncoder().encode(approval.elements)
@@ -633,6 +636,10 @@ public actor BrainConnection {
                 if let displayID = binding.displayID { reply["display_id"] = displayID }
                 if let displayScale = binding.displayScale { reply["display_scale"] = displayScale }
             }
+        }
+        if let revision, authority?.activeRevision != revision { throw CancellationError() }
+        if let deadline, ContinuousClock.now >= deadline {
+            reply = ["review_id": review.reviewID, "approved": false]
         }
         try await sendEnvelope(type: "confirm.reply", data: reply)
     }

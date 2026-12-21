@@ -10,6 +10,24 @@ struct LiveSessionRuntimeTests {
     private let domain = "CanopyRuntimeTests." + UUID().uuidString
     private var settings: UserDefaults { UserDefaults(suiteName: domain)! }
 
+    @Test func originalTextEditGoalRemainsACompoundComposerRequest() {
+        let request = "Open TextEdit, create a new blank document, and type Canopy test."
+        let draft = GoalDraft()
+        draft.text = request
+        #expect(draft.readyToSubmit(isPrivate: false))
+        #expect(draft.text == request)
+        #expect(LiveSessionController.isNewTextEditSubmission(request))
+        #expect(!LiveSessionController.isNewTextEditSubmission("Open TextEdit"))
+    }
+
+    @Test func localStopRequiresTheWholeReviewedSubmission() {
+        #expect(LiveSessionController.localStop(" Stop! ") == .all)
+        #expect(LiveSessionController.localStop("रुको।") == .all)
+        #expect(LiveSessionController.localStop("STOP  WATCHING") == .watch)
+        #expect(LiveSessionController.localStop("Type the word stop.") == nil)
+        #expect(LiveSessionController.localStop("Don’t stop watching") == nil)
+    }
+
     @Test func queuedAudioFailureOnlyStopsTheOriginalActiveCapture() async {
         for afterSend in [nil, 7, 8] as [Int?] {
             for cancelled in [true, false] {

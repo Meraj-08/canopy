@@ -5,10 +5,12 @@ import Foundation
 @MainActor
 enum AXDesktopEffect {
     static func apply(_ action: DesktopAction, authority: LiveExecutionAuthority, evidence: String,
+                      reviewDeadline: ContinuousClock.Instant? = nil,
                       current: () -> Bool, ready: () -> Bool, write: () -> Bool,
                       readback: () -> Bool) async -> DesktopResult {
         guard let turn = authority.activeRevision, !authority.hasUnresolvedWrite,
-              current(), ready(), let permit = action.permit,
+              current(), ready(), reviewDeadline.map({ ContinuousClock.now < $0 }) ?? true,
+              let permit = action.permit,
               permit.cmdID == action.id, permit.expiresAt > Date().timeIntervalSince1970,
               authority.activeRevision == turn, authority.commitWrite() else {
             return .refused("Action expired, stopped or target changed. Review the current target.")

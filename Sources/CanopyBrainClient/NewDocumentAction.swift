@@ -48,20 +48,48 @@ enum NewDocumentPolicy {
     }
 }
 
+/// Stable, content-free diagnostics for the first failed native precondition.
+enum NewDocumentPredicate: String, CaseIterable {
+    case foreground = "new_document.foreground_accessibility"
+    case baseline = "new_document.window_baseline"
+    case windowKind = "new_document.window_kind"
+    case control = "new_document.new_control"
+    case authority = "new_document.commit_authority"
+    case delivery = "new_document.delivery"
+    case candidate = "new_document.unique_new_window"
+    case identity = "new_document.focused_editor_identity"
+    case unsaved = "new_document.unsaved_window"
+    case editor = "new_document.writable_text_area"
+    case value = "new_document.readable_empty_value"
+    case selection = "new_document.empty_selection"
+    case writable = "new_document.insertion_attribute"
+    case stable = "new_document.two_matching_observations"
+
+    var message: String { "TextEdit check failed (" + rawValue + "). Check the original window." }
+}
+
+extension DesktopResult {
+    package var newDocumentFailureCode: String? {
+        NewDocumentPredicate.allCases.first { $0.message == message }?.rawValue
+    }
+}
+
 /// Called after Drive consent, target checks and single-use permit verification.
 /// This operation creates an untitled document only. A subsequent text action
 /// must still pass the existing review and perform its own readback.
 @MainActor
 enum NewDocumentAction {
     static func create(target: NSRunningApplication, observedWindow: AXUIElement?,
-                       authority: LiveExecutionAuthority, verified: (AXUIElement, AXUIElement) -> Void) async -> DesktopResult {
+                       authority: LiveExecutionAuthority,
+                       settle: (AXUIElement, AXUIElement) async -> NewDocumentPredicate?) async -> DesktopResult {
+        let revision = authority.activeRevision
         let pid = target.processIdentifier
         func active() -> Bool {
-            !Task.isCancelled && pid > 0 && !target.isTerminated && target.isActive &&
+            revision != nil && authority.activeRevision == revision && !Task.isCancelled && pid > 0 && !target.isTerminated && target.isActive &&
                 target.bundleIdentifier == "com.apple.TextEdit" &&
                 NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
         }
-        guard active(), AXIsProcessTrusted() else { return .failure("TextEdit must be active and accessible") }
+        guard active(), AXIsProcessTrusted() else { return .refused(NewDocumentPredicate.foreground.message) }
         let root = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(root, 0.25)
         func focus() -> AXUIElement? {
@@ -69,13 +97,13 @@ enum NewDocumentAction {
         }
         guard let windows = root.read(kAXWindowsAttribute) as? [AXUIElement],
               let baseline = NewDocumentBaseline(windows: windows, observed: observedWindow, focused: focus())
-        else { return .failure("TextEdit windows changed before creation") }
+        else { return .refused(NewDocumentPredicate.baseline.message) }
 
         let command: AXUIElement?
         let replacingPanel: Bool
         if let win = observedWindow {
             guard belongs(win, to: pid), win.string(kAXRoleAttribute) == kAXWindowRole else {
-                return .failure("Unexpected TextEdit target")
+                return .refused(NewDocumentPredicate.identity.message)
             }
             switch win.string(kAXSubroleAttribute) {
             case kAXDialogSubrole:
@@ -85,7 +113,7 @@ enum NewDocumentAction {
                 command = newMenuItem(root)
                 replacingPanel = false
             default:
-                return .failure("Unsupported TextEdit dialog or window")
+                return .refused(NewDocumentPredicate.windowKind.message)
             }
         } else {
             command = newMenuItem(root)
@@ -95,34 +123,45 @@ enum NewDocumentAction {
               command.bool(kAXEnabledAttribute) == true,
               let before = root.read(kAXWindowsAttribute) as? [AXUIElement],
               baseline.unchanged(before, focused: focus()), active() else {
-            return .failure("No unique, enabled New Document action in the observed TextEdit window")
+            return .refused(NewDocumentPredicate.control.message)
         }
         // A timeout can mean AX actually delivered the press. Never retry it.
-        guard authority.commitWrite(), AXUIElementPerformAction(command, kAXPressAction as CFString) == .success else {
-            return .failure("Could not confirm New Document delivery. Check TextEdit.")
+        guard authority.commitWrite() else { return .refused(NewDocumentPredicate.authority.message) }
+        guard AXUIElementPerformAction(command, kAXPressAction as CFString) == .success else {
+            return .failure(NewDocumentPredicate.delivery.message)
         }
 
         let deadline = ContinuousClock.now + .seconds(2)
         var candidate: AXUIElement?
+        var failure = NewDocumentPredicate.candidate
         while active(), ContinuousClock.now < deadline {
             guard let current = root.read(kAXWindowsAttribute) as? [AXUIElement] else { break }
             let additions = current.filter { !baseline.windows.contains($0) }
-            guard additions.count <= 1 else { break }
+            guard additions.count <= 1 else { return .failure(NewDocumentPredicate.candidate.message) }
             if let win = additions.first {
-                if let candidate, candidate != win { break }
+                if let candidate, candidate != win { return .failure(NewDocumentPredicate.candidate.message) }
                 candidate = win
-                if baseline.created(win, in: current, replacingOpenPanel: replacingPanel),
-                   root.element(kAXFocusedWindowAttribute) == win,
-                   let field = root.element(kAXFocusedUIElementAttribute),
-                   blankDocument(win, field: field, root: root, pid: pid),
-                   root.element(kAXFocusedWindowAttribute) == win, active() {
-                    verified(win, field)
-                    return .success("AX verified a new focused blank unsaved TextEdit document")
+                if baseline.created(win, in: current, replacingOpenPanel: replacingPanel) {
+                    failure = .identity
+                    if root.element(kAXFocusedWindowAttribute) == win,
+                       let field = root.element(kAXFocusedUIElementAttribute) {
+                        if let failed = blankDocumentFailure(win, field: field, root: root, pid: pid) {
+                            failure = failed
+                        } else {
+                            if let failed = await settle(win, field) { return .failure(failed.message) }
+                            guard active(), let finalWindows = root.read(kAXWindowsAttribute) as? [AXUIElement],
+                                  baseline.created(win, in: finalWindows, replacingOpenPanel: replacingPanel),
+                                  root.element(kAXFocusedWindowAttribute) == win else {
+                                return .failure(NewDocumentPredicate.identity.message)
+                            }
+                            return .success("AX verified a new focused blank unsaved TextEdit document")
+                        }
+                    }
                 }
             }
             do { try await Task.sleep(for: .milliseconds(50)) } catch { break }
         }
-        return .failure("No verified new blank TextEdit document. Check TextEdit before trying again.")
+        return .failure(failure.message)
     }
 
     private static func belongs(_ element: AXUIElement, to pid: pid_t) -> Bool {
@@ -158,23 +197,31 @@ enum NewDocumentAction {
         return button
     }
 
-    static func blankDocument(_ win: AXUIElement, field: AXUIElement, root: AXUIElement, pid: pid_t) -> Bool {
+    static func blankDocumentFailure(_ win: AXUIElement, field: AXUIElement,
+                                     root: AXUIElement, pid: pid_t) -> NewDocumentPredicate? {
         guard belongs(win, to: pid), win.string(kAXRoleAttribute) == kAXWindowRole,
               win.string(kAXSubroleAttribute) == kAXStandardWindowSubrole,
-              win.bool(kAXModalAttribute) == false, win.bool(kAXEditedAttribute) == false,
+              win.bool(kAXModalAttribute) == false else { return .windowKind }
+        guard root.element(kAXFocusedWindowAttribute) == win,
               root.element(kAXFocusedUIElementAttribute) == field, belongs(field, to: pid),
-              field.element(kAXWindowAttribute) == win, field.editable else { return false }
+              field.element(kAXWindowAttribute) == win else { return .identity }
         var path: CFTypeRef?
         let status = AXUIElementCopyAttributeValue(win, kAXDocumentAttribute as CFString, &path)
-        guard NewDocumentPolicy.unsaved(result: status, path: path as? String) else { return false }
-        let text = field.editorText
+        guard win.bool(kAXEditedAttribute) == false,
+              NewDocumentPolicy.unsaved(result: status, path: path as? String) else { return .unsaved }
+        guard field.string(kAXRoleAttribute) == kAXTextAreaRole, field.editable,
+              field.bool(kAXEnabledAttribute) == true, !field.sensitive else { return .editor }
         let selection = field.selectedRange
-        let writable = field.insertionAttribute(bundle: "com.apple.TextEdit", text: text,
-                                               selection: selection, allowBlankValue: true) != nil
-        return NewDocumentPolicy.blankEditor(
-            role: field.string(kAXRoleAttribute), enabled: field.bool(kAXEnabledAttribute),
-            sensitive: field.sensitive, writable: writable,
-            text: text, selection: selection
-        ) && root.element(kAXFocusedUIElementAttribute) == field
+        guard selection == NSRange(location: 0, length: 0) else { return .selection }
+        guard let text = field.editorText, text.isEmpty else { return .value }
+        guard field.insertionAttribute(bundle: "com.apple.TextEdit", text: text,
+                                       selection: selection, allowBlankValue: true) != nil else { return .writable }
+        guard root.element(kAXFocusedUIElementAttribute) == field,
+              root.element(kAXFocusedWindowAttribute) == win else { return .identity }
+        return nil
+    }
+
+    static func blankDocument(_ win: AXUIElement, field: AXUIElement, root: AXUIElement, pid: pid_t) -> Bool {
+        blankDocumentFailure(win, field: field, root: root, pid: pid) == nil
     }
 }
