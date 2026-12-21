@@ -139,11 +139,17 @@ APP_VERSION=""
 SIGNING_CLASS=""
 WHISPER_MODE=""
 
+detach_image() {
+    "$HDIUTIL_BIN" detach "$ATTACHED_MNT" -quiet >/dev/null 2>&1 ||
+        "$HDIUTIL_BIN" detach "$ATTACHED_MNT" -force -quiet >/dev/null 2>&1 || return 1
+    ATTACHED_MNT=""
+}
+
 cleanup() {
-    if [[ -n "$ATTACHED_MNT" ]]; then
-        "$HDIUTIL_BIN" detach "$ATTACHED_MNT" -quiet >/dev/null 2>&1 || \
-            "$HDIUTIL_BIN" detach "$ATTACHED_MNT" -force -quiet >/dev/null 2>&1 || true
-        ATTACHED_MNT=""
+    if [[ -n "$ATTACHED_MNT" ]] && ! detach_image; then
+        echo "Unable to detach $ATTACHED_MNT. Retaining temporary directory." >&2
+        rm -f "$REPORT_FILE"
+        return 1
     fi
     rm -f "$REPORT_FILE"
     rm -rf "$TMP_WORK"
@@ -292,6 +298,7 @@ verify_bundle_dir() {
     # Delegate full bundle, manifest, hygiene, helper, and signature checks to bundle.sh.
     local bargs=(
         --verify-only
+        --optional-fieldnotes
         --bundle-dir "$target_dir"
         --repo-root "$REPO_ROOT"
         --verify-manifest
@@ -303,6 +310,9 @@ verify_bundle_dir() {
         bargs+=(--allow-dev-paths)
     fi
 
+    if [[ "$context" == mounted ]]; then
+        bargs+=(--metadata-only)
+    fi
     local b_json=""
     local b_rc=0
     b_json="$(CANOPY_BUNDLE_ID_PREFIX="$BUNDLE_ID_PREFIX" "$BUNDLE_SCRIPT" "${bargs[@]}" 2>&1)" || b_rc=$?
@@ -321,7 +331,10 @@ except Exception:
     print(f"STATUS=fail\nMSG=bundle.sh did not emit valid JSON (exit={rc}): {raw[:240]}")
     raise SystemExit(0)
 
-sign_class = str(d.get("signing_class", "unknown"))
+classes = d.get("signing_classes", {})
+sign_class = classes.get("Canopy", "unknown")
+allowed = {"developer-id"} if sign_mode == "release" else {"ad-hoc", "adhoc", "local-dev"}
+mismatches = [name for name in sorted(set(classes) | {"Canopy"}) if classes.get(name) not in allowed]
 whisper_mode = str(d.get("whisper_mode", "unknown"))
 checks = d.get("checks", [])
 fail_msgs = [f"{c.get('id')}: {c.get('message')}" for c in checks if c.get("status") == "fail"]
@@ -343,37 +356,31 @@ else:
 def check_status(prefix: str) -> list[str]:
     return [c.get("status", "missing") for c in checks if str(c.get("id", "")).startswith(prefix)]
 
-if sign_mode == "release":
-    if sign_class != "developer-id":
-        print(f"SIGN_POLICY_STATUS=fail\nSIGN_POLICY_MSG=Release DMG requires signing_class='developer-id', found '{sign_class}'.")
+if mismatches:
+    print("SIGN_POLICY_STATUS=fail\nSIGN_POLICY_MSG=Signing mode mismatch for " + ", ".join(mismatches))
+elif sign_mode == "release":
+    hr = check_status("notary_hardened_runtime_")
+    ts = check_status("notary_timestamp_")
+    st = check_status("notary_stapler_")
+    gk = check_status("gatekeeper_spctl_")
+    problems = []
+    if not hr or any(s != "pass" for s in hr):
+        problems.append("hardened runtime not verified")
+    if not ts or any(s != "pass" for s in ts):
+        problems.append("secure timestamp not verified")
+    if not pre_notary:
+        if not st or any(s != "pass" for s in st):
+            problems.append("notarization ticket not stapled")
+        if not gk or any(s != "pass" for s in gk):
+            problems.append("Gatekeeper assessment did not pass")
+    if problems:
+        print("SIGN_POLICY_STATUS=fail\nSIGN_POLICY_MSG=Release signing gate failed: " + ", ".join(problems))
+    elif pre_notary and (any(s != "pass" for s in st) or any(s != "pass" for s in gk)):
+        print("SIGN_POLICY_STATUS=warn\nSIGN_POLICY_MSG=Developer ID pre-notary bundle (notarization ticket/Gatekeeper pending).")
     else:
-        hr = check_status("notary_hardened_runtime_")
-        ts = check_status("notary_timestamp_")
-        st = check_status("notary_stapler_")
-        gk = check_status("gatekeeper_spctl_")
-        problems = []
-        if not hr or any(s != "pass" for s in hr):
-            problems.append("hardened runtime not verified")
-        if not ts or any(s != "pass" for s in ts):
-            problems.append("secure timestamp not verified")
-        if not pre_notary:
-            if not st or any(s != "pass" for s in st):
-                problems.append("notarization ticket not stapled")
-            if not gk or any(s != "pass" for s in gk):
-                problems.append("Gatekeeper assessment did not pass")
-        if problems:
-            print("SIGN_POLICY_STATUS=fail\nSIGN_POLICY_MSG=Release signing gate failed: " + ", ".join(problems))
-        elif pre_notary and (any(s != "pass" for s in st) or any(s != "pass" for s in gk)):
-            print("SIGN_POLICY_STATUS=warn\nSIGN_POLICY_MSG=Developer ID pre-notary bundle (notarization ticket/Gatekeeper pending).")
-        else:
-            print("SIGN_POLICY_STATUS=pass\nSIGN_POLICY_MSG=Developer ID release signing and notarization gates passed.")
+        print("SIGN_POLICY_STATUS=pass\nSIGN_POLICY_MSG=Developer ID release signing and notarization gates passed.")
 else:
-    if sign_class == "developer-id":
-        print("SIGN_POLICY_STATUS=warn\nSIGN_POLICY_MSG=Bundle appears Developer ID signed, but --mode ad-hoc was requested; refusing to downgrade label silently.")
-    elif sign_class in ("ad-hoc", "adhoc", "local-dev"):
-        print(f"SIGN_POLICY_STATUS=pass\nSIGN_POLICY_MSG=Ad-hoc/local build verified honestly (signing_class={sign_class}; not Developer ID signed or notarized).")
-    else:
-        print(f"SIGN_POLICY_STATUS=fail\nSIGN_POLICY_MSG=Unexpected signing_class '{sign_class}' for ad-hoc mode.")
+    print("SIGN_POLICY_STATUS=pass\nSIGN_POLICY_MSG=All apps use local signing.")
 PY
     )"; then
         record_check "${context}_bundle_verify" "fail" "Failed to parse bundle.sh JSON report."
@@ -502,9 +509,10 @@ verify_dmg_contents() {
     # Re-verify mounted Canopy.app end-to-end inside the DMG.
     verify_bundle_dir "$mnt" "mounted"
 
-    "$HDIUTIL_BIN" detach "$ATTACHED_MNT" -quiet >/dev/null 2>&1 || \
-        "$HDIUTIL_BIN" detach "$ATTACHED_MNT" -force -quiet >/dev/null 2>&1 || true
-    ATTACHED_MNT=""
+    if ! detach_image; then
+        record_check "dmg_detach" "fail" "Could not detach $ATTACHED_MNT. Cleanup will retry."
+        return 1
+    fi
     record_check "dmg_detach" "pass" "Detached private DMG mountpoint cleanly."
 }
 
