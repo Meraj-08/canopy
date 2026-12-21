@@ -82,6 +82,34 @@ struct ExecutionBrokerTests {
         }
     }
 
+    @Test(arguments: [false, true])
+    func recordedPartialPlacementReleasesWriterForUndoOnlyWhileCurrent(revoked: Bool) throws {
+        let owner = try ExecutionBroker(directory: directory)
+        guard case .accepted(let grant) = try owner.admit(caller: "local", request: "placement", body: "move left")
+        else { Issue.record("Missing placement admission"); return }
+        let authority = LiveExecutionAuthority(mode: .background)
+        try #require(authority.admit(detector: nil))
+        let revision = try #require(authority.activeRevision)
+        try #require(authority.beginCommand(revision: revision, expiresAt: Date().timeIntervalSince1970 + 60))
+        try owner.consume(grant, command: "placement", body: Data([1]))
+        try #require(authority.commitWrite())
+        if revoked { authority.revoke() }
+        let result = authority.endCommand(.partialPlacement("Read back partial frame and recorded inverse"))
+        #expect(!result.verified && !result.retryable)
+        #expect(result.partialChange == !revoked)
+        #expect(authority.hasUnresolvedWrite == revoked)
+        owner.returned(grant, result: result)
+        owner.finish(grant)
+        if revoked {
+            #expect(throws: ExecutionBroker.Failure.unavailable) {
+                try owner.admit(caller: "local", request: "undo", body: "undo")
+            }
+        } else {
+            guard case .accepted = try owner.admit(caller: "local", request: "undo", body: "undo")
+            else { Issue.record("Known partial placement blocked the Undo grant"); return }
+        }
+    }
+
     private func unresolvedGrant(_ owner: ExecutionBroker) throws -> ExecutionBroker.Grant {
         guard case .accepted(let grant) = try owner.admit(caller: "local", request: "old", body: "private goal") else {
             throw ExecutionBroker.Failure.unavailable

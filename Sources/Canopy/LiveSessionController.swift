@@ -119,7 +119,7 @@ final class LiveSessionController: ObservableObject {
     var canRequestUndo: Bool {
         canRecord && connectionState == .connected && boundTarget != nil &&
             (activeMode == .drive || activeMode == .background) &&
-            verifiedActions.contains { $0.action == "move_window" || $0.action == "maximize" }
+            executor?.hasRecordedWindowPlacement == true
     }
 
     func bringPendingReviewForward() {

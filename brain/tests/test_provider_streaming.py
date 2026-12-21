@@ -170,7 +170,9 @@ class PlannerStreaming(unittest.IsolatedAsyncioTestCase):
         for vendor, packets, tokens in (
             ("openai", [
                 delta('answer "ok"\n'),
-                event({"usage": {"prompt_tokens": 7, "completion_tokens": 4}}), DONE,
+                event({"choices": [{"finish_reason": "stop"}], "usage": None}),
+                event({"choices": [], "usage": {"prompt_tokens": 7, "completion_tokens": 4,
+                                               "total_tokens": 11}}), DONE,
             ], (7, 4)),
             ("anthropic", [
                 event({"type": "message_start", "message": {"usage": {"input_tokens": 7,
@@ -193,6 +195,29 @@ class PlannerStreaming(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((budget.input_tokens, budget.output_tokens), tokens)
                 self.assertEqual(budget.reserved_tokens, 0)
                 self.assertEqual(budget.reservations[0].status, "settled")
+                payload = json.loads(self.requests[-1].content)
+                self.assertEqual(payload.get("stream_options"),
+                                 {"include_usage": True} if vendor == "openai" else None)
+
+    async def test_openai_stop_without_trailer_retains_the_reservation(self):
+        stop = event({"choices": [{"finish_reason": "stop"}], "usage": None})
+        for terminal in (DONE, b""):
+            with self.subTest(terminal=terminal):
+                router = self.router(Body(delta('answer "ok"\n'), stop, terminal))
+                if terminal:
+                    self.assertEqual((await router.stream_plan(prompt="x", system=""))[1], ['answer "ok"'])
+                else:
+                    with self.assertRaises(RuntimeError):
+                        await router.stream_plan(prompt="x", system="")
+                self.assertEqual(router.budget.reserved_tokens, 513)
+                self.assertEqual(router.budget.reservations[0].status,
+                                 "usage_pending" if terminal else "failed_pending")
+
+    async def test_compatible_route_does_not_require_openai_usage_trailer(self):
+        router = self.router(Body(delta('answer "ok"'),
+                                  event({"choices": [{"finish_reason": "stop"}]})), "ollama")
+        self.assertEqual((await router.stream_plan(prompt="x", system=""))[1], ['answer "ok"'])
+        self.assertNotIn("stream_options", json.loads(self.requests[-1].content))
 
     async def test_inconsistent_usage_keeps_the_reservation(self):
         router = self.router(Body(

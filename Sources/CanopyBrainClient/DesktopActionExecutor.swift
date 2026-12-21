@@ -73,6 +73,7 @@ public final class DesktopActionExecutor {
     private let requiredDocument: URL?
     private let filter = PromptInjectionFilter()
     private let windowHistory = WindowHistory()
+    package var hasRecordedWindowPlacement: Bool { windowHistory.hasRecordedPlacement }
     private var permits = LocalPermitGuard()
     private var nextReference = 1
     private var requiresHuman = false

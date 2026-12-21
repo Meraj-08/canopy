@@ -599,6 +599,7 @@ class _SSEAdapter(BaseAdapter):
         tail = ""
         size = 0
         usage: dict = {}
+        waiting_for_usage = False
         async with _http_stream() as stack:
             client = await stack.enter_async_context(httpx.AsyncClient(
                 timeout=45.0, follow_redirects=False, transport=self.transport, trust_env=False,
@@ -621,6 +622,10 @@ class _SSEAdapter(BaseAdapter):
                     if "error" in chunk or chunk.get("type") == "error":
                         raise ValueError("Planner stream error")
                     self._read_usage(chunk, usage)
+                    if waiting_for_usage:
+                        if chunk.get("choices"):
+                            raise ValueError("Unexpected planner choice after completion")
+                        continue
                     delta, done = self._decode(chunk)
                     if delta:
                         delta.encode("utf-8")  # reject escaped lone surrogates
@@ -635,7 +640,10 @@ class _SSEAdapter(BaseAdapter):
                                 _check_no_nested_tool_line(line)
                                 yield line.strip()
                     if done:
-                        break
+                        if payload.get("stream_options", {}).get("include_usage") is True:
+                            waiting_for_usage = True
+                        else:
+                            break
                 else:
                     raise ValueError("Planner disconnected before completion")
         inputs, outputs = usage.get("input"), usage.get("output")
@@ -680,6 +688,8 @@ class OpenAICompatibleAdapter(_SSEAdapter):
                 {"role": "user", "content": user_content},
             ],
         }
+        if self.spec.vendor == "openai" and self.endpoint_url() == f"{DEFAULT_BASE_URLS['openai']}/chat/completions":
+            payload["stream_options"] = {"include_usage": True}
         return headers, payload
 
     def _decode(self, chunk: dict) -> tuple[str, bool]:

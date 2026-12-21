@@ -172,12 +172,12 @@ public final class LiveExecutionAuthority: Sendable {
                 if result.dispatchCertainty == .notSent { return result }
                 return .refused(result.verified ? "No native effect was dispatched" : result.message)
             }
-            if result.verified, result.dispatchCertainty == .observedEffect,
+            if (result.verified && result.dispatchCertainty == .observedEffect) || result.partialChange,
                $0.active, $0.revision == command.revision, !Task.isCancelled {
                 $0.unresolved = false
                 return result
             }
-            if result.dispatchCertainty == .possiblySent && !result.verified { return result }
+            if result.dispatchCertainty == .possiblySent && !result.verified && !result.partialChange { return result }
             return .failure("Native effect uncertain. Inspect the target before continuing.")
         }
     }

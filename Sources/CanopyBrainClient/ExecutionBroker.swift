@@ -235,7 +235,7 @@ public final class ExecutionBroker {
     /// A native refusal leaves the goal available for a fresh command.
     /// The refused command and its digest remain spent.
     func returned(_ grant: Grant, result: DesktopResult, verifiedAppTransition: Bool = false) {
-        returned(grant, verified: result.verified || result.dispatchCertainty == .notSent,
+        returned(grant, verified: result.verified || result.partialChange || result.dispatchCertainty == .notSent,
                  advanceActivation: result.verified && verifiedAppTransition)
     }
 

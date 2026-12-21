@@ -107,6 +107,7 @@ import ApplicationServices
     private var changes: [Change] = []
     private var selected = false
     private(set) var busy = false
+    var hasRecordedPlacement: Bool { !changes.isEmpty }
 
     init(capacity: Int = 32, capture: @escaping @MainActor () -> Context = Context.current) {
         self.capacity = max(1, min(capacity, 32))
