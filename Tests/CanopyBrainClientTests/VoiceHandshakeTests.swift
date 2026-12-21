@@ -128,10 +128,12 @@ struct VoiceHandshakeTests {
         #expect(BrainProcessManager.whisperSelfTestFixture(in: root) == fixture)
         #expect(BrainProcessManager.discoverBundledSpeech(in: root).hasSelfTestFixture)
 
-        // No external model -> env stays unset (no unverified/missing path).
+        // No external model on helper-only bundle -> expose helper binary for Brain
+        // dynamic model discovery while keeping CANOPY_WHISPER_MODEL unset.
         var env: [String: String] = [:]
         BrainProcessManager.configureBundledSpeech(in: &env, bundle: root)
-        #expect(env.isEmpty)
+        #expect(env["CANOPY_WHISPER_BIN"] == binary.path)
+        #expect(env["CANOPY_WHISPER_MODEL"] == nil)
 
         // Invalid external paths (empty, relative, missing, zero-byte, symlink) -> env stays unset.
         for bad in ["", "relative/ggml-base.bin", root.appendingPathComponent("missing.bin").path, emptyModel.path, symlinkModel.path] {

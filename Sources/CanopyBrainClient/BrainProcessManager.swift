@@ -614,6 +614,11 @@ public actor BrainProcessManager {
             return
         }
 
+        if discovery.mode == .helperOnly {
+            env["CANOPY_WHISPER_BIN"] = binary
+            return
+        }
+
         if discovery.mode == .legacyPair, let model = discovery.bundledModelPath {
             env["CANOPY_WHISPER_BIN"] = binary
             env["CANOPY_WHISPER_MODEL"] = model
