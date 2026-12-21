@@ -1,0 +1,130 @@
+import AppKit
+import CanopyOverlay
+import SwiftUI
+import Testing
+@testable import Canopy
+
+@MainActor
+struct PipPortraitTests {
+    private func render(_ content: some View, scale: CGFloat = 2) throws -> NSBitmapImageRep {
+        let renderer = ImageRenderer(content: content.frame(width: 72, height: 57))
+        renderer.scale = scale
+        return NSBitmapImageRep(cgImage: try #require(renderer.cgImage))
+    }
+
+    @Test(arguments: [1, 2])
+    func nineCompactPortraitsStayDistinctAndMatchTheirDisclosures(scale: Int) throws {
+        var model = CompanionModel()
+        var silhouettes = Set<Set<Int>>()
+        func check(_ activity: HUDActivity, _ title: String, hidesDetails: Bool = false) throws {
+            #expect(activity.label.title == title)
+            #expect(activity.hidesSessionDetails == hidesDetails)
+            // Measure the intrinsic view rather than imposing the button dimensions.
+            let renderer = ImageRenderer(content: CanopyHUDCloud(activity: activity, animatesPoses: true))
+            renderer.scale = CGFloat(scale)
+            let image = NSBitmapImageRep(cgImage: try #require(renderer.cgImage))
+            #expect(image.pixelsWide <= 72 * scale && image.pixelsHigh <= 57 * scale)
+            // Compare visible dark marks, ignoring changes in grain, shadow and PNG metadata.
+            var ink = Set<Int>()
+            for y in 0..<image.pixelsHigh {
+                for x in 0..<image.pixelsWide {
+                    guard let pixel = image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                    if pixel.alphaComponent > 0.8 && max(pixel.redComponent, pixel.greenComponent, pixel.blueComponent) < 0.55 {
+                        ink.insert(y * image.pixelsWide + x)
+                    }
+                }
+            }
+            #expect(ink.count > 20 * scale * scale)
+            let distinct = silhouettes.insert(ink).inserted
+            #expect(distinct, "Duplicate portrait for \(title)")
+        }
+
+        try check(.resolve(companion: model), "Ready")
+        try check(.resolve(companion: model, voice: .listening), "Listening", hidesDetails: true)
+        try check(.resolve(companion: model, voice: .listening, hasSound: true), "Listening", hidesDetails: true)
+        let reduced = HUDActivity.resolve(companion: model, voice: .listening, hasSound: true, reduceMotion: true)
+        let still = try render(CanopyHUDCloud(activity: reduced, animatesPoses: true), scale: CGFloat(scale))
+        let quiet = try render(CanopyHUDCloud(activity: .listening, animatesPoses: true), scale: CGFloat(scale))
+        #expect(still.tiffRepresentation == quiet.tiffRepresentation)
+
+        for (phase, title): (CompanionState, String) in [
+            (.thinking, "Thinking"), (.acting, "Working"), (.confirming, "Waiting for review")
+        ] {
+            model.transition(to: phase)
+            try check(.resolve(companion: model, running: true), title)
+        }
+        for (receipt, title) in [("stopped", "Stopped"), ("blocked", "Blocked"),
+                                 ("unverified", "Unverified"), ("completed", "Finished")] {
+            model.finishTask(status: receipt, text: "Waiting for review", listening: false)
+            try check(.resolve(companion: model), title)
+        }
+    }
+
+    @Test func settledThinkingBubbleHasBothOuterEdges() throws {
+        let image = try render(CanopyHUDCloud(activity: .thinking, animatesPoses: true))
+        // At 2× the largest disk is centered at (125.5, 13) with radius 9.6.
+        // The previous 60-point canvas ended near x=131, inside the disk.
+        for x in 117...133 {
+            let pixel = try #require(image.colorAt(x: x, y: 13)?.usingColorSpace(.sRGB))
+            #expect(pixel.alphaComponent > 0.9 && pixel.blueComponent > 0.85, "Missing bubble at x=\(x)")
+        }
+    }
+
+    @Test(arguments: [1, 2])
+    func accessoriesClearButtonEdgesEvenOnHover(scale: Int) throws {
+        for activity in [HUDActivity.listening, .microphone, .thinking] {
+            let image = try render(CanopyHUDCloud(activity: activity, animatesPoses: true).scaleEffect(1.035), scale: CGFloat(scale))
+            #expect(image.pixelsWide == 72 * scale)
+            #expect(image.pixelsHigh == 57 * scale)
+            // Permit the body's faint shadow, but no solid part of a pad or bubble.
+            let top = (0..<image.pixelsWide).map { image.colorAt(x: $0, y: 0)?.alphaComponent ?? 0 }
+            #expect((top.max() ?? 0) < 0.25, "Top edge of \(activity)")
+            for x in [0, image.pixelsWide - 1] {
+                let side = (0..<image.pixelsHigh).map { image.colorAt(x: x, y: $0)?.alphaComponent ?? 0 }
+                #expect((side.max() ?? 0) < 0.25, "Side edge of \(activity)")
+            }
+        }
+    }
+
+    @Test func listeningKeepsBothOrangePadsWhileReactingToSound() throws {
+        let quiet = try render(CanopyHUDCloud(activity: .listening, animatesPoses: true))
+        let sound = try render(CanopyHUDCloud(activity: .microphone, animatesPoses: true))
+        let nod = try render(PipPortrait(activity: .microphone, thought: 0, sound: 0.5).scaleEffect(1.2))
+        for image in [quiet, nod, sound] {
+            for range in [10..<28, 116..<134] {
+                let hasOrange = range.contains { x in
+                    (50..<72).contains { y in
+                        guard let c = image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return false }
+                        return c.alphaComponent > 0.95 && c.redComponent > 0.86 && c.blueComponent < 0.3
+                    }
+                }
+                #expect(hasOrange)
+            }
+        }
+        #expect(quiet.tiffRepresentation != sound.tiffRepresentation)
+        #expect(nod.tiffRepresentation != sound.tiffRepresentation)
+    }
+
+    @Test func thinkingBubblesArriveInOrderAndStayOffWorkingAndTranscribing() throws {
+        func bubblePixels(_ image: NSBitmapImageRep) -> Int {
+            var count = 0
+            for x in 98..<144 {
+                for y in 0..<36 {
+                    guard let c = image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                    if c.alphaComponent > 0.8 && c.blueComponent > 0.85 && c.blueComponent > c.redComponent {
+                        count += 1
+                    }
+                }
+            }
+            return count
+        }
+        let middle = try render(PipPortrait(activity: .thinking, thought: 0.5, sound: 0).scaleEffect(1.2))
+        let final = try render(CanopyHUDCloud(activity: .thinking, animatesPoses: true))
+        #expect(bubblePixels(middle) > 0)
+        #expect(bubblePixels(final) > 3 * bubblePixels(middle))
+        for activity in [HUDActivity.working, .transcribing, .idle] {
+            let image = try render(CanopyHUDCloud(activity: activity, animatesPoses: true))
+            #expect(bubblePixels(image) == 0)
+        }
+    }
+}
