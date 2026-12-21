@@ -228,21 +228,31 @@ enum PipWatchFocus {
     private static var callbacks: [ObjectIdentifier: Callback] = [:]
 
     static func install(pid: pid_t, changed: @escaping Callback) -> Callback? {
+        install(pid: pid, observeElement: false, changed: changed)
+    }
+
+    static func install(pid: pid_t, observeElement: Bool, changed: @escaping Callback) -> Callback? {
         var result: AXObserver?
         guard AXObserverCreate(pid, { observer, _, _, _ in
             let key = ObjectIdentifier(observer)
             MainActor.assumeIsolated { PipWatchFocus.callbacks[key]?() }
         }, &result) == .success, let observer = result else { return nil }
         let app = AXUIElementCreateApplication(pid)
-        let name = kAXFocusedWindowChangedNotification as CFString
-        guard AXObserverAddNotification(observer, app, name, nil) == .success else { return nil }
+        let window = kAXFocusedWindowChangedNotification as CFString
+        let element = kAXFocusedUIElementChangedNotification as CFString
+        guard AXObserverAddNotification(observer, app, window, nil) == .success else { return nil }
+        if observeElement && AXObserverAddNotification(observer, app, element, nil) != .success {
+            AXObserverRemoveNotification(observer, app, window)
+            return nil
+        }
         let key = ObjectIdentifier(observer)
         callbacks[key] = changed
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
         return {
             callbacks[key] = nil
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
-            AXObserverRemoveNotification(observer, app, name)
+            AXObserverRemoveNotification(observer, app, window)
+            if observeElement { AXObserverRemoveNotification(observer, app, element) }
         }
     }
 }

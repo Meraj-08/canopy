@@ -59,6 +59,24 @@ struct VoiceRouteTests {
         #expect(try event("task_failed") == .error("Retry in writing"))
     }
 
+    @Test func draftOfferOnlyDecodesBoundedCommandOnTheMatchingSession() throws {
+        let recording = UUID()
+        func parse(_ offer: [String: String], session: String = "expected",
+                   expected: String? = "expected") throws -> BrainServerEvent? {
+            let encoded = try JSONSerialization.data(withJSONObject: [
+                "type": "voice.draft.offer", "session": session, "data": offer
+            ])
+            return BrainServerEvent.parse(jsonString: String(decoding: encoded, as: UTF8.self), expectedSession: expected)
+        }
+        let data = ["recording_id": recording.uuidString, "command": "open_safari"]
+        #expect(try parse(data) == .voiceDraftOffer(recording: recording, command: .safari))
+        #expect(try parse(data, session: "old") == nil)
+        #expect(try parse(data, expected: nil) == nil)
+        #expect(try parse(data.merging(["transcript": "Never disclose this"]) { old, _ in old }) == nil)
+        #expect(try parse(["recording_id": "invalid", "command": "open_safari"]) == nil)
+        #expect(try parse(["recording_id": recording.uuidString, "command": "open_passwords"]) == nil)
+    }
+
     @Test func onlyExactIdentityConfirmsCapture() throws {
         let route = VoiceRoute(selection: UUID(), language: "auto")
         func parse(_ fields: [String: Any], provider: String = "whisper.cpp") throws -> BrainServerEvent? {

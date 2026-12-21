@@ -22,6 +22,7 @@ from ..guardrails import VoiceEvidence
 from ..live import LiveSession, LiveState
 from ..multilingual import written_reply
 from ..providers import BudgetGuard
+from .reviewed_draft import reviewable_command
 from .stt import MAX_CLIP_SECONDS, LocalWhisperSTT, OpenAIWhisperSTT, STTResult
 from .utterance import VoiceContext, VoiceIntentKind, classify_utterance
 from .whisper_server import WhisperCppServerSTT
@@ -90,6 +91,7 @@ class VoiceInput:
         on_stop: Callable[[str], Awaitable[None]] | None = None,
         on_dictation: Callable[[str, VoiceContext], Awaitable[None]] | None = None,
         lesson_active: Callable[[], bool] | None = None,
+        on_draft_offer: Callable[[str], Awaitable[bool]] | None = None,
         stt: Transcriber | None = None,
         local_only: bool = False,
         egress: EgressPolicy | None = None,
@@ -102,6 +104,7 @@ class VoiceInput:
         self.on_stop = on_stop
         self.on_dictation = on_dictation
         self.lesson_active = lesson_active
+        self.on_draft_offer = on_draft_offer
         self.stt = (
             stt
             if stt is not None
@@ -368,6 +371,10 @@ class VoiceInput:
             elif intent.reason == "no_dictation_target" and self.on_dictation:
                 await self.on_dictation(result.text, context)
             else:
+                if self.on_draft_offer and result.backend == "whisper.cpp":
+                    if offer := reviewable_command(result.text, context, intent):
+                        if await self.on_draft_offer(offer):
+                            return
                 await self.on_error(intent.written_reply)
         except Exception:
             if self._current(epoch):
