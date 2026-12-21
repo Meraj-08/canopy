@@ -61,6 +61,7 @@ public enum BrainServerEvent: Sendable, Equatable {
     case voiceStopped(message: String)
     case voiceUnavailable(String)
     case voiceFeedback(String)
+    case voiceDraftOffer(recording: UUID, command: VoiceDraftCommand)
     case voiceOut(pcm16: Data, seq: UInt32)
     case observationHeld(generation: UInt64, reason: String)
     case plannerModelSwitch(id: UUID, status: String, model: PlannerModelSelection?, code: String?)
@@ -198,6 +199,12 @@ public enum BrainServerEvent: Sendable, Equatable {
                 return .voiceReady(route)
             }
             return .liveState(state)
+        case "voice.draft.offer":
+            guard expectedSession != nil, data.count == 2,
+                  let raw = data["recording_id"] as? String, let recording = UUID(uuidString: raw),
+                  let id = data["command"] as? String, let command = VoiceDraftCommand(rawValue: id)
+            else { return nil }
+            return .voiceDraftOffer(recording: recording, command: command)
         case "observation.held":
             let gen = (data["capture_generation"] as? NSNumber)?.uint64Value ?? 0
             let reason = (data["reason"] as? String) ?? CaptureInvalidationReason.captureHeld.rawValue
@@ -634,7 +641,7 @@ public actor BrainConnection {
         try await sendEnvelope(type: "action.result", data: result.wire(id: id))
     }
 
-    public func setLive(_ enabled: Bool, route: VoiceRoute? = nil) async throws {
+    public func setLive(_ enabled: Bool, route: VoiceRoute? = nil, reviewDraft: Bool = false) async throws {
         guard !enabled || !voiceRefreshUnavailable else {
             throw BrainProtocolError.invalidEnvelope("Update Canopy Brain to confirm the voice route before listening")
         }
@@ -646,7 +653,11 @@ public actor BrainConnection {
             throw BrainProtocolError.invalidEnvelope("A new authenticated voice session is required")
         }
         voiceGate = .pending(route)
-        try await sendEnvelope(type: "live.start", data: ["language_hint": route.language, "voice_route": route.wire])
+        var data: [String: Any] = ["language_hint": route.language, "voice_route": route.wire]
+        if reviewDraft && route.language == "en" && routeHandshake?.localOnly == true {
+            data["review_draft"] = true
+        }
+        try await sendEnvelope(type: "live.start", data: data)
     }
 
     public func sendUndoRequest() async throws {

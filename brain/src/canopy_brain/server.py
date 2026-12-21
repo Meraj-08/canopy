@@ -1732,12 +1732,28 @@ class CanopyBrainServer:
                     return
                 if session.stopped or asyncio.current_task().cancelling():
                     return
+            async def draft_offer(command: str) -> bool:
+                # Offer disclosure is local, requires the authenticated recording
+                # and never enters the planner or the observation/action path.
+                if (session.stopped or not session.mic_authorized or current_lesson
+                        or (worker and not worker.done()) or session.review is not None
+                        or not session.scope_id or not session.active_app or session.scan_status != "complete"
+                        or session.transient_layer or session.capture_held or session.scope_revoked
+                        or session.observation_invalidated.is_set() or session.has_secure_control()
+                        or challenge_visible(session.elements)):
+                    return False
+                await emit("voice.draft.offer", {"recording_id": selected["recording_id"], "command": command})
+                return True
+
+            can_offer_draft = (selected is not None and selected["language_hint"] == "en"
+                               and data.get("review_draft") is True and session.local_only)
             voice = VoiceInput(
                 session.live,
                 on_command=lambda text: start(text, speech=True),
                 lesson_active=lambda: current_lesson is not None,
                 on_interrupt=interrupt,
                 on_error=voice_feedback,
+                on_draft_offer=draft_offer if can_offer_draft else None,
                 on_stop=spoken_stop,
                 on_dictation=voice_dictation,
                 **({"stt": recognizer} if recognizer else {}),

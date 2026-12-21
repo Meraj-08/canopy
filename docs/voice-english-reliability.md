@@ -29,3 +29,34 @@ For the separate holdout, copy `benchmarks/voice-trials-v13/english-holdout.json
 ## Measurement limits
 
 The fixtures run the signed Whisper binary, actual continuous Python recognition and routing, and the Swift reviewed transcript decision against synthesized audio. They use an in-memory editor review and never dispatch to the desktop. They do not establish microphone accuracy, user-visible response timing, native editor effects, or the V14 human qualification gate.
+
+### Review a low-confidence continuous command
+
+With **Local only** enabled and English selected for the verified local Whisper
+route, the listening HUD can offer **Review voice suggestion**. It appears only
+for an addressed, final utterance with passing acoustic evidence that missed
+recognition confidence. A matching, safe foreground accessibility window and
+working focus notifications are required.
+
+Only fixed app-launch and scroll command IDs cross the authenticated local
+socket. The suggestion stays hidden until you choose to review it. You can edit
+it to a supported command and submit through the usual preview or run button.
+The normal action permissions and approvals still apply. Discard, Stop, focus
+change, context loss, and the 20-second review deadline clear the suggestion.
+Private conversations keep the ordinary written refusal.
+
+Replay the same captured recognition outputs and verify the same PCM through the
+production VAD and offer selection. This diagnostic makes no recognizer calls and
+writes no new score:
+
+```sh
+PYTHONPATH=brain/src python scripts/replay-english-review-offers.py \
+  --journal /path/to/final-continuous.jsonl --pcm-bank /path/to/pcm
+```
+
+The measured Base journal yielded six matching offers in 60 continuous cells
+and zero different offers. The 60 reviewed cells already had the reviewed-input
+path. The six were both Calculator and Safari conditions, quiet scroll down,
+and noisy Preview. The replay assumes the native privacy/focus prerequisites
+and measures potential offers. It does not measure reveal, user correction,
+actual dispatch, or verification of any desktop effect.

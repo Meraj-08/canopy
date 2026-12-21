@@ -200,7 +200,11 @@ struct CanopyHUD: View {
         }
         .onChange(of: liveSession.activeMode) { _, _ in appNotesEditor.reset() }
         .onChange(of: expanded) { _, expanded in
-            if !expanded { appNotesEditor.reset(); liveSession.pipWatch.dismiss() }
+            if !expanded {
+                appNotesEditor.reset()
+                liveSession.pipWatch.dismiss()
+                if liveSession.voiceDraftReview.stage == .editing { liveSession.discardVoiceDraft() }
+            }
             focusComposer()
         }
         .onChange(of: voiceAvailable) { _, available in
@@ -279,6 +283,16 @@ struct CanopyHUD: View {
                 pendingReview: liveSession.pendingApproval,
                 showsDetails: editor.showsRunDetails
             )
+            if liveSession.voiceDraftReview.stage == .available {
+                Button("Review voice suggestion") {
+                    if liveSession.revealVoiceDraft() { focusComposer() }
+                }
+                .buttonStyle(.link)
+            }
+            if liveSession.voiceDraftReview.stage == .editing {
+                Text("Check the suggested command before submitting.")
+                    .foregroundStyle(Color.commandDetail(scheme)).font(.caption)
+            }
             if !canStop {
                 AppNotesReviewView(session: liveSession, notes: appNotes,
                                    conversations: liveSession.conversations, draft: draft, editor: appNotesEditor)
@@ -355,7 +369,16 @@ struct CanopyHUD: View {
             }
             optionsMenu
             workspaceButton
-            if liveSession.waitingForLessonClick {
+            if liveSession.voiceDraftReview.stage == .editing {
+                TextField("Voice suggestion", text: $draft.text)
+                    .textFieldStyle(.plain)
+                    .focused($fieldFocused)
+                    .accessibilityLabel("Edit voice suggestion")
+                Button("Discard", action: liveSession.discardVoiceDraft)
+                Button(submitTitle, action: submit)
+                    .buttonStyle(SubmitGoalStyle())
+                    .disabled(!canSubmit)
+            } else if liveSession.waitingForLessonClick {
                 TextField("Actually, you do it", text: $draft.text)
                     .textFieldStyle(.plain)
                     .focused($fieldFocused)
