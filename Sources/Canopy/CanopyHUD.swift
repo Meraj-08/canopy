@@ -355,7 +355,20 @@ struct CanopyHUD: View {
             }
             optionsMenu
             workspaceButton
-            Spacer(minLength: 0)
+            if liveSession.waitingForLessonClick {
+                TextField("Actually, you do it", text: $draft.text)
+                    .textFieldStyle(.plain)
+                    .focused($fieldFocused)
+                    .accessibilityLabel("Type Actually, you do it and press Return to request handoff")
+                    .onSubmit {
+                        if liveSession.waitingForLessonClick { submit() }
+                    }
+                Button("You do it") { liveSession.requestLessonHandoff() }
+                    .buttonStyle(SubmitGoalStyle())
+                    .help("Ask Pip to take over from this step")
+            } else {
+                Spacer(minLength: 0)
+            }
             if liveSession.pendingApproval != nil {
                 Button("Review") {
                     expanded = false
@@ -529,7 +542,7 @@ struct CanopyHUD: View {
     }
 
     private func focusComposer() {
-        fieldFocused = expanded && !capturingVoice && !liveSession.isRunning
+        fieldFocused = expanded && !capturingVoice && (!liveSession.isRunning || liveSession.waitingForLessonClick)
     }
 
     private func reviewTranscript(_ text: String) {

@@ -638,6 +638,18 @@ class TestServerRealtimeHintsIntegration(unittest.IsolatedAsyncioTestCase):
                                            session=sid).to_json())
                     self.assertEqual((await self.receive(ws)).data["reason"], "scope_invalidated")
 
+    async def test_ax_invalidation_stops_hints_and_requires_a_new_screen_binding(self):
+        self.fx.script.clear()
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fixture-key-not-real"}):
+            async with websockets.connect(self.url) as ws:
+                sid, _ = await self._create_session(ws)
+                await self.start_screen(ws, sid)
+                await ws.send(Envelope("ax.invalidated", {}, session=sid).to_json())
+                self.assertEqual((await self.receive(ws)).data["reason"], "ax_invalidated")
+                await ws.send(Envelope("realtime.hints.start", self.screen_start, session=sid).to_json())
+                self.assertEqual((await self.receive(ws)).data["code"], "capture_blocked")
+                await self.start_screen(ws, sid)
+
     async def test_slow_setup_can_be_stopped_without_blocking_desktop(self):
         waiting, cancelled = asyncio.Event(), asyncio.Event()
 

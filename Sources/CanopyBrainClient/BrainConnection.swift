@@ -47,6 +47,7 @@ public enum BrainServerEvent: Sendable, Equatable {
     case drawElement(revision: UUID, ref: Int, kind: String)
     case drawAnnotation(revision: UUID, id: String, kind: String, x: Double, y: Double, width: Double, height: Double, label: String?)
     case clearOverlay(revision: UUID?)
+    case lesson(LessonEvent)
     case voiceObservation(requestID: String)
     case editReadbackAcknowledged(Data)
     case execute(DesktopAction)
@@ -121,7 +122,10 @@ public enum BrainServerEvent: Sendable, Equatable {
             guard let value = raw as? String, let revision = UUID(uuidString: value) else { return nil }
             return .clearOverlay(revision: revision)
 
+        case "lesson.approval":
+            return LessonEvent.parse(type, data: data)
         case "ax.query":
+            if data["purpose"] as? String == "lesson" { return LessonEvent.parse(type, data: data) }
             guard data["purpose"] as? String == "voice",
                   let id = data["request_id"] as? String, id.utf8.count == 32,
                   id.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
@@ -148,11 +152,15 @@ public enum BrainServerEvent: Sendable, Equatable {
             }
             return .statusUpdate((data["reason"] as? String) ?? "Window undo unavailable")
         case "task.started":
+            if data["lesson_id"] != nil { return LessonEvent.parse(type, data: data) }
             guard let raw = data["mode"] as? String, let mode = BrainExecutionMode(rawValue: raw)
             else { return .error("Invalid task mode") }
             return .taskStarted(mode: mode, target: data["target_app"] as? String)
         case "task.updated":
             let task = (data["task"] as? [String: Any]) ?? data
+            if task["lesson_id"] != nil || data["route"] as? String == "lesson" {
+                return LessonEvent.parse(type, data: task)
+            }
             guard let status = task["status"] as? String else { return nil }
             let summary = task["summary"] as? String
             if data["route"] as? String == "planner",
@@ -289,6 +297,7 @@ public actor BrainConnection {
         confirmations: Bool = true,
         reportTaskStarts: Bool = false,
         refreshVoice: Bool = false,
+        lessons: Bool = false,
         micAuthorized: Bool = false,
         screenAuthorized: Bool = false,
         maxSpendUSD: Double? = nil,
@@ -328,7 +337,7 @@ public actor BrainConnection {
                 "ax.query", "ax.elements", "ax.verify", "live",
                 "draw", "routines", "permits.hmac", "undo.window",
                 "privacy.shield", "budget.guard", "capture.invalidation", "planner.model.switch"
-            ] + (reportTaskStarts ? ["task.started"] : []) + (refreshVoice ? ["voice.observe", "voice.route.v1"] : [])
+            ] + (lessons ? ["lesson.v1"] : []) + (reportTaskStarts ? ["task.started"] : []) + (refreshVoice ? ["voice.observe", "voice.route.v1"] : [])
         ]
         let hintCapabilities = ["realtime.hints.v1", "realtime.hints.text.v1"]
         if writtenHintOnly { payload["capabilities"] = hintCapabilities }
@@ -468,6 +477,22 @@ public actor BrainConnection {
         try await sendEnvelope(type: "planner.model.switch", data: data)
     }
 
+    package func resumeLesson() async throws {
+        try await sendEnvelope(type: "lesson.resume", data: [:])
+    }
+
+    package func handoffLesson(_ id: UUID) async throws {
+        try await sendEnvelope(type: "lesson.handoff", data: ["lesson_id": id.uuidString.lowercased()])
+    }
+
+    public func checkLesson(_ id: UUID) async throws {
+        try await sendEnvelope(type: "lesson.check", data: ["lesson_id": id.uuidString.lowercased()])
+    }
+
+    public func replyToLessonReview(_ id: String, approved: Bool) async throws {
+        try await sendEnvelope(type: "confirm.reply", data: ["review_id": id, "approved": approved])
+    }
+
     public func sendTextRequest(_ text: String) async throws {
         try await sendEnvelope(type: "input.text.append", data: ["text": text])
     }
@@ -477,7 +502,8 @@ public actor BrainConnection {
                                binding: CaptureGrantBinding? = nil,
                                micAuthorized: Bool? = nil,
                                screenAuthorized: Bool? = nil,
-                               observation: DesktopObservation? = nil) async throws {
+                               observation: DesktopObservation? = nil,
+                               lesson: LessonEvidence? = nil) async throws {
         let encoded = try JSONEncoder().encode(elements)
         let jsonArray = try JSONSerialization.jsonObject(with: encoded)
         var data: [String: Any] = ["elements": jsonArray]
@@ -498,6 +524,7 @@ public actor BrainConnection {
             if binding.isRevoked { data["scope_revoked"] = true }
         }
         if let observation { addObservationMetadata(observation, to: &data) }
+        lesson?.add(to: &data)
         try await sendEnvelope(type: "ax.elements", data: data)
     }
 
@@ -528,7 +555,8 @@ public actor BrainConnection {
                                   guidanceRevision: UUID? = nil,
                                   binding: CaptureGrantBinding? = nil,
                                   micAuthorized: Bool? = nil,
-                                  screenAuthorized: Bool? = nil) async throws {
+                                  screenAuthorized: Bool? = nil,
+                                  lesson: LessonEvidence? = nil) async throws {
         var data: [String: Any] = ["request_id": id]
         if let micAuthorized { data["mic_authorized"] = micAuthorized }
         if let screenAuthorized { data["screen_authorized"] = screenAuthorized }
@@ -550,6 +578,7 @@ public actor BrainConnection {
             data["elements"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(observation.elements))
             if let sequence = frame?.seq ?? frameSequence { data["frame_seq"] = sequence }
         }
+        lesson?.add(to: &data)
         try await sendEnvelope(type: "ax.result", data: data)
         if observation != nil, let frame, !Task.isCancelled {
             try await sendScreenFrame(jpeg: frame.jpeg, seq: frame.seq)

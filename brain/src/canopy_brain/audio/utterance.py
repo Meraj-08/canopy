@@ -27,6 +27,7 @@ class VoiceContext:
     bystander: bool = False
     active_goal: bool = False
     dictating: bool = False
+    lesson_active: bool = False
     focused_editor: str | None = None  # Caller supplies a verified editor identity.
 
 
@@ -97,13 +98,19 @@ def classify_utterance(
         return confirm("partial_or_invalid_transcript")
     if context.bystander or _BYSTANDER.search(clean):
         return confirm("bystander")
-    if not (awake or context.push_to_talk or context.dictating):
+    from ..lesson import request
+    lesson = request(transcript)
+    addressed = awake or bool(re.match(r"^pip[,.:! ]", transcript.strip(), re.I))
+    lesson_turn = (lesson == "teach" and addressed) or (lesson == "handoff" and context.lesson_active)
+    if not (awake or context.push_to_talk or context.dictating or lesson_turn):
         return confirm("voice_gate_closed")
     if reason := context.evidence.rejection_reason():
         return confirm(reason)
     if _UNCERTAIN.search(text):
         return confirm("uncertain_transcript")
 
+    if lesson_turn and not context.dictating:
+        return VoiceIntent(VoiceIntentKind.DESKTOP_COMMAND, language, "", "lesson", payload=transcript)
     directed = awake or context.push_to_talk
     if prefix := _DICTATION_PREFIX.match(text):
         literal = text[prefix.end():]

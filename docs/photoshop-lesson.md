@@ -1,0 +1,54 @@
+# Photoshop lesson on authenticated loopback
+
+Negotiate `task.started`, `voice.observe` and `lesson.v1`. The client must
+also negotiate the normal verified voice route before continuous recording.
+The dedicated lesson bypasses planning. The user can type or say
+“Pip, teach me how to remove the background in Photoshop.” Speech must
+pass the normal final transcript, confidence and noise checks.
+
+1. Brain emits `task.started` with `lesson_id` (UUID), `target_app`,
+   `mode`, `origin` (typed, voice, check or resume) and `handoff`. Each
+   `ax.query` carries a new `request_id`, `purpose: lesson`, `origin`,
+   `handoff` and `revalidate`.
+2. Reply with a matching fresh `ax.result`. Require a complete scan of
+   `com.adobe.Photoshop`, a stable UUID `scope_id`, positive `window_id`,
+   increasing `capture_generation`, and opaque `lesson_document_id` derived
+   locally from the document identity. Never send the document path.
+3. `task.updated.task` includes `lesson_id`, `step`, `status`, `summary`,
+   and the observed `ref` while waiting. After a user click, send
+   `lesson.check` with the same `lesson_id` for another turn. A click
+   alone cannot advance the lesson. Each change must reveal the next
+   unique enabled AXButton in order, Properties → Quick Actions →
+   Remove Background. A lesson may begin at an already visible button.
+4. Only the transition from Remove Background to a newly visible unique
+   AXStaticText “Background Removed” with native `lesson_status_verified`
+   set to true and the old button absent can complete the lesson. The
+   native verifier must distinguish a Photoshop status from document
+   content. A mask alone is insufficient. This contract does not establish
+   that a given Photoshop release exposes this evidence.
+
+## Taking over
+
+“Actually, you do it.” requests the current step. The HUD button sends
+`lesson.handoff` with only the active `lesson_id`. A Guide or dry-run
+session can return `switch_required` only after checking the same control
+again. The Mac requires existing Drive consent, confirmations and an
+explicit switch approval. It stops live sharing and opens a new Drive
+connection with a new grant. An empty `lesson.resume` requests a new
+observation. The Mac compares the document, window, step and control
+geometry before sending `lesson.handoff` for the new ID. No review,
+reference or permit survives the switch.
+
+For each remaining step, obtain a fresh matching observation. Brain sends
+`lesson.approval` with the exact proposed command, label, scope, window,
+document, lesson and one-use review ID. The Mac shows the document, action
+and expected effect. Reply with `confirm.reply` containing only `review_id`
+and boolean `approved`. Approval expires after 30 seconds. A second query
+with `revalidate: true` must prove the unchanged control and document at a
+new generation before Brain signs `action.execute`. The native executor
+must still check the exact approved command and target before pressing.
+
+Send a fresh `ax.elements` with the same evidence fields and `cmd_id`, then
+a verified `action.result` for that command. Only a verified transition
+permits the next offer. No attempted step is dispatched twice. Stop or
+disconnect cancels the pending work. An uncertain effect needs inspection.

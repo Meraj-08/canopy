@@ -80,6 +80,7 @@ public struct HumanTakeoverConfig: Sendable, Equatable {
 public final class HumanTakeoverDetector: @unchecked Sendable {
     private struct State {
         var config: HumanTakeoverConfig
+        var lessonWaiting = false
         var armed: Bool = false
         var lastCursorPoint: CGPoint?
         var pointerAnchor: CGPoint?
@@ -100,6 +101,13 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
                 state.pointerAnchor = state.lastCursorPoint
             }
             state.reviewWindow = number.map(Int64.init)
+        }
+    }
+
+    func setLessonWaiting(_ waiting: Bool) {
+        lock.withLock {
+            $0.lessonWaiting = waiting
+            $0.pointerAnchor = $0.lastCursorPoint
         }
     }
 
@@ -186,7 +194,7 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
                 state.lastSyntheticAtMs = nowMs
                 return nil
             }
-            guard state.armed else {
+            guard state.armed, !state.lessonWaiting else {
                 state.lastCursorPoint = point
                 return nil
             }
@@ -251,7 +259,7 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
                 state.pointerAnchor = point
                 return nil
             }
-            guard state.armed else { return nil }
+            guard state.armed, !state.lessonWaiting else { return nil }
             let event = TakeoverEvent(
                 kind: .mouseClick,
                 timestampMs: nowMs,
@@ -304,7 +312,7 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
                     return event
                 }
             }
-            guard state.armed else { return nil }
+            guard state.armed, !state.lessonWaiting else { return nil }
             let event = TakeoverEvent(
                 kind: .keyPress,
                 timestampMs: nowMs,

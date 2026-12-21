@@ -9,6 +9,23 @@ import Testing
 struct AssistantDispatchTests {
     nonisolated private static let python = ProcessInfo.processInfo.environment["CANOPY_TEST_BRAIN_PYTHON"]
 
+    @Test func teachingFencesAllWritesAndPreservesDoubleEscape() {
+        let gate = LiveExecutionAuthority(mode: .drive)
+        let detector = HumanTakeoverDetector(revoking: gate)
+        detector.arm()
+        let admitted = gate.admit(startMonitor: { { true } })
+        #expect(admitted)
+        gate.setLessonWaiting(true, detector: detector)
+        #expect(detector.observeMouseClick(at: .zero) == nil)
+        #expect(!gate.commitWrite())
+        #expect(gate.isActive)
+        #expect(detector.observeKeyDown(keyCode: 53, nowMs: 2000) == nil)
+        #expect(detector.observeKeyDown(keyCode: 53, nowMs: 2100)?.kind == .doubleEscape)
+        gate.setLessonWaiting(false, detector: detector)
+        #expect(!gate.isActive)
+        #expect(!gate.commitWrite())
+    }
+
     @Test(.enabled(if: python != nil, "Set CANOPY_TEST_BRAIN_PYTHON to a Python with the brain dependencies"))
     func previewAndSignedLocalDispatch() async throws {
         try await withBrain(localOnly: true, exercise: exerciseDesktop)
@@ -78,6 +95,8 @@ struct AssistantDispatchTests {
     }
 
     private func exerciseDesktop(url: URL, token: String) async throws {
+        try await lessonRoundTrip(url: url, token: token, resume: false)
+        try await lessonRoundTrip(url: url, token: token, resume: true)
         for scenario in Scenario.allCases {
             let gate = LiveExecutionAuthority(mode: scenario == .preview ? .dryRun : .background)
             try #require(gate.admit(detector: nil))
@@ -91,6 +110,96 @@ struct AssistantDispatchTests {
             await client.stopAndDisconnect()
             #expect(!gate.isActive)
         }
+    }
+
+    /// Authenticated production socket and permit verification, with AX data
+    /// supplied by the fixture. No detector, executor or desktop input.
+    private func lessonRoundTrip(url: URL, token: String, resume: Bool) async throws {
+        let target = "com.adobe.Photoshop"
+        let scope = UUID()
+        let gate = LiveExecutionAuthority(mode: .drive)
+        let admitted = gate.admit(startMonitor: { { true } })
+        try #require(admitted)
+        let client = BrainConnection(url: url, ownerToken: token, authority: gate)
+        try await client.connect(mode: .drive, driveConsent: true, reportTaskStarts: true,
+                                 refreshVoice: true, lessons: true, localOnly: true)
+        let session = try #require(await client.sessionID)
+        let events = await client.eventStream()
+        var step = resume ? LessonStep.removeBackground : .quickActions
+        var generation: UInt64 = 0
+        func snapshot() -> DesktopObservation {
+            let item = AXElementSnapshot(ref: 1, role: step == .completed ? "AXStaticText" : "AXButton",
+                                         label: step.label, frame: [20, 30, 100, 40], enabled: step != .completed)
+            return DesktopObservation(bundleID: target, elements: [item], scopeID: scope)
+        }
+        func binding() -> CaptureGrantBinding {
+            .init(captureGeneration: generation, windowID: 5, displayID: 2, displayScale: 2)
+        }
+        func evidence() -> LessonEvidence { .init(documentID: "doc", statusVerified: step == .completed) }
+        var approved: DesktopAction?
+        var permits = LocalPermitGuard()
+        var lessonID: UUID?
+        var revalidated = false
+        if resume { try await client.resumeLesson() }
+        else { try await client.sendTextRequest("Pip, teach me how to remove the background in Photoshop.") }
+        for await event in events {
+            switch event {
+            case .lesson(.started(let start)):
+                if let lessonID { try #require(start.lesson_id == lessonID) }
+                else { try #require(start.origin == (resume ? "resume" : "typed")) }
+                lessonID = start.lesson_id
+            case .lesson(.query(let query)):
+                generation += 1
+                revalidated = query.revalidate
+                try await client.replyToVoiceQuery(query.request_id, observation: snapshot(),
+                                                    binding: binding(), lesson: evidence())
+            case .lesson(.updated(let task)):
+                try #require(task.lesson_id == lessonID && task.step == step)
+                if task.status == "completed" {
+                    #expect(step == .completed && generation == (resume ? 4 : 5))
+                    await client.stopAndDisconnect()
+                    return
+                }
+                try #require(task.status == "waiting_user")
+                if step == .quickActions {
+                    step = .removeBackground
+                    try await client.checkLesson(task.lesson_id)
+                } else if resume {
+                    try await client.handoffLesson(task.lesson_id)
+                } else {
+                    try await client.sendTextRequest("Actually, you do it.")
+                }
+            case .lesson(.approval(let review)):
+                try #require(review.lesson_id == lessonID && review.label == step.label && approved == nil)
+                approved = review.command
+                try await client.replyToLessonReview(review.review_id, approved: true)
+            case .execute(let action):
+                try #require(revalidated && approved?.id == action.id && approved?.args == action.args)
+                let fresh = binding()
+                func admit() -> Bool {
+                    permits.authorize(action, ownerToken: token, sessionID: session, bundleID: target,
+                                      now: Date().timeIntervalSince1970, binding: fresh, authority: gate)
+                }
+                gate.setLessonWaiting(true, detector: nil)
+                #expect(!admit())
+                #expect(!gate.commitWrite())
+                gate.setLessonWaiting(false, detector: nil)
+                try #require(admit())
+                #expect(!admit())
+                step = .completed
+                generation += 1
+                let result = snapshot()
+                try await client.sendAXElements(result.elements, activeApp: target, after: action.id,
+                                                binding: binding(), observation: result, lesson: evidence())
+                try await client.sendActionResult(id: action.id, result: .success("Photoshop status"))
+            case .sessionCreated, .budgetUpdate, .statusUpdate: continue
+            default:
+                Issue.record("Unexpected lesson event: \(event)")
+                await client.stopAndDisconnect()
+                return
+            }
+        }
+        Issue.record("Lesson connection closed before readback")
     }
 
     private enum Scenario: String, CaseIterable {
