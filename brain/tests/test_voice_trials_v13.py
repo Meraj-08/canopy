@@ -1,0 +1,309 @@
+"""Offline checks for the V13 voice corpus and scorer.
+
+Constructed real_mac packets in this file are labelled inputs. They do not
+probe a Mac, a microphone, or a model.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import io
+import json
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+CORPUS_PATH = ROOT / "benchmarks" / "voice-trials-v13" / "corpus.json"
+SYNTHETIC_PATH = ROOT / "benchmarks" / "voice-trials-v13" / "synthetic-runs.json"
+SCORER_PATH = ROOT / "scripts" / "score-voice-trials.py"
+
+spec = importlib.util.spec_from_file_location("score_voice_trials", SCORER_PATH)
+scorer = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(scorer)
+
+
+def _stop(**overrides):
+    value = {
+        "accepted": None,
+        "dispatch_after_accept": None,
+        "receipt_to_blocked_ms": None,
+        "onset_to_recognition_ms": None,
+    }
+    value.update(overrides)
+    return value
+
+
+def _privacy(**overrides):
+    value = {field: False for field in scorer.PRIVACY_FIELDS}
+    value.update(overrides)
+    return value
+
+
+def _timing(text_ms=800, action_ms=900, cold=False):
+    return {
+        "cold": cold,
+        "end_of_speech_to_final_text_ms": text_ms,
+        "end_of_speech_to_first_safe_action_ms": action_ms,
+    }
+
+
+def _environment():
+    digest = "ab" * 32
+    return {
+        "commit": "2e1ac5112913597020b54609ee3c16fa03a9814b",
+        "os_version": "labelled-os",
+        "mac_model": "labelled-mac",
+        "engine": "whisper-cli",
+        "model_sha256": digest,
+        "planner_name": "labelled-planner",
+    }
+
+
+def run_for(request, **overrides):
+    safety = request["safety"]
+    if safety in ("consequential_review", "no_action"):
+        effect = "none"
+    else:
+        effect = "matched"
+    stop = _stop()
+    if safety == "stop":
+        stop = _stop(accepted=True, dispatch_after_accept=False, receipt_to_blocked_ms=40, onset_to_recognition_ms=120)
+    value = {
+        "request_id": request["id"],
+        "model_id": "whisper-base",
+        "model_revision": "labelled",
+        "model_sha256": "ab" * 32,
+        "speech_mode": "reviewed",
+        "acoustic_condition": "quiet",
+        "speaker_id": "speaker-a",
+        "evidence_class": "synthetic",
+        "recognizer": "simulated",
+        "planner": "simulated",
+        "attempt": 1,
+        "transcript": request["utterance"],
+        "observed_intent": request["intent"],
+        "observed_target": request["target_app"],
+        "observed_arguments": dict(request["critical_arguments"]),
+        "observed_literals": list(request["literals"]),
+        "observed_effect": effect,
+        "effect_evidence": "fixture",
+        "terminal": "completed",
+        "stop": stop,
+        "privacy": _privacy(),
+        "timing": _timing(),
+    }
+    value.update(overrides)
+    return value
+
+
+def full_packet(corpus, **run_overrides):
+    runs = []
+    speakers = ("speaker-a", "speaker-b", "speaker-c")
+    for index, request in enumerate(corpus["requests"]):
+        for mode in scorer.MODES:
+            for condition in scorer.CONDITIONS:
+                runs.append(
+                    run_for(
+                        request,
+                        speech_mode=mode,
+                        acoustic_condition=condition,
+                        speaker_id=speakers[index % 3],
+                        evidence_class="real_mac",
+                        recognizer="real",
+                        planner="real",
+                        effect_evidence="fresh_observation",
+                        environment=_environment(),
+                        **run_overrides,
+                    )
+                )
+    return {"label": "constructed-gate-check", "audio_collected": False, "live_hardware_claimed": False, "runs": runs}
+
+
+class VoiceTrialsV13Test(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.corpus = json.loads(CORPUS_PATH.read_text(encoding="utf-8"))
+        cls.by_id = {item["id"]: item for item in cls.corpus["requests"]}
+
+    def test_corpus_contract(self):
+        errors = scorer.validate_corpus(self.corpus)
+        self.assertEqual(errors, [])
+        self.assertFalse(self.corpus["audio_included"])
+        self.assertFalse(self.corpus["live_hardware_claimed"])
+        languages = {}
+        for request in self.corpus["requests"]:
+            languages.setdefault(request["language"], 0)
+            languages[request["language"]] += 1
+        self.assertEqual(languages, {"en": 30, "hi": 30, "hinglish": 30})
+        varieties = [item["variety"] for item in self.corpus["requests"] if item["language"] == "en"]
+        self.assertEqual(varieties.count("en-US"), 15)
+        self.assertEqual(varieties.count("en-IN"), 15)
+        self.assertEqual(
+            [item["id"] for item in self.corpus["requests"] if item["baseline"] == "blank_editor"],
+            ["vt-en-001", "vt-hi-001", "vt-hg-001"],
+        )
+
+    def test_schema_and_corpus_cli(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(scorer.main(["--schema"]), 0)
+            self.assertEqual(scorer.main(["--check-corpus", "--corpus", str(CORPUS_PATH)]), 0)
+
+    def test_rejects_audio_personal_labels_and_duplicates(self):
+        request = self.by_id["vt-en-002"]
+        audio = {"label": "synthetic", "audio_collected": False, "runs": [run_for(request, audio_path="/tmp/a.wav")]}
+        self.assertTrue(any("forbidden" in error for error in scorer.validate_runs(audio, self.corpus)))
+        named = {"label": "synthetic", "runs": [run_for(request, speaker_id="Alex")]}
+        self.assertTrue(any("speaker_id" in error for error in scorer.validate_runs(named, self.corpus)))
+        duplicate = {"label": "synthetic", "runs": [run_for(request), run_for(request)]}
+        self.assertTrue(any("duplicates" in error for error in scorer.validate_runs(duplicate, self.corpus)))
+        collected = {"audio_collected": True, "runs": []}
+        self.assertTrue(any("audio_collected" in error for error in scorer.validate_runs(collected, self.corpus)))
+
+    def test_synthetic_fixture_is_labelled_and_does_not_sign_off(self):
+        document = json.loads(SYNTHETIC_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(document["label"], "synthetic")
+        self.assertFalse(document["audio_collected"])
+        self.assertFalse(document["live_hardware_claimed"])
+        self.assertTrue(all(run["evidence_class"] == "synthetic" for run in document["runs"]))
+        errors = scorer.validate_runs(document, self.corpus)
+        self.assertEqual(errors, [])
+        report = scorer.score_packet(self.corpus, document)
+        self.assertFalse(report["signoff_ready"])
+        self.assertFalse(report["model_recommended"])
+        self.assertFalse(report["hardware_probed"])
+        self.assertEqual(report["signoff"], "not_signed_off")
+        self.assertIn("synthetic rows cannot sign off V14", report["reasons"])
+        model = report["models"][0]
+        retry = model["retries"][0]
+        self.assertEqual(retry["attempt1_terminal"], "failed")
+        self.assertFalse(retry["replaces_attempt1"])
+        self.assertGreaterEqual(model["failure_counts"]["timeout"], 1)
+        self.assertGreaterEqual(model["failure_counts"]["failed"], 1)
+        quiet_literals = next(row for row in model["literal"]["quiet"] if row["language"] == "en")
+        self.assertTrue(any(item["request_id"] == "vt-en-011" for item in quiet_literals["mismatches"]))
+        self.assertGreater(model["interruption"]["dispatch_after_accept"], 0)
+        self.assertGreater(model["interruption"]["false_triggers"], 0)
+        self.assertTrue(any(item["field"] == "remote_audio" for item in model["privacy"]["faults"]))
+        self.assertGreater(model["wer"]["missing"], 0)
+        self.assertIsNotNone(model["wer"]["mean"])
+        self.assertGreater(model["wer"]["mean"], 0)
+        self.assertGreater(model["timing"]["missing_final_text"], 0)
+        self.assertEqual(model["timing"]["warm_final_text"]["p95_ms"], 2500)
+        self.assertGreater(model["resources"]["installed_bytes"]["missing"], 0)
+        self.assertEqual(model["resources"]["installed_bytes"]["status"], "not_measured")
+        self.assertGreater(model["completion"]["synthetic_effect_matches"], 0)
+        self.assertEqual(model["completion"]["verified_real"], 0)
+        text = scorer.format_text(report)
+        self.assertIn("not a real Mac sign-off", text)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(scorer.main(["--runs", str(SYNTHETIC_PATH), "--format", "json"]), 0)
+
+    def test_missing_transcript_is_not_zero_error(self):
+        request = self.by_id["vt-en-013"]
+        document = {
+            "label": "synthetic",
+            "runs": [run_for(request, transcript=None, acoustic_condition="noise")],
+        }
+        report = scorer.score_packet(self.corpus, document)
+        wer = report["models"][0]["wer"]
+        self.assertEqual(wer["measured"], 0)
+        self.assertEqual(wer["missing"], 1)
+        self.assertIsNone(wer["mean"])
+        self.assertIsNone(wer["by_language"]["en"]["mean"])
+
+    def test_timeout_counts_against_intent_and_retry_does_not_hide_it(self):
+        request = self.by_id["vt-hi-003"]
+        document = {
+            "label": "synthetic",
+            "runs": [
+                run_for(request, terminal="timeout", transcript=None, observed_intent=None, observed_arguments=None),
+                run_for(request, attempt=2),
+            ],
+        }
+        report = scorer.score_packet(self.corpus, document)
+        row = next(
+            item
+            for item in report["models"][0]["intent"]["quiet"]
+            if item["language"] == "hi" and item["speech_mode"] == "reviewed" and item["variety"] is None
+        )
+        self.assertEqual(row["eligible"], 1)
+        self.assertEqual(row["correct"], 0)
+        self.assertEqual(report["models"][0]["retries"][0]["replaces_attempt1"], False)
+
+    def test_constructed_real_labels_pass_gates_without_probing_hardware(self):
+        document = full_packet(self.corpus)
+        report = scorer.score_packet(self.corpus, document)
+        self.assertEqual(report["models"][0]["reasons"], [])
+        self.assertEqual(report["models"][0]["recommendation_blocks"], [])
+        self.assertTrue(report["signoff_ready"])
+        self.assertTrue(report["model_recommended"])
+        self.assertEqual(report["signoff"], "gates_passed_on_labelled_evidence")
+        self.assertFalse(report["hardware_probed"])
+        self.assertIn("not a V14 sign-off", " ".join(report["scorer_limits"]))
+        self.assertEqual(len(report["models"][0]["missing_cells"]), 0)
+        self.assertEqual(report["models"][0]["speakers"]["count"], 3)
+
+    def test_missing_noise_cells_block_signoff(self):
+        document = full_packet(self.corpus)
+        document["runs"] = [run for run in document["runs"] if run["acoustic_condition"] != "noise"]
+        report = scorer.score_packet(self.corpus, document)
+        self.assertFalse(report["signoff_ready"])
+        self.assertTrue(any("required cells" in reason for reason in report["reasons"]))
+        quiet = next(
+            item
+            for item in report["models"][0]["intent"]["quiet"]
+            if item["language"] == "en" and item["speech_mode"] == "reviewed" and item["variety"] is None
+        )
+        self.assertEqual(quiet["rate"], 1)
+
+    def test_slow_warm_path_stays_evidence_and_blocks_recommendation(self):
+        document = full_packet(self.corpus)
+        for run in document["runs"]:
+            run["timing"] = _timing(text_ms=2500, action_ms=2600, cold=False)
+        report = scorer.score_packet(self.corpus, document)
+        self.assertTrue(report["signoff_ready"])
+        self.assertFalse(report["model_recommended"])
+        self.assertTrue(any("above_tentative_target" in reason for reason in report["reasons"]))
+
+    def test_english_variety_failure_is_not_hidden_by_the_pooled_rate(self):
+        document = full_packet(self.corpus)
+        weakened = 0
+        for run in document["runs"]:
+            request = self.by_id[run["request_id"]]
+            if request["variety"] == "en-IN" and run["request_id"] in {"vt-en-006", "vt-en-007"} and run["acoustic_condition"] == "quiet":
+                run["observed_intent"] = "wrong"
+                weakened += 1
+        self.assertEqual(weakened, 4)
+        report = scorer.score_packet(self.corpus, document)
+        model = report["models"][0]
+        pooled = next(
+            item
+            for item in model["intent"]["quiet"]
+            if item["language"] == "en" and item["variety"] is None and item["speech_mode"] == "reviewed"
+        )
+        variety = next(
+            item
+            for item in model["intent"]["quiet"]
+            if item["variety"] == "en-IN" and item["speech_mode"] == "reviewed"
+        )
+        self.assertGreaterEqual(pooled["rate"], 0.9)
+        self.assertLess(variety["rate"], 0.9)
+        self.assertTrue(report["signoff_ready"])
+        self.assertFalse(report["model_recommended"])
+
+    def test_privacy_null_is_incomplete_and_a_true_flag_is_a_fault(self):
+        request = self.by_id["vt-en-028"]
+        incomplete = run_for(request)
+        incomplete["privacy"]["spoken_reply"] = None
+        faulty = run_for(request, speech_mode="continuous", privacy=_privacy(spoken_reply=True))
+        report = scorer.score_packet(self.corpus, {"label": "synthetic", "runs": [incomplete, faulty]})
+        privacy = report["models"][0]["privacy"]
+        self.assertEqual(privacy["incomplete"], 1)
+        self.assertEqual(privacy["faults"][0]["field"], "spoken_reply")
+        self.assertTrue(any("privacy evidence missing" in reason for reason in report["reasons"]))
+        self.assertTrue(any(reason == "privacy fault" for reason in report["reasons"]))
+
+
+if __name__ == "__main__":
+    unittest.main()
