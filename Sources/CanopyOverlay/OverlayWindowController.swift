@@ -257,7 +257,7 @@ public final class OverlayWindowController {
     private let state = OverlayRenderState()
 
     private var monitor: Task<Void, Never>?
-    private let schedule: (@escaping @MainActor () -> Void) -> Task<Void, Never>
+    private let schedule: (@escaping @MainActor () -> Void, @escaping @MainActor () -> Void) -> Task<Void, Never>
     private let target: () -> (identity: UUID, frame: CGRect)?
     private let displays: () -> [OverlayDisplay]
     private let panel: OverlayPanel
@@ -276,8 +276,20 @@ public final class OverlayWindowController {
 
     init(target: @escaping () -> (identity: UUID, frame: CGRect)?, invalidateGuidance: @escaping () -> Void,
          displays: @escaping () -> [OverlayDisplay], panel: OverlayPanel,
-         schedule: @escaping (@escaping @MainActor () -> Void) -> Task<Void, Never> = { tick in
+         schedule: @escaping (@escaping @MainActor () -> Void, @escaping @MainActor () -> Void) -> Task<Void, Never> = { tick, scroll in
              Task { @MainActor in
+                 guard !Task.isCancelled else { return }
+                 let global = NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel) { _ in
+                     MainActor.assumeIsolated { scroll() }
+                 }
+                 let local = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
+                     MainActor.assumeIsolated { scroll() }
+                     return event
+                 }
+                 defer {
+                     if let global { NSEvent.removeMonitor(global) }
+                     if let local { NSEvent.removeMonitor(local) }
+                 }
                  while !Task.isCancelled {
                      do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
                      guard !Task.isCancelled else { return }
@@ -330,9 +342,11 @@ public final class OverlayWindowController {
     public func show(on screen: NSScreen? = NSScreen.main) {
         clearGuidance()
         refreshGeometry(show: true, fallback: screen.flatMap { OverlayDisplay.identifier($0) })
-        // No input, observation requests or microphone callbacks drive this clock.
         if monitor == nil {
-            monitor = schedule { [weak self] in self?.refreshTarget() }
+            monitor = schedule({ [weak self] in self?.refreshTarget() }, { [weak self] in
+                guard let self, state.hasActiveGuidance else { return }
+                clearGuidance()
+            })
         }
     }
 
@@ -378,6 +392,7 @@ public final class OverlayWindowController {
     /// status update or observation-only recovery can never authorize a draw.
     public func beginGuidance() -> UUID? {
         refreshTarget()
+        if state.hasActiveGuidance { clearGuidance() }
         return state.beginGuidance(now: .now)
     }
 
@@ -570,7 +585,19 @@ public final class OverlayWindowController {
         caption: String? = nil
     ) -> Bool {
         refreshTarget()
+        guard panel.visible, panel.capabilities.isStrictlyNonFocusStealingClickThrough else {
+            state.clearGuidePip(revision: revision)
+            return false
+        }
         return state.showGuidePip(nearAXFrame: frame, revision: revision, phase: phase, caption: caption, now: .now)
+    }
+
+    /// Reports whether the exact waiting cue still renders in the current target geometry.
+    /// The caller must separately revalidate AX evidence and capture consent.
+    public func isGuidePipCurrent(nearAXFrame frame: CGRect, revision: UUID) -> Bool {
+        refreshTarget()
+        return panel.visible && panel.capabilities.isStrictlyNonFocusStealingClickThrough &&
+            state.isGuidePipCurrent(nearAXFrame: frame, revision: revision, now: .now)
     }
 
     @objc private func screensChanged(_ notification: Notification) {
@@ -758,6 +785,9 @@ final class OverlayRenderState: ObservableObject {
     private var verified = false
     private var guidance: (revision: UUID, expires: ContinuousClock.Instant)?
     private var guidePipExpires: ContinuousClock.Instant?
+    private var guidePipAXFrame: CGRect?
+
+    var hasActiveGuidance: Bool { guidance != nil }
 
     @discardableResult
     func revoke(revision: UUID? = nil, reason: GuidanceClearReason = .targetInvalidated) -> Bool {
@@ -828,7 +858,7 @@ final class OverlayRenderState: ObservableObject {
         guard verified, placement.display != nil else { return nil }
         // Independent of the local binding, process, window and display IDs.
         let revision = UUID()
-        clearGuidePip()
+        if hasActiveGuidance { revoke() }
         guidance = (revision, now + .seconds(6))
         lastClearReason = nil
         return revision
@@ -865,6 +895,7 @@ final class OverlayRenderState: ObservableObject {
             return false
         }
         let cue = GuidePipCue(target: target, placement: placement, phase: phase, caption: caption)
+        guidePipAXFrame = frame
         if guidePip != cue {
             guidePipExpires = phase == .verified ? now + .seconds(2) : nil
             guidePip = cue
@@ -872,8 +903,15 @@ final class OverlayRenderState: ObservableObject {
         return true
     }
 
-    private func clearGuidePip() {
+    func isGuidePipCurrent(nearAXFrame frame: CGRect, revision: UUID, now: ContinuousClock.Instant) -> Bool {
+        guard let cue = guidePip, cue.phase == .waitingForClick, guidePipAXFrame == frame else { return false }
+        return elementRect(frame, revision: revision, now: now) == cue.target
+    }
+
+    func clearGuidePip(revision: UUID? = nil) {
+        guard revision == nil || guidance?.revision == revision else { return }
         guidePipExpires = nil
+        guidePipAXFrame = nil
         if guidePip != nil { guidePip = nil }
     }
 
@@ -935,8 +973,10 @@ final class OverlayRenderState: ObservableObject {
     func annotationRect(_ unit: CGRect, revision: UUID, now: ContinuousClock.Instant) -> CGRect? {
         guard verified, let guidance, guidance.revision == revision, now < guidance.expires,
               unit.size.width > 0, unit.size.height > 0,
-              CGRect(x: 0, y: 0, width: 1, height: 1).contains(unit) else { return nil }
-        return placement.annotationRect(unit)
+              CGRect(x: 0, y: 0, width: 1, height: 1).contains(unit),
+              let display = placement.display, let window = visibleLocalWindowRect(display: display),
+              let rect = placement.annotationRect(unit), window.contains(rect) else { return nil }
+        return rect
     }
 
     func refresh(on screens: [OverlayDisplay], primaryTop: CGFloat?, axWindow: CGRect?,

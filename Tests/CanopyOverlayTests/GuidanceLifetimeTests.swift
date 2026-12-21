@@ -5,9 +5,14 @@ import Testing
 @MainActor
 private final class TestPanel: OverlayPanel {
     var visible = false
+    var ignoresMouseEvents = true
     var frame: CGRect?
     var state: OverlayRenderState?
     var shows = 0
+    var capabilities: OverlayPanelCapabilities {
+        OverlayPanelCapabilities(ignoresMouseEvents: ignoresMouseEvents, isNonActivating: true,
+                                 canBecomeKey: false, canBecomeMain: false)
+    }
     func present(frame: CGRect, orderFront: Bool, state: OverlayRenderState) {
         self.state = state
         self.frame = frame
@@ -30,12 +35,17 @@ private final class Fixture {
     var identity = UUID()
     var frame: CGRect? = CGRect(x: 20, y: 20, width: 500, height: 400)
     var tick: (@MainActor () -> Void)?
+    var scroll: (@MainActor () -> Void)?
     var store = AnnotationStore()
     lazy var controller = OverlayWindowController(
         target: { [unowned self] in frame.map { (identity, $0) } },
         invalidateGuidance: { [unowned self] in store.clearAll() },
         displays: { [unowned self] in screens }, panel: panel,
-        schedule: { [unowned self] tick in self.tick = tick; return Task {} }
+        schedule: { [unowned self] tick, scroll in
+            self.tick = tick
+            self.scroll = scroll
+            return Task {}
+        }
     )
     let unit = CGRect(x: 0.2, y: 0.2, width: 0.25, height: 0.25)
 
@@ -44,7 +54,7 @@ private final class Fixture {
         let revision = try #require(controller.beginGuidance())
         #expect(revision != identity)
         let rect = try #require(controller.annotationRect(unit, revision: revision))
-        store.add(ScreenAnnotation(kind: .box, rect: rect))
+        store.add(ScreenAnnotation(kind: .box, rect: rect, targetRevision: revision))
         controller.update(annotations: store.items, companion: CompanionModel())
         return revision
     }
@@ -52,6 +62,41 @@ private final class Fixture {
 
 @MainActor
 struct GuidanceLifetimeTests {
+    @Test func freshRevisionAndScrollRetirePublishedMarkersAndTheProducerStore() throws {
+        let f = Fixture()
+        let old = try f.bindAndDraw()
+        let oldItems = f.store.items
+        let fresh = try #require(f.controller.beginGuidance())
+        #expect(f.store.items.isEmpty)
+        f.controller.update(annotations: oldItems, companion: CompanionModel())
+        #expect(f.panel.state?.annotations.isEmpty == true)
+
+        let target = CGRect(x: 75, y: 100, width: 80, height: 30)
+        #expect(f.controller.showGuidePip(nearAXFrame: target, revision: fresh))
+        #expect(f.controller.isGuidePipCurrent(nearAXFrame: target, revision: fresh))
+        #expect(!f.controller.isGuidePipCurrent(nearAXFrame: target.offsetBy(dx: 0.1, dy: 0), revision: fresh))
+        #expect(f.controller.panelCapabilities.isStrictlyNonFocusStealingClickThrough)
+        f.scroll?()
+        #expect(f.panel.state?.guidePip == nil)
+        #expect(!f.controller.isGuidePipCurrent(nearAXFrame: target, revision: fresh))
+        #expect(!f.controller.showGuidePip(nearAXFrame: target, revision: old))
+    }
+
+    @Test func rejectsDisplayAnnotationsOutsideTheObservedWindow() throws {
+        let f = Fixture()
+        let revision = try f.bindAndDraw()
+        let elsewhere = CGRect(x: 0.75, y: 0.75, width: 0.1, height: 0.1)
+        #expect(f.controller.annotationRect(elsewhere, revision: revision) == nil)
+    }
+
+    @Test func neverShowsAGuideCueOnAPanelThatInterceptsClicks() throws {
+        let f = Fixture()
+        let revision = try f.bindAndDraw()
+        f.panel.ignoresMouseEvents = false
+        let target = CGRect(x: 75, y: 100, width: 80, height: 30)
+        #expect(!f.controller.showGuidePip(nearAXFrame: target, revision: revision))
+        #expect(f.panel.state?.guidePip == nil)
+    }
     @Test func elementGuidanceIsDisplayLocalAndRevisionBound() throws {
         let f = Fixture()
         f.frame = CGRect(x: 850, y: 30, width: 400, height: 300)

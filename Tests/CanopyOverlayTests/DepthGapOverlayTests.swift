@@ -83,7 +83,7 @@ private final class MixedDPIGuidanceFixture {
         invalidateGuidance: { [unowned self] in store.clearAll(reason: .targetInvalidated) },
         displays: { [unowned self] in screens },
         panel: panel,
-        schedule: { [unowned self] tick in self.tick = tick; return Task {} }
+        schedule: { [unowned self] tick, _ in self.tick = tick; return Task {} }
     )
 }
 

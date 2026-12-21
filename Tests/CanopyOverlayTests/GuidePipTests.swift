@@ -23,6 +23,30 @@ struct GuidePipPlacementTests {
 
 @MainActor
 struct GuidePipLifetimeTests {
+    @Test func negativeOriginAndDisplayMoveInvalidateTheOldCue() throws {
+        let state = OverlayRenderState()
+        let identity = UUID()
+        let primary = CGRect(x: 0, y: 0, width: 800, height: 600)
+        let secondary = CGRect(x: -800, y: 80, width: 800, height: 600)
+        let screens = [
+            OverlayDisplay(id: 1, frame: primary, visibleFrame: primary, safeTop: 0),
+            OverlayDisplay(id: 2, frame: secondary, visibleFrame: secondary, safeTop: 0, scale: 2)
+        ]
+        let window = CGRect(x: -720, y: 0, width: 600, height: 400)
+        let target = CGRect(x: -470, y: 130, width: 48, height: 28)
+        let now = ContinuousClock.now
+        state.refresh(on: screens, primaryTop: 600, axWindow: window, identity: identity, now: now,
+                      show: true, invalidateGuidance: {})
+        let revision = try #require(state.beginGuidance(now: now))
+        #expect(state.showGuidePip(nearAXFrame: target, revision: revision, phase: .waitingForClick, now: now))
+        #expect(state.guidePip?.target == CGRect(x: 330, y: 210, width: 48, height: 28))
+        state.refresh(on: screens, primaryTop: 600, axWindow: window.offsetBy(dx: 800, dy: 0),
+                      identity: identity, now: now, invalidateGuidance: {})
+        #expect(state.guidePip == nil)
+        #expect(!state.showGuidePip(nearAXFrame: target.offsetBy(dx: 800, dy: 0), revision: revision,
+                                    phase: .waitingForClick, now: now))
+    }
+
     @Test func rejectsStaleRevisionsAndTracksFreshTargetEvidence() throws {
         let state = OverlayRenderState()
         let identity = UUID()

@@ -11,6 +11,28 @@ struct WindowCaptureScopeTests {
         .init(pid: 11, bundle: bundle, bounds: frame, layer: 0)
     }
 
+    @Test func scopedImagePointMapsCropAndPaddingAtANegativeDisplayOrigin() {
+        let crop = CGRect(x: 50, y: 30, width: 600, height: 400)
+        let size = CGSize(width: 1_200, height: 800)
+        let expected = CGPoint(x: frame.minX + 250, y: frame.minY + 130)
+        #expect(scope.axPoint(fromImagePixel: CGPoint(x: 400, y: 200),
+                              imageSizePx: size, windowCrop: crop) == expected)
+
+        // Half the encoded scale and asymmetric padding preserve the same point.
+        let paddedSize = CGSize(width: 700, height: 460)
+        let content = CGRect(x: 40, y: 20, width: 600, height: 400)
+        #expect(scope.axPoint(fromImagePixel: CGPoint(x: 240, y: 120),
+                              imageSizePx: paddedSize, windowCrop: crop, imageContent: content) == expected)
+        for point in [CGPoint(x: 39, y: 120), CGPoint(x: 240, y: 19), CGPoint(x: 640, y: 120)] {
+            #expect(scope.axPoint(fromImagePixel: point, imageSizePx: paddedSize,
+                                  windowCrop: crop, imageContent: content) == nil)
+        }
+        #expect(scope.axPoint(fromImagePixel: CGPoint(x: 240, y: 120), imageSizePx: paddedSize,
+                              windowCrop: crop.offsetBy(dx: 100, dy: 0), imageContent: content) == nil)
+        #expect(scope.axPoint(fromImagePixel: CGPoint(x: 240, y: 120), imageSizePx: paddedSize,
+                              windowCrop: crop, imageContent: content.offsetBy(dx: 100, dy: 0)) == nil)
+    }
+
     @Test func axOnlyRefreshRequiresTheSameNativeWindowAndSurface() {
         let captured = WindowCaptureScope(pid: 11, bundle: bundle, windowID: 41, bounds: frame)
         #expect(scope.revalidatedAXScope(previous: captured, sameWindow: true, sameSurface: true) == captured)

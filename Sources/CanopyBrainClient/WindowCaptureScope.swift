@@ -132,22 +132,28 @@ public struct WindowCaptureScope: Sendable, Equatable {
         return true
     }
 
-    /// Converts top-left window JPEG image pixel coordinates into global AX points for `visual_click`,
-    /// accounting for `maxDimensionPx` downscaling relative to `bounds.size`.
-    public func axPoint(fromImagePixel pixelPoint: CGPoint, imageSizePx: CGSize) -> CGPoint? {
-        guard !bounds.isEmpty, !bounds.isNull, !bounds.isInfinite,
-              bounds.width > 0, bounds.height > 0,
-              imageSizePx.width > 0, imageSizePx.height > 0,
+    /// Maps the JPEG content to global AX points. Crops are in window-local points
+    /// and the usable image rectangle excludes padding in encoded pixels.
+    /// The caller must first verify that this capture's scope is still current.
+    public func axPoint(fromImagePixel pixelPoint: CGPoint, imageSizePx: CGSize,
+                        windowCrop: CGRect? = nil, imageContent: CGRect? = nil) -> CGPoint? {
+        let window = CGRect(origin: .zero, size: bounds.size)
+        let image = CGRect(origin: .zero, size: imageSizePx)
+        let crop = windowCrop ?? window
+        let content = imageContent ?? image
+        guard [bounds, crop, content, image].allSatisfy({ rect in
+            !rect.isInfinite && rect.origin.x.isFinite && rect.origin.y.isFinite &&
+                rect.size.width > 0 && rect.size.height > 0 &&
+                rect.maxX.isFinite && rect.maxY.isFinite
+        }), window.contains(crop), image.contains(content),
               pixelPoint.x.isFinite, pixelPoint.y.isFinite,
-              pixelPoint.x >= 0, pixelPoint.y >= 0,
-              pixelPoint.x < imageSizePx.width, pixelPoint.y < imageSizePx.height else {
+              pixelPoint.x >= content.minX, pixelPoint.y >= content.minY,
+              pixelPoint.x < content.maxX, pixelPoint.y < content.maxY else {
             return nil
         }
-        let scaleX = bounds.width / imageSizePx.width
-        let scaleY = bounds.height / imageSizePx.height
         return CGPoint(
-            x: bounds.minX + pixelPoint.x * scaleX,
-            y: bounds.minY + pixelPoint.y * scaleY
+            x: bounds.minX + crop.minX + (pixelPoint.x - content.minX) / content.width * crop.width,
+            y: bounds.minY + crop.minY + (pixelPoint.y - content.minY) / content.height * crop.height
         )
     }
 

@@ -137,9 +137,11 @@ struct LessonSample: Equatable {
     /// A new Drive session has new AX references. Only identity, never a
     /// previous reference, permission, or approval, survives this comparison.
     func matchesAfterSwitch(_ previous: Self) -> Bool {
-        workflow == previous.workflow && bundle == previous.bundle &&
+        scope != previous.scope && workflow == previous.workflow && bundle == previous.bundle &&
             document == previous.document && window == previous.window &&
-            step == previous.step && frame == previous.frame && step != .completed
+            step == previous.step && frame == previous.frame && step != .completed &&
+            control.role == previous.control.role && control.label == previous.control.label &&
+            expectedEffect == previous.expectedEffect
     }
 }
 
