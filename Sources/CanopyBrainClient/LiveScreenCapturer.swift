@@ -261,7 +261,10 @@ public actor LiveScreenCapturer {
             _ = invalidate(reason: .scopeRevoked)
             return .blocked(.scopeRevoked)
         }
+        let request = generation
         let privacy = await pipeline.privacyFilter
+        guard !Task.isCancelled, request == generation, activeScope == previous,
+              !isHeld, !isRevoked else { return .blocked(.staleGeneration) }
         if let candidates {
             guard let index = candidateScope.match(candidates, filter: privacy),
                   previous.canRecoverLayout(against: candidates[index], filter: privacy) else {
@@ -270,8 +273,10 @@ public actor LiveScreenCapturer {
                 return .blocked(reason)
             }
         }
-        _ = authorizeScope(candidateScope)
+        let recovery = authorizeScope(candidateScope)
         await pipeline.resetForNewSession()
+        guard !Task.isCancelled, recovery == generation, activeScope == candidateScope,
+              !isHeld, !isRevoked else { return .blocked(.staleGeneration) }
         return try await captureIfAuthorized(
             scope: candidateScope,
             candidates: candidates,

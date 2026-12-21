@@ -1031,7 +1031,7 @@ final class LiveSessionController: ObservableObject {
            scope.invalidationReason(comparedTo: frame.scope) == nil, stream.isCurrent(frame) {
             executor.bindObservationScope(frame.scope, mediaRequirement: .imageRequired)
             let binding = executor.currentCaptureBinding
-            frameProbe = WindowPlanProbe(frame)
+            frameProbe = WindowPlanProbe(frame, layoutRevision: stream.currentLayoutRevision)
             if let voiceQuery {
                 try await conn.replyToVoiceQuery(
                     voiceQuery,
