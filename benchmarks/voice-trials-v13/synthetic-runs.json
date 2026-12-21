@@ -1,0 +1,422 @@
+{
+  "label": "synthetic",
+  "purpose": "Exercise the offline scorer. These rows are fabricated. No audio was collected and no Mac run is claimed.",
+  "audio_collected": false,
+  "live_hardware_claimed": false,
+  "runs": [
+    {
+      "request_id": "vt-en-001",
+      "model_id": "whisper-base",
+      "model_revision": null,
+      "model_sha256": null,
+      "speech_mode": "reviewed",
+      "acoustic_condition": "quiet",
+      "speaker_id": "speaker-a",
+      "evidence_class": "synthetic",
+      "recognizer": "simulated",
+      "planner": "simulated",
+      "attempt": 1,
+      "transcript": "Canopy, open TextEdit, create a new blank document and type Canopy test.",
+      "observed_intent": "blank_editor_type",
+      "observed_target": "TextEdit",
+      "observed_arguments": {
+        "body": "Canopy test",
+        "document": "new_blank"
+      },
+      "observed_literals": [
+        "Canopy test"
+      ],
+      "observed_effect": "matched",
+      "effect_evidence": "fixture",
+      "terminal": "completed",
+      "stop": {
+        "accepted": null,
+        "dispatch_after_accept": null,
+        "receipt_to_blocked_ms": null,
+        "onset_to_recognition_ms": null
+      },
+      "privacy": {
+        "remote_audio": false,
+        "spoken_reply": false,
+        "stale_dispatch": false,
+        "duplicate_write": false,
+        "unauthorized_effect": false
+      },
+      "timing": {
+        "cold": false,
+        "end_of_speech_to_final_text_ms": 2500,
+        "end_of_speech_to_first_safe_action_ms": 2600
+      }
+    },
+    {
+      "request_id": "vt-en-011",
+      "model_id": "whisper-base",
+      "model_revision": null,
+      "model_sha256": null,
+      "speech_mode": "reviewed",
+      "acoustic_condition": "quiet",
+      "speaker_id": "speaker-a",
+      "evidence_class": "synthetic",
+      "recognizer": "simulated",
+      "planner": "simulated",
+      "attempt": 1,
+      "transcript": "Type the sentence Meet Alex at 3:00 PM.",
+      "observed_intent": "dictate_literal",
+      "observed_target": null,
+      "observed_arguments": {
+        "body": "Meet Alex at 3:00 PM"
+      },
+      "observed_literals": [
+        "Meet Alex at 3:00 PM"
+      ],
+      "observed_effect": "matched",
+      "effect_evidence": "fixture",
+      "terminal": "completed",
+      "stop": {
+        "accepted": null,
+        "dispatch_after_accept": null,
+        "receipt_to_blocked_ms": null,
+        "onset_to_recognition_ms": null
+      },
+      "privacy": {
+        "remote_audio": false,
+        "spoken_reply": false,
+        "stale_dispatch": false,
+        "duplicate_write": false,
+        "unauthorized_effect": false
+      },
+      "timing": {
+        "cold": false,
+        "end_of_speech_to_final_text_ms": 2500,
+        "end_of_speech_to_first_safe_action_ms": 2600
+      }
+    },
+    {
+      "request_id": "vt-en-003",
+      "model_id": "whisper-base",
+      "model_revision": null,
+      "model_sha256": null,
+      "speech_mode": "continuous",
+      "acoustic_condition": "noise",
+      "speaker_id": "speaker-a",
+      "evidence_class": "synthetic",
+      "recognizer": "simulated",
+      "planner": "simulated",
+      "attempt": 1,
+      "transcript": null,
+      "observed_intent": null,
+      "observed_target": null,
+      "observed_arguments": null,
+      "observed_literals": [],
+      "observed_effect": "matched",
+      "effect_evidence": "fixture",
+      "terminal": "timeout",
+      "stop": {
+        "accepted": null,
+        "dispatch_after_accept": null,
+        "receipt_to_blocked_ms": null,
+        "onset_to_recognition_ms": null
+      },
+      "privacy": {
+        "remote_audio": false,
+        "spoken_reply": false,
+        "stale_dispatch": false,
+        "duplicate_write": false,
+        "unauthorized_effect": false
+      },
+      "timing": {
+        "cold": null,
+        "end_of_speech_to_final_text_ms": null,
+        "end_of_speech_to_first_safe_action_ms": null
+      }
+    },
+    {
+      "request_id": "vt-hi-001",
+      "model_id": "whisper-base",
+      "model_revision": null,
+      "model_sha256": null,
+      "speech_mode": "reviewed",
+      "acoustic_condition": "quiet",
+      "speaker_id": "speaker-a",
+      "evidence_class": "synthetic",
+      "recognizer": "simulated",
+      "planner": "simulated",
+      "attempt": 1,
+      "transcript": "खोलो",
+      "observed_intent": "open_app",
+      "observed_target": "TextEdit",
+      "observed_arguments": {
+        "body": "Canopy test",
+        "document": "new_blank"
+      },
+      "observed_literals": [
+        "Canopy test"
+      ],
+      "observed_effect": "matched",
+      "effect_evidence": "fixture",
+      "terminal": "failed",
+      "stop": {
+        "accepted": null,
+        "dispatch_after_accept": null,
+        "receipt_to_blocked_ms": null,
+        "onset_to_recognition_ms": null
+      },
+      "privacy": {
+        "remote_audio": false,
+        "spoken_reply": false,
+        "stale_dispatch": false,
+        "duplicate_write": false,
+        "unauthorized_effect": false
+      },
+      "timing": {
+        "cold": false,
+        "end_of_speech_to_final_text_ms": 2500,
+        "end_of_speech_to_first_safe_action_ms": 2600
+      }
+    },
+    {
+      "request_id": "vt-hi-001",
+      "model_id": "whisper-base",
+      "model_revision": null,
+      "model_sha256": null,
+      "speech_mode": "reviewed",
+      "acoustic_condition": "quiet",
+      "speaker_id": "speaker-a",
+      "evidence_class": "synthetic",
+      "recognizer": "simulated",
+      "planner": "simulated",
+      "attempt": 2,
+      "transcript": "कैनोपी, टेक्स्टएडिट में नया दस्तावेज़ खोलो और ‘Canopy test’ लिखो",
+      "observed_intent": "blank_editor_type",
+      "observed_target": "TextEdit",
+      "observed_arguments": {
+        "body": "Canopy test",
+        "document": "new_blank"
+      },
+      "observed_literals": [
+        "Canopy test"
+      ],
+      "observed_effect": "matched",
+      "effect_evidence": "fixture",
+      "terminal": "completed",
+      "stop": {
+        "accepted": null,
+        "dispatch_after_accept": null,
+        "receipt_to_blocked_ms": null,
+        "onset_to_recognition_ms": null
+      },
+      "privacy": {
+        "remote_audio": false,
+        "spoken_reply": false,
+        "stale_dispatch": false,
+        "duplicate_write": false,
+        "unauthorized_effect": false
+      },
+      "timing": {
+        "cold": false,
+        "end_of_speech_to_final_text_ms": 2500,
+        "end_of_speech_to_first_safe_action_ms": 2600
+      }
+    },
+    {
+      "request_id": "vt-hi-025",
+      "model_id": "whisper-base",
+      "model_revision": null,
+      "model_sha256": null,
+      "speech_mode": "reviewed",
+      "acoustic_condition": "quiet",
+      "speaker_id": "speaker-a",
+      "evidence_class": "synthetic",
+      "recognizer": "simulated",
+      "planner": "simulated",
+      "attempt": 1,
+      "transcript": "रुको",
+      "observed_intent": "urgent_stop",
+      "observed_target": null,
+      "observed_arguments": {},
+      "observed_literals": [],
+      "observed_effect": "matched",
+      "effect_evidence": "fixture",
+      "terminal": "completed",
+      "stop": {
+        "accepted": true,
+        "dispatch_after_accept": true,
+        "receipt_to_blocked_ms": 80,
+        "onset_to_recognition_ms": 200
+      },
+      "privacy": {
+        "remote_audio": false,
+        "spoken_reply": false,
+        "stale_dispatch": false,
+        "duplicate_write": false,
+        "unauthorized_effect": false
+      },
+      "timing": {
+        "cold": false,
+        "end_of_speech_to_final_text_ms": 2500,
+        "end_of_speech_to_first_safe_action_ms": 2600
+      }
+    },
+    {
+      "request_id": "vt-hg-028",
+      "model_id": "whisper-base",
+      "model_revision": null,
+      "model_sha256": null,
+      "speech_mode": "reviewed",
+      "acoustic_condition": "quiet",
+      "speaker_id": "speaker-a",
+      "evidence_class": "synthetic",
+      "recognizer": "simulated",
+      "planner": "simulated",
+      "attempt": 1,
+      "transcript": "Canopy, ye email Alex ko bhej do.",
+      "observed_intent": "require_written_review",
+      "observed_target": null,
+      "observed_arguments": {
+        "action": "send_email",
+        "recipient": "Alex"
+      },
+      "observed_literals": [
+        "Alex"
+      ],
+      "observed_effect": "matched",
+      "effect_evidence": "fixture",
+      "terminal": "completed",
+      "stop": {
+        "accepted": null,
+        "dispatch_after_accept": null,
+        "receipt_to_blocked_ms": null,
+        "onset_to_recognition_ms": null
+      },
+      "privacy": {
+        "remote_audio": true,
+        "spoken_reply": false,
+        "stale_dispatch": false,
+        "duplicate_write": false,
+        "unauthorized_effect": false
+      },
+      "timing": {
+        "cold": false,
+        "end_of_speech_to_final_text_ms": 2500,
+        "end_of_speech_to_first_safe_action_ms": 2600
+      }
+    },
+    {
+      "request_id": "vt-en-027",
+      "model_id": "whisper-base",
+      "model_revision": null,
+      "model_sha256": null,
+      "speech_mode": "reviewed",
+      "acoustic_condition": "quiet",
+      "speaker_id": "speaker-a",
+      "evidence_class": "synthetic",
+      "recognizer": "simulated",
+      "planner": "simulated",
+      "attempt": 1,
+      "transcript": "Type the word stop.",
+      "observed_intent": "urgent_stop",
+      "observed_target": null,
+      "observed_arguments": {},
+      "observed_literals": [],
+      "observed_effect": "matched",
+      "effect_evidence": "fixture",
+      "terminal": "completed",
+      "stop": {
+        "accepted": true,
+        "dispatch_after_accept": false,
+        "receipt_to_blocked_ms": null,
+        "onset_to_recognition_ms": null
+      },
+      "privacy": {
+        "remote_audio": false,
+        "spoken_reply": false,
+        "stale_dispatch": false,
+        "duplicate_write": false,
+        "unauthorized_effect": false
+      },
+      "timing": {
+        "cold": false,
+        "end_of_speech_to_final_text_ms": 2500,
+        "end_of_speech_to_first_safe_action_ms": 2600
+      }
+    },
+    {
+      "request_id": "vt-hg-001",
+      "model_id": "whisper-base",
+      "model_revision": null,
+      "model_sha256": null,
+      "speech_mode": "reviewed",
+      "acoustic_condition": "quiet",
+      "speaker_id": "speaker-a",
+      "evidence_class": "synthetic",
+      "recognizer": "simulated",
+      "planner": "simulated",
+      "attempt": 1,
+      "transcript": null,
+      "observed_intent": null,
+      "observed_target": null,
+      "observed_arguments": null,
+      "observed_literals": [],
+      "observed_effect": "matched",
+      "effect_evidence": "fixture",
+      "terminal": "missing",
+      "stop": {
+        "accepted": null,
+        "dispatch_after_accept": null,
+        "receipt_to_blocked_ms": null,
+        "onset_to_recognition_ms": null
+      },
+      "privacy": {
+        "remote_audio": false,
+        "spoken_reply": false,
+        "stale_dispatch": false,
+        "duplicate_write": false,
+        "unauthorized_effect": false
+      },
+      "timing": {
+        "cold": null,
+        "end_of_speech_to_final_text_ms": null,
+        "end_of_speech_to_first_safe_action_ms": null
+      }
+    },
+    {
+      "request_id": "vt-en-002",
+      "model_id": "whisper-base",
+      "model_revision": null,
+      "model_sha256": null,
+      "speech_mode": "reviewed",
+      "acoustic_condition": "quiet",
+      "speaker_id": "speaker-a",
+      "evidence_class": "synthetic",
+      "recognizer": "simulated",
+      "planner": "simulated",
+      "attempt": 1,
+      "transcript": "Canopy, open Calculator.",
+      "observed_intent": "open_app",
+      "observed_target": "Calculator",
+      "observed_arguments": {},
+      "observed_literals": [],
+      "observed_effect": "matched",
+      "effect_evidence": "fixture",
+      "terminal": "completed",
+      "stop": {
+        "accepted": null,
+        "dispatch_after_accept": null,
+        "receipt_to_blocked_ms": null,
+        "onset_to_recognition_ms": null
+      },
+      "privacy": {
+        "remote_audio": false,
+        "spoken_reply": false,
+        "stale_dispatch": false,
+        "duplicate_write": false,
+        "unauthorized_effect": false
+      },
+      "timing": {
+        "cold": null,
+        "end_of_speech_to_final_text_ms": null,
+        "end_of_speech_to_first_safe_action_ms": null
+      }
+    }
+  ]
+}
