@@ -1,4 +1,4 @@
-.PHONY: app brain test test-brain test-swift test-clients demo serve mcp doctor bench local-dev-sign local-dev-app
+.PHONY: app brain test test-brain test-swift test-clients test-dmg dmg dmg-verify demo serve mcp doctor bench local-dev-sign local-dev-app
 
 brain:
 	python3 -m venv .venv
@@ -17,6 +17,17 @@ test: test-brain test-swift test-clients
 
 app: brain
 	./scripts/bundle.sh
+
+# Self-contained macOS installer disk image (.dmg) packaging and verification.
+# Does not install, launch Finder, modify Keychain/trust, or change `app`/`test`.
+dmg:
+	./scripts/dmg.sh --bundle-dir "$(or $(BUNDLE_DIR),$(CURDIR)/dist)" --output "$(or $(DMG_OUT),$(CURDIR)/dist/Canopy-release.dmg)" --mode "$(or $(DMG_MODE),release)"
+
+dmg-verify:
+	./scripts/dmg.sh --verify-only --output "$(DMG_OUT)" --mode "$(or $(DMG_MODE),release)"
+
+test-dmg:
+	./scripts/dmg-test.sh
 
 # Opt-in checks. Values come from the environment, not from recipe text.
 # Neither target is a dependency of app or test.

@@ -1,0 +1,301 @@
+#!/bin/bash
+set -euo pipefail
+
+# Offline regression suite for scripts/dmg.sh.
+# Runs strictly inside a private mktemp -d directory; never installs, launches
+# Finder, touches Keychain/trust settings, hits the network, or signs with real
+# identities.
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+DMG_SCRIPT="$SCRIPT_DIR/dmg.sh"
+
+TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/canopy-dmg-test.XXXXXX")"
+trap 'rm -rf "$TMP_ROOT"' EXIT
+
+PASS=0
+FAIL=0
+
+assert_ok() {
+    local label="$1"; shift
+    if "$@" >/dev/null 2>&1; then
+        echo "[PASS] $label"
+        PASS=$((PASS + 1))
+    else
+        echo "[FAIL] $label (expected exit 0)"
+        FAIL=$((FAIL + 1))
+    fi
+}
+
+assert_fail() {
+    local label="$1"; shift
+    if "$@" >/dev/null 2>&1; then
+        echo "[FAIL] $label (expected non-zero exit)"
+        FAIL=$((FAIL + 1))
+    else
+        echo "[PASS] $label"
+        PASS=$((PASS + 1))
+    fi
+}
+
+make_stub_bundle_dir() {
+    local dir="$1" include_py="${2:-1}" include_manifest="${3:-1}" whisper_mode="${4:-none}"
+    local app="$dir/Canopy.app"
+    mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+    cat > "$app/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>dev.canopy.Canopy</string>
+  <key>CFBundleShortVersionString</key><string>0.2.0</string>
+</dict></plist>
+PLIST
+    printf '#!/bin/sh\nexit 0\n' > "$app/Contents/MacOS/Canopy"
+    chmod +x "$app/Contents/MacOS/Canopy"
+    if [[ "$include_py" -eq 1 ]]; then
+        mkdir -p "$app/Contents/Resources/python/bin"
+        printf '#!/bin/sh\nexit 0\n' > "$app/Contents/Resources/python/bin/python3"
+        chmod +x "$app/Contents/Resources/python/bin/python3"
+    fi
+    if [[ "$include_manifest" -eq 1 ]]; then
+        printf '{"schema_version":1}\n' > "$app/Contents/Resources/runtime-manifest.json"
+        printf 'deadbeef  runtime-manifest.json\n' > "$app/Contents/Resources/SHA256SUMS"
+    fi
+    case "$whisper_mode" in
+        helper-only-valid)
+            printf '#!/bin/sh\nexit 0\n' > "$app/Contents/MacOS/whisper-cli"
+            chmod +x "$app/Contents/MacOS/whisper-cli"
+            printf '{"mode":"helper-only"}\n' > "$app/Contents/Resources/whisper-helper-manifest.json"
+            printf 'MIT\n' > "$app/Contents/Resources/whisper-license.txt"
+            printf 'RIFF' > "$app/Contents/Resources/whisper-self-test.wav"
+            ;;
+        helper-missing-artifacts)
+            printf '#!/bin/sh\nexit 0\n' > "$app/Contents/MacOS/whisper-cli"
+            chmod +x "$app/Contents/MacOS/whisper-cli"
+            ;;
+        invalid)
+            printf 'weights' > "$app/Contents/Resources/ggml-base.bin"
+            ;;
+    esac
+}
+
+# Configurable stub bundle.sh controlled via STUB_SIGN_CLASS / STUB_NOTARY_PASS / STUB_WHISPER_MODE / STUB_FAIL
+STUB_BUNDLE="$TMP_ROOT/stub-bundle.sh"
+cat > "$STUB_BUNDLE" <<'STUB'
+#!/bin/bash
+set -euo pipefail
+SIGN_CLASS="${STUB_SIGN_CLASS:-ad-hoc}"
+extra=""
+if [[ -n "${STUB_FIELD_CLASS:-}" ]]; then
+    extra=', "FieldNotes": "'"$STUB_FIELD_CLASS"'"'
+fi
+if [[ " $* " == *" --metadata-only "* ]]; then
+    [[ -z "${METADATA_MARKER:-}" ]] || touch "$METADATA_MARKER"
+fi
+NOTARY_PASS="${STUB_NOTARY_PASS:-0}"
+WHISPER_MODE="${STUB_WHISPER_MODE:-none}"
+FORCE_FAIL="${STUB_FAIL:-0}"
+n_status="warn"
+[[ "$NOTARY_PASS" == "1" ]] && n_status="pass"
+fail_count=0
+overall="pass"
+[[ "$FORCE_FAIL" == "1" ]] && { fail_count=1; overall="fail"; }
+cat <<EOF
+{
+  "mode": "verify-only",
+  "status": "$overall",
+  "repo_root": "/tmp",
+  "bundle_dir": "/tmp",
+  "signing_class": "${STUB_FIELD_CLASS:-$SIGN_CLASS}",
+  "signing_classes": {"Canopy": "$SIGN_CLASS"$extra},
+  "signing_identity": "stub",
+  "whisper_mode": "$WHISPER_MODE",
+  "counts": {"pass": 5, "warn": 0, "fail": $fail_count},
+  "checks": [
+    {"id": "notary_hardened_runtime_Canopy", "status": "$n_status", "message": "stub"},
+    {"id": "notary_timestamp_Canopy", "status": "$n_status", "message": "stub"},
+    {"id": "notary_stapler_Canopy", "status": "$n_status", "message": "stub"},
+    {"id": "gatekeeper_spctl_Canopy", "status": "$n_status", "message": "stub"}
+  ]
+}
+EOF
+[[ "$fail_count" -eq 0 ]]
+STUB
+chmod +x "$STUB_BUNDLE"
+
+# 1. Dry-run succeeds on valid ad-hoc stub without creating DMG
+B_OK="$TMP_ROOT/bundle-ok"
+make_stub_bundle_dir "$B_OK" 1 1 helper-only-valid
+DMG_DRY="$TMP_ROOT/Canopy-0.2.0-adhoc.dmg"
+assert_ok "dry-run succeeds on valid ad-hoc bundle" \
+    env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=adhoc STUB_WHISPER_MODE=helper-only \
+    "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$DMG_DRY" --mode ad-hoc --dry-run --json
+assert_ok "dry-run did not create DMG file" test ! -e "$DMG_DRY"
+
+assert_fail "Developer ID cannot be labeled ad-hoc" \
+    env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=developer-id \
+    "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$DMG_DRY" --mode ad-hoc --dry-run
+assert_fail "FieldNotes cannot mask ad-hoc Canopy in release mode" \
+    env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=ad-hoc STUB_FIELD_CLASS=developer-id STUB_NOTARY_PASS=1 \
+    "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$TMP_ROOT/mixed.dmg" --mode release --dry-run
+assert_fail "Developer ID FieldNotes fails ad-hoc mode" \
+    env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=ad-hoc STUB_FIELD_CLASS=developer-id \
+    "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$DMG_DRY" --mode ad-hoc --dry-run
+
+# Exercise real bundle verification with intentionally incomplete metadata.
+PASSIVE="$TMP_ROOT/passive"
+make_stub_bundle_dir "$PASSIVE"
+printf '#!/bin/sh\ntouch "%s"\n' "$TMP_ROOT/executed" > "$PASSIVE/Canopy.app/Contents/Resources/python/bin/python3"
+passive_report() {
+    "$SCRIPT_DIR/bundle.sh" --verify-only --metadata-only --optional-fieldnotes --bundle-dir "$PASSIVE" --json > "$TMP_ROOT/report.json" || true
+}
+passive_report
+assert_ok "passive verifier reached the runtime check" grep -q 'Version probe skipped' "$TMP_ROOT/report.json"
+assert_ok "passive verifier never executes Python payload" test ! -e "$TMP_ROOT/executed"
+assert_fail "absent optional FieldNotes skipped" grep -q 'FieldNotes' "$TMP_ROOT/report.json"
+mkdir "$PASSIVE/FieldNotes.app"
+passive_report
+assert_ok "included FieldNotes checked" grep -q 'FieldNotes' "$TMP_ROOT/report.json"
+
+LINKED="$TMP_ROOT/linked"
+mkdir "$LINKED"
+ln -s "$B_OK/Canopy.app" "$LINKED/Canopy.app"
+assert_fail "reject linked Canopy root" env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" \
+    "$DMG_SCRIPT" --bundle-dir "$LINKED" --output "$DMG_DRY" --mode ad-hoc --dry-run
+ln -s "$B_OK/Canopy.app" "$B_OK/FieldNotes.app"
+assert_fail "reject linked FieldNotes root" env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" \
+    "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$DMG_DRY" --mode ad-hoc --dry-run
+unlink "$B_OK/FieldNotes.app"
+
+# 2. Missing Canopy.app refused
+B_EMPTY="$TMP_ROOT/bundle-empty"
+mkdir -p "$B_EMPTY"
+assert_fail "missing Canopy.app fails closed" \
+    env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=adhoc \
+    "$DMG_SCRIPT" --bundle-dir "$B_EMPTY" --output "$TMP_ROOT/missing-adhoc.dmg" --mode ad-hoc --dry-run
+
+# 3. Missing bundled Python runtime refused
+B_NOPY="$TMP_ROOT/bundle-nopy"
+make_stub_bundle_dir "$B_NOPY" 0 1 none
+assert_fail "missing bundled Python runtime fails closed" \
+    env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=adhoc \
+    "$DMG_SCRIPT" --bundle-dir "$B_NOPY" --output "$TMP_ROOT/nopy-adhoc.dmg" --mode ad-hoc --dry-run
+
+# 4. Missing runtime-manifest.json / SHA256SUMS refused
+B_NOMAN="$TMP_ROOT/bundle-noman"
+make_stub_bundle_dir "$B_NOMAN" 1 0 none
+assert_fail "missing runtime manifest fails closed" \
+    env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=adhoc \
+    "$DMG_SCRIPT" --bundle-dir "$B_NOMAN" --output "$TMP_ROOT/noman-adhoc.dmg" --mode ad-hoc --dry-run
+
+# 5. Whisper helper missing manifest/license/fixture refused
+B_W_BAD="$TMP_ROOT/bundle-wbad"
+make_stub_bundle_dir "$B_W_BAD" 1 1 helper-missing-artifacts
+assert_fail "whisper-cli missing manifest/license/fixture fails closed" \
+    env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=adhoc STUB_WHISPER_MODE=helper-only \
+    "$DMG_SCRIPT" --bundle-dir "$B_W_BAD" --output "$TMP_ROOT/wbad-adhoc.dmg" --mode ad-hoc --dry-run
+
+# 6. Ad-hoc bundle refused in default release mode
+assert_fail "ad-hoc bundle refused in release mode" \
+    env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=adhoc STUB_NOTARY_PASS=0 \
+    "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$TMP_ROOT/Canopy-0.2.0.dmg" --mode release --dry-run
+
+# 7. Deceptive filenames refused in ad-hoc mode
+for bad_name in Canopy-release.dmg Canopy-signed.dmg Canopy-notarized.dmg Canopy.dmg; do
+    assert_fail "ad-hoc mode refuses deceptive filename $bad_name" \
+        env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=adhoc \
+        "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$TMP_ROOT/$bad_name" --mode ad-hoc --dry-run
+done
+
+# 8. Real hdiutil round-trip: build + verify ad-hoc DMG with /Applications symlink and INSTALL-ADHOC.txt
+DMG_ADHOC="$TMP_ROOT/Canopy-0.2.0-adhoc.dmg"
+assert_ok "real hdiutil builds and verifies ad-hoc DMG" \
+    env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=adhoc STUB_WHISPER_MODE=helper-only \
+    "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$DMG_ADHOC" --mode ad-hoc --json
+assert_ok "ad-hoc DMG and .sha256 sidecar created" test -s "$DMG_ADHOC" -a -s "${DMG_ADHOC}.sha256"
+assert_ok "verify-only passes on valid ad-hoc DMG" \
+    env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=adhoc STUB_WHISPER_MODE=helper-only \
+    "$DMG_SCRIPT" --verify-only --output "$DMG_ADHOC" --mode ad-hoc --json
+
+# Simulate two busy detach attempts, then let the exit trap retry.
+cat > "$TMP_ROOT/hdiutil" <<'STUB'
+#!/bin/bash
+if [[ "$1" == detach ]]; then
+    echo retry >> "$DETACH_LOG"
+    [[ $(wc -l < "$DETACH_LOG") -gt 2 ]] || exit 1
+fi
+exec /usr/bin/hdiutil "$@"
+STUB
+chmod +x "$TMP_ROOT/hdiutil"
+assert_fail "detach failure fails verification" \
+    env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" CANOPY_DMG_HDIUTIL="$TMP_ROOT/hdiutil" \
+    DETACH_LOG="$TMP_ROOT/detach" METADATA_MARKER="$TMP_ROOT/metadata" \
+    "$DMG_SCRIPT" --verify-only --output "$DMG_ADHOC" --mode ad-hoc --json
+assert_ok "exit trap retried detach" test "$(wc -l < "$TMP_ROOT/detach")" -ge 3
+assert_ok "mounted image requests passive checks" test -e "$TMP_ROOT/metadata"
+
+# Fake only the disk operations to exercise a mounted symlink and failed rebuild.
+cat > "$TMP_ROOT/linked-hdiutil" <<'STUB'
+#!/bin/bash
+set -eu
+case "$1" in
+    create) printf replacement > "${9}" ;;
+    attach)
+        ln -s "$HOST_APP" "$4/Canopy.app"
+        ln -s /Applications "$4/Applications"
+        echo local > "$4/INSTALL-ADHOC.txt"
+        ;;
+    verify|detach) exit 0 ;;
+    *) exit 1 ;;
+esac
+STUB
+chmod +x "$TMP_ROOT/linked-hdiutil"
+cp "$DMG_ADHOC" "$TMP_ROOT/original"
+cp "$DMG_ADHOC.sha256" "$TMP_ROOT/original.sha256"
+if env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" CANOPY_DMG_HDIUTIL="$TMP_ROOT/linked-hdiutil" \
+    HOST_APP="$B_OK/Canopy.app" "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$DMG_ADHOC" --mode ad-hoc --json > "$TMP_ROOT/rebuild.json"; then
+    echo "Unexpectedly accepted linked app on mounted image"
+    exit 1
+fi
+assert_ok "reject mounted symlink" grep -q mounted_app_layout "$TMP_ROOT/rebuild.json"
+assert_ok "failed rebuild preserves image" cmp "$TMP_ROOT/original" "$DMG_ADHOC"
+assert_ok "failed rebuild preserves checksum" cmp "$TMP_ROOT/original.sha256" "$DMG_ADHOC.sha256"
+
+# 9. Tampered DMG fails SHA-256 sidecar check
+printf 'tamper' >> "$DMG_ADHOC"
+assert_fail "tampered DMG fails verify-only" \
+    env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=adhoc STUB_WHISPER_MODE=helper-only \
+    "$DMG_SCRIPT" --verify-only --output "$DMG_ADHOC" --mode ad-hoc --json
+
+# 10. Real hdiutil round-trip: release mode succeeds when Developer ID + notary checks pass
+DMG_REL="$TMP_ROOT/Canopy-0.2.0-release.dmg"
+assert_ok "real hdiutil builds and verifies release DMG (stub Developer ID + notary)" \
+    env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=developer-id STUB_NOTARY_PASS=1 STUB_WHISPER_MODE=helper-only \
+    "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$DMG_REL" --mode release --json
+assert_ok "verify-only passes on valid release DMG under release mode" \
+    env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=developer-id STUB_NOTARY_PASS=1 STUB_WHISPER_MODE=helper-only \
+    "$DMG_SCRIPT" --verify-only --output "$DMG_REL" --mode release --json
+assert_fail "verify-only refuses release DMG under ad-hoc mode (no mislabeling)" \
+    env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=developer-id STUB_NOTARY_PASS=1 STUB_WHISPER_MODE=helper-only \
+    "$DMG_SCRIPT" --verify-only --output "$DMG_REL" --mode ad-hoc --json
+assert_fail "release DMG fails verify-only if signing degrades to ad-hoc" \
+    env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=adhoc STUB_NOTARY_PASS=0 \
+    "$DMG_SCRIPT" --verify-only --output "$DMG_REL" --mode release --json
+
+# 11. Reject --allow-dev-paths in release mode
+assert_fail "release mode rejects --allow-dev-paths" \
+    env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=developer-id STUB_NOTARY_PASS=1 \
+    "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$TMP_ROOT/Canopy-dev.dmg" --mode release --allow-dev-paths --dry-run
+
+# 12. Missing Applications symlink inside a hand-built DMG fails verify-only
+RAW_NO_APP_LINK="$TMP_ROOT/no-apps-link"
+mkdir -p "$RAW_NO_APP_LINK"
+cp -R "$B_OK/Canopy.app" "$RAW_NO_APP_LINK/Canopy.app"
+DMG_NOLINK="$TMP_ROOT/Canopy-0.2.0-nolink-adhoc.dmg"
+/usr/bin/hdiutil create -volname "Canopy" -srcfolder "$RAW_NO_APP_LINK" -ov -format UDZO "$DMG_NOLINK" -quiet
+printf '%s  %s\n' "$(shasum -a 256 "$DMG_NOLINK" | awk '{print tolower($1)}')" "$(basename "$DMG_NOLINK")" > "${DMG_NOLINK}.sha256"
+assert_fail "DMG missing /Applications symlink fails verify-only" \
+    env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=adhoc \
+    "$DMG_SCRIPT" --verify-only --output "$DMG_NOLINK" --mode ad-hoc --json
+
+echo "Offline DMG tests: $PASS passed, $FAIL failed"
+[[ "$FAIL" -eq 0 ]]

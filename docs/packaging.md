@@ -155,7 +155,57 @@ Automatic updating is **not** shipped yet. Perform upgrades manually:
    (`~/Library/Application Support/Canopy` and login Keychain) and are not
    removed when swapping the `.app` bundle.
 
-## 6. Clean-Mac Human Gates (Not Verifiable Offline)
+## 6. Self-Contained Installer Disk Image (`scripts/dmg.sh`)
+
+Canopy provides a repeatable local command to package and verify a compressed
+read-only `UDZO` `.dmg` containing `Canopy.app` (and `FieldNotes.app` when
+present), an `/Applications` shortcut symlink, and a `.sha256` sidecar. It
+checks each included app against the requested signing mode using
+`scripts/bundle.sh --verify-only --optional-fieldnotes --verify-manifest --require-python --check-notary --json`.
+Build and dry-run inputs must be trusted because they probe the bundled Python version.
+Mounted images use `--metadata-only` to avoid executing payload binaries.
+The packager never installs, opens Finder, modifies Keychain/trust settings, signs, or
+hits the network.
+
+```bash
+# Run offline DMG regression tests (private mktemp -d + real hdiutil round-trip)
+make test-dmg
+
+# Dry-run validate a staged release bundle without creating a DMG
+./scripts/dmg.sh --bundle-dir <dir> --output dist/Canopy-<version>-release.dmg --mode release --dry-run --json
+
+# Package and verify a Developer ID signed & notarized release DMG (default mode)
+make dmg BUNDLE_DIR=<dir> DMG_OUT=dist/Canopy-<version>-release.dmg
+
+# Package and verify a local ad-hoc DMG (requires explicit opt-in and honest filename)
+./scripts/dmg.sh --bundle-dir <dir> --output dist/Canopy-<version>-adhoc.dmg --mode ad-hoc --json
+
+# Non-destructively verify an existing DMG and its .sha256 sidecar
+make dmg-verify DMG_OUT=dist/Canopy-<version>-release.dmg DMG_MODE=release
+```
+
+### Release vs. Ad-Hoc Labeling Rules
+
+- **`--mode release` (default):** Requires `signing_class == "developer-id"`,
+  hardened runtime, secure timestamp, and (unless `--pre-notary` is passed)
+  stapled notarization ticket and Gatekeeper pass. Rejects `--allow-dev-paths`,
+  ad-hoc/unsigned bundles, and filenames containing `adhoc`/`unsigned`.
+- **`--mode ad-hoc` (explicit opt-in):** Refuses deceptive filenames
+  (`release`, `signed`, `notarized`, `official`, `production`) and requires
+  `adhoc`, `ad-hoc`, or `local` in the filename. Stages `INSTALL-ADHOC.txt`
+  inside the disk image noting that it is not Developer ID signed or notarized
+  and that rebuilds may reset TCC permissions.
+- **Both modes:** Require bundled `Contents/Resources/python/bin/python3`,
+  valid `runtime-manifest.json` + `SHA256SUMS`, complete whisper artifacts
+  (`whisper-helper-manifest.json`, `whisper-license.txt`,
+  `whisper-self-test.wav`) when `whisper-cli` is present, an `/Applications`
+  symlink pointing strictly to `/Applications`, and a matching `.sha256`
+  sidecar.
+
+Verification mounts the DMG strictly read-only inside a private `mktemp -d`
+mountpoint (`-nobrowse -readonly`) and detaches it on exit.
+
+## 7. Clean-Mac Human Gates (Not Verifiable Offline)
 
 The following gates **cannot** be completed by offline scripts or CI without a
 Developer ID certificate and a clean macOS 14+ machine/VM:
