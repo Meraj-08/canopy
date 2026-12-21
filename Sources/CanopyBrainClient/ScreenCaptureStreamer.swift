@@ -353,8 +353,38 @@ public actor ScreenFramePipeline {
         return buffer.resume(newGeneration: true)
     }
 
+    /// A geometry update can retire pixels but cannot grant capture consent.
+    func advanceLayoutIfActive() -> Bool {
+        guard !buffer.isRevoked else { return false }
+        gate.reset()
+        buffer.advanceGeneration()
+        return true
+    }
+
     public func bufferStats() -> FrameBufferStats {
         buffer.stats
+    }
+
+    public func gateMetrics() -> (accepted: Int, deduplicated: Int, rateLimited: Int) {
+        (gate.acceptedCount, gate.deduplicatedCount, gate.rateLimitedCount)
+    }
+
+    public static func isPerceptuallyDuplicate(
+        previous: [UInt8],
+        current: [UInt8],
+        meanDiffThreshold: Double = 0.008,
+        maxCellDeltaThreshold: Int = 10
+    ) -> Bool {
+        guard previous.count == current.count, !previous.isEmpty else { return false }
+        var totalDiff = 0
+        var maxDelta = 0
+        for i in 0..<previous.count {
+            let delta = abs(Int(current[i]) - Int(previous[i]))
+            totalDiff += delta
+            if delta > maxDelta { maxDelta = delta }
+        }
+        let meanDiff = Double(totalDiff) / Double(previous.count * 255)
+        return meanDiff < meanDiffThreshold && maxDelta < maxCellDeltaThreshold
     }
 
     public static func lumaSample16x16(_ image: CGImage) -> [UInt8] {
@@ -378,13 +408,19 @@ public actor ScreenFramePipeline {
         return pixels
     }
 
-    public static func encodeJPEG(_ image: CGImage, maxDimension: Int, quality: Double) -> Data? {
+    static func jpegPixelSize(_ image: CGImage, maxDimension: Int) -> CGSize {
         let w = image.width
         let h = image.height
-        guard w > 0, h > 0 else { return nil }
+        guard w > 0, h > 0, maxDimension > 0 else { return .zero }
         let scale = min(1.0, Double(maxDimension) / Double(max(w, h)))
-        let targetW = max(1, Int(Double(w) * scale))
-        let targetH = max(1, Int(Double(h) * scale))
+        return CGSize(width: max(1, Int(Double(w) * scale)), height: max(1, Int(Double(h) * scale)))
+    }
+
+    public static func encodeJPEG(_ image: CGImage, maxDimension: Int, quality: Double) -> Data? {
+        let size = jpegPixelSize(image, maxDimension: maxDimension)
+        guard size.width > 0, size.height > 0 else { return nil }
+        let targetW = Int(size.width)
+        let targetH = Int(size.height)
 
         let rep = NSBitmapImageRep(
             bitmapDataPlanes: nil,

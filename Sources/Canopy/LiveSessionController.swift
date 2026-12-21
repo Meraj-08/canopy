@@ -1031,7 +1031,7 @@ final class LiveSessionController: ObservableObject {
            scope.invalidationReason(comparedTo: frame.scope) == nil, stream.isCurrent(frame) {
             executor.bindObservationScope(frame.scope, mediaRequirement: .imageRequired)
             let binding = executor.currentCaptureBinding
-            frameProbe = WindowPlanProbe(frame)
+            frameProbe = WindowPlanProbe(frame, layoutRevision: stream.currentLayoutRevision)
             if let voiceQuery {
                 try await conn.replyToVoiceQuery(
                     voiceQuery,
@@ -1624,7 +1624,7 @@ final class LiveSessionController: ObservableObject {
                 guard !Task.isCancelled, let self, self.connection === conn, self.taskStarted else { return }
                 guard !self.nativeActionPending, let executor = self.executor else { continue }
                 var invalid = executor.pollInvalidation(mode: self.activeMode)
-                if !invalid, .now >= nextSample, let probe = self.frameProbe, let stream = self.windowStream {
+                if !invalid, .now >= nextSample, var probe = self.frameProbe, let stream = self.windowStream {
                     nextSample = .now + .milliseconds(500)
                     invalid = !stream.owns(probe)
                     var candidate = stream.latest()
@@ -1635,9 +1635,11 @@ final class LiveSessionController: ObservableObject {
                               !self.nativeActionPending, self.observationGeneration == revision else { continue }
                         invalid = candidate == nil || !stream.owns(probe)
                     }
-                    if invalid || self.frameProbe?.inspect(candidate) == true {
+                    if invalid || stream.inspectObservedPixels(&probe, fallback: candidate) {
                         executor.holdForVisualInspection()
                         invalid = true
+                    } else {
+                        self.frameProbe = probe
                     }
                 }
                 guard invalid else { continue }

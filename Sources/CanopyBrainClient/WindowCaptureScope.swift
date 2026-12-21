@@ -99,6 +99,58 @@ public struct WindowCaptureScope: Sendable, Equatable {
         return nil
     }
 
+    /// Returns true only when `candidate` represents the exact same consented single window
+    /// (`pid`, `bundle`, non-zero `windowID`) with valid non-broadened bounds and display geometry.
+    public func canRecoverLayout(to candidate: WindowCaptureScope) -> Bool {
+        guard pid > 0, pid == candidate.pid,
+              !bundle.isEmpty, bundle == candidate.bundle,
+              windowID != 0, candidate.windowID == windowID,
+              !bounds.isEmpty, !bounds.isNull, !bounds.isInfinite,
+              !candidate.bounds.isEmpty, !candidate.bounds.isNull, !candidate.bounds.isInfinite,
+              candidate.bounds.width.isFinite, candidate.bounds.height.isFinite,
+              candidate.bounds.minX.isFinite, candidate.bounds.minY.isFinite,
+              candidate.display != nil,
+              CapturePrivacyFilter().allowsWindow(bundleID: candidate.bundle) else {
+            return false
+        }
+        return true
+    }
+
+    /// Verifies a live candidate window matches the exact same consented window ID without broadening.
+    public func canRecoverLayout(against candidate: Candidate, filter: CapturePrivacyFilter) -> Bool {
+        guard candidate.layer == 0,
+              pid > 0, candidate.pid == pid,
+              !bundle.isEmpty, candidate.bundle == bundle,
+              windowID != 0, candidate.windowID == windowID,
+              !candidate.hasSecureContent,
+              Self.allowsText(candidate.title),
+              !candidate.bounds.isEmpty, !candidate.bounds.isNull, !candidate.bounds.isInfinite,
+              candidate.display != nil,
+              filter.allowsWindow(bundleID: bundle) else {
+            return false
+        }
+        return true
+    }
+
+    /// Converts top-left window JPEG image pixel coordinates into global AX points for `visual_click`,
+    /// accounting for `maxDimensionPx` downscaling relative to `bounds.size`.
+    public func axPoint(fromImagePixel pixelPoint: CGPoint, imageSizePx: CGSize) -> CGPoint? {
+        guard !bounds.isEmpty, !bounds.isNull, !bounds.isInfinite,
+              bounds.width > 0, bounds.height > 0,
+              imageSizePx.width > 0, imageSizePx.height > 0,
+              pixelPoint.x.isFinite, pixelPoint.y.isFinite,
+              pixelPoint.x >= 0, pixelPoint.y >= 0,
+              pixelPoint.x < imageSizePx.width, pixelPoint.y < imageSizePx.height else {
+            return nil
+        }
+        let scaleX = bounds.width / imageSizePx.width
+        let scaleY = bounds.height / imageSizePx.height
+        return CGPoint(
+            x: bounds.minX + pixelPoint.x * scaleX,
+            y: bounds.minY + pixelPoint.y * scaleY
+        )
+    }
+
     public func diagnoseMismatch(against candidates: [Candidate], filter: CapturePrivacyFilter) -> CaptureInvalidationReason {
         guard pid > 0, filter.allowsWindow(bundleID: bundle) else {
             return .scopeRevoked
