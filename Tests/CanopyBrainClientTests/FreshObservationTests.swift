@@ -181,6 +181,23 @@ struct FreshObservationTests {
         #expect(await cache.awaitFreshFrame(since: 10, now: 10, timeout: .nanoseconds(1)) == nil)
     }
 
+    @Test func freshStillMustMatchTheLatestPixelsWhenAStreamSampleArrivesDuringEncoding() {
+        let cache = WindowFrameCache(scope: photoshopScope, generation: 4, dedupThreshold: 0.008)
+        func frame(_ timestamp: Double, _ luma: UInt8, seq: UInt32) -> CapturedObservationFrame {
+            .init(seq: seq, jpeg: Data([1]), captureGeneration: 4, scope: photoshopScope,
+                  sample: Array(repeating: luma, count: 256), timestamp: timestamp)
+        }
+        let preWrite = frame(10, 40, seq: 1)
+        #expect(cache.admit(timestamp: 10, sample: preWrite.sample, now: 10))
+        #expect(cache.publish(preWrite))
+        let matchingStill = frame(10.4, 41, seq: 2)
+        #expect(!cache.admit(timestamp: 10.5, sample: matchingStill.sample, now: 10.5))
+        #expect(cache.latest(now: 10.5, since: 10.1) == nil)
+        #expect(!cache.publishStill(frame(10.4, 40, seq: 3)))
+        #expect(cache.publishStill(matchingStill))
+        #expect(cache.latest(now: 10.5, since: 10.1) == matchingStill)
+    }
+
     @Test func aDroppedFrameStillReportsCumulativeChangeAgainstThePlan() {
         let cache = WindowFrameCache(scope: photoshopScope, generation: 4, dedupThreshold: 0.008)
         let sample = Array(repeating: UInt8(40), count: 256)

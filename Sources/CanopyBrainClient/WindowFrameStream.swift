@@ -315,7 +315,7 @@ final class WindowFrameCache: Sendable {
             guard frame.seq != 0, !frame.jpeg.isEmpty, frame.sample.count == 256,
                   frame.timestamp.isFinite, frame.timestamp > (state.latest?.timestamp ?? -.infinity),
                   frame.timestamp >= state.newest,
-                  frame.timestamp >= state.lastSeen || state.sample == frame.sample else {
+                  frame.timestamp >= state.lastSeen || state.observedSample == frame.sample else {
                 state.supersededCount += 1
                 return nil
             }
@@ -1021,7 +1021,26 @@ package final class WindowFrameStream {
 
         let consent = consentRevision
         let selectionGeneration = generation
-        guard let resolvedWindow = try await LiveScreenCapturer.resolveWithDisplay(scope: scope, privacy: CapturePrivacyFilter()),
+        func restartAllowsReacquisition(for expectedScope: WindowCaptureScope) -> Bool {
+            Self.canReacquireAfterRestart(allowed: canReacquire, previousGeneration: selectionGeneration,
+                generation: generation, previousConsent: consent, consent: consentRevision,
+                sameScope: expectedScope.windowID != 0 && reviewedScope() == expectedScope)
+        }
+
+        let lookup: (window: SCWindow, display: DisplayGeometry?)?
+        do {
+            lookup = try await LiveScreenCapturer.resolveWithDisplay(scope: scope, privacy: CapturePrivacyFilter())
+        } catch {
+            if restartAllowsReacquisition(for: scope) {
+                return try await observeFreshFrame(since: since, timeout: .zero, canReacquire: false)
+            }
+            throw error
+        }
+        // A lookup suspended during source retirement belongs to the old generation.
+        if restartAllowsReacquisition(for: scope) {
+            return try await observeFreshFrame(since: since, timeout: .zero, canReacquire: false)
+        }
+        guard let resolvedWindow = lookup,
               !Task.isCancelled, consent == consentRevision, selectionGeneration == generation else {
             return FreshObservationOutcome(
                 status: .unavailable,
@@ -1102,12 +1121,7 @@ package final class WindowFrameStream {
             }
         }
 
-        func restartAllowsReacquisition() -> Bool {
-            Self.canReacquireAfterRestart(allowed: canReacquire, previousGeneration: selectionGeneration,
-                generation: generation, previousConsent: consent, consent: consentRevision,
-                sameScope: reviewedScope() == resolved)
-        }
-        if restartAllowsReacquisition() {
+        if restartAllowsReacquisition(for: resolved) {
             // The retired source's waiter may resume after the replacement is
             // scheduled. Reacquire once without waiting on a second stream.
             return try await observeFreshFrame(since: since, timeout: .zero, canReacquire: false)
@@ -1134,14 +1148,14 @@ package final class WindowFrameStream {
                 configuration: LiveScreenCapturer.configuration(scope: resolved, maxDimension: config.maxDimensionPx)
             )
         } catch {
-            if restartAllowsReacquisition() {
+            if restartAllowsReacquisition(for: resolved) {
                 return try await observeFreshFrame(since: since, timeout: .zero, canReacquire: false)
             }
             throw error
         }
         let jpeg = request == generation && consentRevision == consent && reviewedScope() == resolved
             ? await encoder.encode(image, config: config) : nil
-        if restartAllowsReacquisition() {
+        if restartAllowsReacquisition(for: resolved) {
             return try await observeFreshFrame(since: since, timeout: .zero, canReacquire: false)
         }
         guard let jpeg,
