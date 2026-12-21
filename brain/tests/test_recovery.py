@@ -74,7 +74,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         for return_status, expected in (("verified", "handoff"), ("unverified", "unverified")):
             with self.subTest(return_status=return_status):
                 session = BrainSession(mode=ExecutionMode.DRIVE, drive_consent=True)
-                session.active_app = "com.apple.finder"
+                session.active_app = "com.apple.calculator"
                 session.update_elements([])
                 session.desktop = AsyncMock()
                 planner = AsyncMock(side_effect=[
@@ -98,7 +98,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
                 result = await session.run_task("Prepare a draft while checking a calculation")
                 self.assertEqual(result["task"]["status"], expected)
                 self.assertEqual(transitions, [
-                    ("com.apple.finder", "com.apple.TextEdit"),
+                    ("com.apple.calculator", "com.apple.TextEdit"),
                     ("com.apple.TextEdit", "com.apple.calculator"),
                     ("com.apple.calculator", "com.apple.TextEdit"),
                 ])

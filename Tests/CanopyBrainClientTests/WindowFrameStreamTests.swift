@@ -119,6 +119,21 @@ struct WindowFrameStreamTests {
         #expect(!buffer.matches(next, now: 2))
     }
 
+    @Test func delayedJPEGFollowedByBurstCannotAuthorizeAnOldButton() {
+        let buffer = cache
+        let first = frame(1, luma: 12)
+        let selected = VisualFrameBinding(first, layoutRevision: 0)
+        #expect(buffer.admit(timestamp: 1, sample: first.sample, now: 1.98))
+        buffer.publish(first)
+        #expect(buffer.matches(selected, now: 1.98))
+
+        // Only 20 ms between callbacks, even though the captured frames are a second apart.
+        let changed = frame(2, luma: 180)
+        _ = buffer.admit(timestamp: 2, sample: changed.sample, now: 2)
+        #expect(buffer.conflicts(with: WindowPlanProbe(first)))
+        #expect(!buffer.matches(selected, now: 2))
+    }
+
     @Test func visuallySimilarSampleStillRetiresExactButtonSelection() {
         let buffer = WindowFrameCache(scope: scope, generation: 8, dedupThreshold: 0.01)
         let first = frame(1, luma: 12)

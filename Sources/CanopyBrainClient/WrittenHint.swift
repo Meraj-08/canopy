@@ -2,8 +2,8 @@ import Foundation
 
 /// One turn on a dedicated authenticated socket. Nothing here enters BrainServerEvent
 /// or the desktop dispatch path, even if a provider returns command-shaped data.
-struct WrittenHint {
-    static let provider = "gemini:gemini-2.5-flash"
+package struct WrittenHint {
+    static let provider = "gemini:gemini-3.5-flash-lite"
     let session: String
     private var ready = false
     private var hintID: String?
@@ -81,8 +81,15 @@ struct WrittenHint {
 }
 
 extension WrittenHint {
-    static func validQuestion(_ value: String) -> Bool {
-        !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && value.utf8.count <= 512 &&
-            !value.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }
+    package static func validQuestion(_ value: String) -> Bool {
+        guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, value.utf8.count <= 512 else {
+            return false
+        }
+        return value.unicodeScalars.allSatisfy {
+            switch $0.properties.generalCategory {
+            case .control, .format, .surrogate, .privateUse, .unassigned, .lineSeparator, .paragraphSeparator: false
+            default: true
+            }
+        }
     }
 }

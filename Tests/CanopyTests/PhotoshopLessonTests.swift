@@ -23,6 +23,21 @@ struct PhotoshopLessonTests {
         """.utf8))
     }
 
+    @MainActor @Test func lessonAndDriveResumeBlockPlannerSwitches() throws {
+        let lesson = PhotoshopLesson(id: id)
+        let resume = try sample(.quickActions, 1)
+        for idle in [false, true] {
+            #expect(!LiveSessionController.plannerSelectionAllowed(idle: idle, switchAvailable: true,
+                                                                  lesson: lesson, resuming: nil))
+            #expect(!LiveSessionController.plannerSelectionAllowed(idle: idle, switchAvailable: true,
+                                                                  lesson: nil, resuming: resume))
+            #expect(LiveSessionController.plannerSelectionAllowed(idle: idle, switchAvailable: true,
+                                                                 lesson: nil, resuming: nil))
+            #expect(LiveSessionController.plannerSelectionAllowed(idle: idle, switchAvailable: false,
+                                                                 lesson: nil, resuming: nil) == idle)
+        }
+    }
+
     @Test func typedHandoffOnlyAcceptsTheRequestWhileWaiting() {
         for request in ["Actually, you do it.", "  Pip, actually you do it! "] {
             #expect(PhotoshopLesson.acceptsTypedHandoff(request, waitingForClick: true))

@@ -226,6 +226,19 @@ class TestLesson(VoiceSessionFixture):
             await self.begin(HANDOFF, 2, lesson_document_id="other")
             self.assertNotIn("switch_required", await self.outcome("blocked"))
 
+    async def test_invalidation_cancels_approved_recheck_and_rejects_late_result(self):
+        await self.teach(1)
+        await self.begin(HANDOFF, 1)
+        review = await self.read("lesson.approval")
+        self.submit("confirm.reply", review_id=review.data["review_id"], approved=True)
+        query = (await self.read("ax.query")).data
+        self.assertTrue(query["revalidate"])
+        self.submit("ax.invalidated")
+        await self.outcome("blocked")
+        self.submit("ax.result", request_id=query["request_id"], **self.snapshot(1))
+        self.assertEqual((await self.read("error")).data["code"], "unexpected_observation")
+        self.assertEqual(self.session._cmd_counter, 0)
+
     async def test_wrong_approval_and_invalidated_snapshot(self):
         await self.teach(1)
         await self.begin(HANDOFF, 1)

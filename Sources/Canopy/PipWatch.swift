@@ -58,15 +58,18 @@ final class PipWatchController: ObservableObject {
     private let wait: @MainActor () async throws -> Void
     typealias Read = @MainActor (DesktopTarget, PipWatchKind) async -> PipWatchReading?
     private let read: Read
+    private let observeFocus: PipWatchFocus.Install
 
     init(now: @escaping () -> ContinuousClock.Instant = { .now },
          wait: @escaping @MainActor () async throws -> Void = { try await Task.sleep(for: .seconds(3)) },
+         observeFocus: @escaping PipWatchFocus.Install = PipWatchFocus.install,
          read: @escaping Read = { target, kind in
              guard let window = target.window else { return nil }
              return await PipWatchReader(pid: target.pid, window: .init(window), kind: kind).sample()
          }) {
         self.now = now
         self.wait = wait
+        self.observeFocus = observeFocus
         self.read = read
     }
 
@@ -100,10 +103,17 @@ final class PipWatchController: ObservableObject {
                current: @escaping @MainActor () -> DesktopTarget?) -> Task<Void, Never>? {
         guard case .choosing = phase, let target else { return nil }
         guard current() == target else { dismiss(); return nil }
-        phase = .watching(kind)
         let token = generation
+        guard let removeObserver = observeFocus(target.pid, { [weak self] in
+            if self?.generation == token { self?.dismiss() }
+        }) else {
+            finish("Watch unavailable. This app must report focused window changes.")
+            return nil
+        }
+        phase = .watching(kind)
         let end = now() + .seconds(600)
         task = Task { [weak self, wait] in
+            defer { removeObserver() }
             var anchor: PipWatchHandle?
             var previous = end - .seconds(600)
             while !Task.isCancelled {

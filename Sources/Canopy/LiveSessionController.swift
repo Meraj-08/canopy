@@ -463,7 +463,15 @@ final class LiveSessionController: ObservableObject {
 
     var canSelectPlannerModel: Bool {
         guard plannerSwitch.pending == nil, !external else { return false }
-        return (!isRunning && !liveEnabled) || (taskStarted && plannerSwitchSupported)
+        return Self.plannerSelectionAllowed(idle: !isRunning && !liveEnabled,
+                                            switchAvailable: taskStarted && plannerSwitchSupported,
+                                            lesson: lesson, resuming: lessonResume)
+    }
+
+    static func plannerSelectionAllowed(idle: Bool, switchAvailable: Bool,
+                                        lesson: PhotoshopLesson?, resuming lessonResume: LessonSample?) -> Bool {
+        guard lesson == nil && lessonResume == nil else { return false }
+        return idle || switchAvailable
     }
 
     func canSelectPlannerModel(_ model: PlannerModelSelection) -> Bool {
@@ -1103,7 +1111,7 @@ final class LiveSessionController: ObservableObject {
            scope.invalidationReason(comparedTo: frame.scope) == nil, stream.isCurrent(frame) {
             executor.bindVisualFrame(frame, stream: stream)
             let binding = executor.currentCaptureBinding
-            frameProbe = WindowPlanProbe(frame)
+            frameProbe = WindowPlanProbe(frame, layoutRevision: stream.currentLayoutRevision)
             if let voiceQuery {
                 try await conn.replyToVoiceQuery(
                     voiceQuery,
@@ -2087,7 +2095,7 @@ final class LiveSessionController: ObservableObject {
                 var invalid = executor.pollInvalidation(mode: self.activeMode)
                 if !invalid, .now >= nextSample, let probe = self.frameProbe, let stream = self.windowStream {
                     nextSample = .now + .milliseconds(500)
-                    invalid = !stream.owns(probe)
+                    invalid = !stream.owns(probe) || stream.hasPixelConflict(with: probe)
                     var candidate = stream.latest()
                     if !invalid, !stream.isStreaming {
                         let revision = self.observationGeneration

@@ -57,7 +57,7 @@ jobs:
         env:
           PYTHONPATH: brain/src
         run: |
-          CANOPY_TEST_BRAIN_PYTHON="$(python3 -c 'import sys; print(sys.executable)')" swift test
+          CANOPY_TEST_BRAIN_PYTHON="$(python3 -c 'import sys; print(sys.executable)')" swift test -j 1 --no-parallel
       - name: Verify Swift and Python action signatures and missing-evidence handling
         run: python3 scripts/smoke-live.py --protocol-only
       - name: Build Canopy macOS product
