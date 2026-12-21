@@ -1,6 +1,6 @@
 # Where to change Canopy
 
-Start at [LiveSessionController](../Sources/Canopy/LiveSessionController.swift) for Mac session state and [server.py](../brain/src/canopy_brain/server.py) for Brain events. Check the [wire schema](../protocol/canopy-protocol.v2.json) and both consumers when changing a payload. The six paths below already exist at `e22cca3`. For watch-only hints, start with [PipWatchController.poll](../Sources/Canopy/PipWatch.swift) and `PipWatchTests`.
+Start at [LiveSessionController](../Sources/Canopy/LiveSessionController.swift) for Mac session state and [server.py](../brain/src/canopy_brain/server.py) for Brain events. Check the [wire schema](../protocol/canopy-protocol.v2.json) and both consumers when changing a payload. For watch-only hints, start with [PipWatchController.poll](../Sources/Canopy/PipWatch.swift) and `PipWatchTests`.
 
 ## Six paths to reuse
 
@@ -8,12 +8,12 @@ From the repository root with the project environment active, substitute a Pytho
 
 ```sh
 PYTHONPATH=brain/src:brain/tests python3 -B -m unittest test_lesson
-swift test --filter PhotoshopLessonTests
+swift test -j 1 --no-parallel --filter PhotoshopLessonTests
 ```
 
 | Change | Start here and preserve this behavior | Focused tests |
 | --- | --- | --- |
-| Teaching and handoff | [Lesson.turn and press](../brain/src/canopy_brain/lesson.py) and [PhotoshopLesson.observe](../Sources/Canopy/PhotoshopLesson.swift) share the [lesson contract](photoshop-lesson.md). Recheck the same document and control at a newer generation after approval. Inspect uncertain effects before any further action. | `test_lesson`, `PhotoshopLessonTests` |
+| Teaching and handoff | [Lesson.turn and press](../brain/src/canopy_brain/lesson.py) and [PhotoshopLesson.observe](../Sources/Canopy/PhotoshopLesson.swift) share the [lesson contract](photoshop-lesson.md). Accept typed handoff only while waiting for a click. Only verified completion may proceed without a cue. Recheck the same document and control at a newer generation after approval. Inspect uncertain effects before any further action. | `test_lesson`, `PhotoshopLessonTests` |
 | Speech selection | [Artifact checks](../Sources/CanopySpeech/LocalASRAdapter.swift) verify local files only. Trace [route.validate and VerifiedWhisper](../brain/src/canopy_brain/audio/route.py) before advertising a runnable recognizer. Keep [WAV experiments](local-asr.md) isolated. | `LocalASRCatalogTests`, `test_voice_route` |
 | Speech boundaries | [AdaptiveVAD](../brain/src/canopy_brain/audio/vad.py) defaults to 20 ms frames at 24 kHz. Replay identical PCM through both detectors and compare missed starts, false interruptions and trailing silence. | `test_audio_pipeline` |
 | Planner transport | [OpenAICompatibleAdapter](../brain/src/canopy_brain/providers.py) already handles streaming. Exercise malformed chunks and unexpected tool calls before adding a [route](../brain/src/canopy_brain/provider_routes.py). Keep [vision readiness](../Sources/CanopyBrainClient/ProviderReadiness.swift) separate from text availability. | `test_provider_streaming`, `test_provider_routes` |
@@ -26,11 +26,14 @@ For integration runs see the [Makefile](../Makefile) and [Swift wrapper](../scri
 
 In [this macOS run](https://github.com/Meraj-08/canopy/actions/runs/50769389873/job/156668018398), two [engine probes](../Tests/CanopyEngineTests/EngineTests.swift) finished after 12.96 seconds with one observation each. Check the first blocked event against the [goal deadline](../Sources/CanopyEngine/Engine.swift) before debugging downstream action counts. The [offline HUD test](../Tests/CanopyTests/LiveSessionRuntimeTests.swift) separately reached its 15-second wait with a request still running. A shared cause remains unconfirmed.
 
-Run each filter alone with the Brain environment active, then compare with the [parallel CI run](../.github/workflows/ci.yml). Check that the HUD test ran, since it skips without the Python path.
+The [macOS workflow](../.github/workflows/ci.yml) now uses one build job and serial tests. Keep the goal deadlines intact. With the Brain environment active, isolate the failing cases, then compare with the full suite. Without the Python executable the HUD test skips.
 
 ```sh
-swift test --filter EngineTests
-CANOPY_TEST_BRAIN_PYTHON="$(python3 -c 'import sys; print(sys.executable)')" swift test --filter authenticatedOfflineHUDRoundTrip
+export PYTHONPATH=brain/src
+export CANOPY_TEST_BRAIN_PYTHON="$(python3 -c 'import sys; print(sys.executable)')"
+swift test -j 1 --no-parallel --filter EngineTests
+swift test -j 1 --no-parallel --filter authenticatedOfflineHUDRoundTrip
+swift test -j 1 --no-parallel
 ```
 
 ## Decisions that still need evidence
