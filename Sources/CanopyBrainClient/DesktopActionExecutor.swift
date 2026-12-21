@@ -866,6 +866,11 @@ public final class DesktopActionExecutor {
         func ready() -> Bool {
             current() && stream.isCurrent(fresh) && authorized() && !authority.hasUnresolvedWrite
         }
+        // Blocking AX reads can outlast the approved sample. Recheck after
+        // the last read, even when the new JPEG is still being encoded.
+        func canCommitReviewedInput() -> Bool {
+            authorized() && !authority.hasUnresolvedWrite && stream.matches(bound)
+        }
         visualFrame = nil
         switch operation {
         case .selection:
@@ -882,7 +887,7 @@ public final class DesktopActionExecutor {
             guard let encoded = AXValueCreate(.cfRange, &range), ready(),
                   points.allSatisfy({ hit(field, point: $0) }), field.selectedRange == old, field.editable,
                   field.character(at: points[0]) == first, field.character(at: points[1]) == last,
-                  field.string(kAXValueAttribute).utf16.elementsEqual(text.utf16), authorized()
+                  field.string(kAXValueAttribute).utf16.elementsEqual(text.utf16), canCommitReviewedInput()
             else { return .refused("Selection target changed") }
             guard field.set(kAXSelectedTextRangeAttribute, encoded, authority: authority) else {
                 return .failure("Selection effect unknown")
@@ -903,7 +908,8 @@ public final class DesktopActionExecutor {
                   control.rawLabel == preview.target, control.element(kAXWindowAttribute) == window,
                   control.bool(kAXEnabledAttribute) == true, !control.sensitive,
                   AXPresentationControls.state(control, role: snapshot.role) == state,
-                  let destination = slider.destination(label: preview.target, percent: preview.effect), authorized()
+                  let destination = slider.destination(label: preview.target, percent: preview.effect),
+                  canCommitReviewedInput()
             else { return .refused("Slider endpoints or current value changed") }
             guard control.set(kAXValueAttribute, NSNumber(value: destination), authority: authority)
             else { return .failure("Slider effect unknown") }
@@ -932,7 +938,9 @@ public final class DesktopActionExecutor {
                 event.setIntegerValueField(.mouseEventClickState, value: 1)
                 event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(scope.windowID))
             }
-            guard authorized(), authority.commitWrite() else { return .refused("Visual action stopped") }
+            guard canCommitReviewedInput(), authority.commitWrite() else {
+                return .refused("Visual action stopped or window image changed")
+            }
             // One click, no global event tap or cursor move. Always balance the
             // down event immediately, even if a remote stop races its release.
             down.postToPid(scope.pid)

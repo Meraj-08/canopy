@@ -64,6 +64,29 @@ struct ReviewedGestureTests {
         #expect(requests == [10])
     }
 
+    @Test func movingToolbarRetiresApprovalDuringHitTestBeforeJPEGPublication() throws {
+        let scope = frame(app: "com.apple.finder").scope
+        var pixels = [UInt8](repeating: 10, count: 256)
+        pixels[18] = 240
+        let approved = CapturedObservationFrame(seq: 8, jpeg: Data([1]), captureGeneration: 2,
+                                                scope: scope, sample: pixels, timestamp: 10)
+        let bound = VisualFrameBinding(approved, layoutRevision: 4)
+        // The button moves one sample cell while AX walks its ancestors.
+        pixels.swapAt(18, 19)
+        for threshold in [0.0, 0.01] {
+            let cache = WindowFrameCache(scope: scope, generation: 2, layoutRevision: 4,
+                                         dedupThreshold: threshold)
+            try #require(cache.publishStill(approved))
+            try #require(cache.matches(bound, now: 10))
+            let encoding = cache.admit(timestamp: 10.2, sample: pixels, now: 10.2)
+            #expect(encoding == (threshold == 0))
+            // Deduplication can keep the old JPEG, but cannot preserve approval.
+            let cached = cache.latest(now: 10.2)
+            #expect(cached == (encoding ? nil : approved))
+            #expect(!cache.matches(bound, now: 10.2))
+        }
+    }
+
     @Test func windowAndGeneration() throws {
         let click = try #require(try preview("7", "17"))
         #expect(click.points == [CGPoint(x: -900, y: 360)])
