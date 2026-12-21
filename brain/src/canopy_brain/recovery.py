@@ -10,8 +10,8 @@ from typing import TYPE_CHECKING
 
 from .commands import Command, CommandKind as K, CommandParseError, parse_command
 from .dispatch import DispatchCertainty
-from .goal_check import (activation_targets, activation_verdict, allows_textedit_creation, normalize_app, receipt,
-                         requests_document, verify_goal)
+from .goal_check import (activation_targets, activation_verdict, allows_textedit_creation,
+                         goal_activation_requirement, normalize_app, receipt, requests_document, verify_goal)
 from .guardrails import PromptInjectionGuard
 from .protocol import AXElement
 from .providers import ModelRouter
@@ -216,6 +216,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     completed = set()
     activation_revision = 0
     activation = activation_targets(goal)
+    activation_requirement = goal_activation_requirement(goal)
+    activate_each_once = activation_requirement is not None and activation_requirement[1]
     needs_document = requests_document(goal)
     new_editor = None
     pending_dispatch = False
@@ -398,9 +400,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 if cmd is None:
                     return finish("blocked", "Empty plan")
                 destination = normalize_app(cmd)
-                # Reopening the already-active app can signal completion. Returning
-                # from a different app is a distinct, newly bound activation.
-                repeated_open = cmd.kind == K.OPEN and destination == app and any(
+                # Mixed tasks may return to another app. A once-only activation
+                # request must verify its existing receipts before any repeat.
+                repeated_open = cmd.kind == K.OPEN and (destination == app or activate_each_once) and any(
                     r["action"] == "open" and r["after"] == destination for r in receipts
                 )
                 if cmd.kind == K.DONE or (repeated_open and not activation):

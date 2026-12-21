@@ -442,6 +442,19 @@ def _matches_parameters(index: int, part: str, row: dict) -> bool:
     return True
 
 
+def counted_activation_requirement(clauses: list[str]) -> tuple[int, bool] | None:
+    """Recognize counted activation requests without interpreting quoted edit text."""
+    masked = " ".join(clauses).lower()
+    count = re.search(r"\b(both|two|three|four|[234]) (?:apps?|applications?|activations?)\b", masked)
+    if count and re.search(r"\b(?:open|launch|activate) (?:each|both|all|the|two|three|four|[234])\b", masked):
+        return _QUANTITIES[count[1]], re.search(r"\bonce\b", masked) is not None
+    return None
+
+
+def goal_activation_requirement(goal: str) -> tuple[int, bool] | None:
+    return counted_activation_requirement(_clauses(goal))
+
+
 def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None) -> bool:
     """Veto missing or contradictory evidence before asking the reviewer.
 
@@ -467,13 +480,12 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
     clauses = _clauses(goal)
     # Visual requests can specify how many apps must be activated without
     # naming them in the prompt. The reviewer still checks their identities.
-    masked = " ".join(clauses).lower()
-    count_match = re.search(r"\b(both|two|three|four|[234]) (?:apps?|applications?|activations?)\b", masked)
-    if count_match and re.search(r"\b(?:open|launch|activate) (?:each|both|all|the|two|three|four|[234])\b", masked):
+    if requirement := counted_activation_requirement(clauses):
+        count, once = requirement
         opened = [r["after"] for r in receipts if r["action"] == "open"]
-        if len(set(opened)) < _QUANTITIES[count_match[1]]:
+        if len(set(opened)) < count:
             return False
-        if "once" in masked and len(opened) != len(set(opened)):
+        if once and len(opened) != len(set(opened)):
             return False
 
     remaining = iter(receipts)

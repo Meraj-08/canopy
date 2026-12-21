@@ -104,6 +104,32 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
                 ])
                 self.assertEqual(planner.await_count, 4 if return_status == "verified" else 3)
 
+    async def test_activate_each_app_once_checks_receipts_before_duplicate_dispatch(self):
+        for goal in ("Read the two app names in the image. Open each once from left to right.",
+                     "Please open both apps once, Calculator and TextEdit."):
+            with self.subTest(goal=goal):
+                session = BrainSession(mode=ExecutionMode.DRIVE, drive_consent=True)
+                session.active_app = "com.apple.finder"
+                session.update_elements([])
+                session.desktop = AsyncMock()
+                session.router.stream_plan = AsyncMock(side_effect=[
+                    ("test:fixture", [line], 1) for line in
+                    ("open Calculator", "open TextEdit", "open Calculator", "complete")
+                ])
+                opened = []
+
+                async def execute(command, permit):
+                    opened.append(command["args"]["target"])
+                    session.active_app = {"Calculator": "com.apple.calculator", "TextEdit": "com.apple.TextEdit"}[opened[-1]]
+                    session.update_elements([])
+                    return dict(ok=True, status="verified", evidence="Foreground app verified")
+
+                session.desktop.execute.side_effect = execute
+                result = await session.run_task(goal)
+                self.assertEqual(result["task"]["status"], "completed")
+                self.assertEqual(opened, ["Calculator", "TextEdit"])
+                self.assertEqual(session.active_app, "com.apple.TextEdit")
+
     async def test_no_replay_across_sessions_or_modes_after_unverified_or_timeout(self):
         for status in ("unverified", "timeout"):
             drive_task = await self.exercise([['type "abc"']], [(dict(ok=False, status=status), [field()])])
