@@ -19,6 +19,7 @@ from typing import Any
 
 import websockets
 
+from . import lesson
 from .audio import route
 from .audio.stream import VoiceInput
 from .audio.utterance import VoiceContext, VoiceIntentKind, classify_utterance
@@ -29,6 +30,7 @@ from .egress.policy import EgressPolicy, LOOPBACK_HOSTS
 from .goal_check import APP_NAMES, normalize_app
 from .instant import match_instant_command
 from .instant_shortcuts import ScrollFollowupContext, ScrollFollowupMemory
+from .multilingual import is_urgent_stop
 from .live import LiveConfig, LiveSession, LiveState
 from .realtime.hints import DEFAULT_HINTS_PROVIDER, TEXT_HINT_CAPABILITY
 from .realtime import (
@@ -246,6 +248,8 @@ class BrainSession:
         if self.local_only and self.decider.config.allow_paid:
             raise ValueError("Local-only mode blocks cloud decisions")
         self.stream_guard = CommandStreamGuard()
+        self.lesson_document = None
+        self.lesson_status_verified = False
         self.review_enabled = confirmations
         self.safety = SafetyGate(
             confirmations_enabled=True,
@@ -588,6 +592,7 @@ class BrainSession:
         return trace
 
     async def process_command(self, cmd: Command, *, provider_name: str = "direct",
+                              lesson_review: PendingReview | None = None,
                               task: TaskRecord | None = None, literal_input: bool = False,
                               trace_context: dict[str, Any] | None = None,
                               live_turn: _LiveTurn | None = None) -> dict[str, Any]:
@@ -663,6 +668,11 @@ class BrainSession:
             record_outcome(pending_id, False, failed_reason="blocked")
             return {"ok": False, "status": "blocked", "reason": "Request undo explicitly"}
 
+        lesson_press = cmd.kind == CommandKind.LESSON_PRESS
+        if lesson_press and (not lesson_review or self.mode != ExecutionMode.DRIVE
+                             or not self.review_enabled or self.active_app != lesson.APP
+                             or cmd.args.get("value") != lesson_review.identifier):
+            return {"ok": False, "status": "blocked", "reason": "Lesson approval required"}
         mandatory_edit = cmd.kind == CommandKind.AX_SET or (cmd.kind == CommandKind.TYPE and not literal_input)
 
         def review_exclusion() -> dict[str, Any] | None:
@@ -758,7 +768,15 @@ class BrainSession:
         # Planner/routine writes always require review. Other risky actions
         # remain blocked even when the user disables interactive prompts.
         review = mandatory_edit or assessment.decision == SafetyDecision.CONFIRM
-        if review:
+        if lesson_press:
+            # Only Lesson.press can supply this local, expiring decision. The
+            # reviewed control and document were reobserved after the reply.
+            if (time.monotonic() >= lesson_review.deadline or self.stopped
+                    or self.mode != ExecutionMode.DRIVE or not self.safety.drive_consent
+                    or self.observation_id != lesson_review.revision + 1):
+                return {"ok": False, "status": "stale"}
+            cmd_id = "review-" + lesson_review.identifier
+        elif review:
             if exclusion := review_exclusion():
                 return exclusion
             frozen = deepcopy(cmd.to_wire(""))
@@ -790,7 +808,7 @@ class BrainSession:
             live_turn.check_stream()
         # Review intentionally holds and releases capture, advancing generation.
         # The actual window, display, target and observation must still match.
-        if review:
+        if review and not lesson_press:
             binding = replace(binding, capture_generation=self.capture_generation)
         if (not cmd.is_read_only or live_turn is not None) and (
                 self.observation_invalidated.is_set() or binding != self.current_capture_binding()
@@ -1268,6 +1286,8 @@ class CanopyBrainServer:
             reply["capabilities"].append("task.started")
             if self.owner_token and "voice.observe" in requested:
                 reply["capabilities"].append("voice.observe")
+                if "lesson.v1" in requested and self.host in LOOPBACK_HOSTS:
+                    reply["capabilities"].append("lesson.v1")
                 if "voice.route.v1" in requested and self.host in LOOPBACK_HOSTS:
                     reply["capabilities"].append("voice.route.v1")
         text_only = isinstance(requested, list) and TEXT_HINT_CAPABILITY in requested
@@ -1303,6 +1323,8 @@ class CanopyBrainServer:
         worker: asyncio.Task | None = None
         voice: VoiceInput | None = None
         task_events = False
+        teaching = False
+        current_lesson = None
         refresh_voice = False
         route_required = False
         preparation: asyncio.Task | None = None
@@ -1537,19 +1559,19 @@ class CanopyBrainServer:
             await apply_model_switch()
             await emit("budget.update", session.budget.report())
 
-        async def run_speech(text: str, dictation_context: VoiceContext | None = None) -> None:
+        async def observe_target(editor=False, **query) -> bool:
             # Reserve the worker during capture without blocking the socket reader.
             # Replacing speech, stopping or disconnecting cancels this same worker.
             nonlocal voice_query, voice_ready, voice_frame, voice_frame_gen, accept_screen, accept_screen_gen
             nonlocal voice_requires_editor
             voice_query = uuid.uuid4().hex
             voice_ready = asyncio.get_running_loop().create_future()
-            voice_requires_editor = dictation_context is not None
+            voice_requires_editor = editor
             accept_screen = False
             accept_screen_gen = None
             try:
                 async with asyncio.timeout(self.VOICE_OBSERVATION_TIMEOUT):
-                    await emit("ax.query", {"purpose": "voice", "request_id": voice_query})
+                    await emit("ax.query", {"purpose": "voice", "request_id": voice_query, **query})
                     valid = await voice_ready
             except TimeoutError:
                 valid = False
@@ -1558,6 +1580,33 @@ class CanopyBrainServer:
                 voice_requires_editor = False
                 accept_screen = False
                 accept_screen_gen = None
+            return valid
+
+        async def run_lesson(intent, origin):
+            nonlocal current_lesson
+            if not teaching or (not current_lesson and intent != "teach"):
+                await emit("task.updated", {"task": {"status": "blocked", "summary": "Start a verified Photoshop lesson first."}})
+                return
+            if not current_lesson:
+                current_lesson = lesson.Lesson()
+            active = current_lesson
+            fields = dict(origin=origin, handoff=intent == "handoff")
+            await emit("task.started", dict(mode=session.mode.value, target_app=lesson.APP,
+                                            lesson_id=active.id, **fields))
+
+            async def observe(revalidate):
+                return await observe_target(purpose="lesson", revalidate=revalidate, **fields)
+
+            outcome = await active.turn(session, intent, observe, emit)
+            if asyncio.current_task().cancelling() or session.stopped:
+                return
+            if outcome["task"]["status"] == "completed":
+                current_lesson = None
+            await emit("task.updated", outcome)
+            await emit("budget.update", session.budget.report())
+
+        async def run_speech(text: str, dictation_context: VoiceContext | None = None) -> None:
+            valid = await observe_target(editor=dictation_context is not None)
             if valid and challenge_visible(session.elements):
                 await voice_error("Complete human verification, then repeat your request.")
                 return
@@ -1589,7 +1638,11 @@ class CanopyBrainServer:
             elif session.stopped or not text.strip():
                 await emit("error", {"code": "inactive", "message": "Empty command or stopped session"})
             else:
-                worker = asyncio.create_task(run_speech(text) if speech and refresh_voice else run(text))
+                intent = lesson.request(text)
+                if intent or current_lesson:
+                    worker = asyncio.create_task(run_lesson(intent or "check", "voice" if speech else "typed"))
+                else:
+                    worker = asyncio.create_task(run_speech(text) if speech and refresh_voice else run(text))
 
         def cancel_worker() -> asyncio.Task | None:
             if not worker or worker.done():
@@ -1617,7 +1670,7 @@ class CanopyBrainServer:
 
         async def voice_dictation(text: str, context: VoiceContext) -> None:
             nonlocal worker
-            if not session.mic_authorized:
+            if not session.mic_authorized or current_lesson:
                 return
             if not refresh_voice or session.mode not in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND):
                 await voice_error(classify_utterance(text, context).written_reply)
@@ -1644,6 +1697,7 @@ class CanopyBrainServer:
             voice = VoiceInput(
                 session.live,
                 on_command=lambda text: start(text, speech=True),
+                lesson_active=lambda: current_lesson is not None,
                 on_interrupt=interrupt,
                 on_error=voice_error,
                 on_stop=spoken_stop,
@@ -1670,7 +1724,8 @@ class CanopyBrainServer:
             await emit("live.state", state.data)
 
         async def shutdown(reason: str, *, written_reply: str | None = None) -> None:
-            nonlocal voice, pending_model
+            nonlocal voice, pending_model, current_lesson
+            current_lesson = None
             model, pending_model = pending_model, None
             if idle_switch and not idle_switch.done():
                 idle_switch.cancel()
@@ -1767,6 +1822,7 @@ class CanopyBrainServer:
                     self.sessions[session.session_id] = session
                     task_events = "task.started" in reply["capabilities"]
                     session.tracked_observations = task_events
+                    teaching = "lesson.v1" in reply["capabilities"]
                     refresh_voice = "voice.observe" in reply["capabilities"]
                     requested = env.data.get("capabilities")
                     route_required = isinstance(requested, list) and "voice.route.v1" in requested
@@ -1876,6 +1932,8 @@ class CanopyBrainServer:
                     if bind_observation and self.owner_token and env.session == session.session_id:
                         accept_screen = False
                         session.invalidate_observation()
+                        if current_lesson and voice_ready and not voice_ready.done():
+                            voice_ready.set_result(False)
                         if hints is not None:
                             hints.trigger_barge_in("ax_invalidated")
                             await emit_hints_state(hints.state_payload("ax_invalidated"))
@@ -1946,6 +2004,22 @@ class CanopyBrainServer:
                                                  "message": "No matching desktop action"})
                             continue
                         last_observed_command = cmd_id
+                    session.lesson_document = None
+                    session.lesson_status_verified = False
+                    if current_lesson and (speech or cmd_id):
+                        document = env.data.get("lesson_document_id")
+                        controls = env.data.get("elements")
+                        if (isinstance(document, str) and 0 < len(document.strip()) <= 128
+                                and obs_gen and obs_gen > current_lesson.generation
+                                and self._valid_voice_controls(controls)
+                                and all({"frame", "enabled", "secure"} <= el.keys() for el in controls)):
+                            current_lesson.generation = obs_gen
+                            session.lesson_document = document
+                            session.lesson_status_verified = env.data.get("lesson_status_verified") is True
+                        else:
+                            if speech:
+                                voice_ready.set_result(False)
+                            continue
                     if busy and session.mode == ExecutionMode.BACKGROUND and observed != session.active_app:
                         # An app switch cannot be an intended result in Background.
                         # Clear the old snapshot before accepting any more speech.
@@ -2017,7 +2091,11 @@ class CanopyBrainServer:
                 elif env.type == "memory.set":
                     session.memory_text = str(env.data.get("text", ""))[:2000]
                 elif env.type == "input.text.append":
-                    await start(str(env.data.get("text", "")))
+                    text = str(env.data.get("text", ""))
+                    if current_lesson and is_urgent_stop(text):
+                        await shutdown("task.dismiss")
+                    else:
+                        await start(text)
                 elif env.type == "live.start":
                     if not self.owner_token or session.stopped or voice:
                         await emit("error", {"code": "inactive", "message": "Requires an idle authenticated session"})
@@ -2042,6 +2120,24 @@ class CanopyBrainServer:
                         await stop_hints("client_stop")
                 elif env.type in ("live.stop", "task.dismiss"):
                     await shutdown(env.type)
+                elif env.type == "lesson.resume":
+                    # New Drive socket. No old reference, permit, or review is accepted.
+                    if (not teaching or env.data or current_lesson or session.stopped
+                            or session.mode != ExecutionMode.DRIVE or not session.safety.drive_consent
+                            or not session.review_enabled or (worker and not worker.done())):
+                        await emit("error", {"code": "unexpected_lesson", "message": "Cannot resume here"})
+                    else:
+                        worker = asyncio.create_task(run_lesson("teach", "resume"))
+                elif env.type in ("lesson.check", "lesson.handoff"):
+                    if (not current_lesson or env.data != {"lesson_id": current_lesson.id}
+                            or session.stopped or (worker and not worker.done())):
+                        await emit("error", {"code": "unexpected_lesson", "message": "No matching idle lesson"})
+                    elif env.type == "lesson.handoff":
+                        worker = asyncio.create_task(run_lesson("handoff", "typed"))
+                    else:
+                        worker = asyncio.create_task(run_lesson("check", "check"))
+                elif env.type == "undo.request" and current_lesson:
+                    await emit("error", {"code": "lesson_active", "message": "Stop the lesson before Undo"})
                 elif env.type == "undo.request":
                     if worker and not worker.done():
                         await emit("undo.result", {"ok": False, "status": "busy"})

@@ -89,6 +89,7 @@ class VoiceInput:
         on_error: Callable[[str], Coroutine[Any, Any, None]],
         on_stop: Callable[[str], Awaitable[None]] | None = None,
         on_dictation: Callable[[str, VoiceContext], Awaitable[None]] | None = None,
+        lesson_active: Callable[[], bool] | None = None,
         stt: Transcriber | None = None,
         local_only: bool = False,
         egress: EgressPolicy | None = None,
@@ -100,6 +101,7 @@ class VoiceInput:
         self.on_error = on_error
         self.on_stop = on_stop
         self.on_dictation = on_dictation
+        self.lesson_active = lesson_active
         self.stt = (
             stt
             if stt is not None
@@ -326,6 +328,7 @@ class VoiceInput:
             evidence=VoiceEvidence(result.confidence, speech_rms, noise_floor),
             active_goal=bool(goal and not goal.cancelled and (goal.running or goal.pending or goal.remaining)),
             dictating=self._dictating,
+            lesson_active=bool(self.lesson_active and self.lesson_active()),
         )
         intent = classify_utterance(result.text, context, is_final=not result.partial)
         if intent.kind == VoiceIntentKind.URGENT_STOP:

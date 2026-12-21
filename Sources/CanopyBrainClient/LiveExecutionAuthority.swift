@@ -12,6 +12,7 @@ public final class LiveExecutionAuthority: Sendable {
         var revision: UInt64 = 0
         var active: Bool { admitted && !revoked && interruptions == 0 }
         var monitorHealthy: (@Sendable () -> Bool)?
+        var lessonWaiting = false
         var unresolved = false
         var lastWrite: Double?
     }
@@ -118,11 +119,19 @@ public final class LiveExecutionAuthority: Sendable {
 
     public var isActive: Bool { activeRevision != nil }
 
+    /// Keep the monitor healthy during user-led teaching, but suspend all
+    /// writes before allowing physical input. Re-arm before lifting the fence.
+    package func setLessonWaiting(_ waiting: Bool, detector: HumanTakeoverDetector?) {
+        if waiting { state.withLock { $0.lessonWaiting = true } }
+        detector?.setLessonWaiting(waiting)
+        if !waiting { state.withLock { $0.lessonWaiting = false } }
+    }
+
     /// Only the local permit replay-cache mutation belongs inside this closure.
     func consume(_ body: () -> Bool) -> Bool {
         checkMonitor()
         return state.withLockUnchecked {
-            $0.active && body()
+            $0.active && !$0.lessonWaiting && body()
         }
     }
 
@@ -132,7 +141,7 @@ public final class LiveExecutionAuthority: Sendable {
         guard !Task.isCancelled, mode == .drive || mode == .background else { return false }
         checkMonitor()
         return state.withLock {
-            guard $0.active else { return false }
+            guard $0.active, !$0.lessonWaiting else { return false }
             $0.unresolved = true
             $0.lastWrite = Date().timeIntervalSince1970
             return true

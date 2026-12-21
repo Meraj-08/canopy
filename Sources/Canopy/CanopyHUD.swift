@@ -356,6 +356,11 @@ struct CanopyHUD: View {
             optionsMenu
             workspaceButton
             Spacer(minLength: 0)
+            if liveSession.waitingForLessonClick {
+                Button("You do it") { liveSession.requestLessonHandoff() }
+                    .buttonStyle(SubmitGoalStyle())
+                    .help("Ask Pip to take over from this step")
+            }
             if liveSession.pendingApproval != nil {
                 Button("Review") {
                     expanded = false

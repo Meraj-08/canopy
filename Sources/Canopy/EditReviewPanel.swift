@@ -30,6 +30,28 @@ final class EditReviewPanel {
         }
     }
 
+    func presentLesson(document: String, step: String, effect: String, switchMode: Bool,
+                       reply: @escaping @MainActor (Bool) -> Void) {
+        present(title: "Canopy · Photoshop", reply: reply) { finish in
+            VStack(alignment: .leading, spacing: 14) {
+                Text(switchMode ? "Switch from Guide to Drive?" : "Press “\(step)” in Photoshop?")
+                    .font(.title3.bold())
+                Text(verbatim: document).lineLimit(3).truncationMode(.middle)
+                Text(switchMode
+                     ? "Live sharing will stop. I’ll check this document again and ask before each press, starting with \(step)."
+                     : "Expected result: \(effect). This allows one press only.")
+                Spacer()
+                HStack {
+                    Text("Expires in 30 seconds").font(.caption)
+                    Spacer()
+                    Button("Decline") { finish(false) }
+                    Button(switchMode ? "Switch to Drive" : "Allow once") { finish(true) }
+                        .buttonStyle(.borderedProminent)
+                }
+            }.padding(20).frame(width: 460, height: 335)
+        }
+    }
+
     func presentGoal(_ text: String, mode: BrainExecutionMode, reply: @escaping @MainActor (Bool) -> Void) {
         present(title: "Canopy · Paired client request", reply: reply) { finish in
             VStack(alignment: .leading, spacing: 12) {

@@ -16,7 +16,8 @@ final class LiveSessionController: ObservableObject {
 
     var writtenHintsAllowed: Bool {
         let cap = defaults.double(forKey: "canopy.maxSpendUSD")
-        return canRecord && !external && !conversations.isPrivate && !plannerLocalOnly &&
+        return canRecord && lesson == nil && lessonResume == nil && !external &&
+            !conversations.isPrivate && !plannerLocalOnly &&
             !requiresFreshSetupPlan && cap.isFinite && cap > 0
     }
 
@@ -628,6 +629,7 @@ final class LiveSessionController: ObservableObject {
 
     // Do not share conversation state, reviews or undo history between clients.
     private func detachSession() {
+        clearLesson()
         endSharing()
         authority?.revoke()
         authority = nil
@@ -671,11 +673,16 @@ final class LiveSessionController: ObservableObject {
 
     @discardableResult
     func sendCommand(_ text: String, mode: BrainExecutionMode) -> Bool {
-        submitCommand(text, mode: mode, notes: nil)
+        if waitingForLessonClick, mode == activeMode,
+           text.range(of: #"(?i)^\s*(?:pip[, ]+)?actually,?\s+you do it[.!]?\s*$"#, options: .regularExpression) != nil {
+            requestLessonHandoff()
+            return lessonHandoffRequested
+        }
+        return submitCommand(text, mode: mode, notes: nil)
     }
 
     private func submitCommand(_ text: String, mode: BrainExecutionMode,
-                             notes: (AppNotes.Review, Set<UUID>)?) -> Bool {
+                             notes: (AppNotes.Review, Set<UUID>)?, resuming: LessonSample? = nil) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard hudVisible != false, !trimmed.isEmpty, !isRunning, !nativeActionPending,
               grant == nil, !reviewedVoice.isActive else { return false }
@@ -701,6 +708,7 @@ final class LiveSessionController: ObservableObject {
             return false
         }
         beginHandoffProgress(goal: notes == nil ? trimmed : "", mode: mode)
+        lessonResume = resuming
         start(trimmed, mode: mode, target: target, notes: notes)
         return true
     }
@@ -730,6 +738,14 @@ final class LiveSessionController: ObservableObject {
                 guard hudVisible != false, boundTarget == target, target == nil || foreground() == target else {
                     throw BrainProtocolError.invalidEnvelope("Target changed before submission")
                 }
+                if lessonResume != nil {
+                    guard mode == .drive, driveLessonEnabled, grant != nil, notes == nil else {
+                        return emergencyStop(reason: "Drive authorization changed")
+                    }
+                    statusLine = "Rechecking Photoshop…"
+                    try await conn.resumeLesson()
+                    return
+                }
                 let request: String
                 if let (review, selected) = notes {
                     guard activeMode == .dryRun, !liveEnabled, let executor, !executor.hasSecureControl,
@@ -746,6 +762,7 @@ final class LiveSessionController: ObservableObject {
                 try await conn.sendTextRequest(request)
             } catch {
                 guard requestedGeneration == generation, currentTurn === requestedTurn else { return }
+                if lessonResume != nil { return emergencyStop(reason: "Couldn’t resume the lesson in Drive") }
                 overlayController.clearGuidance()
                 statusLine = "Brain error: \(error.localizedDescription)"
                 companion.finishTask(status: "failed", text: statusLine, listening: isLiveStreaming)
@@ -902,6 +919,7 @@ final class LiveSessionController: ObservableObject {
     func emergencyStop(reason: String = "Stopped (Esc×2)", interrupted: Bool = false) {
         writtenHints.cancel()
         authority?.revoke()
+        clearLesson()
         pipWatch.dismiss()
         interruptedEdit = nil
         let unresolved = authority?.hasUnresolvedWrite == true || currentTurn?.uncertain == true
@@ -1031,6 +1049,17 @@ final class LiveSessionController: ObservableObject {
             revision = nil
         }
 
+        func evidence() throws -> LessonEvidence? {
+            guard lesson != nil else { return nil }
+            let approved = lesson?.phase == .approved
+            guard let revision, let sample = lessonSample(observation, executor),
+                  lesson?.observe(sample, revalidate: approved) == true else {
+                throw BrainProtocolError.invalidEnvelope("The current Photoshop step could not be verified")
+            }
+            lessonRevision = revision
+            return LessonEvidence(documentID: sample.document, statusVerified: executor.lessonStatusVerified)
+        }
+
         // Intentional AX-only turn: requires neither image nor microphone.
         guard mediaRequirement == .imageRequired else {
             let axBinding = executor.currentCaptureBinding
@@ -1041,7 +1070,7 @@ final class LiveSessionController: ObservableObject {
                     guidanceRevision: revision,
                     binding: axBinding,
                     micAuthorized: micEnabled,
-                    screenAuthorized: false
+                    screenAuthorized: false, lesson: try evidence()
                 )
             } else {
                 try await conn.sendAXElements(
@@ -1052,7 +1081,7 @@ final class LiveSessionController: ObservableObject {
                     binding: axBinding,
                     micAuthorized: micEnabled,
                     screenAuthorized: false,
-                    observation: observation
+                    observation: observation, lesson: try evidence()
                 )
             }
             return
@@ -1079,7 +1108,7 @@ final class LiveSessionController: ObservableObject {
                     guidanceRevision: revision,
                     binding: binding,
                     micAuthorized: micEnabled,
-                    screenAuthorized: true
+                    screenAuthorized: true, lesson: try evidence()
                 )
             } else {
                 try await conn.sendAXElements(
@@ -1090,7 +1119,7 @@ final class LiveSessionController: ObservableObject {
                     binding: binding,
                     micAuthorized: micEnabled,
                     screenAuthorized: true,
-                    observation: observation
+                    observation: observation, lesson: try evidence()
                 )
             }
             guard captureIsCurrent(), windowStream === stream, executor.captureScope() == scope,
@@ -1242,7 +1271,7 @@ final class LiveSessionController: ObservableObject {
             do {
                 try await conn.connect(
                     mode: mode, driveConsent: driveConsent, confirmations: confirmations,
-                    reportTaskStarts: true, refreshVoice: true, micAuthorized: micEnabled,
+                    reportTaskStarts: true, refreshVoice: true, lessons: !external, micAuthorized: micEnabled,
                     screenAuthorized: screenCaptureEnabled, maxSpendUSD: maxSpendUSD,
                     localOnly: localOnly, integrationMode: integrationMode,
                     expectedRouteDigest: expectedDigest, expectedProviders: selectedProviders
@@ -1398,7 +1427,19 @@ final class LiveSessionController: ObservableObject {
             }
             return
         }
+        if lesson != nil || lessonResume != nil {
+            switch event {
+            case .lesson, .sessionCreated, .plannerModelActive, .budgetUpdate, .privacyRedacted, .disconnected, .observationHeld,
+                 .voiceStopped, .liveState, .voiceUnavailable: break
+            case .execute(let command) where command.kind == "lesson_press" && lesson?.phase == .ready: break
+            case .statusUpdate, .assistantText, .drawAnnotation, .drawElement, .voiceOut: return
+            default:
+                return emergencyStop(reason: "Photoshop lesson interrupted. Check the document.")
+            }
+        }
         switch event.lifecycleEvent {
+        case .lesson(let event):
+            await handleLesson(event)
         case .editReadbackAcknowledged: return // No interrupted edit is pending.
         case .sessionCreated(let sid):
             statusLine = "Connected (\(sid.prefix(8)))"
@@ -1635,6 +1676,291 @@ final class LiveSessionController: ObservableObject {
         }
     }
 
+
+    // MARK: - Interactive teaching
+
+    @Published private var lesson: PhotoshopLesson?
+    private var lessonTurn: LessonEvent.Start?
+    private var lessonResume: LessonSample?
+    private var lessonHandoffRequested = false
+    private var lessonMouse: Any?
+    private var lessonWatch: Task<Void, Never>?
+    private var lessonRevision: UUID?
+    private var lessonDeadline: Task<Void, Never>?
+    var waitingForLessonClick: Bool { lesson?.phase == .waiting && !lessonHandoffRequested }
+
+    private var driveLessonEnabled: Bool {
+        defaults.bool(forKey: "canopy.driveConsent") &&
+            (defaults.object(forKey: "canopy.confirmations") as? Bool ?? true)
+    }
+
+    private func stopWaitingForClick() {
+        if let lessonMouse { NSEvent.removeMonitor(lessonMouse) }
+        lessonMouse = nil
+        lessonWatch?.cancel()
+        lessonWatch = nil
+    }
+
+    private func clearLesson() {
+        stopWaitingForClick()
+        lessonDeadline?.cancel()
+        lessonDeadline = nil
+        lessonTurn = nil
+        lessonResume = nil
+        lessonHandoffRequested = false
+        lesson = nil
+        lessonRevision = nil
+        authority?.setLessonWaiting(false, detector: takeoverDetector)
+    }
+
+    private func limitLessonTurn(seconds: Int = 15) {
+        lessonDeadline?.cancel()
+        lessonDeadline = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+            self?.emergencyStop(reason: "The Photoshop lesson timed out. Check the document before continuing.")
+        }
+    }
+
+    private func lessonTargetCurrent(_ sample: LessonSample) -> Bool {
+        guard let executor, targetIsCurrent, authority?.isActive == true,
+              executor.lessonDocumentID == sample.document, !executor.hasSecureControl,
+              executor.currentCaptureBinding.windowID == sample.window,
+              executor.captureGeneration == sample.generation,
+              executor.guidanceFrame(ref: sample.control.ref) == sample.frame,
+              windowStream?.consentIsCurrent != false else { return false }
+        return true
+    }
+
+    private func lessonCueCurrent(_ sample: LessonSample) -> Bool {
+        guard let revision = lessonRevision else { return false }
+        return overlayController.elementRect(sample.frame, revision: revision) != nil
+    }
+
+    private func waitForLessonClick(_ sample: LessonSample, renewal: Bool = false) {
+        guard let conn = connection else { return }
+        stopWaitingForClick()
+        authority?.setLessonWaiting(true, detector: takeoverDetector)
+        let shown = ProcessInfo.processInfo.systemUptime
+        lessonMouse = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+            guard event.timestamp >= shown, let cg = event.cgEvent,
+                  cg.getIntegerValueField(.eventSourceUserData) == 0,
+                  let window = UInt32(exactly: cg.getIntegerValueField(.mouseEventWindowUnderMousePointer))
+            else { return }
+            let point = cg.location
+            MainActor.assumeIsolated {
+                guard let self, self.connection === conn, self.lesson?.sample == sample,
+                      self.waitingForLessonClick, self.targetIsCurrent, self.lessonCueCurrent(sample),
+                      self.lesson?.click(window: window, point: point) == true else { return }
+                self.stopWaitingForClick()
+                self.overlayController.clearGuidance()
+                self.limitLessonTurn()
+                self.statusLine = "Checking Photoshop…"
+                self.lessonWatch = Task { @MainActor in
+                    do {
+                        guard self.connection === conn, let executor = self.executor,
+                              let expected = sample.step.next?.label,
+                              await executor.waitForLessonEffect(expected) != nil,
+                              self.connection === conn, let id = self.lesson?.id, self.lesson?.phase == .clicked
+                        else { throw CancellationError() }
+                        try await conn.checkLesson(id)
+                    } catch {
+                        if self.connection === conn { self.emergencyStop(reason: "Couldn’t check Photoshop") }
+                    }
+                }
+            }
+        }
+        guard lessonMouse != nil else { return emergencyStop(reason: "Click monitoring is unavailable") }
+        if !renewal { limitLessonTurn(seconds: 90) }
+        lessonWatch = Task { [weak self] in
+            let refresh = ContinuousClock.now + .seconds(4)
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+                guard let self, self.connection === conn, self.waitingForLessonClick else { return }
+                guard self.lessonCueCurrent(sample), self.lessonTargetCurrent(sample),
+                      self.guidanceObservationIsCurrent() else {
+                    return self.emergencyStop(reason: "The Photoshop control changed. Check the current window.")
+                }
+                if .now >= refresh {
+                    // Renew only after a fresh AX scan of the exact same control.
+                    guard let executor = self.executor, let target = self.boundTarget,
+                          let observation = executor.observe(matching: target),
+                          let updated = self.lessonSample(observation, executor),
+                          self.lesson?.refresh(updated) == true,
+                          self.lessonTargetCurrent(updated),
+                          let revision = self.overlayController.beginGuidance(),
+                          self.overlayController.showGuidePip(nearAXFrame: updated.frame, revision: revision)
+                    else { return self.emergencyStop(reason: "The Photoshop step is no longer visible") }
+                    self.lessonRevision = revision
+                    self.waitForLessonClick(updated, renewal: true)
+                    return
+                }
+            }
+        }
+    }
+
+    func requestLessonHandoff() {
+        guard let conn = connection, waitingForLessonClick, let sample = lesson?.sample,
+              lessonTargetCurrent(sample) else { return }
+        guard driveLessonEnabled else {
+            statusLine = "Enable Drive consent and confirmations in Settings before handing over."
+            return
+        }
+        stopWaitingForClick()
+        overlayController.clearGuidance()
+        lessonHandoffRequested = true
+        limitLessonTurn()
+        Task {
+            guard connection === conn, lessonHandoffRequested, let id = lesson?.id else { return }
+            do { try await conn.handoffLesson(id) }
+            catch { if connection === conn { emergencyStop(reason: "Couldn’t request handoff") } }
+        }
+    }
+
+    private func switchLessonToDrive(_ sample: LessonSample) {
+        guard driveLessonEnabled, let document = executor?.observedDocument, let target = boundTarget,
+              lessonTargetCurrent(sample) else {
+            return emergencyStop(reason: "Check Photoshop, Drive consent and confirmations before handing over.")
+        }
+        let current = generation
+        limitLessonTurn(seconds: 32)
+        pendingApproval = "Review the switch to Drive"
+        reviewPanel.presentLesson(document: document, step: sample.step.label, effect: "", switchMode: true) {
+            [weak self] approved in
+            guard let self, current == self.generation else { return }
+            guard approved, self.driveLessonEnabled, self.lessonTargetCurrent(sample), self.guidanceObservationIsCurrent() else {
+                return self.emergencyStop(reason: "Drive switch declined or target changed")
+            }
+            // Retire the entire Guide socket, including mic, frames, references and authority.
+            self.selectMode(.drive)
+            guard self.foreground() == target,
+                  self.submitCommand("Actually, you do it", mode: .drive, notes: nil, resuming: sample)
+            else { return }
+            self.limitLessonTurn()
+        }
+    }
+
+    private func lessonSample(_ observation: DesktopObservation, _ executor: DesktopActionExecutor) -> LessonSample? {
+        guard observation.bundleID == LessonSample.app, observation.scanStatus == "complete",
+              observation.layer == nil, let document = executor.lessonDocumentID else { return nil }
+        return LessonSample(scope: observation.scopeID, document: document, binding: executor.currentCaptureBinding,
+                            elements: observation.elements, statusVerified: executor.lessonStatusVerified)
+    }
+
+    private func handleLesson(_ event: LessonEvent) async {
+        guard !external, let conn = connection, let gate = authority, gate.isActive,
+              let executor, let target = boundTarget, target.bundle == LessonSample.app,
+              target.window != nil, targetIsCurrent, hudVisible != false else {
+            return emergencyStop(reason: "Focus an accessible Photoshop document to start a lesson.")
+        }
+        func stop() { emergencyStop(reason: "I couldn’t verify this Photoshop step. Check the document before continuing.") }
+        switch event {
+        case .started(let start):
+            guard !taskStarted, start.mode == activeMode, start.target_app == target.bundle,
+                  lesson == nil || start.lesson_id == lesson?.id,
+                  start.origin != "voice" || (micEnabled && isLiveStreaming) else { return stop() }
+            if lesson == nil {
+                guard !start.handoff, start.origin != "check",
+                      (start.origin == "resume") == (lessonResume != nil) else { return stop() }
+                if !isRunning {
+                    guard start.origin == "voice", reserve(start.lesson_id.uuidString, mode: activeMode),
+                          beginTurn(goal: "", target: target, mode: activeMode, liveVoice: true) else { return stop() }
+                    isRunning = true
+                    beginHandoffProgress(goal: "", mode: activeMode)
+                }
+                lesson = PhotoshopLesson(id: start.lesson_id)
+            } else if start.handoff {
+                guard (lessonHandoffRequested || start.origin == "voice"),
+                      lesson?.handoff() == true, let sample = lesson?.sample,
+                      lessonTargetCurrent(sample) else { return stop() }
+                stopWaitingForClick()
+                overlayController.clearGuidance()
+                lessonHandoffRequested = false
+                guard driveLessonEnabled, activeMode != .drive || grant != nil else {
+                    return emergencyStop(reason: "Enable Drive consent and confirmations before handing over.")
+                }
+            } else {
+                guard start.origin == "check", lesson?.phase == .clicked else { return stop() }
+            }
+            taskStarted = true
+            lessonTurn = start
+            overlayController.show()
+            limitLessonTurn()
+
+        case .query(let query):
+            guard taskStarted, let turn = lessonTurn, turn.origin == query.origin,
+                  turn.handoff == query.handoff, query.revalidate == (lesson?.phase == .approved),
+                  lesson?.phase != .reviewing else { return stop() }
+            do {
+                try await observeTarget(on: conn, target: target, voiceQuery: query.request_id,
+                                        frameSince: Date().timeIntervalSince1970)
+            } catch { if connection === conn { stop() } }
+
+        case .approval(let review):
+            guard taskStarted, lessonTurn?.handoff == true, activeMode == .drive, grant != nil,
+                  driveLessonEnabled, lesson?.offer(review) == true, let sample = lesson?.sample,
+                  let effect = sample.step.next?.label, let document = executor.observedDocument,
+                  lessonTargetCurrent(sample), validateVisualPlan(),
+                  executor.prepareLessonPress(ref: sample.control.ref, target: sample.step.label,
+                                              expect: effect, reviewID: review.review_id) else { return stop() }
+            gate.setLessonWaiting(true, detector: takeoverDetector)
+            limitLessonTurn(seconds: 33)
+            pendingApproval = "Review “\(sample.step.label)” in Photoshop"
+            statusLine = pendingApproval ?? ""
+            companion.transition(to: .confirming, text: statusLine)
+            reviewPanel.presentLesson(document: document, step: sample.step.label, effect: effect, switchMode: false) {
+                [weak self] approved in
+                guard let self, self.connection === conn, self.lesson?.review == review else { return }
+                self.pendingApproval = nil
+                self.takeoverDetector?.setReviewWindow(nil)
+                let allowed = approved && self.driveLessonEnabled && self.lessonTargetCurrent(sample) &&
+                    self.guidanceObservationIsCurrent() && self.lesson?.approve(review) == true
+                self.limitLessonTurn()
+                if allowed { gate.setLessonWaiting(false, detector: self.takeoverDetector) }
+                Task {
+                    guard self.connection === conn, gate.isActive else { return }
+                    do { try await conn.replyToLessonReview(review.review_id, approved: allowed) }
+                    catch { if self.connection === conn { self.emergencyStop(reason: "Review delivery failed") } }
+                }
+            }
+            takeoverDetector?.setReviewWindow(reviewPanel.windowNumber)
+
+        case .updated(let update):
+            if taskStarted, lessonTurn?.handoff == true, let sample = lesson?.sample,
+               lesson?.canSwitchToDrive(update, mode: activeMode) == true {
+                taskStarted = false
+                lessonTurn = nil
+                return switchLessonToDrive(sample)
+            }
+            guard taskStarted, lesson?.accept(update) == true, let sample = lesson?.sample,
+                  lessonTargetCurrent(sample), guidanceObservationIsCurrent(), let revision = lessonRevision else {
+                return stop()
+            }
+            taskStarted = false
+            lessonTurn = nil
+            let done = sample.step == .completed
+            if let resume = lessonResume {
+                guard driveLessonEnabled, sample.matchesAfterSwitch(resume) else { return stop() }
+                lessonResume = nil
+                requestLessonHandoff()
+                return
+            }
+            guard overlayController.showGuidePip(nearAXFrame: sample.frame, revision: revision,
+                                                  phase: done ? .verified : .waitingForClick) else { return stop() }
+            statusLine = done ? "Photoshop reports that the background was removed." : "Click \(sample.step.label)"
+            if done {
+                clearLesson()
+                finishTurn(.completed, summary: statusLine)
+                release(stopped: false)
+                isRunning = false
+                companion.finishTask(status: "completed", text: statusLine, listening: isLiveStreaming)
+            } else {
+                companion.transition(to: .guiding, text: statusLine)
+                waitForLessonClick(sample)
+            }
+            overlayController.update(annotations: [], companion: companion)
+        }
+    }
+
     private func guidanceObservationIsCurrent() -> Bool {
         guard let probe = frameProbe else { return true }
         guard windowStream?.allowsPlan(probe) == true else {
@@ -1755,6 +2081,13 @@ final class LiveSessionController: ObservableObject {
             emergencyStop(reason: "Action does not match the shared frame", interrupted: true)
             return
         }
+        if action.kind == "lesson_press" || lesson != nil {
+            guard activeMode == .drive, driveLessonEnabled, grant != nil,
+                  let sample = lesson?.sample, lessonTargetCurrent(sample),
+                  lesson?.consume(action) == true, executor.approveLessonPress(action) else {
+                return emergencyStop(reason: "Missing or stale Photoshop approval")
+            }
+        }
         nativeActionPending = true
         defer {
             nativeActionPending = false
@@ -1794,6 +2127,9 @@ final class LiveSessionController: ObservableObject {
             catch { if connection === conn { emergencyStop(reason: "Could not deliver edit evidence") } }
         }
         guard connection === conn, authority?.isActive == true, !Task.isCancelled else { return await reconcile() }
+        if action.kind == "lesson_press", !result.verified {
+            return emergencyStop(reason: "Photoshop did not confirm the effect. Check the document before continuing.")
+        }
         do {
             try await observeTarget(on: conn, target: executor.targetAfter(action, result: result),
                                     allowWindowChange: result.verified && ["new_document", "minimize"].contains(action.kind),
