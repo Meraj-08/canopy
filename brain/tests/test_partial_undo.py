@@ -94,6 +94,28 @@ class PartialUndoTests(VoiceSessionFixture):
                           partial_change=False, retryable=False, evidence="Restored")
         self.assertEqual([e.cmd_id for e in self.session.undo_stack], [first])
 
+    async def test_already_satisfied_placement_preserves_existing_undo(self):
+        first = await self.begin()
+        await self.finish(first, "completed", ok=True, verified=True, partial_change=False,
+                          retryable=False, evidence="AX position and size matched")
+        for request in ("move TextEdit left", "maximize TextEdit"):
+            outcome = await self.finish(await self.begin(request), "completed", ok=True, verified=True,
+                                        partial_change=False, retryable=False, dispatch_certainty="not_sent",
+                                        evidence="AX placement already matched")
+            self.assertEqual(outcome["results"][0]["dispatch_certainty"], "not_sent")
+            self.assertIsNone(self.session.pending_effect)
+            self.assertEqual([e.cmd_id for e in self.session.undo_stack], [first])
+        await self.finish(await self.begin(None), "verified", ok=True, verified=True, partial_change=False,
+                          retryable=False, evidence="AX original window position and size restored")
+        self.assertFalse(self.session.undo_stack)
+
+    async def test_arbitrary_no_write_evidence_cannot_verify_placement(self):
+        outcome = await self.finish(await self.begin(), "unverified", ok=True, verified=True,
+                                    partial_change=False, retryable=False, dispatch_certainty="not_sent",
+                                    evidence="AX position and size matched")
+        self.assertEqual(outcome["results"][0]["dispatch_certainty"], "possibly_sent")
+        self.assertFalse(self.session.undo_stack)
+
     async def test_missing_wrong_or_replayed_observation_cannot_arm_undo(self):
         first = await self.begin()
         await self.finish(first, "failed", observe=False)
