@@ -22,6 +22,17 @@ swift test --filter PhotoshopLessonTests
 
 For integration runs see the [Makefile](../Makefile) and [Swift wrapper](../scripts/test.sh). Record the tested commit, fixture, first failure and retry separately. When a contract moves, change its row and regression test together.
 
+### When Swift CI stops after one observation
+
+In [this macOS run](https://github.com/Meraj-08/canopy/actions/runs/50769389873/job/156668018398), two [engine probes](../Tests/CanopyEngineTests/EngineTests.swift) finished after 12.96 seconds with one observation each. Check the first blocked event against the [goal deadline](../Sources/CanopyEngine/Engine.swift) before debugging downstream action counts. The [offline HUD test](../Tests/CanopyTests/LiveSessionRuntimeTests.swift) separately reached its 15-second wait with a request still running. A shared cause remains unconfirmed.
+
+Run each filter alone with the Brain environment active, then compare with the [parallel CI run](../.github/workflows/ci.yml). Check that the HUD test ran, since it skips without the Python path.
+
+```sh
+swift test --filter EngineTests
+CANOPY_TEST_BRAIN_PYTHON="$(python3 -c 'import sys; print(sys.executable)')" swift test --filter authenticatedOfflineHUDRoundTrip
+```
+
 ## Decisions that still need evidence
 
 * **Speech accuracy.** The [Hindi baseline](acceptance.md) matched 3 of 6 generated clips with a constrained vocabulary. Keep wrong plausible suggestions in the score. The [human trial checklist](voice-real-mac-v14.md) calls for first attempts across speakers and pinned model identities.
