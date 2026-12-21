@@ -357,6 +357,28 @@ public actor ScreenFramePipeline {
         buffer.stats
     }
 
+    public func gateMetrics() -> (accepted: Int, deduplicated: Int, rateLimited: Int) {
+        (gate.acceptedCount, gate.deduplicatedCount, gate.rateLimitedCount)
+    }
+
+    public static func isPerceptuallyDuplicate(
+        previous: [UInt8],
+        current: [UInt8],
+        meanDiffThreshold: Double = 0.008,
+        maxCellDeltaThreshold: Int = 10
+    ) -> Bool {
+        guard previous.count == current.count, !previous.isEmpty else { return false }
+        var totalDiff = 0
+        var maxDelta = 0
+        for i in 0..<previous.count {
+            let delta = abs(Int(current[i]) - Int(previous[i]))
+            totalDiff += delta
+            if delta > maxDelta { maxDelta = delta }
+        }
+        let meanDiff = Double(totalDiff) / Double(previous.count * 255)
+        return meanDiff < meanDiffThreshold && maxDelta < maxCellDeltaThreshold
+    }
+
     public static func lumaSample16x16(_ image: CGImage) -> [UInt8] {
         let size = 16
         var pixels = [UInt8](repeating: 0, count: size * size)

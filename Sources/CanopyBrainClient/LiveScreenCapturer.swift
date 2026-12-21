@@ -10,6 +10,7 @@ public struct CapturedObservationFrame: Sendable, Equatable {
     public let display: DisplayGeometry?
     public let sample: [UInt8]
     public let timestamp: Double
+    public let imageSizePx: CGSize
 
     public init(
         seq: UInt32,
@@ -18,7 +19,8 @@ public struct CapturedObservationFrame: Sendable, Equatable {
         scope: WindowCaptureScope,
         display: DisplayGeometry? = nil,
         sample: [UInt8] = [],
-        timestamp: Double = Date().timeIntervalSince1970
+        timestamp: Double = Date().timeIntervalSince1970,
+        imageSizePx: CGSize? = nil
     ) {
         self.seq = seq
         self.jpeg = jpeg
@@ -27,6 +29,7 @@ public struct CapturedObservationFrame: Sendable, Equatable {
         self.display = display ?? scope.display
         self.sample = sample
         self.timestamp = timestamp
+        self.imageSizePx = imageSizePx ?? LiveScreenCapturer.pixelSize(for: scope, maxDimension: 1440)
     }
 }
 
@@ -206,13 +209,13 @@ public actor LiveScreenCapturer {
             sample = ScreenFramePipeline.lumaSample16x16(image)
             captured = (processed.0, processed.1, matched.windowID, matched.display ?? scope.display)
         } else {
-            guard let (image, id) = try await Self.capture(scope: scope, pipeline: pipeline,
-                                                          maxDimension: pipeline.config.maxDimensionPx),
+            guard let (image, id, resolvedDisplay) = try await Self.capture(scope: scope, pipeline: pipeline,
+                                                                           maxDimension: pipeline.config.maxDimensionPx),
                   let processed = await pipeline.process(image: image, force: true) else {
                 return .blocked(.windowAmbiguousOrMissing)
             }
             sample = ScreenFramePipeline.lumaSample16x16(image)
-            captured = (processed.0, processed.1, id, scope.display)
+            captured = (processed.0, processed.1, id, resolvedDisplay ?? scope.display)
         }
 
         guard let captured, !Task.isCancelled, !isRevoked, !isHeld, generation == requestGeneration else {
@@ -231,8 +234,61 @@ public actor LiveScreenCapturer {
             captureGeneration: requestGeneration,
             scope: effectiveScope,
             display: captured.matchedDisplay,
-            sample: sample
+            sample: sample,
+            imageSizePx: Self.pixelSize(for: effectiveScope, maxDimension: pipeline.config.maxDimensionPx)
         ))
+    }
+
+    /// Recovers from a same-window layout change (resize, move, mixed-DPI relocation) without broadening capture.
+    /// Advances capture generation so pre-layout frames are rejected, and captures a fresh scoped frame if authorized.
+    public func recoverLayoutIfSameWindow(
+        candidateScope: WindowCaptureScope,
+        candidates: [WindowCaptureScope.Candidate]? = nil,
+        elements: [AXElementSnapshot] = [],
+        hasScreenAccess: Bool? = nil,
+        imageProvider: (() async throws -> CGImage?)? = nil
+    ) async throws -> CaptureOutcome {
+        guard !Task.isCancelled else { return .blocked(.staleGeneration) }
+        let authorized = hasScreenAccess ?? CGPreflightScreenCaptureAccess()
+        guard authorized else { return .blocked(.permissionDenied) }
+        guard !isRevoked else { return .blocked(.scopeRevoked) }
+        guard !isHeld else { return .blocked(holdReason ?? .captureHeld) }
+        if WindowCaptureScope.containsSecureControl(in: elements) {
+            _ = invalidate(reason: .secureControlDetected)
+            return .blocked(.secureControlDetected)
+        }
+        guard let previous = activeScope, previous.canRecoverLayout(to: candidateScope) else {
+            _ = invalidate(reason: .scopeRevoked)
+            return .blocked(.scopeRevoked)
+        }
+        let privacy = await pipeline.privacyFilter
+        if let candidates {
+            guard let index = candidateScope.match(candidates, filter: privacy),
+                  previous.canRecoverLayout(against: candidates[index], filter: privacy) else {
+                let reason = candidateScope.diagnoseMismatch(against: candidates, filter: privacy)
+                _ = invalidate(reason: reason)
+                return .blocked(reason)
+            }
+        }
+        _ = authorizeScope(candidateScope)
+        await pipeline.resetForNewSession()
+        return try await captureIfAuthorized(
+            scope: candidateScope,
+            candidates: candidates,
+            elements: elements,
+            hasScreenAccess: authorized,
+            imageProvider: imageProvider
+        )
+    }
+
+    static func pixelSize(for scope: WindowCaptureScope, maxDimension: Int) -> CGSize {
+        let size = scope.bounds.size
+        guard size.width > 0, size.height > 0, maxDimension > 0 else { return .zero }
+        let scale = min(scope.display?.scale ?? 1, CGFloat(maxDimension) / max(size.width, size.height))
+        return CGSize(
+            width: CGFloat(max(1, Int(size.width * scale))),
+            height: CGFloat(max(1, Int(size.height * scale)))
+        )
     }
 
     public func captureObservation(scope: WindowCaptureScope) async throws
@@ -244,7 +300,7 @@ public actor LiveScreenCapturer {
     public func sample(scope: WindowCaptureScope) async throws -> [UInt8]? {
         let request = generation
         guard !Task.isCancelled, !isHeld, !isRevoked, activeScope == scope, CGPreflightScreenCaptureAccess(),
-              let (image, id) = try await Self.capture(scope: scope, pipeline: pipeline, maxDimension: 128),
+              let (image, id, _) = try await Self.capture(scope: scope, pipeline: pipeline, maxDimension: 128),
               scope.windowID == 0 || id == scope.windowID,
               generation == request, !Task.isCancelled else { return nil }
         return ScreenFramePipeline.lumaSample16x16(image)
@@ -252,16 +308,23 @@ public actor LiveScreenCapturer {
 
     // Keep non-Sendable ScreenCaptureKit objects inside one operation on older SDKs.
     private static func capture(scope: WindowCaptureScope, pipeline: ScreenFramePipeline,
-                                maxDimension: Int) async throws -> (CGImage, UInt32)? {
+                                maxDimension: Int) async throws -> (CGImage, UInt32, DisplayGeometry?)? {
         let privacy = await pipeline.privacyFilter
-        guard let selected = try await resolve(scope: scope, privacy: privacy) else { return nil }
-        let filter = SCContentFilter(desktopIndependentWindow: selected)
+        guard let resolved = try await resolveWithDisplay(scope: scope, privacy: privacy) else { return nil }
+        let filter = SCContentFilter(desktopIndependentWindow: resolved.window)
         let config = configuration(scope: scope, maxDimension: maxDimension)
         let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-        return (image, selected.windowID)
+        return (image, resolved.window.windowID, resolved.display)
     }
 
     static func resolve(scope: WindowCaptureScope, privacy: CapturePrivacyFilter) async throws -> SCWindow? {
+        try await resolveWithDisplay(scope: scope, privacy: privacy)?.window
+    }
+
+    static func resolveWithDisplay(
+        scope: WindowCaptureScope,
+        privacy: CapturePrivacyFilter
+    ) async throws -> (window: SCWindow, display: DisplayGeometry?)? {
         let displays = await MainActor.run { WindowDisplay.currentDisplayGeometries() }
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
         let effectiveDisplays: [DisplayGeometry] = displays.isEmpty ? content.displays.map { disp in
@@ -288,7 +351,7 @@ public actor LiveScreenCapturer {
         guard !Task.isCancelled, let index = scope.match(candidates, filter: privacy) else { return nil }
         let selected = content.windows[index]
         guard selected.isOnScreen, selected.windowID != 0, WindowCaptureScope.allowsText(selected.title ?? "") else { return nil }
-        return selected
+        return (selected, candidates[index].display)
     }
 
     static func configuration(scope: WindowCaptureScope, maxDimension: Int) -> SCStreamConfiguration {

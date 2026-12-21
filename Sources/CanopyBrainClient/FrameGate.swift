@@ -62,40 +62,145 @@ public struct DisplayGeometry: Codable, Sendable, Equatable {
     }
 }
 
-/// Change-gated frame differencer that drops static desktop frames to save vision tokens and latency.
+public enum FrameDropReason: String, Codable, Sendable, Equatable {
+    case invalidSample = "invalid_sample"
+    case rateLimited = "rate_limited"
+    case deduplicated = "deduplicated"
+}
+
+public struct FrameGateDecision: Sendable, Equatable {
+    public let accepted: Bool
+    public let sequence: UInt32?
+    public let dropReason: FrameDropReason?
+    public let normalizedDiff: Double
+    public let changedCellCount: Int
+    public let maxCellDelta: Int
+
+    public init(
+        accepted: Bool,
+        sequence: UInt32?,
+        dropReason: FrameDropReason?,
+        normalizedDiff: Double,
+        changedCellCount: Int,
+        maxCellDelta: Int
+    ) {
+        self.accepted = accepted
+        self.sequence = sequence
+        self.dropReason = dropReason
+        self.normalizedDiff = normalizedDiff
+        self.changedCellCount = changedCellCount
+        self.maxCellDelta = maxCellDelta
+    }
+}
+
+/// Change-gated frame differencer that drops static or rate-exceeding desktop frames to save vision tokens and latency.
 public struct FrameGate: Sendable {
     public let diffThreshold: Double
     public let minIntervalSeconds: Double
+    public let enableLocalizedDetection: Bool
+    public let localizedCellDeltaThreshold: Int
+    public let minLocalizedChangedCells: Int
     private var previousSample: [UInt8]?
     private var lastAcceptedTime: Double = -1_000_000
     public private(set) var sequence: UInt32 = 0
+    public private(set) var acceptedCount: Int = 0
+    public private(set) var deduplicatedCount: Int = 0
+    public private(set) var rateLimitedCount: Int = 0
 
-    public init(diffThreshold: Double = 0.015, minIntervalSeconds: Double = 0.35) {
+    public init(
+        diffThreshold: Double = 0.015,
+        minIntervalSeconds: Double = 0.35,
+        enableLocalizedDetection: Bool = false,
+        localizedCellDeltaThreshold: Int = 24,
+        minLocalizedChangedCells: Int = 4
+    ) {
         self.diffThreshold = diffThreshold
         self.minIntervalSeconds = minIntervalSeconds
+        self.enableLocalizedDetection = enableLocalizedDetection
+        self.localizedCellDeltaThreshold = max(1, localizedCellDeltaThreshold)
+        self.minLocalizedChangedCells = max(1, minLocalizedChangedCells)
+    }
+
+    public static var photoshopUI: FrameGate {
+        FrameGate(
+            diffThreshold: 0.012,
+            minIntervalSeconds: 0.18,
+            enableLocalizedDetection: true,
+            localizedCellDeltaThreshold: 20,
+            minLocalizedChangedCells: 4
+        )
     }
 
     /// Evaluates a downsampled grayscale byte sample. Returns a new sequence number when the frame changed enough.
     public mutating func evaluate(sample: [UInt8], timestamp: Double, force: Bool = false) -> UInt32? {
-        guard !sample.isEmpty else { return nil }
+        evaluateDetailed(sample: sample, timestamp: timestamp, force: force).sequence
+    }
+
+    /// Evaluates a downsampled grayscale byte sample and returns detailed acceptance/dedup/rate telemetry.
+    public mutating func evaluateDetailed(sample: [UInt8], timestamp: Double, force: Bool = false) -> FrameGateDecision {
+        guard !sample.isEmpty, timestamp.isFinite else {
+            return FrameGateDecision(
+                accepted: false,
+                sequence: nil,
+                dropReason: .invalidSample,
+                normalizedDiff: 0,
+                changedCellCount: 0,
+                maxCellDelta: 0
+            )
+        }
         if !force, (timestamp - lastAcceptedTime) < minIntervalSeconds {
-            return nil
+            rateLimitedCount += 1
+            return FrameGateDecision(
+                accepted: false,
+                sequence: nil,
+                dropReason: .rateLimited,
+                normalizedDiff: 0,
+                changedCellCount: 0,
+                maxCellDelta: 0
+            )
         }
-        if !force, let prev = previousSample, prev.count == sample.count {
+
+        var normalized = 1.0
+        var changedCells = sample.count
+        var maxDelta = 255
+        if let prev = previousSample, prev.count == sample.count {
             var totalDiff: Int = 0
+            changedCells = 0
+            maxDelta = 0
             for i in 0..<sample.count {
-                totalDiff += abs(Int(sample[i]) - Int(prev[i]))
+                let delta = abs(Int(sample[i]) - Int(prev[i]))
+                totalDiff += delta
+                if delta > maxDelta { maxDelta = delta }
+                if delta >= localizedCellDeltaThreshold { changedCells += 1 }
             }
-            let normalized = Double(totalDiff) / Double(sample.count * 255)
-            if normalized < diffThreshold {
-                return nil
+            normalized = Double(totalDiff) / Double(sample.count * 255)
+            let localizedHit = enableLocalizedDetection && changedCells >= minLocalizedChangedCells
+            if !force && normalized < diffThreshold && !localizedHit {
+                deduplicatedCount += 1
+                return FrameGateDecision(
+                    accepted: false,
+                    sequence: nil,
+                    dropReason: .deduplicated,
+                    normalizedDiff: normalized,
+                    changedCellCount: changedCells,
+                    maxCellDelta: maxDelta
+                )
             }
         }
+
         previousSample = sample
         lastAcceptedTime = timestamp
         sequence &+= 1
         if sequence == 0 { sequence = 1 }
-        return sequence
+        acceptedCount += 1
+        return FrameGateDecision(
+            accepted: true,
+            sequence: sequence,
+            dropReason: nil,
+            normalizedDiff: normalized,
+            changedCellCount: changedCells,
+            maxCellDelta: maxDelta
+        )
     }
 
     public mutating func reset() {
@@ -107,11 +212,18 @@ public struct FrameGate: Sendable {
 /// Confirms a meaningful patch persisted across two local samples. Moving
 /// pixels alone cannot invalidate a proposal or supply an effect receipt.
 public struct FrameChangeProbe: Sendable {
+    public enum Sensitivity: String, Sendable, Equatable {
+        case standard
+        case localizedUI
+    }
+
     private let baseline: [UInt8]
+    private let sensitivity: Sensitivity
     private var previous: [UInt8]?
 
-    public init(baseline: [UInt8]) {
+    public init(baseline: [UInt8], sensitivity: Sensitivity = .standard) {
         self.baseline = baseline
+        self.sensitivity = sensitivity
     }
 
     public mutating func inspect(sample: [UInt8]) -> Bool {
@@ -123,11 +235,13 @@ public struct FrameChangeProbe: Sendable {
 
     func differs(sample: [UInt8], matching previous: [UInt8]) -> Bool {
         guard sample.count == 256, baseline.count == sample.count, previous.count == sample.count else { return false }
+        let deltaThreshold = sensitivity == .localizedUI ? 20 : 28
+        let minChangedCells = sensitivity == .localizedUI ? 4 : 8
         let changed = sample.indices.filter { index in
-            abs(Int(sample[index]) - Int(baseline[index])) >= 28
+            abs(Int(sample[index]) - Int(baseline[index])) >= deltaThreshold
                 && abs(Int(sample[index]) - Int(previous[index])) <= 6
         }
-        return changed.count >= 8
+        return changed.count >= minChangedCells
     }
 }
 
@@ -136,16 +250,22 @@ public struct FrameChangeProbe: Sendable {
 package struct WindowPlanProbe {
     private let timestamp: Double
     package let generation: UInt64
+    package let layoutRevision: UInt64
     package let sequence: UInt32
     private let scope: WindowCaptureScope
     private var probe: FrameChangeProbe
 
-    package init(_ frame: CapturedObservationFrame) {
+    package init(
+        _ frame: CapturedObservationFrame,
+        layoutRevision: UInt64 = 0,
+        sensitivity: FrameChangeProbe.Sensitivity = .standard
+    ) {
         timestamp = frame.timestamp
         sequence = frame.seq
         generation = frame.captureGeneration
+        self.layoutRevision = layoutRevision
         scope = frame.scope
-        probe = FrameChangeProbe(baseline: frame.sample)
+        probe = FrameChangeProbe(baseline: frame.sample, sensitivity: sensitivity)
     }
 
     /// Dispatch cannot wait for JPEG compression or the second watchdog poll.
@@ -153,9 +273,9 @@ package struct WindowPlanProbe {
         time > timestamp && probe.differs(sample: sample, matching: sample)
     }
 
-    package mutating func inspect(_ frame: CapturedObservationFrame?) -> Bool {
+    package mutating func inspect(_ frame: CapturedObservationFrame?, currentLayoutRevision: UInt64 = 0) -> Bool {
         guard let frame else { return false }
-        if frame.captureGeneration > generation { return true }
+        if frame.captureGeneration > generation || currentLayoutRevision > layoutRevision { return true }
         guard frame.captureGeneration == generation, frame.timestamp > timestamp,
               frame.scope == scope else { return false }
         return probe.inspect(sample: frame.sample)
