@@ -44,7 +44,7 @@ class VoiceIntent:
 
 
 _DICTATION_PREFIX = re.compile(
-    r"^(?:(?:please[, ]+)?(?:dictate|type)|लिखो|लिखिए|likho|likh do)(?:\s+|$)", re.I,
+    r"^(?:(?P<english>(?:please[, ]+)?(?:dictate|type))|लिखो|लिखिए|likho|likh do)(?:\s+|$)", re.I,
 )
 _DICTATION_LABEL = re.compile(r"^the (?:word|phrase|sentence|line)(?:\s+|[.!?]*$)", re.I)
 _BYSTANDER = re.compile(
@@ -74,6 +74,9 @@ _UNRESOLVED_TARGET = re.compile(
     r"(?:open|launch|click|move|minimize|maximize|find|search|show|close|read) "
     r"(?:it|this|that|something|things?|whatever|the (?:app|button|file|window|thing))|"
     r"(?:ये|वो|इसे|उसे|यह|वह|ye|woh|isko|usko) (?:खोलो|दिखाओ|kholo|dikhao))$", re.I,
+)
+_CONSEQUENTIAL_REQUEST = re.compile(
+    r"^(?:please[, ]+)?(?:send|publish|post|delete|buy|purchase|pay|transfer|submit)\s+\S", re.I,
 )
 _COMMAND_NEGATION = re.compile(r"(?:^| )(?:नहीं|मत|nahi|nahin|mat)$", re.I)
 
@@ -122,6 +125,12 @@ def classify_utterance(
     lesson_turn = (lesson == "teach" and addressed) or (lesson == "handoff" and context.lesson_active)
     if not (awake or context.push_to_talk or context.dictating or lesson_turn):
         return confirm("voice_gate_closed")
+    # An exact risky verb or unresolved target can only tighten the route.
+    # Dictation without an address remains literal and still needs full evidence.
+    if (awake or context.push_to_talk) and (
+        _UNRESOLVED_TARGET.fullmatch(clean) or _CONSEQUENTIAL_REQUEST.match(clean)
+    ):
+        return confirm("requires_written_confirmation")
     if reason := context.evidence.rejection_reason():
         return confirm(reason)
     if _UNCERTAIN.search(text):
@@ -132,7 +141,7 @@ def classify_utterance(
     directed = awake or context.push_to_talk
     if prefix := _DICTATION_PREFIX.match(text):
         literal = text[prefix.end():]
-        if language == "en" and (label := _DICTATION_LABEL.match(literal)):
+        if prefix["english"] and (label := _DICTATION_LABEL.match(literal)):
             literal = literal[label.end():]
         if not literal.strip():
             return confirm("ambiguous_request")
@@ -157,7 +166,7 @@ def classify_utterance(
         ), "date_correction", payload=day)
 
     if (not directed or clean.endswith("?") or TRAILING_INCOMPLETE_RE.search(clean)
-            or _UNRESOLVED_TARGET.fullmatch(clean) or _COMMAND_NEGATION.search(clean)):
+            or _COMMAND_NEGATION.search(clean)):
         return confirm("ambiguous_request")
     if _COMPOUND_COMMAND.search(text):
         return confirm("compound_command")

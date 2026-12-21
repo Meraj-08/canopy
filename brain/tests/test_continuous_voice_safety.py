@@ -55,7 +55,7 @@ class TestContinuousVoiceSafety(VoiceSessionFixture):
                 self.recognition(text, confidence=confidence)
                 self.feed(seq)
                 notice = await self.read("error")
-                self.assertEqual(notice.data, {"code": "voice_error", "message": reply})
+                self.assertEqual(notice.data, {"code": "voice_feedback", "message": reply})
                 await self.assert_no_action()
         self.session.run_task.assert_not_called()
 
@@ -92,7 +92,7 @@ class TestContinuousVoiceSafety(VoiceSessionFixture):
         self.recognition("Canopy, open Calculator", confidence=0.63)
         self.feed(1)
         notice = (await self.read("error")).data
-        self.assertEqual(notice["code"], "voice_error")
+        self.assertEqual(notice["code"], "voice_feedback")
         self.assertIn("couldn’t verify the words", notice["message"])
         self.assertTrue(self.session.mic_authorized)
         await self.assert_no_action()
@@ -174,7 +174,9 @@ class TestContinuousVoiceSafety(VoiceSessionFixture):
                 self.feed(seq)
                 key = (await self.read("ax.query")).data["request_id"]
                 self.observe(key, **overrides)
-                self.assertEqual((await self.read("error")).data["message"], "Apni request likhkar confirm karein.")
+                self.assertEqual((await self.read("error")).data, {
+                    "code": "voice_error", "message": "Apni request likhkar confirm karein.",
+                })
                 await self.assert_no_action()
         self.feed(len(cases) + 1)
         key = (await self.read("ax.query")).data["request_id"]
@@ -248,7 +250,7 @@ class TestContinuousVoiceSafety(VoiceSessionFixture):
             while goal.date != "Friday":
                 await asyncio.sleep(0)
         self.assertEqual(goal.revision, 2)
-        self.assertEqual((await self.read("error")).data["code"], "voice_error")
+        self.assertEqual((await self.read("error")).data["code"], "voice_feedback")
         await self.assert_no_action()
 
     async def test_packet_gap_discards_pending_result_even_if_transcriber_returns_on_cancel(self):

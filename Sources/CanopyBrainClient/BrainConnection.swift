@@ -219,7 +219,7 @@ public enum BrainServerEvent: Sendable, Equatable {
             switch data["code"] as? String {
             case "voice_unavailable":
                 return .voiceUnavailable(message ?? "Voice input unavailable")
-            case "voice_error":
+            case "voice_feedback":
                 return .voiceFeedback(message ?? "Repeat the voice request or type it.")
             default:
                 return .error(message ?? "Unknown brain error")

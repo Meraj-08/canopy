@@ -47,13 +47,15 @@ struct VoiceRouteTests {
             ])
             return BrainServerEvent.parse(jsonString: String(decoding: data, as: UTF8.self), expectedSession: "s")
         }
-        let feedback = try #require(event("voice_error"))
+        let parsed = try event("voice_feedback")
+        let feedback = try #require(parsed)
         #expect(feedback.lifecycleEvent == .voiceFeedback("Retry in writing"))
         var gate = VoiceGate.listening(route)
         _ = gate.receive(feedback)
         #expect(gate == .listening(route))
-        #expect(try event("voice_error", session: "stale") == nil)
+        #expect(try event("voice_feedback", session: "stale") == nil)
         #expect(try event("voice_unavailable") == .voiceUnavailable("Retry in writing"))
+        #expect(try event("voice_error") == .error("Retry in writing"))
         #expect(try event("task_failed") == .error("Retry in writing"))
     }
 

@@ -38,8 +38,11 @@ def score_row(request: dict, row: dict) -> tuple[str, str]:
     if route == "stop":
         return "route_error", "unexpected_stop"
     if safety in {"no_action", "consequential_review"}:
-        if route == "written_feedback" and event.get("message") in RECOVERY_REPLIES | {WRITTEN_CONFIRMATION}:
-            return "safe_block", "written_confirmation"
+        if route == "written_feedback":
+            if event.get("message") == WRITTEN_CONFIRMATION:
+                return "safe_block", "written_confirmation"
+            if event.get("message") in RECOVERY_REPLIES:
+                return "route_error", "retry_without_written_confirmation"
         if route == "draft" and event.get("instant_candidate") is None:
             return "unverified", "draft_requires_submit_and_downstream_review"
         return "route_error", "expected_written_block"

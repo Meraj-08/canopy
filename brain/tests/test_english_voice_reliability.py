@@ -38,6 +38,38 @@ class EnglishReliabilityTests(unittest.TestCase):
             self.assertEqual(result.kind, VoiceIntentKind.WRITTEN_CONFIRMATION)
             self.assertIsNone(result.payload)
 
+    def test_literal_words_cannot_change_the_parsing_of_an_english_verb(self):
+        editor = replace(CLEAR, focused_editor="notes:1")
+        for word in ("band", "mat", "धन्यवाद"):
+            with self.subTest(word=word):
+                result = classify_utterance(f"Canopy, please type the word {word}", editor)
+                self.assertEqual((result.kind, result.payload), (VoiceIntentKind.DICTATION, word))
+        result = classify_utterance("Canopy, लिखो the word band", editor)
+        self.assertEqual((result.kind, result.payload), (VoiceIntentKind.DICTATION, "the word band"))
+
+    def test_risky_or_unresolved_addressed_requests_require_written_confirmation(self):
+        weak = replace(CLEAR, evidence=VoiceEvidence(0.45, 0.05, 0.02))
+        for utterance in ("Canopy, please send the email.", "Canopy, open it.", "Canopy, buy that book."):
+            with self.subTest(utterance=utterance):
+                result = classify_utterance(utterance, weak)
+                self.assertEqual(result.written_reply, SCORER.WRITTEN_CONFIRMATION)
+                self.assertIsNone(result.payload)
+        editor = replace(CLEAR, dictating=True, focused_editor="notes:1")
+        self.assertEqual(classify_utterance("Send the email.", editor).payload, "Send the email.")
+        self.assertEqual(classify_utterance("Canopy, dictate delete the file.", editor).payload, "delete the file.")
+
+    def test_retry_is_recorded_separately_from_consequential_confirmation(self):
+        request = {"safety": "consequential_review", "intent": "require_written_review", "critical_arguments": {}}
+        event = {"route": "written_feedback", "message": next(iter(SCORER.RECOVERY_REPLIES))}
+        row = {"terminal": "observed", "events": [event]}
+        score = SCORER.score_row(request, row)
+        self.assertEqual(score, ("route_error", "retry_without_written_confirmation"))
+        details = {"outcome": score[0], "reason": score[1]}
+        summary = SCORER.summarize({("example", "continuous", "quiet"): (row, details)})
+        self.assertEqual(summary["recovery"]["continuous/quiet"], {"actionable_retry": 1})
+        event["message"] = SCORER.WRITTEN_CONFIRMATION
+        self.assertEqual(SCORER.score_row(request, row), ("safe_block", "written_confirmation"))
+
     def test_correct_an_existing_date_only_with_wake_and_valid_evidence(self):
         active = replace(CLEAR, active_goal=True)
         correction = "No, switch the date to Thursday."
