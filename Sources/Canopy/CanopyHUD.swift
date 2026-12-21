@@ -355,15 +355,23 @@ struct CanopyHUD: View {
             }
             optionsMenu
             workspaceButton
-            Spacer(minLength: 0)
             if liveSession.waitingForLessonClick || liveSession.lessonPaused {
                 Button(liveSession.lessonPaused ? "Resume" : "Pause") { liveSession.toggleLessonPause() }
                     .help(liveSession.lessonPaused ? "Resume this lesson in the same window" : "Pause this lesson")
             }
             if liveSession.canHandoffLesson {
+                TextField("Actually, you do it", text: $draft.text)
+                    .textFieldStyle(.plain)
+                    .focused($fieldFocused)
+                    .accessibilityLabel("Type Actually, you do it and press Return to request handoff")
+                    .onSubmit {
+                        if liveSession.canHandoffLesson { submit() }
+                    }
                 Button("You do it") { liveSession.requestLessonHandoff() }
                     .buttonStyle(SubmitGoalStyle())
                     .help("Ask Pip to take over from this step")
+            } else {
+                Spacer(minLength: 0)
             }
             if liveSession.pendingApproval != nil {
                 Button("Review") {
@@ -538,7 +546,7 @@ struct CanopyHUD: View {
     }
 
     private func focusComposer() {
-        fieldFocused = expanded && !capturingVoice && !liveSession.isRunning
+        fieldFocused = expanded && !capturingVoice && (!liveSession.isRunning || liveSession.canHandoffLesson)
     }
 
     private func reviewTranscript(_ text: String) {

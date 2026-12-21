@@ -23,6 +23,38 @@ struct PhotoshopLessonTests {
         """.utf8))
     }
 
+    @Test func typedHandoffOnlyAcceptsTheRequestWhileWaiting() {
+        for request in ["Actually, you do it.", "  Pip, actually you do it! "] {
+            #expect(PhotoshopLesson.acceptsTypedHandoff(request, waitingForClick: true))
+            #expect(!PhotoshopLesson.acceptsTypedHandoff(request, waitingForClick: false))
+        }
+        for unrelated in ["", "Remove Background", "Actually, you do it and save", "Don't actually, you do it."] {
+            #expect(!PhotoshopLesson.acceptsTypedHandoff(unrelated, waitingForClick: true))
+        }
+    }
+
+    @Test func typedHandoffRespectsAdaptiveEligibility() {
+        func accepts(_ workflow: LessonWorkflow, _ mode: BrainExecutionMode = .drive,
+                     consent: Bool = true, granted: Bool = true) -> Bool {
+            let eligible = PhotoshopLesson.canOfferHandoff(workflow, mode: mode, consent: consent, granted: granted)
+            return PhotoshopLesson.acceptsTypedHandoff("Actually, you do it", waitingForClick: eligible)
+        }
+        #expect(accepts(.photoshop, .guide))
+        #expect(accepts(.showSidebar))
+        #expect(!accepts(.showWorkspace))
+        #expect(!accepts(.showSidebar, .guide))
+        #expect(!accepts(.showSidebar, consent: false))
+        #expect(!accepts(.showSidebar, granted: false))
+    }
+
+    @Test func onlyVerifiedCompletionCanProceedWithoutAnOverlayCue() throws {
+        for step in [LessonStep.properties, .quickActions, .removeBackground, .completed] {
+            let current = try sample(step, 1)
+            #expect(current.canContinue(cueShown: true))
+            #expect(current.canContinue(cueShown: false) == (step == .completed))
+        }
+    }
+
     @Test func onlyAFreshlyCheckedGuideHandoffCanOfferSwitch() throws {
         var lesson = PhotoshopLesson(id: id)
         let first = try sample(.quickActions, 1)

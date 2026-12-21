@@ -118,6 +118,11 @@ struct LessonSample: Equatable {
         return "Click \(cue). I’ll check the change."
     }
 
+    /// A click needs a visible target. A verified result can stand on its own.
+    func canContinue(cueShown: Bool) -> Bool {
+        step == .completed || cueShown
+    }
+
     /// A new Drive session has new AX references. Only identity, never a
     /// previous reference, permission, or approval, survives this comparison.
     func matchesAfterSwitch(_ previous: Self) -> Bool {
@@ -144,6 +149,16 @@ struct PhotoshopLesson {
     init(id: UUID, workflow: LessonWorkflow = .photoshop) {
         self.id = id
         self.workflow = workflow
+    }
+
+    static func canOfferHandoff(_ workflow: LessonWorkflow, mode: BrainExecutionMode,
+                                consent: Bool, granted: Bool) -> Bool {
+        workflow == .photoshop || (workflow.allowsReviewedPress && mode == .drive && consent && granted)
+    }
+
+    static func acceptsTypedHandoff(_ text: String, waitingForClick: Bool) -> Bool {
+        waitingForClick &&
+            text.range(of: #"(?i)^\s*(?:pip[, ]+)?actually,?\s+you do it[.!]?\s*$"#, options: .regularExpression) != nil
     }
 
     mutating func observe(_ fresh: LessonSample, revalidate: Bool = false) -> Bool {

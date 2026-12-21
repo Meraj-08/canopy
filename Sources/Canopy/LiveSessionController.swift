@@ -67,8 +67,9 @@ final class LiveSessionController: ObservableObject {
         hudVisible != false && draft.pendingTranscript == nil && !isRunning && !liveEnabled && !nativeActionPending && !reviewedVoice.isActive
     }
     var canSubmitDraft: Bool {
-        hudVisible != false && draft.pendingTranscript == nil && !isRunning && !nativeActionPending && !reviewedVoice.isActive &&
-            !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        hudVisible != false && draft.pendingTranscript == nil && !nativeActionPending && !reviewedVoice.isActive &&
+            !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            (!isRunning || PhotoshopLesson.acceptsTypedHandoff(draft.text, waitingForClick: canHandoffLesson))
     }
     var canRequestUndo: Bool {
         canRecord && connectionState == .connected && boundTarget != nil &&
@@ -89,7 +90,7 @@ final class LiveSessionController: ObservableObject {
     }
 
     func reviewAppNotes() -> AppNotes.Review? {
-        guard activeMode == .dryRun, canSubmitDraft, !liveEnabled, !conversations.isPrivate else { return nil }
+        guard activeMode == .dryRun, !isRunning, canSubmitDraft, !liveEnabled, !conversations.isPrivate else { return nil }
         return appNotes.review(target: foreground(), goal: draft.text, isPrivate: conversations.isPrivate)
     }
 
@@ -673,8 +674,7 @@ final class LiveSessionController: ObservableObject {
 
     @discardableResult
     func sendCommand(_ text: String, mode: BrainExecutionMode) -> Bool {
-        if waitingForLessonClick, mode == activeMode,
-           text.range(of: #"(?i)^\s*(?:pip[, ]+)?actually,?\s+you do it[.!]?\s*$"#, options: .regularExpression) != nil {
+        if mode == activeMode, PhotoshopLesson.acceptsTypedHandoff(text, waitingForClick: canHandoffLesson) {
             requestLessonHandoff()
             return lessonHandoffRequested
         }
@@ -1685,7 +1685,7 @@ final class LiveSessionController: ObservableObject {
     @Published private var lesson: PhotoshopLesson?
     private var lessonTurn: LessonEvent.Start?
     private var lessonResume: LessonSample?
-    private var lessonHandoffRequested = false
+    @Published private var lessonHandoffRequested = false
     private var lessonMouse: Any?
     private var lessonWatch: Task<Void, Never>?
     private var lessonRevision: UUID?
@@ -1694,8 +1694,8 @@ final class LiveSessionController: ObservableObject {
     var waitingForLessonClick: Bool { lesson?.phase == .waiting && !lessonHandoffRequested && !lessonControlPending }
     var canHandoffLesson: Bool {
         guard waitingForLessonClick, let workflow = lesson?.workflow else { return false }
-        return workflow == .photoshop ||
-            (workflow.allowsReviewedPress && activeMode == .drive && driveLessonEnabled && grant != nil)
+        return PhotoshopLesson.canOfferHandoff(workflow, mode: activeMode,
+                                               consent: driveLessonEnabled, granted: grant != nil)
     }
     var lessonPaused: Bool { lesson?.phase == .paused && !lessonControlPending }
 
@@ -2034,7 +2034,7 @@ final class LiveSessionController: ObservableObject {
             let showedCue = overlayController.showGuidePip(nearAXFrame: sample.frame, revision: revision,
                                                            phase: done ? .verified : .waitingForClick,
                                                            caption: sample.cue)
-            guard done || showedCue else { return stop() }
+            guard sample.canContinue(cueShown: showedCue) else { return stop() }
             statusLine = done
                 ? (sample.workflow == .photoshop ? "Photoshop reports that the background was removed."
                                                 : "Verified in the same window.")
