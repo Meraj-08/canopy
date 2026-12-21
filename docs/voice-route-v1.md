@@ -35,7 +35,8 @@ acks. On device or selection change, stop and disconnect before restarting.
 
 Failure returns `voice_unavailable` and leaves typing available. Clients
 without the v1 capability retain their legacy route and receive no verified
-identity. Never treat a legacy response as v1 readiness.
+identity. Legacy local-only clients can use a configured local CLI and model
+when policy excludes OpenAI. Never treat a legacy response as v1 readiness.
 
 Audio goes to the local helper. A local speech choice alone allows a separate
 planner to receive the command and permitted screen context. Use session
@@ -50,11 +51,27 @@ while recognition is busy.
 
 A replacement request gets a fresh correlated observation. A challenge pauses
 execution. Review binds one decision to one editor, payload and target.
-After an interrupted edit, Brain checks the command-tagged AX snapshot and
-native verified readback receipt against the pending edit. A fresh voice
-observation must still match the same app, scope, editor and any bound window.
-Editor contents stay on the Mac. That request performs no action. Missing or
-ambiguous evidence requires manual inspection. A correlated partial window
-placement retains its checked inverse for explicit Undo. Stop sends no new
-desktop action. The uncertainty record is session-local and does not survive
-disconnect. Never automatically retry a write on reconnect.
+
+## Interrupted edits
+
+The ordinary command-tagged AX snapshot and verified `action.result` can
+arrive late if the Mac sent them before processing an interruption. Stop can
+revoke native authority before either message is sent. A missing receipt
+does not establish whether the edit landed.
+
+A Mac with read-only reconciliation support can instead check the original
+field and expected edit locally after revocation. On a match, send one
+`action.readback` on the same authenticated socket. Its data contains only
+`cmd_id`, `editor_ref` (integer), `target_app`, `scope_id`, `verified` (true)
+and `window_id` (integer, only when bound). Never send field contents.
+Brain accepts a matching receipt only for an interrupted v1 edit. It records
+the evidence without restarting planning, issuing a permit, replaying input
+or changing the stopped task. A replacement voice request still needs a
+fresh observation of the same app, scope, editor and any bound window.
+That request performs no action.
+
+A disconnected client cannot deliver this receipt. Clients without the
+read-only sender can reconcile only ordinary receipts already sent.
+Uncertainty is session-local. Missing or ambiguous evidence requires manual
+inspection. Never automatically retry a write on reconnect. A correlated
+partial window placement retains its checked inverse for explicit Undo.

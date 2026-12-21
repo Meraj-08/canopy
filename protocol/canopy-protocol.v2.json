@@ -123,6 +123,7 @@
         "privacy.audit",
         "action.execute",
         "action.result",
+        "action.readback",
         "budget.update",
         "budget.report",
         "clock.report",

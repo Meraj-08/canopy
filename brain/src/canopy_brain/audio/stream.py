@@ -63,7 +63,7 @@ def configured_stt(
         policy = egress if egress is not None else EgressPolicy()
         policy.validate_url("https://api.openai.com/v1/audio/transcriptions", vendor="openai")
         return OpenAIWhisperSTT(egress=policy, budget=budget)
-    if backend == "local" and (model := os.getenv("CANOPY_WHISPER_MODEL")):
+    if (backend == "local" or enforce_local) and (model := os.getenv("CANOPY_WHISPER_MODEL")):
         executable = shutil.which(os.getenv("CANOPY_WHISPER_BIN", "whisper-cli"))
         if executable and Path(model).is_file():
             return LocalWhisperSTT(Path(executable), Path(model))
