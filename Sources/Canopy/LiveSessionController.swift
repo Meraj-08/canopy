@@ -1412,7 +1412,7 @@ final class LiveSessionController: ObservableObject {
                 while !Task.isCancelled {
                     do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
                     guard let self, self.requestedVoice == route, current == self.mediaGeneration else { return }
-                    if self.voiceDraftBinding != nil && self.currentVoiceDraftBinding() == nil {
+                    if self.voiceDraftBinding != nil && !self.voiceDraftPrivacyAllowed {
                         self.revokeVoiceDraftRecovery()
                     } else if self.voiceDraftReview.stage != .idle && !self.voiceDraftReview.isCurrent(now: .now) {
                         self.discardVoiceDraft()
