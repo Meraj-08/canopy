@@ -1219,7 +1219,16 @@ package final class WindowFrameStream {
         if cache.publishStill(still) {
             emitWakeup(.freshSnapshot(still, layoutChanged: recoveredDuringCheck))
         }
-        guard let published = latest(since: timestamp), isCurrent(published) else {
+        // A newer sample may already own the watermark while its JPEG is in
+        // flight. Give that publication a short chance to satisfy this cutoff.
+        let published = await cache.awaitFreshFrame(
+            since: timestamp, now: Date().timeIntervalSince1970, timeout: .milliseconds(160)
+        )
+        if restartAllowsReacquisition(for: resolved) {
+            return try await observeFreshFrame(since: since, timeout: .zero, canReacquire: false)
+        }
+        guard !Task.isCancelled, consentRevision == consent, request == generation,
+              let published, isCurrent(published) else {
             return makeOutcome(.unavailable, scope: resolved, summary: "Still frame superseded before publication")
         }
         return FreshObservationOutcome(
