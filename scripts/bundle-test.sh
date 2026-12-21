@@ -356,12 +356,25 @@ mkdir -p "$STUB_BIN_DIR"
 cat > "$STUB_BIN_DIR/otool" <<'SH'
 #!/bin/sh
 mode="$1"
+target="$2"
+base="$(basename "$target")"
 if [ "$mode" = "-L" ]; then
-    printf '%s:\n' "$2"
-    cat "$OTOOL_L_FIXTURE"
+    printf '%s:\n' "$target"
+    if [ -n "${OTOOL_DYLIB_DIR:-}" ] && [ -f "$OTOOL_DYLIB_DIR/${base}.L" ]; then
+        cat "$OTOOL_DYLIB_DIR/${base}.L"
+    else
+        cat "$OTOOL_L_FIXTURE"
+    fi
 elif [ "$mode" = "-l" ]; then
-    if [ -n "${OTOOL_LOAD_FIXTURE:-}" ] && [ -f "$OTOOL_LOAD_FIXTURE" ]; then
+    if [ -n "${OTOOL_DYLIB_DIR:-}" ] && [ -f "$OTOOL_DYLIB_DIR/${base}.l" ]; then
+        cat "$OTOOL_DYLIB_DIR/${base}.l"
+    elif [ -n "${OTOOL_LOAD_FIXTURE:-}" ] && [ -f "$OTOOL_LOAD_FIXTURE" ]; then
         cat "$OTOOL_LOAD_FIXTURE"
+    fi
+elif [ "$mode" = "-D" ]; then
+    printf '%s:\n' "$target"
+    if [ -n "${OTOOL_DYLIB_DIR:-}" ] && [ -f "$OTOOL_DYLIB_DIR/${base}.D" ]; then
+        cat "$OTOOL_DYLIB_DIR/${base}.D"
     fi
 fi
 SH
@@ -419,10 +432,34 @@ Load command 15
 EOF
 mkdir -p "$WH_DEPS/Canopy.app/Contents/Resources/whisper-libs"
 printf 'stub-dylib' > "$WH_DEPS/Canopy.app/Contents/Resources/whisper-libs/libwhisper.dylib"
+DYLIB_FIXTURES="$TMP_ROOT/dylib-fixtures"
+mkdir -p "$DYLIB_FIXTURES"
+# Case A: resolved libwhisper.dylib transitively needs missing @loader_path/libggml.dylib -> MUST FAIL.
+cat > "$DYLIB_FIXTURES/libwhisper.dylib.D" <<'EOF'
+@rpath/libwhisper.dylib
+EOF
+cat > "$DYLIB_FIXTURES/libwhisper.dylib.L" <<'EOF'
+	@rpath/libwhisper.dylib (compatibility version 0.0.0, current version 0.0.0)
+	@loader_path/libggml.dylib (compatibility version 0.0.0, current version 0.0.0)
+EOF
 codesign --force --sign - "$WH_DEPS/Canopy.app" >/dev/null 2>&1
-DEPS_OK_JSON="$(env PATH="$STUB_BIN_DIR:$PATH" OTOOL_L_FIXTURE="$OTOOL_L" OTOOL_LOAD_FIXTURE="$OTOOL_LOAD" \
+assert_fail "missing transitive @loader_path dylib inside bundled libwhisper.dylib fails verification" \
+    env PATH="$STUB_BIN_DIR:$PATH" OTOOL_L_FIXTURE="$OTOOL_L" OTOOL_LOAD_FIXTURE="$OTOOL_LOAD" OTOOL_DYLIB_DIR="$DYLIB_FIXTURES" \
+    "$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$WH_DEPS" --verify-only --json
+
+# Case B: stage libggml.dylib inside bundle with only system deps -> MUST PASS.
+printf 'stub-ggml' > "$WH_DEPS/Canopy.app/Contents/Resources/whisper-libs/libggml.dylib"
+cat > "$DYLIB_FIXTURES/libggml.dylib.D" <<'EOF'
+@loader_path/libggml.dylib
+EOF
+cat > "$DYLIB_FIXTURES/libggml.dylib.L" <<'EOF'
+	@loader_path/libggml.dylib (compatibility version 0.0.0, current version 0.0.0)
+	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1.0.0)
+EOF
+codesign --force --sign - "$WH_DEPS/Canopy.app" >/dev/null 2>&1
+DEPS_OK_JSON="$(env PATH="$STUB_BIN_DIR:$PATH" OTOOL_L_FIXTURE="$OTOOL_L" OTOOL_LOAD_FIXTURE="$OTOOL_LOAD" OTOOL_DYLIB_DIR="$DYLIB_FIXTURES" \
     "$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$WH_DEPS" --verify-only --json)"
-assert_ok "resolved in-bundle @rpath dylib passes verification" \
+assert_ok "resolved in-bundle @rpath and transitive @loader_path dylibs pass verification" \
     /usr/bin/python3 -c '
 import json, sys
 d = json.loads(sys.argv[1])

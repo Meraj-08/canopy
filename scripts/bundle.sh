@@ -544,101 +544,129 @@ collect_whisper_deps_json() {
         printf '{"tool_available":false,"system":[],"relocatable":[],"unresolved_relocatable":[],"non_system":[]}'
         return 0
     fi
-    local otool_out=""
-    if ! otool_out="$(otool -L "$bin_path" 2>/dev/null)"; then
-        printf '{"tool_available":true,"system":[],"relocatable":[],"unresolved_relocatable":[],"non_system":[],"parse_error":true}'
-        return 0
-    fi
-    local otool_load_out=""
-    otool_load_out="$(otool -l "$bin_path" 2>/dev/null || true)"
-    /usr/bin/python3 - "$bin_path" "$otool_out" "$otool_load_out" <<'PY'
-import json, re, sys
+    /usr/bin/python3 - "$bin_path" <<'PY'
+from __future__ import annotations
+import json, re, subprocess, sys
+from collections import deque
 from pathlib import Path
 
-bin_path = Path(sys.argv[1]).resolve()
-lines = sys.argv[2].splitlines()
-load_text = sys.argv[3]
-if lines and "is not an object file" in lines[0]:
-    print(json.dumps({
-        "tool_available": True,
-        "system": [],
-        "relocatable": [],
-        "unresolved_relocatable": [],
-        "non_system": [],
-        "parse_error": True,
-    }))
-    sys.exit(0)
-
-# Determine bundle root (e.g. Canopy.app) when inspecting Contents/MacOS/<bin>.
-bin_dir = bin_path.parent
-if bin_dir.name == "MacOS" and bin_dir.parent.name == "Contents":
-    bundle_root = bin_dir.parent.parent.resolve()
+exec_path = Path(sys.argv[1]).resolve()
+exec_dir = exec_path.parent
+if exec_dir.name == "MacOS" and exec_dir.parent.name == "Contents":
+    bundle_root = exec_dir.parent.parent.resolve()
 else:
-    bundle_root = bin_dir.resolve()
+    bundle_root = exec_dir.resolve()
 
-# Parse LC_RPATH entries from otool -l.
-rpaths = []
-in_rpath = False
-for raw in load_text.splitlines():
-    stripped = raw.strip()
-    if stripped.startswith("cmd "):
-        in_rpath = stripped.endswith("LC_RPATH")
-    elif in_rpath and stripped.startswith("path "):
-        m = re.match(r"^path\s+(.+?)\s+\(offset\s+\d+\)$", stripped)
-        if m:
-            rpaths.append(m.group(1).strip())
-        in_rpath = False
+def run_otool(*args: str) -> tuple[int, str]:
+    r = subprocess.run(["otool", *args], capture_output=True, text=True)
+    return r.returncode, r.stdout
 
-def is_inside_bundle(candidate: Path) -> bool:
+def parse_rpaths(load_text: str) -> list[str]:
+    rpaths = []
+    in_rpath = False
+    for raw in load_text.splitlines():
+        stripped = raw.strip()
+        if stripped.startswith("cmd "):
+            in_rpath = stripped.endswith("LC_RPATH")
+        elif in_rpath and stripped.startswith("path "):
+            m = re.match(r"^path\s+(.+?)\s+\(offset\s+\d+\)$", stripped)
+            if m:
+                rpaths.append(m.group(1).strip())
+            in_rpath = False
+    return rpaths
+
+def parse_install_id(id_out: str) -> str | None:
+    lines = [ln.strip() for ln in id_out.splitlines() if ln.strip()]
+    if len(lines) >= 2 and "is not an object file" not in lines[0]:
+        return lines[1].split(" (", 1)[0].strip()
+    return None
+
+def inside_bundle_file(candidate: Path) -> Path | None:
     try:
         resolved = candidate.resolve()
         resolved.relative_to(bundle_root)
-        return resolved.is_file()
+        return resolved if resolved.is_file() else None
     except (OSError, ValueError):
-        return False
+        return None
 
-def resolves_in_bundle(lib: str) -> bool:
+def resolve_relocatable(lib: str, loader_dir: Path, effective_rpaths: list[str]) -> Path | None:
     if lib.startswith("@loader_path/"):
-        rel = lib[len("@loader_path/"):]
-        return is_inside_bundle(bin_dir / rel)
+        return inside_bundle_file(loader_dir / lib[len("@loader_path/"):])
     if lib.startswith("@executable_path/"):
-        rel = lib[len("@executable_path/"):]
-        return is_inside_bundle(bin_dir / rel)
+        return inside_bundle_file(exec_dir / lib[len("@executable_path/"):])
     if lib.startswith("@rpath/"):
         rel = lib[len("@rpath/"):]
-        for rp in rpaths:
+        for rp in effective_rpaths:
             if rp.startswith("@loader_path/"):
-                base = bin_dir / rp[len("@loader_path/"):]
+                base = loader_dir / rp[len("@loader_path/"):]
             elif rp == "@loader_path":
-                base = bin_dir
+                base = loader_dir
             elif rp.startswith("@executable_path/"):
-                base = bin_dir / rp[len("@executable_path/"):]
+                base = exec_dir / rp[len("@executable_path/"):]
             elif rp == "@executable_path":
-                base = bin_dir
+                base = exec_dir
             else:
-                # Absolute or external rpath cannot resolve safely inside a portable bundle.
                 continue
-            if is_inside_bundle(base / rel):
-                return True
-        return False
-    return False
+            hit = inside_bundle_file(base / rel)
+            if hit is not None:
+                return hit
+        return None
+    return None
 
 system, relocatable, unresolved_relocatable, non_system = [], [], [], []
-for raw in lines[1:]:
-    line = raw.strip()
-    if not line:
+visited: set[Path] = {exec_path}
+queue: deque[tuple[Path, list[str]]] = deque([(exec_path, [])])
+
+while queue:
+    cur_path, inherited_rpaths = queue.popleft()
+    rc, otool_out = run_otool("-L", str(cur_path))
+    lines = otool_out.splitlines()
+    is_root = cur_path == exec_path
+    if rc != 0 or not lines or "is not an object file" in lines[0]:
+        if is_root:
+            print(json.dumps({
+                "tool_available": True,
+                "system": [],
+                "relocatable": [],
+                "unresolved_relocatable": [],
+                "non_system": [],
+                "parse_error": True,
+            }))
+            sys.exit(0)
+        unresolved_relocatable.append(f"{cur_path.relative_to(bundle_root).as_posix()} (unreadable/non-Mach-O)")
         continue
-    lib = line.split(" (", 1)[0].strip()
-    if not lib:
-        continue
-    if lib.startswith(("/usr/lib/", "/System/Library/")):
-        system.append(lib)
-    elif lib.startswith(("@rpath/", "@loader_path/", "@executable_path/")):
-        relocatable.append(lib)
-        if not resolves_in_bundle(lib):
-            unresolved_relocatable.append(lib)
-    else:
-        non_system.append(lib)
+
+    _, load_out = run_otool("-l", str(cur_path))
+    effective_rpaths = parse_rpaths(load_out) + inherited_rpaths
+    install_id = None
+    if not is_root:
+        _, id_out = run_otool("-D", str(cur_path))
+        install_id = parse_install_id(id_out)
+
+    skipped_id = False
+    for raw in lines[1:]:
+        line = raw.strip()
+        if not line:
+            continue
+        lib = line.split(" (", 1)[0].strip()
+        if not lib:
+            continue
+        if install_id and not skipped_id and lib == install_id:
+            skipped_id = True
+            continue
+        if lib.startswith(("/usr/lib/", "/System/Library/")):
+            system.append(lib)
+        elif lib.startswith(("@rpath/", "@loader_path/", "@executable_path/")):
+            relocatable.append(lib)
+            target = resolve_relocatable(lib, cur_path.parent, effective_rpaths)
+            if target is None:
+                unresolved_relocatable.append(lib)
+            elif target not in visited:
+                visited.add(target)
+                queue.append((target, effective_rpaths))
+        else:
+            non_system.append(lib)
+
 print(json.dumps({
     "tool_available": True,
     "system": sorted(set(system)),
