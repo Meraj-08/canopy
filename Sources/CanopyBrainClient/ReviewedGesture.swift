@@ -1,5 +1,22 @@
 import AppKit
 import Vision
+import CryptoKit
+
+/// Bind the signed observation without retaining its JPEG in the executor.
+struct GestureAppearance {
+    let revision: UInt64
+    private let digest: SHA256.Digest
+
+    init(_ frame: CapturedObservationFrame, revision: UInt64) {
+        self.revision = revision
+        digest = SHA256.hash(data: frame.jpeg)
+    }
+
+    func matches(_ frame: CapturedObservationFrame, revision: UInt64) -> Bool {
+        self.revision == revision && !frame.jpeg.isEmpty && digest == SHA256.hash(data: frame.jpeg)
+    }
+}
+
 
 /// Image and coordinates travel only from the native frame cache to the local panel.
 package struct GesturePreview: Sendable {

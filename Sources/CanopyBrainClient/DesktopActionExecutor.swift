@@ -160,6 +160,7 @@ public final class DesktopActionExecutor {
                                               hasSecureControl: hasSecureControl)
         visualFrame = (frame, generation)
         visualStream = stream
+        gestureAppearance = GestureAppearance(frame, revision: stream.currentLayoutRevision)
     }
 
     /// Poll for an effect, never repeat the input. A missing or changed
@@ -795,6 +796,7 @@ public final class DesktopActionExecutor {
 
     // One reviewed gesture per signed permit. Approval is local and cannot
     // be supplied by a planner, socket client or a previous command.
+    private var gestureAppearance: GestureAppearance?
     package var reviewGesture: (@MainActor (GesturePreview) async -> Bool)?
     package var passiveOverlayID: (@MainActor () -> UInt32?)?
     package var gestureConsent: (@MainActor () -> Bool)?
@@ -802,13 +804,17 @@ public final class DesktopActionExecutor {
     private func performReviewed(_ action: DesktopAction, authority: LiveExecutionAuthority,
                                  window: AXUIElement, stillCurrent: () -> Bool) async -> DesktopResult {
         guard authority.mode == .drive, !authority.hasUnresolvedWrite, let revision = authority.activeRevision,
-              let (frame, generation) = visualFrame, let stream = visualStream,
-              let permit = action.permit, permit.frameSeq == Int(frame.seq),
+              let (bound, generation) = visualFrame, let stream = visualStream,
+              let permit = action.permit, permit.frameSeq == Int(bound.seq),
+              let appearance = gestureAppearance, let frame = stream.latest(since: bound.timestamp),
+              frame.scope == bound.scope, frame.captureGeneration == bound.captureGeneration,
+              frame.imageSizePx == bound.imageSizePx, frame.sample == bound.sample,
+              appearance.matches(frame, revision: stream.currentLayoutRevision), stream.isCurrent(frame),
               let preview = GesturePreview(action, frame: frame), let operation = preview.operation,
               let points = preview.points, let reviewGesture else { return .refused("Missing scoped visual review") }
         let scope = frame.scope
         let identity = binding
-        let probe = WindowPlanProbe(frame)
+        let probe = WindowPlanProbe(frame, layoutRevision: appearance.revision)
         func authorized() -> Bool {
             !Task.isCancelled && gestureConsent?() == true && authority.activeRevision == revision &&
                 !requiresHuman && !invalidated && !visualHold && !hasSecureControl &&

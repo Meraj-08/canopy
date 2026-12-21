@@ -22,6 +22,14 @@ struct ReviewedGestureTests {
         return GesturePreview(action, frame: frame(app: app, jpeg: jpeg))
     }
 
+    @Test func boundAppearanceRejectsDifferentPixelsOrLayout() {
+        let appearance = GestureAppearance(frame(jpeg: Data([1, 2])), revision: 4)
+        #expect(appearance.matches(frame(seq: 9, jpeg: Data([1, 2])), revision: 4))
+        #expect(!appearance.matches(frame(seq: 9, jpeg: Data([1, 3])), revision: 4))
+        #expect(!appearance.matches(frame(jpeg: Data([1, 2])), revision: 5))
+        #expect(!GestureAppearance(frame(), revision: 4).matches(frame(), revision: 4))
+    }
+
     @Test func windowAndGeneration() throws {
         let click = try #require(try preview("7", "17"))
         #expect(click.points == [CGPoint(x: -900, y: 360)])
