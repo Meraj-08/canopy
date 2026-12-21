@@ -16,13 +16,6 @@ struct HUDTransition {
 
         static let rest = Self(offset: 0, scale: 1, opacity: 1)
         static let lowered = Self(offset: 60, scale: 0.94, opacity: 0)
-        static let arrival = Self(offset: lowered.offset, scale: lowered.scale, opacity: 0.82)
-
-        func windowFrame(at rest: CGRect, downwardRoom: CGFloat = 60) -> CGRect {
-            let travel = min(Self.lowered.offset, max(0, downwardRoom))
-            let displacement = offset > 0 ? offset * travel / Self.lowered.offset : offset
-            return rest.offsetBy(dx: 0, dy: -displacement)
-        }
     }
 
     let direction: Direction

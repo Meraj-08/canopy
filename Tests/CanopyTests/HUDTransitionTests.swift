@@ -5,8 +5,8 @@ import Testing
 @MainActor
 struct HUDTransitionTests {
     @Test func revealRisesQuicklyAndSettlesAfterASmallOvershoot() {
-        let motion = HUDTransition(direction: .reveal, start: .arrival)
-        #expect(motion.pose(at: 0) == .arrival)
+        let motion = HUDTransition(direction: .reveal, start: .lowered)
+        #expect(motion.pose(at: 0) == .lowered)
         #expect(motion.pose(at: 0.045).offset < 24)
         #expect(motion.pose(at: 0.10).offset < 4)
         #expect(motion.pose(at: 0.16).offset < 0)
@@ -22,19 +22,6 @@ struct HUDTransitionTests {
         #expect(halfway.opacity == 1 && late.opacity > 0 && late.opacity < 1)
         #expect(halfway.scale < 1 && late.scale < halfway.scale)
         #expect(motion.direction.duration == 0.11)
-    }
-
-    @Test func nativeWindowTranslationKeepsSizeAndHorizontalAnchor() {
-        let rest = CGRect(x: 30, y: 800, width: 72, height: 57)
-        let motion = HUDTransition(direction: .reveal, start: .arrival)
-        let first = motion.pose(at: 0).windowFrame(at: rest)
-        let rising = motion.pose(at: 0.08).windowFrame(at: rest)
-        #expect(first.minY == 740)
-        #expect(rising.minY > first.minY)
-        #expect(first.midX == rest.midX && rising.midX == rest.midX)
-        #expect(first.size == rest.size && rising.size == rest.size)
-        let tall = motion.pose(at: 0).windowFrame(at: rest, downwardRoom: 8)
-        #expect(tall.minY == rest.minY - 8)
     }
 
     @Test func reversingContinuesFromTheCurrentPose() {

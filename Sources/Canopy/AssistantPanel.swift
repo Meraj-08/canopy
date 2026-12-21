@@ -19,10 +19,17 @@ final class AssistantPanelController: NSObject, ObservableObject {
     private var focusPending = false
     private var display: NSScreen?
     private var motionTask: Task<Void, Never>?
-    private var pose = HUDTransition.Pose.rest
+    private var flightPanel: AssistantFlightPanel?
+    private let flightAppearance = AssistantFlightAppearance()
+    private var flightPose: AssistantDockFlight.Pose?
+    private var flightDestination: AssistantDockFlight.Pose?
     private var revealPending = false
-    private var restingFrame = NSRect.zero
-    private var downwardRoom: CGFloat = 60
+    private var revealing = false
+    private var dockLayout: AssistantDockTarget.Layout?
+    private var reopenHint: CGPoint?
+    private var exactDockCenter: (point: CGPoint, observed: ContinuousClock.Instant)?
+    private var dockLookup: Task<Void, Never>?
+    private var lastDockOrigin: CGPoint?
 
     init(liveSession: LiveSessionController, openWorkspace: @escaping () -> Void,
          openSetup: @escaping () -> Void, openSettings: @escaping () -> Void) {
@@ -42,6 +49,8 @@ final class AssistantPanelController: NSObject, ObservableObject {
 
     func stop() {
         hide(animated: false)
+        dockLookup?.cancel()
+        dockLookup = nil
         NotificationCenter.default.removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
@@ -63,17 +72,27 @@ final class AssistantPanelController: NSObject, ObservableObject {
         setExpanded(true)
     }
 
+    func rememberDockReopen(at point: CGPoint) {
+        let layout = refreshDockLayout()
+        if layout.containsDockPoint(point, near: point) { reopenHint = point }
+    }
+
     func hide(animated: Bool = true) {
         guard isVisible else {
-            if !animated { finishHiding() }
+            if !animated { finishFlight() }
             return
         }
+        let start = flightPose ?? panel.flatMap { $0.isVisible ? pipPose(in: $0.frame) : nil }
         liveSession.setHUDVisible(false)
         isVisible = false
         focusPending = false
         revealPending = false
-        state.expanded = false
         panel?.allowsKey = false
+        panel?.orderOut(nil)
+        panel?.contentView = nil
+        host = nil
+        panel = nil
+        state.expanded = false
         state.editor.panelDidHide()
         display = nil
         if let globalMouseMonitor { NSEvent.removeMonitor(globalMouseMonitor) }
@@ -81,67 +100,119 @@ final class AssistantPanelController: NSObject, ObservableObject {
         globalMouseMonitor = nil
         localMouseMonitor = nil
 
-        guard animated, !reduceMotion, let panel, panel.isVisible else {
-            finishHiding()
+        guard animated, !reduceMotion, let start, let target = dockPose(near: start.center) else {
+            finishFlight()
             return
         }
-        panel.ignoresMouseEvents = true
-        let top = restingFrame.maxY
-        var start = pose
-        start.offset = top - panel.frame.maxY
-        let center = panel.frame.midX
-        if panel.isKeyWindow { panel.orderOut(nil) }
-        // Release the live controls and private content before presenting the exit.
-        let exit = NSHostingView(rootView: AssistantExitPip(state: state))
-        host = nil
-        panel.contentView = exit
-        let frame = NSRect(x: center - 36, y: top - 57, width: 72, height: 57)
-        apply(start, to: frame)
-        if !panel.isVisible { panel.orderFrontRegardless() }
-        animate(.dismiss, from: start) { [weak self] next in
-            self?.apply(next, to: frame)
-        }
+        lastDockOrigin = start.center
+        fly(from: start, to: target, revealing: false)
     }
 
     private var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
-    private func finishHiding() {
+    private func pipPose(in frame: CGRect) -> AssistantDockFlight.Pose {
+        .init(center: CGPoint(x: frame.midX, y: frame.maxY - 28.5), scale: 1)
+    }
+
+    private func refreshDockLayout() -> AssistantDockTarget.Layout {
+        let layout = AssistantDockTarget.Layout.current()
+        if dockLayout != layout {
+            if dockLayout != nil { reopenHint = nil }
+            exactDockCenter = nil
+            dockLayout = layout
+        }
+        return layout
+    }
+
+    private func dockPose(near origin: CGPoint) -> AssistantDockFlight.Pose? {
+        let layout = refreshDockLayout()
+        requestDockLookup(layout)
+        let exact = exactDockCenter.flatMap { $0.observed.duration(to: .now) < .seconds(2) ? $0.point : nil }
+        guard let target = exact ?? reopenHint ?? layout.fallback(near: origin) else { return nil }
+        return .init(center: target, scale: 0.22)
+    }
+
+    private func requestDockLookup(_ layout: AssistantDockTarget.Layout) {
+        guard dockLookup == nil, let pid = layout.dockPID,
+              let bundleID = Bundle.main.bundleIdentifier else { return }
+        let url = Bundle.main.bundleURL.standardizedFileURL.resolvingSymlinksInPath()
+        let name = (Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+            ?? url.deletingPathExtension().lastPathComponent
+        dockLookup = Task { [weak self] in
+            let frame = await Task.detached(priority: .userInitiated) {
+                AssistantDockTarget.accessibilityFrame(dockPID: pid, ownURL: url, bundleID: bundleID, name: name)
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            self.dockLookup = nil
+            guard self.dockLayout == layout, let frame,
+                  let center = layout.appKitCenter(of: frame) else { return }
+            self.exactDockCenter = (center, .now)
+            let destination = AssistantDockFlight.Pose(center: center, scale: 0.22)
+            if !self.isVisible, let current = self.flightPose, self.flightDestination != destination {
+                self.fly(from: current, to: destination, revealing: false)
+            }
+        }
+    }
+
+    private func finishFlight() {
         motionTask?.cancel()
         motionTask = nil
-        panel?.orderOut(nil)
-        panel?.contentView = nil
-        host = nil
-        panel = nil
-        pose = .rest
+        flightPanel?.orderOut(nil)
+        flightPanel = nil
+        flightPose = nil
+        flightDestination = nil
+        revealing = false
     }
 
-    private func apply(_ next: HUDTransition.Pose, to frame: NSRect, downwardRoom: CGFloat = 60) {
-        pose = next
-        panel?.alphaValue = next.opacity
-        let projected = next.windowFrame(at: frame, downwardRoom: downwardRoom)
-        if let panel, panel.frame != projected { panel.setFrame(projected, display: true) }
-        if state.scale != next.scale { state.scale = next.scale }
-    }
-
-    private func animate(_ direction: HUDTransition.Direction, from start: HUDTransition.Pose,
-                         update: @escaping @MainActor (HUDTransition.Pose) -> Void) {
+    private func fly(from start: AssistantDockFlight.Pose, to end: AssistantDockFlight.Pose, revealing: Bool) {
         motionTask?.cancel()
-        let transition = HUDTransition(direction: direction, start: start)
-        motionTask = Task { [weak self] in
-            let completed = await transition.play(reduceMotion: { self?.reduceMotion ?? true }, update: update)
-            guard completed, let self else { return }
-            self.motionTask = nil
-            if direction == .dismiss { self.finishHiding() }
+        self.revealing = revealing
+        flightDestination = end
+        let window = flightPanel ?? makeFlightPanel()
+        flightPanel = window
+        applyFlightPose(start, to: window)
+        if !window.isVisible { window.orderFrontRegardless() }
+
+        let flight = AssistantDockFlight(start: start, end: end, revealing: revealing)
+        motionTask = Task { [weak self, weak window] in
+            let completed = await flight.play(reduceMotion: { self?.reduceMotion ?? true }) { next in
+                guard let self, let window else { return }
+                self.applyFlightPose(next, to: window)
+            }
+            guard completed, !Task.isCancelled, let self else { return }
+            self.finishFlight()
+            if revealing { self.layout() }
         }
+    }
+
+    private func makeFlightPanel() -> AssistantFlightPanel {
+        let window = AssistantFlightPanel(contentRect: .zero,
+            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.hasShadow = false
+        window.hidesOnDeactivate = false
+        window.isRestorable = false
+        window.sharingType = .none
+        window.ignoresMouseEvents = true
+        window.animationBehavior = .none
+        window.level = .popUpMenu
+        window.collectionBehavior = [.canJoinAllSpaces, .canJoinAllApplications, .fullScreenAuxiliary, .ignoresCycle]
+        window.contentView = NSHostingView(rootView: AssistantFlightPip(appearance: flightAppearance))
+        return window
+    }
+
+    private func applyFlightPose(_ pose: AssistantDockFlight.Pose, to panel: AssistantFlightPanel) {
+        flightPose = pose
+        flightAppearance.scale = pose.scale
+        panel.setFrame(pose.frame, display: true)
     }
 
     private func show() {
         guard !isVisible else { return }
-        let returning = panel != nil
-        let start = returning ? pose : .arrival
-        finishHiding()
+        motionTask?.cancel()
+        if reduceMotion { finishFlight() }
         makePanel()
-        pose = reduceMotion ? .rest : start
         revealPending = !reduceMotion
         liveSession.setHUDVisible(true)
         isVisible = true
@@ -192,7 +263,7 @@ final class AssistantPanelController: NSObject, ObservableObject {
         if value { display = pointerDisplay() }
         // Establish key status before SwiftUI applies the composer's FocusState.
         panel.allowsKey = value
-        if value, panel.isVisible {
+        if value, panel.isVisible && !revealing {
             panel.makeKey()
         } else if panel.isKeyWindow {
             // Ordering out releases AppKit's nonactivating keyboard focus claim.
@@ -215,6 +286,10 @@ final class AssistantPanelController: NSObject, ObservableObject {
 
     @objc private func displaysChanged(_ notification: Notification) {
         display = pointerDisplay()
+        reopenHint = nil
+        exactDockCenter = nil
+        dockLayout = nil
+        if !isVisible { finishFlight() }
         scheduleLayout()
     }
 
@@ -239,7 +314,11 @@ final class AssistantPanelController: NSObject, ObservableObject {
     }
 
     private func layout() {
-        guard isVisible, let panel, let host, let screen = display ?? pointerDisplay() else { return }
+        guard isVisible, let panel, let host else { return }
+        guard let screen = display ?? pointerDisplay() else {
+            finishFlight()
+            return
+        }
         let available = AssistantPlacement.availableSize(
             display: screen.frame, visible: screen.visibleFrame, safeTopInset: screen.safeAreaInsets.top
         )
@@ -251,14 +330,21 @@ final class AssistantPanelController: NSObject, ObservableObject {
             size: size, display: screen.frame, visible: screen.visibleFrame,
             safeTopInset: screen.safeAreaInsets.top
         )
-        restingFrame = frame
-        downwardRoom = frame.minY - screen.visibleFrame.minY
-        apply(pose, to: frame, downwardRoom: downwardRoom)
+        if panel.frame != frame { panel.setFrame(frame, display: true) }
+        let end = pipPose(in: frame)
         if revealPending {
             revealPending = false
-            animate(.reveal, from: pose) { [weak self] next in
-                guard let self, self.isVisible else { return }
-                self.apply(next, to: self.restingFrame, downwardRoom: self.downwardRoom)
+            if !reduceMotion, let start = flightPose ?? dockPose(near: lastDockOrigin ?? end.center) {
+                fly(from: start, to: end, revealing: true)
+                return
+            }
+            finishFlight()
+        }
+        if revealing {
+            if reduceMotion { finishFlight() }
+            else {
+                if flightDestination != end, let start = flightPose { fly(from: start, to: end, revealing: true) }
+                return
             }
         }
         if !panel.isVisible { panel.orderFrontRegardless() }
@@ -272,18 +358,22 @@ final class AssistantPanelController: NSObject, ObservableObject {
 @MainActor
 private final class AssistantPanelState: ObservableObject {
     @Published var expanded = false
-    @Published var scale: CGFloat = 1
     @Published var maximumExpandedSize = CGSize(width: 446, height: 600)
     let editor = HUDEditor()
 }
 
-private struct AssistantExitPip: View {
-    @ObservedObject var state: AssistantPanelState
+@MainActor
+private final class AssistantFlightAppearance: ObservableObject {
+    @Published var scale: CGFloat = 1
+}
+
+private struct AssistantFlightPip: View {
+    @ObservedObject var appearance: AssistantFlightAppearance
 
     var body: some View {
         CanopyHUDCloud(activity: .idle)
             .frame(width: 72, height: 57)
-            .scaleEffect(state.scale)
+            .scaleEffect(appearance.scale)
             .accessibilityHidden(true)
     }
 }
@@ -303,7 +393,6 @@ private struct AssistantHUDHost: View {
             get: { state.expanded }, set: { setExpanded($0) }
         ), openWorkspace: openWorkspace, openSettings: openSettings, editor: state.editor,
            hideAssistant: hideAssistant, openSetup: openSetup, maximumExpandedSize: state.maximumExpandedSize)
-        .scaleEffect(state.scale)
     }
 }
 

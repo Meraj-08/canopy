@@ -646,7 +646,7 @@ private struct ComposerPresentation: ViewModifier {
         // The scaled card stays inside its original layout bounds.
         let space = height * (1 - scale)
         content.scaleEffect(scale, anchor: .top)
-            .offset(y: min(24, space * 0.9))
+            .offset(y: min(max(0, pose.offset), 24, space * 0.9))
             .opacity(pose.opacity)
     }
 }
