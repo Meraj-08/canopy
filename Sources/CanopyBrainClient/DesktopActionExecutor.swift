@@ -1022,21 +1022,28 @@ public final class DesktopActionExecutor {
 
     public func execute(_ action: DesktopAction, sessionID: String, mode: BrainExecutionMode,
                         grant: ExecutionBroker.Grant? = nil) async -> DesktopResult {
-        interruptedEdit = nil
-        guard let authority, authority.mode == mode, authority.isActive else {
+        guard let authority, authority.mode == mode, let revision = authority.activeRevision else {
             clearReview()
             return .refused("Execution revoked")
         }
         guard let grant, let broker = ExecutionBroker.shared else { return .refused("Execution disabled") }
+        guard let permit = action.permit,
+              authority.beginCommand(revision: revision, expiresAt: permit.expiresAt) else {
+            return .refused("Execution expired, busy or awaiting verification")
+        }
+        interruptedEdit = nil
         let sourceBundle = app?.bundleIdentifier
         do {
             try broker.consumeDesktopAction(grant, action: action, sessionID: sessionID, sourceBundle: sourceBundle)
-        } catch { return .refused("Missing or spent native grant") }
-        let result = await dispatch(action, sessionID: sessionID, mode: mode, authority: authority)
-        if result.verified { authority.verified() }
+        } catch { return authority.endCommand(.refused("Missing or spent native grant")) }
+        let dispatched = await dispatch(action, sessionID: sessionID, mode: mode, authority: authority)
+        let result = authority.endCommand(dispatched)
         let destination = action.args.target.flatMap { DesktopAppLauncher.applications[$0.lowercased()] }
         broker.returned(grant, result: result, verifiedAppTransition: action.kind == "open" &&
             sourceBundle != nil && destination != nil && sourceBundle != destination)
+        if interruptedEdit != nil, result.dispatchCertainty == .possiblySent {
+            authority.onInterruptedEditConfirmation { broker.reconcileInterruptedEdit(grant) }
+        }
         return result
     }
 

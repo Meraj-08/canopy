@@ -30,10 +30,11 @@ class DesktopStateTests(unittest.IsolatedAsyncioTestCase):
         self.session.active_app = "com.apple.Notes"
         self.assertEqual((await self.run_command("undo", ""))["status"], "undo_empty")
         self.session.active_app = "com.apple.TextEdit"
+        origin = self.session.undo_stack[-1].cmd_id
         self.assertEqual((await self.run_command("undo", "AX original window position and size restored"))["status"],
                          "verified")
         command, permit = self.session.desktop.execute.await_args.args
-        self.assertEqual(command["args"], dict(app="TextEdit", position="undo"))
+        self.assertEqual(command["args"], dict(app="TextEdit", position="undo", value=origin))
         self.assertEqual(command["kind"], "move_window")
         self.assertEqual(permit["target_app"], "com.apple.TextEdit")
         self.assertEqual((await self.run_command("undo", ""))["status"], "undo_empty")

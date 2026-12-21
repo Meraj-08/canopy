@@ -4,6 +4,8 @@ if __package__:
 else:
     from test_voice_session import VoiceSessionFixture
 
+from canopy_brain.safety import DispatchPermit
+
 
 class PartialUndoTests(VoiceSessionFixture):
     options = {"mode": "drive", "drive_consent": True, "capabilities": ["task.started"]}
@@ -14,6 +16,7 @@ class PartialUndoTests(VoiceSessionFixture):
             self.submit("ax.elements", active_app=self.app, elements=[])
             self.submit("input.text.append", text=text)
         else:
+            origin = self.session.undo_stack[-1].cmd_id
             self.submit("undo.request")
         await self.read("task.started")
         command = (await self.read("action.execute")).data
@@ -21,7 +24,11 @@ class PartialUndoTests(VoiceSessionFixture):
         self.assertEqual(command["permit"]["target_app"], self.app)
         if not text:
             self.assertEqual(command["kind"], "move_window")
-            self.assertEqual(command["args"], {"app": "TextEdit", "position": "undo"})
+            self.assertEqual(command["args"], {"app": "TextEdit", "position": "undo", "value": origin})
+            permit = DispatchPermit(**command["permit"])
+            self.assertEqual(command["action_proof"], self.session.permits.action_proof(command, permit))
+            changed = dict(command, args=dict(command["args"], value="wrong-origin"))
+            self.assertNotEqual(command["action_proof"], self.session.permits.action_proof(changed, permit))
         return command["cmd_id"]
 
     async def finish(self, cmd, status="failed", *, observe=True, app=None, **overrides):

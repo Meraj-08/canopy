@@ -130,6 +130,7 @@ final class LiveSessionController: ObservableObject {
     @discardableResult
     func submitDraft() -> Bool {
         guard canSubmitDraft else { return false }
+        if reviewedWatchSubmission == nil, activeMode == .drive, reviewUnresolvedDriveIntent() { return false }
         if voiceDraftReview.stage == .editing {
             guard let command = VoiceDraftCommand(draft: draft.text),
                   let binding = currentVoiceDraftBinding(recheckPrivacy: true),
@@ -143,6 +144,42 @@ final class LiveSessionController: ObservableObject {
             guard sendCommand(draft.text, mode: activeMode) else { return false }
         }
         clearSubmittedDraft()
+        return true
+    }
+
+    private let unresolvedIntentPanel = UnresolvedIntentPanel()
+
+    private func reviewUnresolvedDriveIntent() -> Bool {
+        if unresolvedIntentPanel.isPresenting {
+            unresolvedIntentPanel.reveal()
+            return true
+        }
+        guard !isRunning, !nativeActionPending, grant == nil, !external,
+              defaults.bool(forKey: "canopy.driveConsent"), let broker = ExecutionBroker.shared,
+              let review = broker.beginUnresolvedIntentReview() else { return false }
+
+        emergencyStop(reason: "Drive paused for interrupted request review")
+        let reviewedGeneration = generation
+        unresolvedIntentPanel.present(review) { [weak self] inspected in
+            guard inspected else {
+                broker.cancelUnresolvedIntentReview(review)
+                self?.statusLine = "Drive remains paused. A previous change is still uncertain."
+                return
+            }
+            guard let self, self.generation == reviewedGeneration, self.hudVisible != false,
+                  self.activeMode == .drive, !self.liveEnabled, !self.isRunning, !self.nativeActionPending,
+                  self.grant == nil, !self.external, self.defaults.bool(forKey: "canopy.driveConsent") else {
+                broker.cancelUnresolvedIntentReview(review)
+                return
+            }
+            do {
+                try broker.acknowledgeUnresolvedIntent(review, manuallyInspected: inspected)
+                self.clearSubmittedDraft()
+                self.statusLine = "Uncertainty acknowledged. Enter a new Drive request."
+            } catch {
+                self.statusLine = "Could not acknowledge these receipts. Start a new review."
+            }
+        }
         return true
     }
 
@@ -1096,6 +1133,7 @@ final class LiveSessionController: ObservableObject {
         authority?.revoke()
         editReviews.invalidate()
         executor?.clearReview()
+        unresolvedIntentPanel.cancel()
         noteTextEditFailure(interrupted ? "session.interrupted" : "session.stopped")
         writtenHints.cancel()
         clearLesson()

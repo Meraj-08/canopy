@@ -29,6 +29,61 @@ struct LiveExecutionAuthorityTests {
         #expect(background.isActive)
     }
 
+    @Test(arguments: [false, true])
+    func commandSettlementUsesActualCommitBoundary(committed: Bool) throws {
+        let gate = LiveExecutionAuthority(mode: .background)
+        try #require(gate.admit(detector: nil))
+        let revision = try #require(gate.activeRevision)
+        let expiry = Date().timeIntervalSince1970 + 60
+        #expect(!gate.beginCommand(revision: revision, expiresAt: expiry - 120))
+        try #require(gate.beginCommand(revision: revision, expiresAt: expiry))
+        #expect(!gate.beginCommand(revision: revision, expiresAt: expiry))
+        if committed { try #require(gate.commitWrite()) }
+        gate.revoke()
+        #expect(!gate.commitWrite())
+        let result = gate.endCommand(.refused("Stopped", refresh: true))
+        #expect(result.dispatchCertainty == (committed ? .possiblySent : .notSent))
+        #expect(result.retryable == !committed)
+        #expect(gate.hasUnresolvedWrite == committed)
+    }
+
+    @Test func correctionCannotResumePreviousCommandAfterFenceLifts() throws {
+        let gate = LiveExecutionAuthority(mode: .background)
+        try #require(gate.admit(detector: nil))
+        let revision = try #require(gate.activeRevision)
+        let expiry = Date().timeIntervalSince1970 + 60
+        try #require(gate.beginCommand(revision: revision, expiresAt: expiry))
+        gate.received(.taskUpdated(status: "stopped", summary: "Interrupted"))
+        gate.finishInterruption()
+        #expect(gate.isActive)
+        #expect(!gate.commitWrite())
+        #expect(gate.endCommand(.failure("Expired command")).dispatchCertainty == .notSent)
+        let current = try #require(gate.activeRevision)
+        #expect(current != revision)
+        try #require(gate.beginCommand(revision: current, expiresAt: expiry))
+        try #require(gate.commitWrite())
+        #expect(gate.endCommand(.success("Observed effect")).verified)
+        #expect(!gate.hasUnresolvedWrite)
+    }
+
+    @Test @MainActor func disconnectAfterSealCannotSettleInterruptedEdit() throws {
+        let gate = LiveExecutionAuthority(mode: .background)
+        try #require(gate.admit(detector: nil))
+        let revision = try #require(gate.activeRevision)
+        try #require(gate.commitWrite())
+        gate.received(.taskUpdated(status: "stopped", summary: "Interrupted"))
+        try #require(gate.sealInterruptedEdit(revision: revision))
+        var settlements = 0
+        gate.onInterruptedEditConfirmation {
+            settlements += 1
+            return true
+        }
+        gate.received(.disconnected)
+        #expect(!gate.confirmInterruptedEdit(revision: revision))
+        #expect(settlements == 0)
+        #expect(gate.hasUnresolvedWrite)
+    }
+
     @Test func connectionRejectsDriveBeforeOpeningSocket() async {
         let gate = LiveExecutionAuthority(mode: .drive)
         let connection = BrainConnection(authority: gate)
