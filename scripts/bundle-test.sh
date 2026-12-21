@@ -468,5 +468,53 @@ ids = {c["id"]: c["status"] for c in d["checks"]}
 assert ids.get("helper_whisper_deps") == "pass", ids
 ' "$DEPS_OK_JSON"
 
+# Case C: inherited LC_RPATH expands against the declaring image (whisper-cli), not the nested child.
+mkdir -p "$WH_DEPS/Canopy.app/Contents/Resources/whisper-libs/whisper"
+mv "$WH_DEPS/Canopy.app/Contents/Resources/whisper-libs/libwhisper.dylib" \
+   "$WH_DEPS/Canopy.app/Contents/Resources/whisper-libs/whisper/libwhisper.dylib"
+cat > "$OTOOL_L" <<'EOF'
+	@rpath/whisper/libwhisper.dylib (compatibility version 0.0.0, current version 0.0.0)
+EOF
+cat > "$DYLIB_FIXTURES/libwhisper.dylib.D" <<'EOF'
+@rpath/whisper/libwhisper.dylib
+EOF
+cat > "$DYLIB_FIXTURES/libwhisper.dylib.L" <<'EOF'
+	@rpath/whisper/libwhisper.dylib (compatibility version 0.0.0, current version 0.0.0)
+	@rpath/libggml.dylib (compatibility version 0.0.0, current version 0.0.0)
+EOF
+codesign --force --sign - "$WH_DEPS/Canopy.app" >/dev/null 2>&1
+INHERITED_OK_JSON="$(env PATH="$STUB_BIN_DIR:$PATH" OTOOL_L_FIXTURE="$OTOOL_L" OTOOL_LOAD_FIXTURE="$OTOOL_LOAD" OTOOL_DYLIB_DIR="$DYLIB_FIXTURES" \
+    "$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$WH_DEPS" --verify-only --json)"
+assert_ok "nested child resolves @rpath using parent-declared LC_RPATH" \
+    /usr/bin/python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["counts"]["fail"] == 0, d
+ids = {c["id"]: c["status"] for c in d["checks"]}
+assert ids.get("helper_whisper_deps") == "pass", ids
+' "$INHERITED_OK_JSON"
+
+# Case D: missing target under inherited LC_RPATH still fails closed.
+rm -f "$WH_DEPS/Canopy.app/Contents/Resources/whisper-libs/libggml.dylib"
+codesign --force --sign - "$WH_DEPS/Canopy.app" >/dev/null 2>&1
+assert_fail "missing target under inherited LC_RPATH fails verification" \
+    env PATH="$STUB_BIN_DIR:$PATH" OTOOL_L_FIXTURE="$OTOOL_L" OTOOL_LOAD_FIXTURE="$OTOOL_LOAD" OTOOL_DYLIB_DIR="$DYLIB_FIXTURES" \
+    "$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$WH_DEPS" --verify-only --json
+
+# Case E: nested child declaring escaping LC_RPATH fails closed.
+cat > "$DYLIB_FIXTURES/libwhisper.dylib.l" <<'EOF'
+Load command 16
+          cmd LC_RPATH
+      cmdsize 40
+         path @loader_path/../../../../../outside (offset 12)
+EOF
+cat > "$DYLIB_FIXTURES/libwhisper.dylib.L" <<'EOF'
+	@rpath/whisper/libwhisper.dylib (compatibility version 0.0.0, current version 0.0.0)
+	@rpath/evil.dylib (compatibility version 0.0.0, current version 0.0.0)
+EOF
+assert_fail "nested child escaping LC_RPATH fails verification" \
+    env PATH="$STUB_BIN_DIR:$PATH" OTOOL_L_FIXTURE="$OTOOL_L" OTOOL_LOAD_FIXTURE="$OTOOL_LOAD" OTOOL_DYLIB_DIR="$DYLIB_FIXTURES" \
+    "$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$WH_DEPS" --verify-only --json
+
 echo "Offline packaging tests: $PASS passed, $FAIL failed"
 [[ "$FAIL" -eq 0 ]]

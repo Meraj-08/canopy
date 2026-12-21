@@ -589,24 +589,37 @@ def inside_bundle_file(candidate: Path) -> Path | None:
     except (OSError, ValueError):
         return None
 
-def resolve_relocatable(lib: str, loader_dir: Path, effective_rpaths: list[str]) -> Path | None:
+def expand_rpaths(raw_rpaths: list[str], declaring_dir: Path) -> list[Path]:
+    expanded: list[Path] = []
+    for rp in raw_rpaths:
+        if rp.startswith("@loader_path/"):
+            base = declaring_dir / rp[len("@loader_path/"):]
+        elif rp == "@loader_path":
+            base = declaring_dir
+        elif rp.startswith("@executable_path/"):
+            base = exec_dir / rp[len("@executable_path/"):]
+        elif rp == "@executable_path":
+            base = exec_dir
+        else:
+            # Absolute or external rpath cannot safely resolve inside a portable bundle.
+            continue
+        try:
+            resolved = base.resolve()
+            resolved.relative_to(bundle_root)
+            if resolved not in expanded:
+                expanded.append(resolved)
+        except (OSError, ValueError):
+            continue
+    return expanded
+
+def resolve_relocatable(lib: str, loader_dir: Path, effective_rpaths: list[Path]) -> Path | None:
     if lib.startswith("@loader_path/"):
         return inside_bundle_file(loader_dir / lib[len("@loader_path/"):])
     if lib.startswith("@executable_path/"):
         return inside_bundle_file(exec_dir / lib[len("@executable_path/"):])
     if lib.startswith("@rpath/"):
         rel = lib[len("@rpath/"):]
-        for rp in effective_rpaths:
-            if rp.startswith("@loader_path/"):
-                base = loader_dir / rp[len("@loader_path/"):]
-            elif rp == "@loader_path":
-                base = loader_dir
-            elif rp.startswith("@executable_path/"):
-                base = exec_dir / rp[len("@executable_path/"):]
-            elif rp == "@executable_path":
-                base = exec_dir
-            else:
-                continue
+        for base in effective_rpaths:
             hit = inside_bundle_file(base / rel)
             if hit is not None:
                 return hit
@@ -615,7 +628,7 @@ def resolve_relocatable(lib: str, loader_dir: Path, effective_rpaths: list[str])
 
 system, relocatable, unresolved_relocatable, non_system = [], [], [], []
 visited: set[Path] = {exec_path}
-queue: deque[tuple[Path, list[str]]] = deque([(exec_path, [])])
+queue: deque[tuple[Path, list[Path]]] = deque([(exec_path, [])])
 
 while queue:
     cur_path, inherited_rpaths = queue.popleft()
@@ -637,7 +650,12 @@ while queue:
         continue
 
     _, load_out = run_otool("-l", str(cur_path))
-    effective_rpaths = parse_rpaths(load_out) + inherited_rpaths
+    # Expand each image's own LC_RPATH entries against that declaring image before inheriting.
+    cur_expanded = expand_rpaths(parse_rpaths(load_out), cur_path.parent)
+    effective_rpaths: list[Path] = list(cur_expanded)
+    for rp in inherited_rpaths:
+        if rp not in effective_rpaths:
+            effective_rpaths.append(rp)
     install_id = None
     if not is_root:
         _, id_out = run_otool("-D", str(cur_path))
