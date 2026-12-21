@@ -15,6 +15,11 @@ final class LiveSessionController: ObservableObject {
     let conversations: ConversationStore
     let appNotes: AppNotes
     let reviewedVoice = VoiceSession()
+    let voiceChoice: VoiceChoice
+    private var requestedVoice: VoiceRoute?
+    private var voiceWatch: Task<Void, Never>?
+    private var lastAudio = ContinuousClock.now
+    var confirmedVoice: VoiceRoute? { isLiveStreaming ? requestedVoice : nil }
     var workspaceRecording = false
     private let inputMonitor = VoiceInputDeviceMonitor()
     private var currentTurn: ConversationTurn?
@@ -268,6 +273,7 @@ final class LiveSessionController: ObservableObject {
             ? KeychainStore(service: "com.canopy.app-notes")
             : InMemorySecretStore())
         self.defaults = defaults
+        voiceChoice = VoiceChoice(defaults: defaults)
         self.foreground = foreground
         self.processManager = processManager
         self.brainRoot = brainRoot
@@ -283,6 +289,24 @@ final class LiveSessionController: ObservableObject {
         let configuredPairs = defaults === UserDefaults.standard ? ProcessInfo.processInfo.environment["CANOPY_MCP_PAIRS"]
             .map { Set($0.split(separator: ",").map(String.init)) } ?? [] : []
         self.staticMCPPairs = configuredPairs
+        voiceChoice.beforeChange = { [weak self] in
+            guard let self else { return }
+            if self.micEnabled { self.emergencyStop(reason: "Voice selection changed") }
+            if self.reviewedVoice.isActive { self.reviewedVoice.stop() }
+        }
+        reviewedVoice.resolve = { [weak self] in self?.voiceChoice.reviewed }
+        reviewedVoice.contextGuard = { [weak self] in
+            guard let self else { return { false } }
+            let generation = self.generation
+            let draftRevision = self.draft.revision
+            let target = self.foreground()
+            return { [weak self] in
+                guard let self else { return false }
+                return generation == self.generation && draftRevision == self.draft.revision &&
+                    !self.isRunning && !self.liveEnabled && self.draft.pendingTranscript == nil &&
+                    self.hudVisible != false && self.foreground() == target
+            }
+        }
         self.conversations.canChangeSelection = { [weak self] in
             guard let self else { return true }
             return !self.isRunning && !self.nativeActionPending && !self.liveEnabled && !self.reviewedVoice.isActive
@@ -698,27 +722,22 @@ final class LiveSessionController: ObservableObject {
 
     func setMicrophoneEnabled(_ enabled: Bool) {
         guard enabled != micEnabled else { return }
-        guard enabled else {
-            micEnabled = false
-            mediaGeneration += 1
-            isLiveStreaming = false
-            inputMonitor.stop()
-            audio.stop()
-            let activeConn = connection
-            let current = mediaGeneration
-            Task { @MainActor in
-                try? await activeConn?.setLive(false)
-                if self.connection === activeConn, current == self.mediaGeneration, !self.micEnabled, !self.isRunning {
-                    self.companion.transition(to: .idle, text: "Microphone stopped")
-                    self.overlayController.update(annotations: self.annotationStore.items, companion: self.companion)
-                }
-            }
+        guard enabled else { return emergencyStop(reason: "Microphone stopped") }
+        guard hudVisible != false, !isRunning, !reviewedVoice.isActive else { return }
+        guard let route = voiceChoice.liveRoute() else {
+            statusLine = "Continuous listening requires verified Whisper Base. Choose Voice in Settings or keep typing."
             return
         }
-        guard hudVisible != false, !isRunning, !reviewedVoice.isActive else { return }
         let target = foreground()
         guard canStart(activeMode, target: target) else { return }
+        requestedVoice = route
         micEnabled = true
+        statusLine = "Confirming local Whisper Base…"
+        voiceWatch = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(30)) } catch { return }
+            guard let self, self.requestedVoice == route else { return }
+            self.emergencyStop(reason: "Voice confirmation timed out. Try again or keep typing.")
+        }
         let current = generation
         let currentMedia = mediaGeneration
         Task { @MainActor in
@@ -728,12 +747,10 @@ final class LiveSessionController: ObservableObject {
                 guard current == generation, currentMedia == mediaGeneration, let conn = connection else { return }
                 try await observeTarget(on: conn, target: target)
                 guard current == generation, currentMedia == mediaGeneration else { return }
-                try await conn.setLive(true)
+                try await conn.setLive(true, route: route)
             } catch {
                 guard current == generation, currentMedia == mediaGeneration else { return }
-                micEnabled = false
-                statusLine = "Microphone error: \(error.localizedDescription)"
-                companion.finishTask(status: "failed", text: statusLine, listening: false)
+                emergencyStop(reason: "Microphone unavailable. Check Voice settings or keep typing.")
             }
         }
     }
@@ -811,8 +828,8 @@ final class LiveSessionController: ObservableObject {
             emergencyStop(reason: "Live voice and screen stopped")
             return
         }
-        setScreenCaptureEnabled(true)
         setMicrophoneEnabled(true)
+        if micEnabled { setScreenCaptureEnabled(true) }
     }
 
     func requestUndo() {
@@ -851,6 +868,8 @@ final class LiveSessionController: ObservableObject {
         if isRunning && !external && !lastGoalText.isEmpty { handoffSummary = handoffDetail(reason) }
         release(stopped: true)
         generation += 1
+        voiceWatch?.cancel()
+        requestedVoice = nil
         micEnabled = false
         endSharing()
         taskStarted = false
@@ -1229,22 +1248,42 @@ final class LiveSessionController: ObservableObject {
     }
 
     // A missing speech provider must never leave the microphone running.
-    private func beginCapture() async throws {
-        guard micEnabled, !isLiveStreaming, let conn = connection else { return }
+    private func beginCapture(_ route: VoiceRoute) async throws {
+        guard micEnabled, !isLiveStreaming, requestedVoice == route,
+              voiceChoice.liveRoute(recording: route.recording) == route, let conn = connection else {
+            return emergencyStop(reason: "Voice confirmation changed. Microphone off.")
+        }
         let current = mediaGeneration
-        isLiveStreaming = true
-        companion.transition(to: .listening, text: screenCaptureEnabled ? "Live voice + screen" : "Live voice (AX only)")
+        companion.transition(to: .listening, text: "Local Whisper Base · Listening")
         overlayController.show()
         overlayController.update(annotations: [], companion: companion)
 
         do {
             try await observeTarget(on: conn, target: boundTarget)
             guard connection === conn, current == mediaGeneration, micEnabled, !Task.isCancelled else { return }
+            guard voiceChoice.liveRoute(recording: route.recording) == route else {
+                return emergencyStop(reason: "Voice model no longer available.")
+            }
             guard inputMonitor.start(onInterruption: { [weak self] in
                 guard let self, self.connection === conn, current == self.mediaGeneration else { return }
                 self.emergencyStop(reason: VoiceInputDeviceMonitor.interruptionMessage)
             }) else {
                 throw BrainProtocolError.invalidEnvelope(VoiceInputDeviceMonitor.interruptionMessage)
+            }
+            isLiveStreaming = true
+            statusLine = "Listening · Local Whisper Base · \(VoiceRoute.revision.prefix(8))"
+            voiceWatch?.cancel()
+            lastAudio = .now
+            voiceWatch = Task { [weak self] in
+                while !Task.isCancelled {
+                    do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+                    guard let self, self.requestedVoice == route else { return }
+                    guard self.lastAudio.duration(to: .now) < .seconds(3),
+                          self.voiceChoice.liveRoute(recording: route.recording) == route else {
+                        self.emergencyStop(reason: "Voice interrupted. Start again or keep typing.")
+                        return
+                    }
+                }
             }
             try overlayController.startWhileListening {
                 try audio.startMicrophone { [weak self] pcm, seq, rms in
@@ -1255,31 +1294,20 @@ final class LiveSessionController: ObservableObject {
                             self.emergencyStop(reason: VoiceInputDeviceMonitor.interruptionMessage)
                             return
                         }
+                        self.lastAudio = .now
                         self.companion.updateAudioLevel(rms)
                         self.overlayController.update(annotations: self.annotationStore.items, companion: self.companion)
-                        try? await conn.sendAudioPCM16(pcm, seq: seq)
+                        do { try await conn.sendAudioPCM16(pcm, seq: seq) }
+                        catch {
+                            if self.connection === conn { self.emergencyStop(reason: "Voice connection lost.") }
+                        }
                     }
                 }
             }
         } catch {
             guard connection === conn, current == mediaGeneration else { return }
-            await stopLiveMedia()
             throw error
         }
-    }
-
-    private func stopLiveMedia(notifyBrain: Bool = true) async {
-        let conn = connection
-        micEnabled = false
-        mediaGeneration += 1
-        isLiveStreaming = false
-        inputMonitor.stop()
-        audio.stop()
-        overlayController.clearGuidance()
-        if notifyBrain { try? await conn?.setLive(false) }
-        guard connection === conn, !isLiveStreaming else { return }
-        companion.transition(to: .idle, text: "Canopy ready")
-        overlayController.update(annotations: annotationStore.items, companion: companion)
     }
 
     private func handleServerEvent(_ event: BrainServerEvent) async {
@@ -1469,13 +1497,15 @@ final class LiveSessionController: ObservableObject {
         case .privacyRedacted(let count):
             redactionCount += count
 
-        case .liveState("listening"):
+        case .voiceReady(let route):
             do {
-                try await beginCapture()
+                try await beginCapture(route)
             } catch {
-                statusLine = "Live stream error: \(error.localizedDescription)"
-                companion.finishTask(status: "failed", text: statusLine, listening: false)
+                emergencyStop(reason: "Could not start voice. Try again or keep typing.")
             }
+
+        case .liveState("listening"):
+            emergencyStop(reason: "Brain did not confirm the selected voice model.")
 
         case .voiceStopped(let message):
             emergencyStop(reason: message)
@@ -1493,11 +1523,8 @@ final class LiveSessionController: ObservableObject {
             executor?.holdCapture()
             windowStream?.pause()
 
-        case .voiceUnavailable(let message):
-            await stopLiveMedia(notifyBrain: false)
-            guard !Task.isCancelled else { return }
-            statusLine = message
-            companion.finishTask(status: "blocked", text: message, listening: false)
+        case .voiceUnavailable:
+            emergencyStop(reason: "Voice unavailable. Check the local model and launch settings or keep typing.")
 
         case .voiceOut:
             // Live replies are text only. PCM neither plays nor drives the face.

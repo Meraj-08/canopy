@@ -85,11 +85,7 @@ public struct MenuBarRecipientDisclosure: Equatable, Sendable {
             recipient(routeID: $0.routeID, role: .planning)
         }
 
-        let speech = resolveSpeechRecipient(
-            liveRouteReportedByBrain: nil,
-            savedRouteSpec: savedSpeechRouteSpec(defaults: defaults),
-            microphoneActive: liveSession.micEnabled || liveSession.isLiveStreaming
-        )
+        let speech = liveSession.speechRecipient
 
         // Never pass free-form status text here: a reply mentioning "target changed"
         // or "held" must not be inferred as sharing being off without a confirmed hold.
@@ -237,6 +233,7 @@ public struct MenuBarRecipientDisclosure: Equatable, Sendable {
         case .external: "External agent (unknown)"
         case .demo: "Offline simulation (no network)"
         case .localRuntime: "This Mac (local runtime)"
+        case .appleSpeech: "This Mac (Apple Speech)"
         case .localWhisper: "This Mac (whisper-cli)"
         case .openAI: "OpenAI"
         case .googleGemini: "Google Gemini"
@@ -294,14 +291,6 @@ public struct MenuBarRecipientDisclosure: Equatable, Sendable {
         }
         return PlannerModelSelection(providerSpec: saved)
             .map { recipient(routeID: $0.routeID, role: .transcription) } ?? .unknown
-    }
-
-    @MainActor
-    private static func savedSpeechRouteSpec(defaults: UserDefaults) -> String? {
-        guard let data = defaults.data(forKey: FirstRunSetupModel.roleRoutesDefaultsKey),
-              let routes = try? JSONDecoder().decode([RouteRole: RoleRouteConfiguration].self, from: data),
-              let route = routes[.transcription] else { return nil }
-        return route.providerSpec
     }
 
     private static func voiceLabel(

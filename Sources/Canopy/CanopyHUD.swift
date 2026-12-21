@@ -285,13 +285,14 @@ struct CanopyHUD: View {
                 }
             }
             if voiceAvailable && (editor.voiceOpen || capturingVoice) {
-                VoiceControls(
-                    session: voice,
+                ReviewedInput(
+                    choice: liveSession.voiceChoice, voice: voice,
                     beforeRecording: {
                         liveSession.workspaceRecording = false
                         fieldFocused = false
                     },
                     canRecord: { liveSession.canRecord },
+                    keepTyping: { editor.voiceOpen = false },
                     onCommand: reviewTranscript
                 )
             }

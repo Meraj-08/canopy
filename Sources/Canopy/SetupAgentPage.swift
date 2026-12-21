@@ -267,7 +267,7 @@ struct SetupAgentPage: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-            ForEach(RouteRole.allCases) { role in
+            ForEach(RouteRole.allCases.filter { $0 != .transcription }) { role in
                 if let route = model.roleRoutes[role] {
                     roleControl(route)
                 }
@@ -305,11 +305,6 @@ struct SetupAgentPage: View {
                 ForEach(options, id: \.providerSpec) { option in
                     Text(option.displayName).tag(option.providerSpec)
                 }
-            }
-            if route.role == .transcription {
-                Text("This route is a preflight preference. The running brain uses its speech configuration.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
             Text(route.readiness.reason)
                 .font(.caption)

@@ -6,6 +6,7 @@ enum CanopyDiagnosticRecipient: String, Equatable, Sendable {
     case external
     case demo
     case localRuntime = "local_runtime"
+    case appleSpeech = "apple_speech"
     case localWhisper = "local_whisper"
     case openAI = "openai"
     case googleGemini = "google_gemini"
@@ -22,7 +23,8 @@ enum CanopyDiagnosticRecipient: String, Equatable, Sendable {
         case .external: "External agent · recipient not visible to Canopy"
         case .demo: "Built-in offline simulation · no external recipient"
         case .localRuntime: "This Mac · configured local runtime"
-        case .localWhisper: "This Mac · whisper-cli"
+        case .appleSpeech: "This Mac · Apple Speech"
+        case .localWhisper: "This Mac · Whisper Base"
         case .openAI: "OpenAI"
         case .googleGemini: "Google Gemini"
         case .anthropic: "Anthropic"
@@ -38,7 +40,7 @@ enum CanopyDiagnosticRecipient: String, Equatable, Sendable {
         switch self {
         case .openAI, .googleGemini, .anthropic, .openRouter, .codex, .antigravity, .grok:
             true
-        case .unavailable, .external, .demo, .localRuntime, .localWhisper, .unknown:
+        case .unavailable, .external, .demo, .localRuntime, .localWhisper, .appleSpeech, .unknown:
             false
         }
     }
@@ -104,7 +106,7 @@ enum CanopyDiagnosticIssue: String, Equatable, Hashable, Sendable {
         case .plannerKey:
             "Open Settings > API Keys and configure the credential required by the selected planner, or choose an available local or demo route. Keep credentials out of support reports."
         case .speechKey:
-            "Choose local Whisper in Setup > Voice or configure the selected transcription credential in Settings. Keep the microphone off until the route is ready."
+            "Check Voice in Settings or keep typing. Local speech requires no API key."
         case .plannerRoute:
             "Review the selected planner and fallback in Settings. If the route changed, approve a fresh route handshake. With Local-only on, choose a local route instead."
         case .speechRoute:
@@ -312,7 +314,7 @@ enum CanopyDiagnosticsModel {
             permissions: permissions,
             plannerRecipient: planner,
             plannerFallbackRecipient: fallback,
-            speechRecipient: speechRecipient(defaults: defaults),
+            speechRecipient: liveSession.speechRecipient,
             microphoneEnabled: liveSession.micEnabled,
             microphoneStreaming: liveSession.isLiveStreaming,
             windowSharingEnabled: liveSession.screenCaptureEnabled,
@@ -465,20 +467,6 @@ enum CanopyDiagnosticsModel {
         }
     }
 
-    @MainActor
-    private static func speechRecipient(defaults: UserDefaults) -> CanopyDiagnosticRecipient {
-        guard let data = defaults.data(forKey: FirstRunSetupModel.roleRoutesDefaultsKey) else {
-            return .localWhisper
-        }
-        guard let routes = try? JSONDecoder().decode([RouteRole: RoleRouteConfiguration].self, from: data),
-              let route = routes[.transcription] else { return .unknown }
-        if route.providerSpec.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return .unavailable
-        }
-        return PlannerModelSelection(providerSpec: route.providerSpec)
-            .map { recipient(routeID: $0.routeID, role: .transcription) } ?? .unknown
-    }
-
     private static func safeBundleIdentifier(_ raw: String?) -> String? {
         guard let raw, !raw.isEmpty, raw.count <= 160, raw.contains("."),
               !raw.hasPrefix("."), !raw.hasSuffix(".") else { return nil }
@@ -488,5 +476,15 @@ enum CanopyDiagnosticsModel {
 
     private static func containsAny(_ text: String, _ needles: [String]) -> Bool {
         needles.contains { text.contains($0) }
+    }
+}
+
+extension LiveSessionController {
+    var speechRecipient: CanopyDiagnosticRecipient {
+        if micEnabled || isLiveStreaming {
+            return confirmedVoice == nil ? .unknown : .localWhisper
+        }
+        guard let route = voiceChoice.reviewed else { return .unavailable }
+        return route.selection.provider == .apple ? .appleSpeech : .localWhisper
     }
 }

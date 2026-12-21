@@ -1,4 +1,5 @@
 import AppKit
+import CanopyBrainClient
 import SwiftUI
 
 @main
@@ -38,6 +39,7 @@ struct CanopyApp: App {
 @MainActor
 private final class MenuBarPresentation: ObservableObject {
     @Published var showingDiagnostics = false
+    @Published var choosingVoice = false
 }
 
 private struct MenuBarHost: View {
@@ -60,7 +62,10 @@ private struct MenuBarHost: View {
                 ),
                 micEnabled: Binding(
                     get: { liveSession.micEnabled },
-                    set: { liveSession.setMicrophoneEnabled($0) }
+                    set: { enabled in
+                        presentation.choosingVoice = enabled && liveSession.voiceChoice.liveRoute() == nil
+                        liveSession.setMicrophoneEnabled(enabled)
+                    }
                 ),
                 screenCaptureEnabled: Binding(
                     get: { liveSession.screenCaptureEnabled },
@@ -84,6 +89,14 @@ private struct MenuBarHost: View {
                 onOpenMain: openWorkspace,
                 onOpenOnboarding: openSetup
             )
+            if presentation.choosingVoice {
+                VoiceOptions(choice: liveSession.voiceChoice, compact: true, continuous: true) {
+                    presentation.choosingVoice = false
+                }.padding(.horizontal, 14)
+            }
+            if let route = liveSession.confirmedVoice {
+                Text("Listening · Whisper Base · \(VoiceRoute.revision.prefix(8)) · \(route.language)").font(.caption)
+            }
             PlannerModelPicker(session: liveSession)
                 .controlSize(.small)
                 .frame(maxWidth: .infinity, alignment: .leading)

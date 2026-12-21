@@ -10,8 +10,10 @@ final class GoalDraft: ObservableObject {
     @Published var prompts = false
     @Published var claudeExternalAgent = false
     @Published var voice = MascotExpression.VoiceActivity.idle
+    private(set) var revision = UUID()
     @Published var text = "" {
         didSet {
+            revision = UUID()
             if openLookup != nil {
                 openLookup?.cancel()
                 openLookup = nil
@@ -478,11 +480,11 @@ private struct WorkspaceComposer: View {
                 }
             }
             if presentation.voiceOpen && voiceAvailable {
-                VoiceControls(session: voice, beforeRecording: {
+                ReviewedInput(choice: session.voiceChoice, voice: voice, beforeRecording: {
                     focused.wrappedValue = false
                     session.workspaceRecording = true
                 },
-                              canRecord: { session.canRecord }, onCommand: stageTranscript)
+                              canRecord: { session.canRecord }, keepTyping: { presentation.voiceOpen = false }, onCommand: stageTranscript)
                 if !voice.status.isEmpty {
                     Text(verbatim: voice.status).font(.caption).foregroundStyle(.secondary)
                 }

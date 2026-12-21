@@ -9,6 +9,7 @@ import SwiftUI
 @MainActor
 public struct SetupVoicePage: View {
     @ObservedObject public var model: FirstRunSetupModel
+    var choice: VoiceChoice?
     private let supportedLocalesOverride: [String]?
     private let whisperToolOverride: Bool?
     private let whisperModelOverride: Bool?
@@ -23,6 +24,11 @@ public struct SetupVoicePage: View {
         self.supportedLocalesOverride = supportedLocales
         self.whisperToolOverride = whisperTool
         self.whisperModelOverride = whisperModel
+    }
+
+    init(model: FirstRunSetupModel, choice: VoiceChoice, supportedLocales: [String]?) {
+        self.init(model: model, supportedLocales: supportedLocales)
+        self.choice = choice
     }
 
     private var supportedLocales: [String] {
@@ -51,15 +57,8 @@ public struct SetupVoicePage: View {
                 .font(.body).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            DisclosureGroup("Speech recognition preferences") {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("These choices guide setup checks. They do not install tools or switch the assistant’s speech engine.")
-                        .font(.callout).foregroundStyle(.secondary)
-                    ForEach(RouteCatalog.options(for: .transcription)) { option in
-                        divider
-                        routeRow(option)
-                    }
-                }.padding(.top, 6)
+            if let choice {
+                VoiceOptions(choice: choice)
             }
             DisclosureGroup("Language support on this Mac") {
                 languageList.padding(.top, 6)
@@ -69,16 +68,6 @@ public struct SetupVoicePage: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             model.refreshPermissions()
         }
-    }
-
-    private func routeDescription(_ option: RoleRouteConfiguration) -> String {
-        if option.providerSpec.isEmpty { return "Skip speech recognition checks." }
-        if option.providerSpec == RouteCatalog.localWhisper().providerSpec {
-            return whisperTool && whisperModel
-                ? "Local tool and model files found. Recognition has not been tested."
-                : "The local tool or model files are missing. No download will start."
-        }
-        return option.costBasis.summary
     }
 
     private var textOnlyRow: some View {
@@ -101,6 +90,7 @@ public struct SetupVoicePage: View {
             } else {
                 Button("Use") {
                     SetupVoiceChoice.useTextOnly(model)
+                    if let choice { choice.choose(.typing, language: choice.selection.language) }
                 }
                 .accessibilityHint("Turns microphone input off and keeps typed commands. Does not record or send.")
             }
@@ -135,6 +125,7 @@ public struct SetupVoicePage: View {
                     SetupVoiceChoice.optInToMicrophone(model)
                 } else {
                     SetupVoiceChoice.useTextOnly(model)
+                    if let choice { choice.choose(.typing, language: choice.selection.language) }
                 }
             })) {
                 Text(optedIn ? "On" : "Off")
@@ -144,36 +135,6 @@ public struct SetupVoicePage: View {
             .accessibilityLabel("Microphone input")
             .accessibilityValue(optedIn ? "On" : "Off")
             .accessibilityHint("Opts in to voice input. Does not start the microphone or request access by itself.")
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 12)
-    }
-
-    private func routeRow(_ option: RoleRouteConfiguration) -> some View {
-        let selected = model.roleRoutes[.transcription]?.providerSpec == option.providerSpec
-        let name = option.providerSpec.isEmpty ? "None" : option.displayName
-        return HStack(spacing: 10) {
-            Image(systemName: selected ? "checkmark.circle.fill" : "waveform")
-                .foregroundStyle(selected ? .green : .secondary)
-                .frame(width: 22)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(name)
-                    .font(.body.weight(.semibold))
-                Text(routeDescription(option))
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 8)
-            if selected {
-                statusTag("Selected", label: "\(name): selected")
-            } else {
-                Button("Select") {
-                    model.selectRoute(option, for: .transcription)
-                }
-                .accessibilityHint("Returns to sharing for review. No recording or download starts.")
-            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 12)
