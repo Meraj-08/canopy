@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hmac
+import inspect
 import json
 import os
 import secrets
@@ -95,11 +96,32 @@ class _LoopbackGeminiFixture:
                 self._active_ws = None
 
 
+def _loopback_connect(url: str, **kwargs: Any) -> Any:
+    # Before websockets 15, unknown keywords pass through to loop.create_connection.
+    if "proxy" in inspect.signature(websockets.connect).parameters:
+        kwargs["proxy"] = None
+    return websockets.connect(url, **kwargs)
+
+
+class TestLoopbackCompatibility(unittest.TestCase):
+    def test_only_explicit_proxy_support_disables_proxy(self):
+        def legacy(url, **kwargs):
+            return kwargs
+
+        def modern(url, *, proxy=True, **kwargs):
+            return {**kwargs, "proxy": proxy}
+
+        for connector, expected in [(legacy, {}), (modern, {"proxy": None})]:
+            with patch.object(websockets, "connect", connector):
+                self.assertEqual(_loopback_connect("ws://127.0.0.1", max_size=123),
+                                 {"max_size": 123, **expected})
+
+
 def _make_connector(fixture_url: str):
     async def _connect(url: str, headers: dict[str, str], max_size: int):
         # Production EgressPolicy already validated the real Gemini wss:// URL
         # before calling this connector; divert only the socket endpoint to loopback.
-        return await websockets.connect(fixture_url, max_size=max_size, proxy=None)
+        return await _loopback_connect(fixture_url, max_size=max_size)
 
     return _connect
 
@@ -543,7 +565,7 @@ class TestServerRealtimeHintsIntegration(unittest.IsolatedAsyncioTestCase):
 
     async def test_production_withholds_unverified_live_media(self):
         self.server.realtime_hints_connector = None
-        async with websockets.connect(self.url) as ws:
+        async with _loopback_connect(self.url) as ws:
             sid, caps = await self._create_session(ws)
             self.assertNotIn(HINTS_CAPABILITY, caps)
             await ws.send(Envelope("realtime.hints.start", self.screen_start, session=sid).to_json())
@@ -552,7 +574,7 @@ class TestServerRealtimeHintsIntegration(unittest.IsolatedAsyncioTestCase):
     async def test_invalidate_without_task_tracking(self):
         self.fx.script.clear()
         with patch.dict(os.environ, {"GEMINI_API_KEY": "fixture"}):
-            async with websockets.connect(self.url) as ws:
+            async with _loopback_connect(self.url) as ws:
                 sid, _ = await self._create_session(ws, tracking=False)
                 await self.start_screen(ws, sid)
                 await ws.send(Envelope("ax.invalidated", {}, session=sid).to_json())
@@ -583,7 +605,7 @@ class TestServerRealtimeHintsIntegration(unittest.IsolatedAsyncioTestCase):
             return stream
         self.server.realtime_hints_connector = connector
         with patch.dict(os.environ, {"GEMINI_API_KEY": "fixture"}):
-            async with websockets.connect(self.url) as ws:
+            async with _loopback_connect(self.url) as ws:
                 sid, _ = await self._create_session(ws)
                 await ws.send(Envelope("ax.elements", {**self.observation, "mic_authorized": True}, session=sid).to_json())
                 await ws.send(Envelope("realtime.hints.start", {"explicit_consent": True, "allow_cloud": True,
@@ -601,7 +623,7 @@ class TestServerRealtimeHintsIntegration(unittest.IsolatedAsyncioTestCase):
     async def test_requires_fresh_complete_binding_and_revokes_on_missing_or_changed_display(self):
         self.fx.script.clear()
         with patch.dict(os.environ, {"GEMINI_API_KEY": "fixture-key-not-real"}):
-            async with websockets.connect(self.url) as ws:
+            async with _loopback_connect(self.url) as ws:
                 sid, _ = await self._create_session(ws)
                 for override in (None, {"scan_status": "truncated"}, {"capture_held": True},
                                  {"window_id": None}, {"display_id": None}, {"scope_id": None}):
@@ -628,7 +650,7 @@ class TestServerRealtimeHintsIntegration(unittest.IsolatedAsyncioTestCase):
 
         self.server.realtime_hints_connector = stall
         with patch.dict(os.environ, {"GEMINI_API_KEY": "fixture-key-not-real"}):
-            async with websockets.connect(self.url) as ws:
+            async with _loopback_connect(self.url) as ws:
                 sid, _ = await self._create_session(ws)
                 await ws.send(Envelope("ax.elements", self.observation, session=sid).to_json())
                 await ws.send(Envelope("realtime.hints.start", self.screen_start, session=sid).to_json())
@@ -643,7 +665,7 @@ class TestServerRealtimeHintsIntegration(unittest.IsolatedAsyncioTestCase):
     async def test_media_failures_and_pause_stop_only_hints(self):
         self.fx.script.clear()
         with patch.dict(os.environ, {"GEMINI_API_KEY": "fixture-key-not-real"}):
-            async with websockets.connect(self.url) as ws:
+            async with _loopback_connect(self.url) as ws:
                 sid, _ = await self._create_session(ws)
                 for case in ("oversize", "budget", "pause"):
                     await self.start_screen(ws, sid)
@@ -665,7 +687,7 @@ class TestServerRealtimeHintsIntegration(unittest.IsolatedAsyncioTestCase):
 
     async def test_server_hints_consent_streaming_and_scope_invalidation(self) -> None:
         with patch.dict(os.environ, {"GEMINI_API_KEY": "fixture-key-not-real"}):
-            async with websockets.connect(self.url) as ws:
+            async with _loopback_connect(self.url) as ws:
                 sid, caps = await self._create_session(ws)
                 self.assertIn(HINTS_CAPABILITY, caps)
 
@@ -757,7 +779,7 @@ class TestServerRealtimeHintsIntegration(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(stop_ev.data["reason"], "scope_invalidated")
 
     async def test_local_only_session_never_advertises_or_starts_cloud_hints(self) -> None:
-        async with websockets.connect(self.url) as ws:
+        async with _loopback_connect(self.url) as ws:
             sid, caps = await self._create_session(ws, local_only=True)
             self.assertNotIn(HINTS_CAPABILITY, caps)
             await ws.send(
@@ -797,7 +819,7 @@ class TestWrittenQuestion(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.dict(os.environ, {"GEMINI_API_KEY": "loopback-only"}))
 
     async def connect(self, **overrides):
-        ws = await self.enterAsyncContext(websockets.connect(self.url, proxy=None))
+        ws = await self.enterAsyncContext(_loopback_connect(self.url))
         nonce = secrets.token_hex(16)
         await ws.send(Envelope("session.create", {
             "mode": "dry-run", "max_spend_usd": 0.25, "local_only": False,
