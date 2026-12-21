@@ -60,6 +60,9 @@ public struct CompanionModel: Sendable, Equatable {
 
     private var micActive = false
     private var showingReply = false
+    private var showingVoiceFeedback = false
+
+    private var presentingWrittenReply: Bool { showingReply || showingVoiceFeedback }
 
     package enum Outcome: Sendable {
         case finished, blocked, stopped, unverified
@@ -67,7 +70,7 @@ public struct CompanionModel: Sendable, Equatable {
     package private(set) var outcome: Outcome?
 
     package var expression: PipExpression {
-        if showingReply { return .reply }
+        if presentingWrittenReply { return .reply }
         switch state {
         case .listening: return micActive && !reduceMotion ? .micActivity : .listening
         case .thinking, .acting: return .working
@@ -77,12 +80,12 @@ public struct CompanionModel: Sendable, Equatable {
 
     // Keep microphone disclosure visible even while presenting a written reply.
     var badge: String {
-        guard showingReply else { return state.badgeLabel }
+        guard presentingWrittenReply else { return state.badgeLabel }
         return state == .listening ? "Listening… · Reply" : "Reply"
     }
 
     var symbol: String {
-        showingReply && state != .listening ? "text.bubble.fill" : state.symbolName
+        presentingWrittenReply && state != .listening ? "text.bubble.fill" : state.symbolName
     }
 
     public init() {}
@@ -94,9 +97,16 @@ public struct CompanionModel: Sendable, Equatable {
         showingReply = !micActive
     }
 
+    /// Keep clarification visible over ongoing mic input until the next activity transition.
+    package mutating func displayVoiceFeedback(_ text: String) {
+        statusText = text
+        showingVoiceFeedback = true
+    }
+
     public mutating func transition(to newState: CompanionState, text: String? = nil, target: CGPoint? = nil) {
         outcome = nil
         showingReply = false
+        showingVoiceFeedback = false
         if state != .listening || newState != .listening {
             micActive = false
             audioLevel = 0

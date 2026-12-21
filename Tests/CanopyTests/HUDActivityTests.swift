@@ -38,6 +38,19 @@ struct HUDActivityTests {
         #expect(HUDActivity.resolve(companion: model, liveMic: true) == .listening)
     }
 
+    @Test func newMicrophoneSamplesDoNotHideWrittenVoiceFeedback() {
+        var model = CompanionModel()
+        model.finishTask(status: "completed", text: "Previous task", listening: true)
+        let clarification = "Repeat after Canopy or type your request."
+        model.displayVoiceFeedback(clarification)
+        #expect(model.outcome == .finished)
+        model.updateAudioLevel(0.5)
+        #expect(HUDActivity.resolve(companion: model, liveMic: true) == .reply)
+        #expect(model.statusText == clarification && model.state == .listening)
+        model.transition(to: .thinking, text: "Working…")
+        #expect(HUDActivity.resolve(companion: model, running: true, liveMic: true) == .thinking)
+    }
+
     @Test func taskPhasesAndReceiptsUseStructuredStateOnly() {
         var model = CompanionModel()
         model.statusText = "Listening… Written reply. Finished."

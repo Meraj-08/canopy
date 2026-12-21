@@ -1668,8 +1668,7 @@ final class LiveSessionController: ObservableObject {
             break
 
         case .voiceFeedback(let message):
-            guard isLiveStreaming else { return }
-            statusLine = message
+            presentVoiceFeedback(message)
 
         case .error(let msg):
             overlayController.clearGuidance()
@@ -1688,6 +1687,14 @@ final class LiveSessionController: ObservableObject {
         }
     }
 
+
+    func presentVoiceFeedback(_ message: String) {
+        guard isLiveStreaming,
+              !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        statusLine = message
+        companion.displayVoiceFeedback(message)
+        overlayController.update(annotations: annotationStore.items, companion: companion)
+    }
 
     // MARK: - Interactive teaching
 
