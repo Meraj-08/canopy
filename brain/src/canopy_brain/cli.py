@@ -547,15 +547,15 @@ def main(argv: list[str] | None = None) -> int:
 
     p_run = sub.add_parser("run", help="Run a single request through Canopy Brain")
     p_run.add_argument("--text", required=True, help="Request in English, Hindi, or Hinglish")
-    p_run.add_argument("--provider", default="fake:demo", help="Comma-separated fallback chain, e.g. gemini:gemini-2.5-flash,ollama:qwen2.5")
+    p_run.add_argument("--provider", default="fake:demo", help="Comma-separated fallback chain. Cloud attempts may incur charges.")
     p_run.add_argument("--mode", default="dry-run", choices=["dry-run", "guide", "background", "drive"])
-    p_run.add_argument("--max-cost", type=_max_cost, default=2.0, help="Hard USD spend cap for this run")
+    p_run.add_argument("--max-cost", type=_max_cost, default=2.0, help="Estimated USD budget for this run")
 
     p_serve = sub.add_parser("serve", help="Start the local WebSocket brain server")
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", type=int, default=8765)
     p_serve.add_argument("--provider", default="fake:demo")
-    p_serve.add_argument("--max-cost", type=_max_cost, default=2.0, help="Hard USD spend cap for this server")
+    p_serve.add_argument("--max-cost", type=_max_cost, default=2.0, help="Estimated USD budget for this server")
     p_serve.add_argument("--local-only", action="store_true", help="Block all remote outbound destinations")
 
     p_run.add_argument("--local-only", action="store_true", help="Block all remote outbound destinations")

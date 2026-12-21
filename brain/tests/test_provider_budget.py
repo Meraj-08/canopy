@@ -2,7 +2,7 @@
 
 import io
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 from canopy_brain.cli import main
@@ -11,6 +11,18 @@ from canopy_brain.server import CanopyBrainServer
 
 
 class ProviderBudgetTests(unittest.TestCase):
+    def test_cli_labels_spend_limits_as_estimates(self) -> None:
+        for command in ("run", "serve"):
+            output = io.StringIO()
+            with self.subTest(command=command), redirect_stdout(output):
+                with self.assertRaises(SystemExit) as error:
+                    main([command, "--help"])
+                self.assertEqual(error.exception.code, 0)
+                help_text = " ".join(output.getvalue().split())
+                self.assertIn("Estimated USD budget", help_text)
+                if command == "run":
+                    self.assertIn("may incur charges", help_text)
+
     def test_report_distinguishes_estimates_from_verified_billing(self) -> None:
         budget = BudgetGuard()
         reservation = budget.reserve("openai", 100, 100)
