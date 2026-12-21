@@ -216,8 +216,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     completed = set()
     activation_revision = 0
     activation = activation_targets(goal)
-    activation_requirement = goal_activation_requirement(goal)
-    activate_each_once = activation_requirement is not None and activation_requirement[1]
+    _, activate_each_once = goal_activation_requirement(goal)
     needs_document = requests_document(goal)
     new_editor = None
     pending_dispatch = False

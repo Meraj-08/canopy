@@ -106,7 +106,9 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_activate_each_app_once_checks_receipts_before_duplicate_dispatch(self):
         for goal in ("Read the two app names in the image. Open each once from left to right.",
-                     "Please open both apps once, Calculator and TextEdit."):
+                     "Please open both apps once, Calculator and TextEdit.",
+                     "Open Calculator and TextEdit once each.",
+                     "Read the app names in the image. Open each once from left to right."):
             with self.subTest(goal=goal):
                 session = BrainSession(mode=ExecutionMode.DRIVE, drive_consent=True)
                 session.active_app = "com.apple.finder"
