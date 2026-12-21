@@ -129,6 +129,113 @@ public final class DesktopActionExecutor {
         self.requiredDocument = requiredDocument
     }
 
+    private struct LessonReview {
+        let control: AXElementSnapshot
+        let handle: AXUIElement
+        let scope: WindowCaptureScope
+        let identity, observation: UUID
+        let document, expected, nonce: String
+        let generation, revision: UInt64
+        let expires: ContinuousClock.Instant
+    }
+    private var preparedLesson: LessonReview?
+    private var approvedLesson: (LessonReview, DesktopAction)?
+    private var usedReviews = Set<String>()
+    private var visualFrame: (VisualFrameBinding, UInt64)?
+    private weak var visualStream: WindowFrameStream?
+    package private(set) var lessonStatusVerified = false
+
+    package var observedDocument: String? {
+        guard let document = surface?.document, !document.isEmpty else { return nil }
+        return document
+    }
+
+    package var lessonDocumentID: String? {
+        guard let document = observedDocument, let boundScope else { return nil }
+        return VerifiedTarget.documentID(document, scope: boundScope)
+    }
+
+    package func bindVisualFrame(_ frame: CapturedObservationFrame, stream: WindowFrameStream) {
+        let generation = bindObservationScope(frame.scope, mediaRequirement: .imageRequired,
+                                              hasSecureControl: hasSecureControl)
+        visualFrame = (VisualFrameBinding(frame, layoutRevision: stream.currentLayoutRevision), generation)
+        visualStream = stream
+    }
+
+    /// Poll for an effect, never repeat the input. A missing or changed
+    /// document, transient layer or unsafe scan ends the wait immediately.
+    package func waitForLessonEffect(_ expected: String) async -> DesktopObservation? {
+        guard let target = observedTarget, let document = lessonDocumentID, let scope = boundScope,
+              let authority, let revision = authority.activeRevision else { return nil }
+        let identity = scopeID
+        let deadline = ContinuousClock.now + .seconds(5)
+        repeat {
+            do { try await Task.sleep(for: .milliseconds(200)) } catch { return nil }
+            guard authority.activeRevision == revision, DesktopTarget.foreground() == target,
+                  let fresh = observe(matching: target), fresh.scanStatus == AXScanStatus.complete.rawValue,
+                  fresh.scopeID == identity, lessonDocumentID == document, boundScope == scope,
+                  !hasSecureControl, !requiresHuman, activeLayer == nil,
+                  DesktopTarget.foreground() == target, authority.activeRevision == revision else { return nil }
+            if fresh.elements.contains(where: { $0.label == expected }) { return fresh }
+        } while .now < deadline
+        return nil
+    }
+
+    package func prepareLessonPress(ref: Int, target: String, expect: String, reviewID: String) -> Bool {
+        preparedLesson = nil
+        approvedLesson = nil
+        guard authority?.mode == .drive, let revision = authority?.activeRevision,
+              VerifiedTarget.lesson(target: target, expect: expect, nonce: reviewID),
+              let scope = boundScope, let document = lessonDocumentID,
+              scanStatus == .complete, currentCaptureBinding.isActionable, activeLayer == nil,
+              !visualHold, !invalidated, !requiresHuman, app?.isActive == true,
+              let control = VerifiedTarget.button(target, in: Array(snapshots.values)),
+              control.ref == ref, let handle = handles[ref],
+              !snapshots.values.contains(where: { $0.label == expect }),
+              usedReviews.insert(reviewID).inserted else { return false }
+        preparedLesson = LessonReview(control: control, handle: handle, scope: scope, identity: scopeID,
+                                      observation: binding, document: document, expected: expect, nonce: reviewID,
+                                      generation: captureGeneration, revision: revision, expires: .now + .seconds(60))
+        return true
+    }
+
+    private func lessonMatches(_ review: LessonReview, _ action: DesktopAction) -> Bool {
+        let ref = review.control.ref
+        return review.expires > .now && review.revision == authority?.activeRevision &&
+            review.observation != binding && review.generation < captureGeneration && review.scope == boundScope &&
+            review.identity == scopeID && review.document == lessonDocumentID &&
+            snapshots[ref] == review.control && handles[ref] == review.handle &&
+            !snapshots.values.contains(where: { $0.label == review.expected }) &&
+            VerifiedTarget.matches(action, ref: ref, target: review.control.label,
+                                   expect: review.expected, nonce: review.nonce)
+    }
+
+    package func approveLessonPress(_ action: DesktopAction) -> Bool {
+        defer { preparedLesson = nil }
+        approvedLesson = nil
+        guard let review = preparedLesson, lessonMatches(review, action) else { return false }
+        approvedLesson = (review, action)
+        return true
+    }
+
+    private func visualTarget(_ action: DesktopAction) -> (AXElementSnapshot, CGPoint)? {
+        guard let (frame, generation) = visualFrame, generation == captureGeneration,
+              mediaRequirement == .imageRequired, frame.scope == boundScope, frame.scope.windowID > 0,
+              let display = frame.scope.display, display.bounds.contains(frame.scope.bounds),
+              action.permit?.frameSeq == Int(frame.seq), frame.seq > 0,
+              let x = action.args.x, let y = action.args.y,
+              let point = frame.scope.axPoint(fromImagePixel: CGPoint(x: x, y: y), imageSizePx: frame.imageSizePx),
+              let button = VerifiedTarget.visual(action, at: point, elements: Array(snapshots.values))
+        else { return nil }
+        return (button, point)
+    }
+
+    private func hit(_ control: AXUIElement, point: CGPoint) -> Bool {
+        var found: AXUIElement?
+        return AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y),
+                                                &found) == .success && found == control
+    }
+
     public var currentCaptureBinding: CaptureGrantBinding {
         let omission: CaptureInvalidationReason?
         if scopeRevoked {
@@ -174,6 +281,7 @@ public final class DesktopActionExecutor {
 
     @discardableResult
     public func holdCapture() -> UInt64 {
+        visualFrame = nil
         captureGeneration &+= 1
         captureHeld = true
         return captureGeneration
@@ -191,6 +299,7 @@ public final class DesktopActionExecutor {
 
     @discardableResult
     public func revokeCaptureScope() -> UInt64 {
+        visualFrame = nil
         captureGeneration &+= 1
         scopeRevoked = true
         boundScope = nil
@@ -235,16 +344,41 @@ public final class DesktopActionExecutor {
         return (binding, frame)
     }
 
+    /// Polling must keep working while an edit review holds capture.
+    private func statusFrame(_ snapshot: AXElementSnapshot, handle: AXUIElement, window: AXUIElement) -> CGRect? {
+        guard !handle.sensitive, let chain = path(handle, through: window), chain == ancestry[snapshot.ref],
+              chain.allSatisfy({ $0.bool("AXHidden") != true }),
+              let frame = AXTreeCrawler.frameAttribute(handle),
+              AXTreeCrawler.frameAttribute(window)?.intersects(frame) == true,
+              VerifiedTarget.status(snapshot, value: handle.string(kAXValueAttribute),
+                                    roles: chain.map { $0.string(kAXRoleAttribute) }, frame: frame) else { return nil }
+        return frame
+    }
+
     /// Reject a control that moved or changed while the planner was running.
     public func guidanceFrame(ref: Int) -> CGRect? {
         guard !invalidated, !visualHold, let handle = handles[ref], let snapshot = snapshots[ref],
               snapshot.ambiguous != true, let app, let window,
-              bindingMatches(root: AXUIElementCreateApplication(app.processIdentifier), window: window),
-              path(handle, through: activeLayer ?? window) == ancestry[ref] else { return nil }
-        guard !handle.sensitive,
-              handle.string(kAXRoleAttribute) == snapshot.role, label(handle) == snapshot.label,
+              bindingMatches(root: AXUIElementCreateApplication(app.processIdentifier), window: window) else { return nil }
+        if snapshot.role == kAXStaticTextRole {
+            guard lessonStatusVerified, lessonDocumentID != nil, app.isActive, activeLayer == nil,
+                  currentCaptureBinding.isActionable, let scope = boundScope,
+                  VerifiedTarget.resolve(scope) == scope, AXTreeCrawler.frameAttribute(window) == scope.bounds,
+                  let frame = statusFrame(snapshot, handle: handle, window: window),
+                  scope.bounds.intersects(frame) else { return nil }
+            return frame
+        }
+        guard let chain = path(handle, through: activeLayer ?? window), chain == ancestry[ref],
+              !handle.sensitive, handle.string(kAXRoleAttribute) == snapshot.role,
               let frame = AXTreeCrawler.frameAttribute(handle),
-              snapshot.frame == [frame.minX, frame.minY, frame.width, frame.height] else { return nil }
+              snapshot.frame == [frame.minX, frame.minY, frame.width, frame.height],
+              label(handle) == snapshot.label else { return nil }
+        if app.bundleIdentifier == VerifiedTarget.photoshop, snapshot.role == kAXButtonRole {
+            guard app.isActive, let scope = boundScope, VerifiedTarget.resolve(scope) == scope,
+                  AXTreeCrawler.frameAttribute(window) == scope.bounds, scope.bounds.contains(frame),
+                  handle.bool(kAXEnabledAttribute) == true, chain.allSatisfy({ $0.bool("AXHidden") != true })
+            else { return nil }
+        }
         return frame
     }
 
@@ -270,6 +404,8 @@ public final class DesktopActionExecutor {
     public func observe(bundleID: String? = nil, mediaRequirement: MediaRequirement = .axSufficient,
                         matching expected: DesktopTarget? = nil, allowWindowChange: Bool = false) -> DesktopObservation? {
         self.mediaRequirement = mediaRequirement
+        visualFrame = nil
+        lessonStatusVerified = false
         binding = UUID()
         captureGeneration &+= 1
         let previousHandles = handles
@@ -381,6 +517,15 @@ public final class DesktopActionExecutor {
         let status = layer.1 == .complete ? selectedScan.status : layer.1
         scanStatus = status
         let layerRole = activeLayer?.string(kAXRoleAttribute)
+        let sameContext = previousScope == current && previousTabs == selectedTabs && previousLayer == layer.0
+        func reference(for element: AXUIElement, role: String, label: String) -> Int {
+            if let previous = VerifiedTarget.previousReference(for: element, role: role, label: label,
+                sameContext: sameContext, handles: previousHandles, snapshots: previousSnapshots) {
+                return previous
+            }
+            defer { nextReference += 1 }
+            return nextReference
+        }
         var elements: [AXElementSnapshot] = []
         for element in visible {
             let role = element.string(kAXRoleAttribute)
@@ -397,15 +542,25 @@ public final class DesktopActionExecutor {
                 nextReference += 1
                 return .init(bundleID: bundle, elements: [marker], scopeID: scopeID, scanStatus: status.rawValue, layer: layerRole)
             }
+            if bundle == VerifiedTarget.photoshop, role == kAXStaticTextRole,
+               element.string(kAXValueAttribute) == "Background Removed",
+               let chain = path(element, through: win),
+               VerifiedTarget.statusPath(chain.map { $0.string(kAXRoleAttribute) }),
+               chain.allSatisfy({ $0.bool("AXHidden") != true }),
+               let frame = AXTreeCrawler.frameAttribute(element), !frame.isEmpty,
+               AXTreeCrawler.frameAttribute(win)?.intersects(frame) == true {
+                let ref = reference(for: element, role: role, label: "Background Removed")
+                let marker = AXElementSnapshot(ref: ref, role: role, label: "Background Removed",
+                                               frame: [frame.minX, frame.minY, frame.width, frame.height], enabled: false)
+                snapshots[ref] = marker
+                handles[ref] = element
+                ancestry[ref] = chain
+                elements.append(marker)
+            }
             if controls.contains(element) {
                 let frame = AXTreeCrawler.frameAttribute(element) ?? .zero
                 let name = label(element)
-                let previous = previousHandles.first { id, old in
-                    previousScope == current && previousTabs == selectedTabs && previousLayer == layer.0 &&
-                    old == element && previousSnapshots[id]?.role == role && previousSnapshots[id]?.label == name
-                }
-                let ref = previous?.key ?? nextReference
-                if previous == nil { nextReference += 1 }
+                let ref = reference(for: element, role: role, label: name)
                 let snapshot = AXElementSnapshot(
                     ref: ref, role: role, label: name,
                     frame: [frame.minX, frame.minY, frame.width, frame.height],
@@ -437,6 +592,11 @@ public final class DesktopActionExecutor {
                 sameWindow: expected?.window == win && previousScope?.window == win,
                 sameSurface: scopeID == previousScopeID && previousScope == current && previousTabs == selectedTabs
             )
+        }
+        if bundle == VerifiedTarget.photoshop, let scope = boundScope {
+            boundScope = VerifiedTarget.resolve(scope)
+            lessonStatusVerified = lessonDocumentID != nil && !visualHold && status == .complete &&
+                elements.filter { $0.role == kAXStaticTextRole && $0.label == "Background Removed" }.count == 1
         }
         return .init(bundleID: bundle, elements: visualHold ? [] : elements, scopeID: scopeID,
                      scanStatus: (visualHold ? AXScanStatus.unavailable : status).rawValue, layer: layerRole)
@@ -539,6 +699,7 @@ public final class DesktopActionExecutor {
     }
 
     public func holdForVisualInspection() {
+        visualFrame = nil
         visualHold = true
         invalidated = true
         clearReview()
@@ -558,6 +719,11 @@ public final class DesktopActionExecutor {
         let changed = (mode != .background && !app.isActive) || !bindingMatches(root: root, window: window)
             || sample.contains { ref in
                 guard let el = handles[ref], let snapshot = snapshots[ref] else { return true }
+                // Status text is identified by AXValue and status ancestry.
+                // Neither a button title nor AXEnabled is required.
+                if snapshot.role == kAXStaticTextRole {
+                    return statusFrame(snapshot, handle: el, window: window) == nil
+                }
                 let frame = AXTreeCrawler.frameAttribute(el) ?? .zero
                 return label(el) != snapshot.label || (el.bool(kAXEnabledAttribute) != false) != snapshot.enabled
                     || snapshot.frame != [frame.minX, frame.minY, frame.width, frame.height]
@@ -671,6 +837,9 @@ public final class DesktopActionExecutor {
 
     private func dispatch(_ action: DesktopAction, sessionID: String, mode: BrainExecutionMode,
                           authority: LiveExecutionAuthority) async -> DesktopResult {
+        let approval = approvedLesson
+        approvedLesson = nil
+        preparedLesson = nil
         let lease = editLease
         clearReview()
         guard !requiresHuman, !Task.isCancelled, mode == .drive || mode == .background else {
@@ -698,7 +867,7 @@ public final class DesktopActionExecutor {
                                 now: Date().timeIntervalSince1970, binding: enforcedBinding, authority: authority) else {
             return .refused("Permit rejected")
         }
-        if lease != nil || action.id.hasPrefix("review-") || action.kind == "ax_set" {
+        if lease != nil || (action.id.hasPrefix("review-") && action.kind != "lesson_press") || action.kind == "ax_set" {
             guard let lease, lease.permits(action, mode: mode, bundle: bundle,
                                           current: editorIdentity(lease.review)) else {
                 return .refused("Edit approval expired or target changed")
@@ -796,8 +965,76 @@ public final class DesktopActionExecutor {
             return .refused("AX subtree incomplete", refresh: true)
         }
         switch action.kind {
+        case "visual_click", "lesson_press":
+            guard mode == .drive, scanStatus == .complete, let permit = action.permit,
+                  let scope = boundScope, scope.windowID > 0, scope.display != nil,
+                  scope.pid == target.processIdentifier, scope.bundle == bundle,
+                  let expected = action.args.expect, let revision = authority.activeRevision
+            else { return .refused("Complete foreground window observation required") }
+            let button: AXElementSnapshot
+            let point: CGPoint
+            let lesson = action.kind == "lesson_press"
+            if lesson {
+                guard let (review, signed) = approval, signed == action, lessonMatches(review, action),
+                      referenced == review.handle else { return .refused("Lesson approval expired") }
+                button = review.control
+                let f = button.frame
+                point = CGPoint(x: f[0] + f[2] / 2, y: f[1] + f[3] / 2)
+            } else {
+                guard let visual = visualTarget(action) else { return .refused("Unbound visual target") }
+                (button, point) = visual
+            }
+            let id = button.ref
+            guard let control = handles[id], let pathBefore = ancestry[id],
+                  let rect = AXTreeCrawler.frameAttribute(control),
+                  button.frame == [rect.minX, rect.minY, rect.width, rect.height],
+                  scope.bounds.contains(point), rect.contains(point),
+                  scope.display?.bounds.contains(point) == true,
+                  path(control, through: window) == pathBefore,
+                  control.element(kAXWindowAttribute) == window, !control.sensitive,
+                  control.string(kAXRoleAttribute) == kAXButtonRole,
+                  control.bool(kAXEnabledAttribute) == true, control.rawLabel == button.label,
+                  stillCurrent(), VerifiedTarget.resolve(scope) == scope,
+                  AXTreeCrawler.frameAttribute(window) == scope.bounds,
+                  AXIsProcessTrusted()
+            else { return .refused("Button changed or obscured") }
+            guard stillCurrent(), hit(control, point: point), control.rawLabel == button.label,
+                  control.bool(kAXEnabledAttribute) == true, AXTreeCrawler.frameAttribute(control) == rect,
+                  currentCaptureBinding.isActionable, !invalidated, !visualHold, !requiresHuman,
+                  permit.captureGeneration == captureGeneration, permit.windowID == scope.windowID,
+                  target.isActive, AXIsProcessTrusted(), authority.activeRevision == revision
+            else { return .refused("Window authorization expired") }
+            if !lesson {
+                guard let (frame, generation) = visualFrame, generation == captureGeneration,
+                      visualStream?.matches(frame) == true
+                else { return .refused("Window image changed or expired") }
+            }
+            guard permit.expiresAt > Date().timeIntervalSince1970, authority.commitWrite()
+            else { return .refused("Window authorization expired") }
+            visualFrame = nil
+            guard AXUIElementPerformAction(control, kAXPressAction as CFString) == .success else {
+                return .failure("Button effect unknown")
+            }
+            if lesson {
+                guard sameWindow(), authority.activeRevision == revision,
+                      let fresh = await waitForLessonEffect(expected),
+                      let ref = AXControlPolicy.uniqueRef(matching: expected, in: fresh.elements),
+                      let next = handles[ref], let frame = AXTreeCrawler.frameAttribute(next),
+                      frame.intersects(scope.bounds), next.bool("AXHidden") != true,
+                      expected == "Background Removed" ? guidanceFrame(ref: ref) == frame :
+                        VerifiedTarget.button(expected, in: fresh.elements)?.ref == ref,
+                      sameWindow(), authority.activeRevision == revision else {
+                    return .failure("Lesson effect unverified. Check Photoshop before continuing.")
+                }
+                return .success("New Photoshop control or status observed: " + expected)
+            }
+            return await verify("Visual button title changed to " + expected) {
+                sameWindow() && authority.activeRevision == revision && self.currentCaptureBinding.isActionable &&
+                    self.boundScope == scope && control.element(kAXWindowAttribute) == window &&
+                    control.string(kAXRoleAttribute) == kAXButtonRole && control.rawLabel == expected
+            }
         case "press":
-            guard action.element == nil, let keys = action.args.keys, let field = focused,
+            guard let keys = action.args.keys, let field = focused, action.element == nil || referenced == field,
                   isObservedEditor(field) else {
                 return .failure("A selection shortcut requires a focused editor")
             }

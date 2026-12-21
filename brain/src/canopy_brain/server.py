@@ -633,6 +633,13 @@ class BrainSession:
         if not cmd.is_read_only and self.observation_invalidated.is_set():
             record_outcome(pending_id, False, failed_reason="stale")
             return {"ok": False, "status": "stale", "reason": "Observation needs inspection"}
+        if cmd.kind == CommandKind.VISUAL_CLICK and (
+            self.media_requirement != MediaRequirement.IMAGE_REQUIRED or not self.screen_authorized
+            or not self.bound_window_id or not self.bound_display_id or not self.bound_display_scale
+            or self.capture_generation <= 0 or self.latest_frame_seq <= 0 or self.is_visual_turn_blocked()
+        ):
+            record_outcome(pending_id, False, failed_reason="blocked")
+            return {"ok": False, "status": "blocked", "reason": "Matched window image required"}
         proposed_mode = self.mode
         proposed_revision = (self.observation_id, self.active_app, proposed_mode, self.scope_id, self.target_app)
         binding = self.current_capture_binding()

@@ -1062,7 +1062,7 @@ final class LiveSessionController: ObservableObject {
         if let frame = selected, let stream, stream.target == observed, let scope,
            !WindowCaptureScope.containsSecureControl(in: observation.elements),
            scope.invalidationReason(comparedTo: frame.scope) == nil, stream.isCurrent(frame) {
-            executor.bindObservationScope(frame.scope, mediaRequirement: .imageRequired)
+            executor.bindVisualFrame(frame, stream: stream)
             let binding = executor.currentCaptureBinding
             frameProbe = WindowPlanProbe(frame, layoutRevision: stream.currentLayoutRevision)
             if let voiceQuery {
