@@ -128,6 +128,15 @@ class GeminiLiveClient(RealtimeTransport):
                 "playback_allowed": False,
             }
 
+        if "error" in event:
+            err = event.get("error") if isinstance(event.get("error"), dict) else {}
+            return {
+                "kind": "error",
+                "code": err.get("code") or err.get("status") or "provider_error",
+                "message": str(err.get("message", "")),
+                "playback_allowed": False,
+            }
+
         if "toolCall" in event:
             calls: list[RealtimeToolCall] = []
             proposals = []

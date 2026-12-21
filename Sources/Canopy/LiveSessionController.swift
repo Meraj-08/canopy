@@ -12,6 +12,27 @@ import SwiftUI
 @MainActor
 final class LiveSessionController: ObservableObject {
     let pipWatch = PipWatchController()
+    let writtenHints = WrittenHintController()
+
+    var writtenHintsAllowed: Bool {
+        let cap = defaults.double(forKey: "canopy.maxSpendUSD")
+        return canRecord && !external && !conversations.isPrivate && !plannerLocalOnly &&
+            !requiresFreshSetupPlan && cap.isFinite && cap > 0
+    }
+
+    func requestWrittenHint(_ question: String, request: UUID) async throws -> String {
+        guard writtenHintsAllowed, await processManager.isRunning,
+              let plan = await processManager.activePlan, !plan.localOnly, plan.isLoopbackHost,
+              let token = await processManager.ownerToken, plan.maxSpendUSD.isFinite, plan.maxSpendUSD > 0
+        else { throw CancellationError() }
+        let cap = min(0.25, plan.maxSpendUSD, defaults.double(forKey: "canopy.maxSpendUSD"))
+        let client = BrainConnection(url: plan.websocketURL, ownerToken: token)
+        return try await client.googleWrittenHint(question: question, cap: cap) { [weak self] in
+            guard let self else { return false }
+            return self.writtenHints.request == request && self.writtenHintsAllowed &&
+                self.defaults.double(forKey: "canopy.maxSpendUSD") >= cap
+        }
+    }
 
     func pipWatchTarget() -> DesktopTarget? {
         guard canRecord, !conversations.isPrivate else { return nil }
@@ -86,6 +107,7 @@ final class LiveSessionController: ObservableObject {
     }
 
     private func resetConversationContext() {
+        writtenHints.cancel()
         pipWatch.dismiss()
         // Drop the previous brain's last-app shortcut and geometry undo stack too.
         if connection != nil { detachSession() }
@@ -126,7 +148,7 @@ final class LiveSessionController: ObservableObject {
         currentTurn = nil
     }
 
-    @Published var isRunning: Bool = false
+    @Published var isRunning: Bool = false { didSet { if isRunning { writtenHints.cancel() } } }
     @Published var isLiveStreaming: Bool = false
     @Published private(set) var activeMode: BrainExecutionMode = .dryRun
     @Published private(set) var micEnabled = false
@@ -773,6 +795,7 @@ final class LiveSessionController: ObservableObject {
     }
 
     private func endSharing() {
+        writtenHints.cancel()
         windowStream?.close()
         windowStream = nil
         screenCaptureEnabled = false
@@ -871,6 +894,7 @@ final class LiveSessionController: ObservableObject {
     }
 
     func emergencyStop(reason: String = "Stopped (Esc×2)", interrupted: Bool = false) {
+        writtenHints.cancel()
         authority?.revoke()
         pipWatch.dismiss()
         interruptedEdit = nil

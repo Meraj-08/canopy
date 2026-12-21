@@ -11,6 +11,28 @@ struct AssistantDispatchTests {
 
     @Test(.enabled(if: python != nil, "Set CANOPY_TEST_BRAIN_PYTHON to a Python with the brain dependencies"))
     func previewAndSignedLocalDispatch() async throws {
+        try await withBrain(localOnly: true, exercise: exerciseDesktop)
+    }
+
+    @Test(.enabled(if: python != nil, "Set CANOPY_TEST_BRAIN_PYTHON to a Python with the brain dependencies"))
+    func writtenHintHandshakeStopsBeforeProvider() async throws {
+        try await withBrain(localOnly: false) { url, token in
+            let client = BrainConnection(url: url, ownerToken: token)
+            var checks = 0
+            do {
+                _ = try await client.googleWrittenHint(question: "Where is Export?", cap: 0.10) {
+                    // Revoke at the first check after the exact authenticated capability echo.
+                    checks += 1
+                    return checks == 1
+                }
+                Issue.record("Hint continued after consent was withdrawn")
+            } catch is CancellationError {
+                #expect(checks == 2)
+            }
+        }
+    }
+
+    private func withBrain(localOnly: Bool, exercise: @MainActor (URL, String) async throws -> Void) async throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
         let scratch = URL.temporaryDirectory.appending(path: UUID().uuidString)
@@ -29,7 +51,8 @@ struct AssistantDispatchTests {
         from canopy_brain.server import CanopyBrainServer
 
         async def serve():
-            brain = CanopyBrainServer(owner_token=os.environ["CANOPY_OWNER_TOKEN"], local_only=True)
+            brain = CanopyBrainServer(owner_token=os.environ["CANOPY_OWNER_TOKEN"],
+                                      local_only=\(localOnly ? "True" : "False"))
             async with websockets.serve(brain.handle_connection, "127.0.0.1", 0) as listener:
                 pathlib.Path("bound").write_text(str(listener.sockets[0].getsockname()[1]))
                 os.replace("bound", "port")
@@ -51,6 +74,10 @@ struct AssistantDispatchTests {
         let rawPort = try String(contentsOf: portFile, encoding: .utf8)
         let port = try #require(UInt16(rawPort))
         let url = try #require(URL(string: "ws://127.0.0.1:\(port)/v1/session"))
+        try await exercise(url, token)
+    }
+
+    private func exerciseDesktop(url: URL, token: String) async throws {
         for scenario in Scenario.allCases {
             let gate = LiveExecutionAuthority(mode: scenario == .preview ? .dryRun : .background)
             try #require(gate.admit(detector: nil))

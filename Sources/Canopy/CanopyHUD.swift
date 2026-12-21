@@ -267,6 +267,7 @@ struct CanopyHUD: View {
 
     private var composer: some View {
         LiveCommandPanel(maximumHUDSize: maximumExpandedSize) {
+            WrittenHintPanel(session: liveSession, hints: liveSession.writtenHints)
             PipWatchPanel(session: liveSession, watch: liveSession.pipWatch)
             LiveCommandStatus(
                 store: liveSession.conversations,

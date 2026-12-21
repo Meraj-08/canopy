@@ -1,0 +1,82 @@
+import SwiftUI
+
+@MainActor
+final class WrittenHintController: ObservableObject {
+    @Published var question = ""
+    @Published var presented = false
+    @Published private(set) var request: UUID?
+    @Published private(set) var result: String?
+    private var pending: Task<Void, Never>?
+
+    func send(toGoogleWithConsent session: LiveSessionController) {
+        let reviewed = question
+        guard presented, request == nil, result == nil, session.writtenHintsAllowed,
+              !reviewed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              reviewed.utf8.count <= 512 else { return }
+        let id = UUID()
+        request = id
+        pending = Task { [weak self, weak session] in
+            guard let session, self?.request == id else { return }
+            let answer = try? await session.requestWrittenHint(reviewed, request: id)
+            guard let self, !Task.isCancelled, self.request == id else { return }
+            guard session.writtenHintsAllowed else { cancel(); return }
+            request = nil
+            pending = nil
+            question = ""
+            result = answer ?? "Hint unavailable. Check the running Brain, Gemini access and spending limit."
+        }
+    }
+
+    func cancel() {
+        request = nil
+        pending?.cancel()
+        pending = nil
+        question = ""
+        result = nil
+        presented = false
+    }
+}
+
+struct WrittenHintPanel: View {
+    @ObservedObject var session: LiveSessionController
+    @ObservedObject var hints: WrittenHintController
+    @AppStorage("canopy.localOnly") private var localOnly = false
+
+    var body: some View {
+        if session.writtenHintsAllowed && !localOnly {
+            Button("Ask Google Gemini Live for a hint…") { hints.presented = true }
+                .controlSize(.small)
+                .popover(isPresented: $hints.presented) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Google Gemini Live").font(.headline)
+                        if let result = hints.result {
+                            Text(verbatim: result).fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            Text("Send only this question once for a written suggestion. No microphone, screen, files or chat history. Google API charges may apply. Budget up to US$0.25.")
+                                .font(.caption)
+                            TextField("Your question", text: $hints.question, axis: .vertical)
+                                .textFieldStyle(.roundedBorder)
+                                .lineLimit(2...6)
+                                .disabled(hints.request != nil)
+                            if hints.request == nil {
+                                Text("\(hints.question.utf8.count) / 512 bytes").font(.caption)
+                                Button("Send once to Google Gemini Live") {
+                                    hints.send(toGoogleWithConsent: session)
+                                }
+                                .disabled(hints.question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                                          hints.question.utf8.count > 512)
+                            } else {
+                                ProgressView("Waiting for a written hint…")
+                            }
+                        }
+                        Button(hints.request != nil ? "Stop" : (hints.result == nil ? "Cancel" : "Close")) {
+                            hints.cancel()
+                        }.keyboardShortcut(.cancelAction)
+                    }
+                    .padding().frame(width: 325)
+                    .onDisappear { hints.cancel() }
+                }
+                .onDisappear { hints.cancel() }
+        }
+    }
+}
