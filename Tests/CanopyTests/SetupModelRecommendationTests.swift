@@ -103,4 +103,68 @@ struct SetupModelRecommendationTests {
         #expect(loaded.count == 1)
         #expect(loaded["ollama:qwen2.5vl:7b"]?.summary == "1.5s median · 75% local pass · 4 local runs")
     }
+
+    @Test func invalidSuccessRateDoesNotAwardScoreBonusOrChangeWinner() {
+        // Both local runtimes installed + 16 GB RAM: vision routes tie and LM Studio wins by providerSpec sort order.
+        let localEvidence = SetupLocalEvidence(
+            installedRuntimes: [.ollama, .lmstudio],
+            storedKeyEnvVars: [],
+            physicalMemoryBytes: 16 * 1_073_741_824,
+            measurements: [
+                "ollama:qwen2.5vl:7b": LocalRouteMeasurement(
+                    providerSpec: "ollama:qwen2.5vl:7b",
+                    sampleCount: 3,
+                    medianLatencyMs: 500,
+                    successRate: 2.0
+                ),
+            ]
+        )
+        let localResult = SetupModelRecommendationEngine.recommend(
+            currentRoute: RouteCatalog.unconfigured(for: .planning),
+            noRemoteSharing: true,
+            evidence: localEvidence
+        )
+        #expect(localResult.primary.route.providerSpec.hasPrefix("lmstudio:"))
+        #expect(localResult.alternatives.first { $0.route.providerSpec == "ollama:qwen2.5vl:7b" }?.measuredSummary?.contains("%") == false)
+        #expect(localResult.alternatives.first { $0.route.providerSpec == "ollama:qwen2.5vl:7b" }?.score == localResult.primary.score)
+
+        // Cloud branch: invalid rates (>1, <0, NaN) must not award the +4 bonus.
+        let cloudEvidence = SetupLocalEvidence(
+            installedRuntimes: [],
+            storedKeyEnvVars: ["OPENAI_API_KEY", "GEMINI_API_KEY"],
+            physicalMemoryBytes: 16 * 1_073_741_824,
+            measurements: [
+                "openai:gpt-4.1-mini": LocalRouteMeasurement(
+                    providerSpec: "openai:gpt-4.1-mini",
+                    sampleCount: 5,
+                    medianLatencyMs: 400,
+                    successRate: 2.0
+                ),
+                "gemini:gemini-2.5-flash": LocalRouteMeasurement(
+                    providerSpec: "gemini:gemini-2.5-flash",
+                    sampleCount: 5,
+                    medianLatencyMs: 400,
+                    successRate: -0.5
+                ),
+            ]
+        )
+        let cloudResult = SetupModelRecommendationEngine.recommend(
+            currentRoute: RouteCatalog.unconfigured(for: .planning),
+            noRemoteSharing: false,
+            evidence: cloudEvidence
+        )
+        let openai = cloudResult.allRanked.first { $0.route.providerSpec == "openai:gpt-4.1-mini" }
+        let gemini = cloudResult.allRanked.first { $0.route.providerSpec == "gemini:gemini-2.5-flash" }
+        #expect(openai?.score == gemini?.score)
+        #expect(LocalRouteMeasurement(providerSpec: "x", sampleCount: 1, medianLatencyMs: nil, successRate: .nan).validatedSuccessRate == nil)
+    }
+
+    @Test func defaultEvidenceCollectionPerformsNoKeychainReads() {
+        let evidence = SetupLocalEvidence.collect(
+            fileExists: { _ in false },
+            measurementsURL: nil
+        )
+        #expect(evidence.storedKeyEnvVars.isEmpty)
+        #expect(evidence.installedRuntimes.isEmpty)
+    }
 }

@@ -40,6 +40,13 @@ struct LocalRouteMeasurement: Codable, Equatable, Sendable {
     let medianLatencyMs: Int?
     let successRate: Double?
 
+    /// Returns `successRate` only when finite and within `0...1`.
+    /// Shared by both `summary` and scoring paths so invalid records cannot skew rankings.
+    var validatedSuccessRate: Double? {
+        guard let successRate, successRate.isFinite, (0.0...1.0).contains(successRate) else { return nil }
+        return successRate
+    }
+
     var summary: String? {
         guard sampleCount > 0 else { return nil }
         var parts: [String] = []
@@ -51,8 +58,8 @@ struct LocalRouteMeasurement: Codable, Equatable, Sendable {
                 parts.append("\(medianLatencyMs) ms median")
             }
         }
-        if let successRate, successRate.isFinite, successRate >= 0, successRate <= 1 {
-            parts.append("\(Int((successRate * 100).rounded()))% local pass")
+        if let rate = validatedSuccessRate {
+            parts.append("\(Int((rate * 100).rounded()))% local pass")
         }
         parts.append("\(sampleCount) local run\(sampleCount == 1 ? "" : "s")")
         return parts.joined(separator: " · ")
@@ -257,7 +264,7 @@ enum SetupModelRecommendationEngine {
                         reasons.append("Vision models may feel heavy on \(memGB) GB memory.")
                     }
                 }
-                if let m = evidence.measurements[route.providerSpec], let rate = m.successRate, rate >= 0.8 {
+                if let m = evidence.measurements[route.providerSpec], let rate = m.validatedSuccessRate, rate >= 0.8 {
                     score += 5
                     reasons.append("Strong local measured outcomes (\(m.summary ?? "")).")
                 }
@@ -314,7 +321,7 @@ enum SetupModelRecommendationEngine {
                 score += 4
                 reasons.append("Supports both text planning and screen vision.")
             }
-            if let m = evidence.measurements[route.providerSpec], let rate = m.successRate, rate >= 0.8 {
+            if let m = evidence.measurements[route.providerSpec], let rate = m.validatedSuccessRate, rate >= 0.8 {
                 score += 4
                 reasons.append("Good prior local outcomes (\(m.summary ?? "")).")
             }
@@ -342,13 +349,19 @@ enum SetupModelRecommendationEngine {
 }
 
 /// Compact, privacy-preserving recommendation & readiness card for SetupAgentPage.
-/// Never auto-applies a route and never performs network/account verification.
+/// Never auto-applies a route, never reads Keychain secrets in `body`, and never performs
+/// network/account verification.
 struct SetupRecommendationCard: View {
     @ObservedObject var model: FirstRunSetupModel
     @Binding var browser: SetupModelBrowser
+    /// Optional non-interactive evidence loader (e.g. for metadata-only key presence checks).
+    /// Defaults to zero Keychain reads so rendering never triggers prompts or bypasses setup policy.
+    var evidenceProvider: (() -> SetupLocalEvidence)? = nil
     @Environment(\.colorScheme) private var scheme
     private typealias ViewState = SwiftUI.State<Bool>
+    private typealias EvidenceState = SwiftUI.State<SetupLocalEvidence?>
     @ViewState private var showAlternatives = false
+    @EvidenceState private var cachedEvidence: SetupLocalEvidence?
 
     private var blue: Color { .canopySetupBlue(scheme) }
 
@@ -356,12 +369,26 @@ struct SetupRecommendationCard: View {
         model.roleRoutes[.planning] ?? RouteCatalog.unconfigured(for: .planning)
     }
 
+    private func loadEvidence() -> SetupLocalEvidence {
+        let base = evidenceProvider?() ?? SetupLocalEvidence.collect(hasStoredKey: { _ in false })
+        // Respect privacy policy: do not expose stored key presence while cloud sharing is off.
+        if model.noRemoteSharing {
+            return SetupLocalEvidence(
+                installedRuntimes: base.installedRuntimes,
+                storedKeyEnvVars: [],
+                physicalMemoryBytes: base.physicalMemoryBytes,
+                measurements: base.measurements
+            )
+        }
+        return base
+    }
+
     private var recommendation: SetupRecommendationResult {
-        let evidence = SetupLocalEvidence.collect(
-            hasStoredKey: { envVar in
-                // Read-only Keychain presence check; never copies or logs secret values.
-                (try? KeychainStore().getSecret(for: envVar))?.isEmpty == false
-            }
+        let evidence = cachedEvidence ?? SetupLocalEvidence(
+            installedRuntimes: [],
+            storedKeyEnvVars: [],
+            physicalMemoryBytes: ProcessInfo.processInfo.physicalMemory,
+            measurements: [:]
         )
         return SetupModelRecommendationEngine.recommend(
             currentRoute: currentPlanning,
@@ -475,5 +502,11 @@ struct SetupRecommendationCard: View {
         )
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("setup.recommendation.card")
+        .onAppear {
+            cachedEvidence = loadEvidence()
+        }
+        .onChange(of: model.noRemoteSharing) { _, _ in
+            cachedEvidence = loadEvidence()
+        }
     }
 }
