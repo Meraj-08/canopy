@@ -26,9 +26,28 @@ choice. Start hardware only after `live.state` reports `listening`, provider
 `whisper.cpp` and the identical nested route for this attempt. Reject old
 acks. On device or selection change, stop and disconnect before restarting.
 
+The only accepted model IDs share revision `5359861c739e955e79d9a303bcbc70fb988958b1`.
+The Brain resolves the ID locally and checks the byte count and SHA-256
+against its pinned catalog. The wire accepts neither file paths nor hashes.
+
+| Model ID | Managed file | Bytes | Multilingual CLI type |
+| --- | --- | ---: | --- |
+| `whisper-base` | `ggml-base.bin` | 147951465 | `base` |
+| `whisper-small` | `ggml-small.bin` | 487601967 | `small` |
+| `whisper-large-v3-turbo` | `ggml-large-v3-turbo.bin` | 1624555275 | `large` |
+
+Turbo also requires 32 audio layers, 4 text layers, 128 mel bins and a
+vocabulary of 51866. The helper reports the same type for other Large models.
+
+Leave `CANOPY_WHISPER_MODEL` unset for per-recording managed selection.
+A conflicting override blocks readiness. Base retains the shared directory
+lock. Small and Turbo use `.<filename>.lock` in the same private
+`SpeechModels` directory. Verification and transcription take shared locks.
+Installation and removal require the corresponding exclusive lock.
+
 | Speech configuration | v1 result |
 | --- | --- |
-| Local CLI, verified managed Base, matching bundled fixture | Ready after the fixture transcript and CLI model metadata match |
+| Local CLI, verified managed Base, Small or Turbo, matching bundled fixture | Ready after the fixture transcript and CLI model metadata match |
 | Legacy bundled Base with no fixture | Ready after pinned file verification and a silent CLI load with matching metadata |
 | Apple, remote STT, loopback server, conflicting override or missing identity | Blocked, including when remote planning is allowed |
 | Missing route after negotiating v1 | Blocked |

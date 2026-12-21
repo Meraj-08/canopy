@@ -734,14 +734,14 @@ final class LiveSessionController: ObservableObject {
         guard enabled else { return emergencyStop(reason: "Microphone stopped") }
         guard hudVisible != false, !isRunning, !reviewedVoice.isActive else { return }
         guard let route = voiceChoice.liveRoute() else {
-            statusLine = "Continuous listening requires verified Whisper Base. Choose Voice in Settings or keep typing."
+            statusLine = "Continuous listening requires a verified Whisper model. Choose Voice in Settings or keep typing."
             return
         }
         let target = foreground()
         guard canStart(activeMode, target: target) else { return }
         requestedVoice = route
         micEnabled = true
-        statusLine = "Confirming local Whisper Base…"
+        statusLine = "Confirming local \(route.modelTitle)…"
         voiceWatch = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(30)) } catch { return }
             guard let self, self.requestedVoice == route else { return }
@@ -1180,8 +1180,7 @@ final class LiveSessionController: ObservableObject {
             let activePlan = await processManager.activePlan
             if needsManagedLaunch(running: brainAlreadyRunning, active: activePlan, requested: plan) {
                 try Task.checkCancellation()
-                try await processManager.start(plan: plan, secrets: keychain,
-                                               verifiedExternalModelPath: voiceChoice.managedModelPath)
+                try await processManager.start(plan: plan, secrets: keychain)
                 try Task.checkCancellation()
                 requiresFreshSetupPlan = false
             }
@@ -1276,7 +1275,7 @@ final class LiveSessionController: ObservableObject {
             return emergencyStop(reason: "Voice confirmation changed. Microphone off.")
         }
         let current = mediaGeneration
-        companion.transition(to: .listening, text: "Local Whisper Base · Listening")
+        companion.transition(to: .listening, text: "Local \(route.modelTitle) · Listening")
         overlayController.show()
         overlayController.update(annotations: [], companion: companion)
 
@@ -1293,7 +1292,7 @@ final class LiveSessionController: ObservableObject {
                 throw BrainProtocolError.invalidEnvelope(VoiceInputDeviceMonitor.interruptionMessage)
             }
             isLiveStreaming = true
-            statusLine = "Listening · Local Whisper Base · \(VoiceRoute.revision.prefix(8))"
+            statusLine = "Listening · Local \(route.modelTitle) · \(VoiceRoute.revision.prefix(8))"
             voiceWatch?.cancel()
             lastAudio = .now
             voiceWatch = Task { [weak self] in

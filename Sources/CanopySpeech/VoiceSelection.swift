@@ -10,20 +10,22 @@ package struct VoiceSelection: Codable, Equatable {
     package let modelID: String?
     package let destination: String
 
-    package init(_ provider: Provider, language: VoiceLanguage, revision: String? = nil) {
+    package init(_ provider: Provider, language: VoiceLanguage, revision: String? = nil, model: WhisperModel = .base) {
         version = 1
         id = UUID()
         self.provider = provider
         self.language = language
         self.revision = revision
-        modelID = provider == .whisper ? "whisper-base" : nil
+        modelID = provider == .whisper ? model.id : nil
         destination = "local"
     }
+
+    package var model: WhisperModel? { modelID.flatMap(WhisperModel.init(rawValue:)) }
 
     package func conflict(environment: [String: String], helper: URL?, model: URL?) -> Bool {
         if provider == .typing { return false }
         // BrainProcessManager preserves overrides as supplied. A model override
-        // suppresses bundled helper discovery, even for the managed Base path.
+        // suppresses bundled helper discovery, even for the managed model path.
         if environment["CANOPY_WHISPER_MODEL"] != nil && environment["CANOPY_WHISPER_BIN"] == nil {
             return true
         }
@@ -40,7 +42,7 @@ package struct VoiceSelection: Codable, Equatable {
         switch provider {
         case .typing: return false
         case .apple: return !continuous && language != .hinglish && appleOnDevice && modelID == nil && revision == nil
-        case .whisper: return modelID == "whisper-base" && revision != nil && revision == verifiedRevision
+        case .whisper: return model != nil && revision != nil && revision == verifiedRevision
         }
     }
 }

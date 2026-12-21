@@ -8,12 +8,14 @@ import Testing
 @MainActor
 struct VoiceChoiceTests {
     private struct Offline: WhisperDownloadTransport, WhisperModelSelfTest {
+        var failLoad = false
         func response(for request: URLRequest) async throws -> WhisperDownloadResponse {
             Issue.record("Unexpected download")
             throw WhisperBaseError.invalidResponse
         }
         func preflight() async throws {}
         func run(model: URL) async throws {
+            if failLoad { throw WhisperBaseError.selfTest }
             #expect(try Data(contentsOf: model) == Data("fixture".utf8))
         }
     }
@@ -42,7 +44,7 @@ struct VoiceChoiceTests {
             let pin = WhisperBasePin(revision: revision, byteCount: Int64(bytes.count),
                                      sha256: SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined())
             let store = WhisperBaseStore(home: home, pin: pin, transport: Offline(), selfTest: Offline())
-            return VoiceChoice(defaults: defaults, store: store, environment: environment, helper: home)
+            return VoiceChoice(defaults: defaults, stores: [.base: store], environment: environment, helper: home)
         }
         let choice = make()
         choice.prepare(download: false)
@@ -82,6 +84,58 @@ struct VoiceChoiceTests {
         let missing = make()
         try await finish(missing)
         #expect(missing.liveRoute() == nil)
+    }
+
+    @Test func modelSwitchUsesOneIdentityAndRollsBackOnFailure() async throws {
+        #expect(Set(WhisperModel.allCases.map(\.id)) == VoiceRoute.allowedModels)
+        let domain = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(domain)
+        defer {
+            try? FileManager.default.removeItem(at: home)
+            defaults.removePersistentDomain(forName: domain)
+        }
+        let directory = home.appendingPathComponent("Library/Application Support/Canopy/SpeechModels")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        var stores: [WhisperModel: WhisperBaseStore] = [:]
+        let bytes = Data("fixture".utf8)
+        let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        for model in WhisperModel.allCases {
+            let url = directory.appendingPathComponent(model.filename)
+            try (model == .small ? Data("corrupt".utf8) : bytes).write(to: url)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            let pin = WhisperBasePin(revision: model.revision, byteCount: Int64(bytes.count),
+                                     sha256: digest, model: model)
+            stores[model] = WhisperBaseStore(home: home, pin: pin, transport: Offline(),
+                                              selfTest: Offline(failLoad: model == .small))
+        }
+        let choice = VoiceChoice(defaults: defaults, stores: stores, environment: [:], helper: home)
+        choice.prepare(.base, download: false)
+        try await finish(choice)
+        let initial = choice.selection
+        #expect(initial.model == .base)
+        choice.prepare(.small, download: false)
+        try await finish(choice)
+        #expect(choice.selection == initial && choice.liveRoute()?.modelID == initial.modelID)
+        try bytes.write(to: directory.appendingPathComponent(WhisperModel.small.filename))
+        choice.prepare(.small, download: false)
+        try await finish(choice)
+        #expect(choice.status.contains("offline speech test"))
+        #expect(choice.selection == initial && choice.reviewed?.selection == initial)
+        choice.prepare(.turbo, download: false)
+        try await finish(choice)
+        choice.choose(.whisper, language: .usEnglish)
+        let route = try #require(choice.liveRoute())
+        #expect(route.modelID == WhisperModel.turbo.id && route.language == "en")
+        #expect(choice.reviewed?.model?.lastPathComponent == WhisperModel.turbo.filename)
+        #expect(choice.reviewed?.selection.id == route.selection)
+        let restored = VoiceChoice(defaults: defaults, stores: stores, environment: [:], helper: home)
+        try await finish(restored)
+        #expect(restored.liveRoute()?.modelID == route.modelID)
+        #expect(restored.reviewed?.model == choice.reviewed?.model)
+        try FileManager.default.removeItem(at: directory.appendingPathComponent(WhisperModel.turbo.filename))
+        #expect(restored.reviewed == nil && restored.liveRoute() == nil)
     }
 
     @Test func editedDraftInvalidatesEvenIfRestored() throws {

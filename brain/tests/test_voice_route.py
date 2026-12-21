@@ -1,10 +1,12 @@
 """Offline voice route contract and admission races."""
 import asyncio
 import hashlib
+import json
 import os
 import tempfile
 import unittest
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -40,10 +42,30 @@ class TestRoute(VoiceSessionFixture):
             self.assertEqual(state.data, dict(state="listening", provider="whisper.cpp",
                                               voice_route=data["voice_route"]))
 
+    async def test_turbo_exact_echo_and_load_selection(self):
+        data = request()
+        data["voice_route"]["model_id"] = "whisper-large-v3-turbo"
+        recognizer = object.__new__(route.VerifiedWhisper)
+        with patch.object(route, "prepare", return_value=recognizer) as prepare:
+            self.submit("live.start", **data)
+            state = await self.read("live.state")
+            prepare.assert_awaited_once_with("whisper-large-v3-turbo")
+            self.assertEqual(state.data["voice_route"], data["voice_route"])
+            self.assertEqual(state.data["provider"], "whisper.cpp")
+
+    async def test_failed_selected_model_never_falls_back(self):
+        data = request()
+        data["voice_route"]["model_id"] = "whisper-small"
+        with patch.object(route, "prepare", side_effect=FileNotFoundError) as prepare:
+            self.submit("live.start", **data)
+            self.assertEqual((await self.read("error")).data["code"], "voice_unavailable")
+            prepare.assert_awaited_once_with("whisper-small")
+            self.assertFalse(self.session.mic_authorized)
+
     async def test_stop_during_load(self):
         began = asyncio.Event()
 
-        async def delayed():
+        async def delayed(model_id):
             began.set()
             try:
                 await asyncio.Future()
@@ -344,7 +366,8 @@ class TestVerification(unittest.IsolatedAsyncioTestCase):
     def test_invalid_contract(self):
         for field, value in (("version", True), ("version", 2), ("revision", "latest"),
                              ("selection_version", 1), ("language_hint", "hi"), ("recording_id", ""),
-                             ("destination", "cloud"), ("provider", "apple"), ("path", "/tmp")):
+                             ("destination", "cloud"), ("provider", "apple"), ("path", "/tmp"),
+                             ("model_id", []), ("model_id", "whisper-large"), ("model_id", "parakeet")):
             data = request()
             data["voice_route"][field] = value
             with self.assertRaises(ValueError):
@@ -356,7 +379,64 @@ class TestVerification(unittest.IsolatedAsyncioTestCase):
         with patch.object(route, "VerifiedWhisper", return_value=recognizer), patch.object(
                 route, "_probe_audio", return_value=bytes(32)):
             with self.assertRaises(ValueError):
-                await route.prepare()
+                await route.prepare(whisper_model.MODEL_ID)
+
+    async def test_managed_catalog_requires_selected_pin_fixture_and_helper_identity(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        binary = home / "Contents/MacOS/whisper-cli"
+        binary.parent.mkdir(parents=True)
+        binary.touch(mode=0o700)
+        fixture = home / "Contents/Resources/whisper-self-test.wav"
+        fixture.parent.mkdir()
+        packaged = Path(__file__).resolve().parents[2] / "scripts/fixtures" / fixture.name
+        self.enterContext(patch.dict(os.environ, {
+            "HOME": str(home), "CANOPY_WHISPER_BIN": str(binary),
+        }, clear=True))
+        store = whisper_model._directory()
+        store.mkdir(parents=True, mode=0o700)
+        calls = []
+
+        async def spawn(*args, **kwargs):
+            calls.append(Path(args[args.index("-m") + 1]))
+            output = Path(args[args.index("--output-file") + 1])
+            output.with_suffix(".json").write_text(json.dumps({
+                "model": metadata,
+                "transcription": [{"text": "The quick brown fox jumps over the lazy dog."}],
+            }))
+            return AsyncMock(returncode=0, communicate=AsyncMock(return_value=(b"fallback", b"")))
+
+        self.enterContext(patch("asyncio.create_subprocess_exec", spawn))
+        for model in (whisper_model.BASE, whisper_model.SMALL, whisper_model.TURBO):
+            pin = model.id.encode()
+            spec = replace(model, size=len(pin), sha256=hashlib.sha256(pin).hexdigest())
+            path = store / model.filename
+            path.touch(mode=0o600)
+            with self.subTest(model=model.id), patch.dict(whisper_model.MODELS, {spec.id: spec}):
+                calls.clear()
+                with patch.dict(os.environ, {"CANOPY_WHISPER_MODEL": str(store / "other.bin")}):
+                    with self.assertRaises(ValueError):
+                        await route.prepare(spec.id)
+                path.write_bytes(bytes(len(pin)))
+                with self.assertRaises(whisper_model.ModelError):
+                    await route.prepare(spec.id)
+                path.write_bytes(pin)
+                with self.assertRaises(FileNotFoundError):
+                    await route.prepare(spec.id)
+                self.assertEqual(calls, [])
+                fixture.write_bytes(packaged.read_bytes())
+                metadata = {"type": model.helper_type, "multilingual": True}
+                if model == whisper_model.TURBO:
+                    metadata.update(audio={"layer": 32}, text={"layer": 32}, mels=128, vocab=51866)
+                    with self.assertRaises(RuntimeError):
+                        await route.prepare(spec.id)
+                    metadata["text"]["layer"] = 4
+                ready = await route.prepare(spec.id)
+                for bad in (None, dict(metadata, multilingual=False), dict(metadata, type="tiny")):
+                    metadata = bad
+                    with self.assertRaises(RuntimeError):
+                        await ready.transcribe(bytes(32), sample_rate=16000, language_hint="en")
+                self.assertEqual(set(calls), {path})
+                fixture.unlink()
 
     async def test_overrides_and_replacement(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve() / "Contents"
@@ -377,11 +457,12 @@ class TestVerification(unittest.IsolatedAsyncioTestCase):
                 self.assertIsInstance(legacy, route.LocalWhisperSTT)
                 self.assertEqual(legacy.model_path, model)
             with self.assertRaises(ValueError):
-                await route.prepare()
+                await route.prepare(whisper_model.MODEL_ID)
         os.environ["CANOPY_STT"] = "local"
         with self.assertRaises(whisper_model.ModelError):
-            await route.prepare()
-        self.enterContext(patch.multiple(whisper_model, _SIZE=3, _SHA256=hashlib.sha256(b"pin").hexdigest()))
+            await route.prepare(whisper_model.MODEL_ID)
+        base = replace(whisper_model.BASE, size=3, sha256=hashlib.sha256(b"pin").hexdigest())
+        self.enterContext(patch.dict(whisper_model.MODELS, {base.id: base}))
         clips = []
         model_type = "tiny"
 
@@ -394,15 +475,15 @@ class TestVerification(unittest.IsolatedAsyncioTestCase):
 
         with patch("asyncio.create_subprocess_exec", spawn):
             with self.assertRaises(RuntimeError):
-                await route.prepare()
+                await route.prepare(whisper_model.MODEL_ID)
             self.assertFalse(clips.pop().parent.exists())
             model_type = "base"
             fixture = model.parent / "whisper-self-test.wav"
             fixture.write_bytes(b"invalid")
             with self.assertRaises(ValueError):
-                await route.prepare()
+                await route.prepare(whisper_model.MODEL_ID)
             fixture.unlink()
-            ready = await route.prepare()
+            ready = await route.prepare(whisper_model.MODEL_ID)
             self.assertFalse(clips[0].parent.exists())
             model.write_bytes(b"bad")
             with self.assertRaises(ValueError):

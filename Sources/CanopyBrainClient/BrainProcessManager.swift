@@ -598,7 +598,8 @@ public actor BrainProcessManager {
     static func configureBundledSpeech(
         in env: inout [String: String],
         bundle: URL,
-        verifiedExternalModelPath: String? = nil
+        verifiedExternalModelPath: String? = nil,
+        managedVoiceRoutes: Bool = false
     ) {
         guard env["CANOPY_STT"]?.lowercased() ?? "local" == "local",
               env["CANOPY_WHISPER_MODEL"] == nil,
@@ -614,7 +615,7 @@ public actor BrainProcessManager {
             return
         }
 
-        if discovery.mode == .helperOnly {
+        if discovery.mode == .helperOnly || managedVoiceRoutes {
             env["CANOPY_WHISPER_BIN"] = binary
             return
         }
@@ -658,7 +659,8 @@ public actor BrainProcessManager {
         Self.configureBundledSpeech(
             in: &env,
             bundle: Bundle.main.bundleURL,
-            verifiedExternalModelPath: verifiedExternalModelPath
+            verifiedExternalModelPath: verifiedExternalModelPath,
+            managedVoiceRoutes: true
         )
         for keyName in Self.knownKeyEnvVars {
             if let value = try? secrets.getSecret(for: keyName), !value.isEmpty {

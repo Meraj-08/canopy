@@ -17,8 +17,8 @@ from .stt import LocalWhisperSTT, STTResult
 
 FIXTURE_SHA256 = "3e1cf3f3a819a80feeed7833b21a121a04a08593bd22f5f5a119041dce4432e5"
 BASE = {
-    "version": 1, "provider": "whisper", "model_id": "whisper-base",
-    "revision": "5359861c739e955e79d9a303bcbc70fb988958b1", "destination": "local",
+    "version": 1, "provider": "whisper", "model_id": whisper_model.MODEL_ID,
+    "revision": whisper_model.MODEL_REVISION, "destination": "local",
 }
 
 
@@ -27,7 +27,11 @@ def validate(data: dict) -> dict:
     hint = data.get("language_hint")
     if not isinstance(route, dict) or hint not in ("auto", "hi", "en"):
         raise ValueError
-    expected = {**BASE, "language_hint": hint}
+    model_id = route.get("model_id")
+    if not isinstance(model_id, str) or model_id not in whisper_model.MODELS:
+        raise ValueError
+    spec = whisper_model.MODELS[model_id]
+    expected = {**BASE, "model_id": spec.id, "revision": spec.revision, "language_hint": hint}
     for key in ("selection_version", "recording_id"):
         value = route.get(key)
         if not isinstance(value, str) or str(uuid.UUID(value)) != value.lower():
@@ -49,9 +53,8 @@ def _identity(path: Path) -> tuple[int, ...]:
 class VerifiedWhisper(LocalWhisperSTT):
     """Pin the files used by the offline test for the recording lifetime."""
 
-    require_base = True
-
-    def __init__(self) -> None:
+    def __init__(self, model_id: str) -> None:
+        spec = whisper_model.MODELS[model_id]
         if os.getenv("CANOPY_STT", "local").strip().lower() != "local":
             raise ValueError
         binary = Path(os.environ["CANOPY_WHISPER_BIN"])
@@ -61,12 +64,14 @@ class VerifiedWhisper(LocalWhisperSTT):
         bundled = Path(__file__).resolve().parents[4]
         if bundled.parts[-2:] == ("Contents", "Resources") and resources != bundled:
             raise ValueError
-        managed = whisper_model._directory() / "ggml-base.bin"
+        managed = whisper_model._directory() / spec.filename
         model = Path(os.environ.get("CANOPY_WHISPER_MODEL", str(managed)))
+        legacy = spec.id == whisper_model.MODEL_ID and model == resources / spec.filename
         if (not binary.is_absolute() or binary.parts[-3:] != ("Contents", "MacOS", "whisper-cli")
-                or not os.access(binary, os.X_OK) or model not in (managed, resources / "ggml-base.bin")):
+                or not os.access(binary, os.X_OK) or (model != managed and not legacy)):
             raise ValueError
         super().__init__(binary, model)
+        self.expected_model = spec
         self.identity = self._files()
         self.managed = model == managed
         if self.managed:
@@ -79,7 +84,7 @@ class VerifiedWhisper(LocalWhisperSTT):
             if model.parent.stat().st_mode & 0o077 or model.stat().st_mode & 0o177 or model.stat().st_uid != os.getuid():
                 raise ValueError
         with self._lease(), whisper_model._regular(model) as source:
-            whisper_model._verify(source)
+            whisper_model._verify(source, spec)
             info = os.fstat(source.fileno())
             if self.identity[1] != (info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns):
                 raise ValueError
@@ -89,14 +94,8 @@ class VerifiedWhisper(LocalWhisperSTT):
         if not self.managed:
             yield
             return
-        import fcntl
-
-        fd = os.open(self.model_path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        with whisper_model._store(create=False, exclusive=False, spec=self.expected_model):
             yield
-        finally:
-            os.close(fd)
 
     def _files(self):
         return _identity(self.binary_path), _identity(self.model_path)
@@ -124,8 +123,8 @@ def _probe_audio(recognizer: VerifiedWhisper) -> bytes | None:
         return audio.readframes(audio.getnframes())
 
 
-async def prepare() -> VerifiedWhisper:
-    recognizer = await asyncio.to_thread(VerifiedWhisper)
+async def prepare(model_id: str) -> VerifiedWhisper:
+    recognizer = await asyncio.to_thread(VerifiedWhisper, model_id)
     pcm = await asyncio.to_thread(_probe_audio, recognizer)
     result = await recognizer.transcribe(pcm if pcm is not None else bytes(32000),
                                         sample_rate=16000, language_hint="en")

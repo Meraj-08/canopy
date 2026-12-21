@@ -1530,10 +1530,10 @@ class CanopyBrainServer:
                     if not refresh_voice or not route_required or self.host not in LOOPBACK_HOSTS:
                         raise ValueError
                     selected = route.validate(data)
-                    recognizer = await route.prepare()
+                    recognizer = await route.prepare(selected["model_id"])
                 except Exception:
                     await emit("error", {"code": "voice_unavailable",
-                                         "message": "Cannot verify local Whisper Base. Check speech overrides or type instead."})
+                                         "message": "Cannot verify the selected local Whisper model. Check speech overrides or type instead."})
                     return
                 if session.stopped or asyncio.current_task().cancelling():
                     return

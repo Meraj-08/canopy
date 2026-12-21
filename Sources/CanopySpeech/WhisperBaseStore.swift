@@ -16,31 +16,60 @@ public enum WhisperBaseError: LocalizedError, Equatable, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .missingModel: "Whisper Base is missing."
+        case .missingModel: "The Whisper model is missing."
         case .missingHelper: "The bundled Whisper helper is missing."
         case .missingFixture: "The bundled Whisper test audio is missing."
         case .incompatibleHelper: "The bundled Whisper helper is incompatible."
-        case .busy: "Whisper Base is in use or another model operation is running."
+        case .busy: "The Whisper model is in use or another model operation is running."
         case .unsafePath: "The Whisper model store contains an unsafe path or file."
-        case .insufficientSpace: "There is insufficient space for Whisper Base."
+        case .insufficientSpace: "There is insufficient space for the Whisper model."
         case .invalidResponse: "The Whisper download server returned an invalid response."
         case .incompleteDownload: "The Whisper download was interrupted. Try again."
-        case .integrity: "Whisper Base did not match the pinned model."
-        case .selfTest: "Whisper Base failed the offline speech test."
+        case .integrity: "The Whisper file did not match its pinned size or digest."
+        case .selfTest: "The Whisper model failed the offline speech test."
         case .fileOperation(let code): "The Whisper model store could not complete a file operation (\(code))."
         }
     }
 }
 
-struct WhisperBasePin: Sendable {
-    static let base = Self(
-        revision: "5359861c739e955e79d9a303bcbc70fb988958b1",
-        byteCount: 147_951_465,
-        sha256: "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe"
-    )
+/// Only multilingual whisper.cpp artifacts with a pinned local load test.
+package enum WhisperModel: String, CaseIterable, Sendable, Identifiable {
+    case base = "whisper-base"
+    case small = "whisper-small"
+    case turbo = "whisper-large-v3-turbo"
 
-    static let id = "whisper-base"
-    static let filename = "ggml-base.bin"
+    package var id: String { rawValue }
+    package var title: String {
+        switch self {
+        case .base: "Whisper Base"
+        case .small: "Whisper Small"
+        case .turbo: "Whisper Large V3 Turbo"
+        }
+    }
+    var suffix: String { String(rawValue.dropFirst("whisper-".count)) }
+    package var filename: String { "ggml-\(suffix).bin" }
+    package var byteCount: Int64 { pin.byteCount }
+    package var revision: String { pin.revision }
+    var pin: WhisperBasePin {
+        let bytes: Int64
+        let digest: String
+        switch self {
+        case .base:
+            bytes = 147_951_465
+            digest = "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe"
+        case .small:
+            bytes = 487_601_967
+            digest = "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b"
+        case .turbo:
+            bytes = 1_624_555_275
+            digest = "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69"
+        }
+        return WhisperBasePin(revision: "5359861c739e955e79d9a303bcbc70fb988958b1",
+                              byteCount: bytes, sha256: digest, model: self)
+    }
+}
+
+struct WhisperBasePin: Sendable {
     static let engine = "whisper-cli"
     static let format = "GGML"
     static let languages = ["en", "hi", "auto"]
@@ -50,17 +79,19 @@ struct WhisperBasePin: Sendable {
     let byteCount: Int64
     let sha256: String
 
+    var model: WhisperModel = .base
+
     var source: URL {
-        URL(string: "https://huggingface.co/ggerganov/whisper.cpp/resolve/\(revision)/\(Self.filename)")!
+        URL(string: "https://huggingface.co/ggerganov/whisper.cpp/resolve/\(revision)/\(model.filename)")!
     }
 
-    var partialName: String { ".base-\(revision)-\(sha256).partial" }
+    var partialName: String { ".\(model.suffix)-\(revision)-\(sha256).partial" }
 }
 
 /// Retain the lease while selected or in use, including until Brain has finished with the model.
 public final class WhisperBaseLease: Sendable {
     public let url: URL
-    public let id = WhisperBasePin.id
+    public let id: String
     public let revision: String
     public let sha256: String
     public let byteCount: Int64
@@ -72,13 +103,14 @@ public final class WhisperBaseLease: Sendable {
     /// A cheap check before capture. A stale lease must be discarded and verified again.
     public var isCurrent: Bool {
         var info = stat()
-        return lstat(url.path, &info) == 0 && fingerprint.matches(info)
+        return directory.helperIsCurrent && lstat(url.path, &info) == 0 && fingerprint.matches(info)
     }
 
     fileprivate init(directory: ModelDirectory, pin: WhisperBasePin, fingerprint: ModelFingerprint) {
         self.directory = directory
         self.fingerprint = fingerprint
-        url = directory.url.appendingPathComponent(WhisperBasePin.filename)
+        id = pin.model.id
+        url = directory.url.appendingPathComponent(pin.model.filename)
         revision = pin.revision
         sha256 = pin.sha256
         byteCount = pin.byteCount
@@ -95,9 +127,11 @@ public actor WhisperBaseStore {
     private let selfTest: any WhisperModelSelfTest
     private var job: Task<WhisperBaseLease, Error>?
 
-    public init() {
+    public init() { self.init(model: .base) }
+
+    package init(model: WhisperModel) {
         home = FileManager.default.homeDirectoryForCurrentUser
-        pin = .base
+        pin = model.pin
         transport = WhisperHTTPSDownload()
         selfTest = BundledWhisperSelfTest()
     }
@@ -116,11 +150,12 @@ public actor WhisperBaseStore {
         guard job == nil else { throw WhisperBaseError.busy }
         try Task.checkCancellation()
         let task = Task.detached { [home, pin, transport, selfTest] in
+            let helper = try (selfTest as? BundledWhisperSelfTest).map { try HelperIdentity(url: $0.helper) }
             try await selfTest.preflight()
             let lease: WhisperBaseLease
             do {
-                let directory = try ModelDirectory(home: home, create: false, exclusive: false)
-                let model = try directory.open(WhisperBasePin.filename)
+                let directory = try ModelDirectory(home: home, model: pin.model, create: false, exclusive: false, helper: helper)
+                let model = try directory.open(pin.model.filename)
                 progress(.verifying)
                 try model.verify(pin)
                 progress(.testingModel)
@@ -128,9 +163,9 @@ public actor WhisperBaseStore {
                 lease = try directory.lease(for: model, pin: pin)
             } catch WhisperBaseError.missingModel {
                 guard allowDownload else { throw WhisperBaseError.missingModel }
-                let directory = try ModelDirectory(home: home, create: true, exclusive: true)
+                let directory = try ModelDirectory(home: home, model: pin.model, create: true, exclusive: true, helper: helper)
                 // An offline import may have won the lock before us.
-                if let model = try directory.openIfPresent(WhisperBasePin.filename) {
+                if let model = try directory.openIfPresent(pin.model.filename) {
                     progress(.verifying)
                     try model.verify(pin)
                     progress(.testingModel)
@@ -161,11 +196,18 @@ public actor WhisperBaseStore {
         job?.cancel()
     }
 
+    /// A presence hint for the picker only. Activation always hashes and tests.
+    package func hasManagedCopy() -> Bool {
+        guard let directory = try? ModelDirectory(home: home, model: pin.model, create: false, exclusive: false)
+        else { return false }
+        return (try? directory.open(pin.model.filename)) != nil
+    }
+
     /// Verify an existing managed copy, including offline imports, without initiating a download.
     public func installed() async throws -> WhisperBaseLease {
         try await Task.detached { [home, pin] in
-            let directory = try ModelDirectory(home: home, create: false, exclusive: false)
-            let model = try directory.open(WhisperBasePin.filename)
+            let directory = try ModelDirectory(home: home, model: pin.model, create: false, exclusive: false)
+            let model = try directory.open(pin.model.filename)
             try model.verify(pin)
             return try directory.lease(for: model, pin: pin)
         }.value
@@ -175,8 +217,8 @@ public actor WhisperBaseStore {
     public func remove() async throws {
         guard job == nil else { throw WhisperBaseError.busy }
         try await Task.detached { [home, pin] in
-            let directory = try ModelDirectory(home: home, create: false, exclusive: true)
-            let model = try directory.open(WhisperBasePin.filename)
+            let directory = try ModelDirectory(home: home, model: pin.model, create: false, exclusive: true)
+            let model = try directory.open(pin.model.filename)
             try model.verify(pin)
             try model.checkVerified()
             try directory.unlink(model)
@@ -184,11 +226,53 @@ public actor WhisperBaseStore {
     }
 }
 
+private final class ArtifactLock: Sendable {
+    let fd: Int32
+
+    init(fd: Int32) throws {
+        do {
+            guard try ModelFile.safe(ModelFile.stat(fd)) else { throw WhisperBaseError.unsafePath }
+        } catch {
+            close(fd)
+            throw error
+        }
+        self.fd = fd
+    }
+
+    deinit { close(fd) }
+}
+
+struct HelperIdentity: Sendable {
+    let url: URL
+    private let fingerprint: ModelFingerprint
+
+    init(url: URL) throws {
+        var info = stat()
+        guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              access(url.path, X_OK) == 0 else { throw WhisperBaseError.missingHelper }
+        self.url = url
+        fingerprint = ModelFingerprint(info)
+    }
+
+    var isCurrent: Bool {
+        var info = stat()
+        return lstat(url.path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG &&
+            fingerprint.unchanged(info)
+    }
+}
+
 final class ModelDirectory: Sendable {
+    private let helper: HelperIdentity?
+    var helperIsCurrent: Bool { helper?.isCurrent ?? true }
+
     let fd: Int32
     let url: URL
 
-    init(home: URL, create: Bool, exclusive: Bool) throws {
+    private let artifactLock: ArtifactLock?
+    private let filename: String
+
+    init(home: URL, model: WhisperModel, create: Bool, exclusive: Bool, helper: HelperIdentity? = nil) throws {
+        self.helper = helper
         let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
         var current = Darwin.open(home.path, flags)
         guard current >= 0 else { throw Self.pathError() }
@@ -209,7 +293,18 @@ final class ModelDirectory: Sendable {
                 throw WhisperBaseError.unsafePath
             }
         }
-        try Self.lock(current, exclusive ? LOCK_EX : LOCK_SH)
+        // Keep Base compatible with existing directory leases. Other artifacts
+        // share the directory but must be installable while Base is selected.
+        filename = model.filename
+        if model == .base {
+            artifactLock = nil
+        } else {
+            let name = ".\(model.filename).lock"
+            let lockFD = openat(current, name, O_CREAT | O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
+            guard lockFD >= 0 else { throw Self.pathError() }
+            artifactLock = try ArtifactLock(fd: lockFD)
+        }
+        try Self.lock(artifactLock?.fd ?? current, exclusive ? LOCK_EX : LOCK_SH)
         fd = current
         url = path
         current = -1
@@ -231,7 +326,7 @@ final class ModelDirectory: Sendable {
         }
     }
 
-    func readLock() throws { try Self.lock(fd, LOCK_SH) }
+    func readLock() throws { try Self.lock(artifactLock?.fd ?? fd, LOCK_SH) }
 
     func open(_ name: String, flags: Int32 = O_RDONLY) throws -> ModelFile {
         let file = openat(fd, name, flags | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
@@ -277,13 +372,13 @@ final class ModelDirectory: Sendable {
 
     func publish(_ file: ModelFile, verified: ModelFingerprint) throws -> ModelFingerprint {
         try check(file)
-        guard renameatx_np(fd, file.name, fd, WhisperBasePin.filename, UInt32(RENAME_EXCL)) == 0 else {
+        guard renameatx_np(fd, file.name, fd, filename, UInt32(RENAME_EXCL)) == 0 else {
             throw WhisperBaseError.fileOperation(errno)
         }
         try readLock()
-        try check(file, name: WhisperBasePin.filename)
+        try check(file, name: filename)
         var published = stat()
-        let destination = url.appendingPathComponent(WhisperBasePin.filename)
+        let destination = url.appendingPathComponent(filename)
         guard lstat(destination.path, &published) == 0, verified.matches(published, afterRename: true) else {
             throw WhisperBaseError.unsafePath
         }
@@ -319,7 +414,11 @@ struct ModelFingerprint: Sendable {
     }
 
     func matches(_ info: stat, afterRename: Bool = false) -> Bool {
-        ModelFile.safe(info) && identity.matches(info) && size == info.st_size &&
+        ModelFile.safe(info) && unchanged(info, afterRename: afterRename)
+    }
+
+    func unchanged(_ info: stat, afterRename: Bool = false) -> Bool {
+        identity.matches(info) && size == info.st_size &&
             modification.tv_sec == info.st_mtimespec.tv_sec &&
             modification.tv_nsec == info.st_mtimespec.tv_nsec &&
             (afterRename || (change.tv_sec == info.st_ctimespec.tv_sec &&
