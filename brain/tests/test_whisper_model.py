@@ -151,6 +151,15 @@ class WhisperModelTests(unittest.TestCase):
             self.cli("remove", expected=1)
             self.assertEqual(self.target.read_bytes(), self.data)
 
+    def test_shared_lease_allows_lookup_and_blocks_removal(self):
+        self.cli("install", self.source)
+        with manager._store(create=False, exclusive=False):
+            self.assertEqual(Path(self.cli("path")), self.target)
+            self.assertIn("in use", self.cli("remove", expected=1))
+            self.assertTrue(self.target.exists())
+        self.cli("remove")
+        self.assertTrue(self.source.exists())
+
     def test_remove_accepts_no_path_or_override(self):
         self.cli("install", self.source)
         for args in (["remove", str(self.source)], ["remove", "--force"],
