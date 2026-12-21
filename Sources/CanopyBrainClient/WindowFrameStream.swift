@@ -418,6 +418,18 @@ final class WindowFrameCache: Sendable {
         }
     }
 
+    /// Compare both the published frame and the latest admitted sample under
+    /// one lock. An AX hit test can outlast a frame or race JPEG compression.
+    func matches(_ selection: VisualFrameBinding, now: Double) -> Bool {
+        state.withLock {
+            guard !$0.stopped, generation == selection.captureGeneration,
+                  layoutRevision == selection.layoutRevision, scope == selection.scope,
+                  let latest = $0.latest, latest.timestamp >= selection.timestamp,
+                  latest.timestamp <= now, now - latest.timestamp <= Self.maxAge else { return false }
+            return latest.sample == selection.sample && $0.sample == selection.sample
+        }
+    }
+
     func supersedes(_ frame: CapturedObservationFrame) -> Bool {
         state.withLock {
             $0.stopped || ($0.newest > frame.timestamp && $0.sample != frame.sample)
@@ -894,6 +906,13 @@ package final class WindowFrameStream {
     package func allowsPlan(_ probe: WindowPlanProbe) -> Bool {
         guard consentIsCurrent, owns(probe) else { return false }
         return output?.cache.conflicts(with: probe) != true
+    }
+
+    func matches(_ selection: VisualFrameBinding) -> Bool {
+        guard consentIsCurrent, !closed, pinned == selection.scope,
+              generation == selection.captureGeneration, layoutRevision == selection.layoutRevision,
+              let cache = output?.cache else { return false }
+        return cache.matches(selection, now: Date().timeIntervalSince1970)
     }
 
     package func isCurrent(_ frame: CapturedObservationFrame) -> Bool {

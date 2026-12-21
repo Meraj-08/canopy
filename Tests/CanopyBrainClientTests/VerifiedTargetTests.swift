@@ -1,3 +1,4 @@
+import ApplicationServices
 import Foundation
 import Testing
 @testable import CanopyBrainClient
@@ -66,13 +67,31 @@ struct VerifiedTargetTests {
         #expect(!VerifiedTarget.nativeLessonAncestry(["AXButton", "AXGroup", "AXWindow"]))
     }
 
-    @Test func guidanceRechecksExactStatusValueAndPath() {
+    @Test func valueOnlyStatusRemainsCurrentUntilValuePathOrFrameChanges() {
         let marker = AXElementSnapshot(ref: 9, role: "AXStaticText", label: "Background Removed",
                                        frame: [10, 20, 130, 14], enabled: false)
         let path = ["AXStaticText", "AXGroup", "AXStatusBar", "AXWindow"]
-        #expect(VerifiedTarget.status(marker, value: marker.label, roles: path))
-        #expect(!VerifiedTarget.status(marker, value: "Layer Mask", roles: path))
-        #expect(!VerifiedTarget.status(marker, value: marker.label, roles: ["AXStaticText", "AXGroup", "AXWindow"]))
+        let frame = CGRect(x: 10, y: 20, width: 130, height: 14)
+        #expect(VerifiedTarget.status(marker, value: marker.label, roles: path, frame: frame))
+        #expect(!VerifiedTarget.status(marker, value: "Layer Mask", roles: path, frame: frame))
+        #expect(!VerifiedTarget.status(marker, value: marker.label, roles: path, frame: frame.offsetBy(dx: 1, dy: 0)))
+        #expect(!VerifiedTarget.status(marker, value: marker.label, roles: ["AXStaticText", "AXGroup", "AXWindow"], frame: frame))
+    }
+
+    @Test func statusReferenceSurvivesOnlyAnUnchangedContextAndHandle() {
+        // Opaque fixture handles only. No accessibility requests.
+        let original = AXUIElementCreateApplication(100_001)
+        let other = AXUIElementCreateApplication(100_002)
+        let marker = AXElementSnapshot(ref: 9, role: "AXStaticText", label: "Background Removed",
+                                       frame: [10, 20, 130, 14], enabled: false)
+        func previous(_ handle: AXUIElement, sameContext: Bool = true, label: String = "Background Removed") -> Int? {
+            VerifiedTarget.previousReference(for: handle, role: marker.role, label: label,
+                sameContext: sameContext, handles: [9: original], snapshots: [9: marker])
+        }
+        #expect(previous(original) == 9)
+        #expect(previous(other) == nil)
+        #expect(previous(original, sameContext: false) == nil)
+        #expect(previous(original, label: "Changed") == nil)
     }
 
     @Test func documentIdentityAndRevocation() {
