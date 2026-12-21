@@ -1,0 +1,160 @@
+import ApplicationServices
+import CanopyBrainClient
+import CoreGraphics
+import Foundation
+
+// Immutable AX identity only. Reads run serially off the UI actor; no AX writes or actions.
+struct PipWatchHandle: @unchecked Sendable, Equatable {
+    let element: AXUIElement
+    init(_ element: AXUIElement) { self.element = element }
+    static func == (lhs: Self, rhs: Self) -> Bool { CFEqual(lhs.element, rhs.element) }
+}
+
+struct PipWatchReading: Sendable {
+    let handle: PipWatchHandle
+    let signal: PipWatchKind.Signal
+}
+
+struct PipWatchReader: Sendable {
+    let pid: pid_t
+    let window: PipWatchHandle
+    let kind: PipWatchKind
+    private let deadline = ContinuousClock.now + .seconds(1)
+    private enum Failure: Error { case unavailable }
+
+    func sample() async -> PipWatchReading? {
+        do {
+            let app = AXUIElementCreateApplication(pid)
+            try validate(app)
+            var remaining = 256
+            var match: PipWatchReading?
+            try visit(window.element, depth: 0, clip: .infinite, remaining: &remaining, match: &match)
+            try validate(app)
+            return match
+        } catch { return nil }
+    }
+
+    private func check(_ node: AXUIElement) throws {
+        var owner: pid_t = 0
+        guard !Task.isCancelled, ContinuousClock.now < deadline,
+              AXUIElementGetPid(node, &owner) == .success, owner == pid else { throw Failure.unavailable }
+    }
+
+    private func attribute(_ node: AXUIElement, _ key: String) throws -> CFTypeRef? {
+        try check(node)
+        var value: CFTypeRef?
+        switch AXUIElementCopyAttributeValue(node, key as CFString, &value) {
+        case .success: return value
+        case .attributeUnsupported, .noValue: return nil
+        default: throw Failure.unavailable
+        }
+    }
+
+    private func sameWindow(_ node: AXUIElement, _ key: String) throws -> Bool {
+        guard let raw = try attribute(node, key), CFGetTypeID(raw) == AXUIElementGetTypeID() else { return false }
+        return CFEqual(raw, window.element)
+    }
+
+    private func validate(_ app: AXUIElement) throws {
+        let root = window.element
+        guard AXIsProcessTrusted(), AXUIElementSetMessagingTimeout(app, 0.12) == .success,
+              AXUIElementSetMessagingTimeout(root, 0.12) == .success,
+              try attribute(app, kAXFrontmostAttribute) as? Bool == true,
+              try sameWindow(app, kAXFocusedWindowAttribute),
+              try attribute(root, kAXSubroleAttribute) as? String == kAXStandardWindowSubrole,
+              try attribute(root, kAXMinimizedAttribute) as? Bool == false,
+              try attribute(root, kAXModalAttribute) as? Bool == false else { throw Failure.unavailable }
+        _ = try safeLabels(root, role: kAXWindowRole)
+        if let raw = try attribute(app, kAXFocusedUIElementAttribute) {
+            guard CFGetTypeID(raw) == AXUIElementGetTypeID() else { throw Failure.unavailable }
+            let focused = raw as! AXUIElement
+            guard try CFEqual(focused, root) || sameWindow(focused, kAXWindowAttribute),
+                  let role = try attribute(focused, kAXRoleAttribute) as? String else { throw Failure.unavailable }
+            _ = try safeLabels(focused, role: role)
+        }
+        if let sheets = try attribute(root, "AXSheets"), (sheets as? [AXUIElement])?.isEmpty != true {
+            throw Failure.unavailable
+        }
+    }
+
+    private func safeLabels(_ node: AXUIElement, role: String) throws -> (String, String) {
+        for key in ["AXPrivate", "AXProtectedContent", "AXHidden"] {
+            if let flag = try attribute(node, key), flag as? Bool != false { throw Failure.unavailable }
+        }
+
+        func string(_ key: String) throws -> String { try attribute(node, key) as? String ?? "" }
+        let title = try string(kAXTitleAttribute)
+        let description = try string(kAXDescriptionAttribute)
+        guard try !AXTreeCrawler.isSecureField(role: role, subrole: string(kAXSubroleAttribute),
+            title: title, descriptionText: description, identifier: string(kAXIdentifierAttribute),
+            placeholder: string(kAXPlaceholderValueAttribute)) else { throw Failure.unavailable }
+        return (title, description)
+    }
+
+    private func bounds(_ node: AXUIElement) throws -> CGRect {
+        var point = CGPoint.zero
+        var size = CGSize.zero
+        guard let pos = try attribute(node, kAXPositionAttribute), let dim = try attribute(node, kAXSizeAttribute),
+              CFGetTypeID(pos) == AXValueGetTypeID(), CFGetTypeID(dim) == AXValueGetTypeID(),
+              AXValueGetValue(pos as! AXValue, .cgPoint, &point), AXValueGetValue(dim as! AXValue, .cgSize, &size),
+              point.x.isFinite, point.y.isFinite, size.width.isFinite, size.height.isFinite,
+              size.width > 0, size.height > 0 else { throw Failure.unavailable }
+        return CGRect(origin: point, size: size)
+    }
+
+    static func candidate(kind: PipWatchKind, labels: [String], alreadyMatched: Bool) throws -> PipWatchKind.Signal? {
+        let signals = Set(labels.compactMap(kind.signal))
+        guard !signals.isEmpty else { return nil }
+        guard signals.count == 1, !alreadyMatched else { throw Failure.unavailable }
+        return signals.first
+    }
+
+    private func visit(_ node: AXUIElement, depth: Int, clip: CGRect, remaining: inout Int,
+                       match: inout PipWatchReading?) throws {
+        try check(node)
+        guard remaining > 0, depth <= 20, AXUIElementSetMessagingTimeout(node, 0.12) == .success,
+              let role = try attribute(node, kAXRoleAttribute) as? String,
+              depth == 0 ? role == kAXWindowRole : role != kAXWindowRole,
+              !["AXSheet", "AXDialog", "AXWebArea", "AXApplication"].contains(role),
+              try depth == 0 || sameWindow(node, kAXWindowAttribute) else { throw Failure.unavailable }
+        remaining -= 1
+        let (title, description) = try safeLabels(node, role: role)
+        guard try attribute(node, "AXVisible") as? Bool != false else { throw Failure.unavailable }
+        if role == kAXStaticTextRole || role == kAXProgressIndicatorRole {
+            let value = try attribute(node, kAXValueAttribute) as? String ?? ""
+            if let signal = try Self.candidate(kind: kind, labels: [title, description, value],
+                                               alreadyMatched: match != nil) {
+                let frame = try bounds(node)
+                var display = CGDirectDisplayID()
+                var count: UInt32 = 0
+                guard clip.contains(frame),
+                      CGGetDisplaysWithPoint(CGPoint(x: frame.midX, y: frame.midY), 1, &display, &count) == .success,
+                      count == 1, CGDisplayBounds(display).contains(frame) else { throw Failure.unavailable }
+                match = PipWatchReading(handle: .init(node), signal: signal)
+            }
+            return
+        }
+
+        // Do not search editable documents, log panes or arbitrary rich text for status strings.
+        guard ["AXWindow", "AXGroup", "AXToolbar", "AXSplitGroup", "AXTabGroup", "AXScrollArea",
+               "AXList", "AXRow", "AXCell", "AXTable", "AXOutline", "AXLayoutArea"].contains(role) else { return }
+        let region = try clip.intersection(bounds(node))
+        guard !region.isEmpty else { throw Failure.unavailable }
+        let key = kAXChildrenAttribute as CFString
+        var count = 0
+        try check(node)
+        switch AXUIElementGetAttributeValueCount(node, key, &count) {
+        case .success: break
+        case .attributeUnsupported, .noValue: return
+        default: throw Failure.unavailable
+        }
+        guard count > 0 else { return }
+        var raw: CFArray?
+        guard count <= remaining,
+              AXUIElementCopyAttributeValues(node, key, 0, count, &raw) == .success,
+              let children = raw as? [AXUIElement], children.count == count else { throw Failure.unavailable }
+        for child in children {
+            try visit(child, depth: depth + 1, clip: region, remaining: &remaining, match: &match)
+        }
+    }
+}

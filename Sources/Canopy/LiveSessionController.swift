@@ -11,6 +11,13 @@ import SwiftUI
 /// + `AudioCaptureStreamer` (AVAudioEngine) + `OverlayWindowController` + `LiveCGEventDriver` (Esc×2).
 @MainActor
 final class LiveSessionController: ObservableObject {
+    let pipWatch = PipWatchController()
+
+    func pipWatchTarget() -> DesktopTarget? {
+        guard canRecord, !conversations.isPrivate else { return nil }
+        return foreground()
+    }
+
     let draft = GoalDraft()
     let conversations: ConversationStore
     let appNotes: AppNotes
@@ -79,6 +86,7 @@ final class LiveSessionController: ObservableObject {
     }
 
     private func resetConversationContext() {
+        pipWatch.dismiss()
         // Drop the previous brain's last-app shortcut and geometry undo stack too.
         if connection != nil { detachSession() }
         invalidateGuidance()
@@ -864,6 +872,7 @@ final class LiveSessionController: ObservableObject {
 
     func emergencyStop(reason: String = "Stopped (Esc×2)", interrupted: Bool = false) {
         authority?.revoke()
+        pipWatch.dismiss()
         interruptedEdit = nil
         let unresolved = authority?.hasUnresolvedWrite == true || currentTurn?.uncertain == true
         let reason = unresolved
