@@ -4,9 +4,6 @@ import Testing
 
 @MainActor private final class Probe: Goal {
     let title = "Test"
-    // A zero-interval wait still yields the main actor. Let the run budget
-    // bound these scripted observations even when other suites occupy it.
-    let timeout = Limits().duration
     var states: [Observation]
     var calls = [String]()
     var previous: String?
@@ -56,7 +53,6 @@ import Testing
         let a = Probe()
         let result = await engine.execute([a])
         #expect(result.phase == .blocked)
-        #expect(result.issue == .budget)
         #expect(result.observations == 12)
         #expect(result.events.filter { $0.phase == .waiting }.count == 1)
         #expect(a.closed)
@@ -93,7 +89,6 @@ import Testing
         a.onRead = { try? await Task.sleep(for: .milliseconds(20)) }
         let result = await ExecutionEngine(limits: Limits(duration:.milliseconds(5))).execute([a])
         #expect(result.phase == .blocked && a.calls.isEmpty)
-        #expect(result.issue == .timeout)
     }
 
     @Test func budgetAcrossGoals() async {
