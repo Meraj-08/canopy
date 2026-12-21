@@ -217,7 +217,7 @@ final class WindowFrameCache: Sendable {
     }
 
     func stop() {
-        let pendingWaiters = state.withLock { state -> [CheckedContinuation<CapturedObservationFrame?, Never>] in
+        let pendingWaiters = state.withLock { state -> [Waiter] in
             state.stopped = true
             state.sample = []
             state.latest = nil
