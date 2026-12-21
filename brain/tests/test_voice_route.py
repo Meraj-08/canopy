@@ -110,20 +110,70 @@ class TestRoute(VoiceSessionFixture):
         self.approve(await self.review(), window_id=10)
         self.assertEqual((await self.read("task.updated")).data["task"]["status"], "stale")
 
-    async def test_delayed_write_reobserved_without_replay(self):
+    async def interrupted_edit(self):
         self.approve(await self.review())
         action = await self.read("action.execute")
         self.feed(2)
         await self.read("task.updated")
         query = await self.read("ax.query")
-        self.submit("action.result", cmd_id=action.data["cmd_id"], ok=True, verified=True, evidence="late")
-        self.assertEqual((await self.read("error")).data["code"], "unexpected_result")
-        self.submit("ax.result", request_id=query.data["request_id"], active_app=self.options["target_app"],
-                    scope_id=self.scope, window_id=9, scan_status="complete",
-                    elements=[dict(self.editor, value="Trip notes"), self.recipient])
-        self.assertIn("already visible", (await self.read("error")).data["message"])
+        return action.data["cmd_id"], query.data["request_id"]
+
+    def native_snapshot(self, kind, **kwargs):
+        self.submit(kind, active_app=self.options["target_app"], scope_id=self.scope,
+                    window_id=9, scan_status="complete", **kwargs)
+
+    def native_receipt(self, cmd_id):
+        self.submit("action.result", cmd_id=cmd_id, ok=True, verified=True, partial_change=False,
+                    dispatch_certainty="observed_effect", evidence="AX selection replacement matched")
+
+    async def test_delayed_write_reobserved_without_replay(self):
+        cmd, query = await self.interrupted_edit()
+        controls = [self.editor, self.recipient]
+        self.native_snapshot("ax.elements", cmd_id=cmd, elements=controls)
+        self.native_receipt(cmd)
+        self.native_snapshot("ax.result", request_id=query, elements=controls)
+        self.assertIn("confirmed", (await self.read("error")).data["message"])
         self.assertIsNone(self.session.pending_effect)
         self.assertTrue(self.socket.sent.empty())
+
+    async def test_ax_only_receipt_uses_same_native_scope_and_editor(self):
+        await self.activate()
+        controls = [self.editor, self.recipient]
+        target = dict(active_app=self.options["target_app"], scope_id=self.scope,
+                      scan_status="complete", elements=controls)
+        self.feed(1)
+        self.submit("ax.result", request_id=(await self.read("ax.query")).data["request_id"], **target)
+        await self.read("task.started")
+        key = (await self.read("confirm.request")).data["review_id"]
+        self.submit("confirm.reply", review_id=key, approved=True,
+                    target_app=self.options["target_app"], elements=controls)
+        cmd = (await self.read("action.execute")).data["cmd_id"]
+        self.feed(2)
+        await self.read("task.updated")
+        query = (await self.read("ax.query")).data["request_id"]
+        self.submit("ax.elements", cmd_id=cmd, **target)
+        self.native_receipt(cmd)
+        self.submit("ax.result", request_id=query, **target)
+        self.assertIn("confirmed", (await self.read("error")).data["message"])
+        self.assertIsNone(self.session.pending_effect)
+
+    async def test_unrelated_receipt_and_raw_value_do_not_prove_edit(self):
+        cmd, query = await self.interrupted_edit()
+        self.native_receipt("unrelated")
+        self.assertEqual((await self.read("error")).data["code"], "unexpected_result")
+        self.native_snapshot("ax.result", request_id=query,
+                             elements=[dict(self.editor, value="Trip notes"), self.recipient])
+        self.assertIn("uncertain", (await self.read("error")).data["message"])
+        self.assertEqual(self.session.pending_effect.command_id, cmd)
+
+    async def test_native_receipt_does_not_follow_changed_editor(self):
+        cmd, query = await self.interrupted_edit()
+        self.native_snapshot("ax.elements", cmd_id=cmd, elements=[self.editor, self.recipient])
+        self.native_receipt(cmd)
+        self.native_snapshot("ax.result", request_id=query,
+                             elements=[dict(self.editor, ref=42), self.recipient])
+        self.assertIn("uncertain", (await self.read("error")).data["message"])
+        self.assertEqual(self.session.pending_effect.command_id, cmd)
 
     async def test_stop_after_dispatch_blocks_late_reply(self):
         self.approve(await self.review())

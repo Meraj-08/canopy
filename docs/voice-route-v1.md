@@ -50,8 +50,11 @@ while recognition is busy.
 
 A replacement request gets a fresh correlated observation. A challenge pauses
 execution. Review binds one decision to one editor, payload and target.
-After an uncertain mutation, the next voice observation can confirm text
-already present in the same scoped editor. That request performs no action.
-Missing or ambiguous evidence requires manual inspection. Stop sends no new
+After an interrupted edit, Brain checks the command-tagged AX snapshot and
+native verified readback receipt against the pending edit. A fresh voice
+observation must still match the same app, scope, editor and any bound window.
+Editor contents stay on the Mac. That request performs no action. Missing or
+ambiguous evidence requires manual inspection. A correlated partial window
+placement retains its checked inverse for explicit Undo. Stop sends no new
 desktop action. The uncertainty record is session-local and does not survive
 disconnect. Never automatically retry a write on reconnect.

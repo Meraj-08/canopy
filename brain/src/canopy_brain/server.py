@@ -98,19 +98,47 @@ class PendingEffect:
     window: int | None
     scope: str | None
     editor: AXElement | None
-    expected: str | None = field(repr=False)
+    kind: CommandKind
+    snapshot_matched: bool = False
+    confirmed: bool = False
+
+    def matches_snapshot(self, data: dict) -> bool:
+        # Late AX snapshots may corroborate this edit, never retarget a new task.
+        # AX-only observations can omit a screen capture ID. Native scope and
+        # editor references are stable only on the same AX surface.
+        if (not self.editor or not self.scope
+                or data.get("active_app") != self.app or data.get("scope_id") != self.scope
+                or (self.window is not None and type(data.get("window_id")) is not int)
+                or data.get("window_id") != self.window or data.get("scan_status") != "complete"
+                or data.get("transient_layer") or data.get("capture_held") or data.get("scope_revoked")
+                or not CanopyBrainServer._valid_voice_controls(data.get("elements"))):
+            return False
+        return any(el["ref"] == self.editor.ref and el["role"] == self.editor.role
+                   and el["label"] == self.editor.label and not el.get("secure")
+                   and not el.get("ambiguous") for el in data["elements"])
+
+    def matches_receipt(self, data: dict) -> bool:
+        # AXDesktopEffect checks the exact replacement locally, including the
+        # original selection for insertions. No editor contents cross the wire.
+        evidence = {CommandKind.TYPE: "AX selection replacement matched",
+                    CommandKind.AX_SET: "AX field value matched"}.get(self.kind)
+        return bool(self.snapshot_matched and evidence and not self.confirmed
+                    and data.get("cmd_id") == self.command_id and data.get("ok") is True
+                    and data.get("verified") is True and data.get("partial_change") is False
+                    and data.get("dispatch_certainty") == "observed_effect"
+                    and data.get("evidence") == evidence)
 
     def observed(self, session: BrainSession) -> bool:
-        # A preview cannot prove which operation produced it. Only report that
-        # the requested content is present, never infer a successful dispatch.
-        if (session.observation_id <= self.revision or session.observation_invalidated.is_set()
-                or not self.window or session.observed_window_id != self.window
+        if (not self.confirmed or session.observation_id <= self.revision
+                or session.observation_invalidated.is_set()
+                or session.observed_window_id != self.window
                 or self.app != session.active_app or not self.scope or self.scope != session.scope_id
                 or session.scan_status != "complete" or session.transient_layer
                 or not session.current_capture_binding().is_actionable or challenge_visible(session.elements)
-                or not self.editor or not self.expected or self.editor.value_preview == self.expected):
+                or not self.editor or self.editor.ambiguous):
             return False
-        return session.elements.get(self.editor.ref) == replace(self.editor, value_preview=self.expected)
+        current = session.elements.get(self.editor.ref)
+        return current is not None and replace(current, value_preview=None) == self.editor
 
 
 class BrainSession:
@@ -763,9 +791,10 @@ class BrainSession:
         # Retain uncertainty through timeout, cancellation and lost native replies.
         mutation = self.voice_v1 and not cmd.is_read_only
         if mutation:
+            editor = editor_for(self, cmd)
             self.pending_effect = PendingEffect(
                 cmd_id, revision, target, self.observed_window_id, self.scope_id,
-                editor_for(self, cmd), cmd.args.get("text" if cmd.kind == CommandKind.TYPE else "value"),
+                replace(editor, value_preview=None) if editor else None, cmd.kind,
             )
         result = await self.desktop.execute(command, permit.to_dict())
         certainty = result.get("dispatch_certainty")
@@ -777,7 +806,9 @@ class BrainSession:
         # tagged with this pending action's ID. A partial change is never a
         # success, even when native readback supports an explicit Undo.
         partial = result.get("partial_change") is True
-        if partial and (self.stopped or self.active_app != target or self.observation_id != revision + 1):
+        if partial and (self.stopped or self.active_app != target or self.observation_id != revision + 1
+                        or self.observation_invalidated.is_set()
+                        or (binding.window_id is not None and self.observed_window_id != binding.window_id)):
             result = dict(ok=False, status="stale", reason="Cannot verify the partially changed window")
             partial = False
         # A delivery acknowledgement cannot establish which app now owns focus.
@@ -789,7 +820,7 @@ class BrainSession:
             or self.active_app != (destination or target)
         ):
             result = dict(ok=False, status="stale", reason="Expected application was not observed")
-        if mutation and (certainty == "not_sent" or (
+        if mutation and (partial or certainty == "not_sent" or (
                 result["ok"] and certainty == "observed_effect" and self.observation_id == revision + 1)):
             self.pending_effect = None
         record_outcome(cmd_id, result["ok"], failed_reason=(None if result["ok"] else result.get("status")))
@@ -1414,7 +1445,7 @@ class CanopyBrainServer:
             if valid and session.pending_effect:
                 if session.pending_effect.observed(session):
                     session.pending_effect = None
-                    await voice_error("The requested text is already visible. No new action was sent.")
+                    await voice_error("The Mac confirmed the previous edit. No new action was sent.")
                 else:
                     await voice_error("The previous action is uncertain. Check the desktop before reconnecting.")
                 return
@@ -1654,7 +1685,14 @@ class CanopyBrainServer:
                         # A success acknowledgement cannot substitute for the
                         # post-action AX snapshot, including on single-step tasks.
                         env.data["verified"] = False
-                    if not session.desktop or not session.desktop.receive(env):
+                    effect = session.pending_effect
+                    confirmed = (voice and effect and last_observed_command == effect.command_id
+                                 and effect.matches_receipt(env.data))
+                    if confirmed:
+                        # Preserve the readback even if the worker is cancelled
+                        # before it can consume the native result.
+                        session.pending_effect = replace(effect, confirmed=True)
+                    if not (session.desktop and session.desktop.receive(env)) and not confirmed:
                         await emit("error", {"code": "unexpected_result", "message": "No matching action"})
                 elif env.type == "ax.invalidated":
                     if bind_observation and self.owner_token and env.session == session.session_id:
@@ -1714,6 +1752,13 @@ class CanopyBrainServer:
                         voice_frame_gen = obs_gen
                     elif bind_observation and (busy or cmd_id is not None):
                         pending = session.desktop.pending if session.desktop else None
+                        effect = session.pending_effect
+                        if (voice and effect and cmd_id == effect.command_id and cmd_id != last_observed_command
+                                and effect.matches_snapshot(env.data)):
+                            session.pending_effect = replace(effect, snapshot_matched=True)
+                            if not pending or pending[1].done():
+                                last_observed_command = cmd_id
+                                continue
                         if (not busy or not pending or pending[1].done() or env.session != session.session_id
                                 or cmd_id != pending[0] or cmd_id == last_observed_command):
                             await emit("error", {"code": "unexpected_observation",
