@@ -1271,7 +1271,8 @@ final class LiveSessionController: ObservableObject {
             do {
                 try await conn.connect(
                     mode: mode, driveConsent: driveConsent, confirmations: confirmations,
-                    reportTaskStarts: true, refreshVoice: true, lessons: !external, micAuthorized: micEnabled,
+                    reportTaskStarts: true, refreshVoice: true, lessons: !external, visualReview: !external,
+                    micAuthorized: micEnabled,
                     screenAuthorized: screenCaptureEnabled, maxSpendUSD: maxSpendUSD,
                     localOnly: localOnly, integrationMode: integrationMode,
                     expectedRouteDigest: expectedDigest, expectedProviders: selectedProviders
@@ -2161,6 +2162,10 @@ final class LiveSessionController: ObservableObject {
                                     after: action.id, capture: action.kind != "inspect" && result.ok, frameSince: cutoff)
             guard connection === conn, authority?.isActive == true, !Task.isCancelled else { return await reconcile() }
             try await conn.sendActionResult(id: action.id, result: result)
+            if ["reviewed_click", "reviewed_drag"].contains(action.kind),
+               result.dispatchCertainty == .possiblySent, connection === conn {
+                emergencyStop(reason: "Visual effect uncertain. Check the window before continuing.", interrupted: true)
+            }
         } catch {
             if error is CancellationError, authority?.isActive == false, executor.interruptedEdit != nil {
                 await reconcile()

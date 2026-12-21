@@ -298,6 +298,7 @@ public actor BrainConnection {
         reportTaskStarts: Bool = false,
         refreshVoice: Bool = false,
         lessons: Bool = false,
+        visualReview: Bool = false,
         micAuthorized: Bool = false,
         screenAuthorized: Bool = false,
         maxSpendUSD: Double? = nil,
@@ -339,6 +340,11 @@ public actor BrainConnection {
                 "privacy.shield", "budget.guard", "capture.invalidation", "planner.model.switch"
             ] + (lessons ? ["lesson.v1"] : []) + (reportTaskStarts ? ["task.started"] : []) + (refreshVoice ? ["voice.observe", "voice.route.v1"] : [])
         ]
+        if visualReview, mode == .drive, driveConsent, confirmations, ownerToken?.isEmpty == false,
+           var features = payload["capabilities"] as? [String] {
+            features.append("visual.review.v1")
+            payload["capabilities"] = features
+        }
         let hintCapabilities = ["realtime.hints.v1", "realtime.hints.text.v1"]
         if writtenHintOnly { payload["capabilities"] = hintCapabilities }
         if let targetApp { payload["target_app"] = targetApp }

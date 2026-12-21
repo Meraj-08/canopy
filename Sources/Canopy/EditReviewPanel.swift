@@ -34,7 +34,7 @@ final class EditReviewPanel {
                         current: @MainActor () -> Bool) async -> Bool {
         guard panel == nil, let image = NSImage(data: preview.frame.jpeg), current() else { return false }
         var answer: Bool?
-        present(title: "Canopy · Review visual action", reply: { answer = $0 }) { finish in
+        present(title: "Canopy · Review visual action", size: CGSize(width: 540, height: 510), reply: { answer = $0 }) { finish in
             VStack(alignment: .leading, spacing: 8) {
                 Text(verbatim: preview.frame.scope.bundle + " · window " + String(preview.frame.scope.windowID))
                     .font(.caption)
@@ -58,6 +58,10 @@ final class EditReviewPanel {
                             context.stroke(path, with: .color(.yellow), lineWidth: 2)
                         }
                     }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                HStack(spacing: 12) {
+                    GestureDetail(image: image, preview: preview, point: preview.start)
+                    if let end = preview.end { GestureDetail(image: image, preview: preview, point: end) }
+                }
                 ScrollView {
                     Text(verbatim: (preview.end == nil ? "Click “" : preview.target == "selection" ? "Select “" : "Adjust “") + preview.target +
                          "”\nExpected result “" + preview.effect + "”").font(.body.monospaced())
@@ -68,7 +72,7 @@ final class EditReviewPanel {
                     Button("Decline") { finish(false) }
                     Button("Allow once") { finish(true) }.buttonStyle(.borderedProminent)
                 }
-            }.padding(14).frame(width: 460, height: 335)
+            }.padding(14).frame(width: 540, height: 510)
         }
         let original = panel
         detector.setReviewWindow(windowNumber)
@@ -122,11 +126,12 @@ final class EditReviewPanel {
         }
     }
 
-    private func present<Content: View>(title: String, reply: @escaping @MainActor (Bool) -> Void,
+    private func present<Content: View>(title: String, size: CGSize = CGSize(width: 460, height: 335),
+                                       reply: @escaping @MainActor (Bool) -> Void,
                                        content: (@escaping @MainActor (Bool) -> Void) -> Content) {
         dismiss()
         let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 460, height: 335),
+            contentRect: NSRect(origin: .zero, size: size),
             styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false
         )
         panel.title = title
@@ -149,6 +154,24 @@ final class EditReviewPanel {
             guard !Task.isCancelled else { return }
             finish(false)
         }
+    }
+}
+
+/// Local full-resolution crop centered at the approved JPEG pixel.
+private struct GestureDetail: View {
+    let image: NSImage
+    let preview: GesturePreview
+    let point: CGPoint
+
+    var body: some View {
+        let size = preview.frame.imageSizePx
+        Image(nsImage: image).resizable()
+            .frame(width: size.width, height: size.height)
+            .offset(x: size.width / 2 - point.x, y: size.height / 2 - point.y)
+            .frame(width: 230, height: 68)
+            .clipped()
+            .overlay(Circle().stroke(.yellow, lineWidth: 2).frame(width: 18, height: 18))
+            .accessibilityLabel("Target at pixel \(Int(point.x)), \(Int(point.y))")
     }
 }
 

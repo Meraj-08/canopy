@@ -837,7 +837,8 @@ public final class DesktopActionExecutor {
         visualFrame = nil
         switch operation {
         case .selection:
-            guard let field = focused, field.editable, isObservedEditor(field),
+            guard let field = focused, field.string(kAXRoleAttribute) == kAXTextAreaRole,
+                  field.editable, isObservedEditor(field),
                   field.element(kAXWindowAttribute) == window, let old = field.selectedRange,
                   let text = field.read(kAXValueAttribute) as? String,
                   let first = field.character(at: points[0]), let last = field.character(at: points[1]),
