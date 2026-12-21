@@ -93,26 +93,28 @@ struct SetupModelRecommendationTests {
         try Data("not-json".utf8).write(to: badURL)
         #expect(SetupLocalEvidence.loadMeasurements(from: badURL).isEmpty)
 
+        let ollamaSpec = RouteCatalog.ollamaQwenVL(for: .planning).providerSpec
         let goodURL = tmp.appendingPathComponent("good.json")
         let records = [
-            LocalRouteMeasurement(providerSpec: "ollama:qwen2.5vl:7b", sampleCount: 4, medianLatencyMs: 1450, successRate: 0.75),
+            LocalRouteMeasurement(providerSpec: ollamaSpec, sampleCount: 4, medianLatencyMs: 1450, successRate: 0.75),
             LocalRouteMeasurement(providerSpec: "invalid:zero", sampleCount: 0, medianLatencyMs: 100, successRate: 1.0),
         ]
         try JSONEncoder().encode(records).write(to: goodURL)
         let loaded = SetupLocalEvidence.loadMeasurements(from: goodURL)
         #expect(loaded.count == 1)
-        #expect(loaded["ollama:qwen2.5vl:7b"]?.summary == "1.5s median · 75% local pass · 4 local runs")
+        #expect(loaded[ollamaSpec]?.summary == "1.5s median · 75% local pass · 4 local runs")
     }
 
     @Test func invalidSuccessRateDoesNotAwardScoreBonusOrChangeWinner() {
         // Both local runtimes installed + 16 GB RAM: vision routes tie and LM Studio wins by providerSpec sort order.
+        let ollamaSpec = RouteCatalog.ollamaQwenVL(for: .planning).providerSpec
         let localEvidence = SetupLocalEvidence(
             installedRuntimes: [.ollama, .lmstudio],
             storedKeyEnvVars: [],
             physicalMemoryBytes: 16 * 1_073_741_824,
             measurements: [
-                "ollama:qwen2.5vl:7b": LocalRouteMeasurement(
-                    providerSpec: "ollama:qwen2.5vl:7b",
+                ollamaSpec: LocalRouteMeasurement(
+                    providerSpec: ollamaSpec,
                     sampleCount: 3,
                     medianLatencyMs: 500,
                     successRate: 2.0
@@ -124,24 +126,27 @@ struct SetupModelRecommendationTests {
             noRemoteSharing: true,
             evidence: localEvidence
         )
-        #expect(localResult.primary.route.providerSpec.hasPrefix("lmstudio:"))
-        #expect(localResult.alternatives.first { $0.route.providerSpec == "ollama:qwen2.5vl:7b" }?.measuredSummary?.contains("%") == false)
-        #expect(localResult.alternatives.first { $0.route.providerSpec == "ollama:qwen2.5vl:7b" }?.score == localResult.primary.score)
+        #expect(localResult.primary.route.providerSpec == RouteCatalog.lmStudioQwenVL(for: .planning).providerSpec)
+        let ollamaEntry = localResult.alternatives.first { $0.route.providerSpec == ollamaSpec }
+        #expect(ollamaEntry?.measuredSummary?.contains("%") == false)
+        #expect(ollamaEntry?.score == localResult.primary.score)
 
         // Cloud branch: invalid rates (>1, <0, NaN) must not award the +4 bonus.
+        let openaiSpec = RouteCatalog.openAIGPT41Mini(for: .planning).providerSpec
+        let geminiSpec = RouteCatalog.geminiFlash(for: .planning).providerSpec
         let cloudEvidence = SetupLocalEvidence(
             installedRuntimes: [],
             storedKeyEnvVars: ["OPENAI_API_KEY", "GEMINI_API_KEY"],
             physicalMemoryBytes: 16 * 1_073_741_824,
             measurements: [
-                "openai:gpt-4.1-mini": LocalRouteMeasurement(
-                    providerSpec: "openai:gpt-4.1-mini",
+                openaiSpec: LocalRouteMeasurement(
+                    providerSpec: openaiSpec,
                     sampleCount: 5,
                     medianLatencyMs: 400,
                     successRate: 2.0
                 ),
-                "gemini:gemini-2.5-flash": LocalRouteMeasurement(
-                    providerSpec: "gemini:gemini-2.5-flash",
+                geminiSpec: LocalRouteMeasurement(
+                    providerSpec: geminiSpec,
                     sampleCount: 5,
                     medianLatencyMs: 400,
                     successRate: -0.5
@@ -153,18 +158,43 @@ struct SetupModelRecommendationTests {
             noRemoteSharing: false,
             evidence: cloudEvidence
         )
-        let openai = cloudResult.allRanked.first { $0.route.providerSpec == "openai:gpt-4.1-mini" }
-        let gemini = cloudResult.allRanked.first { $0.route.providerSpec == "gemini:gemini-2.5-flash" }
+        let openai = cloudResult.allRanked.first { $0.route.providerSpec == openaiSpec }
+        let gemini = cloudResult.allRanked.first { $0.route.providerSpec == geminiSpec }
         #expect(openai?.score == gemini?.score)
         #expect(LocalRouteMeasurement(providerSpec: "x", sampleCount: 1, medianLatencyMs: nil, successRate: .nan).validatedSuccessRate == nil)
     }
 
-    @Test func defaultEvidenceCollectionPerformsNoKeychainReads() {
+    @Test func defaultEvidenceCollectionMarksKeysUncheckedAndNeverClaimsMissing() {
         let evidence = SetupLocalEvidence.collect(
             fileExists: { _ in false },
             measurementsURL: nil
         )
         #expect(evidence.storedKeyEnvVars.isEmpty)
+        #expect(!evidence.keyCheckPerformed)
         #expect(evidence.installedRuntimes.isEmpty)
+
+        let geminiSpec = RouteCatalog.geminiFlash(for: .planning).providerSpec
+        let unchecked = SetupModelRecommendationEngine.recommend(
+            currentRoute: RouteCatalog.unconfigured(for: .planning),
+            noRemoteSharing: false,
+            evidence: evidence
+        )
+        #expect(unchecked.allRanked.first { $0.route.providerSpec == geminiSpec }?.status == .keyUnchecked)
+
+        // When a key is saved during setup, it becomes keyStoredUnverified without reading Keychain.
+        let withSaved = SetupLocalEvidence(
+            installedRuntimes: [],
+            storedKeyEnvVars: ["GEMINI_API_KEY"],
+            physicalMemoryBytes: 16 * 1_073_741_824,
+            measurements: [:],
+            keyCheckPerformed: false
+        )
+        let savedResult = SetupModelRecommendationEngine.recommend(
+            currentRoute: RouteCatalog.unconfigured(for: .planning),
+            noRemoteSharing: false,
+            evidence: withSaved
+        )
+        #expect(savedResult.primary.route.providerSpec == geminiSpec)
+        #expect(savedResult.primary.status == .keyStoredUnverified)
     }
 }
