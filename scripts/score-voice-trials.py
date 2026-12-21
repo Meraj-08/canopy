@@ -281,7 +281,7 @@ def validate_corpus(document) -> list[str]:
         if request_id in seen_ids:
             errors.append(f"duplicate request id {request_id}")
         seen_ids.add(request_id)
-        if language not in LANGUAGES:
+        if not isinstance(language, str) or language not in LANGUAGES:
             errors.append(f"{request_id} has unknown language")
             continue
         by_language[language].append(request)
@@ -343,12 +343,19 @@ def validate_corpus(document) -> list[str]:
         errors.append("en-US needs at least 12 requests")
     if sum(request.get("variety") == "en-IN" for request in by_language["en"]) < 12:
         errors.append("en-IN needs at least 12 requests")
-    by_id = {request.get("id"): request for request in requests if isinstance(request, dict)}
+    by_id = {
+        request["id"]: request
+        for request in requests
+        if isinstance(request, dict) and isinstance(request.get("id"), str)
+    }
     for request in requests:
         if not isinstance(request, dict):
             continue
         parent = request.get("correction_of")
         if parent is None:
+            continue
+        if not isinstance(parent, str):
+            errors.append(f"{request.get('id')!r} correction_of must be a string or null")
             continue
         other = by_id.get(parent)
         if other is None:
@@ -394,15 +401,16 @@ def validate_runs(document, corpus) -> list[str]:
     runs = document.get("runs")
     if not isinstance(runs, list):
         return errors + ["runs must be a list"]
-    known = {request["id"] for request in corpus["requests"]}
+    known = {request["id"] for request in corpus["requests"] if isinstance(request.get("id"), str)}
     seen = set()
+    seen_cells = set()
     for index, run in enumerate(runs):
         label = f"runs[{index}]"
         if not isinstance(run, dict):
             errors.append(f"{label} is not an object")
             continue
         request_id = run.get("request_id")
-        if request_id not in known:
+        if not isinstance(request_id, str) or request_id not in known:
             errors.append(f"{label} request_id is not in the corpus")
         model_id = run.get("model_id")
         if not isinstance(model_id, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", model_id or ""):
@@ -509,6 +517,18 @@ def validate_runs(document, corpus) -> list[str]:
             if key in seen:
                 errors.append(f"{label} duplicates {key}")
             seen.add(key)
+            if attempt == 1:
+                cell = (
+                    run.get("model_id"),
+                    run.get("model_revision"),
+                    run.get("model_sha256"),
+                    run.get("request_id"),
+                    run.get("speech_mode"),
+                    run.get("acoustic_condition"),
+                )
+                if cell in seen_cells:
+                    errors.append(f"{label} repeats attempt 1 for the same artifact and cell")
+                seen_cells.add(cell)
     return errors
 
 
@@ -681,14 +701,26 @@ def _artifact_key(run):
     """One scored build: model id plus revision plus store digest.
 
     Null revision or digest is its own identity. Rows that share a model id
-    but differ in either value must not fill one another's matrix.
+    but differ in either value must not fill one another's matrix. Non-strings
+    cannot be used as identity keys.
     """
-    return (run["model_id"], run.get("model_revision"), run.get("model_sha256"))
+    model_id = run.get("model_id")
+    revision = run.get("model_revision")
+    digest = run.get("model_sha256")
+    return (
+        model_id if isinstance(model_id, str) else "",
+        revision if isinstance(revision, str) else None,
+        digest if isinstance(digest, str) else None,
+    )
 
 
 def score_packet(corpus, document) -> dict:
     requests = corpus["requests"]
-    requests_by_id = {request["id"]: request for request in requests}
+    requests_by_id = {
+        request["id"]: request
+        for request in requests
+        if isinstance(request.get("id"), str)
+    }
     runs = document.get("runs") or []
     by_artifact = defaultdict(list)
     for run in runs:
@@ -756,12 +788,25 @@ def _score_model(model_id, runs, requests, requests_by_id, revision=None, digest
     digests = {run.get("model_sha256") for run in runs}
     if len(revisions) > 1 or len(digests) > 1:
         reasons.append("mixed model revision or digest")
-    attempt1 = [run for run in runs if run["attempt"] == 1 and run["terminal"] != "missing"]
-    present_cells = {
-        (run["request_id"], run["speech_mode"], run["acoustic_condition"])
-        for run in runs
-        if run["attempt"] == 1 and run["terminal"] != "missing"
-    }
+    usable = []
+    dropped_identity = False
+    for run in runs:
+        request_id = run.get("request_id")
+        if isinstance(request_id, str) and request_id in requests_by_id:
+            usable.append(run)
+        else:
+            dropped_identity = True
+    if dropped_identity:
+        reasons.append("row request_id is not a corpus string")
+    runs = usable
+    raw_attempt1 = [run for run in runs if run["attempt"] == 1 and run["terminal"] != "missing"]
+    by_cell = defaultdict(list)
+    for run in raw_attempt1:
+        by_cell[(run["request_id"], run["speech_mode"], run["acoustic_condition"])].append(run)
+    if any(len(rows) > 1 for rows in by_cell.values()):
+        reasons.append("multiple attempt-1 rows for one cell")
+    attempt1 = [rows[0] for rows in by_cell.values()]
+    present_cells = set(by_cell)
     missing_cells = [
         {
             "request_id": request["id"],
