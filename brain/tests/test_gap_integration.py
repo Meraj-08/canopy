@@ -27,6 +27,7 @@ class GapIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.session.review.resolve(Envelope("confirm.reply", {
                 "review_id": request.data["review_id"], "approved": True,
                 "target_app": self.session.active_app, "capture_generation": 10,
+                "window_id": 404,
                 "elements": [self.field.safe_summary()],
             }))
 

@@ -247,6 +247,9 @@ class CaptureContractTests(unittest.IsolatedAsyncioTestCase):
             target_app=APP,
             elements=[field],
             capture_generation=hold_gen + 1,
+            window_id=404,
+            display_id=2,
+            display_scale=2.0,
         )
         # Because this turn is image_required and no post-hold matched frame arrived yet,
         # process_command blocks dispatch rather than reusing the pre-hold frame!
