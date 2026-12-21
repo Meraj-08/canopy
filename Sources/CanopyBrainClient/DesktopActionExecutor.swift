@@ -173,7 +173,8 @@ public final class DesktopActionExecutor {
         repeat {
             do { try await Task.sleep(for: .milliseconds(200)) } catch { return nil }
             guard authority.activeRevision == revision, DesktopTarget.foreground() == target,
-                  let fresh = observe(matching: target), fresh.scanStatus == AXScanStatus.complete.rawValue,
+                  let fresh = observe(matching: target, adaptiveLesson: scope.bundle != VerifiedTarget.photoshop),
+                  fresh.scanStatus == AXScanStatus.complete.rawValue,
                   fresh.scopeID == identity, lessonDocumentID == document, boundScope == scope,
                   !hasSecureControl, !requiresHuman, activeLayer == nil,
                   DesktopTarget.foreground() == target, authority.activeRevision == revision else { return nil }
@@ -224,12 +225,17 @@ public final class DesktopActionExecutor {
     }
 
     package func nativeLessonControl(ref: Int) -> Bool {
-        guard lessonGuidanceFrame(ref: ref) != nil, let window, let app,
+        guard lessonGuidanceFrame(ref: ref) != nil, let chain = ancestry[ref] else { return false }
+        return VerifiedTarget.nativeLessonAncestry(chain.map { $0.string(kAXRoleAttribute) })
+    }
+
+    private func adaptiveLessonControl(ref: Int, in scope: WindowCaptureScope) -> Bool {
+        guard scanStatus == .complete, let app, let window,
               let handle = handles[ref], let snapshot = snapshots[ref],
-              handle.rawLabel == snapshot.label,
-              handle.element(kAXWindowAttribute) == window,
+              handle.rawLabel == snapshot.label, handle.element(kAXWindowAttribute) == window,
+              AXTreeCrawler.frameAttribute(window) == scope.bounds,
               let chain = path(handle, through: window), chain == ancestry[ref],
-              VerifiedTarget.nativeLessonAncestry(chain.map { $0.string(kAXRoleAttribute) }) else { return false }
+              VerifiedTarget.adaptiveLessonAncestry(chain.map { $0.string(kAXRoleAttribute) }) else { return false }
         return chain.allSatisfy { element in
             var pid: pid_t = 0
             return AXUIElementGetPid(element, &pid) == .success && pid == app.processIdentifier &&
@@ -416,6 +422,7 @@ public final class DesktopActionExecutor {
         if snapshots[ref]?.role == kAXButtonRole {
             guard let handle = handles[ref], handle.bool(kAXEnabledAttribute) == true else { return nil }
         }
+        guard scope.bundle == VerifiedTarget.photoshop || adaptiveLessonControl(ref: ref, in: scope) else { return nil }
         return frame
     }
 
@@ -439,7 +446,8 @@ public final class DesktopActionExecutor {
     }
 
     public func observe(bundleID: String? = nil, mediaRequirement: MediaRequirement = .axSufficient,
-                        matching expected: DesktopTarget? = nil, allowWindowChange: Bool = false) -> DesktopObservation? {
+                        matching expected: DesktopTarget? = nil, allowWindowChange: Bool = false,
+                        adaptiveLesson: Bool = false) -> DesktopObservation? {
         self.mediaRequirement = mediaRequirement
         visualFrame = nil
         lessonStatusVerified = false
@@ -634,6 +642,9 @@ public final class DesktopActionExecutor {
             boundScope = VerifiedTarget.resolve(scope)
             lessonStatusVerified = lessonDocumentID != nil && !visualHold && status == .complete &&
                 elements.filter { $0.role == kAXStaticTextRole && $0.label == "Background Removed" }.count == 1
+        } else if adaptiveLesson, mediaRequirement == .axSufficient, let scope = boundScope, scope.windowID == 0,
+                  let resolved = VerifiedTarget.adaptiveAXScope(scope) {
+            boundScope = resolved
         }
         return .init(bundleID: bundle, elements: visualHold ? [] : elements, scopeID: scopeID,
                      scanStatus: (visualHold ? AXScanStatus.unavailable : status).rawValue, layer: layerRole)

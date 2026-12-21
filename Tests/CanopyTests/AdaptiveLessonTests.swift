@@ -59,6 +59,24 @@ struct AdaptiveLessonTests {
         #expect(try lesson.accept(update("completed")) == true)
     }
 
+    @Test func bothWorkspaceControlsMustRemainLiveEvenWhenOnlyOneIsHighlighted() throws {
+        let toolbar = button(.hideToolbar, ref: 3, x: 20)
+        let sidebar = button(.showSidebar, ref: 2, x: 100)
+        let next = try #require(sample([toolbar, sidebar]))
+        #expect(next.control == sidebar)
+        #expect(next.evidenceControls == [toolbar, sidebar])
+        let sidebarFrame = LessonSample.frame(of: sidebar)
+        #expect(!next.liveControlsMatch { $0 == sidebar.ref ? sidebarFrame : nil })
+
+        let hiddenSidebar = button(.hideSidebar, ref: 4, x: 100)
+        let completed = try #require(sample([toolbar, hiddenSidebar], generation: 2))
+        #expect(completed.step == .completed)
+        let toolbarFrame = LessonSample.frame(of: toolbar)
+        #expect(completed.liveControlsMatch { $0 == toolbar.ref ? toolbarFrame : sidebarFrame })
+        #expect(!completed.liveControlsMatch { $0 == toolbar.ref ? toolbarFrame.offsetBy(dx: 1, dy: 0) : sidebarFrame })
+        #expect(!completed.liveControlsMatch { $0 == hiddenSidebar.ref ? sidebarFrame : nil })
+    }
+
     @Test func pausesAndReanchorsWithoutClaimingCompletion() throws {
         let toolbar = button(.showToolbar, ref: 1, x: 20)
         let sidebar = button(.showSidebar, ref: 2, x: 100)

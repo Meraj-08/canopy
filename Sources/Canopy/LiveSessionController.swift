@@ -1020,7 +1020,8 @@ final class LiveSessionController: ObservableObject {
         }
         guard let target, pinnedBackground || allowWindowChange || foreground() == target,
               let observation = executor.observe(mediaRequirement: mediaRequirement, matching: target,
-                                                 allowWindowChange: allowWindowChange),
+                                                 allowWindowChange: allowWindowChange,
+                                                 adaptiveLesson: lesson.map { $0.workflow != .photoshop } ?? false),
               let observed = executor.observedTarget, pinnedBackground || foreground() == observed
         else {
             if mediaRequirement == .imageRequired {
@@ -1750,7 +1751,7 @@ final class LiveSessionController: ObservableObject {
               executor.lessonDocumentID == sample.document, !executor.hasSecureControl,
               executor.currentCaptureBinding.windowID == sample.window,
               executor.captureGeneration == sample.generation,
-              executor.lessonGuidanceFrame(ref: sample.control.ref) == sample.frame,
+              sample.liveControlsMatch({ executor.lessonGuidanceFrame(ref: $0) }),
               windowStream?.consentIsCurrent != false else { return false }
         return true
     }
@@ -1808,7 +1809,7 @@ final class LiveSessionController: ObservableObject {
                 if .now >= refresh || !self.lessonTargetCurrent(sample) || !self.lessonCueCurrent(sample) {
                     // Renew only after a fresh AX scan of the exact same control.
                     guard let executor = self.executor, let target = self.boundTarget,
-                          let observation = executor.observe(matching: target),
+                          let observation = executor.observe(matching: target, adaptiveLesson: sample.workflow != .photoshop),
                           let updated = self.lessonSample(observation, executor),
                           self.lessonTargetCurrent(updated) else {
                         return self.emergencyStop(reason: "The control is no longer visible. Check the current window.")
@@ -1887,10 +1888,13 @@ final class LiveSessionController: ObservableObject {
 
     private func lessonSample(_ observation: DesktopObservation, _ executor: DesktopActionExecutor) -> LessonSample? {
         guard let workflow = lesson?.workflow, workflow.supports(observation.bundleID), observation.scanStatus == "complete",
-              observation.layer == nil, let document = executor.lessonDocumentID else { return nil }
-        return LessonSample(scope: observation.scopeID, document: document, binding: executor.currentCaptureBinding,
-                            elements: observation.elements, statusVerified: executor.lessonStatusVerified,
-                            workflow: workflow, bundle: observation.bundleID)
+              observation.layer == nil, let document = executor.lessonDocumentID,
+              let sample = LessonSample(scope: observation.scopeID, document: document,
+                                        binding: executor.currentCaptureBinding, elements: observation.elements,
+                                        statusVerified: executor.lessonStatusVerified, workflow: workflow,
+                                        bundle: observation.bundleID),
+              sample.liveControlsMatch({ executor.lessonGuidanceFrame(ref: $0) }) else { return nil }
+        return sample
     }
 
     private func handleLesson(_ event: LessonEvent) async {

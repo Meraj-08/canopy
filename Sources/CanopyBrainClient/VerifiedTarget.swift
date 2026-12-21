@@ -51,9 +51,21 @@ enum VerifiedTarget {
         return Data(HMAC<SHA256>.authenticationCode(for: Data(identity.utf8), using: salt)).base64EncodedString()
     }
 
+    static func adaptiveAXScope(_ scope: WindowCaptureScope, resolving: (WindowCaptureScope) -> WindowCaptureScope? = resolve)
+        -> WindowCaptureScope? {
+        guard scope.bundle != photoshop, LessonWorkflow.allCases.contains(where: { $0.supports(scope.bundle) }) else {
+            return nil
+        }
+        return resolving(scope)
+    }
+
     static func resolve(_ scope: WindowCaptureScope) -> WindowCaptureScope? {
         guard let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                     kCGNullWindowID) as? [[String: Any]] else { return nil }
+        return resolve(scope, rows: rows)
+    }
+
+    static func resolve(_ scope: WindowCaptureScope, rows: [[String: Any]]) -> WindowCaptureScope? {
         let ids = rows.compactMap { row -> UInt32? in
             guard row[kCGWindowOwnerPID as String] as? pid_t == scope.pid,
                   row[kCGWindowLayer as String] as? Int == 0,
@@ -97,8 +109,12 @@ enum VerifiedTarget {
         return roles.dropFirst().dropLast().allSatisfy { ["AXGroup", "AXStatusBar", "AXStatusItem"].contains($0) }
     }
 
+    static func adaptiveLessonAncestry(_ roles: [String]) -> Bool {
+        roles.first == "AXButton" && roles.last == "AXWindow" && !roles.contains("AXWebArea")
+    }
+
     static func nativeLessonAncestry(_ roles: [String]) -> Bool {
-        guard roles.first == "AXButton", roles.last == "AXWindow" else { return false }
+        guard adaptiveLessonAncestry(roles) else { return false }
         let containers = roles.dropFirst().dropLast()
         return containers.contains("AXToolbar") &&
             containers.allSatisfy { $0 == "AXToolbar" || $0 == "AXGroup" }

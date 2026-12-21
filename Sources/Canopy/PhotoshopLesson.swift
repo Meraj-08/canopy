@@ -16,6 +16,7 @@ struct LessonSample: Equatable {
     let frame: CGRect
     let remaining: Set<LessonStep>
     let clickTargets: [LessonStep: AXElementSnapshot]
+    let evidenceControls: [AXElementSnapshot]
 
     init?(scope: UUID, document: String, binding: CaptureGrantBinding,
           elements: [AXElementSnapshot], statusVerified: Bool,
@@ -28,6 +29,7 @@ struct LessonSample: Equatable {
         let control: AXElementSnapshot
         var remaining = Set<LessonStep>()
         var clickTargets: [LessonStep: AXElementSnapshot] = [:]
+        var evidenceControls: [AXElementSnapshot] = []
         func usable(_ element: AXElementSnapshot, button: Bool) -> Bool {
             element.enabled == button && element.ambiguous != true &&
                 element.role == (button ? "AXButton" : "AXStaticText") &&
@@ -45,6 +47,7 @@ struct LessonSample: Equatable {
             guard let candidate = steps.last(where: { visible[$0] != nil }), let element = visible[candidate],
                   candidate != .completed || (statusVerified && visible[.removeBackground] == nil) else { return nil }
             (step, control) = (candidate, element)
+            evidenceControls.append(element)
             if candidate != .completed { clickTargets[candidate] = element }
         } else {
             let buttons = workflow.buttons
@@ -59,6 +62,7 @@ struct LessonSample: Equatable {
                     clickTargets[button] = element
                 }
                 controls[button] = element
+                evidenceControls.append(element)
             }
             step = buttons.first(where: { remaining.contains($0) }) ?? .completed
             guard let element = controls[step == .completed ? last : step] else { return nil }
@@ -75,6 +79,7 @@ struct LessonSample: Equatable {
         self.control = control
         self.remaining = remaining
         self.clickTargets = clickTargets
+        self.evidenceControls = evidenceControls
         frame = CGRect(x: control.frame[0], y: control.frame[1], width: control.frame[2], height: control.frame[3])
     }
 
@@ -96,6 +101,12 @@ struct LessonSample: Equatable {
 
     static func frame(of control: AXElementSnapshot) -> CGRect {
         CGRect(x: control.frame[0], y: control.frame[1], width: control.frame[2], height: control.frame[3])
+    }
+
+    func liveControlsMatch(_ frameForRef: (Int) -> CGRect?) -> Bool {
+        evidenceControls.allSatisfy { control in
+            frameForRef(control.ref) == Self.frame(of: control)
+        }
     }
 
     func clickedStep(at point: CGPoint) -> LessonStep? {
