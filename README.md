@@ -18,27 +18,7 @@
 - **Review proposed edits.** Inspect the target and text, then approve once or decline.
 - **Check the result.** Open Task history to see what Canopy verified and return to the conversation.
 
-![How Canopy works. Pip matches “scroll down” to a local shortcut. The Mac checks the mode, risk and target window before allowing one scroll.](docs/images/canopy-scroll.png)
-
-In **Background** mode, `scroll down` skips the planner. Canopy checks that the same scrollbar moved down before marking the step **Verified**. [Try this example](#follow-one-request-from-intent-to-result).
-
-<details>
-<summary><strong>See the other path — editing a note</strong></summary>
-
-![A planner proposes adding a rain plan to Weekend notes. Canopy pauses for review and leaves the note unchanged.](docs/images/canopy-edit.png)
-
-Ask Pip to **“Add the rain plan below the meeting point.”** When a supported edit needs approval, choose **Review** to inspect the change. Canopy rechecks the editor after approval. Switching windows while review is pending invalidates the request.
-
-<p align="center">
-  <img src="website/assets/tour/panel-approval-dark.png" width="640" alt="Pip above the command panel, which is waiting for approval to add a rain plan to a document. Review and Stop are available.">
-</p>
-<p align="center"><em>The live command panel pauses a proposed edit so you can review it or stop.</em></p>
-
-</details>
-
-To cancel pending work, choose **Stop** or press **Esc twice** with the input monitor enabled. Stopping cannot undo an action that already took effect.
-
-[Modes and shortcuts](#use-canopy) · [Models and tools](#models-voice-and-integrations) · [Evidence and limits](#evidence-and-limits)
+[Example requests](#example-requests) · [Models and tools](#models-voice-and-integrations) · [Evidence and limits](#evidence-and-limits)
 
 ## Quick start
 
@@ -129,6 +109,27 @@ Choose **New Chat** or **Search conversations** in the sidebar. Type into **Send
 
 In the workspace, open **Add tools → Browser lookup…**. Enter search terms and the exact YouTube title. **Search YouTube** sends the terms to YouTube in an embedded, nonpersistent WebKit view. A single matching visible title yields a source and destination for review. Choose **Open reviewed result** to make a separate navigation and verify both the video ID and title. **Stop** or close the sheet to discard its state. Canopy refuses ambiguous or stale results and does not retry an uncertain open automatically. The exact-title and destination checks have offline fixture coverage. [Browser behavior and live qualification limits](docs/browser-qualification.md).
 
+## Example requests
+
+### Scrolling a document
+
+In **Background** mode, `scroll down` skips the planner. Canopy checks that the same scrollbar moved down before marking the step **Verified**. [Try this example](#follow-one-request-from-intent-to-result).
+
+![How Canopy works. Pip matches “scroll down” to a local shortcut. The Mac checks the mode, risk and target window before allowing one scroll.](docs/images/canopy-scroll.png)
+
+### Editing a note
+
+Ask Pip to **“Add the rain plan below the meeting point.”** When a supported edit needs approval, choose **Review** to inspect the change. Canopy rechecks the editor after approval. Switching windows while review is pending invalidates the request.
+
+![A planner proposes adding a rain plan to Weekend notes. Canopy pauses for review and leaves the note unchanged.](docs/images/canopy-edit.png)
+
+To cancel pending work, choose **Stop** or press **Esc twice** with the input monitor enabled. Stopping cannot undo an action that already took effect.
+
+<p align="center">
+  <img src="website/assets/tour/panel-approval-dark.png" width="640" alt="Pip above the command panel, which is waiting for approval to add a rain plan to a document. Review and Stop are available.">
+</p>
+<p align="center"><em>The live command panel pauses a proposed edit so you can review it or stop.</em></p>
+
 ## Privacy and storage
 
 Check **Diagnostics…** from the workspace or leaf menu, or **Settings → Diagnostics & data recipients…**. It reports known grants, route and sharing state. **Copy support report** copies allowlisted diagnostic fields without goals, replies, Accessibility content, private paths, credentials or media.
@@ -200,7 +201,7 @@ In a disposable, scrollable document, choose **Background**, enter exactly `scro
 | **Observed result** | The executor reads the control again and returns evidence tied to that command. A position that did not change cannot prove that the document scrolled. |
 | **Changed window or Stop** | If the target changes before dispatch or you stop before input, Canopy invalidates pending work. If input already landed, inspect the document for the effect. A lost acknowledgement or an uncertain effect does not trigger a repeat. |
 
-For the [note edit](#features), Canopy rechecks the process, window, editor, selection and original text before writing. The screenshot shows the review pause. The [recorded interactive TextEdit retest](docs/live-execution.md#p0-test-results) stopped before the write because it could not revalidate its blank target.
+For the [note edit](#editing-a-note), Canopy rechecks the process, window, editor, selection and original text before writing. The screenshot shows the review pause. The [recorded interactive TextEdit retest](docs/live-execution.md#p0-test-results) stopped before the write because it could not revalidate its blank target.
 
 ### Where planning and execution happen
 
