@@ -177,15 +177,15 @@ class TestDoctorReadiness(unittest.TestCase):
     def test_doctor_signing_and_bundle_layout_caveats(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             bundle_dir = Path(tmp)
-            bundle = _make_synthetic_bundle(
-                bundle_dir,
+            model_only = _make_synthetic_bundle(
+                bundle_dir / "model-only",
                 "Canopy",
-                include_whisper_bin=True,
-                include_whisper_model=False,
+                include_whisper_bin=False,
+                include_whisper_model=True,
                 sign=False,
             )
             adhoc = cli.collect_doctor_report(
-                app_bundle=bundle,
+                app_bundle=model_only,
                 python_version=(3, 12, 0),
                 in_virtualenv=True,
                 module_probe=lambda name: "1.0.0" if name in ("httpx", "websockets") else None,
@@ -198,7 +198,7 @@ class TestDoctorReadiness(unittest.TestCase):
             self.assertIn("TCC", by_id["packaging_signing"]["message"])
 
             invalid = cli.collect_doctor_report(
-                app_bundle=bundle,
+                app_bundle=model_only,
                 python_version=(3, 12, 0),
                 in_virtualenv=True,
                 module_probe=lambda name: "1.0.0" if name in ("httpx", "websockets") else None,
@@ -206,6 +206,65 @@ class TestDoctorReadiness(unittest.TestCase):
             )
             invalid_by_id = {c["id"]: c for c in invalid["checks"]}
             self.assertEqual(invalid_by_id["packaging_signing"]["status"], "blocked")
+
+            helper_only = _make_synthetic_bundle(
+                bundle_dir / "helper-only",
+                "Canopy",
+                include_whisper_bin=True,
+                include_whisper_model=False,
+                sign=False,
+            )
+            ok, issues = cli._check_bundle_layout(helper_only)
+            self.assertTrue(ok, issues)
+
+            legacy_pair = _make_synthetic_bundle(
+                bundle_dir / "legacy-pair",
+                "Canopy",
+                include_whisper_bin=True,
+                include_whisper_model=True,
+                sign=False,
+            )
+            ok, issues = cli._check_bundle_layout(legacy_pair)
+            self.assertTrue(ok, issues)
+
+            # Reject unsafe/partial files: non-executable helper, empty model, symlink helper.
+            nonexec = _make_synthetic_bundle(
+                bundle_dir / "nonexec",
+                "Canopy",
+                include_whisper_bin=True,
+                include_whisper_model=False,
+                sign=False,
+            )
+            (nonexec / "Contents" / "MacOS" / "whisper-cli").chmod(0o644)
+            ok, issues = cli._check_bundle_layout(nonexec)
+            self.assertFalse(ok)
+            self.assertTrue(any("not executable" in i for i in issues), issues)
+
+            empty_model = _make_synthetic_bundle(
+                bundle_dir / "empty-model",
+                "Canopy",
+                include_whisper_bin=True,
+                include_whisper_model=True,
+                sign=False,
+            )
+            (empty_model / "Contents" / "Resources" / "ggml-base.bin").write_bytes(b"")
+            ok, issues = cli._check_bundle_layout(empty_model)
+            self.assertFalse(ok)
+            self.assertTrue(any("empty" in i for i in issues), issues)
+
+            symlink_helper = _make_synthetic_bundle(
+                bundle_dir / "symlink-helper",
+                "Canopy",
+                include_whisper_bin=False,
+                include_whisper_model=False,
+                sign=False,
+            )
+            target = bundle_dir / "outside-whisper-cli"
+            _make_executable(target)
+            (symlink_helper / "Contents" / "MacOS" / "whisper-cli").symlink_to(target)
+            ok, issues = cli._check_bundle_layout(symlink_helper)
+            self.assertFalse(ok)
+            self.assertTrue(any("unsafe" in i for i in issues), issues)
 
     def test_doctor_cli_json_exit_codes(self) -> None:
         buf = io.StringIO()
