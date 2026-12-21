@@ -20,12 +20,34 @@ struct LiveSessionRuntimeTests {
         #expect(!LiveSessionController.isNewTextEditSubmission("Open TextEdit"))
     }
 
-    @Test func localStopRequiresTheWholeReviewedSubmission() {
-        #expect(LiveSessionController.localStop(" Stop! ") == .all)
-        #expect(LiveSessionController.localStop("रुको।") == .all)
-        #expect(LiveSessionController.localStop("STOP  WATCHING") == .watch)
-        #expect(LiveSessionController.localStop("Type the word stop.") == nil)
-        #expect(LiveSessionController.localStop("Don’t stop watching") == nil)
+    @Test func watchEntryRoutesBeforeBrainAcrossTheRolloutFlag() {
+        typealias Route = LiveSessionController.WatchSubmission
+        #expect(Route.classify(" Stop! ", mode: .dryRun, enabled: false) == .stopAll)
+        #expect(Route.classify("रुको।", mode: .dryRun, enabled: false) == .stopAll)
+        #expect(Route.classify("STOP  WATCHING", mode: .drive, enabled: false) == .stopWatch)
+        #expect(Route.classify("Type the word stop.", mode: .drive, enabled: true) == nil)
+        #expect(Route.classify("Open Calculator", mode: .drive, enabled: true) == nil)
+
+        let request = "Tell me if this export fails."
+        #expect(Route.classify(request, mode: .drive, enabled: true) ==
+                .offer(.export, .failureOnly, .english))
+        for text in [request, "Don’t stop watching", "Watch this"] {
+            #expect(Route.classify(text, mode: .drive, enabled: false) ==
+                    .explain("Use the Watch picker to choose a job and start watching."))
+            #expect(Route.classify(text, mode: .dryRun, enabled: true) ==
+                    .explain("Choose an active mode, then use the Watch picker to review and start watching."))
+        }
+    }
+
+    @Test func reviewedTranscriptInPreviewNeverOpensAConnectionOrArmsWatch() {
+        let session = LiveSessionController(defaults: settings, foreground: { nil })
+        session.draft.text = "Watch this build."
+        session.draft.reviewingVoice = true
+        #expect(session.submitDraft())
+        #expect(session.connectionState == .disconnected)
+        #expect(!session.isRunning)
+        #expect(session.pipWatch.phase == .closed)
+        #expect(session.conversations.selectedConversation?.entries.last?.reply?.isEmpty == false)
     }
 
     @Test func queuedAudioFailureOnlyStopsTheOriginalActiveCapture() async {

@@ -81,7 +81,8 @@ struct CanopyHUD: View {
     private var preview: Bool { liveSession.activeMode == .dryRun || liveSession.activeMode == .guide }
     private var submitTitle: String { preview ? "Preview goal" : "Run goal" }
     private var canSubmit: Bool {
-        liveSession.canSubmitDraft && !capturingVoice && draft.pendingTranscript == nil && !needsDriveConsent
+        liveSession.canSubmitDraft && !capturingVoice && draft.pendingTranscript == nil &&
+            (!needsDriveConsent || liveSession.reviewedWatchSubmission != nil)
     }
 
     private var sessionStatus: String? {
@@ -450,7 +451,7 @@ struct CanopyHUD: View {
             Button("Watch progress…") {
                 liveSession.pipWatch.prepare(liveSession.pipWatchTarget())
             }
-            .disabled(canStop)
+            .disabled(canStop || liveSession.activeMode == .dryRun)
             Button("Task History") { handoffToWorkspace(showHistory: true) }
             if liveSession.activeEntryID != nil || editor.showsRunDetails {
                 Button(editor.showsRunDetails ? "Hide task details" : "Show task details") {
@@ -617,8 +618,11 @@ struct CanopyHUD: View {
 
     private func submit() {
         guard canSubmit, draft.readyToSubmit(isPrivate: liveSession.conversations.isPrivate) else { return }
-        expanded = false
-        fieldFocused = false
+        let watchSubmission = liveSession.reviewedWatchSubmission
+        if watchSubmission == nil || watchSubmission?.isStop == true {
+            expanded = false
+            fieldFocused = false
+        }
         // Once explicitly submitted, show the command result even if admission fails.
         draft.reviewingVoice = false
         voice.reset()

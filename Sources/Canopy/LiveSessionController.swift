@@ -37,7 +37,7 @@ final class LiveSessionController: ObservableObject {
     }
 
     func pipWatchTarget() -> DesktopTarget? {
-        guard canRecord, !conversations.isPrivate else { return nil }
+        guard canRecord, activeMode != .dryRun, !conversations.isPrivate else { return nil }
         return foreground()
     }
 
@@ -79,24 +79,41 @@ final class LiveSessionController: ObservableObject {
     }
     var canSubmitDraft: Bool {
         guard hudVisible != false, draft.pendingTranscript == nil, !reviewedVoice.isActive else { return false }
-        if voiceDraftReview.stage != .editing, Self.localStop(draft.text) != nil { return true }
+        if reviewedWatchSubmission?.isStop == true { return true }
         return !nativeActionPending &&
             !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
             (voiceDraftReview.stage != .editing || VoiceDraftCommand(draft: draft.text) != nil) &&
             (!isRunning || PhotoshopLesson.acceptsTypedHandoff(draft.text, waitingForClick: canHandoffLesson))
     }
 
-    enum LocalStop: Equatable { case all, watch }
+    enum WatchSubmission: Equatable {
+        case stopAll, stopWatch
+        case explain(String)
+        case offer(PipWatchKind, PipWatchNotification, PipWatchLanguage)
 
-    static func localStop(_ text: String) -> LocalStop? {
-        let phrase = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: ".!।"))
-            .split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased()
-        switch phrase {
-        case "stop", "रुको", "बस करो": return .all
-        case "stop watching", "watch बंद करो", "देखना बंद करो": return .watch
-        default: return nil
+        static func classify(_ text: String, mode: BrainExecutionMode,
+                             enabled: Bool = PipWatchIntent.isEnabled) -> Self? {
+            switch PipWatchIntent.reviewed(text, enabled: true) {
+            case .globalStop: return .stopAll
+            case .stopWatching: return .stopWatch
+            case .propose where mode == .dryRun, .clarify where mode == .dryRun:
+                return .explain("Choose an active mode, then use the Watch picker to review and start watching.")
+            case .propose where !enabled, .clarify where !enabled:
+                return .explain("Use the Watch picker to choose a job and start watching.")
+            case .propose(let kind, let notification, let language):
+                return .offer(kind, notification, language)
+            case .clarify:
+                return .explain("Which visible export, build or download should I watch?")
+            case nil: return nil
+            }
         }
+
+        var isStop: Bool { self == .stopAll || self == .stopWatch }
+    }
+
+    var reviewedWatchSubmission: WatchSubmission? {
+        guard voiceDraftReview.stage != .editing else { return nil }
+        return WatchSubmission.classify(draft.text, mode: activeMode)
     }
 
     var canRequestUndo: Bool {
@@ -130,13 +147,16 @@ final class LiveSessionController: ObservableObject {
     }
 
     func reviewAppNotes() -> AppNotes.Review? {
-        guard activeMode == .dryRun, !isRunning, canSubmitDraft, !liveEnabled, !conversations.isPrivate else { return nil }
+        guard activeMode == .dryRun, !isRunning, canSubmitDraft, !liveEnabled,
+              reviewedWatchSubmission == nil, !conversations.isPrivate else { return nil }
         return appNotes.review(target: foreground(), goal: draft.text, isPrivate: conversations.isPrivate)
     }
 
     @discardableResult
     func submitDraftWithAppNotes(_ review: AppNotes.Review, selected: Set<UUID>) -> Bool {
-        guard canSubmitDraft, submitCommand(draft.text, mode: activeMode, notes: (review, selected)) else { return false }
+        guard canSubmitDraft else { return false }
+        if reviewedWatchSubmission != nil { return submitDraft() }
+        guard submitCommand(draft.text, mode: activeMode, notes: (review, selected)) else { return false }
         clearSubmittedDraft()
         return true
     }
@@ -238,8 +258,11 @@ final class LiveSessionController: ObservableObject {
     private lazy var overlayController = OverlayWindowController(
         target: { [weak self] in
             guard let self else { return nil }
-            guard let executor = self.executor,
+            guard self.guidanceProbeIsCurrent,
+                  let executor = self.executor,
                   let target = executor.overlayTarget(background: self.activeMode == .background) else { return nil }
+            if self.waitingForLessonClick, let sample = self.lesson?.sample,
+               !self.lessonTargetCurrent(sample) { return nil }
             // Scrolling can move a control without moving its window.
             for annotation in self.annotationStore.items {
                 if let ref = annotation.elementRef, executor.guidanceFrame(ref: ref) == nil { return nil }
@@ -737,15 +760,26 @@ final class LiveSessionController: ObservableObject {
                              notes: (AppNotes.Review, Set<UUID>)?, resuming: LessonSample? = nil,
                              requiredReviewTarget: DesktopTarget? = nil) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if notes == nil, resuming == nil, requiredReviewTarget == nil, let stop = Self.localStop(trimmed) {
-            switch stop {
-            case .all: emergencyStop(reason: "Stopped")
-            case .watch:
+        if notes == nil, resuming == nil, requiredReviewTarget == nil,
+           let watch = WatchSubmission.classify(trimmed, mode: mode) {
+            switch watch {
+            case .stopAll:
+                emergencyStop(reason: "Stopped")
+            case .stopWatch:
                 pipWatch.dismiss()
-                if !isRunning {
-                    statusLine = "Watch stopped"
-                    companion.finishTask(status: "stopped", text: statusLine, listening: isLiveStreaming)
+            case .explain(let message):
+                showWatchMessage(message, goal: trimmed, mode: mode)
+            case .offer(let kind, let notification, let language):
+                guard canRecord, !conversations.isPrivate, mode == activeMode else {
+                    showWatchMessage("Watch is unavailable during a task or in Private mode.", goal: trimmed, mode: mode)
+                    return true
                 }
+                let target = pipWatchTarget()
+                pipWatch.prepare(target, kind: kind, notification: notification, language: language)
+                let message = target?.window == nil
+                    ? "Focus the intended app and open the Watch picker to review the job."
+                    : "Review the job and choose Start watching."
+                showWatchMessage(message, goal: trimmed, mode: mode)
             }
             return true
         }
@@ -812,6 +846,16 @@ final class LiveSessionController: ObservableObject {
         lessonResume = resuming
         start(trimmed, mode: mode, target: target, notes: notes, localReview: requiredReviewTarget != nil)
         return true
+    }
+
+    private func showWatchMessage(_ message: String, goal: String, mode: BrainExecutionMode) {
+        guard !isRunning, !nativeActionPending else { return }
+        statusLine = message
+        companion.displayReply(message, listening: isLiveStreaming)
+        if beginTurn(goal: goal, target: nil, mode: mode) {
+            currentTurn?.receiveReply(message)
+            finishTurn(.completed, summary: message)
+        }
     }
 
     static func isNewTextEditSubmission(_ goal: String) -> Bool {
@@ -964,6 +1008,7 @@ final class LiveSessionController: ObservableObject {
                 emergencyStop(reason: "Screen sharing revoked", interrupted: true)
                 return
             }
+            overlayController.clearGuidance()
             endSharing()
             let gen = executor?.revokeCaptureScope() ?? 0
             let activeConn = connection
@@ -1119,6 +1164,7 @@ final class LiveSessionController: ObservableObject {
 
     private func invalidateGuidance() {
         annotationStore.clearAll()
+        if !isRunning { frameProbe = nil }
         if companion.state == .guiding {
             companion.transition(to: isLiveStreaming ? .listening : .idle,
                                  text: isLiveStreaming ? "Live voice + screen" : "Canopy ready")
@@ -1639,20 +1685,21 @@ final class LiveSessionController: ObservableObject {
 
         case .drawElement(let revision, let ref, let kind):
             guard taskStarted, activeMode == .guide, let shape = AnnotationKind(rawValue: kind),
-                  let frame = executor?.guidanceFrame(ref: ref),
-                  let rect = overlayController.elementRect(frame, revision: revision),
-                  guidanceObservationIsCurrent() else { return }
-            annotationStore.add(ScreenAnnotation(id: "element-\(ref)", kind: shape, rect: rect, elementRef: ref))
+                  guidanceObservationIsCurrent(), let frame = executor?.guidanceFrame(ref: ref),
+                  let rect = overlayController.elementRect(frame, revision: revision) else { return }
+            annotationStore.add(ScreenAnnotation(id: "element-\(ref)", kind: shape, rect: rect,
+                                                 elementRef: ref, targetRevision: revision))
             companion.transition(to: .guiding, text: "Guiding")
             overlayController.update(annotations: annotationStore.items, companion: companion)
 
         case .drawAnnotation(let revision, let id, let kind, let x, let y, let w, let h, let label):
             guard taskStarted, activeMode == .guide else { return }
             let unit = CGRect(x: x, y: y, width: w, height: h)
-            guard let rect = overlayController.annotationRect(unit, revision: revision),
-                  guidanceObservationIsCurrent() else { return }
+            guard guidanceObservationIsCurrent(),
+                  let rect = overlayController.annotationRect(unit, revision: revision) else { return }
             let mappedKind = AnnotationKind(rawValue: kind.lowercased()) ?? .circle
-            let ann = ScreenAnnotation(id: id, kind: mappedKind, rect: rect, label: label)
+            let ann = ScreenAnnotation(id: id, kind: mappedKind, rect: rect, label: label,
+                                       targetRevision: revision)
             _ = annotationStore.add(ann)
             annotationStore.pruneExpired(now: Date().timeIntervalSince1970)
             companion.transition(to: .guiding, text: label ?? "Guiding")
@@ -1724,11 +1771,10 @@ final class LiveSessionController: ObservableObject {
                 if status == "stopped" { authority?.finishInterruption() }
                 return
             }
-            if activeMode == .guide, !annotationStore.items.isEmpty {
-                _ = guidanceObservationIsCurrent()
-            }
+            let retainsGuide = activeMode == .guide && status == "preview" &&
+                !annotationStore.items.isEmpty && guidanceObservationIsCurrent()
             taskStarted = false
-            frameProbe = nil
+            if !retainsGuide { frameProbe = nil }
             takeoverDetector?.setReviewWindow(nil)
             observationWatch?.cancel()
             observationWatch = nil
@@ -1757,7 +1803,7 @@ final class LiveSessionController: ObservableObject {
             release(stopped: status == "stopped")
             // A completed Guide preview is the marker's display interval.
             // Keep the original expiry and revision. Late draws still require taskStarted.
-            let guided = activeMode == .guide && status == "preview" && !annotationStore.items.isEmpty
+            let guided = retainsGuide && !annotationStore.items.isEmpty
             if !guided { overlayController.clearGuidance() }
             statusLine = unresolved ? "A desktop change may have occurred. Check the target before trying again." : message
             isRunning = false
@@ -2031,7 +2077,7 @@ final class LiveSessionController: ObservableObject {
 
     private func lessonCueCurrent(_ sample: LessonSample) -> Bool {
         guard let revision = lessonRevision else { return false }
-        return overlayController.elementRect(sample.frame, revision: revision) != nil
+        return overlayController.isGuidePipCurrent(nearAXFrame: sample.frame, revision: revision)
     }
 
     private func waitForLessonClick(_ sample: LessonSample, renewal: Bool = false) {
@@ -2115,7 +2161,7 @@ final class LiveSessionController: ObservableObject {
 
     func requestLessonHandoff() {
         guard let conn = connection, canHandoffLesson, let sample = lesson?.sample,
-              lessonTargetCurrent(sample) else { return }
+              lessonTargetCurrent(sample), guidanceObservationIsCurrent(), lessonCueCurrent(sample) else { return }
         guard driveLessonEnabled else {
             statusLine = "Enable Drive consent and confirmations in Settings before handing over."
             return
@@ -2130,6 +2176,9 @@ final class LiveSessionController: ObservableObject {
         limitLessonTurn()
         Task {
             guard connection === conn, lessonHandoffRequested, let id = lesson?.id else { return }
+            guard lesson?.sample == sample, lessonTargetCurrent(sample), guidanceObservationIsCurrent() else {
+                return emergencyStop(reason: "The original Guide target changed before handoff.")
+            }
             do { try await conn.handoffLesson(id) }
             catch { if connection === conn { emergencyStop(reason: "Couldn’t request handoff") } }
         }
@@ -2144,6 +2193,7 @@ final class LiveSessionController: ObservableObject {
         let current = generation
         limitLessonTurn(seconds: 32)
         pendingApproval = "Review the switch to Drive"
+        overlayController.clearGuidance()
         reviewPanel.presentLesson(document: document, step: sample.step.label, effect: "", switchMode: true) {
             [weak self] approved in
             guard let self, current == self.generation else { return }
@@ -2197,9 +2247,10 @@ final class LiveSessionController: ObservableObject {
                 }
                 lesson = PhotoshopLesson(id: start.lesson_id, workflow: workflow)
             } else if start.handoff {
-                guard (lessonHandoffRequested || start.origin == "voice"),
-                      lesson?.handoff() == true, let sample = lesson?.sample,
-                      lessonTargetCurrent(sample) else { return stop() }
+                guard let sample = lesson?.sample,
+                      lessonTargetCurrent(sample), guidanceObservationIsCurrent(),
+                      (start.origin == "voice" ? lessonCueCurrent(sample) : lessonHandoffRequested),
+                      lesson?.handoff() == true else { return stop() }
                 stopWaitingForClick()
                 overlayController.clearGuidance()
                 lessonHandoffRequested = false
@@ -2246,6 +2297,7 @@ final class LiveSessionController: ObservableObject {
             pendingApproval = "Review “\(sample.control.label)” in \(appName)"
             statusLine = pendingApproval ?? ""
             companion.transition(to: .confirming, text: statusLine)
+            overlayController.clearGuidance()
             reviewPanel.presentLesson(document: location, step: sample.control.label, effect: effect,
                                       switchMode: false, appName: appName) {
                 [weak self] approved in
@@ -2330,9 +2382,13 @@ final class LiveSessionController: ObservableObject {
         }
     }
 
-    private func guidanceObservationIsCurrent() -> Bool {
+    private var guidanceProbeIsCurrent: Bool {
         guard let probe = frameProbe else { return true }
-        guard windowStream?.allowsPlan(probe) == true else {
+        return windowStream?.allowsPlan(probe) == true
+    }
+
+    private func guidanceObservationIsCurrent() -> Bool {
+        guard guidanceProbeIsCurrent else {
             overlayController.clearGuidance()
             return false
         }
