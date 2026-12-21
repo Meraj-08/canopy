@@ -18,6 +18,7 @@ from typing import Any
 
 import websockets
 
+from .audio import route
 from .audio.stream import VoiceInput
 from .audio.utterance import VoiceContext, VoiceIntentKind, classify_utterance
 from .dispatch import DesktopDispatch
@@ -1165,6 +1166,8 @@ class CanopyBrainServer:
             reply["capabilities"].append("task.started")
             if self.owner_token and "voice.observe" in requested:
                 reply["capabilities"].append("voice.observe")
+                if "voice.route.v1" in requested:
+                    reply["capabilities"].append("voice.route.v1")
         if self.owner_token:
             if (len(self.owner_token) >= 32 and self.host in LOOPBACK_HOSTS
                     and isinstance(requested, list) and "planner.model.switch" in requested):
@@ -1184,6 +1187,8 @@ class CanopyBrainServer:
         voice: VoiceInput | None = None
         task_events = False
         refresh_voice = False
+        route_required = False
+        preparation: asyncio.Task | None = None
         voice_query: str | None = None
         voice_ready: asyncio.Future[bool] | None = None
         voice_frame: int | None = None
@@ -1420,6 +1425,48 @@ class CanopyBrainServer:
             else:
                 worker = asyncio.create_task(run_speech(text, context))
 
+        async def begin_voice(data: dict, *, verified: bool) -> None:
+            nonlocal voice
+            selected = recognizer = None
+            if verified:
+                try:
+                    if not refresh_voice:
+                        raise ValueError
+                    selected = route.validate(data)
+                    recognizer = await route.prepare()
+                except Exception:
+                    await emit("error", {"code": "voice_unavailable",
+                                         "message": "Cannot verify local Whisper Base. Check speech overrides or type instead."})
+                    return
+                if session.stopped or asyncio.current_task().cancelling():
+                    return
+            voice = VoiceInput(
+                session.live,
+                on_command=lambda text: start(text, speech=True),
+                on_interrupt=interrupt,
+                on_error=voice_error,
+                on_stop=spoken_stop,
+                on_dictation=voice_dictation,
+                **({"stt": recognizer} if recognizer else {}),
+                local_only=session.local_only,
+                egress=session.egress,
+                budget=session.budget,
+            )
+            session.live.config.live_provider = voice.provider
+            state = session.live.start()
+            if not voice.start(str(data.get("language_hint", "auto")),
+                               dictation=data.get("dictation") is True):
+                await voice.stop()
+                voice = None
+                session.live.stop("unavailable")
+                await emit("error", {"code": "voice_unavailable",
+                                     "message": "Configure a local Whisper model and whisper-cli to enable voice."})
+                return
+            session.mic_authorized = True
+            if selected:
+                state.data["voice_route"] = selected
+            await emit("live.state", state.data)
+
         async def shutdown(reason: str, *, written_reply: str | None = None) -> None:
             nonlocal voice, pending_model
             model, pending_model = pending_model, None
@@ -1430,6 +1477,9 @@ class CanopyBrainServer:
             session.scroll_memory = ScrollFollowupMemory()
             pending = cancel_worker()
             jobs = voice.cancel() if voice else set()
+            if preparation and not preparation.done() and preparation is not asyncio.current_task():
+                preparation.cancel()
+                jobs.add(preparation)
             voice = None
             session.latest_frame_jpeg = None
             session.latest_frame_seq = 0
@@ -1491,6 +1541,7 @@ class CanopyBrainServer:
                     task_events = "task.started" in reply["capabilities"]
                     session.tracked_observations = task_events
                     refresh_voice = "voice.observe" in reply["capabilities"]
+                    route_required = "voice.route.v1" in reply["capabilities"]
                     switch_enabled = "planner.model.switch" in reply["capabilities"]
                     if switch_enabled:
                         session.router.before_planner_turn = apply_model_switch
@@ -1669,29 +1720,12 @@ class CanopyBrainServer:
                     if not self.owner_token or session.stopped or voice:
                         await emit("error", {"code": "inactive", "message": "Requires an idle authenticated session"})
                         continue
-                    voice = VoiceInput(
-                        session.live,
-                        on_command=lambda text: start(text, speech=True),
-                        on_interrupt=interrupt,
-                        on_error=voice_error,
-                        on_stop=spoken_stop,
-                        on_dictation=voice_dictation,
-                        local_only=session.local_only,
-                        egress=session.egress,
-                        budget=session.budget,
-                    )
-                    session.live.config.live_provider = voice.provider
-                    state = session.live.start()
-                    if not voice.start(str(env.data.get("language_hint", "auto")),
-                                       dictation=env.data.get("dictation") is True):
-                        await voice.stop()
-                        voice = None
-                        session.live.stop("unavailable")
-                        await emit("error", {"code": "voice_unavailable",
-                                             "message": "Configure a local Whisper model and whisper-cli to enable voice."})
-                        continue
-                    session.mic_authorized = True
-                    await emit("live.state", state.data)
+                    if preparation is not None:
+                        await emit("error", {"code": "inactive", "message": "Reconnect before recording again."})
+                    elif route_required or "voice_route" in env.data:
+                        preparation = asyncio.create_task(begin_voice(env.data, verified=True))
+                    else:
+                        await begin_voice(env.data, verified=False)
                 elif env.type in ("live.stop", "task.dismiss"):
                     await shutdown(env.type)
                 elif env.type == "undo.request":
