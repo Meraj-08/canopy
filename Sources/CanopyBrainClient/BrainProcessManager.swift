@@ -89,6 +89,34 @@ public struct BrainLaunchPlan: Sendable, Equatable {
     }
 }
 
+public enum SpeechHelperMode: String, Sendable, Equatable, Codable {
+    case none
+    case helperOnly = "helper-only"
+    case legacyPair = "legacy-pair"
+}
+
+public struct BundledSpeechDiscovery: Sendable, Equatable {
+    public let mode: SpeechHelperMode
+    public let helperBinaryPath: String?
+    public let bundledModelPath: String?
+    public let hasLicense: Bool
+    public let hasHelperManifest: Bool
+
+    public init(
+        mode: SpeechHelperMode,
+        helperBinaryPath: String?,
+        bundledModelPath: String?,
+        hasLicense: Bool,
+        hasHelperManifest: Bool = false
+    ) {
+        self.mode = mode
+        self.helperBinaryPath = helperBinaryPath
+        self.bundledModelPath = bundledModelPath
+        self.hasLicense = hasLicense
+        self.hasHelperManifest = hasHelperManifest
+    }
+}
+
 public enum BrainProcessError: Error, LocalizedError, Sendable, Equatable {
     case nonLoopbackHost(String)
     case invalidPort(Int)
@@ -479,20 +507,103 @@ public actor BrainProcessManager {
         )
     }
 
-    /// scripts/bundle.sh opts in via CANOPY_WHISPER_DIR. A user-configured
-    /// recognizer always takes precedence over the bundled local pair.
-    static func configureBundledSpeech(in env: inout [String: String], bundle: URL) {
-        guard env["CANOPY_STT"]?.lowercased() ?? "local" == "local",
-              env["CANOPY_WHISPER_MODEL"] == nil, env["CANOPY_WHISPER_BIN"] == nil else { return }
+    /// Inspects a Canopy app bundle's local Whisper helper layout without modifying state
+    /// or touching unverified external paths. Supports no-voice, helper-only (V04), and
+    /// legacy helper+model pair configurations.
+    public static func discoverBundledSpeech(in bundle: URL) -> BundledSpeechDiscovery {
+        let fm = FileManager.default
         let binary = bundle.appendingPathComponent("Contents/MacOS/whisper-cli").path
         let model = bundle.appendingPathComponent("Contents/Resources/ggml-base.bin").path
-        guard FileManager.default.isExecutableFile(atPath: binary),
-              FileManager.default.isReadableFile(atPath: model) else { return }
-        env["CANOPY_WHISPER_BIN"] = binary
-        env["CANOPY_WHISPER_MODEL"] = model
+        let license = bundle.appendingPathComponent("Contents/Resources/whisper-license.txt").path
+        let manifest = bundle.appendingPathComponent("Contents/Resources/whisper-helper-manifest.json").path
+
+        let hasBinary = fm.isExecutableFile(atPath: binary)
+        let hasModel = fm.isReadableFile(atPath: model)
+        let hasLicense = fm.isReadableFile(atPath: license)
+        let hasManifest = fm.isReadableFile(atPath: manifest)
+
+        if hasBinary && hasModel {
+            return BundledSpeechDiscovery(
+                mode: .legacyPair,
+                helperBinaryPath: binary,
+                bundledModelPath: model,
+                hasLicense: hasLicense,
+                hasHelperManifest: hasManifest
+            )
+        }
+        if hasBinary {
+            return BundledSpeechDiscovery(
+                mode: .helperOnly,
+                helperBinaryPath: binary,
+                bundledModelPath: nil,
+                hasLicense: hasLicense,
+                hasHelperManifest: hasManifest
+            )
+        }
+        return BundledSpeechDiscovery(
+            mode: .none,
+            helperBinaryPath: nil,
+            bundledModelPath: nil,
+            hasLicense: hasLicense,
+            hasHelperManifest: hasManifest
+        )
     }
 
-    public func start(plan: BrainLaunchPlan, secrets: any SecretStoring) throws {
+    /// Validates that a caller-supplied external model path is absolute, readable,
+    /// non-empty, and points to a regular file (never a symlink or directory).
+    public static func isValidExternalModelPath(_ path: String) -> Bool {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed == path,
+              path.hasPrefix("/"),
+              !path.contains("\0"),
+              path.rangeOfCharacter(from: .newlines) == nil else {
+            return false
+        }
+        let fm = FileManager.default
+        guard let attrs = try? fm.attributesOfItem(atPath: path),
+              let fileType = attrs[.type] as? FileAttributeType,
+              fileType == .typeRegular,
+              let size = attrs[.size] as? NSNumber,
+              size.int64Value > 0 else {
+            return false
+        }
+        return fm.isReadableFile(atPath: path)
+    }
+
+    /// scripts/bundle.sh supports no-voice, helper-only (V04), and legacy helper+model
+    /// configurations. Explicit CANOPY_STT, CANOPY_WHISPER_BIN, and CANOPY_WHISPER_MODEL
+    /// environment variables always take precedence and are never silently overridden.
+    static func configureBundledSpeech(
+        in env: inout [String: String],
+        bundle: URL,
+        verifiedExternalModelPath: String? = nil
+    ) {
+        guard env["CANOPY_STT"]?.lowercased() ?? "local" == "local",
+              env["CANOPY_WHISPER_MODEL"] == nil,
+              env["CANOPY_WHISPER_BIN"] == nil else { return }
+
+        let discovery = discoverBundledSpeech(in: bundle)
+        guard let binary = discovery.helperBinaryPath else { return }
+
+        if let external = verifiedExternalModelPath {
+            guard isValidExternalModelPath(external) else { return }
+            env["CANOPY_WHISPER_BIN"] = binary
+            env["CANOPY_WHISPER_MODEL"] = external
+            return
+        }
+
+        if discovery.mode == .legacyPair, let model = discovery.bundledModelPath {
+            env["CANOPY_WHISPER_BIN"] = binary
+            env["CANOPY_WHISPER_MODEL"] = model
+        }
+    }
+
+    public func start(
+        plan: BrainLaunchPlan,
+        secrets: any SecretStoring,
+        verifiedExternalModelPath: String? = nil
+    ) throws {
         stop()
         let token = Self.generateOwnerToken()
         let readiness = Self.validateLaunchPlanReadiness(plan, ownerToken: token)
@@ -518,7 +629,11 @@ public actor BrainProcessManager {
             env["PYTHONDONTWRITEBYTECODE"] = "1"
         }
         env["CANOPY_OWNER_TOKEN"] = token
-        Self.configureBundledSpeech(in: &env, bundle: Bundle.main.bundleURL)
+        Self.configureBundledSpeech(
+            in: &env,
+            bundle: Bundle.main.bundleURL,
+            verifiedExternalModelPath: verifiedExternalModelPath
+        )
         for keyName in Self.knownKeyEnvVars {
             if let value = try? secrets.getSecret(for: keyName), !value.isEmpty {
                 env[keyName] = value

@@ -309,8 +309,8 @@ class TestBundleVerifyOnly(unittest.TestCase):
                     "NSMicrophoneUsageDescription": "   ",
                     "NSScreenCaptureUsageDescription": None,
                 },
-                include_whisper_bin=True,
-                include_whisper_model=False,
+                include_whisper_bin=False,
+                include_whisper_model=True,
                 sign=False,
             )
             _make_synthetic_bundle(dist, "FieldNotes", sign=True)

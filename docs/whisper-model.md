@@ -47,6 +47,16 @@ brain process. The subshell stops if model verification fails.
 )
 ```
 
+For a helper-only Canopy bundle (V04, signed `Contents/MacOS/whisper-cli` without
+bundled `ggml-base.bin`), `BrainProcessManager` discovers the helper via
+`discoverBundledSpeech(in:)` and accepts a verified external model path via
+`configureBundledSpeech(in:bundle:verifiedExternalModelPath:)` or
+`start(plan:secrets:verifiedExternalModelPath:)`. Explicit `CANOPY_STT`,
+`CANOPY_WHISPER_BIN`, and `CANOPY_WHISPER_MODEL` environment variables always
+take precedence and are never silently overridden. Invalid external model paths
+(missing, empty, relative, or symlink) are rejected without falling back to
+unverified or bundled weights.
+
 For a separately launched Python brain, use the same three variables in your
 existing authenticated launch command. Restart with a fresh `path` check after
 changing the file. The adapter reads the supplied path at runtime. It does not
