@@ -11,6 +11,20 @@ from canopy_brain.server import CanopyBrainServer
 
 
 class ProviderBudgetTests(unittest.TestCase):
+    def test_report_distinguishes_estimates_from_verified_billing(self) -> None:
+        budget = BudgetGuard()
+        reservation = budget.reserve("openai", 100, 100)
+        budget.mark_pending(reservation)
+
+        report = budget.report()
+        self.assertEqual(report["cost_basis"], "estimate")
+        self.assertIs(report["billing_verified"], False)
+        self.assertIs(report["quota_verified"], False)
+        self.assertIn("pending reservations", report["cost_scope"])
+        self.assertIn("invoices", report["cost_exclusions"])
+        self.assertEqual(report["spent_usd"], 0)
+        self.assertGreater(report["reserved_usd"], 0)
+
     def test_invalid_limits_fail_before_a_run_or_listener_starts(self) -> None:
         for args in (["run", "--text", "fixture"], ["serve"]):
             for value in ("nan", "inf", "-inf", "-0.1"):
