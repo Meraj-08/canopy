@@ -1432,7 +1432,7 @@ final class LiveSessionController: ObservableObject {
             case .lesson, .sessionCreated, .plannerModelActive, .budgetUpdate, .privacyRedacted, .disconnected, .observationHeld,
                  .voiceStopped, .liveState, .voiceUnavailable: break
             case .execute(let command) where command.kind == "lesson_press" && lesson?.phase == .ready: break
-            case .statusUpdate, .assistantText, .drawAnnotation, .drawElement, .voiceOut: return
+            case .statusUpdate, .assistantText, .drawAnnotation, .drawElement, .voiceOut, .voiceFeedback: return
             default:
                 return emergencyStop(reason: "Photoshop lesson interrupted. Check the document.")
             }
@@ -1658,6 +1658,10 @@ final class LiveSessionController: ObservableObject {
         case .voiceOut:
             // Live replies are text only. PCM neither plays nor drives the face.
             break
+
+        case .voiceFeedback(let message):
+            guard isLiveStreaming else { return }
+            statusLine = message
 
         case .error(let msg):
             overlayController.clearGuidance()

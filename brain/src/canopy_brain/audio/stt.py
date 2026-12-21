@@ -116,8 +116,10 @@ def _local_transcription(segments: object) -> tuple[str, float | None]:
     if not isinstance(segments, list) or not all(
         isinstance(segment, dict) and isinstance(segment.get("text"), str) for segment in segments
     ):
-        return "", None
+        raise RuntimeError("Invalid local Whisper transcript")
     text = "".join(segment["text"] for segment in segments).strip()
+    if "\ufffd" in text:
+        raise RuntimeError("Invalid local Whisper transcript")
     scores = []
     for segment in segments:
         if not segment["text"].strip():
@@ -175,11 +177,11 @@ class LocalWhisperSTT:
                 env={name: os.environ[name] for name in
                      ("PATH", "HOME", "TMPDIR", "TEMP", "SYSTEMROOT", "LANG", "LC_ALL")
                      if name in os.environ},
-                stdout=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
             )
             try:
-                stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=25.0)
+                await asyncio.wait_for(proc.communicate(), timeout=25.0)
             except (asyncio.CancelledError, TimeoutError):
                 if proc.returncode is None:
                     try:
@@ -191,21 +193,16 @@ class LocalWhisperSTT:
             if proc.returncode != 0:
                 raise RuntimeError(f"whisper-cli failed ({proc.returncode})")
             try:
-                body = json.loads(output.with_suffix(".json").read_text(encoding="utf-8", errors="replace"))
-                if self.expected_model is not None:
-                    model = body.get("model") if isinstance(body, dict) else None
-                    if (not self.expected_model.matches_metadata(model)
-                            or not isinstance(body.get("transcription"), list)):
-                        raise RuntimeError("Unexpected Whisper model")
-                text, confidence = _local_transcription(body.get("transcription") if isinstance(body, dict) else None)
-                if "\ufffd" in text:
-                    text, confidence = "", None
-            except (OSError, ValueError):
-                if self.expected_model is not None:
-                    raise
-                text, confidence = "", None
+                body = json.loads(output.with_suffix(".json").read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise RuntimeError("Invalid local Whisper transcript") from exc
+            if not isinstance(body, dict):
+                raise RuntimeError("Invalid local Whisper transcript")
+            if self.expected_model is not None and not self.expected_model.matches_metadata(body.get("model")):
+                raise RuntimeError("Unexpected Whisper model")
+            text, confidence = _local_transcription(body.get("transcription"))
             return STTResult(
-                text=text if self.expected_model is not None else text or stdout.decode("utf-8", errors="replace").strip(),
+                text=text,
                 language=language_hint,
                 latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 backend="whisper.cpp",

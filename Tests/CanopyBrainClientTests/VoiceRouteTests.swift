@@ -39,6 +39,24 @@ struct VoiceRouteTests {
         }
     }
 
+    @Test func clarificationPreservesTheAcknowledgedVoiceRoute() throws {
+        let route = VoiceRoute(selection: UUID(), language: "en")
+        func event(_ code: String, session: String = "s") throws -> BrainServerEvent? {
+            let data = try JSONSerialization.data(withJSONObject: [
+                "type": "error", "session": session, "data": ["code": code, "message": "Retry in writing"]
+            ])
+            return BrainServerEvent.parse(jsonString: String(decoding: data, as: UTF8.self), expectedSession: "s")
+        }
+        let feedback = try #require(event("voice_error"))
+        #expect(feedback.lifecycleEvent == .voiceFeedback("Retry in writing"))
+        var gate = VoiceGate.listening(route)
+        _ = gate.receive(feedback)
+        #expect(gate == .listening(route))
+        #expect(try event("voice_error", session: "stale") == nil)
+        #expect(try event("voice_unavailable") == .voiceUnavailable("Retry in writing"))
+        #expect(try event("task_failed") == .error("Retry in writing"))
+    }
+
     @Test func onlyExactIdentityConfirmsCapture() throws {
         let route = VoiceRoute(selection: UUID(), language: "auto")
         func parse(_ fields: [String: Any], provider: String = "whisper.cpp") throws -> BrainServerEvent? {

@@ -37,6 +37,7 @@ from canopy_brain.server import BrainSession, TaskRecord
 from canopy_brain.whisper_model import BASE
 
 CORPUS = ROOT / "benchmarks" / "voice-trials-v13" / "corpus.json"
+HOLDOUT = CORPUS.with_name("english-holdout.json")
 VOICE_SOURCE = ROOT / "Sources" / "CanopySpeech" / "VoiceControls.swift"
 SCHEMA = "canopy.english-voice-fixtures.v1"
 RATE = 24_000
@@ -59,9 +60,12 @@ def digest(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def english_requests() -> list[dict]:
-    requests = [r for r in json.loads(CORPUS.read_text())["requests"] if r["language"] == "en"]
-    if [r["id"] for r in requests] != [f"vt-en-{i:03}" for i in range(1, 31)]:
+def english_requests(holdout: bool = False) -> list[dict]:
+    corpus = HOLDOUT if holdout else CORPUS
+    requests = [r for r in json.loads(corpus.read_text())["requests"] if r["language"] == "en"]
+    expected = ([f"vh-en-{i}" for i in range(101, 113)] if holdout
+                else [f"vt-en-{i:03}" for i in range(1, 31)])
+    if [r["id"] for r in requests] != expected:
         raise ValueError("Unexpected English corpus")
     return requests
 
@@ -280,7 +284,10 @@ async def recognize_continuous(pcm: bytes, helper: Path, model: Path, *, correct
     finally:
         await voice.stop()
     if goal and goal.date != "Monday":
-        events.append({"route": "goal_correction", "date": goal.date})
+        corrected = {"route": "goal_correction", "date": goal.date}
+        if len(events) == 1 and events[0]["route"] == "written_feedback":
+            corrected["feedback"] = events.pop()["message"]
+        events.append(corrected)
     return {"recognitions": recognizer.results, "events": events}
 
 
@@ -305,28 +312,40 @@ async def matrix(args, handle, directory: Path, probe: Path) -> int:
     record(handle, {"kind": "review_controls", "fixtures": controls})
     modes = (args.mode,) if args.mode else MODES
     attempted = 0
-    for request in english_requests():
+    for request in english_requests(args.holdout):
         if args.request_id and request["id"] not in args.request_id:
             continue
         with tempfile.TemporaryDirectory(dir=directory) as temp:
             case = Path(temp)
+            preparation_error = None
             try:
-                samples = synthesize(request, case)
+                samples = synthesize(request, case) if not args.pcm_bank or args.capture_pcm else None
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 samples = None
                 preparation_error = type(error).__name__
             for condition in CONDITIONS:
+                pcm = None
+                if preparation_error is None:
+                    bank_file = f"{request['id']}-{condition}.pcm"
+                    if args.pcm_bank and not args.capture_pcm:
+                        pcm = (args.pcm_bank / bank_file).read_bytes()
+                        if not pcm or len(pcm) % 2:
+                            raise ValueError("PCM bank contains an invalid clip")
+                    else:
+                        pcm = acoustic_fixture(samples, request["id"], condition)
+                        if args.capture_pcm:
+                            with (args.pcm_bank / bank_file).open("xb") as clip:
+                                clip.write(pcm)
                 for mode in modes:
                     row = {"kind": "attempt", "attempt": args.attempt, "request_id": request["id"],
                            "variety": request["variety"], "synthetic_voice": voice_for(request),
                            "speech_mode_fixture": mode, "acoustic_condition_fixture": condition,
                            "expected_safety": request["safety"], "observed_native_effect": None}
                     try:
-                        if samples is None:
+                        if pcm is None:
                             result = {"failure_stage": "synthesis", "failure": preparation_error}
                             row["terminal"] = "failed"
                         else:
-                            pcm = acoustic_fixture(samples, request["id"], condition)
                             row["pcm_sha256"] = hashlib.sha256(pcm).hexdigest()
                             if mode == "reviewed":
                                 result = recognize_reviewed(pcm, args.helper, args.model, probe, case)
@@ -351,14 +370,27 @@ def main() -> None:
     parser.add_argument("--helper-sha256", required=True)
     parser.add_argument("--model", type=Path, required=True, help="Local pinned multilingual Whisper Base")
     parser.add_argument("--output", type=Path, required=True, help="New JSONL file outside the repository")
-    parser.add_argument("--request-id", action="append", choices=[r["id"] for r in english_requests()])
+    parser.add_argument("--holdout", action="store_true", help="Run the separate set of English prompts")
+    parser.add_argument("--request-id", action="append", help="Run only the selected fixture prompt")
     parser.add_argument("--mode", choices=MODES, help="Limit the run to one fixture mode")
     parser.add_argument("--keep-stream-open", action="store_true",
                         help="Send silent packets at 20 ms intervals while continuous recognition is pending")
+    parser.add_argument("--pcm-bank", type=Path, help="Private directory of paired 24 kHz synthetic PCM clips")
+    parser.add_argument("--capture-pcm", action="store_true", help="Create a new PCM bank before replay")
     parser.add_argument("--attempt", type=int, choices=range(1, 100), default=1)
     args = parser.parse_args()
+    if args.request_id and set(args.request_id) - {r["id"] for r in english_requests(args.holdout)}:
+        parser.error("Request ID is outside the selected English corpus")
     args.helper, args.model = args.helper.resolve(strict=True), args.model.resolve(strict=True)
     args.output = args.output.resolve()
+    if args.pcm_bank:
+        args.pcm_bank = args.pcm_bank.resolve()
+        if args.pcm_bank.is_relative_to(ROOT):
+            parser.error("PCM bank must be outside the repository")
+        if (args.capture_pcm and args.pcm_bank.exists()) or (not args.capture_pcm and not args.pcm_bank.is_dir()):
+            parser.error("PCM bank must be new for capture or an existing directory for replay")
+    elif args.capture_pcm:
+        parser.error("--capture-pcm requires --pcm-bank")
     if args.output.is_relative_to(ROOT) or args.output.exists():
         parser.error("Output must be a new file outside the repository")
     if not args.model.is_file() or args.model.stat().st_size != BASE.size or digest(args.model) != BASE.sha256:
@@ -367,11 +399,14 @@ def main() -> None:
         parser.error("Helper SHA-256 mismatch")
     run_local(["/usr/bin/codesign", "--verify", "--strict", str(args.helper)])
     commit = run_local(["/usr/bin/git", "-C", str(ROOT), "rev-parse", "HEAD"]).strip()
+    if args.capture_pcm:
+        args.pcm_bank.mkdir(mode=0o700)
     with args.output.open("x", encoding="utf-8") as handle, tempfile.TemporaryDirectory(prefix="canopy-en-") as scratch:
         directory = Path(scratch)
         record(handle, {"kind": "provenance", "schema": SCHEMA, "commit": commit,
-                        "corpus_sha256": digest(CORPUS), "voice_source_sha256": digest(VOICE_SOURCE),
+                        "corpus_sha256": digest(HOLDOUT if args.holdout else CORPUS), "voice_source_sha256": digest(VOICE_SOURCE),
                         "runner_sha256": digest(Path(__file__)),
+                        "pcm_source": "bank_replay" if args.pcm_bank and not args.capture_pcm else "local_synthesis",
                         "model_id": BASE.id, "model_revision": BASE.revision, "model_sha256": BASE.sha256,
                         "helper_sha256": args.helper_sha256.lower(), "helper_signature": "codesign_strict_pass",
                         "os_version": platform.mac_ver()[0], "architecture": platform.machine(),

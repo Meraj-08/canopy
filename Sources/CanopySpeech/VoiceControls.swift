@@ -120,6 +120,10 @@ enum SpokenInterrupt {
         "रोको", "रुको", "रुक जाओ", "रोक दो", "बंद करो", "रद्द करो", "मैं संभाल लूँगा", "मैं संभाल लूँगी"
     ]
 
+    private static let finalPhrases: Set<String> = [
+        "stop voice capture", "i'll take it from here", "i will take it from here", "let me take it from here"
+    ]
+
     static func addressedText(_ transcript: String) -> String? {
         let text = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         let prefix = /^(?:(?:hey|ok|okay|हे|अरे)\s+)?(?:canopy|कैनोपी|कैनेपी)[,.:!?।\s]+/.ignoresCase()
@@ -128,14 +132,14 @@ enum SpokenInterrupt {
         return request.isEmpty ? nil : String(request)
     }
 
-    static func matches(_ transcript: String) -> Bool {
+    static func matches(_ transcript: String, isFinal: Bool = true) -> Bool {
         let command = addressedText(transcript) ?? transcript
         let words = command.lowercased().replacingOccurrences(of: "’", with: "'")
             .split(whereSeparator: \.isWhitespace).joined(separator: " ")
         let phrase = words.trimmingCharacters(in: CharacterSet(charactersIn: " .,!?:।"))
-            .replacing(/^(?:please|कृपया)[ ]/, with: "")
+            .replacing(/^(?:please|कृपया)[ ,]+/, with: "")
             .replacing(/[ ,]+(?:now|please|अभी|abhi)$/, with: "")
-        return phrases.contains(phrase)
+        return phrases.contains(phrase) || (isFinal && finalPhrases.contains(phrase))
     }
 }
 
@@ -404,7 +408,7 @@ package final class VoiceSession: ObservableObject {
         recognition = recognizer.recognitionTask(with: request) { @Sendable [weak self] result, error in
             let failed = error != nil
             let text = failed ? nil : result?.bestTranscription.formattedString
-            if let text, SpokenInterrupt.matches(text) {
+            if let text, SpokenInterrupt.matches(text, isFinal: result?.isFinal == true) {
                 Task { @MainActor in
                     if self?.state.id == token { self?.stop() }
                 }
@@ -497,7 +501,7 @@ package final class VoiceSession: ObservableObject {
         case .empty:
             fail("No speech was recognized. Record again or type your request.")
         case .needsWake:
-            fail("Start with “Canopy” or confirm your request in writing.")
+            fail("Start with “Canopy” and record again, or type your request.")
         case .draft(let request):
             guard let command = state.finish(token, final: request) else { return }
             let callback = deliver
