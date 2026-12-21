@@ -52,7 +52,7 @@ from .protocol import (
     decode_media_frame,
     verify_owner_proof,
 )
-from .providers import (BudgetExceededError, BudgetGuard, ModelRouter, ProviderSpec, compute_route_digest,
+from .providers import (BudgetExceededError, BudgetGuard, ImageRouteError, ModelRouter, ProviderSpec, compute_route_digest,
                         parse_provider_spec, SubscriptionPlannerAdapter, validate_subscription_chain)
 from .recovery import _LiveTurn, run_live_plan, challenge_visible, describe
 from .streaming_risk import escalate
@@ -1139,6 +1139,11 @@ class BrainSession:
                 task.summary = f"Subscription planner unavailable ({exc.code})."
                 return {"task": task.to_dict(), "results": [], "route": "planner",
                         "provider_error": exc.code, "budget": self.budget.report()}
+            if isinstance(exc, ImageRouteError):
+                task.status = "blocked"
+                task.summary = str(exc)
+                return {"task": task.to_dict(), "results": [], "route": "planner",
+                        "provider_error": "image_route_unavailable", "budget": self.budget.report()}
             raise
         proposal_done_ns = now_monotonic_ns()
         last_timing = getattr(self.router, "last_timing", None)

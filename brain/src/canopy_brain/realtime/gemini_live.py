@@ -189,4 +189,4 @@ class GeminiLiveClient(RealtimeTransport):
                 result["reason"] = TEXT_ONLY_POLICY_REASON
             return result
 
-        return {"kind": "unknown", "raw": event, "playback_allowed": False}
+        return {"kind": "unknown", "playback_allowed": False}

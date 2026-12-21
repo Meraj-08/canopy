@@ -13,6 +13,7 @@ from canopy_brain.egress.policy import EgressViolation
 from canopy_brain.providers import (
     BudgetExceededError, BudgetGuard, ModelRouter, UnexpectedToolCallError, parse_provider_spec,
 )
+from canopy_brain.server import BrainSession
 
 
 def event(payload):
@@ -118,6 +119,91 @@ class PlannerStreaming(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(router.budget.calls, 0)
         self.assertEqual(router.budget.reserved_tokens, 0)
 
+    async def test_window_image_never_follows_text_fallback_chain(self):
+        def handle(request):
+            self.requests.append(request)
+            if request.url.host == "127.0.0.1":
+                return httpx.Response(503)
+            return httpx.Response(200, stream=Body(delta('answer "fallback"\n'), DONE))
+
+        session = BrainSession(providers=[parse_provider_spec("ollama:local"), parse_provider_spec("openai:cloud")])
+        for adapter in session.router.adapters:
+            adapter.transport = httpx.MockTransport(handle)
+        session.screen_authorized = True
+        session.frame_observation = session.observation_id
+        session.latest_frame_jpeg = b"fixture-jpeg"
+
+        outcome = await session.run_task("Describe the layout and explain the visible choices")
+        self.assertEqual(outcome["provider_error"], "image_route_unavailable")
+        self.assertIn("image-capable", outcome["task"]["summary"])
+        self.assertEqual(outcome["results"], [])
+        self.assertEqual([req.url.host for req in self.requests], ["127.0.0.1"])
+        self.assertIn(b"data:image/jpeg;base64,", self.requests[0].content)
+
+    async def test_unknown_usage_holds_capacity_across_overlapping_calls(self):
+        gate = asyncio.Event()
+        budget = BudgetGuard(max_tokens=513)
+        router = self.router(Body(delta('answer "ready"\n'), gate, DONE), budget=budget)
+        visual = self.router(Body(delta('answer "ready"\n', "gemini")), "gemini", budget=budget)
+
+        # Synthetic extra caller only. The router must reject it before sending the crop.
+        async def check_visual_condition():
+            await visual.stream_plan(prompt="x", system="", frame_jpeg=b"fixture-crop", role="visual_condition")
+
+        async with aclosing(router.stream_plan_lines(prompt="x", system="")) as stream:
+            self.assertEqual((await anext(stream))[1], 'answer "ready"')
+            self.assertEqual(budget.reserved_tokens, 513)
+            with self.assertRaises(BudgetExceededError):
+                await asyncio.create_task(check_visual_condition())
+            gate.set()
+            with self.assertRaises(StopAsyncIteration):
+                await anext(stream)
+        self.assertEqual(budget.reserved_tokens, 513)
+        self.assertEqual(budget.reservations[0].reason, "usage_unavailable")
+        self.assertEqual(budget.report()["unknown_usage_reserved_tokens"], 513)
+        self.assertEqual(budget.report()["failed_attempts"], 0)
+        with self.assertRaises(BudgetExceededError):
+            await check_visual_condition()
+        self.assertEqual(len(self.requests), 1)
+
+    async def test_reported_usage_releases_only_the_unused_allowance(self):
+        for vendor, packets, tokens in (
+            ("openai", [
+                delta('answer "ok"\n'),
+                event({"usage": {"prompt_tokens": 7, "completion_tokens": 4}}), DONE,
+            ], (7, 4)),
+            ("anthropic", [
+                event({"type": "message_start", "message": {"usage": {"input_tokens": 7,
+                       "cache_read_input_tokens": 2, "output_tokens": 1}}}),
+                delta('answer "ok"\n', "anthropic"),
+                event({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+                       "usage": {"output_tokens": 4}}),
+                event({"type": "message_stop"}),
+            ], (9, 4)),
+            ("gemini", [
+                delta('answer "ok"\n', "gemini"),
+                event({"candidates": [{"finishReason": "STOP"}],
+                       "usageMetadata": {"promptTokenCount": 7, "totalTokenCount": 11}}),
+            ], (7, 4)),
+        ):
+            with self.subTest(vendor=vendor):
+                router = self.router(Body(*packets), vendor)
+                self.assertEqual((await router.stream_plan(prompt="x", system=""))[1], ['answer "ok"'])
+                budget = router.budget
+                self.assertEqual((budget.input_tokens, budget.output_tokens), tokens)
+                self.assertEqual(budget.reserved_tokens, 0)
+                self.assertEqual(budget.reservations[0].status, "settled")
+
+    async def test_inconsistent_usage_keeps_the_reservation(self):
+        router = self.router(Body(
+            delta('answer "ok"\n'),
+            event({"usage": {"prompt_tokens": 7, "completion_tokens": 4, "total_tokens": 20}}),
+            DONE,
+        ))
+        await router.stream_plan(prompt="x", system="")
+        self.assertEqual(router.budget.reserved_tokens, 513)
+        self.assertEqual(router.budget.reservations[0].status, "usage_pending")
+
     async def test_first_line_while_provider_blocked_then_immediate_close(self):
         for vendor in ("openai", "openrouter", "ollama", "lmstudio", "vllm", "anthropic", "gemini"):
             with self.subTest(vendor=vendor):
@@ -144,12 +230,10 @@ class PlannerStreaming(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(body.closed, 1)
                 self.assertGreaterEqual(timing["completed_ns"], timing["first_line_ns"])
                 self.assertEqual(router.budget.calls, 1)
-                self.assertEqual(router.budget.reserved_tokens, 0)
-                self.assertEqual(router.budget.input_tokens, 120)
-                self.assertEqual(router.budget.output_tokens, 512)
+                self.assertEqual(router.budget.reserved_tokens, 120 + 512)
+                self.assertEqual(router.budget.input_tokens + router.budget.output_tokens, 0)
                 reservation = router.budget.reservations[0]
-                self.assertEqual(reservation.actual_usd, reservation.reserved_usd)
-                self.assertEqual(reservation.status, "settled")
+                self.assertEqual(reservation.status, "usage_pending")
 
     async def test_batch_order_and_final_line_require_positive_completion(self):
         for vendor, end in (
@@ -255,7 +339,7 @@ class PlannerStreaming(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(BudgetExceededError):
             await anext(router.stream_plan_lines(prompt="x", system=""))
         self.assertEqual(len(self.requests), 1)
-        self.assertEqual(budget.input_tokens + budget.output_tokens, 513)
+        self.assertEqual(budget.reserved_tokens, 513)
         router = self.router(Body(), subscription_snapshot=iter([1, 2]).__next__)
         audit = []
         with self.assertRaises(EgressViolation):
@@ -362,5 +446,6 @@ class PlannerStreaming(unittest.IsolatedAsyncioTestCase):
             async with aclosing(router.stream_plan_lines(prompt="test", on_submit=audit.append)) as stream:
                 self.assertEqual((await anext(stream))[:2], ("codex-acp:test", 'answer "text"'))
             self.assertFalse(audit)
-            self.assertEqual(router.budget.output_tokens, (len(output) + 3) // 4)
+            self.assertEqual(router.budget.output_tokens, 0)
+            self.assertEqual(router.budget.reservations[-1].status, "usage_pending")
             self.assertEqual(router.budget.calls, 2)
