@@ -207,20 +207,21 @@ struct VoiceTests {
         monitor.stop()
     }
 
-    @Test func hindiPrefersLocalWhisper() {
-        let language = VoiceLanguage.hindi
-        #expect(language.backend(appleListed: true, localReady: true, allowNetwork: false) == .whisper)
-        #expect(language.backend(appleListed: true, localReady: true, allowNetwork: true) == .apple)
-        #expect(language.backend(appleListed: false, localReady: true, allowNetwork: false) == .whisper)
-        #expect(language.backend(appleListed: false, localReady: false, allowNetwork: false) == .unavailable)
-        #expect(VoiceLanguage.english.backend(appleListed: true, localReady: true, allowNetwork: false) == .apple)
-    }
-
-    @Test func hinglishUsesLocalLanguageDetection() {
-        let language = VoiceLanguage.hinglish
-        #expect(language.whisperCode == "auto")
-        #expect(language.backend(appleListed: false, localReady: true, allowNetwork: false) == .whisper)
-        #expect(language.backend(appleListed: false, localReady: false, allowNetwork: false) == .unavailable)
+    @Test func explicitSelectionNeverFallsBack() throws {
+        for language in VoiceLanguage.allCases {
+            let whisper = VoiceSelection(.whisper, language: language, revision: "pin")
+            let apple = VoiceSelection(.apple, language: language)
+            for live in [true, false] {
+                #expect(whisper.available(continuous: live, appleOnDevice: true, verifiedRevision: "pin"))
+                #expect(!whisper.available(continuous: live, appleOnDevice: true, verifiedRevision: "other"))
+                #expect(apple.available(continuous: live, appleOnDevice: true, verifiedRevision: "pin") == (!live && language != .hinglish))
+                #expect(!apple.available(continuous: live, appleOnDevice: false, verifiedRevision: "pin"))
+            }
+            #expect(whisper.conflict(environment: ["CANOPY_STT": "openai"], helper: nil, model: nil))
+            #expect(whisper.conflict(environment: ["CANOPY_WHISPER_MODEL": "/other"], helper: nil, model: nil))
+            #expect(!whisper.conflict(environment: ["CANOPY_STT": "local"], helper: nil, model: nil))
+            #expect(try JSONDecoder().decode(VoiceSelection.self, from: JSONEncoder().encode(whisper)) == whisper)
+        }
     }
 
     @Test func codesUsedByLocalRecognition() {

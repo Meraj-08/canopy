@@ -3,12 +3,12 @@ import Accelerate
 import os
 import Speech
 import SwiftUI
-import UniformTypeIdentifiers
 
-enum VoiceLanguage: String, CaseIterable {
+
+package enum VoiceLanguage: String, CaseIterable, Codable {
     case english = "en-IN", hindi = "hi-IN", hinglish = "auto", usEnglish = "en-US"
 
-    var name: String {
+    package var name: String {
         switch self {
         case .english: "English (India)"
         case .usEnglish: "English (US)"
@@ -17,23 +17,14 @@ enum VoiceLanguage: String, CaseIterable {
         }
     }
 
-    var supported: Bool {
-        guard self != .hinglish else { return false }
-        return SFSpeechRecognizer.supportedLocales().contains {
+    package var onDevice: Bool {
+        guard self != .hinglish, SFSpeechRecognizer.supportedLocales().contains(where: {
             $0.identifier.replacingOccurrences(of: "_", with: "-") == rawValue
-        }
+        }), let recognizer = SFSpeechRecognizer(locale: Locale(identifier: rawValue)) else { return false }
+        return recognizer.isAvailable && recognizer.supportsOnDeviceRecognition
     }
 
-    enum Backend { case apple, whisper, unavailable }
-
-    func backend(appleListed: Bool, localReady: Bool, allowNetwork: Bool) -> Backend {
-        if self == .hinglish { return localReady ? .whisper : .unavailable }
-        if self == .hindi && localReady && !allowNetwork { return .whisper }
-        if appleListed { return .apple }
-        return localReady ? .whisper : .unavailable
-    }
-
-    var whisperCode: String { self == .hinglish ? rawValue : String(rawValue.prefix(2)) }
+    package var whisperCode: String { self == .hinglish ? rawValue : String(rawValue.prefix(2)) }
 }
 
 // Every callback is tied to one recording, including permission prompts and timeouts.
@@ -179,12 +170,12 @@ public enum VoiceControlActivity: Equatable, Sendable {
 
 @MainActor
 package final class VoiceSession: ObservableObject {
-    @Published var language = VoiceLanguage.english
-    @Published var allowNetwork = false
+    package var resolve: @MainActor () -> ReviewedRoute? = { nil }
+    package var contextGuard: @MainActor () -> (@MainActor () -> Bool) = { { true } }
+    private var validContext: (@MainActor () -> Bool)?
+    private var route: ReviewedRoute?
     @Published package private(set) var status = ""
     @Published package private(set) var hasSound = false
-    @Published var model = Bundle.main.url(forResource: "ggml-base", withExtension: "bin")
-    @Published var choosingModel = false
     @Published private(set) var state = VoiceState()
     @Published private var stoppedActivity: VoiceControlActivity = .idle
     @Published private var pressToken: UUID?
@@ -212,22 +203,16 @@ package final class VoiceSession: ObservableObject {
     private var deliver: (@MainActor (String) -> Void)?
     private var audio: URL? { directory?.appendingPathComponent("command.wav") }
 
-    var whisper: URL? {
-        if let bundled = Bundle.main.url(forAuxiliaryExecutable: "whisper-cli") { return bundled }
-        return ["/opt/homebrew/bin/whisper-cli", "/usr/local/bin/whisper-cli"]
-            .first(where: FileManager.default.isExecutableFile(atPath:))
-            .map { URL(fileURLWithPath: $0) }
-    }
-
-    var backend: VoiceLanguage.Backend {
-        language.backend(appleListed: language.supported, localReady: whisper != nil && model != nil,
-                         allowNetwork: allowNetwork)
+    private var current: Bool {
+        route != nil && resolve() == route && validContext?() == true
     }
 
     func cancel(_ message: String = "", activity: VoiceControlActivity = .idle) {
         hasSound = false
         stoppedActivity = activity
         state.cancel()
+        route = nil
+        validContext = nil
         pressToken = nil
         timeout?.cancel()
         microphoneCheck?.cancel()
@@ -283,6 +268,8 @@ package final class VoiceSession: ObservableObject {
     func start(requiresWake: Bool, stillHeld: (@MainActor () -> Bool)? = nil,
                _ deliver: @escaping @MainActor (String) -> Void) -> UUID? {
         guard let token = state.begin() else { return nil }
+        route = resolve()
+        validContext = contextGuard()
         status = "Checking permissions…"
         self.deliver = deliver
         self.requiresWake = requiresWake
@@ -292,10 +279,12 @@ package final class VoiceSession: ObservableObject {
 
     private func prepareRecording(_ token: UUID, stillHeld: (@MainActor () -> Bool)?) async {
         guard state.id == token else { return }
+        guard current, let route else { return fail("Choose a ready voice in Settings or keep typing.") }
+        let language = route.selection.language
         guard Bundle.main.object(forInfoDictionaryKey: "NSMicrophoneUsageDescription") != nil else {
             return fail("Use the bundled Canopy app for voice commands.")
         }
-        if backend == .apple {
+        if route.selection.provider == .apple {
             guard Bundle.main.object(forInfoDictionaryKey: "NSSpeechRecognitionUsageDescription") != nil else {
                 return fail("Missing speech usage description.")
             }
@@ -313,12 +302,12 @@ package final class VoiceSession: ObservableObject {
             guard authorized else { return fail("Enable Speech Recognition in Privacy & Security.") }
             guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: language.rawValue)),
                   recognizer.isAvailable else { return fail("Apple speech recognition is unavailable.") }
-            guard recognizer.supportsOnDeviceRecognition || allowNetwork else {
-                return fail("This language requires Apple online recognition or a local language pack.")
+            guard recognizer.supportsOnDeviceRecognition else {
+                return fail("On-device Apple Speech is unavailable. Choose Whisper or keep typing.")
             }
             self.recognizer = recognizer
-        } else if whisper == nil || model == nil {
-            return fail("Install whisper-cli and select a multilingual model or type your command.")
+        } else if route.selection.provider != .whisper || route.helper == nil || route.model == nil {
+            return fail("Whisper Base is unavailable. Check Voice settings or keep typing.")
         }
 
         let authorized: Bool
@@ -328,6 +317,7 @@ package final class VoiceSession: ObservableObject {
             authorized = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         }
         guard state.id == token else { return }
+        guard current else { return stop() }
         guard authorized else { return fail("Enable Microphone in Privacy & Security.") }
         if let stillHeld, !stillHeld() { return stop() }
         guard inputDevice.start(onInterruption: { [weak self] in
@@ -389,7 +379,7 @@ package final class VoiceSession: ObservableObject {
             throw CocoaError(.fileReadUnknown)
         }
         let request = SFSpeechAudioBufferRecognitionRequest()
-        request.requiresOnDeviceRecognition = !allowNetwork
+        request.requiresOnDeviceRecognition = true
         request.shouldReportPartialResults = true
         request.taskHint = .dictation
         let microphone = StreamingMicrophone()
@@ -446,7 +436,7 @@ package final class VoiceSession: ObservableObject {
         guard inputDevice.isCurrent, microphoneIsContinuous(), state.advance(token) else {
             return fail("Microphone interrupted. Record again or type your request.")
         }
-        inputDevice.stop()
+        guard current else { return stop() }
         hasSound = false
         microphoneCheck?.cancel()
         microphoneCheck = nil
@@ -462,11 +452,11 @@ package final class VoiceSession: ObservableObject {
         if let recognitionRequest {
             stopStreamingCapture()
             recognitionRequest.endAudio()
-        } else if let whisper, let model, let directory, let audio {
+        } else if let route, let whisper = route.helper, let model = route.model, let directory, let audio {
             let process = Process()
             process.executableURL = whisper
             let output = directory.appendingPathComponent("transcript")
-            process.arguments = ["-m", model.path, "-l", language.whisperCode, "-f", audio.path,
+            process.arguments = ["-m", model.path, "-l", route.selection.language.whisperCode, "-f", audio.path,
                                  "-otxt", "-of", output.path, "-nt", "-np"]
             process.environment = ProcessInfo.processInfo.environment.filter {
                 ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL"].contains($0.key)
@@ -485,6 +475,7 @@ package final class VoiceSession: ObservableObject {
 
     private func complete(_ token: UUID, _ text: String?) {
         guard state.id == token, state.phase == .transcribing else { return }
+        guard current, inputDevice.isCurrent else { return stop() }
         guard let text else { return fail("Speech recognition failed. Try again or type your request.") }
         switch ReviewedTranscript.interpret(text, requiresWake: requiresWake) {
         case .stop:
@@ -513,7 +504,11 @@ public struct VoiceControls: View {
 
     public init(onActivityChange: @escaping @MainActor (VoiceControlActivity) -> Void = { _ in },
                 onCommand: @escaping @MainActor (String) -> Void) {
-        _voice = StateObject(wrappedValue: VoiceSession())
+        let session = VoiceSession()
+        session.resolve = { [selection = VoiceSelection(.apple, language: .english)] in
+            selection.language.onDevice ? ReviewedRoute(selection: selection) : nil
+        }
+        _voice = StateObject(wrappedValue: session)
         shared = false
         beforeRecording = {}
         canRecord = { true }
@@ -535,9 +530,6 @@ public struct VoiceControls: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack {
-                Picker("Voice", selection: $voice.language) {
-                    ForEach(VoiceLanguage.allCases, id: \.self) { Text($0.name).tag($0) }
-                }.disabled(voice.state.phase != .idle)
                 if !shared && (voice.state.phase == .idle || voice.holdingToTalk) {
                     Label("Hold to talk", systemImage: "mic")
                         .padding(5)
@@ -545,7 +537,7 @@ public struct VoiceControls: View {
                         .onLongPressGesture(minimumDuration: 60, perform: {}) { pressing in
                             voice.pressChanged(pressing, deliver: onCommand)
                         }
-                        .disabled(voice.backend == .unavailable)
+
                 }
                 if voice.state.phase == .idle {
                     Button {
@@ -554,7 +546,7 @@ public struct VoiceControls: View {
                         voice.start(requiresWake: true, onCommand)
                     } label: {
                         Label("Record", systemImage: "mic")
-                    }.disabled(voice.backend == .unavailable || !canRecord())
+                    }.disabled(!canRecord())
                 } else {
                     if voice.state.phase == .recording, !voice.holdingToTalk, let token = voice.state.id {
                         Button("Review transcript") { voice.requestReview(token) }
@@ -564,27 +556,11 @@ public struct VoiceControls: View {
                     }
                 }
             }
-            if voice.language.supported {
-                Toggle("Allow sending audio to Apple for transcription", isOn: $voice.allowNetwork)
-                    .disabled(voice.state.phase != .idle)
-            }
-            if !voice.language.supported || (voice.language == .hindi && !voice.allowNetwork) {
-                HStack {
-                    Button("Choose model") { voice.choosingModel = true }.disabled(voice.state.phase != .idle)
-                    Text(voice.whisper == nil ? "Install whisper-cli for local Whisper." :
-                         voice.model.map { "Local Whisper · " + $0.lastPathComponent } ?? "Select a multilingual Whisper model.")
-                        .lineLimit(2)
-                }
-            }
             if !shared && !voice.status.isEmpty {
                 Text(voice.status).fixedSize(horizontal: false, vertical: true)
             }
         }
         .font(.caption)
-        .fileImporter(isPresented: $voice.choosingModel, allowedContentTypes: [.data]) { result in
-            if let url = try? result.get() { voice.model = url }
-        }
-        .onChange(of: voice.language) { _, _ in voice.cancel(); voice.allowNetwork = false }
         .onChange(of: voice.activity) { _, activity in onActivityChange(activity) }
         .onDisappear {
             guard !shared else { return }

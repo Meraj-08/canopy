@@ -55,6 +55,7 @@ public enum BrainServerEvent: Sendable, Equatable {
     case budgetUpdate(BudgetReport)
     case privacyRedacted(count: Int)
     case liveState(String)
+    case voiceReady(VoiceRoute)
     case voiceStopped(message: String)
     case voiceUnavailable(String)
     case voiceOut(pcm16: Data, seq: UInt32)
@@ -178,6 +179,9 @@ public enum BrainServerEvent: Sendable, Equatable {
                let message = (data["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                !message.isEmpty {
                 return .voiceStopped(message: message)
+            }
+            if state == "listening", data["provider"] as? String == "whisper.cpp", let route = VoiceRoute(wire: data["voice_route"]) {
+                return .voiceReady(route)
             }
             return .liveState(state)
         case "observation.held":
@@ -317,7 +321,7 @@ public actor BrainConnection {
                 "ax.query", "ax.elements", "ax.verify", "live",
                 "draw", "routines", "permits.hmac", "undo.window",
                 "privacy.shield", "budget.guard", "capture.invalidation", "planner.model.switch"
-            ] + (reportTaskStarts ? ["task.started"] : []) + (refreshVoice ? ["voice.observe"] : [])
+            ] + (reportTaskStarts ? ["task.started"] : []) + (refreshVoice ? ["voice.observe", "voice.route.v1"] : [])
         ]
         if let targetApp { payload["target_app"] = targetApp }
         if let maxSpendUSD, maxSpendUSD.isFinite, maxSpendUSD > 0 {
@@ -366,7 +370,9 @@ public actor BrainConnection {
             )
             self.routeHandshake = handshake
             supportsPlannerSwitch = (data["capabilities"] as? [String])?.contains("planner.model.switch") == true
-            voiceRefreshUnavailable = refreshVoice && (data["capabilities"] as? [String])?.contains("voice.observe") != true
+            let capabilities = data["capabilities"] as? [String] ?? []
+            voiceRefreshUnavailable = !refreshVoice || !capabilities.contains("voice.observe") ||
+                !capabilities.contains("voice.route.v1")
             if mode == .drive && authority?.isActive != true { throw CancellationError() }
             self.sessionID = id
             state = .connected
@@ -569,12 +575,13 @@ public actor BrainConnection {
         try await sendEnvelope(type: "action.result", data: result.wire(id: id))
     }
 
-    public func setLive(_ enabled: Bool, languageHint: String = "auto") async throws {
+    public func setLive(_ enabled: Bool, route: VoiceRoute? = nil) async throws {
         guard !enabled || !voiceRefreshUnavailable else {
-            throw BrainProtocolError.invalidEnvelope("Restart Canopy Brain to refresh the target before speech commands")
+            throw BrainProtocolError.invalidEnvelope("Update Canopy Brain to confirm the voice route before listening")
         }
-        try await sendEnvelope(type: enabled ? "live.start" : "live.stop",
-                               data: enabled ? ["language_hint": languageHint] : [:])
+        guard enabled else { return try await sendEnvelope(type: "live.stop", data: [:]) }
+        guard let route else { throw BrainProtocolError.invalidEnvelope("Voice selection required") }
+        try await sendEnvelope(type: "live.start", data: ["language_hint": route.language, "voice_route": route.wire])
     }
 
     public func sendUndoRequest() async throws {
