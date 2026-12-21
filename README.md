@@ -111,11 +111,6 @@ The examples use recognized commands and need no model key. The demo planner can
 | **Review** | Open the native review window when a task is waiting. Inspect the proposed change and target before choosing **Approve once**, **Run once**, or **Decline**, as offered. |
 | **Request Undo** | Request restoration for eligible verified window geometry changes. Content edits and app launches do not have a general undo. |
 
-<p align="center">
-  <img src="website/assets/tour/workspace-sidebar-dark.png" width="900" alt="Canopy workspace with a searchable conversation list, written replies about a garden walk, and a new draft in Preview mode.">
-</p>
-<p align="center"><em>Use the workspace to draft requests and return to earlier conversations.</em></p>
-
 Choose **New Chat** or **Search conversations** in the sidebar. Type into **Send a message**. The mode menu travels with the draft, so check it before submitting. **Saved prompts…** loads reusable text for review. A history follow-up also returns to the draft for review.
 
 **Task history** links work back to the conversation. A **Verified** step has evidence for the observed effect. **Preview complete** describes a preview. **Uncertain** means check the app before retrying. On reopening history, a previously running task is marked **Interrupted**. Stop cancels pending work and cannot recall input that already took effect. Handle sending, deletion and payment yourself.
