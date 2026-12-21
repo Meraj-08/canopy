@@ -361,8 +361,10 @@ def activation_verdict(goal: str, receipts: list[dict], final_app: str | None) -
 # Mask quoted content before splitting. A dictated "then open Safari" is data.
 _QUOTED = re.compile(r'''"[^"]*"|“[^”]*”|‘[^’]*’|(?<!\w)'[^']*'(?!\w)''')
 _SPLIT = re.compile(r"[,;.!?।] | (?:and then|then|and|फिर|और|phir|aur) ", re.I)
-_APPS = {alias: bundle for bundle, name in APP_NAMES.items()
-         for alias, canonical in APP_ALIASES.items() if name == canonical}
+_BUNDLES_BY_NAME = {name: bundle for bundle, name in APP_NAMES.items()}
+_APPS = {name.casefold(): bundle for name, bundle in _BUNDLES_BY_NAME.items()} | {
+    alias: _BUNDLES_BY_NAME[name] for alias, name in APP_ALIASES.items() if name in _BUNDLES_BY_NAME
+}
 _NAMED = re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, sorted(_APPS, key=len, reverse=True))) + r")(?!\w)")
 _POSITION = re.compile(r"\b((?:(?:top|bottom)[ -])?(?:left|right)|center)(?: half| side| corner)?"
                        r"(?: on (?:display|monitor) ([1-9]\d?))?\b")
@@ -380,11 +382,15 @@ _LAYOUT = {"move_window", "maximize"}
 _QUANTITIES = {"both": 2, "two": 2, "three": 3, "four": 4, "2": 2, "3": 3, "4": 4}
 
 
-def _clauses(goal: str) -> list[str]:
+def _masked_goal(goal: str) -> str:
     ids = count()
     masked = _QUOTED.sub(lambda _: f"\ufffc{next(ids)}", goal)
+    return " ".join(masked.split()).rstrip(".!?।")
+
+
+def _clauses(goal: str) -> list[str]:
     # Preserve case for literal comparison. Separators are case-insensitive.
-    parts = _SPLIT.split(" ".join(masked.split()).rstrip(".!?।"))
+    parts = _SPLIT.split(_masked_goal(goal))
     return [_PREFIX.sub("", part) for part in parts]
 
 
@@ -442,6 +448,22 @@ def _matches_parameters(index: int, part: str, row: dict) -> bool:
     return True
 
 
+def goal_activation_requirement(goal: str) -> tuple[int | None, bool]:
+    """Return the requested app count and whether any repeat is forbidden."""
+    masked = _masked_goal(goal).lower()
+    count = re.search(r"\b(both|two|three|four|[234]) (?:apps?|applications?|activations?)\b", masked)
+    if count and re.search(r"\b(?:open|launch|activate) (?:each|both|all|the|two|three|four|[234])\b", masked):
+        return _QUANTITIES[count[1]], re.search(r"\bonce\b", masked) is not None
+    for clause in _clauses(goal):
+        if re.match(r"(?:open|launch|activate) each(?: (?:app|application))? (?:only )?once\b", clause, re.I):
+            return None, True
+    named_once = re.search(
+        rf"(?:^|[.!?;] )(?:(?:please|first|next|then|finally) )*(?:open|launch|activate) "
+        rf"(?:{_NAMED.pattern})(?:(?:,? and |, )(?:{_NAMED.pattern}))* (?:only )?once each\b", masked,
+    )
+    return None, named_once is not None
+
+
 def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None) -> bool:
     """Veto missing or contradictory evidence before asking the reviewer.
 
@@ -467,13 +489,12 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
     clauses = _clauses(goal)
     # Visual requests can specify how many apps must be activated without
     # naming them in the prompt. The reviewer still checks their identities.
-    masked = " ".join(clauses).lower()
-    count_match = re.search(r"\b(both|two|three|four|[234]) (?:apps?|applications?|activations?)\b", masked)
-    if count_match and re.search(r"\b(?:open|launch|activate) (?:each|both|all|the|two|three|four|[234])\b", masked):
+    count, once = goal_activation_requirement(goal)
+    if count is not None or once:
         opened = [r["after"] for r in receipts if r["action"] == "open"]
-        if len(set(opened)) < _QUANTITIES[count_match[1]]:
+        if count is not None and len(set(opened)) < count:
             return False
-        if "once" in masked and len(opened) != len(set(opened)):
+        if once and len(opened) != len(set(opened)):
             return False
 
     remaining = iter(receipts)

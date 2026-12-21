@@ -44,7 +44,10 @@ enum ReviewSmoke {
                 if let sample, !sample.text.isEmpty { throw Failure.wrongTarget }
                 if probe.observe(observation, window: sample?.window, field: sample?.field,
                                  text: sample?.text, selection: sample?.selection,
-                                 writable: sample?.field.accepts(kAXSelectedTextAttribute) == true,
+                                 writable: sample.flatMap {
+                                     $0.field.insertionAttribute(bundle: bundle, text: $0.text,
+                                         selection: $0.selection, allowBlankValue: true)
+                                 } != nil,
                                  owns: executor.ownsFocusedEditor),
                    let observation, let sample { return (observation, sample) }
                 try await Task.sleep(for: .milliseconds(100))

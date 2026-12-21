@@ -613,18 +613,29 @@ public final class DesktopActionExecutor {
               snapshots[request.editorRef]?.ambiguous != true,
               field.element(kAXWindowAttribute) == window, field.string(kAXRoleAttribute) == request.editorRole,
               field.rawLabel.utf8.elementsEqual(request.editorLabel.utf8),
-              field.accepts(request.command.kind == "type" ? kAXSelectedTextAttribute : kAXValueAttribute),
               let value = field.editorText else { return nil }
         let selection = field.selectedRange
+        let attribute: String
         if request.command.kind == "type" {
-            guard focused == field, let selection, AXPresentationPolicy.editorRange(selection, in: value) != nil
+            guard focused == field,
+                  let insertion = field.insertionAttribute(bundle: request.targetApp, text: value,
+                      selection: selection, allowBlankValue: activeLayer == nil),
+                  insertion != kAXValueAttribute || (scanStatus == .complete &&
+                      window.string(kAXRoleAttribute) == kAXWindowRole &&
+                      window.string(kAXSubroleAttribute) == kAXStandardWindowSubrole)
             else { return nil }
+            attribute = insertion
+        } else {
+            guard field.accepts(kAXValueAttribute) else { return nil }
+            attribute = kAXValueAttribute
         }
         let root = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(root, 0.04)
+        if request.command.kind == "type", attribute == kAXValueAttribute,
+           root.element(kAXFocusedWindowAttribute) != window { return nil }
         guard bindingMatches(root: root, window: window) else { return nil }
         return .init(pid: app.processIdentifier, scope: scopeID, window: window, field: field,
-                     focus: focused, selection: selection, text: value)
+                     focus: focused, selection: selection, text: value, writeAttribute: attribute)
     }
 
     public func approveReview(_ request: EditReview, mode: BrainExecutionMode) -> DesktopObservation? {
@@ -646,12 +657,15 @@ public final class DesktopActionExecutor {
             return .refused("Execution revoked")
         }
         guard let grant, let broker = ExecutionBroker.shared else { return .refused("Execution disabled") }
+        let sourceBundle = app?.bundleIdentifier
         do {
-            try broker.consume(grant, command: action.id, body: action.signedContent(signature: sessionID))
+            try broker.consumeDesktopAction(grant, action: action, sessionID: sessionID, sourceBundle: sourceBundle)
         } catch { return .refused("Missing or spent native grant") }
         let result = await dispatch(action, sessionID: sessionID, mode: mode, authority: authority)
         if result.verified { authority.verified() }
-        broker.returned(grant, result: result)
+        let destination = action.args.target.flatMap { DesktopAppLauncher.applications[$0.lowercased()] }
+        broker.returned(grant, result: result, verifiedAppTransition: action.kind == "open" &&
+            sourceBundle != nil && destination != nil && sourceBundle != destination)
         return result
     }
 
@@ -857,22 +871,28 @@ public final class DesktopActionExecutor {
             return await WindowPlacement.apply(action, to: window, bundle: bundle, history: windowHistory, authority: authority)
         case "type", "ax_set":
             let inserting = action.kind == "type"
-            let attribute = inserting ? kAXSelectedTextAttribute : kAXValueAttribute
             guard let field = inserting ? focused : referenced,
                   !inserting || isObservedEditor(field),
                   let replacement = inserting ? action.args.text : action.args.value,
                   !replacement.isEmpty, replacement.utf16.count <= 8192,
-                  field.element(kAXWindowAttribute) == window, field.accepts(attribute),
+                  field.element(kAXWindowAttribute) == window,
                   let prior = field.editorText else {
                 return .refused("A readable, writable, non-secure editor is required")
             }
             let selection = field.selectedRange
+            let attribute: String
             let expected: String
             if inserting {
-                guard let selection, let text = Self.inserting(replacement, into: prior, selection: selection)
+                guard let selection, let text = Self.inserting(replacement, into: prior, selection: selection),
+                      let insertion = field.insertionAttribute(bundle: bundle, text: prior, selection: selection,
+                          allowBlankValue: lease?.identity.writeAttribute == kAXValueAttribute ||
+                              action.args.expect == "new_document")
                 else { return .refused("A valid selection in the intended editor is required") }
+                attribute = insertion
                 expected = text
             } else {
+                guard field.accepts(kAXValueAttribute) else { return .refused("Editor is not writable") }
+                attribute = kAXValueAttribute
                 expected = replacement
             }
             guard let revision = authority.activeRevision else { return .refused("Stopped") }
@@ -885,12 +905,23 @@ public final class DesktopActionExecutor {
                 }, ready: {
                     if let lease {
                         let baseline = AXEditorIdentity(pid: target.processIdentifier, scope: scopeID,
-                            window: window, field: field, focus: focused, selection: selection, text: prior)
-                        return baseline == lease.identity && lease.permits(action, mode: mode, bundle: bundle,
-                            current: editorIdentity(lease.review))
+                            window: window, field: field, focus: focused, selection: selection, text: prior,
+                            writeAttribute: attribute)
+                        guard baseline == lease.identity, lease.permits(action, mode: mode, bundle: bundle,
+                            current: editorIdentity(lease.review)) else { return false }
                     }
-                    return field.editorText?.utf8.elementsEqual(prior.utf8) == true &&
-                        field.selectedRange == selection && root.element(kAXFocusedUIElementAttribute) == field
+                    if inserting && attribute == kAXValueAttribute {
+                        // The AX walk above may have raced with user typing in
+                        // Background. Check the emptiness evidence last.
+                        guard stillCurrent(), field.accepts(attribute),
+                              AXEditorEvidence.isEmptyInsertion(selection: field.selectedRange, text: field.editorText)
+                        else { return false }
+                        return lease.map { .now < $0.expires } ?? true
+                    }
+                    if let lease { return .now < lease.expires }
+                    return field.accepts(attribute) && stillCurrent() &&
+                        root.element(kAXFocusedUIElementAttribute) == field &&
+                        field.editorText?.utf8.elementsEqual(prior.utf8) == true && field.selectedRange == selection
                 }, write: {
                     guard AXUIElementSetAttributeValue(field, attribute as CFString, replacement as CFString) == .success
                     else { return false }

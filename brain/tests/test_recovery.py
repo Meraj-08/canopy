@@ -10,6 +10,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from canopy_brain.protocol import AXElement, Envelope, ExecutionMode
 from canopy_brain.server import BrainSession
 from canopy_brain.recovery import run_live_plan
+from canopy_brain.goal_check import APP_NAMES
+from canopy_brain.instant import APP_ALIASES
 
 
 def field(ref=1, label="Search", secure=False):
@@ -69,6 +71,82 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
             task = await self.exercise([['type "abc"']], [(dict(ok=False, status=status), [field()])])
             self.assertEqual(task["status"], status)
         self.assertEqual(len(self.actions), 2)
+
+    async def test_return_to_a_visited_app_requires_a_new_verified_activation(self):
+        for return_status, expected in (("verified", "handoff"), ("unverified", "unverified")):
+            with self.subTest(return_status=return_status):
+                session = BrainSession(mode=ExecutionMode.DRIVE, drive_consent=True)
+                session.active_app = "com.apple.calculator"
+                session.update_elements([])
+                session.desktop = AsyncMock()
+                planner = AsyncMock(side_effect=[
+                    ("test:fixture", [line], 1) for line in
+                    ("open TextEdit", "open Calculator", "open TextEdit", 'answer "Ready"')
+                ])
+                session.router.stream_plan = planner
+                transitions = []
+
+                async def execute(command, permit):
+                    destination = {"TextEdit": "com.apple.TextEdit", "Calculator": "com.apple.calculator"}[
+                        command["args"]["target"]]
+                    transitions.append((session.active_app, destination))
+                    session.active_app = destination
+                    session.update_elements([])
+                    if len(transitions) == 3 and return_status != "verified":
+                        return dict(ok=False, status="unverified", dispatch_certainty="possibly_sent")
+                    return dict(ok=True, status="verified", evidence="Foreground app verified")
+
+                session.desktop.execute.side_effect = execute
+                result = await session.run_task("Prepare a draft while checking a calculation")
+                self.assertEqual(result["task"]["status"], expected)
+                self.assertEqual(transitions, [
+                    ("com.apple.calculator", "com.apple.TextEdit"),
+                    ("com.apple.TextEdit", "com.apple.calculator"),
+                    ("com.apple.calculator", "com.apple.TextEdit"),
+                ])
+                self.assertEqual(planner.await_count, 4 if return_status == "verified" else 3)
+
+    async def test_activate_each_app_once_checks_receipts_before_duplicate_dispatch(self):
+        bundles_by_name = {name: bundle for bundle, name in APP_NAMES.items()}
+        app_spellings = {name: name for name in APP_NAMES.values()} | {
+            alias: name for alias, name in APP_ALIASES.items() if name in bundles_by_name
+        }
+        for spelling, target in app_spellings.items():
+            first = "TextEdit" if target == "Calculator" else "Calculator"
+            initial = "Safari" if target == "Finder" else "Finder"
+            goal_forms = [f"Open {first} and {spelling} once each."]
+            if spelling == target:
+                goal_forms.extend([
+                    "Read the two app names in the image. Open each once from left to right.",
+                    f"Please open both apps once, {first} and {spelling}.",
+                    "Read the app names in the image. Open each once from left to right.",
+                ])
+            for goal in goal_forms:
+                with self.subTest(goal=goal, first=first, target=target):
+                    await self.assert_activation_is_not_repeated(goal, first, target, initial, bundles_by_name)
+
+    async def assert_activation_is_not_repeated(self, goal, first, target, initial, bundles_by_name):
+        session = BrainSession(mode=ExecutionMode.DRIVE, drive_consent=True)
+        session.active_app = bundles_by_name[initial]
+        session.update_elements([])
+        session.desktop = AsyncMock()
+        session.router.stream_plan = AsyncMock(side_effect=[
+            ("test:fixture", [line], 1) for line in
+            (f"open {first}", f'open "{target}"', f"open {first}", "complete")
+        ])
+        opened = []
+
+        async def execute(command, permit):
+            opened.append(command["args"]["target"])
+            session.active_app = bundles_by_name[opened[-1]]
+            session.update_elements([])
+            return dict(ok=True, status="verified", evidence="Foreground app verified")
+
+        session.desktop.execute.side_effect = execute
+        result = await session.run_task(goal)
+        self.assertEqual(opened, [first, target])
+        self.assertEqual(result["task"]["status"], "completed")
+        self.assertEqual(session.active_app, bundles_by_name[target])
 
     async def test_no_replay_across_sessions_or_modes_after_unverified_or_timeout(self):
         for status in ("unverified", "timeout"):

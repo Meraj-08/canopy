@@ -10,8 +10,8 @@ from typing import TYPE_CHECKING
 
 from .commands import Command, CommandKind as K, CommandParseError, parse_command
 from .dispatch import DispatchCertainty
-from .goal_check import (activation_targets, activation_verdict, allows_textedit_creation, normalize_app, receipt,
-                         requests_document, verify_goal)
+from .goal_check import (activation_targets, activation_verdict, allows_textedit_creation,
+                         goal_activation_requirement, normalize_app, receipt, requests_document, verify_goal)
 from .guardrails import PromptInjectionGuard
 from .protocol import AXElement
 from .providers import ModelRouter
@@ -214,7 +214,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     inference = 0.0
     rejected = waits = turns = 0
     completed = set()
+    activation_revision = 0
     activation = activation_targets(goal)
+    _, activate_each_once = goal_activation_requirement(goal)
     needs_document = requests_document(goal)
     new_editor = None
     pending_dispatch = False
@@ -397,9 +399,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 if cmd is None:
                     return finish("blocked", "Empty plan")
                 destination = normalize_app(cmd)
-                # A loop back to a verified activation is a stop signal. Only a
-                # separate positive review can declare this task complete.
-                repeated_open = cmd.kind == K.OPEN and any(
+                # Mixed tasks may return to another app. A once-only activation
+                # request must verify its existing receipts before any repeat.
+                repeated_open = cmd.kind == K.OPEN and (destination == app or activate_each_once) and any(
                     r["action"] == "open" and r["after"] == destination for r in receipts
                 )
                 if cmd.kind == K.DONE or (repeated_open and not activation):
@@ -467,7 +469,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 if cmd.kind == K.NEW_DOCUMENT and (not needs_document or not allows_textedit_creation(goal)):
                     return finish("blocked", "Creating a blank document requires an explicit request")
                 # Compare model instructions before adding internal execution constraints.
-                key = (app, cmd.fingerprint)
+                key = (app, cmd.fingerprint, activation_revision if cmd.kind == K.OPEN else None)
                 if needs_document and cmd.kind in (K.TYPE, K.AX_SET):
                     if new_editor is None:
                         if rejected >= 2:
@@ -586,6 +588,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         needs_document = False
                     task.commands_verified += 1
                     completed.add(key)
+                    if cmd.kind == K.OPEN and session.active_app != app:
+                        activation_revision += 1
                     evidence = result["evidence"]
                 safe = GUARD.quarantine(session.privacy.scrub_text(evidence)[0])[0][:200]
                 if result["ok"]:
