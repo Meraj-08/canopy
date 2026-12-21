@@ -671,7 +671,7 @@ private struct PracticeSandboxScene: View {
     private var pipActivity: HUDActivity {
         switch step {
         case 1: return .guiding
-        case 2: return .reviewing
+        case 2: return .waiting
         case 3: return .working
         case 4: return .stopped
         case 5: return .finished

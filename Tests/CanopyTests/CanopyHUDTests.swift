@@ -86,9 +86,10 @@ struct CanopyHUDTests {
                 }
                 continue
             }
-            let hasOpaqueEye = (50...70).contains { x in
-                (52...68).contains { y in
-                    (bitmap.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.99
+            let hasOpaqueEye = (50...110).contains { x in
+                (45...75).contains { y in
+                    guard let c = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return false }
+                    return c.alphaComponent > 0.99 && max(c.redComponent, c.greenComponent, c.blueComponent) < 0.4
                 }
             }
             #expect(hasOpaqueEye, "Missing opaque eye in \(activity)")
