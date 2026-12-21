@@ -4,6 +4,17 @@ import CryptoKit
 
 /// Keep file identity and text local. An AX transport failure is never a blank draft.
 enum AXEditorEvidence {
+    static func insertionAttribute(bundle: String, role: String, text: String?, selection: NSRange?,
+                                   selectedTextWritable: Bool, valueWritable: Bool,
+                                   allowBlankValue: Bool) -> String? {
+        guard let text, let selection, AXPresentationPolicy.editorRange(selection, in: text) != nil else { return nil }
+        if selectedTextWritable { return kAXSelectedTextAttribute }
+        // Only the zero-length edit can use AXValue without replacing existing content.
+        guard allowBlankValue, bundle == "com.apple.TextEdit", role == kAXTextAreaRole,
+              text.isEmpty, selection == NSRange(location: 0, length: 0), valueWritable else { return nil }
+        return kAXValueAttribute
+    }
+
     static func matchesDocument(_ attribute: Any?, required: URL) -> Bool {
         let url: URL?
         if let path = attribute as? String, path.hasPrefix("/") {
@@ -33,6 +44,12 @@ enum AXEditorEvidence {
 }
 
 extension AXUIElement {
+    func insertionAttribute(bundle: String, text: String?, selection: NSRange?, allowBlankValue: Bool) -> String? {
+        AXEditorEvidence.insertionAttribute(bundle: bundle, role: string(kAXRoleAttribute), text: text,
+            selection: selection, selectedTextWritable: accepts(kAXSelectedTextAttribute),
+            valueWritable: allowBlankValue && accepts(kAXValueAttribute), allowBlankValue: allowBlankValue)
+    }
+
     var editorText: String? {
         guard editable else { return nil }
         var raw: CFTypeRef?
@@ -58,16 +75,18 @@ struct AXEditorIdentity<Handle: Equatable>: Equatable {
     let window, field: Handle
     let focus: Handle?
     let selection: NSRange?
+    let writeAttribute: String?
     let digest: SHA256.Digest
 
     init(pid: pid_t, scope: UUID, window: Handle, field: Handle, focus: Handle?,
-         selection: NSRange?, text: String) {
+         selection: NSRange?, text: String, writeAttribute: String? = nil) {
         self.pid = pid
         self.scope = scope
         self.window = window
         self.field = field
         self.focus = focus
         self.selection = selection
+        self.writeAttribute = writeAttribute
         self.digest = SHA256.hash(data: Data(text.utf8))
     }
 }

@@ -167,13 +167,14 @@ enum NewDocumentAction {
         var path: CFTypeRef?
         let status = AXUIElementCopyAttributeValue(win, kAXDocumentAttribute as CFString, &path)
         guard NewDocumentPolicy.unsaved(result: status, path: path as? String) else { return false }
-        var writable = DarwinBoolean(false)
-        guard AXUIElementIsAttributeSettable(field, kAXSelectedTextAttribute as CFString, &writable) == .success
-        else { return false }
+        let text = field.editorText
+        let selection = field.selectedRange
+        let writable = field.insertionAttribute(bundle: "com.apple.TextEdit", text: text,
+                                               selection: selection, allowBlankValue: true) != nil
         return NewDocumentPolicy.blankEditor(
             role: field.string(kAXRoleAttribute), enabled: field.bool(kAXEnabledAttribute),
-            sensitive: field.sensitive, writable: writable.boolValue,
-            text: field.editorText, selection: field.selectedRange
+            sensitive: field.sensitive, writable: writable,
+            text: text, selection: selection
         ) && root.element(kAXFocusedUIElementAttribute) == field
     }
 }

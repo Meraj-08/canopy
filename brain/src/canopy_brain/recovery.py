@@ -397,9 +397,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 if cmd is None:
                     return finish("blocked", "Empty plan")
                 destination = normalize_app(cmd)
-                # A loop back to a verified activation is a stop signal. Only a
-                # separate positive review can declare this task complete.
-                repeated_open = cmd.kind == K.OPEN and any(
+                # Reopening the already-active app can signal completion. Returning
+                # from a different app is a distinct, newly bound activation.
+                repeated_open = cmd.kind == K.OPEN and destination == app and any(
                     r["action"] == "open" and r["after"] == destination for r in receipts
                 )
                 if cmd.kind == K.DONE or (repeated_open and not activation):

@@ -25,6 +25,25 @@ struct AXDesktopEffectTests {
         }
     }
 
+    @Test func textEditCanInsertIntoAnEmptyValueWhenSelectedTextIsReadOnly() {
+        func attribute(bundle: String = "com.apple.TextEdit", role: String = kAXTextAreaRole,
+                       value: String? = "", selection: NSRange? = .init(location: 0, length: 0),
+                       selectedText: Bool = false, writableValue: Bool = true, authorized: Bool = true) -> String? {
+            AXEditorEvidence.insertionAttribute(bundle: bundle, role: role, text: value, selection: selection,
+                selectedTextWritable: selectedText, valueWritable: writableValue, allowBlankValue: authorized)
+        }
+        #expect(attribute() == kAXValueAttribute)
+        #expect(attribute(selectedText: true) == kAXSelectedTextAttribute)
+        #expect(attribute(value: "existing") == nil)
+        #expect(attribute(value: nil) == nil)
+        #expect(attribute(selection: nil) == nil)
+        #expect(attribute(selection: .init(location: 1, length: 0)) == nil)
+        #expect(attribute(role: kAXTextFieldRole) == nil)
+        #expect(attribute(bundle: "com.apple.Notes") == nil)
+        #expect(attribute(writableValue: false) == nil)
+        #expect(attribute(authorized: false) == nil)
+    }
+
     @Test func acceptsOnlyTheIntendedLocalDraftRegardlessOfAXRepresentation() {
         let url = URL(fileURLWithPath: "/private/tmp/one/Untitled 1.txt")
         for raw: Any in [url, url.path, url.absoluteString] {
@@ -82,9 +101,10 @@ struct AXDesktopEffectTests {
         let request = try review()
         let scope = UUID()
         func sample(_ pid: pid_t = 101, window: Int = 1, editor: Int = 2, focus: Int? = 2,
-                    text: String = "", offset: Int = 0, document: UUID? = nil) -> AXEditorIdentity<Int> {
+                    text: String = "", offset: Int = 0, document: UUID? = nil,
+                    attribute: String = kAXValueAttribute) -> AXEditorIdentity<Int> {
             .init(pid: pid, scope: document ?? scope, window: window, field: editor,
-                  focus: focus, selection: NSRange(location: offset, length: 0), text: text)
+                  focus: focus, selection: NSRange(location: offset, length: 0), text: text, writeAttribute: attribute)
         }
         let start = ContinuousClock.now
         let expiry = start + .seconds(30)
@@ -101,7 +121,8 @@ struct AXDesktopEffectTests {
         #expect(permits(sample(), at: start))
         #expect(!permits(sample(), at: expiry))
         for changed in [nil, sample(102), sample(window: 3), sample(editor: 3), sample(focus: nil),
-                        sample(focus: 3), sample(text: "user input"), sample(offset: 1), sample(document: UUID())] {
+                        sample(focus: 3), sample(text: "user input"), sample(offset: 1), sample(document: UUID()),
+                        sample(attribute: kAXSelectedTextAttribute)] {
             #expect(!permits(changed, at: start))
         }
     }
@@ -141,6 +162,38 @@ struct AXDesktopEffectTests {
     }
 
     enum Uncertain: CaseIterable { case lostTarget, stop, rejected, wrongDirection }
+
+    @Test func blankInsertWritesOnceAndRequiresReadbackFromTheSameTarget() async throws {
+        let wire = #"""
+        {"cmd_id":"insert-1","kind":"type","args":{"text":"Canopy\nनमस्ते"},
+         "permit":{"cmd_id":"insert-1","permit_id":"fixture","session_id":"test","frame_seq":0,
+                   "issued_at":100,"expires_at":4000000000,"signature":"fixture","target_app":"com.apple.TextEdit"}}
+        """#
+        let action = try JSONDecoder().decode(DesktopAction.self, from: Data(wire.utf8))
+        let text = try #require(action.args.text)
+        for changesTarget in [false, true] {
+            let gate = LiveExecutionAuthority(mode: .background)
+            try #require(gate.admit(detector: nil))
+            var writes = 0
+            var sameTarget = true
+            var value = ""
+            func attempt() async -> DesktopResult {
+                await AXDesktopEffect.apply(action, authority: gate, evidence: "Exact text matched",
+                    current: { sameTarget }, ready: { value.isEmpty }, write: {
+                        writes += 1
+                        value += text
+                        sameTarget = !changesTarget
+                        return true
+                    }, readback: { value.utf8.elementsEqual(text.utf8) })
+            }
+            let observed = await attempt()
+            #expect(observed.verified == !changesTarget)
+            if changesTarget { #expect(observed.dispatchCertainty == .possiblySent) }
+            let replay = await attempt()
+            #expect(replay.dispatchCertainty == .notSent)
+            #expect(writes == 1 && value == text)
+        }
+    }
 
     @Test(arguments: Uncertain.allCases)
     func ambiguousWriteCannotBeRetried(_ reason: Uncertain) async throws {

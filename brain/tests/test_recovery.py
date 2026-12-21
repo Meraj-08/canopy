@@ -70,6 +70,40 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(task["status"], status)
         self.assertEqual(len(self.actions), 2)
 
+    async def test_return_to_a_visited_app_requires_a_new_verified_activation(self):
+        for return_status, expected in (("verified", "handoff"), ("unverified", "unverified")):
+            with self.subTest(return_status=return_status):
+                session = BrainSession(mode=ExecutionMode.DRIVE, drive_consent=True)
+                session.active_app = "com.apple.finder"
+                session.update_elements([])
+                session.desktop = AsyncMock()
+                planner = AsyncMock(side_effect=[
+                    ("test:fixture", [line], 1) for line in
+                    ("open TextEdit", "open Calculator", "open TextEdit", 'answer "Ready"')
+                ])
+                session.router.stream_plan = planner
+                transitions = []
+
+                async def execute(command, permit):
+                    destination = {"TextEdit": "com.apple.TextEdit", "Calculator": "com.apple.calculator"}[
+                        command["args"]["target"]]
+                    transitions.append((session.active_app, destination))
+                    session.active_app = destination
+                    session.update_elements([])
+                    if len(transitions) == 3 and return_status != "verified":
+                        return dict(ok=False, status="unverified", dispatch_certainty="possibly_sent")
+                    return dict(ok=True, status="verified", evidence="Foreground app verified")
+
+                session.desktop.execute.side_effect = execute
+                result = await session.run_task("Prepare a draft while checking a calculation")
+                self.assertEqual(result["task"]["status"], expected)
+                self.assertEqual(transitions, [
+                    ("com.apple.finder", "com.apple.TextEdit"),
+                    ("com.apple.TextEdit", "com.apple.calculator"),
+                    ("com.apple.calculator", "com.apple.TextEdit"),
+                ])
+                self.assertEqual(planner.await_count, 4 if return_status == "verified" else 3)
+
     async def test_no_replay_across_sessions_or_modes_after_unverified_or_timeout(self):
         for status in ("unverified", "timeout"):
             drive_task = await self.exercise([['type "abc"']], [(dict(ok=False, status=status), [field()])])
