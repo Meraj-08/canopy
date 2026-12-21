@@ -4,6 +4,8 @@ if __package__:
 else:
     from test_voice_session import VoiceSessionFixture
 
+from canopy_brain.safety import DispatchPermit
+
 
 class PartialUndoTests(VoiceSessionFixture):
     options = {"mode": "drive", "drive_consent": True, "capabilities": ["task.started"]}
@@ -14,6 +16,7 @@ class PartialUndoTests(VoiceSessionFixture):
             self.submit("ax.elements", active_app=self.app, elements=[])
             self.submit("input.text.append", text=text)
         else:
+            origin = self.session.undo_stack[-1].cmd_id
             self.submit("undo.request")
         await self.read("task.started")
         command = (await self.read("action.execute")).data
@@ -21,7 +24,11 @@ class PartialUndoTests(VoiceSessionFixture):
         self.assertEqual(command["permit"]["target_app"], self.app)
         if not text:
             self.assertEqual(command["kind"], "move_window")
-            self.assertEqual(command["args"], {"app": "TextEdit", "position": "undo"})
+            self.assertEqual(command["args"], {"app": "TextEdit", "position": "undo", "value": origin})
+            permit = DispatchPermit(**command["permit"])
+            self.assertEqual(command["action_proof"], self.session.permits.action_proof(command, permit))
+            changed = dict(command, args=dict(command["args"], value="wrong-origin"))
+            self.assertNotEqual(command["action_proof"], self.session.permits.action_proof(changed, permit))
         return command["cmd_id"]
 
     async def finish(self, cmd, status="failed", *, observe=True, app=None, **overrides):
@@ -86,6 +93,28 @@ class PartialUndoTests(VoiceSessionFixture):
         await self.finish(await self.begin(None), "verified", ok=True, verified=True,
                           partial_change=False, retryable=False, evidence="Restored")
         self.assertEqual([e.cmd_id for e in self.session.undo_stack], [first])
+
+    async def test_already_satisfied_placement_preserves_existing_undo(self):
+        first = await self.begin()
+        await self.finish(first, "completed", ok=True, verified=True, partial_change=False,
+                          retryable=False, evidence="AX position and size matched")
+        for request in ("move TextEdit left", "maximize TextEdit"):
+            outcome = await self.finish(await self.begin(request), "completed", ok=True, verified=True,
+                                        partial_change=False, retryable=False, dispatch_certainty="not_sent",
+                                        evidence="AX placement already matched")
+            self.assertEqual(outcome["results"][0]["dispatch_certainty"], "not_sent")
+            self.assertIsNone(self.session.pending_effect)
+            self.assertEqual([e.cmd_id for e in self.session.undo_stack], [first])
+        await self.finish(await self.begin(None), "verified", ok=True, verified=True, partial_change=False,
+                          retryable=False, evidence="AX original window position and size restored")
+        self.assertFalse(self.session.undo_stack)
+
+    async def test_arbitrary_no_write_evidence_cannot_verify_placement(self):
+        outcome = await self.finish(await self.begin(), "unverified", ok=True, verified=True,
+                                    partial_change=False, retryable=False, dispatch_certainty="not_sent",
+                                    evidence="AX position and size matched")
+        self.assertEqual(outcome["results"][0]["dispatch_certainty"], "possibly_sent")
+        self.assertFalse(self.session.undo_stack)
 
     async def test_missing_wrong_or_replayed_observation_cannot_arm_undo(self):
         first = await self.begin()

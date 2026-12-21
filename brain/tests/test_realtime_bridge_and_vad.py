@@ -182,6 +182,35 @@ class TestTextOnlyEnforcement(unittest.TestCase):
         self.assertFalse(rogue_ev["playback_allowed"])
         self.assertEqual(rogue_bridge.blocked_audio_bytes, len(fake_pcm))
 
+    def test_openai_output_audio_delta_is_blocked(self) -> None:
+        bridge = RealtimeStreamBridge(OpenAIRealtimeClient())
+        event = bridge.handle_server_event({"type": "response.output_audio.delta", "delta": "AQI="})
+        self.assertEqual(event["kind"], "audio_blocked")
+        self.assertEqual(event["audio_pcm"], b"")
+        self.assertFalse(event["playback_allowed"])
+        self.assertEqual(bridge.blocked_audio_bytes, 2)
+
+    def test_unknown_provider_events_discard_nested_audio_payload(self) -> None:
+        cases = (
+            (
+                OpenAIRealtimeClient(),
+                {
+                    "type": "response.output_item.done",
+                    "item": {"content": [{"type": "output_audio", "audio": "AQI="}]},
+                },
+            ),
+            (GeminiLiveClient(), {"unrecognizedEvent": {"audio": "AQI="}}),
+        )
+        for client, frame in cases:
+            with self.subTest(vendor=client.vendor):
+                expected = {"kind": "unknown", "playback_allowed": False}
+                self.assertEqual(client.parse_server_event(frame), expected)
+                bridge = RealtimeStreamBridge(client)
+                self.assertEqual(
+                    bridge.handle_server_event(frame),
+                    {**expected, "epoch": bridge.epoch, "generation": bridge.generation},
+                )
+
 
 class TestToolProposalFramingAndComputerUse(unittest.TestCase):
     def test_tool_proposal_cannot_be_executable(self) -> None:

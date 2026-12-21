@@ -11,10 +11,11 @@ from typing import TYPE_CHECKING
 from .commands import Command, CommandKind as K, CommandParseError, REVIEWED_GESTURES, parse_command
 from .dispatch import DispatchCertainty
 from .goal_check import (activation_targets, activation_verdict, allows_textedit_creation,
-                         goal_activation_requirement, normalize_app, receipt, requests_document, verify_goal)
+                         document_insertion, document_readback_matches, goal_activation_requirement,
+                         normalize_app, receipt, requests_document, verify_goal)
 from .guardrails import PromptInjectionGuard
 from .protocol import AXElement
-from .providers import ModelRouter
+from .providers import ImageRouteError, ModelRouter
 from .streaming_risk import StreamingRiskPipeline
 from .subscription import SUBSCRIPTION_ROUTES, SubscriptionError
 from .telemetry import DEFAULT_CLOCK_ORIGIN, AttemptTrace, now_monotonic_ns
@@ -85,12 +86,12 @@ def _visible_controls(session: BrainSession) -> list[AXElement]:
     return list(islice((e for e in session.elements.values() if not e.secure), 160))
 
 
-def _document_editor(session: BrainSession) -> int | None:
+def _document_editor(session: BrainSession) -> tuple[int, int | None, str | None] | None:
     focused = [e for e in session.elements.values() if e.focused]
     if len(focused) == 1 and session.active_app == "com.apple.TextEdit":
         editor = focused[0]
-        if editor.role == "AXTextArea" and editor.enabled and not editor.secure:
-            return editor.ref
+        if editor.role == "AXTextArea" and editor.enabled and not editor.secure and not editor.ambiguous:
+            return editor.ref, session.observed_window_id, session.scope_id
     return None
 
 
@@ -236,7 +237,10 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     activation = activation_targets(goal)
     _, activate_each_once = goal_activation_requirement(goal)
     needs_document = requests_document(goal)
+    insertion = document_insertion(goal) if needs_document else None
     new_editor = None
+    document_id = None
+    document_edited = False
     pending_dispatch = False
     goal_admission_ns = now_monotonic_ns() if admission_ns is None else admission_ns
     active_turn_ctx: dict | None = None
@@ -491,7 +495,11 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     return finish("blocked", "Creating a blank document requires an explicit request")
                 # Compare model instructions before adding internal execution constraints.
                 key = (app, cmd.fingerprint, activation_revision if cmd.kind == K.OPEN else None)
-                if needs_document and cmd.kind in (K.TYPE, K.AX_SET):
+                bound_edit = needs_document and cmd.kind in (K.TYPE, K.AX_SET)
+                document_action = cmd.kind == K.NEW_DOCUMENT or bound_edit
+                if bound_edit:
+                    if document_edited:
+                        return finish("blocked", "The requested document edit was already verified")
                     if new_editor is None:
                         if rejected >= 2:
                             return finish("blocked", "No verified new document for this edit")
@@ -501,8 +509,10 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                                             evidence="No input sent. First use new_document in TextEdit."))
                         continue
                     if (_document_editor(session) != new_editor
-                            or (cmd.kind == K.AX_SET and cmd.element_ref != new_editor)):
+                            or (cmd.kind == K.AX_SET and cmd.element_ref != new_editor[0])):
                         return finish("stale", "New document is no longer the focused editor")
+                    if insertion is None or (cmd.args.get("value") or cmd.args.get("text")) != insertion[1]:
+                        return finish("blocked", "Proposed edit does not match a single requested document literal")
 
                 if activation:
                     expected, final = activation
@@ -549,7 +559,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     if (session._subscription_snapshot() != snapshot or session.current_capture_binding() != binding
                             or session.target_app != target):
                         return finish("stale", "Target changed before risk checks")
-                if needs_document and cmd.kind in (K.TYPE, K.AX_SET):
+                if bound_edit:
                     cmd.args["expect"] = "new_document"
                 previous_refs = set(session.elements)
                 control = session.elements.get(cmd.element_ref)
@@ -557,6 +567,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 result = await session.process_command(
                     cmd, provider_name=used, task=task, trace_context=active_turn_ctx,
                     live_turn=turn if turn.risk else None,
+                    defer_document_receipt=document_action,
                     gesture_deadline=task_timeout.when(),
                     gesture_frame=(frame_seq, frame) if cmd.kind in REVIEWED_GESTURES else None,
                 )
@@ -594,7 +605,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     rejected += 1
                     evidence = "Stale control rejected before input. Re-evaluate the new controls."
                 else:
-                    if result.get("dispatch_certainty") == DispatchCertainty.POSSIBLY_SENT:
+                    certainty = result.get("dispatch_certainty")
+                    if (certainty == DispatchCertainty.POSSIBLY_SENT
+                            or (document_action and certainty != DispatchCertainty.OBSERVED_EFFECT)):
                         return finish("unverified", "Desktop effect could not be established")
                     if result.get("status") != "verified" or not str(result.get("evidence") or "").strip():
                         return finish("unverified", "Missing action evidence")
@@ -602,14 +615,21 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         return finish("unverified", "Missing post-action observation")
                     if (destination if cmd.kind == K.OPEN else app) != session.active_app or session.mode != mode:
                         return finish("stale", "Application or mode changed unexpectedly")
+                    if document_action and not document_readback_matches(
+                            cmd.kind.value, result.get("evidence")):
+                        return finish("unverified", "Missing command-specific TextEdit readback")
                     if cmd.kind == K.NEW_DOCUMENT:
                         new_editor = _document_editor(session)
-                        if new_editor is None or new_editor in previous_refs:
+                        if (new_editor is None or new_editor[0] in previous_refs
+                                or (binding.window_id is not None and new_editor[1] == binding.window_id)):
                             return finish("unverified", "Expected a newly focused document editor")
-                    if cmd.args.get("expect") == "new_document" and cmd.kind in (K.TYPE, K.AX_SET):
+                        document_id = f"draft-{session.observation_id}"
+                    if bound_edit:
                         if _document_editor(session) != new_editor:
                             return finish("stale", "Document changed after editing")
-                        needs_document = False
+                        document_edited = True
+                    if document_action and not session.settle_document_effect(result.get("cmd_id")):
+                        return finish("stale", "TextEdit receipt no longer matches the pending action")
                     task.commands_verified += 1
                     completed.add(key)
                     if cmd.kind == K.OPEN and session.active_app != app:
@@ -617,7 +637,12 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     evidence = result["evidence"]
                 safe = GUARD.quarantine(session.privacy.scrub_text(evidence)[0])[0][:200]
                 if result["ok"]:
-                    receipts.append(receipt(cmd, app, session.active_app, safe, goal))
+                    if document_action:
+                        receipts.append(receipt(cmd, app, session.active_app, safe, goal,
+                                                evidence_source="ax_readback", document_id=document_id,
+                                                readback_matched=True))
+                    else:
+                        receipts.append(receipt(cmd, app, session.active_app, safe, goal))
                     if (activation and activation_verdict(goal, receipts, session.active_app)
                             and not challenge_visible(session.elements)):
                         return finish("completed", f"Verified requested order of {len(activation[0])} applications")
@@ -631,6 +656,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
         return finish("timeout", "Task time limit reached")
     except SubscriptionError as exc:
         return finish("blocked", f"Subscription planner unavailable ({exc.code}).")
+    except ImageRouteError as exc:
+        return finish("blocked", str(exc))
     except (RuntimeError, PermissionError):
         return finish("failed", "Planner unavailable or budget exhausted")
     return finish("blocked", "Planning turn limit reached")

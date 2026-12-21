@@ -21,7 +21,7 @@ enum ReviewSmoke {
         """#
         guard case .review(let review) = BrainServerEvent.parse(jsonString: message) else { exit(1) }
         let panel = EditReviewPanel()
-        panel.present(review) { _ in }
+        panel.present(review, deadline: .now + .seconds(30)) { _ in }
         try? await Task.sleep(for: .seconds(2))
         guard NSApp.windows.contains(where: { $0 is NSPanel && $0.isVisible }) else { exit(1) }
         panel.dismiss()
@@ -77,16 +77,20 @@ enum ReviewSmoke {
               request.editorRef == observed.focusedEditor?.ref,
               request.command.kind == "type", request.text == expected,
               request.mode == .background, request.targetApp == bundle,
-              matches(""), executor.beginReview(request, mode: .background)
+              matches(""), let authority = client.authority, let revision = authority.activeRevision
+        else { throw Failure.unexpectedCommand }
+        let deadline = ContinuousClock.now + .seconds(30)
+        guard executor.beginReview(request, mode: .background, deadline: deadline)
         else { throw Failure.unexpectedCommand }
 
         defer { panel.dismiss() }
         let decision = await withCheckedContinuation { continuation in
-            panel.present(request) { continuation.resume(returning: $0) }
+            panel.present(request, deadline: deadline) { continuation.resume(returning: $0) }
         }
         let approval = decision == true && matches("") ? executor.approveReview(request, mode: .background) : nil
         try await client.replyToReview(request, approval: approval,
-                                       binding: approval == nil ? nil : executor.currentCaptureBinding)
+                                       binding: approval == nil ? nil : executor.currentCaptureBinding,
+                                       revision: revision, deadline: deadline)
         guard approval != nil else { throw Failure.noApproval }
         guard case .execute(let action) = await events.next(),
               request.matches(action, mode: .background, bundle: bundle),

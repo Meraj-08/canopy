@@ -24,8 +24,9 @@ final class EditReviewPanel {
         panel = nil
     }
 
-    func present(_ request: EditReview, reply: @escaping @MainActor (Bool) -> Void) {
-        present(title: "Canopy · Review an edit", reply: reply) { finish in
+    func present(_ request: EditReview, deadline: ContinuousClock.Instant,
+                 reply: @escaping @MainActor (Bool) -> Void) {
+        present(title: "Canopy · Review an edit", deadline: deadline, reply: reply) { finish in
             EditReviewView(request: request, finish: finish)
         }
     }
@@ -127,6 +128,7 @@ final class EditReviewPanel {
     }
 
     private func present<Content: View>(title: String, size: CGSize = CGSize(width: 460, height: 335),
+                                       deadline: ContinuousClock.Instant = .now + .seconds(30),
                                        reply: @escaping @MainActor (Bool) -> Void,
                                        content: (@escaping @MainActor (Bool) -> Void) -> Content) {
         dismiss()
@@ -143,14 +145,14 @@ final class EditReviewPanel {
         let finish: @MainActor (Bool) -> Void = { [weak self, weak panel] approved in
             guard let self, let panel, self.panel === panel else { return }
             self.dismiss()
-            reply(approved)
+            reply(approved && .now < deadline)
         }
         panel.contentView = NSHostingView(rootView: content(finish))
         self.panel = panel
         panel.center()
         panel.orderFrontRegardless()
         expiry = Task {
-            try? await Task.sleep(for: .seconds(30))
+            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
             guard !Task.isCancelled else { return }
             finish(false)
         }

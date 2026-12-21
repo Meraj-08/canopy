@@ -167,7 +167,7 @@ public enum WindowPlacement {
                actual.width >= minimumSize.width - tolerance.sizePt,
                actual.height >= minimumSize.height - tolerance.sizePt {
                 return .partial(actual: actual, displayID: targetDisplay.id,
-                                reason: "App minimum size constraints clamped final dimensions; inverse recorded.")
+                                reason: "App minimum size constraints clamped final dimensions.")
             }
             return .partial(actual: actual, displayID: targetDisplay.id,
                             reason: "Window moved partially on target display; exact frame tolerance missed.")
@@ -186,13 +186,14 @@ public enum WindowPlacement {
         _ action: DesktopAction, to window: AXUIElement, bundle: String, history: WindowHistory,
         authority: LiveExecutionAuthority
     ) async -> DesktopResult {
-        guard matchesTarget(action, bundle: bundle), !Task.isCancelled, history.begin() else {
-            return .failure("Invalid or busy window target")
+        guard matchesTarget(action, bundle: bundle), !Task.isCancelled, authority.isActive, history.begin() else {
+            return .refused("Invalid or busy window target")
         }
         defer { history.finish() }
         var pid: pid_t = 0
         guard AXUIElementGetPid(window, &pid) == .success, pid > 0,
-              NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == bundle,
+              let application = NSRunningApplication(processIdentifier: pid),
+              application.bundleIdentifier == bundle,
               attribute(window, kAXRoleAttribute) as? String == kAXWindowRole,
               attribute(window, kAXModalAttribute) as? Bool != true,
               attribute(window, "AXFullScreen") as? Bool != true,
@@ -217,13 +218,22 @@ public enum WindowPlacement {
         }
         let displays = WindowDisplay.current()
         let position = action.kind == "maximize" ? "maximize" : action.args.position ?? ""
+        let undo = position == "undo"
+        let launchedAt = application.launchDate
+        let sessionID = action.permit?.sessionID
+        func windowServerID(for bounds: CGRect, requiring id: UInt32?) -> UInt32? {
+            VerifiedTarget.resolve(.init(pid: pid, bundle: bundle, windowID: id ?? 0, bounds: bounds))?.windowID
+        }
+        let windowID = windowServerID(for: frame, requiring: action.permit?.windowID)
         let destination: CGRect
-        let targetDisplay: WindowDisplay?
-        if position == "undo" {
-            guard let change = history.pending(window: window, pid: pid, bundle: bundle, frame: frame),
+        let targetDisplay: WindowDisplay
+        if undo {
+            guard let launchedAt, let windowID, let sessionID,
+                  let change = history.pending(originID: action.args.value, sessionID: sessionID, window: window, pid: pid,
+                                               bundle: bundle, frame: frame, launchedAt: launchedAt, windowID: windowID),
                   WindowDisplay.canRestore(change.original, displays: displays),
                   case .resolved(let restoreDisplay, _) = WindowDisplay.resolveDisplay(containing: change.original, in: displays) else {
-                return .failure("Undo requires the same window, unchanged placement and original display")
+                return .refused("Undo requires the original placement ID, unchanged window and display arrangement")
             }
             destination = change.original
             targetDisplay = restoreDisplay
@@ -234,62 +244,70 @@ public enum WindowPlacement {
             destination = resolved.frame
             targetDisplay = resolved.display
         }
-        if matches(frame, destination) { return .success("AX placement already matched") }
+        if !undo && matches(frame, destination) { return .inspection("AX placement already matched") }
         let resizing = frame.size != destination.size
         guard settable(window, kAXPositionAttribute), !resizing || settable(window, kAXSizeAttribute),
-              AXTreeCrawler.frameAttribute(window) == frame, !Task.isCancelled else {
-            return .failure("Window changed or does not support the requested placement")
+              history.displaysUnchanged(), AXTreeCrawler.frameAttribute(window) == frame,
+              !application.isTerminated, !Task.isCancelled, authority.isActive else {
+            return .refused("Window changed or does not support the requested placement")
+        }
+
+        func recordInverse(_ actual: CGRect) -> Bool {
+            guard let launchedAt, let sessionID, let windowID, !Task.isCancelled, authority.isActive,
+                  windowServerID(for: actual, requiring: windowID) == windowID else { return false }
+            return history.record(.init(originID: action.id, sessionID: sessionID, window: window, pid: pid, bundle: bundle,
+                                        original: frame, applied: actual, launchedAt: launchedAt,
+                                        windowID: windowID)) && !Task.isCancelled && authority.isActive
+        }
+
+        func unverified(_ message: String, actual: CGRect?) -> DesktopResult {
+            if !undo, let actual, recordInverse(actual) {
+                return .partialPlacement(message)
+            }
+            history.invalidate()
+            return .failure(message)
         }
 
         // Shrink before moving, grow on the destination display. A single large
         // resize on a smaller source monitor may be silently clamped by AppKit.
         guard setFrame(window, from: frame, to: destination, authority: authority) else {
-            if let actual = AXTreeCrawler.frameAttribute(window), !matches(actual, frame), position != "undo" {
-                history.record(.init(window: window, pid: pid, bundle: bundle, original: frame, applied: actual))
-                return .partialPlacement("Window rejected part of the placement; inverse recorded for undo.")
-            }
-            return .failure("Window rejected part of the placement. Check its frame.")
+            let actual = !Task.isCancelled && authority.isActive ? AXTreeCrawler.frameAttribute(window) : nil
+            return unverified("Window placement was interrupted or rejected.", actual: actual)
         }
 
-        let tolerance = FrameVerificationTolerance.forDisplay(scale: targetDisplay?.scale ?? 1.0)
-        var lastActual: CGRect?
+        let tolerance = FrameVerificationTolerance.forDisplay(scale: targetDisplay.scale)
         for _ in 0..<16 {
-            guard !Task.isCancelled else { return .failure("Placement interrupted") }
+            guard !Task.isCancelled, authority.isActive else {
+                return unverified("Window placement was interrupted.", actual: nil)
+            }
             if let actual = AXTreeCrawler.frameAttribute(window) {
-                lastActual = actual
-                if let targetDisplay {
-                    let verification = verifyMove(
-                        requested: destination,
-                        actual: actual,
-                        original: frame,
-                        targetDisplay: targetDisplay,
-                        displays: displays,
-                        tolerance: tolerance
-                    )
-                    if case .verified = verification {
-                        if position == "undo" {
-                            history.restored()
-                            return .success("AX original window position and size restored")
-                        }
-                        history.record(.init(window: window, pid: pid, bundle: bundle, original: frame, applied: actual))
-                        return .success("AX position and size matched")
+                let verification = verifyMove(
+                    requested: destination, actual: actual, original: frame, targetDisplay: targetDisplay,
+                    displays: displays, tolerance: tolerance
+                )
+                if verification.isVerified, !undo || actual == destination {
+                    guard history.displaysUnchanged(), !Task.isCancelled, authority.isActive else {
+                        return unverified("Window placement could not be verified in the current scope.", actual: nil)
                     }
-                } else if matches(actual, destination, tolerance: tolerance) {
-                    if position == "undo" {
+                    if undo {
+                        guard let windowID, windowServerID(for: actual, requiring: windowID) == windowID,
+                              !Task.isCancelled, authority.isActive else {
+                            return unverified("Restored window identity could not be verified.", actual: nil)
+                        }
                         history.restored()
                         return .success("AX original window position and size restored")
                     }
-                    history.record(.init(window: window, pid: pid, bundle: bundle, original: frame, applied: actual))
-                    return .success("AX position and size matched")
+                    if recordInverse(actual) {
+                        return .success("AX position and size matched")
+                    }
+                    history.invalidate()
+                    return .success("AX position and size matched; Undo unavailable")
                 }
             }
             try? await Task.sleep(for: .milliseconds(50))
         }
-        if let actual = lastActual, !matches(actual, frame, tolerance: tolerance), position != "undo" {
-            history.record(.init(window: window, pid: pid, bundle: bundle, original: frame, applied: actual))
-            return .partialPlacement("Window placement partially applied; inverse recorded for undo.")
-        }
-        return .failure("Window constraints prevented exact placement. Check its frame.")
+        let actual = !Task.isCancelled && authority.isActive ? AXTreeCrawler.frameAttribute(window) : nil
+        return unverified("Window constraints prevented exact placement. Check its frame.", actual: actual)
     }
 
     private static func attribute(_ window: AXUIElement, _ name: String) -> CFTypeRef? {

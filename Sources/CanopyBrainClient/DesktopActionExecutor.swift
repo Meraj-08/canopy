@@ -73,6 +73,7 @@ public final class DesktopActionExecutor {
     private let requiredDocument: URL?
     private let filter = PromptInjectionFilter()
     private let windowHistory = WindowHistory()
+    package var hasRecordedWindowPlacement: Bool { windowHistory.hasRecordedPlacement }
     private var permits = LocalPermitGuard()
     private var nextReference = 1
     private var requiresHuman = false
@@ -440,6 +441,10 @@ public final class DesktopActionExecutor {
     }
 
     public func targetAfter(_ action: DesktopAction, result: DesktopResult) -> DesktopTarget? {
+        if action.kind == "new_document", result.verified {
+            guard let createdDocument, let app, let bundle = app.bundleIdentifier else { return nil }
+            return DesktopTarget(pid: app.processIdentifier, bundle: bundle, window: createdDocument.window)
+        }
         guard action.kind == "open", result.verified else { return observedTarget }
         guard let name = action.args.target, let next = DesktopTarget.foreground(),
               DesktopAppLauncher.applications[name.lowercased()] == next.bundle else { return nil }
@@ -756,6 +761,8 @@ public final class DesktopActionExecutor {
 
     public func resetVisualHold() { visualHold = false }
 
+    package func clearNewDocumentBinding() { createdDocument = nil }
+
     /// Read-only, coalesced invalidation while a proposal or review is outstanding.
     /// The synchronous dispatch check still runs if the polling interval misses a change.
     public func pollInvalidation(mode: BrainExecutionMode) -> Bool {
@@ -782,6 +789,7 @@ public final class DesktopActionExecutor {
         guard changed else { return false }
         invalidated = true
         clearReview()
+        clearNewDocumentBinding()
         return true
     }
 
@@ -811,11 +819,13 @@ public final class DesktopActionExecutor {
         }
     }
 
-    public func beginReview(_ request: EditReview, mode: BrainExecutionMode) -> Bool {
+    public func beginReview(_ request: EditReview, mode: BrainExecutionMode,
+                            deadline: ContinuousClock.Instant = .now + .seconds(30)) -> Bool {
         clearReview()
-        guard request.valid, request.mode == mode, let identity = editorIdentity(request) else { return false }
+        guard request.valid, request.mode == mode, let identity = editorIdentity(request),
+              .now < deadline else { return false }
         _ = holdCapture()
-        editLease = EditLease(review: request, identity: identity, expires: .now + .seconds(30))
+        editLease = EditLease(review: request, identity: identity, expires: deadline)
         return true
     }
 
@@ -846,6 +856,12 @@ public final class DesktopActionExecutor {
         }
         let root = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(root, 0.04)
+        if request.command.args.expect == "new_document" || createdDocument != nil {
+            guard request.command.args.expect == "new_document", request.mode == .drive,
+                  let createdDocument, createdDocument.window == window, createdDocument.field == field,
+                  NewDocumentAction.blankDocument(window, field: field, root: root, pid: app.processIdentifier)
+            else { return nil }
+        }
         if request.command.kind == "type", attribute == kAXValueAttribute,
            root.element(kAXFocusedWindowAttribute) != window { return nil }
         guard bindingMatches(root: root, window: window) else { return nil }
@@ -1007,21 +1023,28 @@ public final class DesktopActionExecutor {
 
     public func execute(_ action: DesktopAction, sessionID: String, mode: BrainExecutionMode,
                         grant: ExecutionBroker.Grant? = nil) async -> DesktopResult {
-        interruptedEdit = nil
-        guard let authority, authority.mode == mode, authority.isActive else {
+        guard let authority, authority.mode == mode, let revision = authority.activeRevision else {
             clearReview()
             return .refused("Execution revoked")
         }
         guard let grant, let broker = ExecutionBroker.shared else { return .refused("Execution disabled") }
+        guard let permit = action.permit,
+              authority.beginCommand(revision: revision, expiresAt: permit.expiresAt) else {
+            return .refused("Execution expired, busy or awaiting verification")
+        }
+        interruptedEdit = nil
         let sourceBundle = app?.bundleIdentifier
         do {
             try broker.consumeDesktopAction(grant, action: action, sessionID: sessionID, sourceBundle: sourceBundle)
-        } catch { return .refused("Missing or spent native grant") }
-        let result = await dispatch(action, sessionID: sessionID, mode: mode, authority: authority)
-        if result.verified { authority.verified() }
+        } catch { return authority.endCommand(.refused("Missing or spent native grant")) }
+        let dispatched = await dispatch(action, sessionID: sessionID, mode: mode, authority: authority)
+        let result = authority.endCommand(dispatched)
         let destination = action.args.target.flatMap { DesktopAppLauncher.applications[$0.lowercased()] }
         broker.returned(grant, result: result, verifiedAppTransition: action.kind == "open" &&
             sourceBundle != nil && destination != nil && sourceBundle != destination)
+        if interruptedEdit != nil, result.dispatchCertainty == .possiblySent {
+            authority.onInterruptedEditConfirmation { broker.reconcileInterruptedEdit(grant) }
+        }
         return result
     }
 
@@ -1057,7 +1080,9 @@ public final class DesktopActionExecutor {
                                 now: Date().timeIntervalSince1970, binding: enforcedBinding, authority: authority) else {
             return .refused("Permit rejected")
         }
-        if lease != nil || (action.id.hasPrefix("review-") && action.kind != "lesson_press") || action.kind == "ax_set" {
+        if lease != nil || (action.id.hasPrefix("review-") && action.kind != "lesson_press") ||
+            action.kind == "ax_set" || action.args.expect == "new_document" ||
+            (action.kind == "type" && createdDocument != nil) {
             guard let lease, lease.permits(action, mode: mode, bundle: bundle,
                                           current: editorIdentity(lease.review)) else {
                 return .refused("Edit approval expired or target changed")
@@ -1078,14 +1103,52 @@ public final class DesktopActionExecutor {
             return await DesktopAppLauncher.open(action, authority: authority)
         }
         if action.kind == "new_document" {
-            guard activeLayer == nil, mode == .drive, requiredDocument == nil, requiredPID == nil,
-                  action.element == nil, bundle == "com.apple.TextEdit" else {
-                return .failure("New documents require foreground TextEdit in Drive")
+            // A recognized standalone Open panel can supply its own New
+            // Document button. A nested sheet or any other layer stays blocked.
+            guard (activeLayer == nil || activeLayer == window), mode == .drive,
+                  requiredDocument == nil, requiredPID == nil, action.element == nil,
+                  bundle == "com.apple.TextEdit" else {
+                return .refused(NewDocumentPredicate.windowKind.message)
             }
-            createdDocument = nil
-            return await NewDocumentAction.create(target: target, observedWindow: window, authority: authority) { win, field in
-                self.createdDocument = (win, field)
+            guard createdDocument == nil, !authority.hasUnresolvedWrite else {
+                return .refused(NewDocumentPredicate.authority.message)
             }
+            let revision = authority.activeRevision
+            let result = await NewDocumentAction.create(target: target, observedWindow: window, authority: authority) { win, field in
+                guard let expected = DesktopTarget(pid: target.processIdentifier, bundle: bundle, window: win) else {
+                    return .identity
+                }
+                var probe = AXBlankDraftProbe<AXUIElement>()
+                for sample in 0..<2 {
+                    guard !Task.isCancelled, revision != nil, authority.activeRevision == revision,
+                          DesktopTarget.foreground() == expected else { return .identity }
+                    let observation = self.observe(matching: expected)
+                    guard self.scanStatus == .complete, !self.requiresHuman, !self.hasSecureControl,
+                          self.activeLayer == nil, self.window == win, self.focused == field else { return .identity }
+                    if let failure = NewDocumentAction.blankDocumentFailure(win, field: field, root: root,
+                                                                           pid: target.processIdentifier) {
+                        return failure
+                    }
+                    let value = field.editorText
+                    let selection = field.selectedRange
+                    let writable = field.insertionAttribute(bundle: bundle, text: value, selection: selection,
+                                                            allowBlankValue: true) != nil
+                    let stable = probe.observe(observation, window: win, field: field, text: value,
+                                               selection: selection, writable: writable) { field, window, ref in
+                        self.ownsFocusedEditor(field, in: window, ref: ref)
+                    }
+                    if sample == 1 {
+                        guard stable else { return .stable }
+                    } else {
+                        do { try await Task.sleep(for: .milliseconds(50)) } catch { return .authority }
+                    }
+                }
+                return nil
+            }
+            if result.verified, let window = self.window, let focused {
+                self.createdDocument = (window, focused)
+            }
+            return result
         }
         if action.kind == "verify", action.args.expect == bundle {
             guard NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier else {
@@ -1125,7 +1188,6 @@ public final class DesktopActionExecutor {
         }
         if action.kind == "type" || action.kind == "ax_set" {
             let created = createdDocument
-            createdDocument = nil
             if action.args.expect == "new_document" {
                 guard mode == .drive, bundle == "com.apple.TextEdit", let created,
                       created.window == window, created.field == focused,
@@ -1302,6 +1364,7 @@ public final class DesktopActionExecutor {
             }
             return await WindowPlacement.apply(action, to: window, bundle: bundle, history: windowHistory, authority: authority)
         case "type", "ax_set":
+            defer { createdDocument = nil }
             let inserting = action.kind == "type"
             guard let field = inserting ? focused : referenced,
                   !inserting || isObservedEditor(field),
@@ -1331,7 +1394,7 @@ public final class DesktopActionExecutor {
             guard !prior.utf8.elementsEqual(expected.utf8) else { return .refused("Editor already matches") }
             return await AXDesktopEffect.apply(action, authority: authority,
                 evidence: inserting ? "AX selection replacement matched" : "AX field value matched",
-                current: {
+                reviewDeadline: lease?.expires, current: {
                     stillCurrent() && field.editable && field.element(kAXWindowAttribute) == window &&
                         path(field, through: activeLayer ?? window) != nil
                 }, ready: {

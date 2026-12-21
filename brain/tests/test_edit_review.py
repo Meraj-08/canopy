@@ -176,7 +176,7 @@ class TestTrackedBackgroundReview(ReviewFixture):
         self.assertEqual((bg_task.status, bg_task.commands_dispatched, bg_task.commands_verified), ("stopped", 1, 1))
 
     async def test_pause_approve_resume_requires_correlated_readback(self):
-        for fresh in (False, True):
+        for fresh in (True, False):
             self.post("input.text.append", text="type send email")
             started = await self.read("task.started")
             self.assertEqual(started.data, {"mode": "background", "target_app": APP})
@@ -201,6 +201,15 @@ class TestTrackedBackgroundReview(ReviewFixture):
             self.assertEqual(task.commands_dispatched, 1)
             self.assertEqual(task.commands_verified, int(fresh))
             await self.read("budget.update")
+
+        # After a result without its correlated AX observation, an independent
+        # request cannot obtain another review or dispatch a conflicting write.
+        self.post("input.text.append", text="type corrected draft")
+        await self.read("task.started")
+        await self.status("handoff")
+        await self.read("budget.update")
+        self.assertIsNone(self.session.review)
+        self.assertIsNone(self.session.desktop.pending)
 
 
 class TestEditReview(ReviewFixture):

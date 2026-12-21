@@ -161,6 +161,20 @@ struct AXDesktopEffectTests {
         #expect(result.wire(id: action.id)["cmd_id"] as? String == "scroll-1")
     }
 
+    @Test func reviewExpiryAtTheCommitBoundarySendsNoInput() async throws {
+        let gate = LiveExecutionAuthority(mode: .background)
+        try #require(gate.admit(detector: nil))
+        let action = try scroll()
+        var writes = 0
+        let result = await AXDesktopEffect.apply(action, authority: gate, evidence: "Fixture",
+            reviewDeadline: .now, current: { true }, ready: { true }, write: {
+                writes += 1
+                return true
+            }, readback: { true })
+        #expect(result.dispatchCertainty == .notSent)
+        #expect(writes == 0)
+    }
+
     enum Uncertain: CaseIterable { case lostTarget, stop, rejected, wrongDirection }
 
     @Test func blankInsertWritesOnceAndRequiresReadbackFromTheSameTarget() async throws {

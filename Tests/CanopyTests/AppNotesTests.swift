@@ -86,6 +86,29 @@ struct AppNotesTests {
         #expect(session.conversations.selectedConversation?.entries.isEmpty != false)
     }
 
+    @Test func staleAppNotesReviewCannotSendWatchOrStopToBrain() throws {
+        let editor = try target()
+        let defaults = UserDefaults(suiteName: UUID().uuidString)!
+        let session = LiveSessionController(defaults: defaults, foreground: { editor })
+        try populate(session.appNotes)
+        session.draft.load(goal)
+        let review = try #require(session.reviewAppNotes())
+        let selected = Set([review.notes[0].id])
+
+        session.draft.load("Watch this build.")
+        #expect(session.reviewAppNotes() == nil)
+        #expect(session.submitDraftWithAppNotes(review, selected: selected))
+        #expect(session.pipWatch.phase == .closed)
+        #expect(session.connectionState == .disconnected)
+        #expect(session.conversations.selectedConversation?.entries.last?.reply?.contains(note) == false)
+
+        session.draft.load("Stop")
+        #expect(session.reviewAppNotes() == nil)
+        #expect(session.submitDraftWithAppNotes(review, selected: selected))
+        #expect(session.connectionState == .stopped)
+        #expect(!session.isRunning)
+    }
+
     @Test func offlineSubmissionDoesNotStartBrainOrPersistNotes() async throws {
         let domain = UUID().uuidString
         let defaults = UserDefaults(suiteName: domain)!

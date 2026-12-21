@@ -123,7 +123,7 @@ class OpenAIRealtimeClient(RealtimeTransport):
             return {"kind": "barge_in", "reason": "speech_started", "playback_allowed": False}
         if ev_type == "response.cancelled":
             return {"kind": "cancelled", "reason": "response_cancelled", "playback_allowed": False}
-        if ev_type == "response.audio.delta":
+        if ev_type in {"response.audio.delta", "response.output_audio.delta"}:
             raw_delta = event.get("delta", "")
             dropped = 0
             if isinstance(raw_delta, str) and raw_delta:
@@ -195,4 +195,4 @@ class OpenAIRealtimeClient(RealtimeTransport):
                 "message": str(err.get("message", "")),
                 "playback_allowed": False,
             }
-        return {"kind": "unknown", "raw": event, "playback_allowed": False}
+        return {"kind": "unknown", "playback_allowed": False}

@@ -2,6 +2,22 @@ import CanopyBrainClient
 import Foundation
 import SwiftUI
 
+enum PipWatchNotification: Equatable, Sendable {
+    case completionOrFailure, failureOnly
+}
+
+enum PipWatchLanguage: Equatable, Sendable {
+    case english, hindi, hinglish
+
+    func choose(_ english: String, _ hindi: String, _ hinglish: String) -> String {
+        switch self {
+        case .english: english
+        case .hindi: hindi
+        case .hinglish: hinglish
+        }
+    }
+}
+
 enum PipWatchKind: String, CaseIterable, Sendable {
     case export = "Export", download = "Download", build = "Build"
 
@@ -9,18 +25,11 @@ enum PipWatchKind: String, CaseIterable, Sendable {
 
     // Whole native labels only. Never interpret a log, document, command or percentage as success.
     func signal(_ label: String) -> Signal? {
-        guard label.utf8.count <= 96 else { return nil }
-        var text = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        for suffix in ["...", "…", "."] where text.hasSuffix(suffix) {
-            text.removeLast(suffix.count)
-            break
-        }
+        guard let text = normalizedLabel(label) else { return nil }
         let noun = rawValue.lowercased()
-        let verb = self == .build ? "building" : noun + "ing"
-        if text == verb || text == noun + " in progress" || text == noun + " started" { return .running }
-        if text.hasPrefix(verb + " "), text.hasSuffix("%") {
-            let number = text.dropFirst(verb.count + 1).dropLast()
-            if let n = Int(number), (0...100).contains(n), String(n) == number { return .running }
+        let verb = noun + "ing"
+        if text == verb || text == noun + " in progress" || reportsStart(label) || runningPercent(label) != nil {
+            return .running
         }
         if ["complete", "completed", "finished", "succeeded"].contains(where: { text == noun + " " + $0 }) {
             return .completed
@@ -28,7 +37,40 @@ enum PipWatchKind: String, CaseIterable, Sendable {
         return text == noun + " failed" ? .failed : nil
     }
 
-    func result(_ signal: Signal, hints: Bool) -> String {
+    private func normalizedLabel(_ label: String) -> String? {
+        guard label.utf8.count <= 96 else { return nil }
+        var text = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        for suffix in ["...", "…", "."] where text.hasSuffix(suffix) {
+            text.removeLast(suffix.count)
+            break
+        }
+        return text
+    }
+
+    func reportsStart(_ label: String) -> Bool {
+        normalizedLabel(label) == rawValue.lowercased() + " started"
+    }
+
+    func runningPercent(_ label: String) -> Int? {
+        let prefix = rawValue.lowercased() + "ing "
+        guard let text = normalizedLabel(label), text.hasPrefix(prefix), text.hasSuffix("%") else { return nil }
+        let digits = text.dropFirst(prefix.count).dropLast()
+        guard let number = Int(digits), (0...100).contains(number), String(number) == digits else { return nil }
+        return number
+    }
+
+    func result(_ signal: Signal, hints: Bool, language: PipWatchLanguage = .english) -> String {
+        if language != .english {
+            let noun = switch self {
+            case .export: "एक्सपोर्ट"
+            case .download: "डाउनलोड"
+            case .build: "बिल्ड"
+            }
+            let hindi = signal == .failed ? "\(noun) विफल हुआ।" : "\(noun) पूरा हुआ।"
+            let hinglish = signal == .failed ? "fail ho gaya." : "poora ho gaya."
+            return language.choose("", "विंडो की स्थिति के अनुसार \(hindi)",
+                                   "Window ke status ke mutabik \(rawValue.lowercased()) \(hinglish)")
+        }
         let status = signal == .failed ? "failed" : "finished"
         let message = "The window reports that the \(rawValue.lowercased()) \(status)."
         guard hints else { return message }
@@ -47,55 +89,84 @@ enum PipWatchKind: String, CaseIterable, Sendable {
 @MainActor
 final class PipWatchController: ObservableObject {
     enum Phase: Equatable {
-        case closed, choosing(String), watching(PipWatchKind), notice(String)
+        case closed, choosing(String), establishing(PipWatchKind), watching(PipWatchKind)
+        case ended(String), notice(String)
     }
 
     @Published private(set) var phase: Phase = .closed
+    private(set) var selectedKind = PipWatchKind.export
+    private(set) var notification = PipWatchNotification.completionOrFailure
+    private var language = PipWatchLanguage.english
     private var target: DesktopTarget?
+    private var eligible: PipWatchSession.Eligible?
     private var task: Task<Void, Never>?
+    private var removeObserver: PipWatchFocus.Callback?
     private var generation = UUID()
     private let now: () -> ContinuousClock.Instant
-    private let wait: @MainActor () async throws -> Void
+    private let wait: (@MainActor () async throws -> Void)?
     typealias Read = @MainActor (DesktopTarget, PipWatchKind) async -> PipWatchReading?
     private let read: Read
     private let observeFocus: PipWatchFocus.Install
+    private let bind: PipWatchSession.Bind
 
     init(now: @escaping () -> ContinuousClock.Instant = { .now },
-         wait: @escaping @MainActor () async throws -> Void = { try await Task.sleep(for: .seconds(3)) },
-         observeFocus: @escaping PipWatchFocus.Install = PipWatchFocus.install,
+         wait: (@MainActor () async throws -> Void)? = nil,
+         observeFocus: @escaping PipWatchFocus.Install = PipWatchSession.install,
+         bind: @escaping PipWatchSession.Bind = PipWatchSession.bind,
          read: @escaping Read = { target, kind in
              guard let window = target.window else { return nil }
-             return await PipWatchReader(pid: target.pid, window: .init(window), kind: kind).sample()
+             return await PipWatchSampling.shared.sample(pid: target.pid, window: .init(window), kind: kind)
          }) {
         self.now = now
         self.wait = wait
         self.observeFocus = observeFocus
+        self.bind = bind
         self.read = read
     }
 
-    deinit { task?.cancel() }
+    deinit {
+        task?.cancel()
+        if let removeObserver { Task { @MainActor in removeObserver() } }
+    }
 
-    func dismiss() {
+    private func close(as next: Phase) {
+        generation = UUID()
         task?.cancel()
         task = nil
-        generation = UUID()
+        let remove = removeObserver
+        removeObserver = nil
+        remove?()
         target = nil
-        phase = .closed
+        eligible = nil
+        phase = next
     }
 
-    private func finish(_ message: String) {
-        dismiss()
-        phase = .notice(message)
-    }
+    func dismiss() { close(as: .closed) }
 
-    func prepare(_ candidate: DesktopTarget?) {
+    func prepare(_ candidate: DesktopTarget?, kind: PipWatchKind = .export,
+                 notification: PipWatchNotification = .completionOrFailure,
+                 language: PipWatchLanguage = .english) {
         dismiss()
+        selectedKind = kind
+        self.notification = notification
+        self.language = language
         guard let candidate, candidate.window != nil else {
-            finish("Focus an accessible app window outside Canopy. Watch is off in Private mode and during tasks.")
+            phase = .notice(language.choose(
+                "Focus an accessible app window. Watch requires the foreground and is unavailable in Private mode or during a task.",
+                "किसी सुलभ ऐप विंडो को सामने लाएँ। निजी मोड या किसी कार्य के दौरान निगरानी उपलब्ध नहीं है।",
+                "Ek accessible app window saamne laayen. Private mode ya task ke dauraan Watch available nahi hai."
+            ))
             return
         }
         target = candidate
+        eligible = bind(candidate)
         phase = .choosing(candidate.bundle)
+    }
+
+    func select(_ kind: PipWatchKind) {
+        guard case .choosing = phase, let target else { return }
+        selectedKind = kind
+        phase = .choosing(target.bundle)
     }
 
     @discardableResult
@@ -103,57 +174,111 @@ final class PipWatchController: ObservableObject {
                current: @escaping @MainActor () -> DesktopTarget?) -> Task<Void, Never>? {
         guard case .choosing = phase, let target else { return nil }
         guard current() == target else { dismiss(); return nil }
+        guard let stillEligible = eligible, stillEligible() else { unavailable(); return nil }
         let token = generation
-        guard let removeObserver = observeFocus(target.pid, { [weak self] in
-            if self?.generation == token { self?.dismiss() }
-        }) else {
-            finish("Watch unavailable. This app must report focused window changes.")
-            return nil
-        }
-        phase = .watching(kind)
+        guard let remove = observeFocus(target.pid, { [weak self] in
+            guard let self, self.generation == token else { return }
+            self.unavailable()
+        }) else { unavailable(); return nil }
+        guard generation == token else { remove(); return nil }
+        removeObserver = remove
         let end = now() + .seconds(600)
-        task = Task { [weak self, wait] in
-            defer { removeObserver() }
-            var anchor: PipWatchHandle?
-            var previous = end - .seconds(600)
-            while !Task.isCancelled {
-                guard let tick = self?.now() else { return }
-                guard let next = await self?.poll(kind, target: target, token: token, anchor: anchor,
-                                                  end: end, previous: previous, hints: hints, current: current) else { return }
-                previous = tick
+        phase = .establishing(kind)
+        guard generation == token else { return nil }
+        task = Task { [weak self, wait, read] in
+            var anchor: PipWatchReading?
+            var previousStart: ContinuousClock.Instant?
+            while let started = self?.beginRead(token: token, end: end, previous: previousStart,
+                                               target: target, current: current, stillEligible: stillEligible) {
+                let reading = await read(target, kind)
+                guard let next = self?.accept(reading, anchor: anchor, kind: kind, token: token,
+                                              started: started, end: end, hints: hints, target: target,
+                                              current: current, stillEligible: stillEligible) else { return }
+                previousStart = started
                 anchor = next
-                do { try await wait() } catch { return }
+                do {
+                    if let wait { try await wait() }
+                    else { try await Task.sleep(until: min(.now + .seconds(3), end), clock: .continuous) }
+                } catch {
+                    if self?.generation == token { self?.dismiss() }
+                    return
+                }
             }
         }
         return task
     }
 
-    private func poll(_ kind: PipWatchKind, target: DesktopTarget, token: UUID, anchor: PipWatchHandle?,
-                      end: ContinuousClock.Instant, previous: ContinuousClock.Instant, hints: Bool,
-                      current: @MainActor () -> DesktopTarget?) async -> PipWatchHandle? {
-        guard generation == token, !Task.isCancelled else { return nil }
-        guard now() < end else { finish("Watch expired after 10 minutes."); return nil }
-        guard current() == target else { dismiss(); return nil }
+    private func unavailable() {
+        close(as: .notice(language.choose(
+            "Watch stopped. Pip lost track of the selected job or window.",
+            "निगरानी बंद हुई। चुने गए काम या विंडो की स्थिति की पुष्टि नहीं हो सकी।",
+            "Watch band ho gaya. Pip selected job ya window ko track nahi kar saka."
+        )))
+    }
+
+    private func checkScope(token: UUID, target: DesktopTarget,
+                            current: @MainActor () -> DesktopTarget?,
+                            stillEligible: PipWatchSession.Eligible) -> Bool {
+        guard generation == token else { return false }
+        guard !Task.isCancelled else { dismiss(); return false }
+        guard current() == target else { dismiss(); return false }
+        guard stillEligible() else { unavailable(); return false }
+        return generation == token
+    }
+
+    private func checkDeadline(_ instant: ContinuousClock.Instant, end: ContinuousClock.Instant) -> Bool {
+        guard instant < end else {
+            close(as: .notice(language.choose(
+                "Watch ended after 10 minutes.", "निगरानी 10 मिनट बाद समाप्त हुई।", "Watch 10 minute baad khatam ho gaya."
+            )))
+            return false
+        }
+        return true
+    }
+
+    private func beginRead(token: UUID, end: ContinuousClock.Instant, previous: ContinuousClock.Instant?,
+                           target: DesktopTarget, current: @MainActor () -> DesktopTarget?,
+                           stillEligible: PipWatchSession.Eligible) -> ContinuousClock.Instant? {
+        guard checkScope(token: token, target: target, current: current, stillEligible: stillEligible) else { return nil }
         let started = now()
-        guard started - previous < .seconds(8) else {
-            finish("Watch stopped after a gap in observations.")
+        guard checkDeadline(started, end: end) else { return nil }
+        if let previous, started - previous >= .seconds(8) {
+            unavailable()
             return nil
         }
-        let reading = await read(target, kind)
-        guard generation == token, !Task.isCancelled else { return nil }
-        guard current() == target else { dismiss(); return nil }
-        guard now() < end else { finish("Watch expired after 10 minutes."); return nil }
-        guard now() - started < .seconds(2), let reading,
-              anchor == nil || reading.handle == anchor else {
-            finish("Watch stopped. Keep one accessible \(kind.rawValue.lowercased()) status in view.")
+        return started
+    }
+
+    private func accept(_ reading: PipWatchReading?, anchor: PipWatchReading?, kind: PipWatchKind,
+                        token: UUID, started: ContinuousClock.Instant, end: ContinuousClock.Instant, hints: Bool,
+                        target: DesktopTarget, current: @MainActor () -> DesktopTarget?,
+                        stillEligible: PipWatchSession.Eligible) -> PipWatchReading? {
+        guard checkScope(token: token, target: target, current: current, stillEligible: stillEligible) else { return nil }
+        let observed = now()
+        guard checkDeadline(observed, end: end) else { return nil }
+        guard observed - started < .seconds(2), let reading, reading.continues(anchor) else {
+            unavailable()
             return nil
         }
-        if reading.signal == .running { return reading.handle }
+        if reading.signal == .running {
+            if anchor == nil { phase = .watching(kind) }
+            var next = reading
+            next.percent = next.percent ?? anchor?.percent
+            return next
+        }
         guard anchor != nil else {
-            finish("Start watching while the \(kind.rawValue.lowercased()) is in progress.")
+            close(as: .notice(language.choose(
+                "Pip found no running \(kind.rawValue.lowercased()). Start Watch while the job is in progress.",
+                "कोई काम जारी नहीं मिला। काम शुरू होने के बाद निगरानी चालू करें।",
+                "Koi running job nahi mila. Jab job chal raha ho tab Watch start karein."
+            )))
             return nil
         }
-        finish(kind.result(reading.signal, hints: hints))
+        if notification == .failureOnly && reading.signal == .completed {
+            close(as: .ended(language.choose("Watch ended.", "निगरानी समाप्त हुई।", "Watch khatam ho gaya.")))
+        } else {
+            close(as: .notice(kind.result(reading.signal, hints: hints, language: language)))
+        }
         return nil
     }
 }
@@ -161,8 +286,6 @@ final class PipWatchController: ObservableObject {
 struct PipWatchPanel: View {
     @ObservedObject var session: LiveSessionController
     @ObservedObject var watch: PipWatchController
-    private typealias ViewState = SwiftUI.State<PipWatchKind>
-    @ViewState private var kind = PipWatchKind.export
     @AppStorage("canopy.pip.watchHints") private var hints = false
 
     var body: some View {
@@ -172,24 +295,31 @@ struct PipWatchPanel: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Watch the focused window · \(bundle)").fontWeight(.medium)
                 Text("Pip reads accessible status labels locally for up to 10 minutes. Keep this panel open and the same window in front.")
-                Picker("Watch", selection: $kind) {
+                Picker("Watch", selection: Binding(get: { watch.selectedKind }, set: { watch.select($0) })) {
                     ForEach(PipWatchKind.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }.pickerStyle(.segmented).labelsHidden()
+                if watch.notification == .failureOnly { Text("Notify on failure only.") }
                 Toggle("Include next-step hints for watches on this Mac", isOn: $hints)
                 HStack {
                     Button("Start watching") { [weak session] in
-                        watch.start(kind, hints: hints) { [weak session] in session?.pipWatchTarget() }
+                        watch.start(watch.selectedKind, hints: hints) { [weak session] in session?.pipWatchTarget() }
                     }
                     Button("Cancel") { watch.dismiss() }
                 }
             }.font(.callout)
+        case .establishing(let kind):
+            HStack {
+                Label("Checking for a running \(kind.rawValue.lowercased())", systemImage: "eye")
+                Spacer()
+                Button("Stop watching") { watch.dismiss() }
+            }
         case .watching(let kind):
             HStack {
                 Label("Watching \(kind.rawValue.lowercased()) · 10 min limit", systemImage: "eye")
                 Spacer()
                 Button("Stop watching") { watch.dismiss() }
             }
-        case .notice(let message):
+        case .ended(let message), .notice(let message):
             HStack {
                 Text(verbatim: message).font(.callout)
                 Spacer()

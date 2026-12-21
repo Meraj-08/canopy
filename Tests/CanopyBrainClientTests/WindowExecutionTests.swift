@@ -64,16 +64,26 @@ struct WindowExecutionTests {
         let history = WindowHistory()
         let bundle = "com.example.test"
         let frame = main.workArea
-        let change = WindowHistory.Change(window: window, pid: getpid(), bundle: bundle, original: initial, applied: frame)
+        let launchedAt = Date(timeIntervalSince1970: 100)
+        let change = WindowHistory.Change(originID: "placement", sessionID: "test", window: window, pid: getpid(), bundle: bundle,
+                                          original: initial, applied: frame, launchedAt: launchedAt, windowID: 42)
         history.record(change)
-        #expect(history.pending(window: different, pid: getpid(), bundle: bundle, frame: frame) == nil)
-        #expect(history.pending(window: window, pid: 0, bundle: bundle, frame: frame) == nil)
-        #expect(history.pending(window: window, pid: getpid(), bundle: "*", frame: frame) == nil)
-        #expect(history.pending(window: window, pid: getpid(), bundle: bundle, frame: initial) == nil)
-        #expect(WindowHistory().pending(window: window, pid: getpid(), bundle: bundle, frame: frame) == nil)
-        #expect(history.pending(window: window, pid: getpid(), bundle: bundle, frame: frame)?.original == initial)
+        func pending(_ history: WindowHistory, _ target: AXUIElement? = nil, pid: pid_t = getpid(),
+                     app: String? = nil, geometry: CGRect? = nil, launch: Date? = nil,
+                     windowID: UInt32 = 42) -> WindowHistory.Change? {
+            history.pending(originID: "placement", sessionID: "test", window: target ?? window, pid: pid, bundle: app ?? bundle,
+                            frame: geometry ?? frame, launchedAt: launch ?? launchedAt, windowID: windowID)
+        }
+        #expect(pending(history, different) == nil)
+        #expect(pending(history, pid: 0) == nil)
+        #expect(pending(history, app: "*") == nil)
+        #expect(pending(history, geometry: initial) == nil)
+        #expect(pending(history, launch: launchedAt.addingTimeInterval(1)) == nil)
+        #expect(pending(history, windowID: 43) == nil)
+        #expect(pending(WindowHistory()) == nil)
+        #expect(pending(history)?.original == initial)
         history.restored()
-        #expect(history.pending(window: window, pid: getpid(), bundle: bundle, frame: frame) == nil)
+        #expect(pending(history) == nil)
     }
 
     @Test @MainActor func onlyOneWindowOperationCanBeInFlight() {
@@ -91,21 +101,29 @@ struct WindowExecutionTests {
         #expect(WindowDisplay.canRestore(CGRect(x: -1000, y: -150, width: 600, height: 400), displays: [aboveLeft, main]))
 
         let window = AXUIElementCreateApplication(getpid())
-        let sessionA = WindowHistory()
-        let sessionB = WindowHistory()
+        let context = WindowHistory.Context(displays: [main, aboveLeft], focusedWindow: window)
+        let sessionA = WindowHistory(capture: { context })
+        let sessionB = WindowHistory(capture: { context })
         let bundle = "com.example.test"
         let applied = main.workArea
-        sessionA.record(.init(window: window, pid: getpid(), bundle: bundle, original: initial, applied: applied))
+        let origin = "placement-a"
+        sessionA.record(.init(originID: origin, sessionID: "a", window: window, pid: getpid(),
+                              bundle: bundle, original: initial, applied: applied))
 
         #expect(sessionA.begin())
-        #expect(sessionB.pending(window: window, pid: getpid(), bundle: bundle, frame: applied) == nil)
+        #expect(sessionB.pending(originID: origin, sessionID: "b", window: window, pid: getpid(),
+                                 bundle: bundle, frame: applied) == nil)
         #expect(sessionB.begin())
         sessionB.finish()
         sessionA.finish()
 
         sessionB.restored()
-        #expect(sessionA.pending(window: window, pid: getpid(), bundle: bundle, frame: applied)?.original == initial)
+        #expect(sessionA.pending(originID: origin, sessionID: "b", window: window, pid: getpid(),
+                                 bundle: bundle, frame: applied) == nil)
+        #expect(sessionA.pending(originID: origin, sessionID: "a", window: window, pid: getpid(),
+                                 bundle: bundle, frame: applied)?.original == initial)
         sessionA.restored()
-        #expect(sessionA.pending(window: window, pid: getpid(), bundle: bundle, frame: applied) == nil)
+        #expect(sessionA.pending(originID: origin, sessionID: "a", window: window, pid: getpid(),
+                                 bundle: bundle, frame: applied) == nil)
     }
 }

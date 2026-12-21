@@ -10,6 +10,46 @@ struct LiveSessionRuntimeTests {
     private let domain = "CanopyRuntimeTests." + UUID().uuidString
     private var settings: UserDefaults { UserDefaults(suiteName: domain)! }
 
+    @Test func originalTextEditGoalRemainsACompoundComposerRequest() {
+        let request = "Open TextEdit, create a new blank document, and type Canopy test."
+        let draft = GoalDraft()
+        draft.text = request
+        #expect(draft.readyToSubmit(isPrivate: false))
+        #expect(draft.text == request)
+        #expect(LiveSessionController.isNewTextEditSubmission(request))
+        #expect(!LiveSessionController.isNewTextEditSubmission("Open TextEdit"))
+    }
+
+    @Test func watchEntryRoutesBeforeBrainAcrossTheRolloutFlag() {
+        typealias Route = LiveSessionController.WatchSubmission
+        #expect(Route.classify(" Stop! ", mode: .dryRun, enabled: false) == .stopAll)
+        #expect(Route.classify("रुको।", mode: .dryRun, enabled: false) == .stopAll)
+        #expect(Route.classify("STOP  WATCHING", mode: .drive, enabled: false) == .stopWatch)
+        #expect(Route.classify("Type the word stop.", mode: .drive, enabled: true) == nil)
+        #expect(Route.classify("Open Calculator", mode: .drive, enabled: true) == nil)
+
+        let request = "Tell me if this export fails."
+        #expect(Route.classify(request, mode: .drive, enabled: true) ==
+                .offer(.export, .failureOnly, .english))
+        for text in [request, "Don’t stop watching", "Watch this"] {
+            #expect(Route.classify(text, mode: .drive, enabled: false) ==
+                    .explain("Use the Watch picker to choose a job and start watching."))
+            #expect(Route.classify(text, mode: .dryRun, enabled: true) ==
+                    .explain("Choose an active mode, then use the Watch picker to review and start watching."))
+        }
+    }
+
+    @Test func reviewedTranscriptInPreviewNeverOpensAConnectionOrArmsWatch() {
+        let session = LiveSessionController(defaults: settings, foreground: { nil })
+        session.draft.text = "Watch this build."
+        session.draft.reviewingVoice = true
+        #expect(session.submitDraft())
+        #expect(session.connectionState == .disconnected)
+        #expect(!session.isRunning)
+        #expect(session.pipWatch.phase == .closed)
+        #expect(session.conversations.selectedConversation?.entries.last?.reply?.isEmpty == false)
+    }
+
     @Test func queuedAudioFailureOnlyStopsTheOriginalActiveCapture() async {
         for afterSend in [nil, 7, 8] as [Int?] {
             for cancelled in [true, false] {

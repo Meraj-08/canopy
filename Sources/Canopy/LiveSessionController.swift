@@ -4,6 +4,7 @@ import CanopyBrainClient
 import CanopyOverlay
 import CanopySpeech
 import Foundation
+import os
 import SwiftUI
 
 /// End-to-end live macOS runtime coordinator connecting:
@@ -36,7 +37,7 @@ final class LiveSessionController: ObservableObject {
     }
 
     func pipWatchTarget() -> DesktopTarget? {
-        guard canRecord, !conversations.isPrivate else { return nil }
+        guard canRecord, activeMode != .dryRun, !conversations.isPrivate else { return nil }
         return foreground()
     }
 
@@ -59,6 +60,10 @@ final class LiveSessionController: ObservableObject {
     var workspaceRecording = false
     private let inputMonitor = VoiceInputDeviceMonitor()
     private var currentTurn: ConversationTurn?
+    private var editReviews = EditReviewAdmission()
+    @Published private(set) var textEditFirstFailure: String?
+    private var tracingTextEdit = false
+    private static let textEditLog = Logger(subsystem: "dev.canopy.Canopy", category: "TextEditEntry")
     @Published private(set) var activeEntryID: UUID?
     @Published private(set) var pendingApproval: String?
     @Published private(set) var targetBundle: String?
@@ -73,15 +78,48 @@ final class LiveSessionController: ObservableObject {
         hudVisible != false && draft.pendingTranscript == nil && !isRunning && !liveEnabled && !nativeActionPending && !reviewedVoice.isActive
     }
     var canSubmitDraft: Bool {
-        hudVisible != false && draft.pendingTranscript == nil && !nativeActionPending && !reviewedVoice.isActive &&
+        guard hudVisible != false, draft.pendingTranscript == nil, !reviewedVoice.isActive else { return false }
+        if reviewedWatchSubmission?.isStop == true { return true }
+        return !nativeActionPending &&
             !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
             (voiceDraftReview.stage != .editing || VoiceDraftCommand(draft: draft.text) != nil) &&
             (!isRunning || PhotoshopLesson.acceptsTypedHandoff(draft.text, waitingForClick: canHandoffLesson))
     }
+
+    enum WatchSubmission: Equatable {
+        case stopAll, stopWatch
+        case explain(String)
+        case offer(PipWatchKind, PipWatchNotification, PipWatchLanguage)
+
+        static func classify(_ text: String, mode: BrainExecutionMode,
+                             enabled: Bool = PipWatchIntent.isEnabled) -> Self? {
+            switch PipWatchIntent.reviewed(text, enabled: true) {
+            case .globalStop: return .stopAll
+            case .stopWatching: return .stopWatch
+            case .propose where mode == .dryRun, .clarify where mode == .dryRun:
+                return .explain("Choose an active mode, then use the Watch picker to review and start watching.")
+            case .propose where !enabled, .clarify where !enabled:
+                return .explain("Use the Watch picker to choose a job and start watching.")
+            case .propose(let kind, let notification, let language):
+                return .offer(kind, notification, language)
+            case .clarify:
+                return .explain("Which visible export, build or download should I watch?")
+            case nil: return nil
+            }
+        }
+
+        var isStop: Bool { self == .stopAll || self == .stopWatch }
+    }
+
+    var reviewedWatchSubmission: WatchSubmission? {
+        guard voiceDraftReview.stage != .editing else { return nil }
+        return WatchSubmission.classify(draft.text, mode: activeMode)
+    }
+
     var canRequestUndo: Bool {
         canRecord && connectionState == .connected && boundTarget != nil &&
             (activeMode == .drive || activeMode == .background) &&
-            verifiedActions.contains { $0.action == "move_window" || $0.action == "maximize" }
+            executor?.hasRecordedWindowPlacement == true
     }
 
     func bringPendingReviewForward() {
@@ -92,6 +130,7 @@ final class LiveSessionController: ObservableObject {
     @discardableResult
     func submitDraft() -> Bool {
         guard canSubmitDraft else { return false }
+        if reviewedWatchSubmission == nil, activeMode == .drive, reviewUnresolvedDriveIntent() { return false }
         if voiceDraftReview.stage == .editing {
             guard let command = VoiceDraftCommand(draft: draft.text),
                   let binding = currentVoiceDraftBinding(recheckPrivacy: true),
@@ -108,14 +147,53 @@ final class LiveSessionController: ObservableObject {
         return true
     }
 
+    private let unresolvedIntentPanel = UnresolvedIntentPanel()
+
+    private func reviewUnresolvedDriveIntent() -> Bool {
+        if unresolvedIntentPanel.isPresenting {
+            unresolvedIntentPanel.reveal()
+            return true
+        }
+        guard !isRunning, !nativeActionPending, grant == nil, !external,
+              defaults.bool(forKey: "canopy.driveConsent"), let broker = ExecutionBroker.shared,
+              let review = broker.beginUnresolvedIntentReview() else { return false }
+
+        emergencyStop(reason: "Drive paused for interrupted request review")
+        let reviewedGeneration = generation
+        unresolvedIntentPanel.present(review) { [weak self] inspected in
+            guard inspected else {
+                broker.cancelUnresolvedIntentReview(review)
+                self?.statusLine = "Drive remains paused. A previous change is still uncertain."
+                return
+            }
+            guard let self, self.generation == reviewedGeneration, self.hudVisible != false,
+                  self.activeMode == .drive, !self.liveEnabled, !self.isRunning, !self.nativeActionPending,
+                  self.grant == nil, !self.external, self.defaults.bool(forKey: "canopy.driveConsent") else {
+                broker.cancelUnresolvedIntentReview(review)
+                return
+            }
+            do {
+                try broker.acknowledgeUnresolvedIntent(review, manuallyInspected: inspected)
+                self.clearSubmittedDraft()
+                self.statusLine = "Uncertainty acknowledged. Enter a new Drive request."
+            } catch {
+                self.statusLine = "Could not acknowledge these receipts. Start a new review."
+            }
+        }
+        return true
+    }
+
     func reviewAppNotes() -> AppNotes.Review? {
-        guard activeMode == .dryRun, !isRunning, canSubmitDraft, !liveEnabled, !conversations.isPrivate else { return nil }
+        guard activeMode == .dryRun, !isRunning, canSubmitDraft, !liveEnabled,
+              reviewedWatchSubmission == nil, !conversations.isPrivate else { return nil }
         return appNotes.review(target: foreground(), goal: draft.text, isPrivate: conversations.isPrivate)
     }
 
     @discardableResult
     func submitDraftWithAppNotes(_ review: AppNotes.Review, selected: Set<UUID>) -> Bool {
-        guard canSubmitDraft, submitCommand(draft.text, mode: activeMode, notes: (review, selected)) else { return false }
+        guard canSubmitDraft else { return false }
+        if reviewedWatchSubmission != nil { return submitDraft() }
+        guard submitCommand(draft.text, mode: activeMode, notes: (review, selected)) else { return false }
         clearSubmittedDraft()
         return true
     }
@@ -164,8 +242,10 @@ final class LiveSessionController: ObservableObject {
     }
 
     private func finishTurn(_ status: ConversationEntry.Status, summary: String, unresolved: Bool = false) {
+        editReviews.invalidate()
         pendingApproval = nil
         currentTurn?.finish(status, summary: summary, unresolved: unresolved)
+        tracingTextEdit = false
         currentTurn = nil
     }
 
@@ -215,8 +295,11 @@ final class LiveSessionController: ObservableObject {
     private lazy var overlayController = OverlayWindowController(
         target: { [weak self] in
             guard let self else { return nil }
-            guard let executor = self.executor,
+            guard self.guidanceProbeIsCurrent,
+                  let executor = self.executor,
                   let target = executor.overlayTarget(background: self.activeMode == .background) else { return nil }
+            if self.waitingForLessonClick, let sample = self.lesson?.sample,
+               !self.lessonTargetCurrent(sample) { return nil }
             // Scrolling can move a control without moving its window.
             for annotation in self.annotationStore.items {
                 if let ref = annotation.elementRef, executor.guidanceFrame(ref: ref) == nil { return nil }
@@ -657,6 +740,7 @@ final class LiveSessionController: ObservableObject {
 
     // Do not share conversation state, reviews or undo history between clients.
     private func detachSession() {
+        editReviews = EditReviewAdmission()
         revokeVoiceDraftRecovery()
         clearLesson()
         endSharing()
@@ -713,6 +797,29 @@ final class LiveSessionController: ObservableObject {
                              notes: (AppNotes.Review, Set<UUID>)?, resuming: LessonSample? = nil,
                              requiredReviewTarget: DesktopTarget? = nil) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if notes == nil, resuming == nil, requiredReviewTarget == nil,
+           let watch = WatchSubmission.classify(trimmed, mode: mode) {
+            switch watch {
+            case .stopAll:
+                emergencyStop(reason: "Stopped")
+            case .stopWatch:
+                pipWatch.dismiss()
+            case .explain(let message):
+                showWatchMessage(message, goal: trimmed, mode: mode)
+            case .offer(let kind, let notification, let language):
+                guard canRecord, !conversations.isPrivate, mode == activeMode else {
+                    showWatchMessage("Watch is unavailable during a task or in Private mode.", goal: trimmed, mode: mode)
+                    return true
+                }
+                let target = pipWatchTarget()
+                pipWatch.prepare(target, kind: kind, notification: notification, language: language)
+                let message = target?.window == nil
+                    ? "Focus the intended app and open the Watch picker to review the job."
+                    : "Review the job and choose Start watching."
+                showWatchMessage(message, goal: trimmed, mode: mode)
+            }
+            return true
+        }
         guard hudVisible != false, !trimmed.isEmpty, !isRunning, !nativeActionPending,
               grant == nil, !reviewedVoice.isActive else { return false }
         if micEnabled { emergencyStop(reason: "Switched to typed input") }
@@ -729,13 +836,45 @@ final class LiveSessionController: ObservableObject {
                 return false
             }
         }
+        let textEditEntry = Self.isNewTextEditSubmission(trimmed)
+        if textEditEntry {
+            textEditFirstFailure = nil
+            let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"
+            Self.textEditLog.info("build=\(version, privacy: .public) mode=\(mode.rawValue, privacy: .public) surface=local_composer operations=open,new_document,type")
+        }
+        let confirmations = defaults.object(forKey: "canopy.confirmations") as? Bool ?? true
+        if textEditEntry, mode != .dryRun {
+            let failure: (code: String, message: String)?
+            if mode != .drive {
+                failure = ("entry.drive_mode", "Creating and typing in a new TextEdit document requires Drive.")
+            } else if !defaults.bool(forKey: "canopy.driveConsent") {
+                failure = ("entry.drive_consent", "Drive consent is required in Settings.")
+            } else if !confirmations {
+                failure = ("entry.confirmations", "Enable confirmations to review the TextEdit edit.")
+            } else if screenCaptureEnabled {
+                failure = ("entry.screen_scope", "Stop screen sharing before requesting a new TextEdit window.")
+            } else if target == nil {
+                failure = ("entry.foreground_target", "Focus a supported app outside Canopy and submit again.")
+            } else {
+                failure = nil
+            }
+            if let failure {
+                noteTextEditFailure(failure.code, force: true)
+                statusLine = failure.message
+                if beginTurn(goal: trimmed, target: target, mode: mode) { finishTurn(.blocked, summary: statusLine) }
+                companion.finishTask(status: "blocked", text: statusLine, listening: isLiveStreaming)
+                return false
+            }
+        }
         guard canStart(mode, target: target) else {
             if beginTurn(goal: trimmed, target: target, mode: mode) { finishTurn(.blocked, summary: statusLine) }
             return false
         }
         selectMode(mode)
         guard beginTurn(goal: trimmed, target: target, mode: mode, transientReply: notes != nil) else { return false }
+        tracingTextEdit = textEditEntry
         guard reserve(trimmed, mode: mode) else {
+            noteTextEditFailure("entry.writer")
             companion.finishTask(status: "blocked", text: statusLine, listening: isLiveStreaming)
             finishTurn(.refused, summary: statusLine)
             return false
@@ -744,6 +883,27 @@ final class LiveSessionController: ObservableObject {
         lessonResume = resuming
         start(trimmed, mode: mode, target: target, notes: notes, localReview: requiredReviewTarget != nil)
         return true
+    }
+
+    private func showWatchMessage(_ message: String, goal: String, mode: BrainExecutionMode) {
+        guard !isRunning, !nativeActionPending else { return }
+        statusLine = message
+        companion.displayReply(message, listening: isLiveStreaming)
+        if beginTurn(goal: goal, target: nil, mode: mode) {
+            currentTurn?.receiveReply(message)
+            finishTurn(.completed, summary: message)
+        }
+    }
+
+    static func isNewTextEditSubmission(_ goal: String) -> Bool {
+        goal.range(of: #"^open +textedit[ ,]+(?:then +)?create +a +new +blank +document[ ,]+(?:and +)?type +\S"#,
+                   options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    private func noteTextEditFailure(_ predicate: String, force: Bool = false) {
+        guard (force || tracingTextEdit), textEditFirstFailure == nil else { return }
+        textEditFirstFailure = predicate
+        Self.textEditLog.info("first_failed_predicate=\(predicate, privacy: .public)")
     }
 
     private func start(_ trimmed: String, mode: BrainExecutionMode, target: DesktopTarget?,
@@ -756,6 +916,7 @@ final class LiveSessionController: ObservableObject {
         let requestedTurn = currentTurn
         Task { @MainActor in
             guard requestedGeneration == generation, isRunning, currentTurn === requestedTurn else { return }
+            var predicate = "entry.authenticated_route"
             do {
                 try await ensureConnected(mode: mode)
                 guard requestedGeneration == generation, currentTurn === requestedTurn, let conn = connection,
@@ -772,6 +933,7 @@ final class LiveSessionController: ObservableObject {
                 overlayController.update(annotations: annotationStore.items, companion: companion)
 
                 guard !taskStarted else { return }
+                predicate = "entry.initial_observation"
                 try await observeTarget(on: conn, target: target)
                 guard requestedGeneration == generation, currentTurn === requestedTurn, connection === conn, !taskStarted,
                       authority?.activeRevision == turn else { return }
@@ -802,9 +964,11 @@ final class LiveSessionController: ObservableObject {
                     request = trimmed
                 }
                 statusLine = "Sent (\(mode.rawValue))"
+                predicate = "entry.send_request"
                 try await conn.sendTextRequest(request)
             } catch {
                 guard requestedGeneration == generation, currentTurn === requestedTurn else { return }
+                noteTextEditFailure(predicate)
                 if lessonResume != nil { return emergencyStop(reason: "Couldn’t resume the lesson in Drive") }
                 overlayController.clearGuidance()
                 statusLine = "Brain error: \(error.localizedDescription)"
@@ -881,6 +1045,7 @@ final class LiveSessionController: ObservableObject {
                 emergencyStop(reason: "Screen sharing revoked", interrupted: true)
                 return
             }
+            overlayController.clearGuidance()
             endSharing()
             let gen = executor?.revokeCaptureScope() ?? 0
             let activeConn = connection
@@ -965,8 +1130,12 @@ final class LiveSessionController: ObservableObject {
     }
 
     func emergencyStop(reason: String = "Stopped (Esc×2)", interrupted: Bool = false) {
-        writtenHints.cancel()
         authority?.revoke()
+        editReviews.invalidate()
+        executor?.clearReview()
+        unresolvedIntentPanel.cancel()
+        noteTextEditFailure(interrupted ? "session.interrupted" : "session.stopped")
+        writtenHints.cancel()
         clearLesson()
         pipWatch.dismiss()
         interruptedEdit = nil
@@ -1033,6 +1202,7 @@ final class LiveSessionController: ObservableObject {
 
     private func invalidateGuidance() {
         annotationStore.clearAll()
+        if !isRunning { frameProbe = nil }
         if companion.state == .guiding {
             companion.transition(to: isLiveStreaming ? .listening : .idle,
                                  text: isLiveStreaming ? "Live voice + screen" : "Canopy ready")
@@ -1045,7 +1215,10 @@ final class LiveSessionController: ObservableObject {
                                capture: Bool = true, frameSince: Double = 0) async throws {
         guard hudVisible != false, connection === conn, let executor,
               let gate = conn.authority, let turn = gate.activeRevision else { throw CancellationError() }
-        if actionID == nil { executor.resetVisualHold() }
+        if actionID == nil {
+            executor.resetVisualHold()
+            executor.clearNewDocumentBinding()
+        }
         frameProbe = nil
         observationGeneration &+= 1
         let observationID = observationGeneration
@@ -1550,20 +1723,21 @@ final class LiveSessionController: ObservableObject {
 
         case .drawElement(let revision, let ref, let kind):
             guard taskStarted, activeMode == .guide, let shape = AnnotationKind(rawValue: kind),
-                  let frame = executor?.guidanceFrame(ref: ref),
-                  let rect = overlayController.elementRect(frame, revision: revision),
-                  guidanceObservationIsCurrent() else { return }
-            annotationStore.add(ScreenAnnotation(id: "element-\(ref)", kind: shape, rect: rect, elementRef: ref))
+                  guidanceObservationIsCurrent(), let frame = executor?.guidanceFrame(ref: ref),
+                  let rect = overlayController.elementRect(frame, revision: revision) else { return }
+            annotationStore.add(ScreenAnnotation(id: "element-\(ref)", kind: shape, rect: rect,
+                                                 elementRef: ref, targetRevision: revision))
             companion.transition(to: .guiding, text: "Guiding")
             overlayController.update(annotations: annotationStore.items, companion: companion)
 
         case .drawAnnotation(let revision, let id, let kind, let x, let y, let w, let h, let label):
             guard taskStarted, activeMode == .guide else { return }
             let unit = CGRect(x: x, y: y, width: w, height: h)
-            guard let rect = overlayController.annotationRect(unit, revision: revision),
-                  guidanceObservationIsCurrent() else { return }
+            guard guidanceObservationIsCurrent(),
+                  let rect = overlayController.annotationRect(unit, revision: revision) else { return }
             let mappedKind = AnnotationKind(rawValue: kind.lowercased()) ?? .circle
-            let ann = ScreenAnnotation(id: id, kind: mappedKind, rect: rect, label: label)
+            let ann = ScreenAnnotation(id: id, kind: mappedKind, rect: rect, label: label,
+                                       targetRevision: revision)
             _ = annotationStore.add(ann)
             annotationStore.pruneExpired(now: Date().timeIntervalSince1970)
             companion.transition(to: .guiding, text: label ?? "Guiding")
@@ -1597,6 +1771,7 @@ final class LiveSessionController: ObservableObject {
         case .review(let review):
             guard authority?.isActive == true, validateVisualPlan() else { return }
             guard taskStarted, boundTarget != nil, targetIsCurrent else {
+                noteTextEditFailure("review.original_target")
                 emergencyStop(reason: "Review target unavailable or changed")
                 return
             }
@@ -1605,10 +1780,12 @@ final class LiveSessionController: ObservableObject {
         case .execute(let action):
             guard authority?.isActive == true else { return }
             guard taskStarted, boundTarget != nil, targetIsCurrent else {
+                noteTextEditFailure("dispatch.original_target")
                 emergencyStop(reason: "Desktop action target unavailable or changed")
                 return
             }
             takeoverDetector?.setReviewWindow(nil)
+            editReviews.invalidate()
             reviewPanel.dismiss()
             await executeServerAction(action)
 
@@ -1632,16 +1809,16 @@ final class LiveSessionController: ObservableObject {
                 if status == "stopped" { authority?.finishInterruption() }
                 return
             }
-            if activeMode == .guide, !annotationStore.items.isEmpty {
-                _ = guidanceObservationIsCurrent()
-            }
+            let retainsGuide = activeMode == .guide && status == "preview" &&
+                !annotationStore.items.isEmpty && guidanceObservationIsCurrent()
             taskStarted = false
-            frameProbe = nil
+            if !retainsGuide { frameProbe = nil }
             takeoverDetector?.setReviewWindow(nil)
             observationWatch?.cancel()
             observationWatch = nil
             reviewPanel.dismiss()
             executor?.clearReview()
+            executor?.clearNewDocumentBinding()
             if status == "stopped" {
                 authority?.finishInterruption()
                 if authority?.hasUnresolvedWrite == true {
@@ -1656,12 +1833,15 @@ final class LiveSessionController: ObservableObject {
             let unresolved = currentTurn?.uncertain == true || authority?.hasUnresolvedWrite == true
             let outcome: ConversationEntry.Status = status == "stopped" && summary == "Interrupted"
                 ? .interrupted : ConversationTurn.status(status)
+            if !["completed", "preview", "response"].contains(status) {
+                noteTextEditFailure("brain.task_outcome")
+            }
             let message = summary.isEmpty ? status : summary
             finishTurn(outcome, summary: message, unresolved: unresolved)
             release(stopped: status == "stopped")
             // A completed Guide preview is the marker's display interval.
             // Keep the original expiry and revision. Late draws still require taskStarted.
-            let guided = activeMode == .guide && status == "preview" && !annotationStore.items.isEmpty
+            let guided = retainsGuide && !annotationStore.items.isEmpty
             if !guided { overlayController.clearGuidance() }
             statusLine = unresolved ? "A desktop change may have occurred. Check the target before trying again." : message
             isRunning = false
@@ -1935,7 +2115,7 @@ final class LiveSessionController: ObservableObject {
 
     private func lessonCueCurrent(_ sample: LessonSample) -> Bool {
         guard let revision = lessonRevision else { return false }
-        return overlayController.elementRect(sample.frame, revision: revision) != nil
+        return overlayController.isGuidePipCurrent(nearAXFrame: sample.frame, revision: revision)
     }
 
     private func waitForLessonClick(_ sample: LessonSample, renewal: Bool = false) {
@@ -2019,7 +2199,7 @@ final class LiveSessionController: ObservableObject {
 
     func requestLessonHandoff() {
         guard let conn = connection, canHandoffLesson, let sample = lesson?.sample,
-              lessonTargetCurrent(sample) else { return }
+              lessonTargetCurrent(sample), guidanceObservationIsCurrent(), lessonCueCurrent(sample) else { return }
         guard driveLessonEnabled else {
             statusLine = "Enable Drive consent and confirmations in Settings before handing over."
             return
@@ -2034,6 +2214,9 @@ final class LiveSessionController: ObservableObject {
         limitLessonTurn()
         Task {
             guard connection === conn, lessonHandoffRequested, let id = lesson?.id else { return }
+            guard lesson?.sample == sample, lessonTargetCurrent(sample), guidanceObservationIsCurrent() else {
+                return emergencyStop(reason: "The original Guide target changed before handoff.")
+            }
             do { try await conn.handoffLesson(id) }
             catch { if connection === conn { emergencyStop(reason: "Couldn’t request handoff") } }
         }
@@ -2048,6 +2231,7 @@ final class LiveSessionController: ObservableObject {
         let current = generation
         limitLessonTurn(seconds: 32)
         pendingApproval = "Review the switch to Drive"
+        overlayController.clearGuidance()
         reviewPanel.presentLesson(document: document, step: sample.step.label, effect: "", switchMode: true) {
             [weak self] approved in
             guard let self, current == self.generation else { return }
@@ -2101,9 +2285,10 @@ final class LiveSessionController: ObservableObject {
                 }
                 lesson = PhotoshopLesson(id: start.lesson_id, workflow: workflow)
             } else if start.handoff {
-                guard (lessonHandoffRequested || start.origin == "voice"),
-                      lesson?.handoff() == true, let sample = lesson?.sample,
-                      lessonTargetCurrent(sample) else { return stop() }
+                guard let sample = lesson?.sample,
+                      lessonTargetCurrent(sample), guidanceObservationIsCurrent(),
+                      (start.origin == "voice" ? lessonCueCurrent(sample) : lessonHandoffRequested),
+                      lesson?.handoff() == true else { return stop() }
                 stopWaitingForClick()
                 overlayController.clearGuidance()
                 lessonHandoffRequested = false
@@ -2150,6 +2335,7 @@ final class LiveSessionController: ObservableObject {
             pendingApproval = "Review “\(sample.control.label)” in \(appName)"
             statusLine = pendingApproval ?? ""
             companion.transition(to: .confirming, text: statusLine)
+            overlayController.clearGuidance()
             reviewPanel.presentLesson(document: location, step: sample.control.label, effect: effect,
                                       switchMode: false, appName: appName) {
                 [weak self] approved in
@@ -2234,9 +2420,13 @@ final class LiveSessionController: ObservableObject {
         }
     }
 
-    private func guidanceObservationIsCurrent() -> Bool {
+    private var guidanceProbeIsCurrent: Bool {
         guard let probe = frameProbe else { return true }
-        guard windowStream?.allowsPlan(probe) == true else {
+        return windowStream?.allowsPlan(probe) == true
+    }
+
+    private func guidanceObservationIsCurrent() -> Bool {
+        guard guidanceProbeIsCurrent else {
             overlayController.clearGuidance()
             return false
         }
@@ -2285,7 +2475,9 @@ final class LiveSessionController: ObservableObject {
                 self.overlayController.clearGuidance()
                 self.pendingApproval = nil
                 self.takeoverDetector?.setReviewWindow(nil)
+                self.editReviews.invalidate()
                 self.reviewPanel.dismiss()
+                self.noteTextEditFailure("observation.invalidated")
                 do { try await conn.invalidateAXObservation() }
                 catch {
                     guard !Task.isCancelled, self.connection === conn else { return }
@@ -2298,32 +2490,58 @@ final class LiveSessionController: ObservableObject {
 
     private func presentReview(_ review: EditReview) {
         guard let executor, let conn = connection, let gate = authority, let turn = gate.activeRevision else { return }
+        let ticket = EditReviewAdmission.Ticket(reviewID: review.reviewID, taskID: review.taskID,
+            generation: generation, revision: turn, deadline: .now + .seconds(30))
+        guard editReviews.offer(ticket) else { return }
+        let conversation = currentTurn
         overlayController.clearGuidance()
-        currentTurn?.pending(id: review.command.id, review: true)
+        conversation?.pending(id: review.command.id, review: true)
         let reply: @MainActor (Bool) -> Void = { [weak self, weak detector = takeoverDetector] approved in
+            guard let self, self.connection === conn, self.currentTurn === conversation, self.taskStarted,
+                  let decision = self.editReviews.resolve(ticket, allow: approved, generation: self.generation,
+                                                         revision: gate.activeRevision) else { return }
             detector?.setReviewWindow(nil)
-            guard let self, self.connection === conn, gate.activeRevision == turn, self.taskStarted else { return }
             self.pendingApproval = nil
             let enabled = self.defaults.object(forKey: "canopy.confirmations") as? Bool ?? true
             let safe = self.windowStream?.consentIsCurrent ?? true
-            let fresh = approved && enabled && safe ? executor.approveReview(review, mode: self.activeMode) : nil
+            let driveAllowed = self.activeMode != .drive || self.defaults.bool(forKey: "canopy.driveConsent")
+            let fresh = decision == .approve && enabled && safe && driveAllowed
+                ? executor.approveReview(review, mode: self.activeMode) : nil
             if fresh == nil {
                 executor.clearReview()
-                self.currentTurn?.record(id: review.command.id, kind: "Edit declined or target changed",
-                                         verified: false, certainty: .notSent)
+                switch decision {
+                case .approve: self.noteTextEditFailure("review.revalidation")
+                case .decline: self.noteTextEditFailure("review.declined")
+                case .expired: self.noteTextEditFailure("review.expired")
+                }
+                conversation?.record(id: review.command.id, kind: "Edit declined or target changed",
+                                     verified: false, certainty: .notSent)
             }
             let binding = executor.currentCaptureBinding
             self.statusLine = fresh == nil ? "Edit declined or target changed" : "Verifying reviewed edit…"
             Task {
-                guard gate.activeRevision == turn, self.connection === conn, self.taskStarted else { return }
-                do { try await conn.replyToReview(review, approval: fresh, binding: fresh == nil ? nil : binding) }
-                catch {
-                    if self.connection === conn { self.emergencyStop(reason: "Could not send edit decision") }
+                guard gate.activeRevision == turn, self.generation == ticket.generation,
+                      self.currentTurn === conversation, self.connection === conn, self.taskStarted else { return }
+                do {
+                    try await conn.replyToReview(review, approval: fresh, binding: fresh == nil ? nil : binding,
+                                                 revision: turn, deadline: ticket.deadline)
+                } catch {
+                    if self.connection === conn, self.currentTurn === conversation {
+                        self.emergencyStop(reason: "Could not send edit decision")
+                    }
                 }
             }
         }
-        guard executor.beginReview(review, mode: activeMode) else { reply(false); return }
-        guard gate.activeRevision == turn else { executor.clearReview(); return }
+        guard executor.beginReview(review, mode: activeMode, deadline: ticket.deadline) else {
+            noteTextEditFailure("review.editor_binding")
+            reply(false)
+            return
+        }
+        guard gate.activeRevision == turn else {
+            editReviews.invalidate()
+            executor.clearReview()
+            return
+        }
         // The review already holds the server. Do not send observation.held.
         frameProbe = nil
         observationGeneration &+= 1
@@ -2332,7 +2550,7 @@ final class LiveSessionController: ObservableObject {
         pendingApproval = statusLine
         companion.transition(to: .confirming, text: statusLine)
         isRunning = true
-        reviewPanel.present(review, reply: reply)
+        reviewPanel.present(review, deadline: ticket.deadline, reply: reply)
         takeoverDetector?.setReviewWindow(reviewPanel.windowNumber)
     }
 
@@ -2346,8 +2564,17 @@ final class LiveSessionController: ObservableObject {
             emergencyStop(reason: "Drive consent withdrawn")
             return
         }
+        if action.id.hasPrefix("review-"), ["type", "ax_set"].contains(action.kind),
+           defaults.object(forKey: "canopy.confirmations") as? Bool == false {
+            noteTextEditFailure("review.confirmations_revoked")
+            emergencyStop(reason: "Edit confirmations withdrawn")
+            return
+        }
         let runID = handoffRunID
         let conversation = currentTurn
+        let actionGeneration = generation
+        let gate = authority
+        let revision = gate?.activeRevision
         pendingApproval = nil
         conversation?.pending(id: action.id, review: false)
         let localGoal = !external && !lastGoalText.isEmpty
@@ -2400,10 +2627,15 @@ final class LiveSessionController: ObservableObject {
         let previousWrite = authority?.lastWriteTimestamp
         let result = await executor.execute(action, sessionID: sid, mode: activeMode, grant: grant)
         let completed = Date().timeIntervalSince1970
-        let lastWrite = authority?.lastWriteTimestamp
+        let lastWrite = gate?.lastWriteTimestamp
         let cutoff = lastWrite == previousWrite ? completed : (lastWrite ?? completed)
         conversation?.record(id: action.id, kind: action.kind, verified: result.verified, certainty: result.dispatchCertainty)
-        if localGoal && handoffRunID == runID { recordExecutedAction(action, result: result) }
+        if localGoal && handoffRunID == runID && generation == actionGeneration {
+            recordExecutedAction(action, result: result)
+            if !result.verified {
+                noteTextEditFailure(result.newDocumentFailureCode ?? "dispatch." + Self.editStage(action.kind))
+            }
+        }
         func reconcile() async {
             guard connection === conn, !Task.isCancelled, isLiveStreaming, let gate = authority,
                   let edit = executor.interruptedEdit else { return }
@@ -2428,15 +2660,28 @@ final class LiveSessionController: ObservableObject {
             do { try await conn.sendInterruptedEdit(receipt, session: sid) }
             catch { if connection === conn { emergencyStop(reason: "Could not deliver edit evidence") } }
         }
-        guard connection === conn, authority?.isActive == true, !Task.isCancelled else { return await reconcile() }
+        guard connection === conn, generation == actionGeneration, currentTurn === conversation,
+              authority === gate, revision != nil, gate?.activeRevision == revision,
+              !Task.isCancelled else { return await reconcile() }
         if action.kind == "lesson_press", !result.verified {
             return emergencyStop(reason: "I couldn’t confirm the effect in the original window. Check it before continuing.")
         }
+        if action.kind == "new_document", result.dispatchCertainty == .possiblySent {
+            // The candidate never became an authorized observation. Keep the
+            // unresolved creation evidence and fence the turn without AX upload.
+            return emergencyStop(reason: result.message, interrupted: true)
+        }
         do {
             try await observeTarget(on: conn, target: executor.targetAfter(action, result: result),
-                                    allowWindowChange: result.verified && ["new_document", "minimize"].contains(action.kind),
+                                    allowWindowChange: result.verified && action.kind == "minimize",
                                     after: action.id, capture: action.kind != "inspect" && result.ok, frameSince: cutoff)
-            guard connection === conn, authority?.isActive == true, !Task.isCancelled else { return await reconcile() }
+            guard connection === conn, generation == actionGeneration, currentTurn === conversation,
+                  authority === gate, gate?.activeRevision == revision,
+                  !Task.isCancelled else { return await reconcile() }
+            if action.kind == "new_document", result.verified, boundTarget == nil {
+                noteTextEditFailure("new_document.post_action_binding")
+                return emergencyStop(reason: "New TextEdit document lost its original binding", interrupted: true)
+            }
             try await conn.sendActionResult(id: action.id, result: result)
             if ["reviewed_click", "reviewed_drag"].contains(action.kind),
                result.dispatchCertainty == .possiblySent, connection === conn {
@@ -2445,9 +2690,19 @@ final class LiveSessionController: ObservableObject {
         } catch {
             if error is CancellationError, authority?.isActive == false, executor.interruptedEdit != nil {
                 await reconcile()
-            } else if connection === conn {
+            } else if connection === conn, currentTurn === conversation {
+                noteTextEditFailure("dispatch.verification_delivery")
                 emergencyStop(reason: "Could not deliver verification")
             }
+        }
+    }
+
+    private static func editStage(_ kind: String) -> String {
+        switch kind {
+        case "open": "activate"
+        case "new_document": "new_document"
+        case "type", "ax_set": "insert"
+        default: "unexpected_action"
         }
     }
 

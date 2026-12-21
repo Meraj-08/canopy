@@ -4,20 +4,29 @@ import os
 /// One connection's native authority. Never hold this lock over AX, AppKit,
 /// network I/O or cleanup. A revoked instance cannot be admitted again.
 public final class LiveExecutionAuthority: Sendable {
+    private struct Command {
+        let revision: UInt64
+        let expiresAt: Double
+        var committed = false
+    }
+
     private struct State {
         var admitted = false
         var revoked = false
         var interruptions = 0
         var remoteStop = false
+        var interruptedEditSealed = false
         var revision: UInt64 = 0
         var active: Bool { admitted && !revoked && interruptions == 0 }
         var monitorHealthy: (@Sendable () -> Bool)?
         var lessonWaiting = false
         var unresolved = false
         var lastWrite: Double?
+        var command: Command?
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
+    @MainActor private var interruptedEditSettlement: (() -> Bool)?
     public let mode: BrainExecutionMode
 
     public init(mode: BrainExecutionMode) {
@@ -45,6 +54,7 @@ public final class LiveExecutionAuthority: Sendable {
     public func revoke() {
         state.withLock {
             $0.remoteStop = false
+            $0.interruptedEditSealed = false
             $0.revoked = true
         }
     }
@@ -76,19 +86,25 @@ public final class LiveExecutionAuthority: Sendable {
             guard (!$0.revoked || $0.remoteStop), $0.interruptions == 1,
                   $0.revision == revision &+ 1 else { return false }
             $0.remoteStop = false
+            $0.interruptedEditSealed = true
             $0.revoked = true
             $0.unresolved = true
             return true
         }
     }
 
-    func confirmInterruptedEdit(revision: UInt64) -> Bool {
-        state.withLock {
-            guard $0.revoked, $0.unresolved, $0.interruptions == 1,
+    @MainActor func confirmInterruptedEdit(revision: UInt64) -> Bool {
+        let accepted = state.withLock {
+            guard $0.interruptedEditSealed, $0.unresolved, $0.interruptions == 1,
                   $0.revision == revision &+ 1 else { return false }
-            $0.unresolved = false
+            $0.interruptedEditSealed = false
             return true
         }
+        let settle = interruptedEditSettlement
+        interruptedEditSettlement = nil
+        guard accepted, settle?() != false else { return false }
+        state.withLock { $0.unresolved = false }
+        return true
     }
 
     /// Only the ordered UI consumer can retire an interrupted turn, after
@@ -135,15 +151,55 @@ public final class LiveExecutionAuthority: Sendable {
         }
     }
 
+    func beginCommand(revision: UInt64, expiresAt: Double) -> Bool {
+        checkMonitor()
+        return state.withLock {
+            guard $0.active, $0.revision == revision, !$0.lessonWaiting, !$0.unresolved,
+                  $0.command == nil, expiresAt > Date().timeIntervalSince1970,
+                  !Task.isCancelled else { return false }
+            $0.command = Command(revision: revision, expiresAt: expiresAt)
+            return true
+        }
+    }
+
+    /// Settle against this command's write boundary, including multipart adapters.
+    func endCommand(_ result: DesktopResult) -> DesktopResult {
+        checkMonitor()
+        return state.withLock {
+            guard let command = $0.command else { return .failure("Command state unavailable") }
+            $0.command = nil
+            if !command.committed {
+                if result.dispatchCertainty == .notSent { return result }
+                return .refused(result.verified ? "No native effect was dispatched" : result.message)
+            }
+            if (result.verified && result.dispatchCertainty == .observedEffect) || result.partialChange,
+               $0.active, $0.revision == command.revision, !Task.isCancelled {
+                $0.unresolved = false
+                return result
+            }
+            if result.dispatchCertainty == .possiblySent && !result.verified && !result.partialChange { return result }
+            return .failure("Native effect uncertain. Inspect the target before continuing.")
+        }
+    }
+
+    @MainActor func onInterruptedEditConfirmation(_ settle: @escaping () -> Bool) {
+        interruptedEditSettlement = settle
+    }
+
     /// Linearization point immediately before each individual native call.
     /// From here on the effect is possible even if the OS call never returns.
     func commitWrite() -> Bool {
         guard !Task.isCancelled, mode == .drive || mode == .background else { return false }
         checkMonitor()
         return state.withLock {
-            guard $0.active, !$0.lessonWaiting else { return false }
+            let now = Date().timeIntervalSince1970
+            guard $0.active, !$0.lessonWaiting, !Task.isCancelled else { return false }
+            if let command = $0.command {
+                guard command.revision == $0.revision, command.expiresAt > now else { return false }
+                $0.command?.committed = true
+            }
             $0.unresolved = true
-            $0.lastWrite = Date().timeIntervalSince1970
+            $0.lastWrite = now
             return true
         }
     }

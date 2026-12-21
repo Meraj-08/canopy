@@ -93,6 +93,13 @@ class BudgetExceededError(RuntimeError):
     pass
 
 
+class ImageRouteError(EgressViolation):
+    """The selected planner could not handle the shared window image."""
+
+    def __init__(self) -> None:
+        super().__init__("Select an available image-capable planner and share the window again.")
+
+
 class UnexpectedToolCallError(PermissionError):
     """Raised when a planner route attempts a nested desktop or MCP tool invocation."""
 
@@ -212,7 +219,7 @@ class BudgetReservation:
     role: str
     reserved_usd: float
     reserved_tokens: int
-    status: str = "pending"  # pending | settled | released | failed_pending
+    status: str = "pending"  # pending | settled | released | failed_pending | usage_pending
     actual_usd: float = 0.0
     reason: str = ""
 
@@ -358,6 +365,13 @@ class BudgetGuard:
         res.status = "failed_pending"
         res.reason = reason
 
+    def mark_usage_unknown(self, res: BudgetReservation) -> None:
+        if res.status != "pending":
+            return
+        self.calls += 1
+        res.status = "usage_pending"
+        res.reason = "usage_unavailable"
+
     def record(self, vendor: str, in_tok: int, out_tok: int) -> None:
         self.calls += 1
         self.input_tokens += max(0, in_tok)
@@ -366,7 +380,7 @@ class BudgetGuard:
         self.spent_usd += (in_tok * in_rate + out_tok * out_rate) / 1_000_000.0
 
     def report(self) -> dict[str, Any]:
-        pending_count = sum(1 for r in self.reservations if r.status in {"pending", "failed_pending"})
+        unknown = [r for r in self.reservations if r.status in {"failed_pending", "usage_pending"}]
         return {
             "calls": self.calls,
             "failed_attempts": self.failed_attempts,
@@ -375,7 +389,10 @@ class BudgetGuard:
             "output_tokens": self.output_tokens,
             "spent_usd": round(self.spent_usd, 6),
             "reserved_usd": round(self.reserved_usd, 6),
-            "pending_reservations": pending_count,
+            "pending_reservations": len(unknown) + sum(r.status == "pending" for r in self.reservations),
+            "unknown_usage_reservations": len(unknown),
+            "unknown_usage_reserved_usd": round(sum(r.reserved_usd for r in unknown), 6),
+            "unknown_usage_reserved_tokens": sum(r.reserved_tokens for r in unknown),
             "cost_basis": "estimate",
             "cost_scope": "Settled usage and pending reservations use approximate token counts and rates.",
             "billing_verified": False,
@@ -561,6 +578,10 @@ class _SSEAdapter(BaseAdapter):
         """Return a text fragment and whether the provider completed the message."""
         raise NotImplementedError
 
+    def _read_usage(self, chunk: dict, usage: dict) -> None:
+        """Collect provider accounting fields without inferring usage from output text."""
+        raise NotImplementedError
+
     async def stream_lines(
         self,
         *,
@@ -568,6 +589,7 @@ class _SSEAdapter(BaseAdapter):
         system: str = CANOPY_PLANNER_SYSTEM_PROMPT,
         frame_jpeg: bytes | None = None,
         on_fragment: Callable[[str], None] | None = None,
+        on_usage: Callable[[int, int], None] | None = None,
         before_send: Callable[[], None] | None = None,
     ) -> AsyncGenerator[str, None]:
         url = self.endpoint_url()
@@ -576,6 +598,8 @@ class _SSEAdapter(BaseAdapter):
         headers["Accept-Encoding"] = "identity"
         tail = ""
         size = 0
+        usage: dict = {}
+        waiting_for_usage = False
         async with _http_stream() as stack:
             client = await stack.enter_async_context(httpx.AsyncClient(
                 timeout=45.0, follow_redirects=False, transport=self.transport, trust_env=False,
@@ -597,6 +621,11 @@ class _SSEAdapter(BaseAdapter):
                     _check_no_nested_tool_payload(chunk)
                     if "error" in chunk or chunk.get("type") == "error":
                         raise ValueError("Planner stream error")
+                    self._read_usage(chunk, usage)
+                    if waiting_for_usage:
+                        if chunk.get("choices"):
+                            raise ValueError("Unexpected planner choice after completion")
+                        continue
                     delta, done = self._decode(chunk)
                     if delta:
                         delta.encode("utf-8")  # reject escaped lone surrogates
@@ -611,9 +640,16 @@ class _SSEAdapter(BaseAdapter):
                                 _check_no_nested_tool_line(line)
                                 yield line.strip()
                     if done:
-                        break
+                        if payload.get("stream_options", {}).get("include_usage") is True:
+                            waiting_for_usage = True
+                        else:
+                            break
                 else:
                     raise ValueError("Planner disconnected before completion")
+        inputs, outputs = usage.get("input"), usage.get("output")
+        if (on_usage and type(inputs) is int and inputs > 0
+                and type(outputs) is int and outputs > 0):
+            on_usage(inputs, outputs)
         if tail.strip():
             _check_no_nested_tool_line(tail)
             yield tail.strip()
@@ -652,6 +688,8 @@ class OpenAICompatibleAdapter(_SSEAdapter):
                 {"role": "user", "content": user_content},
             ],
         }
+        if self.spec.vendor == "openai" and self.endpoint_url() == f"{DEFAULT_BASE_URLS['openai']}/chat/completions":
+            payload["stream_options"] = {"include_usage": True}
         return headers, payload
 
     def _decode(self, chunk: dict) -> tuple[str, bool]:
@@ -665,6 +703,18 @@ class OpenAICompatibleAdapter(_SSEAdapter):
         if reason not in (None, "stop"):
             raise ValueError("Incomplete planner response")
         return (choice.get("delta") or {}).get("content") or "", reason == "stop"
+
+    def _read_usage(self, chunk: dict, usage: dict) -> None:
+        reported = chunk.get("usage")
+        if isinstance(reported, dict):
+            inputs, outputs = reported.get("prompt_tokens"), reported.get("completion_tokens")
+            if "total_tokens" in reported and (
+                type(inputs) is not int or type(outputs) is not int
+                or type(reported["total_tokens"]) is not int or reported["total_tokens"] != inputs + outputs
+            ):
+                usage.clear()
+            else:
+                usage.update(input=inputs, output=outputs)
 
 
 class AnthropicAdapter(_SSEAdapter):
@@ -715,6 +765,18 @@ class AnthropicAdapter(_SSEAdapter):
             raise ValueError("Incomplete planner response")
         return "", kind == "message_stop"
 
+    def _read_usage(self, chunk: dict, usage: dict) -> None:
+        if chunk.get("type") == "message_start":
+            message = chunk.get("message")
+            reported = message.get("usage") if isinstance(message, dict) else None
+            if isinstance(reported, dict):
+                counts = [reported.get("input_tokens"), reported.get("cache_creation_input_tokens", 0),
+                          reported.get("cache_read_input_tokens", 0)]
+                if all(type(count) is int and count >= 0 for count in counts):
+                    usage["input"] = sum(counts)
+        elif chunk.get("type") == "message_delta" and isinstance(reported := chunk.get("usage"), dict):
+            usage["output"] = reported.get("output_tokens")
+
 
 class GeminiAdapter(_SSEAdapter):
     """Thin SSE streaming adapter for Google Gemini API."""
@@ -756,6 +818,12 @@ class GeminiAdapter(_SSEAdapter):
             raise ValueError("Incomplete planner response")
         parts = candidate.get("content", {}).get("parts", [])
         return "".join(p.get("text", "") for p in parts if not p.get("thought")), reason == "STOP"
+
+    def _read_usage(self, chunk: dict, usage: dict) -> None:
+        reported = chunk.get("usageMetadata")
+        if isinstance(reported, dict):
+            inputs, total = reported.get("promptTokenCount"), reported.get("totalTokenCount")
+            usage.update(input=inputs, output=total - inputs if type(inputs) is int and type(total) is int else None)
 
 
 class SubscriptionPlannerAdapter(BaseAdapter):
@@ -983,9 +1051,12 @@ class ModelRouter:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout_s
         snapshot = self.subscription_snapshot() if self.subscription_snapshot else None
+        adapters = self.adapters
         if self.before_planner_turn:
             async with asyncio.timeout_at(deadline):
                 await self.before_planner_turn()
+        if frame_jpeg and self.adapters is not adapters:
+            raise ImageRouteError()
         return self._prepared_lines(prompt, system, frame_jpeg, role, on_submit, deadline, snapshot, self.adapters)
 
     async def _prepared_lines(
@@ -1008,6 +1079,12 @@ class ModelRouter:
         end = len(adapters)
         if self.has_subscription and not self.subscription_allow_fallback:
             end = 1
+        # A shared frame is scoped to the selected primary route. Permission
+        # to fall back for text does not authorize a second image recipient.
+        if frame_jpeg:
+            end = 1
+            if start != 0:
+                raise ImageRouteError()
 
         def check_turn() -> None:
             if self.adapters is not adapters:
@@ -1062,6 +1139,7 @@ class ModelRouter:
             submitted = False
             output_chars = 0
             count = 0
+            usage: tuple[int, int] | None = None
             managed_billing = index == 0 and self.subscription_provider_billing == adapter.spec.vendor
 
             def before_prompt() -> None:
@@ -1096,6 +1174,18 @@ class ModelRouter:
                 if output_chars > _MAX_OUTPUT_CHARS:
                     raise ValueError("Planner output too large")
 
+            def record_usage(inputs: int, outputs: int) -> None:
+                nonlocal usage
+                usage = inputs, outputs
+
+            def account() -> None:
+                if usage is not None:
+                    self.budget.settle(res, *usage)
+                elif isinstance(adapter, FakeAdapter):
+                    self.budget.settle(res, est_in, max(1, (output_chars + 3) // 4))
+                else:
+                    self.budget.mark_usage_unknown(res)
+
             try:
                 if is_subscription:
                     async with asyncio.timeout_at(deadline):
@@ -1114,7 +1204,7 @@ class ModelRouter:
                 elif is_sse:
                     source = adapter.stream_lines(
                         prompt=prompt, system=system, frame_jpeg=frame_jpeg,
-                        before_send=before_prompt, on_fragment=fragment,
+                        before_send=before_prompt, on_fragment=fragment, on_usage=record_usage,
                     )
                 else:
                     before_prompt()
@@ -1146,16 +1236,13 @@ class ModelRouter:
                         yield name, line, (ready_ns - started_ns) / 1e6
                 if not count:
                     raise RuntimeError("Provider returned no command")
-                self.budget.settle(res, est_in, max(1, (output_chars + 3) // 4))
+                account()
                 timing["ok"] = True
                 self._circuits[name] = _CircuitState()
                 return
             except GeneratorExit:
-                # A consumer intentionally took a prefix. The server may already
-                # have generated the suffix, so account for the entire reservation.
-                out = (output_chars + 3) // 4 if is_subscription else _MAX_OUTPUT_TOKENS
-                settled_input = est_in if is_subscription else input_allowance
-                self.budget.settle(res, settled_input, out)
+                # The provider may have generated an unread suffix.
+                account()
                 timing["ok"] = True
                 self._circuits[name] = _CircuitState()
                 raise
@@ -1165,6 +1252,8 @@ class ModelRouter:
                 raise
             except subscription.SubscriptionError as exc:
                 fail(exc, exc.code)
+                if frame_jpeg and not submitted and exc.code == "missing_capability":
+                    raise ImageRouteError() from None
                 # Only an explicitly authorized, known quota refusal before any
                 # planner output may advance the task-local subscription route.
                 if (not is_subscription or count or output_chars
@@ -1197,6 +1286,8 @@ class ModelRouter:
                 timing["completed_ns"] = time.monotonic_ns()
                 self.last_timing = timing
 
+        if frame_jpeg and egress_err is None:
+            raise ImageRouteError()
         if egress_err is not None and self.egress.local_only_mode:
             raise egress_err
         if isinstance(last_err, EgressViolation):

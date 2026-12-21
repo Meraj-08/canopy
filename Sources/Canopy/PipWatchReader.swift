@@ -7,20 +7,56 @@ import Foundation
 struct PipWatchHandle: @unchecked Sendable, Equatable {
     let element: AXUIElement
     let progress: AXUIElement?
+    let lineage: [Control]
+    let progressLineage: [Control]
 
-    init(_ element: AXUIElement, progress: AXUIElement? = nil) {
+    struct Control: @unchecked Sendable, Equatable {
+        let element: AXUIElement
+        let role: String
+        let identifier: String?
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            CFEqual(lhs.element, rhs.element) && lhs.role == rhs.role && lhs.identifier == rhs.identifier
+        }
+    }
+
+    init(_ element: AXUIElement, progress: AXUIElement? = nil,
+         lineage: [Control] = [], progressLineage: [Control] = []) {
         self.element = element
         self.progress = progress
+        self.lineage = lineage
+        self.progressLineage = progressLineage
     }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        CFEqual(lhs.element, rhs.element) && lhs.progress == rhs.progress
+        CFEqual(lhs.element, rhs.element) && lhs.progress == rhs.progress &&
+            lhs.lineage == rhs.lineage && lhs.progressLineage == rhs.progressLineage
     }
 }
 
 struct PipWatchReading: Sendable {
     let handle: PipWatchHandle
     let signal: PipWatchKind.Signal
+    var percent: Int? = nil
+    var reportsStart = false
+
+    func continues(_ previous: Self?) -> Bool {
+        guard let previous else { return true }
+        guard handle == previous.handle, !reportsStart || previous.reportsStart else { return false }
+        if let percent, let prior = previous.percent { return percent >= prior }
+        return true
+    }
+}
+
+// AX calls are synchronous. A canceled read may still be returning when a new
+// watch starts, so serialize production reads across watch generations.
+actor PipWatchSampling {
+    static let shared = PipWatchSampling()
+
+    func sample(pid: pid_t, window: PipWatchHandle, kind: PipWatchKind) -> PipWatchReading? {
+        guard !Task.isCancelled else { return nil }
+        return PipWatchReader(pid: pid, window: window, kind: kind).sample()
+    }
 }
 
 struct PipWatchReader: Sendable {
@@ -30,7 +66,7 @@ struct PipWatchReader: Sendable {
     private let deadline = ContinuousClock.now + .seconds(1)
     private enum Failure: Error { case unavailable }
 
-    func sample() async -> PipWatchReading? {
+    func sample() -> PipWatchReading? {
         do {
             let app = AXUIElementCreateApplication(pid)
             try validate(app)
@@ -38,6 +74,7 @@ struct PipWatchReader: Sendable {
             var match: PipWatchReading?
             try visit(window.element, depth: 0, clip: .infinite, remaining: &remaining, match: &match)
             try validate(app)
+            try check(window.element)
             return match
         } catch { return nil }
     }
@@ -146,6 +183,33 @@ struct PipWatchReader: Sendable {
             .contains(role)
     }
 
+    // These controls can reuse the same AX objects for different jobs.
+    static func isRecyclable(_ role: String) -> Bool {
+        ["AXGrid", "AXList", "AXRow", "AXCell", "AXTable", "AXOutline", "AXLayoutArea"].contains(role)
+    }
+
+    private func control(_ node: AXUIElement, role: String) throws -> PipWatchHandle.Control {
+        let identifier = try attribute(node, kAXIdentifierAttribute) as? String
+        guard (identifier?.utf8.count ?? 0) <= 256 else { throw Failure.unavailable }
+        return .init(element: node, role: role, identifier: identifier)
+    }
+
+    private func progressLineage(_ progress: AXUIElement) throws -> [PipWatchHandle.Control] {
+        var node = progress
+        var controls: [PipWatchHandle.Control] = []
+        while !CFEqual(node, window.element) {
+            guard controls.count < 20, try sameWindow(node, kAXWindowAttribute),
+                  let role = try attribute(node, kAXRoleAttribute) as? String,
+                  !Self.isRecyclable(role), role == kAXProgressIndicatorRole || Self.isContainer(role),
+                  let rawParent = try attribute(node, kAXParentAttribute),
+                  CFGetTypeID(rawParent) == AXUIElementGetTypeID() else { throw Failure.unavailable }
+            _ = try safeLabels(node, role: role)
+            controls.append(try control(node, role: role))
+            node = rawParent as! AXUIElement
+        }
+        return controls
+    }
+
     // A visible subtree we cannot inspect makes any apparent single match ambiguous.
     static func validateUnknownChildren(frame: CGRect, clip: CGRect) throws {
         if try clippedRegion(frame, within: clip) != nil {
@@ -154,6 +218,7 @@ struct PipWatchReader: Sendable {
     }
 
     private func visit(_ node: AXUIElement, depth: Int, clip: CGRect, statusParent: Bool = false,
+                       ancestors: [PipWatchHandle.Control] = [],
                        remaining: inout Int,
                        match: inout PipWatchReading?) throws {
         try check(node)
@@ -177,6 +242,7 @@ struct PipWatchReader: Sendable {
         }
         let (title, description) = try safeLabels(node, role: role)
         guard try attribute(node, "AXVisible") as? Bool != false else { throw Failure.unavailable }
+        let lineage = try ancestors + [control(node, role: role)]
         if leaf, let frame {
             let linked = try role == kAXStaticTextRole ? linkedProgress(node) : nil
             guard Self.acceptsStatus(role: role, statusParent: statusParent, titlesProgress: linked != nil) else { return }
@@ -188,7 +254,19 @@ struct PipWatchReader: Sendable {
                 guard clip.contains(frame),
                       CGGetDisplaysWithPoint(CGPoint(x: frame.midX, y: frame.midY), 1, &display, &count) == .success,
                       count == 1, CGDisplayBounds(display).contains(frame) else { throw Failure.unavailable }
-                match = PipWatchReading(handle: .init(node, progress: linked), signal: signal)
+                guard !lineage.contains(where: { Self.isRecyclable($0.role) }) else {
+                    throw Failure.unavailable
+                }
+                let linkedLineage: [PipWatchHandle.Control]
+                if let linked { linkedLineage = try progressLineage(linked) }
+                else { linkedLineage = [] }
+                let labels = [title, description, value]
+                let percents = Set(labels.compactMap(kind.runningPercent))
+                guard percents.count <= 1 else { throw Failure.unavailable }
+                match = PipWatchReading(
+                    handle: .init(node, progress: linked, lineage: lineage, progressLineage: linkedLineage),
+                    signal: signal, percent: percents.first, reportsStart: labels.contains(where: kind.reportsStart)
+                )
             }
             return
         }
@@ -214,7 +292,7 @@ struct PipWatchReader: Sendable {
               let children = raw as? [AXUIElement], children.count == count else { throw Failure.unavailable }
         for child in children {
             try visit(child, depth: depth + 1, clip: region, statusParent: status,
-                      remaining: &remaining, match: &match)
+                      ancestors: lineage, remaining: &remaining, match: &match)
         }
     }
 }
@@ -223,7 +301,7 @@ struct PipWatchReader: Sendable {
 /// even if polling would see the original window again. Main run loop only.
 @MainActor
 enum PipWatchFocus {
-    typealias Callback = @MainActor () -> Void
+    typealias Callback = @MainActor @Sendable () -> Void
     typealias Install = @MainActor (pid_t, @escaping Callback) -> Callback?
     private static var callbacks: [ObjectIdentifier: Callback] = [:]
 

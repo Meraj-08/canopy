@@ -22,8 +22,8 @@ struct ExecutionBrokerTests {
             #expect(throws: ExecutionBroker.Failure.busy) {
                 try owner.admit(caller: "competitor", request: "2", body: "goal")
             }
-            owner.returned(grant, verified: true)
-            #expect(owner.status(caller: source, id: grant.id)?.state == .unresolved)
+            owner.returned(grant, result: .refused("Stopped before dispatch"))
+            #expect(owner.status(caller: source, id: grant.id)?.state == .stopped)
         }
     }
 
@@ -41,17 +41,165 @@ struct ExecutionBrokerTests {
             if boundary == 2 { effects += 1 }
         }
         let second = try ExecutionBroker(directory: path)
-        #expect(second.unresolved.map(\.id) == [grant.id])
+        #expect(second.unresolved.map(\.id) == (boundary == 0 ? [] : [grant.id]))
+        #expect(second.status(caller: "A", id: grant.id)?.state == (boundary == 0 ? .stopped : .unresolved))
         #expect(second.status(caller: "B", id: grant.id) == nil)
         #expect(throws: ExecutionBroker.Failure.revoked) {
             try second.consume(grant, command: "one", body: Data())
         }
         if case .accepted = try second.admit(caller: "A", request: "1", body: "private goal") { effects += 1 }
         #expect(effects == (boundary == 2 ? 1 : 0))
+        if boundary > 0 {
+            #expect(second.goalAdmissionStatus(available: true) == "unavailable")
+            #expect(throws: ExecutionBroker.Failure.unavailable) {
+                try second.admit(caller: "B", request: "fresh", body: "different goal")
+            }
+            #expect(!second.reconcileInterruptedEdit(grant))
+        } else {
+            #expect(second.goalAdmissionStatus(available: true) == "available")
+        }
         #expect(throws: ExecutionBroker.Failure.conflict) {
             try second.admit(caller: "A", request: "1", body: "changed")
         }
         #expect(try !String(contentsOf: path.appending(path: "receipts.json"), encoding: .utf8).contains("private goal"))
+    }
+
+    @Test func interruptedEditProofSettlesOnlyTheStoppedGrant() throws {
+        let path = directory
+        let owner = try ExecutionBroker(directory: path)
+        guard case .accepted(let grant) = try owner.admit(caller: "local", request: "1", body: "edit")
+        else { Issue.record("Missing admission"); return }
+        try owner.consume(grant, command: "edit", body: Data([1]))
+        owner.finish(grant, stopped: true)
+        owner.returned(grant, result: .failure("Interrupted"))
+        #expect(owner.goalAdmissionStatus(available: true) == "unavailable")
+        #expect(owner.reconcileInterruptedEdit(grant))
+        #expect(!owner.reconcileInterruptedEdit(grant))
+        #expect(owner.status(caller: "local", id: grant.id)?.state == .stopped)
+        #expect(owner.goalAdmissionStatus(available: true) == "available")
+        #expect(throws: ExecutionBroker.Failure.revoked) {
+            try owner.consume(grant, command: "new", body: Data([2]))
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func recordedPartialPlacementReleasesWriterForUndoOnlyWhileCurrent(revoked: Bool) throws {
+        let owner = try ExecutionBroker(directory: directory)
+        guard case .accepted(let grant) = try owner.admit(caller: "local", request: "placement", body: "move left")
+        else { Issue.record("Missing placement admission"); return }
+        let authority = LiveExecutionAuthority(mode: .background)
+        try #require(authority.admit(detector: nil))
+        let revision = try #require(authority.activeRevision)
+        try #require(authority.beginCommand(revision: revision, expiresAt: Date().timeIntervalSince1970 + 60))
+        try owner.consume(grant, command: "placement", body: Data([1]))
+        try #require(authority.commitWrite())
+        if revoked { authority.revoke() }
+        let result = authority.endCommand(.partialPlacement("Read back partial frame and recorded inverse"))
+        #expect(!result.verified && !result.retryable)
+        #expect(result.partialChange == !revoked)
+        #expect(authority.hasUnresolvedWrite == revoked)
+        owner.returned(grant, result: result)
+        owner.finish(grant)
+        if revoked {
+            #expect(throws: ExecutionBroker.Failure.unavailable) {
+                try owner.admit(caller: "local", request: "undo", body: "undo")
+            }
+        } else {
+            guard case .accepted = try owner.admit(caller: "local", request: "undo", body: "undo")
+            else { Issue.record("Known partial placement blocked the Undo grant"); return }
+        }
+    }
+
+    private func unresolvedGrant(_ owner: ExecutionBroker) throws -> ExecutionBroker.Grant {
+        guard case .accepted(let grant) = try owner.admit(caller: "local", request: "old", body: "private goal") else {
+            throw ExecutionBroker.Failure.unavailable
+        }
+        try owner.consume(grant, command: "private command", body: Data([1]))
+        owner.returned(grant, verified: false)
+        owner.finish(grant, stopped: true)
+        return grant
+    }
+
+    @Test func acknowledgmentPersistsUncertaintyWithoutRevivingGrant() throws {
+        let path = directory
+        let old: ExecutionBroker.Grant
+        do {
+            let owner = try ExecutionBroker(directory: path)
+            old = try unresolvedGrant(owner)
+        }
+        do {
+            let owner = try ExecutionBroker(directory: path)
+            let review = try #require(owner.beginUnresolvedIntentReview())
+            #expect(review.items.map(\.id) == [old.id])
+            #expect(review.items.map(\.commandCount) == [1])
+            try owner.acknowledgeUnresolvedIntent(review, manuallyInspected: true)
+            #expect(throws: ExecutionBroker.Failure.revoked) {
+                try owner.acknowledgeUnresolvedIntent(review, manuallyInspected: true)
+            }
+        }
+        let restarted = try ExecutionBroker(directory: path)
+        #expect(restarted.beginUnresolvedIntentReview() == nil)
+        #expect(restarted.unresolved.map(\.id) == [old.id])
+        guard case .existing(let prior) = try restarted.admit(caller: "local", request: "old", body: "private goal")
+        else { Issue.record("Original request was readmitted"); return }
+        #expect(prior.state == .unresolved)
+        #expect(throws: ExecutionBroker.Failure.revoked) {
+            try restarted.consume(old, command: "new", body: Data([2]))
+        }
+        guard case .accepted(let fresh) = try restarted.admit(caller: "local", request: "new", body: "new goal")
+        else { Issue.record("Expected separate new grant"); return }
+        #expect(fresh.id != old.id)
+    }
+
+    @Test func cancelAndMissingInspectionLeaveBlockInPlace() throws {
+        let owner = try ExecutionBroker(directory: directory)
+        _ = try unresolvedGrant(owner)
+        let cancelled = try #require(owner.beginUnresolvedIntentReview())
+        owner.cancelUnresolvedIntentReview(cancelled)
+        #expect(throws: ExecutionBroker.Failure.revoked) {
+            try owner.acknowledgeUnresolvedIntent(cancelled, manuallyInspected: true)
+        }
+        let unconfirmed = try #require(owner.beginUnresolvedIntentReview())
+        #expect(throws: ExecutionBroker.Failure.revoked) {
+            try owner.acknowledgeUnresolvedIntent(unconfirmed, manuallyInspected: false)
+        }
+        #expect(owner.goalAdmissionStatus(available: true) == "unavailable")
+    }
+
+    @Test func rejectsChangedReceiptAndSupersededReview() throws {
+        let owner = try ExecutionBroker(directory: directory)
+        let grant = try unresolvedGrant(owner)
+        let superseded = try #require(owner.beginUnresolvedIntentReview())
+        let current = try #require(owner.beginUnresolvedIntentReview())
+        // A dismissed older panel must not cancel its replacement.
+        owner.cancelUnresolvedIntentReview(superseded)
+        #expect(throws: ExecutionBroker.Failure.revoked) {
+            try owner.acknowledgeUnresolvedIntent(superseded, manuallyInspected: true)
+        }
+        #expect(owner.reconcileInterruptedEdit(grant))
+        #expect(throws: ExecutionBroker.Failure.revoked) {
+            try owner.acknowledgeUnresolvedIntent(current, manuallyInspected: true)
+        }
+        #expect(owner.status(caller: "local", id: grant.id)?.state == .stopped)
+    }
+
+    @Test func pairedCallerCannotAcknowledgeUnresolvedIntent() throws {
+        let owner = try ExecutionBroker(directory: directory)
+        let grant = try unresolvedGrant(owner)
+        let token = String(repeating: "a", count: 32)
+        let port = LocalGoalPort(owner: owner, pairs: [], submit: { _, _ in
+            Issue.record("Unexpected paired dispatch")
+        }, cancel: { _ in Issue.record("Unexpected paired cancellation") })
+        try #require(port.registerScopedToken(token))
+        func call(_ operation: String) throws -> [String: String] {
+            port.handle(try JSONEncoder().encode(["token": token, "operation": operation,
+                "taskID": grant.id.uuidString, "requestID": "fresh", "text": "goal",
+                "manuallyInspected": "true"]))
+        }
+        #expect(try call("acknowledge") == ["error": "Unsupported"])
+        #expect(try call("cancel") == ["error": "Unknown task"])
+        #expect(try call("submit") == ["error": "Read-only"])
+        #expect(owner.goalAdmissionStatus(available: true) == "unavailable")
     }
 
     @Test func pairedClients() throws {

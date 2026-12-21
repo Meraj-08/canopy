@@ -6,6 +6,8 @@ from collections.abc import Awaitable, Callable
 from enum import StrEnum
 from typing import Any
 
+from websockets.exceptions import ConnectionClosed
+
 from .commands import REVIEWED_GESTURES
 from .protocol import Envelope
 
@@ -64,7 +66,10 @@ class DesktopDispatch:
         except TimeoutError:
             # Ambiguous delivery is never retried. The desktop may already have mutated.
             return {"ok": False, "status": "timeout", "reason": "No action result. Check the desktop.",
-                    "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT}
+                    "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT, "_delivery_unknown": True}
+        except (OSError, ConnectionClosed):
+            return {"ok": False, "status": "unverified", "reason": "Action delivery is uncertain. Check the desktop.",
+                    "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT, "_delivery_unknown": True}
         finally:
             self.pending = None
 
@@ -92,11 +97,19 @@ class DesktopDispatch:
                         or evidence != _gesture_evidence(command, permit["target_app"])):
             return {"ok": False, "status": "unverified", "reason": "Missing reviewed gesture readback",
                     "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT}
+        satisfied_placement = (
+            command["kind"] in ("move_window", "maximize")
+            and command.get("args", {}).get("position") != "undo"
+            and evidence == "AX placement already matched"
+        )
+        verified_without_write = certainty == DispatchCertainty.NOT_SENT and (
+            command["kind"] in ("inspect", "verify") or satisfied_placement
+        )
         if (data.get("ok") is not True or data.get("verified") is not True
                 or not isinstance(evidence, str) or not evidence.strip()
                 or (command["kind"] == "lesson_press" and certainty != DispatchCertainty.OBSERVED_EFFECT)
                 or (certainty is not None and certainty != DispatchCertainty.OBSERVED_EFFECT
-                    and not (certainty == DispatchCertainty.NOT_SENT and command["kind"] in ("inspect", "verify")))):
+                    and not verified_without_write)):
             return {"ok": False, "status": "unverified", "reason": "Missing desktop evidence",
                     "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT}
         return {"ok": True, "status": "verified", "evidence": evidence[:500],

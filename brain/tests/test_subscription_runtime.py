@@ -13,7 +13,7 @@ from canopy_brain import subscription_antigravity, subscription_codex, subscript
 from canopy_brain.egress.policy import EgressViolation
 from canopy_brain.protocol import AXElement, Envelope, ExecutionMode, make_owner_proof
 from canopy_brain.provider_routes import AcpSession, Billing, Capability, Identity, ModelOffer, RouteEvidence
-from canopy_brain.providers import ModelRouter, parse_provider_spec
+from canopy_brain.providers import ImageRouteError, ModelRouter, parse_provider_spec
 from canopy_brain.server import BrainSession, CanopyBrainServer
 from canopy_brain.subscription import SubscriptionError, bridge
 
@@ -104,6 +104,16 @@ class SubscriptionRuntime(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await router.stream_plan(prompt="resume"))[0], f"{SECONDARY}:model")
             with router.task_scope():
                 self.assertEqual((await router.stream_plan(prompt="new task"))[0], f"{PRIMARY}:model")
+
+    async def test_text_only_subscription_rejects_image_before_submission(self):
+        primary = adapter(PRIMARY)
+        with patch("canopy_brain.subscription.make_adapter", return_value=primary) as create:
+            router = ModelRouter(SPECS, subscription_allow_cloud=True, subscription_allow_fallback=True)
+            with self.assertRaisesRegex(ImageRouteError, "image-capable"):
+                await router.stream_plan(prompt="Describe this window", frame_jpeg=b"\xff\xd8fixture")
+        create.assert_called_once()
+        primary.complete.assert_not_awaited()
+        self.assertEqual(router.budget.reserved_tokens, 0)
 
     async def test_observation_change_during_discovery_never_sends_prompt(self):
         first = adapter(PRIMARY)

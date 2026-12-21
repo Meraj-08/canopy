@@ -52,7 +52,7 @@ from .protocol import (
     decode_media_frame,
     verify_owner_proof,
 )
-from .providers import (BudgetExceededError, BudgetGuard, ModelRouter, ProviderSpec, compute_route_digest,
+from .providers import (BudgetExceededError, BudgetGuard, ImageRouteError, ModelRouter, ProviderSpec, compute_route_digest,
                         parse_provider_spec, SubscriptionPlannerAdapter, validate_subscription_chain)
 from .recovery import _LiveTurn, run_live_plan, challenge_visible, describe
 from .streaming_risk import escalate
@@ -621,7 +621,8 @@ class BrainSession:
                               lesson_review: PendingReview | None = None,
                               task: TaskRecord | None = None, literal_input: bool = False,
                               trace_context: dict[str, Any] | None = None,
-                              live_turn: _LiveTurn | None = None) -> dict[str, Any]:
+                              live_turn: _LiveTurn | None = None,
+                              defer_document_receipt: bool = False) -> dict[str, Any]:
         """Run a single Command through StreamGuard -> SafetyGate -> PermitIssuer -> Telemetry."""
         admission_ns = now_monotonic_ns()
         entry_revision = self.observation_id
@@ -700,9 +701,11 @@ class BrainSession:
                     self.undo_stack[-1].bundle != self.active_app or self.active_app not in APP_NAMES):
                 record_outcome(pending_id, False, failed_reason="undo_empty")
                 return {"ok": False, "status": "undo_empty", "reason": "No verified window change for this app"}
-            # Geometry and the AX window handle stay in the native executor.
+            # Sign the origin alongside the placement request. Only native
+            # history owns the window handle and inverse geometry.
             cmd = Command(CommandKind.MOVE_WINDOW, "undo",
-                          {"app": APP_NAMES[self.active_app], "position": "undo"})
+                          {"app": APP_NAMES[self.active_app], "position": "undo",
+                           "value": self.undo_stack[-1].cmd_id})
         elif cmd.kind == CommandKind.MOVE_WINDOW and cmd.args.get("position", "").strip().lower() == "undo":
             record_outcome(pending_id, False, failed_reason="blocked")
             return {"ok": False, "status": "blocked", "reason": "Request undo explicitly"}
@@ -866,6 +869,9 @@ class BrainSession:
             record_outcome(cmd_id, False, failed_reason="stale")
             return {"ok": False, "status": "stale", "reason": "Observation changed before dispatch"}
         # Check after all awaited policy work, immediately before signing.
+        if not cmd.is_read_only and self.pending_effect:
+            record_outcome(cmd_id, False, failed_reason="handoff")
+            return {"ok": False, "status": "handoff", "reason": "Check the previous action before continuing."}
         if gesture and (gesture_deadline is None or not isinstance(self.desktop, DesktopDispatch)
                         or gesture_deadline - asyncio.get_running_loop().time() <= self.desktop.gesture_timeout):
             record_outcome(cmd_id, False, failed_reason="blocked")
@@ -893,14 +899,31 @@ class BrainSession:
         revision = self.observation_id
         dispatch_ns = now_monotonic_ns()
         # Retain uncertainty through timeout, cancellation and lost native replies.
-        mutation = self.voice_v1 and not cmd.is_read_only
+        # First-party navigation and placement are target-bound by the native
+        # executor. Their failed receipts still stop the current plan, and
+        # ambiguous placement invalidates Brain's Undo history below.
+        first_party_navigation = (
+            provider_name in ("direct", "instant:local")
+            and cmd.kind in (CommandKind.OPEN, CommandKind.SCROLL,
+                             CommandKind.MOVE_WINDOW, CommandKind.MAXIMIZE)
+        )
+        mutation = not cmd.is_read_only
         if mutation:
-            editor = editor_for(self, cmd)
+            editor = editor_for(self, cmd) if self.voice_v1 else None
             self.pending_effect = PendingEffect(
                 cmd_id, revision, target, self.observed_window_id, self.scope_id,
                 replace(editor, value_preview=None) if editor else None, cmd.kind,
             )
-        result = await self.desktop.execute(command, permit.to_dict())
+        try:
+            result = await self.desktop.execute(command, permit.to_dict())
+        except asyncio.CancelledError:
+            # Background target loss revokes the scroll's old surface. A
+            # separate app can take a fresh scroll request.
+            if (first_party_navigation and not self.voice_v1 and cmd.kind == CommandKind.SCROLL
+                    and self.mode == ExecutionMode.BACKGROUND and self.active_app is None):
+                self.pending_effect = None
+            raise
+        delivery_unknown = result.pop("_delivery_unknown", False)
         certainty = result.get("dispatch_certainty")
         if certainty != "not_sent":
             trace.mark("native_commit", monotonic_ns=dispatch_ns)
@@ -924,8 +947,11 @@ class BrainSession:
             or self.active_app != (destination or target)
         ):
             result = dict(ok=False, status="stale", reason="Expected application was not observed")
-        if mutation and (partial or certainty == "not_sent" or (
-                result["ok"] and certainty == "observed_effect" and self.observation_id == revision + 1)):
+        acknowledged_navigation = first_party_navigation and not self.voice_v1 and not delivery_unknown
+        if mutation and (partial or certainty == "not_sent" or acknowledged_navigation or (
+                not defer_document_receipt and result["ok"]
+                and result["status"] == "verified" and certainty == "observed_effect"
+                and (not (self.voice_v1 or self.tracked_observations) or self.observation_id == revision + 1))):
             self.pending_effect = None
         record_outcome(cmd_id, result["ok"], failed_reason=(None if result["ok"] else result.get("status")))
         if partial or result["status"] == "verified":
@@ -952,6 +978,16 @@ class BrainSession:
         if destination and result["ok"] and result["status"] == "verified":
             self.last_app = APP_NAMES[destination]
         return {**result, "dispatch_certainty": certainty, "cmd_id": cmd_id, "dispatched": True}
+
+    def settle_document_effect(self, cmd_id: str | None) -> bool:
+        """Release the write fence after the live planner verifies the document receipt."""
+        effect = self.pending_effect
+        if (not effect or effect.command_id != cmd_id or effect.interrupted or self.stopped
+                or effect.kind not in (CommandKind.NEW_DOCUMENT, CommandKind.TYPE, CommandKind.AX_SET)
+                or self.observation_id != effect.revision + 1 or self.observation_invalidated.is_set()):
+            return False
+        self.pending_effect = None
+        return True
 
     async def _execute_plan(self, task: TaskRecord, commands: list[Command], provider: str,
                             summary: str = "", *, trace_context: dict[str, Any] | None = None) -> list[dict[str, Any]]:
@@ -1139,6 +1175,11 @@ class BrainSession:
                 task.summary = f"Subscription planner unavailable ({exc.code})."
                 return {"task": task.to_dict(), "results": [], "route": "planner",
                         "provider_error": exc.code, "budget": self.budget.report()}
+            if isinstance(exc, ImageRouteError):
+                task.status = "blocked"
+                task.summary = str(exc)
+                return {"task": task.to_dict(), "results": [], "route": "planner",
+                        "provider_error": "image_route_unavailable", "budget": self.budget.report()}
             raise
         proposal_done_ns = now_monotonic_ns()
         last_timing = getattr(self.router, "last_timing", None)
