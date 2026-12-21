@@ -192,17 +192,25 @@ extension AXUIElement {
 }
 
 extension GesturePreview {
+    func unobscured(at point: CGPoint, rows: [[String: Any]], passiveOverlayID: UInt32?) -> Bool {
+        for row in rows {
+            let id = row[kCGWindowNumber as String] as? UInt32
+            let owner = row[kCGWindowOwnerPID as String] as? pid_t
+            if let passiveOverlayID, passiveOverlayID > 0, id == passiveOverlayID,
+               owner == ProcessInfo.processInfo.processIdentifier { continue }
+            guard let bounds = row[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary) else { return false }
+            if rect.contains(point) { return id == frame.scope.windowID && owner == frame.scope.pid }
+        }
+        return false
+    }
+
     /// Require both WindowServer stacking and the system hit test to agree
     /// about ownership. An AX button or a press action is not required.
-    @MainActor func frontmost(at point: CGPoint, window: AXUIElement) -> Bool {
+    @MainActor func frontmost(at point: CGPoint, window: AXUIElement, passiveOverlayID: UInt32?) -> Bool {
         guard let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                     kCGNullWindowID) as? [[String: Any]],
-              let first = rows.first(where: { row in
-                  guard let bounds = row[kCGWindowBounds as String] as? NSDictionary,
-                        let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary) else { return true }
-                  return rect.contains(point)
-              }), first[kCGWindowNumber as String] as? UInt32 == frame.scope.windowID,
-              first[kCGWindowOwnerPID as String] as? pid_t == frame.scope.pid else { return false }
+              unobscured(at: point, rows: rows, passiveOverlayID: passiveOverlayID) else { return false }
         var hit: AXUIElement?
         var pid: pid_t = 0
         guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y),

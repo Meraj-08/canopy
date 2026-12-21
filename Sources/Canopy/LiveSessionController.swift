@@ -2101,6 +2101,7 @@ final class LiveSessionController: ObservableObject {
                   !external, screenCaptureEnabled, detector.isMonitoring else {
                 return emergencyStop(reason: "Visual review requires local Drive and screen sharing")
             }
+            executor.passiveOverlayID = { [weak self] in self?.overlayController.passiveWindowID }
             executor.gestureConsent = { [weak self] in
                 guard let self else { return false }
                 return self.connection === conn && self.authority === gate && gate.isActive &&
@@ -2119,6 +2120,7 @@ final class LiveSessionController: ObservableObject {
         }
         defer {
             executor.reviewGesture = nil
+            executor.passiveOverlayID = nil
             executor.gestureConsent = nil
         }
         let previousWrite = authority?.lastWriteTimestamp

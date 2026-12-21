@@ -796,6 +796,7 @@ public final class DesktopActionExecutor {
     // One reviewed gesture per signed permit. Approval is local and cannot
     // be supplied by a planner, socket client or a previous command.
     package var reviewGesture: (@MainActor (GesturePreview) async -> Bool)?
+    package var passiveOverlayID: (@MainActor () -> UInt32?)?
     package var gestureConsent: (@MainActor () -> Bool)?
 
     private func performReviewed(_ action: DesktopAction, authority: LiveExecutionAuthority,
@@ -887,7 +888,7 @@ public final class DesktopActionExecutor {
             let before = await VisualWord.read(fresh)
             let point = points[0]
             guard preview.button(in: before) != nil, ready(),
-                  preview.frontmost(at: point, window: window),
+                  preview.frontmost(at: point, window: window, passiveOverlayID: passiveOverlayID?()),
                   CGPreflightPostEventAccess(), authorized(),
                   let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown,
                                      mouseCursorPosition: point, mouseButton: .left),

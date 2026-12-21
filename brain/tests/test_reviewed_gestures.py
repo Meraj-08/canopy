@@ -4,11 +4,13 @@ import sys
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
+from functools import partial
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from canopy_brain.commands import CommandParseError, parse_command
-from canopy_brain.goal_check import receipt
+from canopy_brain.goal_check import receipt, _evidence_covers_goal
+from canopy_brain.recovery import run_live_plan
 from canopy_brain.protocol import AXElement, ExecutionMode, MediaKind, encode_media_frame
 from canopy_brain.safety import DispatchPermit, SafetyDecision, SafetyGate
 
@@ -48,6 +50,16 @@ class GesturePolicyTests(unittest.TestCase):
         self.assertNotIn("blue sky", str(row))
         self.assertEqual(receipt(parse_command(SLIDER), APP, APP, "verified", "")["percent"], 75)
         self.assertEqual(receipt(parse_command(DIGIT), CALC, CALC, "verified", "")["effect"], "123")
+
+    def test_slider_goal_requires_exact_percentage_and_not_selection(self):
+        goal = "Set the zoom to 75%"
+        row = receipt(parse_command(SLIDER.replace("Icon Size", "Zoom")), APP, APP,
+                      "Reviewed slider reached 75%", goal)
+        selection = receipt(parse_command(DRAG), APP, APP, SELECTION, goal)
+        self.assertTrue(_evidence_covers_goal(goal, [row], APP))
+        self.assertFalse(_evidence_covers_goal("Set the zoom to 50%", [row], APP))
+        self.assertFalse(_evidence_covers_goal(goal, [selection], APP))
+        self.assertTrue(_evidence_covers_goal(goal, [selection, row], APP))
 
     def test_every_operation_requires_explicit_review(self):
         for line, app, els in [(CLICK, APP, []), (DIGIT, CALC, []), (DRAG, APP, [EDITOR]),
@@ -100,6 +112,14 @@ class GestureConnectionTests(ReviewFixture):
         self.observe(cid)
         reply = dict(cmd_id=cid, ok=True, verified=True, evidence=SELECTION, dispatch_certainty="observed_effect")
         self.post("action.result", **{**reply, **updates})
+
+    async def test_late_review_cannot_outlive_task(self):
+        with patch("canopy_brain.server.run_live_plan", partial(run_live_plan, deadline=10)), \
+                patch.object(self.session.desktop, "execute", new_callable=AsyncMock) as execute:
+            await self.start()
+            await self.status("blocked")
+            execute.assert_not_awaited()
+            self.assertIsNone(self.session.desktop.pending)
 
     async def test_signed_selection_requires_native_readback(self):
         await self.start()

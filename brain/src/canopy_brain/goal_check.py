@@ -447,7 +447,9 @@ def _matches_parameters(index: int, part: str, row: dict) -> bool:
         return type(dy) is int and dy != 0 and not ((down and dy > 0) or (up and dy < 0))
     elif action == "press":
         return row.get("keys") in {"cmd+a", "command+a"}
-    elif action == "drag":
+    elif action in {"drag", "reviewed_drag"}:
+        if row.get("selection"):
+            return False
         percent = re.search(r"(?<!\d)(\d{1,3})%", part)
         return percent is not None and row.get("percent") == int(percent[1])
     return True
@@ -532,7 +534,7 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
         elif re.match(r"^(?:select all|सब चुनो|सभी चुनें|sab chuno)(?: |$)", part):
             actions = {"press"}
         elif re.match(r"^(?:drag|set (?:the )?(?:zoom|slider|size))\b", part) and "%" in part:
-            actions = {"drag"}
+            actions = {"drag", "reviewed_drag"}
         elif re.match(r"^(?:move|place|snap|position|arrange|tile|resize)\b", part) or (
                 target and _POSITION.search(part)):
             actions = {"move_window"}
@@ -547,6 +549,7 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
         if target:
             scope = target
         row = next((r for r in remaining if r["action"] in actions and
+                    not (r["action"] == "reviewed_drag" and r.get("selection")) and
                     (scope is None or r["after"] == scope)), None)
         if row is None or not _matches_parameters(index, part, row):
             return False

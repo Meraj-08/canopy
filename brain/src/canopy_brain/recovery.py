@@ -313,7 +313,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 and (session.active_app, session.mode, session.scope_id) == (app, mode, scope))
 
     try:
-        async with asyncio.timeout(deadline), AsyncExitStack() as cleanup:
+        async with asyncio.timeout(deadline) as task_timeout, AsyncExitStack() as cleanup:
             for turns in range(1, max_turns + 1):
                 await cleanup.aclose()
                 turn_admission_ns = goal_admission_ns if turns == 1 else now_monotonic_ns()
@@ -555,6 +555,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 result = await session.process_command(
                     cmd, provider_name=used, task=task, trace_context=active_turn_ctx,
                     live_turn=turn if turn.risk else None,
+                    gesture_deadline=task_timeout.when(),
                     gesture_frame=(frame_seq, frame) if cmd.kind in REVIEWED_GESTURES else None,
                 )
                 active_turn_recorded = True

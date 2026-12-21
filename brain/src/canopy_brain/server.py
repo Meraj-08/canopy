@@ -616,6 +616,7 @@ class BrainSession:
         return trace
 
     async def process_command(self, cmd: Command, *, provider_name: str = "direct",
+                              gesture_deadline: float | None = None,
                               gesture_frame: tuple[int, bytes | None] | None = None,
                               lesson_review: PendingReview | None = None,
                               task: TaskRecord | None = None, literal_input: bool = False,
@@ -861,6 +862,11 @@ class BrainSession:
                 or proposed_revision != (self.observation_id, self.active_app, self.mode, self.scope_id, self.target_app)):
             record_outcome(cmd_id, False, failed_reason="stale")
             return {"ok": False, "status": "stale", "reason": "Observation changed before dispatch"}
+        # Check after all awaited policy work, immediately before signing.
+        if gesture and (gesture_deadline is None or not isinstance(self.desktop, DesktopDispatch)
+                        or gesture_deadline - asyncio.get_running_loop().time() <= self.desktop.gesture_timeout):
+            record_outcome(cmd_id, False, failed_reason="blocked")
+            return {"ok": False, "status": "blocked", "reason": "Insufficient time for visual review"}
         command = cmd.to_wire(cmd_id)
         bind_capture = (
             self.capture_generation > 0

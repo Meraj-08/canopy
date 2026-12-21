@@ -294,6 +294,13 @@ public final class OverlayWindowController {
 
     deinit { monitor?.cancel() }
 
+    /// Resolve at dispatch, never cache a WindowServer ID across panel changes.
+    package var passiveWindowID: UInt32? {
+        guard let status = panel as? StatusPanel, status.visible,
+              status.capabilities.isStrictlyNonFocusStealingClickThrough else { return nil }
+        return status.windowID
+    }
+
     public var panelCapabilities: OverlayPanelCapabilities {
         panel.capabilities
     }
@@ -678,6 +685,10 @@ private final class ClickThroughOverlayPanel: NSPanel {
 @MainActor
 private final class StatusPanel: OverlayPanel {
     private var panel: ClickThroughOverlayPanel?
+    var windowID: UInt32? {
+        guard let panel, panel.windowNumber > 0 else { return nil }
+        return UInt32(exactly: panel.windowNumber)
+    }
     var visible: Bool { panel?.isVisible == true }
 
     var capabilities: OverlayPanelCapabilities {

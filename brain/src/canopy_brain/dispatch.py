@@ -35,6 +35,11 @@ class DesktopDispatch:
         self.timeout = timeout
         self.pending: tuple[str, asyncio.Future] | None = None
 
+    @property
+    def gesture_timeout(self) -> float:
+        # Keep even a short custom dispatch timeout beyond the 35s permit.
+        return max(36.0, self.timeout + 30.0)
+
     def receive(self, event: Envelope) -> bool:
         if event.session != self.session_id or not self.pending:
             return False
@@ -53,7 +58,7 @@ class DesktopDispatch:
         try:
             gesture = command["kind"] in REVIEWED_GESTURES
             # The native executor prompts inline before it may send any input.
-            async with asyncio.timeout(self.timeout + (30 if gesture else 0)):
+            async with asyncio.timeout(self.gesture_timeout if gesture else self.timeout):
                 await self.send(event.to_json())
                 data = await result
         except TimeoutError:

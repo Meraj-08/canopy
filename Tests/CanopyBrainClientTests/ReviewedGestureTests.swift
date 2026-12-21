@@ -68,6 +68,22 @@ struct ReviewedGestureTests {
         }
     }
 
+    @Test func onlyKnownPassiveOverlayIsTransparent() throws {
+        let click = try #require(try preview("7", "17"))
+        let point = CGPoint(x: -900, y: 360)
+        func row(_ id: UInt32, _ pid: pid_t) -> [String: Any] {
+            [kCGWindowNumber as String: id, kCGWindowOwnerPID as String: pid,
+             kCGWindowBounds as String: click.frame.scope.bounds.dictionaryRepresentation]
+        }
+        let owner = ProcessInfo.processInfo.processIdentifier
+        let overlay = row(72, owner)
+        let target = row(21, 55)
+        #expect(click.unobscured(at: point, rows: [overlay, target], passiveOverlayID: 72))
+        #expect(!click.unobscured(at: point, rows: [overlay, target], passiveOverlayID: nil))
+        #expect(!click.unobscured(at: point, rows: [overlay, row(73, owner), target], passiveOverlayID: 72))
+        #expect(!click.unobscured(at: point, rows: [row(72, owner + 1), target], passiveOverlayID: 72))
+    }
+
     @Test func uniqueDigitAndExactDisplayTransition() throws {
         let click = try #require(try preview("7", "17"))
         let key = VisualWord(text: "7", rect: CGRect(x: 140, y: 440, width: 30, height: 30))
