@@ -179,6 +179,44 @@ class VoiceTrialsV13Test(unittest.TestCase):
                 with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
                     self.assertEqual(scorer.main(["--runs", str(path), "--corpus", str(CORPUS_PATH)]), 2)
 
+    def test_extra_speaker_cannot_inflate_attempt1_accuracy(self):
+        en_in = [request for request in self.corpus["requests"] if request["variety"] == "en-IN"]
+        runs = []
+        for index, request in enumerate(en_in):
+            observed = request["intent"] if index < 13 else "wrong"
+            runs.append(run_for(request, observed_intent=observed, speaker_id="speaker-a"))
+        for request in en_in[:5]:
+            runs.append(run_for(request, speaker_id="speaker-b"))
+        document = {"label": "synthetic", "runs": runs}
+        self.assertTrue(any("attempt 1" in error for error in scorer.validate_runs(document, self.corpus)))
+        report = scorer.score_packet(self.corpus, document)
+        row = next(
+            item
+            for item in report["models"][0]["intent"]["quiet"]
+            if item["variety"] == "en-IN" and item["speech_mode"] == "reviewed"
+        )
+        self.assertEqual((row["correct"], row["eligible"]), (13, 15))
+        self.assertLess(row["rate"], 0.9)
+        self.assertFalse(report["model_recommended"])
+        self.assertIn("multiple attempt-1 rows for one cell", report["reasons"])
+
+    def test_malformed_identifiers_do_not_raise(self):
+        bad_run = {"label": "synthetic", "runs": [run_for(self.by_id["vt-en-002"], request_id=[])]}
+        errors = scorer.validate_runs(bad_run, self.corpus)
+        self.assertTrue(any("request_id" in error for error in errors))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "runs.json"
+            path.write_text(json.dumps(bad_run), encoding="utf-8")
+            with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(scorer.main(["--runs", str(path), "--corpus", str(CORPUS_PATH)]), 2)
+        broken_id = json.loads(json.dumps(self.corpus))
+        broken_id["requests"][0]["id"] = []
+        self.assertTrue(scorer.validate_corpus(broken_id))
+        broken_parent = json.loads(json.dumps(self.corpus))
+        broken_parent["requests"][1]["correction_of"] = []
+        parent_errors = scorer.validate_corpus(broken_parent)
+        self.assertTrue(any("correction_of" in error for error in parent_errors))
+
     def test_conflicting_environment_digest_blocks_signoff(self):
         document = full_packet(self.corpus)
         document["runs"][0]["environment"]["model_sha256"] = "cd" * 32
