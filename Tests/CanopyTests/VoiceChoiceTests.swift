@@ -38,11 +38,11 @@ struct VoiceChoiceTests {
         let bytes = Data("fixture".utf8)
         try bytes.write(to: model)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: model.path)
-        func make(revision: String = VoiceRoute.revision) -> VoiceChoice {
+        func make(revision: String = VoiceRoute.revision, environment: [String: String] = [:]) -> VoiceChoice {
             let pin = WhisperBasePin(revision: revision, byteCount: Int64(bytes.count),
                                      sha256: SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined())
             let store = WhisperBaseStore(home: home, pin: pin, transport: Offline(), selfTest: Offline())
-            return VoiceChoice(defaults: defaults, store: store, environment: [:], helper: home)
+            return VoiceChoice(defaults: defaults, store: store, environment: environment, helper: home)
         }
         let choice = make()
         choice.prepare(download: false)
@@ -52,6 +52,12 @@ struct VoiceChoiceTests {
         #expect(choice.selection == typing)
         #expect(choice.liveRoute() == nil)
         #expect(choice.reviewed == nil)
+        let overridden = make(environment: ["CANOPY_STT": "openai"])
+        overridden.prepare(download: true)
+        #expect(!overridden.busy)
+        #expect(!overridden.permitted(.apple))
+        #expect(overridden.selection == typing)
+        #expect(overridden.managedModelPath == nil)
         let mismatch = make(revision: "wrong")
         mismatch.prepare(download: false)
         try await finish(mismatch)
@@ -60,6 +66,7 @@ struct VoiceChoiceTests {
         try await finish(choice)
         let route = try #require(choice.liveRoute())
         #expect(route.language == "auto")
+        #expect(choice.managedModelPath == model.path)
         #expect(choice.reviewed?.selection.id == route.selection)
         let restarted = make()
         #expect(restarted.liveRoute() == nil)

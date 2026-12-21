@@ -20,7 +20,7 @@ final class VoiceChoice: ObservableObject {
 
     init(defaults: UserDefaults, store: WhisperBaseStore = WhisperBaseStore(),
          environment: [String: String] = ProcessInfo.processInfo.environment,
-         helper: URL? = BrainProcessManager.whisperHelper()) {
+         helper: URL? = BrainProcessManager.whisperSelfTestFixture() == nil ? nil : BrainProcessManager.whisperHelper()) {
         self.defaults = defaults
         self.store = store
         self.environment = environment
@@ -40,6 +40,18 @@ final class VoiceChoice: ObservableObject {
             let pin = selection.revision?.prefix(8) ?? ""
             return "Selected · Whisper Base · \(pin) · \(selection.language.name)"
         }
+    }
+
+    var managedModelPath: String? {
+        guard liveRoute() != nil else { return nil }
+        return lease?.url.path
+    }
+
+    func permitted(_ provider: VoiceSelection.Provider) -> Bool {
+        let candidate = VoiceSelection(provider, language: selection.language)
+        let managed = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Canopy/SpeechModels/ggml-base.bin")
+        return !candidate.conflict(environment: environment, helper: helper, model: lease?.url ?? managed)
     }
 
     var conflict: Bool {
@@ -97,6 +109,10 @@ final class VoiceChoice: ObservableObject {
 
     func prepare(download: Bool, restoring: Bool = false) {
         guard !busy, helper != nil else { return }
+        guard permitted(.whisper) else {
+            status = "Launch speech settings conflict with Whisper Base. Check CANOPY_STT and Whisper overrides."
+            return
+        }
         let saved = selection
         let token = UUID()
         operation = token
@@ -180,7 +196,7 @@ struct VoiceOptions: View {
     var body: some View {
         let language = choice.selection.language
         VStack(alignment: .leading, spacing: 6) {
-            if choice.conflict {
+            if choice.conflict || (!choice.permitted(.whisper) && !choice.permitted(.apple)) {
                 Text("Speech launch overrides conflict with this choice. Voice is blocked.")
             }
             if choice.liveRoute() != nil {
@@ -200,13 +216,13 @@ struct VoiceOptions: View {
                 })) {
                     ForEach(VoiceLanguage.allCases, id: \.self) { Text($0.name).tag($0) }
                 }
-                if !continuous && choice.selection.provider != .apple && language.onDevice {
+                if !continuous && choice.selection.provider != .apple && choice.permitted(.apple) && language.onDevice {
                     Button("Use Apple Speech for review") { choice.choose(.apple, language: language) }
                 }
-                if choice.helper != nil {
-                    if let bytes = choice.installedBytes {
-                        Text("Whisper Base · \(bytes.formatted()) bytes on disk")
-                    }
+                if let bytes = choice.installedBytes {
+                    Text("Whisper Base · \(bytes.formatted()) bytes on disk")
+                }
+                if choice.helper != nil && choice.permitted(.whisper) {
                     if choice.busy {
                         Button("Cancel preparation") { choice.cancel() }
                     } else if choice.liveRoute() == nil {
@@ -219,12 +235,12 @@ struct VoiceOptions: View {
                         if let lease = choice.lease {
                             Text("Last verified \(lease.verifiedAt.formatted())")
                         }
-                        if !choice.busy && choice.installedBytes != nil && choice.selection.provider != .whisper {
-                            Button("Remove managed copy", role: .destructive) { Task { await choice.remove() } }
-                        }
                     }
-                } else if !compact || continuous {
-                    Text("This app is missing the Whisper helper. You can keep typing.")
+                } else if choice.helper == nil && (!compact || continuous) {
+                    Text("The bundled Whisper helper or test audio is missing. You can keep typing.")
+                }
+                if !compact && !choice.busy && choice.installedBytes != nil && choice.selection.provider != .whisper {
+                    Button("Remove managed copy", role: .destructive) { Task { await choice.remove() } }
                 }
                 Button("Keep typing") {
                     choice.choose(.typing, language: language)

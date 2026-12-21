@@ -1178,7 +1178,8 @@ final class LiveSessionController: ObservableObject {
             let activePlan = await processManager.activePlan
             if needsManagedLaunch(running: brainAlreadyRunning, active: activePlan, requested: plan) {
                 try Task.checkCancellation()
-                try await processManager.start(plan: plan, secrets: keychain)
+                try await processManager.start(plan: plan, secrets: keychain,
+                                               verifiedExternalModelPath: voiceChoice.managedModelPath)
                 try Task.checkCancellation()
                 requiresFreshSetupPlan = false
             }
