@@ -62,6 +62,8 @@ MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
     "openai": (2.50, 10.00),
     "anthropic": (3.00, 15.00),
     "gemini": (0.15, 0.60),
+    # Standard text rates: https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash-lite#pricing
+    "gemini:gemini-3.5-flash-lite": (0.30, 2.50),
     "openrouter": (1.50, 6.00),
     "ollama": (0.0, 0.0),
     "lmstudio": (0.0, 0.0),
@@ -290,7 +292,9 @@ class BudgetGuard:
         model: str = "",
         role: str = "planner",
     ) -> BudgetReservation:
-        est_usd = self.estimate_usd(vendor, max_in_tok, max_out_tok)
+        route = f"{vendor}:{model}"
+        pricing = route if route in MODEL_PRICING_PER_1M else vendor
+        est_usd = self.estimate_usd(pricing, max_in_tok, max_out_tok)
         est_tok = max(0, max_in_tok) + max(0, max_out_tok)
         committed_usd = self.spent_usd + self.reserved_usd
         if est_usd > 0 and (committed_usd + est_usd > self.max_usd + 1e-12):
@@ -328,7 +332,9 @@ class BudgetGuard:
             return
         self.reserved_usd = max(0.0, self.reserved_usd - res.reserved_usd)
         self.reserved_tokens = max(0, self.reserved_tokens - res.reserved_tokens)
-        actual = self.estimate_usd(res.vendor, in_tok, out_tok, strict_cap=False)
+        route = f"{res.vendor}:{res.model}"
+        pricing = route if route in MODEL_PRICING_PER_1M else res.vendor
+        actual = self.estimate_usd(pricing, in_tok, out_tok, strict_cap=False)
         self.calls += 1
         self.input_tokens += max(0, in_tok)
         self.output_tokens += max(0, out_tok)

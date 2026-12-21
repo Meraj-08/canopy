@@ -22,22 +22,42 @@ from .computer_use import (
     propose_computer_use_action,
 )
 from .gemini_live import GeminiLiveClient
+from .hints import (
+    BLOCKED_HINTS_VENDORS,
+    DEFAULT_HINTS_PROVIDER,
+    HINTS_CAPABILITY,
+    HINTS_SYSTEM_INSTRUCTION,
+    SUPPORTED_HINTS_VENDORS,
+    HintsConsentError,
+    RealtimeHintEvent,
+    RealtimeHintsConfig,
+    RealtimeHintsController,
+)
 from .openai_realtime import OpenAIRealtimeClient
 
 __all__ = [
     "ALLOWED_REALTIME_TOOLS",
     "AudioOutputBlockedError",
+    "BLOCKED_HINTS_VENDORS",
     "ComputerUseAction",
+    "DEFAULT_HINTS_PROVIDER",
     "FORBIDDEN_REALTIME_TOOLS",
     "GeminiLiveClient",
+    "HINTS_CAPABILITY",
+    "HINTS_SYSTEM_INSTRUCTION",
+    "HintsConsentError",
     "LIVE_TOOL_DECLARATIONS",
     "OpenAIRealtimeClient",
     "QueuedRealtimeFrame",
+    "RealtimeHintEvent",
+    "RealtimeHintsConfig",
+    "RealtimeHintsController",
     "RealtimeSessionPolicy",
     "RealtimeSessionState",
     "RealtimeStreamBridge",
     "RealtimeToolCall",
     "RealtimeTransport",
+    "SUPPORTED_HINTS_VENDORS",
     "TEXT_ONLY_POLICY_REASON",
     "ToolProposal",
     "convert_computer_use_action",

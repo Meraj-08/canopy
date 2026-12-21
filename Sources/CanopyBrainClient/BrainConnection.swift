@@ -295,7 +295,8 @@ public actor BrainConnection {
         localOnly: Bool? = nil,
         integrationMode: BrainIntegrationMode? = nil,
         expectedRouteDigest: String? = nil,
-        expectedProviders: [String]? = nil
+        expectedProviders: [String]? = nil,
+        writtenHintOnly: Bool = false
     ) async throws {
         if mode == .drive {
             guard driveConsent, let authority, authority.mode == .drive, authority.isActive else {
@@ -329,6 +330,8 @@ public actor BrainConnection {
                 "privacy.shield", "budget.guard", "capture.invalidation", "planner.model.switch"
             ] + (reportTaskStarts ? ["task.started"] : []) + (refreshVoice ? ["voice.observe", "voice.route.v1"] : [])
         ]
+        let hintCapabilities = ["realtime.hints.v1", "realtime.hints.text.v1"]
+        if writtenHintOnly { payload["capabilities"] = hintCapabilities }
         if let targetApp { payload["target_app"] = targetApp }
         if let maxSpendUSD, maxSpendUSD.isFinite, maxSpendUSD > 0 {
             payload["max_spend_usd"] = maxSpendUSD
@@ -374,6 +377,13 @@ public actor BrainConnection {
                 expectedRouteDigest: expectedRouteDigest,
                 expectedProviders: expectedProviders
             )
+            if writtenHintOnly {
+                guard ownerToken != nil, object["session"] as? String == id,
+                      data["mode"] as? String == BrainExecutionMode.dryRun.rawValue,
+                      data["capabilities"] as? [String] == hintCapabilities,
+                      handshake.localOnly == false, handshake.maxSpendUSD != nil
+                else { throw BrainProtocolError.invalidEnvelope("Written hints unavailable") }
+            }
             self.routeHandshake = handshake
             supportsPlannerSwitch = (data["capabilities"] as? [String])?.contains("planner.model.switch") == true
             let capabilities = data["capabilities"] as? [String] ?? []
@@ -634,5 +644,54 @@ public actor BrainConnection {
             throw BrainProtocolError.invalidEnvelope("UTF-8 encoding failed")
         }
         try await task.send(.string(text))
+    }
+}
+
+extension BrainConnection {
+    /// Dedicated one-turn connection. No eventStream, authority, AX, media or task requests.
+    package func googleWrittenHint(question: String, cap: Double,
+                                   authorized: @escaping @MainActor @Sendable () -> Bool) async throws -> String {
+        let unavailable = BrainProtocolError.invalidEnvelope("Written hints unavailable")
+        guard state == .disconnected, authority == nil, let ownerToken, ownerToken.count >= 32,
+              url.scheme == "ws", url.host == "127.0.0.1", cap.isFinite, cap > 0, cap <= 0.25,
+              WrittenHint.validQuestion(question), await authorized() else { throw unavailable }
+        try Task.checkCancellation()
+        try await connect(maxSpendUSD: cap, localOnly: false, writtenHintOnly: true)
+        guard let socket = task, let sessionID else { throw unavailable }
+        let timer = Task {
+            try await Task.sleep(for: .seconds(30))
+            socket.cancel(with: .goingAway, reason: nil)
+        }
+        defer {
+            timer.cancel()
+            socket.cancel(with: .normalClosure, reason: nil)
+            state = .stopped
+        }
+        return try await withTaskCancellationHandler {
+            var decoder = WrittenHint(session: sessionID)
+            guard await authorized() else { throw CancellationError() }
+            try Task.checkCancellation()
+            try await sendEnvelope(type: "realtime.hints.start", data: [
+                "provider": WrittenHint.provider, "explicit_consent": true, "allow_cloud": true
+            ])
+            while !Task.isCancelled {
+                guard case .string(let line) = try await socket.receive(), await authorized() else {
+                    throw unavailable
+                }
+                try Task.checkCancellation()
+                switch try decoder.receive(line) {
+                case .connecting: continue
+                case .ready:
+                    try await sendEnvelope(type: "realtime.hints.text", data: ["text": question])
+                case .text(let text, let final):
+                    guard final else { continue }
+                    try await sendEnvelope(type: "realtime.hints.stop", data: [:])
+                    return text
+                }
+            }
+            throw CancellationError()
+        } onCancel: {
+            socket.cancel(with: .goingAway, reason: nil)
+        }
     }
 }
