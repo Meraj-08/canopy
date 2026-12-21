@@ -171,6 +171,22 @@ struct AXDesktopEffectTests {
         """#
         let action = try JSONDecoder().decode(DesktopAction.self, from: Data(wire.utf8))
         let text = try #require(action.args.text)
+        let zero = NSRange(location: 0, length: 0)
+        let noOverwrite = LiveExecutionAuthority(mode: .background)
+        try #require(noOverwrite.admit(detector: nil))
+        var draft = ""
+        var writesAfterUserTyping = 0
+        let blocked = await AXDesktopEffect.apply(action, authority: noOverwrite, evidence: "Exact text matched",
+            current: {
+                draft = "User typed during the target check"
+                return true
+            }, ready: { AXEditorEvidence.isEmptyInsertion(selection: zero, text: draft) }, write: {
+                writesAfterUserTyping += 1
+                return true
+            }, readback: { false })
+        #expect(blocked.dispatchCertainty == .notSent)
+        #expect(writesAfterUserTyping == 0)
+
         for changesTarget in [false, true] {
             let gate = LiveExecutionAuthority(mode: .background)
             try #require(gate.admit(detector: nil))
