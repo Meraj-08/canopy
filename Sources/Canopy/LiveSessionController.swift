@@ -2470,6 +2470,12 @@ final class LiveSessionController: ObservableObject {
             emergencyStop(reason: "Drive consent withdrawn")
             return
         }
+        if action.id.hasPrefix("review-"), ["type", "ax_set"].contains(action.kind),
+           defaults.object(forKey: "canopy.confirmations") as? Bool == false {
+            noteTextEditFailure("review.confirmations_revoked")
+            emergencyStop(reason: "Edit confirmations withdrawn")
+            return
+        }
         let runID = handoffRunID
         let conversation = currentTurn
         let actionGeneration = generation
@@ -2565,6 +2571,11 @@ final class LiveSessionController: ObservableObject {
               !Task.isCancelled else { return await reconcile() }
         if action.kind == "lesson_press", !result.verified {
             return emergencyStop(reason: "I couldn’t confirm the effect in the original window. Check it before continuing.")
+        }
+        if action.kind == "new_document", result.dispatchCertainty == .possiblySent {
+            // The candidate never became an authorized observation. Keep the
+            // unresolved creation evidence and fence the turn without AX upload.
+            return emergencyStop(reason: result.message, interrupted: true)
         }
         do {
             try await observeTarget(on: conn, target: executor.targetAfter(action, result: result),

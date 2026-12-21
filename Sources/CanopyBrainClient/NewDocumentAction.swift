@@ -151,7 +151,8 @@ enum NewDocumentAction {
                             if let failed = await settle(win, field) { return .failure(failed.message) }
                             guard active(), let finalWindows = root.read(kAXWindowsAttribute) as? [AXUIElement],
                                   baseline.created(win, in: finalWindows, replacingOpenPanel: replacingPanel),
-                                  root.element(kAXFocusedWindowAttribute) == win else {
+                                  root.element(kAXFocusedWindowAttribute) == win,
+                                  root.element(kAXFocusedUIElementAttribute) == field else {
                                 return .failure(NewDocumentPredicate.identity.message)
                             }
                             return .success("AX verified a new focused blank unsaved TextEdit document")
