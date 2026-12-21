@@ -81,7 +81,7 @@ extension DesktopResult {
 enum NewDocumentAction {
     static func create(target: NSRunningApplication, observedWindow: AXUIElement?,
                        authority: LiveExecutionAuthority,
-                       settle: (AXUIElement, AXUIElement) async -> NewDocumentPredicate?) async -> DesktopResult {
+                       settle: @MainActor (AXUIElement, AXUIElement) async -> NewDocumentPredicate?) async -> DesktopResult {
         let revision = authority.activeRevision
         let pid = target.processIdentifier
         func active() -> Bool {
