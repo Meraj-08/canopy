@@ -194,7 +194,10 @@ struct PipWatchTests {
         let other = try target(100_003)
         let session = LiveSessionController(defaults: UserDefaults(suiteName: UUID().uuidString)!, foreground: { scope })
         let watch = session.pipWatch
+        #expect(session.pipWatchTarget() == nil)
+        session.selectMode(.background)
         watch.prepare(session.pipWatchTarget())
+        #expect(watch.phase == .choosing(scope.bundle))
         #expect(watch.start(.export, hints: true) { other } == nil)
         watch.prepare(session.pipWatchTarget())
         session.conversations.setPrivate(true)
