@@ -1,0 +1,203 @@
+import AppKit
+import Vision
+
+/// Image and coordinates travel only from the native frame cache to the local panel.
+package struct GesturePreview: Sendable {
+    package let frame: CapturedObservationFrame
+    package let start: CGPoint
+    package let end: CGPoint?
+    package let target: String
+    package let effect: String
+
+    init?(_ command: DesktopAction, frame: CapturedObservationFrame) {
+        let a = command.args
+        guard command.element == nil, let x = a.x, let y = a.y,
+              a.text == nil, a.keys == nil, a.value == nil, a.position == nil, a.app == nil,
+              a.count == nil, a.button == nil, a.ms == nil,
+              let target = a.target, let effect = a.expect,
+              [target, effect].allSatisfy({ !$0.isEmpty && $0.count <= 96 &&
+                  $0.rangeOfCharacter(from: .controlCharacters) == nil }),
+              let display = frame.scope.display, display.bounds.contains(frame.scope.bounds),
+              frame.scope.windowID > 0, frame.seq > 0 else { return nil }
+        self.frame = frame
+        self.target = target
+        self.effect = effect
+        start = CGPoint(x: x, y: y)
+        switch command.kind {
+        case "reviewed_click" where a.dx == nil && a.dy == nil:
+            end = nil
+        case "reviewed_drag":
+            guard let dx = a.dx, let dy = a.dy, dx != x || dy != y else { return nil }
+            end = CGPoint(x: dx, y: dy)
+        default: return nil
+        }
+        guard points != nil else { return nil }
+    }
+
+    var points: [CGPoint]? {
+        let pixels = [start] + (end.map { [$0] } ?? [])
+        let mapped = pixels.compactMap { frame.scope.axPoint(fromImagePixel: $0, imageSizePx: frame.imageSizePx) }
+        return mapped.count == pixels.count ? mapped : nil
+    }
+
+    func accepts(_ fresh: CapturedObservationFrame, since: Double) -> Bool {
+        fresh.scope == frame.scope && fresh.captureGeneration == frame.captureGeneration &&
+        fresh.imageSizePx == frame.imageSizePx && fresh.seq != frame.seq &&
+        fresh.timestamp >= since && fresh.timestamp > frame.timestamp
+    }
+
+    /// Compare decoded content rather than JPEG metadata or a sparse luma sample.
+    func unchanged(_ fresh: CapturedObservationFrame) -> Bool {
+        guard let before = Self.pixels(frame), let after = Self.pixels(fresh) else { return false }
+        return before == after
+    }
+
+    static func pixels(_ frame: CapturedObservationFrame) -> Data? {
+        guard let source = CGImageSourceCreateWithData(frame.jpeg as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+              frame.imageSizePx == CGSize(width: image.width, height: image.height),
+              image.width <= 4096, image.height <= 4096 else { return nil }
+        var bytes = Data(count: image.width * image.height * 4)
+        let ok = bytes.withUnsafeMutableBytes { buffer -> Bool in
+            guard let context = CGContext(data: buffer.baseAddress, width: image.width, height: image.height,
+                                          bitsPerComponent: 8, bytesPerRow: image.width * 4,
+                                          space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return false }
+            context.draw(image, in: CGRect(origin: .zero, size: frame.imageSizePx))
+            return true
+        }
+        return ok ? bytes : nil
+    }
+}
+
+struct VisualWord: Sendable, Equatable {
+    let text: String
+    let rect: CGRect
+
+    static func read(_ frame: CapturedObservationFrame) async -> [Self] {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = false
+        request.recognitionLanguages = ["en-US"]
+        do { try VNImageRequestHandler(data: frame.jpeg, options: [:]).perform([request]) }
+        catch { return [] }
+        let size = frame.imageSizePx
+        return (request.results ?? []).compactMap { observation in
+            guard let candidate = observation.topCandidates(1).first, candidate.confidence >= 0.8 else { return nil }
+            let box = observation.boundingBox
+            return Self(text: candidate.string, rect: CGRect(x: box.minX * size.width,
+                y: (1 - box.maxY) * size.height, width: box.width * size.width, height: box.height * size.height))
+        }
+    }
+}
+
+extension GesturePreview {
+    enum Operation: Equatable { case digit, toggle, selection, slider }
+
+    var operation: Operation? {
+        let app = frame.scope.bundle
+        if end != nil {
+            if target == "selection" && app == "com.apple.TextEdit" { return .selection }
+            if ["Zoom", "Magnification", "Text Size", "Icon Size", "Font Size", "Thumbnail Size"].contains(target),
+               let percent = Int(effect), String(percent) == effect, (0...100).contains(percent) { return .slider }
+        } else if app == "com.apple.calculator" {
+            if target.utf8.count == 1, effect.utf8.count <= 9,
+               (target + effect).utf8.allSatisfy({ (48...57).contains($0) }) { return .digit }
+        } else if ["com.apple.finder", "com.apple.Preview", "com.apple.TextEdit"].contains(app),
+                  AXPresentationPolicy.inverseTitle(target) == effect {
+            return .toggle
+        }
+        return nil
+    }
+
+    func display(_ words: [VisualWord]) -> String? {
+        let candidates = words.filter { $0.rect.maxY < frame.imageSizePx.height * 0.34 &&
+            $0.rect.midX > frame.imageSizePx.width * 0.55 &&
+            !$0.text.isEmpty && $0.text.utf8.allSatisfy { (48...57).contains($0) } }
+        return candidates.count == 1 ? candidates[0].text : nil
+    }
+
+    func button(in words: [VisualWord], after: Bool = false) -> CGRect? {
+        let size = frame.imageSizePx
+        let label: String
+        switch operation {
+        case .digit:
+            guard start.y > size.height * 0.4, let value = display(words) else { return nil }
+            if after {
+                guard value == effect else { return nil }
+            } else {
+                guard value != effect, (value == "0" ? target : value + target) == effect else { return nil }
+            }
+            label = target
+        case .toggle:
+            guard start.y > 16, start.y < size.height * 0.35,
+                  !words.contains(where: { $0.text == (after ? target : effect) }) else { return nil }
+            label = after ? effect : target
+        default: return nil
+        }
+        let hits = words.filter { $0.text == label && (operation != .digit || $0.rect.minY > size.height * 0.4) }
+        guard hits.count == 1, let rect = hits.first?.rect, rect.contains(start) else { return nil }
+        return rect
+    }
+
+    func sliderMatches(_ slider: AXPresentationPolicy.Slider, rect: CGRect) -> Bool {
+        guard let points, points.count == 2, rect.width >= 48, rect.width > 2 * rect.height,
+              points.allSatisfy(rect.contains),
+              let destination = slider.destination(label: target, percent: effect) else { return false }
+        let tolerance = min(12, rect.width * 0.1)
+        func matches(_ value: Double, _ point: CGPoint) -> Bool {
+            let fraction = (value - slider.minimum) / (slider.maximum - slider.minimum)
+            return abs(point.x - (rect.minX + fraction * rect.width)) <= tolerance
+        }
+        return matches(slider.value, points[0]) && matches(destination, points[1])
+    }
+
+    func selection(_ value: String, from first: NSRange, through last: NSRange) -> NSRange? {
+        guard first.length > 0, last.length > 0,
+              AXPresentationPolicy.editorRange(first, in: value) != nil,
+              AXPresentationPolicy.editorRange(last, in: value) != nil else { return nil }
+        let range = NSUnionRange(first, last)
+        guard let indices = AXPresentationPolicy.editorRange(range, in: value),
+              value[indices].utf16.elementsEqual(effect.utf16) else { return nil }
+        return range
+    }
+}
+
+extension AXUIElement {
+    func character(at point: CGPoint) -> NSRange? {
+        var position = point
+        var result: CFTypeRef?
+        var range = CFRange()
+        guard let parameter = AXValueCreate(.cgPoint, &position),
+              AXUIElementCopyParameterizedAttributeValue(self, kAXRangeForPositionParameterizedAttribute as CFString,
+                                                        parameter, &result) == .success,
+              let result, CFGetTypeID(result) == AXValueGetTypeID(),
+              AXValueGetValue(result as! AXValue, .cfRange, &range) else { return nil }
+        return NSRange(location: range.location, length: range.length)
+    }
+}
+
+extension GesturePreview {
+    /// Require both WindowServer stacking and the system hit test to agree
+    /// about ownership. An AX button or a press action is not required.
+    @MainActor func frontmost(at point: CGPoint, window: AXUIElement) -> Bool {
+        guard let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                    kCGNullWindowID) as? [[String: Any]],
+              let first = rows.first(where: { row in
+                  guard let bounds = row[kCGWindowBounds as String] as? NSDictionary,
+                        let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary) else { return true }
+                  return rect.contains(point)
+              }), first[kCGWindowNumber as String] as? UInt32 == frame.scope.windowID,
+              first[kCGWindowOwnerPID as String] as? pid_t == frame.scope.pid else { return false }
+        var hit: AXUIElement?
+        var pid: pid_t = 0
+        guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y),
+                                                &hit) == .success, let hit,
+              AXUIElementGetPid(hit, &pid) == .success, pid == frame.scope.pid,
+              hit == window || hit.element(kAXWindowAttribute) == window,
+              !hit.sensitive, hit.bool(kAXEnabledAttribute) != false else { return false }
+        let role = hit.string(kAXRoleAttribute)
+        if role == kAXButtonRole { return hit.rawLabel.isEmpty || hit.rawLabel == target }
+        return ["AXWindow", "AXGroup", "AXToolbar", "AXStaticText", "AXUnknown"].contains(role)
+    }
+}

@@ -30,6 +30,58 @@ final class EditReviewPanel {
         }
     }
 
+    func confirmGesture(_ preview: GesturePreview, detector: HumanTakeoverDetector,
+                        current: @MainActor () -> Bool) async -> Bool {
+        guard panel == nil, let image = NSImage(data: preview.frame.jpeg), current() else { return false }
+        var answer: Bool?
+        present(title: "Canopy · Review visual action", reply: { answer = $0 }) { finish in
+            VStack(alignment: .leading, spacing: 8) {
+                Text(verbatim: preview.frame.scope.bundle + " · window " + String(preview.frame.scope.windowID))
+                    .font(.caption)
+                Image(nsImage: image).resizable().aspectRatio(contentMode: .fit)
+                    .overlay {
+                        Canvas { context, size in
+                            func map(_ p: CGPoint) -> CGPoint {
+                                CGPoint(x: p.x * size.width / preview.frame.imageSizePx.width,
+                                        y: p.y * size.height / preview.frame.imageSizePx.height)
+                            }
+                            var path = Path()
+                            let start = map(preview.start)
+                            path.addEllipse(in: CGRect(x: start.x - 6, y: start.y - 6, width: 12, height: 12))
+                            if let end = preview.end {
+                                let stop = map(end)
+                                path.move(to: start)
+                                path.addLine(to: stop)
+                                path.addEllipse(in: CGRect(x: stop.x - 4, y: stop.y - 4, width: 8, height: 8))
+                            }
+                            context.stroke(path, with: .color(.black), lineWidth: 4)
+                            context.stroke(path, with: .color(.yellow), lineWidth: 2)
+                        }
+                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                ScrollView {
+                    Text(verbatim: (preview.end == nil ? "Click “" : preview.target == "selection" ? "Select “" : "Adjust “") + preview.target +
+                         "”\nExpected result “" + preview.effect + "”").font(.body.monospaced())
+                }.frame(height: 55)
+                HStack {
+                    Text("Expires in 30 seconds").font(.caption)
+                    Spacer()
+                    Button("Decline") { finish(false) }
+                    Button("Allow once") { finish(true) }.buttonStyle(.borderedProminent)
+                }
+            }.padding(14).frame(width: 460, height: 335)
+        }
+        let original = panel
+        detector.setReviewWindow(windowNumber)
+        defer {
+            if panel === original { dismiss() }
+            if panel == nil { detector.setReviewWindow(nil) }
+        }
+        while panel === original && answer == nil && !Task.isCancelled && current() {
+            try? await Task.sleep(for: .milliseconds(40))
+        }
+        return answer == true && current() && !Task.isCancelled
+    }
+
     func presentLesson(document: String, step: String, effect: String, switchMode: Bool,
                        reply: @escaping @MainActor (Bool) -> Void) {
         present(title: "Canopy · Photoshop", reply: reply) { finish in

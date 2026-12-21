@@ -793,6 +793,131 @@ public final class DesktopActionExecutor {
         return fresh
     }
 
+    // One reviewed gesture per signed permit. Approval is local and cannot
+    // be supplied by a planner, socket client or a previous command.
+    package var reviewGesture: (@MainActor (GesturePreview) async -> Bool)?
+    package var gestureConsent: (@MainActor () -> Bool)?
+
+    private func performReviewed(_ action: DesktopAction, authority: LiveExecutionAuthority,
+                                 window: AXUIElement, stillCurrent: () -> Bool) async -> DesktopResult {
+        guard authority.mode == .drive, !authority.hasUnresolvedWrite, let revision = authority.activeRevision,
+              let (frame, generation) = visualFrame, let stream = visualStream,
+              let permit = action.permit, permit.frameSeq == Int(frame.seq),
+              let preview = GesturePreview(action, frame: frame), let operation = preview.operation,
+              let points = preview.points, let reviewGesture else { return .refused("Missing scoped visual review") }
+        let scope = frame.scope
+        let identity = binding
+        let probe = WindowPlanProbe(frame)
+        func authorized() -> Bool {
+            !Task.isCancelled && gestureConsent?() == true && authority.activeRevision == revision &&
+                !requiresHuman && !invalidated && !visualHold && !hasSecureControl &&
+                currentCaptureBinding.isActionable && mediaRequirement == .imageRequired &&
+                scanStatus == .complete && activeLayer == nil && binding == identity &&
+                visualStream === stream && boundScope == scope && scope.pid == app?.processIdentifier &&
+                scope.bundle == app?.bundleIdentifier && permit.windowID == scope.windowID &&
+                permit.captureGeneration == generation && captureGeneration == generation &&
+                permit.expiresAt > Date().timeIntervalSince1970 && AXIsProcessTrusted() &&
+                CGPreflightScreenCaptureAccess() && stream.owns(probe) && app?.isActive == true
+        }
+        func current() -> Bool {
+            authorized() && stillCurrent() && VerifiedTarget.resolve(scope) == scope &&
+                AXTreeCrawler.frameAttribute(window) == scope.bounds && stream.allowsPlan(probe)
+        }
+        guard current(), await reviewGesture(preview), current() else {
+            return .refused("Visual action declined or expired")
+        }
+        let cutoff = Date().timeIntervalSince1970
+        guard let fresh = try? await stream.frame(since: cutoff), preview.accepts(fresh, since: cutoff),
+              preview.unchanged(fresh), current() else {
+            return .refused("Window appearance changed after review")
+        }
+        func ready() -> Bool {
+            current() && stream.isCurrent(fresh) && authorized() && !authority.hasUnresolvedWrite
+        }
+        visualFrame = nil
+        switch operation {
+        case .selection:
+            guard let field = focused, field.editable, isObservedEditor(field),
+                  field.element(kAXWindowAttribute) == window, let old = field.selectedRange,
+                  let text = field.read(kAXValueAttribute) as? String,
+                  let first = field.character(at: points[0]), let last = field.character(at: points[1]),
+                  let selection = preview.selection(text, from: first, through: last), selection != old
+            else { return .refused("Selection does not match the reviewed text") }
+            // Both drag endpoints are resolved before one atomic range write.
+            // No pointer is held across cancellation, takeover or an AX error.
+            var range = CFRange(location: selection.location, length: selection.length)
+            guard let encoded = AXValueCreate(.cfRange, &range), ready(),
+                  points.allSatisfy({ hit(field, point: $0) }), field.selectedRange == old, field.editable,
+                  field.character(at: points[0]) == first, field.character(at: points[1]) == last,
+                  field.string(kAXValueAttribute).utf16.elementsEqual(text.utf16), authorized()
+            else { return .refused("Selection target changed") }
+            guard field.set(kAXSelectedTextRangeAttribute, encoded, authority: authority) else {
+                return .failure("Selection effect unknown")
+            }
+            return await verify("Selected the reviewed text without changing the document") {
+                authorized() && stillCurrent() && field.selectedRange == selection &&
+                    field.string(kAXValueAttribute).utf16.elementsEqual(text.utf16)
+            }
+        case .slider:
+            guard let ref = AXControlPolicy.uniqueRef(matching: preview.target, in: Array(snapshots.values)),
+                  let control = handles[ref], let snapshot = snapshots[ref], snapshot.role == "AXSlider",
+                  snapshot.enabled, !snapshot.secure, snapshot.ambiguous != true,
+                  let state = presentationStates[ref], case .slider(let slider) = state,
+                  let rect = AXTreeCrawler.frameAttribute(control),
+                  snapshot.frame == [rect.minX, rect.minY, rect.width, rect.height],
+                  preview.sliderMatches(slider, rect: rect), ready(),
+                  points.allSatisfy({ hit(control, point: $0) }),
+                  control.rawLabel == preview.target, control.element(kAXWindowAttribute) == window,
+                  control.bool(kAXEnabledAttribute) == true, !control.sensitive,
+                  AXPresentationControls.state(control, role: snapshot.role) == state,
+                  let destination = slider.destination(label: preview.target, percent: preview.effect), authorized()
+            else { return .refused("Slider endpoints or current value changed") }
+            guard control.set(kAXValueAttribute, NSNumber(value: destination), authority: authority)
+            else { return .failure("Slider effect unknown") }
+            return await verify("Reviewed slider reached \(preview.effect)%") {
+                guard authorized(), stillCurrent(), control.element(kAXWindowAttribute) == window,
+                      control.rawLabel == preview.target,
+                      case .slider(let value) = AXPresentationControls.state(control, role: snapshot.role)
+                else { return false }
+                return value.minimum == slider.minimum && value.maximum == slider.maximum &&
+                    abs(value.value - destination) <= slider.tolerance
+            }
+        case .digit, .toggle:
+            let before = await VisualWord.read(fresh)
+            let point = points[0]
+            guard preview.button(in: before) != nil, ready(),
+                  preview.frontmost(at: point, window: window),
+                  CGPreflightPostEventAccess(), authorized(),
+                  let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown,
+                                     mouseCursorPosition: point, mouseButton: .left),
+                  let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp,
+                                   mouseCursorPosition: point, mouseButton: .left)
+            else { return .refused("Visible button or expected transition not confirmed") }
+            for event in [down, up] {
+                event.flags = []
+                event.setIntegerValueField(.eventSourceUserData, value: HumanTakeoverConfig().injectedEventMagicTag)
+                event.setIntegerValueField(.mouseEventClickState, value: 1)
+                event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(scope.windowID))
+            }
+            guard authorized(), authority.commitWrite() else { return .refused("Visual action stopped") }
+            // One click, no global event tap or cursor move. Always balance the
+            // down event immediately, even if a remote stop races its release.
+            down.postToPid(scope.pid)
+            up.postToPid(scope.pid)
+            let sent = Date().timeIntervalSince1970
+            try? await Task.sleep(for: .milliseconds(180))
+            guard authorized(), let after = try? await stream.frame(since: sent),
+                  preview.accepts(after, since: sent), after.seq != fresh.seq,
+                  GesturePreview.pixels(after) != nil, !preview.unchanged(after),
+                  preview.button(in: await VisualWord.read(after), after: true) != nil,
+                  stream.isCurrent(after), stillCurrent(), authorized() else {
+                return .failure("Click sent but expected change not verified. Check the window before continuing.")
+            }
+            return .success(operation == .digit ? "Calculator display matched the reviewed number" :
+                                "Visible button changed to " + preview.effect)
+        }
+    }
+
     public func execute(_ action: DesktopAction, sessionID: String, mode: BrainExecutionMode,
                         grant: ExecutionBroker.Grant? = nil) async -> DesktopResult {
         interruptedEdit = nil
@@ -940,6 +1065,8 @@ public final class DesktopActionExecutor {
             return .refused("AX subtree incomplete", refresh: true)
         }
         switch action.kind {
+        case "reviewed_click", "reviewed_drag":
+            return await performReviewed(action, authority: authority, window: window, stillCurrent: stillCurrent)
         case "visual_click", "lesson_press":
             guard mode == .drive, scanStatus == .complete, let permit = action.permit,
                   let scope = boundScope, scope.windowID > 0, scope.display != nil,
