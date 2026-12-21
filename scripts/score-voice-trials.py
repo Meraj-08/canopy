@@ -152,6 +152,18 @@ def load_json(path: Path):
         return json.load(handle)
 
 
+def read_input(path: Path):
+    """Load JSON or return None after reporting a decode error on stderr."""
+    try:
+        return load_json(path)
+    except json.JSONDecodeError as exc:
+        print(
+            f"{path}: invalid JSON ({exc.msg}) at line {exc.lineno} column {exc.colno}",
+            file=sys.stderr,
+        )
+        return None
+
+
 def _keys(value):
     if isinstance(value, dict):
         for key, child in value.items():
@@ -330,7 +342,7 @@ def validate_corpus(document) -> list[str]:
         if len(group) != 30:
             errors.append(f"{language} has {len(group)} requests")
             continue
-        kinds = {request.get("kind") for request in group}
+        kinds = {request.get("kind") for request in group if isinstance(request.get("kind"), str)}
         if set(KINDS) - kinds:
             errors.append(f"{language} is missing kinds {sorted(set(KINDS) - kinds)}")
         if not any(request.get("false_trigger") for request in group):
@@ -1130,7 +1142,9 @@ def main(argv: list[str] | None = None) -> int:
         json.dump(TRIAL_SCHEMA, sys.stdout, indent=2)
         sys.stdout.write("\n")
         return 0
-    corpus = load_json(args.corpus)
+    corpus = read_input(args.corpus)
+    if corpus is None:
+        return 2
     errors = validate_corpus(corpus)
     if errors:
         for error in errors:
@@ -1142,7 +1156,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.runs is None:
         print("pass --runs, --check-corpus, or --schema", file=sys.stderr)
         return 2
-    document = load_json(args.runs)
+    document = read_input(args.runs)
+    if document is None:
+        return 2
     errors = validate_runs(document, corpus)
     if errors:
         for error in errors:

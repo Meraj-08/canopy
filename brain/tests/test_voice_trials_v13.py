@@ -217,6 +217,34 @@ class VoiceTrialsV13Test(unittest.TestCase):
         parent_errors = scorer.validate_corpus(broken_parent)
         self.assertTrue(any("correction_of" in error for error in parent_errors))
 
+    def test_invalid_kind_and_truncated_json_exit_without_traceback(self):
+        broken = json.loads(json.dumps(self.corpus))
+        broken["requests"][0]["kind"] = ["intent"]
+        errors = scorer.validate_corpus(broken)
+        self.assertTrue(any("unknown kind" in error for error in errors))
+        with tempfile.TemporaryDirectory() as tmp:
+            corpus_path = Path(tmp) / "corpus.json"
+            runs_path = Path(tmp) / "runs.json"
+            corpus_path.write_text(json.dumps(broken), encoding="utf-8")
+            runs_path.write_text("{", encoding="utf-8")
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(scorer.main(["--check-corpus", "--corpus", str(corpus_path)]), 2)
+            self.assertNotIn("Traceback", stderr.getvalue())
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    scorer.main(["--runs", str(runs_path), "--corpus", str(CORPUS_PATH)]),
+                    2,
+                )
+            self.assertIn(str(runs_path), stderr.getvalue())
+            self.assertNotIn("Traceback", stderr.getvalue())
+            corpus_path.write_text("{", encoding="utf-8")
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(scorer.main(["--check-corpus", "--corpus", str(corpus_path)]), 2)
+            self.assertIn(str(corpus_path), stderr.getvalue())
+
     def test_conflicting_environment_digest_blocks_signoff(self):
         document = full_packet(self.corpus)
         document["runs"][0]["environment"]["model_sha256"] = "cd" * 32
