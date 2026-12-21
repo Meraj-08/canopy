@@ -621,7 +621,8 @@ class BrainSession:
                               lesson_review: PendingReview | None = None,
                               task: TaskRecord | None = None, literal_input: bool = False,
                               trace_context: dict[str, Any] | None = None,
-                              live_turn: _LiveTurn | None = None) -> dict[str, Any]:
+                              live_turn: _LiveTurn | None = None,
+                              defer_document_receipt: bool = False) -> dict[str, Any]:
         """Run a single Command through StreamGuard -> SafetyGate -> PermitIssuer -> Telemetry."""
         admission_ns = now_monotonic_ns()
         entry_revision = self.observation_id
@@ -866,6 +867,9 @@ class BrainSession:
             record_outcome(cmd_id, False, failed_reason="stale")
             return {"ok": False, "status": "stale", "reason": "Observation changed before dispatch"}
         # Check after all awaited policy work, immediately before signing.
+        if not cmd.is_read_only and self.pending_effect:
+            record_outcome(cmd_id, False, failed_reason="handoff")
+            return {"ok": False, "status": "handoff", "reason": "Check the previous action before continuing."}
         if gesture and (gesture_deadline is None or not isinstance(self.desktop, DesktopDispatch)
                         or gesture_deadline - asyncio.get_running_loop().time() <= self.desktop.gesture_timeout):
             record_outcome(cmd_id, False, failed_reason="blocked")
@@ -893,9 +897,9 @@ class BrainSession:
         revision = self.observation_id
         dispatch_ns = now_monotonic_ns()
         # Retain uncertainty through timeout, cancellation and lost native replies.
-        mutation = self.voice_v1 and not cmd.is_read_only
+        mutation = not cmd.is_read_only
         if mutation:
-            editor = editor_for(self, cmd)
+            editor = editor_for(self, cmd) if self.voice_v1 else None
             self.pending_effect = PendingEffect(
                 cmd_id, revision, target, self.observed_window_id, self.scope_id,
                 replace(editor, value_preview=None) if editor else None, cmd.kind,
@@ -925,7 +929,9 @@ class BrainSession:
         ):
             result = dict(ok=False, status="stale", reason="Expected application was not observed")
         if mutation and (partial or certainty == "not_sent" or (
-                result["ok"] and certainty == "observed_effect" and self.observation_id == revision + 1)):
+                not defer_document_receipt and result["ok"]
+                and result["status"] == "verified" and certainty == "observed_effect"
+                and (not (self.voice_v1 or self.tracked_observations) or self.observation_id == revision + 1))):
             self.pending_effect = None
         record_outcome(cmd_id, result["ok"], failed_reason=(None if result["ok"] else result.get("status")))
         if partial or result["status"] == "verified":
@@ -952,6 +958,16 @@ class BrainSession:
         if destination and result["ok"] and result["status"] == "verified":
             self.last_app = APP_NAMES[destination]
         return {**result, "dispatch_certainty": certainty, "cmd_id": cmd_id, "dispatched": True}
+
+    def settle_document_effect(self, cmd_id: str | None) -> bool:
+        """Release the write fence after the live planner verifies the document receipt."""
+        effect = self.pending_effect
+        if (not effect or effect.command_id != cmd_id or effect.interrupted or self.stopped
+                or effect.kind not in (CommandKind.NEW_DOCUMENT, CommandKind.TYPE, CommandKind.AX_SET)
+                or self.observation_id != effect.revision + 1 or self.observation_invalidated.is_set()):
+            return False
+        self.pending_effect = None
+        return True
 
     async def _execute_plan(self, task: TaskRecord, commands: list[Command], provider: str,
                             summary: str = "", *, trace_context: dict[str, Any] | None = None) -> list[dict[str, Any]]:

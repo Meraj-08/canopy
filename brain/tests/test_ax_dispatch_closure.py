@@ -164,6 +164,46 @@ class AXDispatchClosureTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(outcome["results"][0]["dispatch_certainty"], "possibly_sent")
             session.router.stream_plan.assert_awaited_once()
 
+    async def test_typed_retry_after_transport_loss_cannot_send_a_second_write(self):
+        for error in (TimeoutError, ConnectionError):
+            with self.subTest(error=error.__name__):
+                session = self.session()
+                sent = []
+
+                async def transport(raw):
+                    sent.append(Envelope.from_json(raw))
+                    raise error
+
+                session.desktop = DesktopDispatch(session.session_id, transport, 1)
+                command = parse_command("focus #1")
+                result = await session.process_command(command)
+                self.assertEqual(result["dispatch_certainty"], "possibly_sent")
+
+                session.update_elements([field(1)])
+                self.assertEqual((await session.process_command(command))["status"], "handoff")
+                self.assertEqual(len(sent), 1)
+
+    async def test_cancelled_typed_write_cannot_authorize_a_correction_by_late_reply(self):
+        session = self.session()
+        sent = asyncio.Queue()
+
+        async def transport(raw):
+            sent.put_nowait(Envelope.from_json(raw))
+
+        session.desktop = DesktopDispatch(session.session_id, transport, 1)
+        original = asyncio.create_task(session.process_command(parse_command("focus #1")))
+        action = await sent.get()
+        original.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await original
+        session.update_elements([field(2)])
+        self.assertFalse(session.desktop.receive(Envelope("action.result", dict(
+            cmd_id=action.data["cmd_id"], ok=True, verified=True,
+            dispatch_certainty="observed_effect", evidence="AX focus matched"), session=session.session_id)))
+
+        self.assertEqual((await session.process_command(parse_command("focus #2")))["status"], "handoff")
+        self.assertTrue(sent.empty())
+
     async def test_canvas_only_guide_can_suggest_human_step_without_input(self):
         session = self.session()
         session.set_mode(ExecutionMode.GUIDE)
