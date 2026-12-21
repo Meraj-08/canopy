@@ -509,7 +509,7 @@ class TestServerRealtimeHintsIntegration(unittest.IsolatedAsyncioTestCase):
         await self.listener.wait_closed()
         await self.fx.__aexit__(None, None, None)
 
-    async def _create_session(self, ws: Any, *, local_only: bool = False) -> tuple[str, list[str]]:
+    async def _create_session(self, ws: Any, *, local_only: bool = False, tracking: bool = True) -> tuple[str, list[str]]:
         nonce = secrets.token_hex(16)
         await ws.send(
             Envelope(
@@ -517,7 +517,7 @@ class TestServerRealtimeHintsIntegration(unittest.IsolatedAsyncioTestCase):
                 {
                     "mode": "guide",
                     "local_only": local_only,
-                    "capabilities": [HINTS_CAPABILITY, "task.started"],
+                    "capabilities": [HINTS_CAPABILITY, "task.started" if tracking else "capture.invalidation"],
                     "owner_nonce": nonce,
                     "owner_proof": make_owner_proof(self.token, nonce),
                 },
@@ -540,6 +540,63 @@ class TestServerRealtimeHintsIntegration(unittest.IsolatedAsyncioTestCase):
         await ws.send(Envelope("realtime.hints.start", self.screen_start, session=sid).to_json())
         for state in ("connecting", "ready"):
             self.assertEqual((await self.receive(ws)).data["state"], state)
+
+    async def test_production_withholds_unverified_live_media(self):
+        self.server.realtime_hints_connector = None
+        async with websockets.connect(self.url) as ws:
+            sid, caps = await self._create_session(ws)
+            self.assertNotIn(HINTS_CAPABILITY, caps)
+            await ws.send(Envelope("realtime.hints.start", self.screen_start, session=sid).to_json())
+            self.assertEqual((await self.receive(ws)).data["code"], "hints_unavailable")
+
+    async def test_invalidate_without_task_tracking(self):
+        self.fx.script.clear()
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fixture"}):
+            async with websockets.connect(self.url) as ws:
+                sid, _ = await self._create_session(ws, tracking=False)
+                await self.start_screen(ws, sid)
+                await ws.send(Envelope("ax.invalidated", {}, session=sid).to_json())
+                await ws.send(encode_media_frame(MediaKind.SCREEN_FRAME, b"jpeg", seq=1))
+                self.assertEqual((await self.receive(ws)).data["reason"], "ax_invalidated")
+                await ws.send(Envelope("realtime.hints.start", self.screen_start, session=sid).to_json())
+                self.assertEqual((await self.receive(ws)).data["code"], "capture_blocked")
+                self.assertFalse(self.fx.media_event.is_set())
+
+    async def test_revoked_mic_cancels_stalled_audio_and_purges_queue(self):
+        self.fx.script.clear()
+        stalled, cancelled = asyncio.Event(), asyncio.Event()
+        attempts = []
+        async def connector(*args):
+            stream = await _make_connector(self.fx.url)(*args)
+            send = stream.send
+            async def stall(raw):
+                if "realtimeInput" in json.loads(raw):
+                    attempts.append(raw)
+                    stalled.set()
+                    try:
+                        await asyncio.Event().wait()
+                    finally:
+                        cancelled.set()
+                else:
+                    await send(raw)
+            stream.send = stall
+            return stream
+        self.server.realtime_hints_connector = connector
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fixture"}):
+            async with websockets.connect(self.url) as ws:
+                sid, _ = await self._create_session(ws)
+                await ws.send(Envelope("ax.elements", {**self.observation, "mic_authorized": True}, session=sid).to_json())
+                await ws.send(Envelope("realtime.hints.start", {"explicit_consent": True, "allow_cloud": True,
+                                                               "allow_audio_input": True}, session=sid).to_json())
+                for state in ("connecting", "ready"):
+                    self.assertEqual((await self.receive(ws)).data["state"], state)
+                for seq in (1, 2):
+                    await ws.send(encode_media_frame(MediaKind.AUDIO_IN, b"ab", seq=seq))
+                await asyncio.wait_for(stalled.wait(), 2)
+                await ws.send(Envelope("ax.elements", {**self.observation, "mic_authorized": False}, session=sid).to_json())
+                self.assertEqual((await self.receive(ws)).data["reason"], "microphone_revoked")
+                self.assertTrue(cancelled.is_set())
+                self.assertEqual(len(attempts), 1)
 
     async def test_requires_fresh_complete_binding_and_revokes_on_missing_or_changed_display(self):
         self.fx.script.clear()
@@ -720,12 +777,13 @@ class TestWrittenQuestion(unittest.IsolatedAsyncioTestCase):
         self.requests = []
         self.transport_failure = False
         self.parts = [{"text": "Check File."}]
+        self.usage = None
 
         async def respond(request):
             self.requests.append(request)
             if self.transport_failure:
                 raise httpx.ReadTimeout("no response")
-            return httpx.Response(200, json={"candidates": [{"finishReason": "STOP", "content": {"parts": self.parts}}]})
+            return httpx.Response(200, json={"usageMetadata": self.usage, "candidates": [{"finishReason": "STOP", "content": {"parts": self.parts}}]})
 
         client = httpx.AsyncClient
         self.enterContext(patch("canopy_brain.realtime.hints.httpx.AsyncClient",
@@ -753,8 +811,8 @@ class TestWrittenQuestion(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(event.data["server_proof"], proof.hex())
         return ws, event
 
-    async def ready(self):
-        ws, created = await self.connect()
+    async def ready(self, **options):
+        ws, created = await self.connect(**options)
         self.assertEqual(created.type, "session.created")
         self.assertEqual(created.data["capabilities"], [HINTS_CAPABILITY, "realtime.hints.text.v1"])
         issuer = self.brain.sessions[created.session].permits
@@ -783,6 +841,22 @@ class TestWrittenQuestion(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(Envelope.from_json(await asyncio.wait_for(ws.recv(), 2)).type, "realtime.error")
         self.assertFalse(self.fx.received)
 
+    async def test_model_price_before_send_and_usage_before_truncation(self):
+        question = {"text": "What should I check?"}
+        ws, sid = await self.ready(max_spend_usd=0.001)
+        await ws.send(Envelope("realtime.hints.text", question, session=sid).to_json())
+        self.assertEqual(Envelope.from_json(await asyncio.wait_for(ws.recv(), 2)).type, "realtime.error")
+        self.assertFalse(self.requests)
+        self.usage = {"promptTokenCount": 100, "totalTokenCount": 550, "thoughtsTokenCount": 50}
+        self.parts = [{"text": "Check the file. " * 30}]
+        ws, sid = await self.ready()
+        await ws.send(Envelope("realtime.hints.text", question, session=sid).to_json())
+        reply = Envelope.from_json(await asyncio.wait_for(ws.recv(), 2))
+        self.assertLessEqual(len(reply.data["text"]), 240)
+        budget = self.brain.sessions[sid].budget
+        self.assertEqual(budget.output_tokens, 450)
+        self.assertAlmostEqual(budget.spent_usd, (100 * 0.30 + 450 * 2.50) / 1_000_000)
+
     async def test_one_reviewed_question_no_media_tools_or_replay(self):
         ws, sid = await self.ready()
         question = Envelope("realtime.hints.text", {"text": "Where is Export?"}, session=sid).to_json()
@@ -790,6 +864,7 @@ class TestWrittenQuestion(unittest.IsolatedAsyncioTestCase):
         reply = Envelope.from_json(await asyncio.wait_for(ws.recv(), 2))
         self.assertEqual(reply.type, "realtime.hint")
         self.assertEqual(reply.data["generation"], 1)
+        self.assertAlmostEqual(self.brain.sessions[sid].budget.reserved_usd, 0.00188)
         self.assertFalse(reply.data["executable"])
         await ws.send(question)
         self.assertEqual(Envelope.from_json(await asyncio.wait_for(ws.recv(), 2)).type, "realtime.error")

@@ -42,6 +42,9 @@ struct WrittenHintTests {
             try decoder.receive(ready.replacingOccurrences(of: "false", with: "true"))
         }
         #expect(WrittenHint.validQuestion("Where is Export?"))
+        #expect(WrittenHint.validQuestion(String(repeating: "a", count: 512)))
+        #expect(!WrittenHint.validQuestion("first\u{2028}second"))
+        #expect(!WrittenHint.validQuestion("hidden\u{200B}text"))
         #expect(!WrittenHint.validQuestion("  "))
         #expect(!WrittenHint.validQuestion("a\nb"))
         #expect(!WrittenHint.validQuestion(String(repeating: "📄", count: 129)))

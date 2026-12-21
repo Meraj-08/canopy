@@ -1,3 +1,4 @@
+import CanopyBrainClient
 import SwiftUI
 
 @MainActor
@@ -11,8 +12,7 @@ final class WrittenHintController: ObservableObject {
     func send(toGoogleWithConsent session: LiveSessionController) {
         let reviewed = question
         guard presented, request == nil, result == nil, session.writtenHintsAllowed,
-              !reviewed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              reviewed.utf8.count <= 512 else { return }
+              WrittenHint.validQuestion(reviewed) else { return }
         let id = UUID()
         request = id
         pending = Task { [weak self, weak session] in
@@ -60,11 +60,14 @@ struct WrittenHintPanel: View {
                                 .disabled(hints.request != nil)
                             if hints.request == nil {
                                 Text("\(hints.question.utf8.count) / 512 bytes").font(.caption)
+                                if !WrittenHint.validQuestion(hints.question) {
+                                    Text("Enter one line of up to 512 bytes without control or invisible formatting characters.")
+                                        .font(.caption)
+                                }
                                 Button("Send once to Google Gemini 3.5 Flash-Lite") {
                                     hints.send(toGoogleWithConsent: session)
                                 }
-                                .disabled(hints.question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                                          hints.question.utf8.count > 512)
+                                .disabled(!WrittenHint.validQuestion(hints.question))
                             } else {
                                 ProgressView("Waiting for a written hint…")
                             }
