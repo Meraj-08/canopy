@@ -202,7 +202,13 @@ final class LiveSessionController: ObservableObject {
             }
             return target
         },
-        invalidateGuidance: { [weak self] in self?.invalidateGuidance() }
+        invalidateGuidance: { [weak self] in self?.invalidateGuidance() },
+        guidePipPortrait: { phase in
+            if let motion = PipMotion(phase == .verified ? .finished : .waiting) {
+                return AnyView(MovingPip(motion: motion))
+            }
+            return AnyView(CanopyHUDCloud(activity: .idle))
+        }
     )
     private let inputDriver = LiveCGEventDriver()
     private let reviewStop = LiveCGEventDriver()

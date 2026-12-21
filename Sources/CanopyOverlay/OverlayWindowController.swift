@@ -264,10 +264,12 @@ public final class OverlayWindowController {
     private let invalidateGuidance: () -> Void
 
     public convenience init(target: @escaping () -> (identity: UUID, frame: CGRect)? = { nil },
-                            invalidateGuidance: @escaping () -> Void = {}) {
+                            invalidateGuidance: @escaping () -> Void = {},
+                            guidePipPortrait: ((GuidePipPhase) -> AnyView)? = nil) {
         self.init(target: target, invalidateGuidance: invalidateGuidance,
                   displays: { NSScreen.screens.compactMap { OverlayDisplay.snapshot($0) } },
                   panel: StatusPanel())
+        state.guidePipPortrait = guidePipPortrait
         NotificationCenter.default.addObserver(self, selector: #selector(screensChanged(_:)),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
     }
@@ -551,6 +553,18 @@ public final class OverlayWindowController {
         )
     }
 
+    /// Positions the passive coach beside a target from the current observation.
+    /// Visual acknowledgement carries no execution or verification authority.
+    @discardableResult
+    public func showGuidePip(
+        nearAXFrame frame: CGRect,
+        revision: UUID,
+        phase: GuidePipPhase = .waitingForClick
+    ) -> Bool {
+        refreshTarget()
+        return state.showGuidePip(nearAXFrame: frame, revision: revision, phase: phase, now: .now)
+    }
+
     @objc private func screensChanged(_ notification: Notification) {
         guard state.placement != .hidden else { return }
         refreshGeometry(screensChanged: true)
@@ -731,6 +745,7 @@ final class OverlayRenderState: ObservableObject {
     private var windowIdentity: UUID?
     private var verified = false
     private var guidance: (revision: UUID, expires: ContinuousClock.Instant)?
+    private var guidePipExpires: ContinuousClock.Instant?
 
     @discardableResult
     func revoke(revision: UUID? = nil, reason: GuidanceClearReason = .targetInvalidated) -> Bool {
@@ -740,6 +755,7 @@ final class OverlayRenderState: ObservableObject {
         spotlights = []
         stepBadges = []
         pointer = nil
+        clearGuidePip()
         lastClearReason = reason
         return true
     }
@@ -800,9 +816,47 @@ final class OverlayRenderState: ObservableObject {
         guard verified, placement.display != nil else { return nil }
         // Independent of the local binding, process, window and display IDs.
         let revision = UUID()
+        clearGuidePip()
         guidance = (revision, now + .seconds(6))
         lastClearReason = nil
         return revision
+    }
+
+    @discardableResult
+    func showGuidePip(nearAXFrame frame: CGRect, revision: UUID, phase: GuidePipPhase, now: ContinuousClock.Instant) -> Bool {
+        guard guidance?.revision == revision else { return false }
+        guard let target = elementRect(frame, revision: revision, now: now),
+              let display = placement.display else {
+            clearGuidePip()
+            return false
+        }
+
+        // Use the safe display area for Pip's body, including side and bottom
+        // dock orientations and the top notch. Leave clearance for its arrival.
+        let visible = CGRect(
+            x: display.visibleFrame.minX - display.frame.minX,
+            y: display.topInset,
+            width: display.visibleFrame.width,
+            height: display.frame.maxY - display.visibleFrame.minY - display.topInset
+        )
+        let safe = visible.insetBy(dx: GuidePipPlacement.safeMargin, dy: GuidePipPlacement.safeMargin)
+        guard visible.width > GuidePipPlacement.safeMargin * 2,
+              visible.height > GuidePipPlacement.safeMargin * 2,
+              let placement = GuidePipPlacement.next(to: target, in: safe) else {
+            clearGuidePip()
+            return false
+        }
+        let cue = GuidePipCue(target: target, placement: placement, phase: phase)
+        if guidePip != cue {
+            guidePipExpires = phase == .verified ? now + .seconds(2) : nil
+            guidePip = cue
+        }
+        return true
+    }
+
+    private func clearGuidePip() {
+        guidePipExpires = nil
+        if guidePip != nil { guidePip = nil }
     }
 
     func elementRect(_ frame: CGRect, revision: UUID, now: ContinuousClock.Instant) -> CGRect? {
@@ -878,6 +932,7 @@ final class OverlayRenderState: ObservableObject {
         guard placement != .hidden else { return }
         placement = placement.refreshed(on: screens, axWindow: axWindow, primaryTop: primaryTop)
         let expired = guidance.map { now >= $0.expires } == true
+        if let guidePipExpires, now >= guidePipExpires { clearGuidePip() }
         let displayChanged = screensChanged || self.primaryTop != primaryTop || prior != placement
         let targetChanged = windowFrame != axWindow || windowIdentity != identity
         // Clear both the published copy and the producer's store. Otherwise
@@ -902,6 +957,8 @@ final class OverlayRenderState: ObservableObject {
     @Published var annotations: [ScreenAnnotation] = []
     @Published var spotlights: [GuidanceSpotlight] = []
     @Published var stepBadges: [GuidanceStepBadge] = []
+    @Published private(set) var guidePip: GuidePipCue?
+    var guidePipPortrait: ((GuidePipPhase) -> AnyView)?
     @Published var pointer: ClickThroughPointer?
     @Published var topInset: CGFloat = 0
     @Published var companion = CompanionModel()
@@ -924,7 +981,10 @@ struct OverlayRootView: View {
                 pipCaption: state.pipCaption,
                 showAccessibleCaptionBanner: state.showAccessibleCaptionBanner
             )
-            if state.showsCompanion {
+            if let cue = state.guidePip {
+                GuidePipView(cue: cue, portrait: state.guidePipPortrait)
+            }
+            if state.showsCompanion && state.guidePip == nil {
                 CompanionBuddyView(model: state.companion)
                     .padding(.top, state.topInset)
             }
