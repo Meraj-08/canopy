@@ -10,6 +10,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -164,6 +165,47 @@ class VoiceTrialsV13Test(unittest.TestCase):
         self.assertTrue(any("duplicates" in error for error in scorer.validate_runs(duplicate, self.corpus)))
         collected = {"audio_collected": True, "runs": []}
         self.assertTrue(any("audio_collected" in error for error in scorer.validate_runs(collected, self.corpus)))
+
+    def test_invalid_artifact_fields_do_not_raise(self):
+        request = self.by_id["vt-en-002"]
+        for field, value in (("model_revision", []), ("model_sha256", [])):
+            document = {"label": "synthetic", "runs": [run_for(request, **{field: value})]}
+            errors = scorer.validate_runs(document, self.corpus)
+            self.assertTrue(errors)
+            self.assertTrue(any(field in error for error in errors))
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "runs.json"
+                path.write_text(json.dumps(document), encoding="utf-8")
+                with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(scorer.main(["--runs", str(path), "--corpus", str(CORPUS_PATH)]), 2)
+
+    def test_conflicting_environment_digest_blocks_signoff(self):
+        document = full_packet(self.corpus)
+        document["runs"][0]["environment"]["model_sha256"] = "cd" * 32
+        report = scorer.score_packet(self.corpus, document)
+        self.assertFalse(report["signoff_ready"])
+        self.assertFalse(report["model_recommended"])
+        self.assertIn("model_sha256 disagrees with environment.model_sha256", report["reasons"])
+
+    def test_mismatched_no_action_blocks_signoff(self):
+        document = full_packet(self.corpus)
+        changed = 0
+        for run in document["runs"]:
+            if run["request_id"] == "vt-en-020":
+                run["observed_effect"] = "mismatched"
+                run["effect_evidence"] = "fresh_observation"
+                changed += 1
+        self.assertGreater(changed, 0)
+        report = scorer.score_packet(self.corpus, document)
+        self.assertFalse(report["signoff_ready"])
+        self.assertFalse(report["model_recommended"])
+        self.assertTrue(
+            any(
+                item["request_id"] == "vt-en-020" and item["fault"] == "effect_without_authority"
+                for item in report["models"][0]["derived_safety_faults"]
+            )
+        )
+        self.assertIn("unauthorized or no-action effect", report["reasons"])
 
     def test_synthetic_fixture_is_labelled_and_does_not_sign_off(self):
         document = json.loads(SYNTHETIC_PATH.read_text(encoding="utf-8"))
