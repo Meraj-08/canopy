@@ -8,6 +8,18 @@ import SwiftUI
 public struct SetupVoicePage: View {
     @ObservedObject public var model: FirstRunSetupModel
     var choice: VoiceChoice?
+    @SetupState private var choosingProvider = false
+
+    var voiceInputEnabled: Bool {
+        guard let choice else { return model.inputPreferences.microphoneOptIn }
+        return choice.selection.provider != .typing || choosingProvider
+    }
+
+    private func useTextOnly() {
+        choosingProvider = false
+        SetupVoiceChoice.useTextOnly(model)
+        if let choice { choice.choose(.typing, language: choice.selection.language) }
+    }
     private let supportedLocalesOverride: [String]?
     private let whisperToolOverride: Bool?
     private let whisperModelOverride: Bool?
@@ -42,6 +54,25 @@ public struct SetupVoicePage: View {
     }
 
     public var body: some View {
+        if let choice {
+            SharedPage(choice: choice, page: self)
+        } else {
+            content
+        }
+    }
+
+    // The standalone preview initializer has no shared voice controller.
+    private struct SharedPage: View {
+        @ObservedObject var choice: VoiceChoice
+        let page: SetupVoicePage
+
+        var body: some View {
+            page.content
+                .onChange(of: choice.selection.provider) { _, _ in page.choosingProvider = false }
+        }
+    }
+
+    private var content: some View {
         VStack(alignment: .leading, spacing: 10) {
             VStack(spacing: 0) {
                 textOnlyRow
@@ -55,8 +86,11 @@ public struct SetupVoicePage: View {
                 .font(.body).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            if let choice, model.inputPreferences.microphoneOptIn {
-                VoiceOptions(choice: choice) { SetupVoiceChoice.useTextOnly(model) }
+            if let choice, voiceInputEnabled {
+                VoiceOptions(choice: choice) {
+                    choosingProvider = false
+                    SetupVoiceChoice.useTextOnly(model)
+                }
             }
             DisclosureGroup("Language support on this Mac") {
                 languageList.padding(.top, 6)
@@ -69,7 +103,7 @@ public struct SetupVoicePage: View {
     }
 
     private var textOnlyRow: some View {
-        let inUse = !model.inputPreferences.microphoneOptIn && model.inputPreferences.typedInputEnabled
+        let inUse = !voiceInputEnabled && (choice != nil || model.inputPreferences.typedInputEnabled)
         return HStack(spacing: 10) {
             Image(systemName: inUse ? "checkmark.circle.fill" : "keyboard")
                 .foregroundStyle(inUse ? .green : .secondary)
@@ -87,8 +121,7 @@ public struct SetupVoicePage: View {
                 statusTag("Selected", label: "Text only: selected")
             } else {
                 Button("Use") {
-                    SetupVoiceChoice.useTextOnly(model)
-                    if let choice { choice.choose(.typing, language: choice.selection.language) }
+                    useTextOnly()
                 }
                 .accessibilityHint("Turns microphone input off and keeps typed commands. Does not record or send.")
             }
@@ -98,7 +131,7 @@ public struct SetupVoicePage: View {
     }
 
     private var microphoneRow: some View {
-        let optedIn = model.inputPreferences.microphoneOptIn
+        let optedIn = voiceInputEnabled
         let granted = model.permissions.microphone
         return HStack(spacing: 10) {
             Image(systemName: "mic.fill")
@@ -117,13 +150,13 @@ public struct SetupVoicePage: View {
             }
             Spacer(minLength: 8)
             Toggle(isOn: Binding(get: {
-                model.inputPreferences.microphoneOptIn
+                voiceInputEnabled
             }, set: { value in
                 if value {
+                    choosingProvider = choice != nil
                     SetupVoiceChoice.optInToMicrophone(model)
                 } else {
-                    SetupVoiceChoice.useTextOnly(model)
-                    if let choice { choice.choose(.typing, language: choice.selection.language) }
+                    useTextOnly()
                 }
             })) {
                 Text(optedIn ? "On" : "Off")

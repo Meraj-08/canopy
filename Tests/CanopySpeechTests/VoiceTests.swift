@@ -3,6 +3,19 @@ import Testing
 @testable import CanopySpeech
 
 struct VoiceTests {
+    @Test func managedModelOverrideRequiresExplicitMatchingHelper() {
+        let whisper = VoiceSelection(.whisper, language: .english, revision: "pin")
+        let model = URL(fileURLWithPath: "/fixture/ggml-base.bin")
+        let helper = URL(fileURLWithPath: "/fixture/Contents/MacOS/whisper-cli")
+        var env = ["CANOPY_WHISPER_MODEL": model.path]
+        #expect(whisper.conflict(environment: env, helper: helper, model: model))
+        #expect(!VoiceSelection(.typing, language: .english).conflict(environment: env, helper: nil, model: nil))
+        env["CANOPY_WHISPER_BIN"] = helper.path
+        #expect(!whisper.conflict(environment: env, helper: helper, model: model))
+        env["CANOPY_WHISPER_BIN"] = "/other"
+        #expect(whisper.conflict(environment: env, helper: helper, model: model))
+    }
+
     @Test func recordingMeterUsesHysteresisAndRejectsNonfiniteSamples() {
         #expect(!VoiceMeter.detectsSound(rms: 0, previouslyActive: true))
         #expect(!VoiceMeter.detectsSound(rms: 0.025, previouslyActive: false))

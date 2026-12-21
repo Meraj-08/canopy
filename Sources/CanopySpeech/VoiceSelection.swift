@@ -22,7 +22,12 @@ package struct VoiceSelection: Codable, Equatable {
 
     package func conflict(environment: [String: String], helper: URL?, model: URL?) -> Bool {
         if provider == .typing { return false }
-        let backend = environment["CANOPY_STT"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        // BrainProcessManager preserves overrides as supplied. A model override
+        // suppresses bundled helper discovery, even for the managed Base path.
+        if environment["CANOPY_WHISPER_MODEL"] != nil && environment["CANOPY_WHISPER_BIN"] == nil {
+            return true
+        }
+        let backend = environment["CANOPY_STT"]?.lowercased()
         if let backend, backend != "local" || provider != .whisper { return true }
         for (key, path) in [("CANOPY_WHISPER_MODEL", model), ("CANOPY_WHISPER_BIN", helper)] {
             if let override = environment[key], provider != .whisper || override != path?.path { return true }
