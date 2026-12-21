@@ -152,6 +152,11 @@ if [[ -n "$WHISPER_HELPER_DIR" ]]; then
     WHISPER_HELPER_ONLY=1
 fi
 
+if [[ "$MODE" == "build" && "$WHISPER_HELPER_ONLY" -eq 1 && -z "$WHISPER_HELPER_DIR" && -z "${CANOPY_WHISPER_DIR:-}" ]]; then
+    echo "Helper-only staging requested (--whisper-helper-only / CANOPY_WHISPER_HELPER_ONLY=1) but neither CANOPY_WHISPER_HELPER_DIR nor CANOPY_WHISPER_DIR is set." >&2
+    exit 2
+fi
+
 if [[ -z "$BUNDLE_DIR" ]]; then
     BUNDLE_DIR="$REPO_ROOT/dist"
 fi
@@ -536,39 +541,137 @@ validate_bundle_info_and_helpers() {
 collect_whisper_deps_json() {
     local bin_path="$1"
     if ! command -v otool >/dev/null 2>&1; then
-        printf '{"tool_available":false,"system":[],"relocatable":[],"non_system":[]}'
+        printf '{"tool_available":false,"system":[],"relocatable":[],"unresolved_relocatable":[],"non_system":[]}'
         return 0
     fi
-    local otool_out=""
-    if ! otool_out="$(otool -L "$bin_path" 2>/dev/null)"; then
-        printf '{"tool_available":true,"system":[],"relocatable":[],"non_system":[],"parse_error":true}'
-        return 0
-    fi
-    /usr/bin/python3 - "$otool_out" <<'PY'
-import json, sys
+    /usr/bin/python3 - "$bin_path" <<'PY'
+from __future__ import annotations
+import json, re, subprocess, sys
+from collections import deque
+from pathlib import Path
 
-lines = sys.argv[1].splitlines()
-if lines and "is not an object file" in lines[0]:
-    print(json.dumps({"tool_available": True, "system": [], "relocatable": [], "non_system": [], "parse_error": True}))
-    sys.exit(0)
-system, relocatable, non_system = [], [], []
-for raw in lines[1:]:
-    line = raw.strip()
-    if not line:
+exec_path = Path(sys.argv[1]).resolve()
+exec_dir = exec_path.parent
+if exec_dir.name == "MacOS" and exec_dir.parent.name == "Contents":
+    bundle_root = exec_dir.parent.parent.resolve()
+else:
+    bundle_root = exec_dir.resolve()
+
+def run_otool(*args: str) -> tuple[int, str]:
+    r = subprocess.run(["otool", *args], capture_output=True, text=True)
+    return r.returncode, r.stdout
+
+def parse_rpaths(load_text: str) -> list[str]:
+    rpaths = []
+    in_rpath = False
+    for raw in load_text.splitlines():
+        stripped = raw.strip()
+        if stripped.startswith("cmd "):
+            in_rpath = stripped.endswith("LC_RPATH")
+        elif in_rpath and stripped.startswith("path "):
+            m = re.match(r"^path\s+(.+?)\s+\(offset\s+\d+\)$", stripped)
+            if m:
+                rpaths.append(m.group(1).strip())
+            in_rpath = False
+    return rpaths
+
+def parse_install_id(id_out: str) -> str | None:
+    lines = [ln.strip() for ln in id_out.splitlines() if ln.strip()]
+    if len(lines) >= 2 and "is not an object file" not in lines[0]:
+        return lines[1].split(" (", 1)[0].strip()
+    return None
+
+def inside_bundle_file(candidate: Path) -> Path | None:
+    try:
+        resolved = candidate.resolve()
+        resolved.relative_to(bundle_root)
+        return resolved if resolved.is_file() else None
+    except (OSError, ValueError):
+        return None
+
+def resolve_relocatable(lib: str, loader_dir: Path, effective_rpaths: list[str]) -> Path | None:
+    if lib.startswith("@loader_path/"):
+        return inside_bundle_file(loader_dir / lib[len("@loader_path/"):])
+    if lib.startswith("@executable_path/"):
+        return inside_bundle_file(exec_dir / lib[len("@executable_path/"):])
+    if lib.startswith("@rpath/"):
+        rel = lib[len("@rpath/"):]
+        for rp in effective_rpaths:
+            if rp.startswith("@loader_path/"):
+                base = loader_dir / rp[len("@loader_path/"):]
+            elif rp == "@loader_path":
+                base = loader_dir
+            elif rp.startswith("@executable_path/"):
+                base = exec_dir / rp[len("@executable_path/"):]
+            elif rp == "@executable_path":
+                base = exec_dir
+            else:
+                continue
+            hit = inside_bundle_file(base / rel)
+            if hit is not None:
+                return hit
+        return None
+    return None
+
+system, relocatable, unresolved_relocatable, non_system = [], [], [], []
+visited: set[Path] = {exec_path}
+queue: deque[tuple[Path, list[str]]] = deque([(exec_path, [])])
+
+while queue:
+    cur_path, inherited_rpaths = queue.popleft()
+    rc, otool_out = run_otool("-L", str(cur_path))
+    lines = otool_out.splitlines()
+    is_root = cur_path == exec_path
+    if rc != 0 or not lines or "is not an object file" in lines[0]:
+        if is_root:
+            print(json.dumps({
+                "tool_available": True,
+                "system": [],
+                "relocatable": [],
+                "unresolved_relocatable": [],
+                "non_system": [],
+                "parse_error": True,
+            }))
+            sys.exit(0)
+        unresolved_relocatable.append(f"{cur_path.relative_to(bundle_root).as_posix()} (unreadable/non-Mach-O)")
         continue
-    lib = line.split(" (", 1)[0].strip()
-    if not lib:
-        continue
-    if lib.startswith(("/usr/lib/", "/System/Library/")):
-        system.append(lib)
-    elif lib.startswith(("@rpath/", "@loader_path/", "@executable_path/")):
-        relocatable.append(lib)
-    else:
-        non_system.append(lib)
+
+    _, load_out = run_otool("-l", str(cur_path))
+    effective_rpaths = parse_rpaths(load_out) + inherited_rpaths
+    install_id = None
+    if not is_root:
+        _, id_out = run_otool("-D", str(cur_path))
+        install_id = parse_install_id(id_out)
+
+    skipped_id = False
+    for raw in lines[1:]:
+        line = raw.strip()
+        if not line:
+            continue
+        lib = line.split(" (", 1)[0].strip()
+        if not lib:
+            continue
+        if install_id and not skipped_id and lib == install_id:
+            skipped_id = True
+            continue
+        if lib.startswith(("/usr/lib/", "/System/Library/")):
+            system.append(lib)
+        elif lib.startswith(("@rpath/", "@loader_path/", "@executable_path/")):
+            relocatable.append(lib)
+            target = resolve_relocatable(lib, cur_path.parent, effective_rpaths)
+            if target is None:
+                unresolved_relocatable.append(lib)
+            elif target not in visited:
+                visited.add(target)
+                queue.append((target, effective_rpaths))
+        else:
+            non_system.append(lib)
+
 print(json.dumps({
     "tool_available": True,
     "system": sorted(set(system)),
     "relocatable": sorted(set(relocatable)),
+    "unresolved_relocatable": sorted(set(unresolved_relocatable)),
     "non_system": sorted(set(non_system)),
 }))
 PY
@@ -657,12 +760,14 @@ if not d.get("tool_available"):
     print("WARN\totool unavailable; cannot audit whisper-cli dynamic library dependencies.")
 elif d.get("parse_error"):
     print("INFO\twhisper-cli is not a Mach-O binary; skipping otool -L dependency audit.")
+elif d.get("unresolved_relocatable"):
+    print("UNRESOLVED\t" + ", ".join(d["unresolved_relocatable"][:6]))
 elif d.get("non_system"):
     print("NON_SYS\t" + ", ".join(d["non_system"][:6]))
 else:
     n_sys = len(d.get("system", []))
     n_rel = len(d.get("relocatable", []))
-    print(f"PASS\twhisper-cli links only system/relocatable libraries ({n_sys} system, {n_rel} relocatable).")
+    print(f"PASS\twhisper-cli links only system/resolved bundle libraries ({n_sys} system, {n_rel} relocatable).")
 PY
 )"
     local ds_kind="${dep_status%%$'\t'*}"
@@ -671,6 +776,11 @@ PY
         PASS) record_check "helper_whisper_deps" "pass" "$ds_msg" ;;
         INFO) record_check "helper_whisper_deps" "warn" "$ds_msg" ;;
         WARN) record_check "helper_whisper_deps" "warn" "$ds_msg" ;;
+        UNRESOLVED)
+            record_check "helper_whisper_deps" "fail" \
+                "whisper-cli has unresolved or out-of-bundle relative dylib dependencies: $ds_msg" \
+                "Stage all referenced @loader_path/@executable_path/@rpath libraries inside Canopy.app or link statically."
+            ;;
         NON_SYS)
             if [[ "$ALLOW_DEV_PATHS" -eq 1 ]]; then
                 record_check "helper_whisper_deps" "warn" \
@@ -744,6 +854,10 @@ if m.get("binary_sha256") != actual_sha:
 actual_size = Path(bp).stat().st_size
 if m.get("binary_size_bytes") != actual_size:
     print("FAIL\twhisper-cli byte size does not match whisper-helper-manifest.json.")
+    sys.exit(0)
+unresolved_rel = (m.get("dependencies") or {}).get("unresolved_relocatable") or []
+if unresolved_rel:
+    print("FAIL\twhisper-helper-manifest records unresolved relative dependencies: " + ", ".join(unresolved_rel[:4]))
     sys.exit(0)
 non_sys = (m.get("dependencies") or {}).get("non_system") or []
 if non_sys and allow_dev != "1":
@@ -974,6 +1088,11 @@ run_verification() {
             "Planned bundle IDs: Canopy='${BUNDLE_ID_PREFIX}.Canopy', FieldNotes='${BUNDLE_ID_PREFIX}.FieldNotes'."
         record_check "planned_usage_descriptions" "pass" \
             "Planned Info.plist usage descriptions: NSMicrophoneUsageDescription, NSScreenCaptureUsageDescription, NSCameraUsageDescription, NSSpeechRecognitionUsageDescription."
+        if [[ "$WHISPER_HELPER_ONLY" -eq 1 && -z "$WHISPER_HELPER_DIR" && -z "${CANOPY_WHISPER_DIR:-}" ]]; then
+            record_check "helper_whisper_source" "fail" \
+                "Helper-only staging requested (--whisper-helper-only / CANOPY_WHISPER_HELPER_ONLY=1) but neither CANOPY_WHISPER_HELPER_DIR nor CANOPY_WHISPER_DIR is set." \
+                "Pass --whisper-helper-dir <path> or set CANOPY_WHISPER_HELPER_DIR."
+        fi
         record_check "usage_desc_accessibility_tcc" "warn" \
             "Accessibility (AX) has no Info.plist usage description key on macOS; runtime AXIsProcessTrusted() requires a user grant in System Settings > Privacy & Security > Accessibility." \
             "Pair Accessibility consent with a stable Developer ID signature so grants survive rebuilds/upgrades."

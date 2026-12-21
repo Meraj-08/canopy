@@ -341,5 +341,132 @@ assert_fail "mismatched source_sha256 pin fails verification" \
     env CANOPY_WHISPER_SHA256="2222222222222222222222222222222222222222222222222222222222222222" \
     "$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$WH_SIGNED_PIN" --verify-only --json
 
+# 14. Regression: explicit helper-only without source directory fails (no silent whisper_mode=none).
+assert_fail "--whisper-helper-only without source dir fails in --dry-run" \
+    "$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$TMP_ROOT/no-helper-src" --whisper-helper-only --dry-run --json
+assert_fail "CANOPY_WHISPER_HELPER_ONLY=1 without source dir fails in --dry-run" \
+    env CANOPY_WHISPER_HELPER_ONLY=1 \
+    "$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$TMP_ROOT/no-helper-src" --dry-run --json
+assert_fail "--whisper-helper-only without source dir fails before build" \
+    "$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$TMP_ROOT/no-helper-src" --whisper-helper-only
+
+# 15. Regression: unresolved @loader_path/@executable_path/@rpath dylibs fail; resolved in-bundle pass.
+STUB_BIN_DIR="$TMP_ROOT/stub-otool"
+mkdir -p "$STUB_BIN_DIR"
+cat > "$STUB_BIN_DIR/otool" <<'SH'
+#!/bin/sh
+mode="$1"
+target="$2"
+base="$(basename "$target")"
+if [ "$mode" = "-L" ]; then
+    printf '%s:\n' "$target"
+    if [ -n "${OTOOL_DYLIB_DIR:-}" ] && [ -f "$OTOOL_DYLIB_DIR/${base}.L" ]; then
+        cat "$OTOOL_DYLIB_DIR/${base}.L"
+    else
+        cat "$OTOOL_L_FIXTURE"
+    fi
+elif [ "$mode" = "-l" ]; then
+    if [ -n "${OTOOL_DYLIB_DIR:-}" ] && [ -f "$OTOOL_DYLIB_DIR/${base}.l" ]; then
+        cat "$OTOOL_DYLIB_DIR/${base}.l"
+    elif [ -n "${OTOOL_LOAD_FIXTURE:-}" ] && [ -f "$OTOOL_LOAD_FIXTURE" ]; then
+        cat "$OTOOL_LOAD_FIXTURE"
+    fi
+elif [ "$mode" = "-D" ]; then
+    printf '%s:\n' "$target"
+    if [ -n "${OTOOL_DYLIB_DIR:-}" ] && [ -f "$OTOOL_DYLIB_DIR/${base}.D" ]; then
+        cat "$OTOOL_DYLIB_DIR/${base}.D"
+    fi
+fi
+SH
+chmod +x "$STUB_BIN_DIR/otool"
+
+WH_DEPS="$TMP_ROOT/whisper-deps"
+make_whisper_synth_bundle "$WH_DEPS" "helper-only"
+OTOOL_L="$TMP_ROOT/otool-libs.txt"
+OTOOL_LOAD="$TMP_ROOT/otool-load.txt"
+
+cat > "$OTOOL_L" <<'EOF'
+	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1.0.0)
+	@loader_path/libwhisper.dylib (compatibility version 0.0.0, current version 0.0.0)
+EOF
+: > "$OTOOL_LOAD"
+# Note: in bash 3.2 `cat` inside a stub script inherits env vars reliably via explicit export;
+# assert_fail checks non-zero exit directly.
+assert_fail "unresolved @loader_path dylib fails verification" \
+    env PATH="$STUB_BIN_DIR:$PATH" OTOOL_L_FIXTURE="$OTOOL_L" OTOOL_LOAD_FIXTURE="$OTOOL_LOAD" \
+    "$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$WH_DEPS" --verify-only --json
+
+cat > "$OTOOL_L" <<'EOF'
+	@executable_path/../Frameworks/libggml.dylib (compatibility version 0.0.0, current version 0.0.0)
+EOF
+assert_fail "unresolved @executable_path dylib fails verification" \
+    env PATH="$STUB_BIN_DIR:$PATH" OTOOL_L_FIXTURE="$OTOOL_L" OTOOL_LOAD_FIXTURE="$OTOOL_LOAD" \
+    "$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$WH_DEPS" --verify-only --json
+
+cat > "$OTOOL_L" <<'EOF'
+	@loader_path/../../../outside.dylib (compatibility version 0.0.0, current version 0.0.0)
+EOF
+assert_fail "escaping @loader_path outside app bundle fails verification" \
+    env PATH="$STUB_BIN_DIR:$PATH" OTOOL_L_FIXTURE="$OTOOL_L" OTOOL_LOAD_FIXTURE="$OTOOL_LOAD" \
+    "$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$WH_DEPS" --verify-only --json
+
+cat > "$OTOOL_L" <<'EOF'
+	@rpath/libwhisper.dylib (compatibility version 0.0.0, current version 0.0.0)
+EOF
+cat > "$OTOOL_LOAD" <<'EOF'
+Load command 15
+          cmd LC_RPATH
+      cmdsize 32
+         path @loader_path/../Frameworks (offset 12)
+EOF
+assert_fail "unresolved @rpath dylib fails verification" \
+    env PATH="$STUB_BIN_DIR:$PATH" OTOOL_L_FIXTURE="$OTOOL_L" OTOOL_LOAD_FIXTURE="$OTOOL_LOAD" \
+    "$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$WH_DEPS" --verify-only --json
+
+# Now stage libwhisper.dylib inside Canopy.app/Contents/Resources/whisper-libs/ and re-sign bundle -> must pass!
+cat > "$OTOOL_LOAD" <<'EOF'
+Load command 15
+          cmd LC_RPATH
+      cmdsize 40
+         path @loader_path/../Resources/whisper-libs (offset 12)
+EOF
+mkdir -p "$WH_DEPS/Canopy.app/Contents/Resources/whisper-libs"
+printf 'stub-dylib' > "$WH_DEPS/Canopy.app/Contents/Resources/whisper-libs/libwhisper.dylib"
+DYLIB_FIXTURES="$TMP_ROOT/dylib-fixtures"
+mkdir -p "$DYLIB_FIXTURES"
+# Case A: resolved libwhisper.dylib transitively needs missing @loader_path/libggml.dylib -> MUST FAIL.
+cat > "$DYLIB_FIXTURES/libwhisper.dylib.D" <<'EOF'
+@rpath/libwhisper.dylib
+EOF
+cat > "$DYLIB_FIXTURES/libwhisper.dylib.L" <<'EOF'
+	@rpath/libwhisper.dylib (compatibility version 0.0.0, current version 0.0.0)
+	@loader_path/libggml.dylib (compatibility version 0.0.0, current version 0.0.0)
+EOF
+codesign --force --sign - "$WH_DEPS/Canopy.app" >/dev/null 2>&1
+assert_fail "missing transitive @loader_path dylib inside bundled libwhisper.dylib fails verification" \
+    env PATH="$STUB_BIN_DIR:$PATH" OTOOL_L_FIXTURE="$OTOOL_L" OTOOL_LOAD_FIXTURE="$OTOOL_LOAD" OTOOL_DYLIB_DIR="$DYLIB_FIXTURES" \
+    "$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$WH_DEPS" --verify-only --json
+
+# Case B: stage libggml.dylib inside bundle with only system deps -> MUST PASS.
+printf 'stub-ggml' > "$WH_DEPS/Canopy.app/Contents/Resources/whisper-libs/libggml.dylib"
+cat > "$DYLIB_FIXTURES/libggml.dylib.D" <<'EOF'
+@loader_path/libggml.dylib
+EOF
+cat > "$DYLIB_FIXTURES/libggml.dylib.L" <<'EOF'
+	@loader_path/libggml.dylib (compatibility version 0.0.0, current version 0.0.0)
+	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1.0.0)
+EOF
+codesign --force --sign - "$WH_DEPS/Canopy.app" >/dev/null 2>&1
+DEPS_OK_JSON="$(env PATH="$STUB_BIN_DIR:$PATH" OTOOL_L_FIXTURE="$OTOOL_L" OTOOL_LOAD_FIXTURE="$OTOOL_LOAD" OTOOL_DYLIB_DIR="$DYLIB_FIXTURES" \
+    "$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$WH_DEPS" --verify-only --json)"
+assert_ok "resolved in-bundle @rpath and transitive @loader_path dylibs pass verification" \
+    /usr/bin/python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["counts"]["fail"] == 0, d
+ids = {c["id"]: c["status"] for c in d["checks"]}
+assert ids.get("helper_whisper_deps") == "pass", ids
+' "$DEPS_OK_JSON"
+
 echo "Offline packaging tests: $PASS passed, $FAIL failed"
 [[ "$FAIL" -eq 0 ]]
