@@ -151,8 +151,8 @@ public final class DesktopActionExecutor {
     }
 
     package var lessonDocumentID: String? {
-        guard let document = observedDocument, let boundScope else { return nil }
-        return VerifiedTarget.documentID(document, scope: boundScope)
+        guard let boundScope else { return nil }
+        return VerifiedTarget.lessonIdentity(document: observedDocument, scope: boundScope)
     }
 
     package func bindVisualFrame(_ frame: CapturedObservationFrame, stream: WindowFrameStream) {
@@ -164,7 +164,7 @@ public final class DesktopActionExecutor {
 
     /// Poll for an effect, never repeat the input. A missing or changed
     /// document, transient layer or unsafe scan ends the wait immediately.
-    package func waitForLessonEffect(_ expected: String) async -> DesktopObservation? {
+    package func waitForLessonEffect(_ expected: String, replacing prior: String? = nil) async -> DesktopObservation? {
         guard let target = observedTarget, let document = lessonDocumentID, let scope = boundScope,
               let authority, let revision = authority.activeRevision else { return nil }
         let identity = scopeID
@@ -176,7 +176,13 @@ public final class DesktopActionExecutor {
                   fresh.scopeID == identity, lessonDocumentID == document, boundScope == scope,
                   !hasSecureControl, !requiresHuman, activeLayer == nil,
                   DesktopTarget.foreground() == target, authority.activeRevision == revision else { return nil }
-            if fresh.elements.contains(where: { $0.label == expected }) { return fresh }
+            if let prior, scope.bundle != VerifiedTarget.photoshop {
+                if !fresh.elements.contains(where: { $0.label == prior }),
+                   let inverse = VerifiedTarget.button(expected, in: fresh.elements),
+                   lessonGuidanceFrame(ref: inverse.ref) != nil { return fresh }
+            } else if fresh.elements.contains(where: { $0.label == expected }) {
+                return fresh
+            }
         } while .now < deadline
         return nil
     }
@@ -366,6 +372,16 @@ public final class DesktopActionExecutor {
                   AXTreeCrawler.frameAttribute(window) == scope.bounds, scope.bounds.contains(frame),
                   handle.bool(kAXEnabledAttribute) == true, chain.allSatisfy({ $0.bool("AXHidden") != true })
             else { return nil }
+        }
+        return frame
+    }
+
+    package func lessonGuidanceFrame(ref: Int) -> CGRect? {
+        guard let frame = guidanceFrame(ref: ref), let scope = boundScope,
+              app?.isActive == true, activeLayer == nil, !requiresHuman,
+              currentCaptureBinding.isActionable, scope.bounds.contains(frame) else { return nil }
+        if snapshots[ref]?.role == kAXButtonRole {
+            guard let handle = handles[ref], handle.bool(kAXEnabledAttribute) == true else { return nil }
         }
         return frame
     }

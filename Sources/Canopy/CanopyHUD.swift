@@ -356,7 +356,11 @@ struct CanopyHUD: View {
             optionsMenu
             workspaceButton
             Spacer(minLength: 0)
-            if liveSession.waitingForLessonClick {
+            if liveSession.waitingForLessonClick || liveSession.lessonPaused {
+                Button(liveSession.lessonPaused ? "Resume" : "Pause") { liveSession.toggleLessonPause() }
+                    .help(liveSession.lessonPaused ? "Resume this lesson in the same window" : "Pause this lesson")
+            }
+            if liveSession.canHandoffLesson {
                 Button("You do it") { liveSession.requestLessonHandoff() }
                     .buttonStyle(SubmitGoalStyle())
                     .help("Ask Pip to take over from this step")

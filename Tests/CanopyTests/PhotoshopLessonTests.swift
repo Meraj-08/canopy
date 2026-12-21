@@ -45,7 +45,7 @@ struct PhotoshopLessonTests {
     @Test func clickThenNewEvidenceForEachStep() throws {
         var lesson = PhotoshopLesson(id: id)
         #expect(try lesson.observe(sample(.completed, 1)) == false)
-        for (index, step) in LessonStep.allCases.enumerated() {
+        for (index, step) in [LessonStep.properties, .quickActions, .removeBackground, .completed].enumerated() {
             let current = try sample(step, UInt64(index + 1))
             try #require(lesson.observe(current) == true)
             let event = try update(step)

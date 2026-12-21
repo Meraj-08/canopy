@@ -559,10 +559,11 @@ public final class OverlayWindowController {
     public func showGuidePip(
         nearAXFrame frame: CGRect,
         revision: UUID,
-        phase: GuidePipPhase = .waitingForClick
+        phase: GuidePipPhase = .waitingForClick,
+        caption: String? = nil
     ) -> Bool {
         refreshTarget()
-        return state.showGuidePip(nearAXFrame: frame, revision: revision, phase: phase, now: .now)
+        return state.showGuidePip(nearAXFrame: frame, revision: revision, phase: phase, caption: caption, now: .now)
     }
 
     @objc private func screensChanged(_ notification: Notification) {
@@ -823,7 +824,8 @@ final class OverlayRenderState: ObservableObject {
     }
 
     @discardableResult
-    func showGuidePip(nearAXFrame frame: CGRect, revision: UUID, phase: GuidePipPhase, now: ContinuousClock.Instant) -> Bool {
+    func showGuidePip(nearAXFrame frame: CGRect, revision: UUID, phase: GuidePipPhase,
+                      caption: String? = nil, now: ContinuousClock.Instant) -> Bool {
         guard guidance?.revision == revision else { return false }
         guard let target = elementRect(frame, revision: revision, now: now),
               let display = placement.display else {
@@ -840,13 +842,18 @@ final class OverlayRenderState: ObservableObject {
             height: display.frame.maxY - display.visibleFrame.minY - display.topInset
         )
         let safe = visible.insetBy(dx: GuidePipPlacement.safeMargin, dy: GuidePipPlacement.safeMargin)
+        let caption = caption.flatMap { value -> String? in
+            guard !value.isEmpty, value.count <= 24, value.rangeOfCharacter(from: .newlines) == nil else { return nil }
+            return value
+        }
+        let bodySize = caption == nil ? GuidePipPlacement.bodySize : CGSize(width: 144, height: 64)
         guard visible.width > GuidePipPlacement.safeMargin * 2,
               visible.height > GuidePipPlacement.safeMargin * 2,
-              let placement = GuidePipPlacement.next(to: target, in: safe) else {
+              let placement = GuidePipPlacement.next(to: target, in: safe, bodySize: bodySize) else {
             clearGuidePip()
             return false
         }
-        let cue = GuidePipCue(target: target, placement: placement, phase: phase)
+        let cue = GuidePipCue(target: target, placement: placement, phase: phase, caption: caption)
         if guidePip != cue {
             guidePipExpires = phase == .verified ? now + .seconds(2) : nil
             guidePip = cue

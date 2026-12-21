@@ -11,6 +11,16 @@ enum VerifiedTarget {
         return Data(HMAC<SHA256>.authenticationCode(for: Data(identity.utf8), using: salt)).base64EncodedString()
     }
 
+    static func lessonIdentity(document: String?, scope: WindowCaptureScope) -> String? {
+        if scope.bundle == photoshop {
+            return document.flatMap { documentID($0, scope: scope) }
+        }
+        guard scope.windowID > 0, LessonWorkflow.allCases.contains(where: { $0.supports(scope.bundle) }),
+              resolve(scope) == scope else { return nil }
+        let identity = "\(scope.bundle)|\(scope.pid)|\(scope.windowID)"
+        return Data(HMAC<SHA256>.authenticationCode(for: Data(identity.utf8), using: salt)).base64EncodedString()
+    }
+
     static func resolve(_ scope: WindowCaptureScope) -> WindowCaptureScope? {
         guard let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                     kCGNullWindowID) as? [[String: Any]] else { return nil }

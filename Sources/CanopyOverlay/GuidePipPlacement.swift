@@ -24,7 +24,7 @@ struct GuidePipPlacement: Equatable {
     let pointerEnd: CGPoint
     let side: Side
 
-    static func next(to target: CGRect, in visible: CGRect) -> Self? {
+    static func next(to target: CGRect, in visible: CGRect, bodySize: CGSize = GuidePipPlacement.bodySize) -> Self? {
         guard [target, visible].allSatisfy({ !$0.isEmpty && !$0.isInfinite && !$0.isNull &&
             $0.minX.isFinite && $0.minY.isFinite && $0.maxX.isFinite && $0.maxY.isFinite }),
               visible.width >= bodySize.width, visible.height >= bodySize.height else { return nil }

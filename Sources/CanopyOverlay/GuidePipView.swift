@@ -18,6 +18,9 @@ struct GuidePipCue: Equatable {
     let target: CGRect
     let placement: GuidePipPlacement
     let phase: GuidePipPhase
+    var caption: String? = nil
+
+    var text: String { caption ?? phase.caption }
 }
 
 struct GuidePipView: View {
@@ -54,8 +57,10 @@ struct GuidePipView: View {
                 }
                 .frame(width: 56, height: 42)
                 .accessibilityHidden(true)
-                Text(cue.phase.caption)
+                Text(verbatim: cue.text)
                     .font(.system(size: 11, weight: .semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
                     .foregroundStyle(.white)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 4)
@@ -74,7 +79,7 @@ struct GuidePipView: View {
         }
         .allowsHitTesting(false)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(cue.phase.caption)
+        .accessibilityLabel(cue.text)
     }
 
     private var tint: Color {
