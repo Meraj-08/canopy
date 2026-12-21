@@ -232,6 +232,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     inference = 0.0
     rejected = waits = turns = 0
     completed = set()
+    activation_revision = 0
     activation = activation_targets(goal)
     needs_document = requests_document(goal)
     new_editor = None
@@ -488,7 +489,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 if cmd.kind == K.NEW_DOCUMENT and (not needs_document or not allows_textedit_creation(goal)):
                     return finish("blocked", "Creating a blank document requires an explicit request")
                 # Compare model instructions before adding internal execution constraints.
-                key = (app, cmd.fingerprint)
+                key = (app, cmd.fingerprint, activation_revision if cmd.kind == K.OPEN else None)
                 if needs_document and cmd.kind in (K.TYPE, K.AX_SET):
                     if new_editor is None:
                         if rejected >= 2:
@@ -610,6 +611,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         needs_document = False
                     task.commands_verified += 1
                     completed.add(key)
+                    if cmd.kind == K.OPEN and session.active_app != app:
+                        activation_revision += 1
                     evidence = result["evidence"]
                 safe = GUARD.quarantine(session.privacy.scrub_text(evidence)[0])[0][:200]
                 if result["ok"]:

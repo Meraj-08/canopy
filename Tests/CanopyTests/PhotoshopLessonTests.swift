@@ -23,6 +23,39 @@ struct PhotoshopLessonTests {
         """.utf8))
     }
 
+    @MainActor @Test func lessonAndDriveResumeBlockPlannerSwitches() throws {
+        let lesson = PhotoshopLesson(id: id)
+        let resume = try sample(.quickActions, 1)
+        for idle in [false, true] {
+            #expect(!LiveSessionController.plannerSelectionAllowed(idle: idle, switchAvailable: true,
+                                                                  lesson: lesson, resuming: nil))
+            #expect(!LiveSessionController.plannerSelectionAllowed(idle: idle, switchAvailable: true,
+                                                                  lesson: nil, resuming: resume))
+            #expect(LiveSessionController.plannerSelectionAllowed(idle: idle, switchAvailable: true,
+                                                                 lesson: nil, resuming: nil))
+            #expect(LiveSessionController.plannerSelectionAllowed(idle: idle, switchAvailable: false,
+                                                                 lesson: nil, resuming: nil) == idle)
+        }
+    }
+
+    @Test func typedHandoffOnlyAcceptsTheRequestWhileWaiting() {
+        for request in ["Actually, you do it.", "  Pip, actually you do it! "] {
+            #expect(PhotoshopLesson.acceptsTypedHandoff(request, waitingForClick: true))
+            #expect(!PhotoshopLesson.acceptsTypedHandoff(request, waitingForClick: false))
+        }
+        for unrelated in ["", "Remove Background", "Actually, you do it and save", "Don't actually, you do it."] {
+            #expect(!PhotoshopLesson.acceptsTypedHandoff(unrelated, waitingForClick: true))
+        }
+    }
+
+    @Test func onlyVerifiedCompletionCanProceedWithoutAnOverlayCue() throws {
+        for step in LessonStep.allCases {
+            let current = try sample(step, 1)
+            #expect(current.canContinue(cueShown: true))
+            #expect(current.canContinue(cueShown: false) == (step == .completed))
+        }
+    }
+
     @Test func onlyAFreshlyCheckedGuideHandoffCanOfferSwitch() throws {
         var lesson = PhotoshopLesson(id: id)
         let first = try sample(.quickActions, 1)

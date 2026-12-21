@@ -143,6 +143,8 @@ class BudgetHook(Protocol):
 
     def settle(self, res: Any, in_tok: int, out_tok: int) -> None: ...
 
+    def mark_pending(self, res: Any, reason: str) -> None: ...
+
     def release(self, res: Any, reason: str = "not_sent") -> None: ...
 
 
@@ -450,6 +452,7 @@ class RealtimeStreamBridge:
         self._rejected_proposals: list[ToolProposal] = []
         self._cancel_listeners: list[CancelListener] = []
         self._active_reservation: Any | None = None
+        self._turn_dispatched = False
         self._last_cancel_reason: str | None = None
 
         self.blocked_audio_chunks: int = 0
@@ -480,14 +483,22 @@ class RealtimeStreamBridge:
         self._pending_audio_chunks.clear()
         return purged_frames, purged_audio
 
+    def mark_turn_dispatched(self) -> None:
+        """The provider may bill this input even if no final reply arrives."""
+        self._turn_dispatched = self._active_reservation is not None
+
     def _release_active_reservation(self, reason: str) -> bool:
         res = self._active_reservation
         if res is None:
             return False
         self._active_reservation = None
         if self.policy.budget_guard is not None:
-            self.policy.budget_guard.release(res, reason=reason)
-            self.budget_reservations_released += 1
+            if self._turn_dispatched:
+                self.policy.budget_guard.mark_pending(res, reason=reason)
+            else:
+                self.policy.budget_guard.release(res, reason=reason)
+                self.budget_reservations_released += 1
+        self._turn_dispatched = False
         return True
 
     def validate_connection(self, url: str) -> None:
@@ -562,6 +573,7 @@ class RealtimeStreamBridge:
         if res is None:
             return False
         self._active_reservation = None
+        self._turn_dispatched = False
         if self.policy.budget_guard is not None:
             self.policy.budget_guard.settle(res, in_tokens, out_tokens)
             self.budget_reservations_settled += 1

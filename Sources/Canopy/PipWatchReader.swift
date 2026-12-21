@@ -6,8 +6,16 @@ import Foundation
 // Immutable AX identity only. Reads run serially off the UI actor; no AX writes or actions.
 struct PipWatchHandle: @unchecked Sendable, Equatable {
     let element: AXUIElement
-    init(_ element: AXUIElement) { self.element = element }
-    static func == (lhs: Self, rhs: Self) -> Bool { CFEqual(lhs.element, rhs.element) }
+    let progress: AXUIElement?
+
+    init(_ element: AXUIElement, progress: AXUIElement? = nil) {
+        self.element = element
+        self.progress = progress
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        CFEqual(lhs.element, rhs.element) && lhs.progress == rhs.progress
+    }
 }
 
 struct PipWatchReading: Sendable {
@@ -109,7 +117,31 @@ struct PipWatchReader: Sendable {
         return signals.first
     }
 
-    private func visit(_ node: AXUIElement, depth: Int, clip: CGRect, remaining: inout Int,
+    static func clippedRegion(_ frame: CGRect, within clip: CGRect) throws -> CGRect? {
+        guard !frame.isInfinite, !frame.isNull, frame.origin.x.isFinite, frame.origin.y.isFinite,
+              frame.width.isFinite, frame.height.isFinite, frame.width > 0, frame.height > 0
+        else { throw Failure.unavailable }
+        let region = clip.intersection(frame)
+        return region.isEmpty ? nil : region
+    }
+
+    // A table or log entry can imitate a progress message. Only a status container's
+    // immediate label or a title explicitly linked to a progress control qualifies.
+    static func acceptsStatus(role: String, statusParent: Bool, titlesProgress: Bool) -> Bool {
+        role == kAXProgressIndicatorRole || (role == kAXStaticTextRole && (statusParent || titlesProgress))
+    }
+
+    private func linkedProgress(_ node: AXUIElement) throws -> AXUIElement? {
+        guard let links = try attribute(node, kAXServesAsTitleForUIElementsAttribute) as? [AXUIElement],
+              links.count == 1, let progress = links.first,
+              try sameWindow(progress, kAXWindowAttribute),
+              try attribute(progress, kAXRoleAttribute) as? String == kAXProgressIndicatorRole else { return nil }
+        _ = try safeLabels(progress, role: kAXProgressIndicatorRole)
+        return progress
+    }
+
+    private func visit(_ node: AXUIElement, depth: Int, clip: CGRect, statusParent: Bool = false,
+                       remaining: inout Int,
                        match: inout PipWatchReading?) throws {
         try check(node)
         guard remaining > 0, depth <= 20, AXUIElementSetMessagingTimeout(node, 0.12) == .success,
@@ -118,28 +150,41 @@ struct PipWatchReader: Sendable {
               !["AXSheet", "AXDialog", "AXWebArea", "AXApplication"].contains(role),
               try depth == 0 || sameWindow(node, kAXWindowAttribute) else { throw Failure.unavailable }
         remaining -= 1
+        let container = ["AXWindow", "AXGroup", "AXToolbar", "AXSplitGroup", "AXTabGroup", "AXScrollArea",
+                         "AXList", "AXRow", "AXCell", "AXTable", "AXOutline", "AXLayoutArea", "AXStatusBar"]
+            .contains(role)
+        // AXChildren can expose both rows and direct status leaves outside the viewport.
+        // Establish visibility before checking any label for duplicate matches.
+        let leaf = role == kAXStaticTextRole || role == kAXProgressIndicatorRole
+        let frame = try (container || leaf) ? bounds(node) : nil
+        let region: CGRect
+        if let frame {
+            guard let visible = try Self.clippedRegion(frame, within: clip) else { return }
+            region = visible
+        } else {
+            region = clip
+        }
         let (title, description) = try safeLabels(node, role: role)
         guard try attribute(node, "AXVisible") as? Bool != false else { throw Failure.unavailable }
-        if role == kAXStaticTextRole || role == kAXProgressIndicatorRole {
+        if leaf, let frame {
+            let linked = try role == kAXStaticTextRole ? linkedProgress(node) : nil
+            guard Self.acceptsStatus(role: role, statusParent: statusParent, titlesProgress: linked != nil) else { return }
             let value = try attribute(node, kAXValueAttribute) as? String ?? ""
             if let signal = try Self.candidate(kind: kind, labels: [title, description, value],
                                                alreadyMatched: match != nil) {
-                let frame = try bounds(node)
                 var display = CGDirectDisplayID()
                 var count: UInt32 = 0
                 guard clip.contains(frame),
                       CGGetDisplaysWithPoint(CGPoint(x: frame.midX, y: frame.midY), 1, &display, &count) == .success,
                       count == 1, CGDisplayBounds(display).contains(frame) else { throw Failure.unavailable }
-                match = PipWatchReading(handle: .init(node), signal: signal)
+                match = PipWatchReading(handle: .init(node, progress: linked), signal: signal)
             }
             return
         }
 
-        // Do not search editable documents, log panes or arbitrary rich text for status strings.
-        guard ["AXWindow", "AXGroup", "AXToolbar", "AXSplitGroup", "AXTabGroup", "AXScrollArea",
-               "AXList", "AXRow", "AXCell", "AXTable", "AXOutline", "AXLayoutArea"].contains(role) else { return }
-        let region = try clip.intersection(bounds(node))
-        guard !region.isEmpty else { throw Failure.unavailable }
+        guard container else { return }
+        let status = try role == "AXStatusBar" ||
+            (role == kAXGroupRole && attribute(node, kAXSubroleAttribute) as? String == "AXStatusBar")
         let key = kAXChildrenAttribute as CFString
         var count = 0
         try check(node)
@@ -154,7 +199,36 @@ struct PipWatchReader: Sendable {
               AXUIElementCopyAttributeValues(node, key, 0, count, &raw) == .success,
               let children = raw as? [AXUIElement], children.count == count else { throw Failure.unavailable }
         for child in children {
-            try visit(child, depth: depth + 1, clip: region, remaining: &remaining, match: &match)
+            try visit(child, depth: depth + 1, clip: region, statusParent: status,
+                      remaining: &remaining, match: &match)
+        }
+    }
+}
+
+/// Installed before the first sample. Any focus transition revokes the watch,
+/// even if polling would see the original window again. Main run loop only.
+@MainActor
+enum PipWatchFocus {
+    typealias Callback = @MainActor () -> Void
+    typealias Install = @MainActor (pid_t, @escaping Callback) -> Callback?
+    private static var callbacks: [ObjectIdentifier: Callback] = [:]
+
+    static func install(pid: pid_t, changed: @escaping Callback) -> Callback? {
+        var result: AXObserver?
+        guard AXObserverCreate(pid, { observer, _, _, _ in
+            let key = ObjectIdentifier(observer)
+            MainActor.assumeIsolated { PipWatchFocus.callbacks[key]?() }
+        }, &result) == .success, let observer = result else { return nil }
+        let app = AXUIElementCreateApplication(pid)
+        let name = kAXFocusedWindowChangedNotification as CFString
+        guard AXObserverAddNotification(observer, app, name, nil) == .success else { return nil }
+        let key = ObjectIdentifier(observer)
+        callbacks[key] = changed
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+        return {
+            callbacks[key] = nil
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+            AXObserverRemoveNotification(observer, app, name)
         }
     }
 }
