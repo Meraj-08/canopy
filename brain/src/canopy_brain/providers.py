@@ -1149,7 +1149,8 @@ class ModelRouter:
                 # A consumer intentionally took a prefix. The server may already
                 # have generated the suffix, so account for the entire reservation.
                 out = (output_chars + 3) // 4 if is_subscription else _MAX_OUTPUT_TOKENS
-                self.budget.settle(res, est_in, out)
+                settled_input = est_in if is_subscription else input_allowance
+                self.budget.settle(res, settled_input, out)
                 timing["ok"] = True
                 self._circuits[name] = _CircuitState()
                 raise
