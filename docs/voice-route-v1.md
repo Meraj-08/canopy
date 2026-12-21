@@ -65,10 +65,13 @@ field and expected edit locally after revocation. On a match, send one
 `cmd_id`, `editor_ref` (integer), `target_app`, `scope_id`, `verified` (true)
 and `window_id` (integer, only when bound). Never send field contents.
 Brain accepts a matching receipt only for an interrupted v1 edit. It records
-the evidence without restarting planning, issuing a permit, replaying input
-or changing the stopped task. A replacement voice request still needs a
-fresh observation of the same app, scope, editor and any bound window.
-That request performs no action.
+the evidence and shuts down capture, pending work and all permits. It
+immediately echoes the same fields as `action.readback.ack` on the same
+session, even if no replacement utterance was completed. The Mac checks the
+echo and rechecks the original field locally before marking only that edit
+verified. The task remains interrupted. A stale target, missing acknowledgement
+or timeout requires manual inspection. No subsequent utterance, extra AX
+upload, write retry or renewed execution authority is involved.
 
 A disconnected client cannot deliver this receipt. Clients without the
 read-only sender can reconcile only ordinary receipts already sent.

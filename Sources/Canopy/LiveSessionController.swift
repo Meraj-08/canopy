@@ -1326,27 +1326,28 @@ final class LiveSessionController: ObservableObject {
         // remains permanently revoked, even after a matching receipt.
         if let edit = interruptedEdit {
             switch event.lifecycleEvent {
-            case .taskUpdated("stopped", _): return
-            case .voiceObservation(let id):
+            case .taskUpdated("stopped", _), .voiceStopped, .liveState("stopped"), .voiceObservation:
+                // Stop and a replacement query can already be buffered. No new
+                // voice turn or AX upload is needed to finish this handoff.
+                return
+            case .editReadbackAcknowledged(let echo):
                 guard let conn = connection, let session = await conn.sessionID,
                       connection === conn, interruptedEdit === edit,
-                      let fresh = edit.recheck(session: session) else {
-                    if interruptedEdit === edit { emergencyStop(reason: "Edit target changed") }
+                      let command = edit.confirm(echo, session: session) else {
+                    if interruptedEdit === edit { emergencyStop(reason: "Could not confirm interrupted edit") }
                     return
                 }
-                do {
-                    try await conn.replyToVoiceQuery(id, observation: fresh.observation, binding: fresh.binding)
-                } catch {
-                    if connection === conn { emergencyStop(reason: "Could not confirm edit") }
-                }
-            case .error(let detail): emergencyStop(reason: detail)
-            case .disconnected, .voiceStopped, .liveState, .voiceUnavailable, .observationHeld:
+                currentTurn?.confirmInterruptedEdit(command)
+                emergencyStop(reason: "Voice stopped. The previous edit was verified. No new action was sent.",
+                              interrupted: true)
+            case .error, .disconnected, .liveState, .voiceUnavailable, .observationHeld:
                 emergencyStop(reason: "Voice stopped")
             default: break
             }
             return
         }
         switch event.lifecycleEvent {
+        case .editReadbackAcknowledged: return // No interrupted edit is pending.
         case .sessionCreated(let sid):
             statusLine = "Connected (\(sid.prefix(8)))"
 

@@ -81,6 +81,15 @@ public final class LiveExecutionAuthority: Sendable {
         }
     }
 
+    func confirmInterruptedEdit(revision: UInt64) -> Bool {
+        state.withLock {
+            guard $0.revoked, $0.unresolved, $0.interruptions == 1,
+                  $0.revision == revision &+ 1 else { return false }
+            $0.unresolved = false
+            return true
+        }
+    }
+
     /// Only the ordered UI consumer can retire an interrupted turn, after
     /// clearing the old review and task. Never resume an ambiguous write.
     public func finishInterruption() {

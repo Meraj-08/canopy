@@ -12,7 +12,8 @@ final class ConversationTurn {
     private var pendingAction: String?
     private var writtenReply: String?
     private var finished = false
-    private(set) var uncertain = false
+    private var uncertainCommands = Set<String>()
+    var uncertain: Bool { !uncertainCommands.isEmpty }
 
     init?(store: ConversationStore, requestID: UUID, goal: String, target: String?,
           mode: BrainExecutionMode, liveVoice: Bool = false, transientReply: Bool = false) {
@@ -41,10 +42,15 @@ final class ConversationTurn {
         guard !finished else { return }
         if pendingAction == id { pendingAction = nil }
         let state: ConversationStep.Verification = verified ? .verified : certainty == .notSent ? .refused : .uncertain
-        if state == .uncertain { uncertain = true }
+        if state == .uncertain { uncertainCommands.insert(id) }
         // Neither AX evidence nor action arguments belong in conversation history.
         let label = kind.replacingOccurrences(of: "_", with: " ").capitalized
         store.recordStep(ConversationStep(id: id, summary: label, verification: state), for: entryID)
+    }
+
+    func confirmInterruptedEdit(_ id: String) {
+        guard liveVoice, !finished, uncertainCommands.remove(id) != nil else { return }
+        record(id: id, kind: "edit", verified: true, certainty: .observedEffect)
     }
 
     static func status(_ status: String) -> ConversationEntry.Status {

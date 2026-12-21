@@ -118,6 +118,23 @@ struct ConnectedConversationTests {
         #expect(last.steps.first?.verification == .uncertain)
     }
 
+    @Test func interruptedEditConfirmationDoesNotCompleteTheTurn() throws {
+        let store = ConversationStore(inMemory: true)
+        let turn = try #require(ConversationTurn(store: store, requestID: UUID(), goal: "private",
+                                                 target: "app", mode: .background, liveVoice: true))
+        turn.pending(id: "edit", review: false)
+        turn.record(id: "edit", kind: "type", verified: false, certainty: .possiblySent)
+        turn.confirmInterruptedEdit("other")
+        #expect(turn.uncertain)
+        turn.confirmInterruptedEdit("edit")
+        #expect(!turn.uncertain)
+        turn.finish(.interrupted, summary: "Voice stopped")
+        let entry = try #require(store.selectedConversation?.entries.first)
+        #expect(entry.status == .interrupted)
+        #expect(entry.steps.count == 1 && entry.steps.first?.verification == .verified)
+        #expect(!entry.goal.contains("private"))
+    }
+
     @Test func cancellationBeforeDispatchAndLiveVoiceDoNotStoreRawContent() throws {
         let store = ConversationStore(inMemory: true)
         let turn = try #require(ConversationTurn(store: store, requestID: UUID(), goal: "raw audio transcript",

@@ -5,7 +5,7 @@ import Testing
 @MainActor
 struct InterruptedEditTests {
     enum Timing: CaseIterable { case afterSetter, duringObservation, remoteStop }
-    enum Target: CaseIterable { case same, wrongWindow, wrongScope, wrongEditor, changedText, missing, disconnected }
+    enum Target: CaseIterable { case same, staleEcho, changedAfterReceipt, wrongWindow, wrongScope, wrongEditor, changedText, missing, disconnected }
 
     @Test(arguments: Timing.allCases, Target.allCases)
     func stoppedBetweenEditAndReceipt(_ timing: Timing, _ target: Target) async throws {
@@ -54,17 +54,29 @@ struct InterruptedEditTests {
         #expect(edit.receipt(command: "wrong", session: "ss", authority: gate) == nil)
         #expect(edit.receipt(command: "c", session: "other", authority: gate) == nil)
         let receipt = edit.receipt(command: "c", session: "ss", authority: gate)
-        if target == .same {
+        if [.same, .staleEcho, .changedAfterReceipt].contains(target) {
             let data = try #require(receipt).wire
             #expect(NSDictionary(dictionary: data).isEqual(to: [
                 "cmd_id": "c", "target_app": app, "scope_id": scope.uuidString,
                 "editor_ref": 1, "verified": true
             ]))
-            #expect(edit.recheck(session: "ss") != nil)
+            var ack = data
+            if target == .staleEcho { ack["scope_id"] = UUID().uuidString }
+            if target == .changedAfterReceipt { text = "changed" }
+            let wire = try JSONSerialization.data(withJSONObject: [
+                "type": "action.readback.ack", "session": "ss", "data": ack
+            ])
+            let json = String(decoding: wire, as: UTF8.self)
+            #expect(BrainServerEvent.parse(jsonString: json, expectedSession: "other") == nil)
+            guard case .editReadbackAcknowledged(let echo) = BrainServerEvent.parse(jsonString: json, expectedSession: "ss")
+            else { Issue.record("Missing acknowledgement"); return }
+            let confirmed = edit.confirm(echo, session: "ss")
+            #expect(confirmed == (target == .same ? "c" : nil))
+            #expect(gate.hasUnresolvedWrite == (target != .same))
+            #expect(edit.confirm(echo, session: "ss") == nil)
         } else {
             #expect(receipt == nil)
         }
-        #expect(edit.recheck(session: "ss") == nil)
         #expect(edit.receipt(command: "c", session: "ss", authority: gate) == nil)
         gate.finishInterruption()
         #expect(!gate.isActive)

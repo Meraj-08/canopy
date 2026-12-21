@@ -48,6 +48,7 @@ public enum BrainServerEvent: Sendable, Equatable {
     case drawAnnotation(revision: UUID, id: String, kind: String, x: Double, y: Double, width: Double, height: Double, label: String?)
     case clearOverlay(revision: UUID?)
     case voiceObservation(requestID: String)
+    case editReadbackAcknowledged(Data)
     case execute(DesktopAction)
     case review(EditReview)
     case taskStarted(mode: BrainExecutionMode, target: String?)
@@ -132,6 +133,10 @@ public enum BrainServerEvent: Sendable, Equatable {
                   let review = try? JSONDecoder().decode(EditReview.self, from: bytes),
                   review.valid else { return .error("Malformed review request") }
             return .review(review)
+        case "action.readback.ack":
+            guard let echo = try? JSONSerialization.data(withJSONObject: data, options: .sortedKeys)
+            else { return nil }
+            return .editReadbackAcknowledged(echo)
         case "action.execute":
             guard let bytes = try? JSONSerialization.data(withJSONObject: data),
                   let action = try? JSONDecoder().decode(DesktopAction.self, from: bytes),

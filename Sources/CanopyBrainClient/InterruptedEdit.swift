@@ -26,8 +26,7 @@ package final class InterruptedEdit {
     private let window: UInt32?
     private let editor: AXElementSnapshot
     private let read: () -> (DesktopObservation, CaptureGrantBinding)?
-    private var sent = false
-    private var answered = false
+    private var sealedWriter: LiveExecutionAuthority?
     private let expires = ContinuousClock.now + .seconds(3)
 
     init?(action: DesktopAction, revision: UInt64, scope: UUID, editor: AXElementSnapshot,
@@ -57,16 +56,20 @@ package final class InterruptedEdit {
     }
 
     package func receipt(command: String, session: String, authority: LiveExecutionAuthority) -> Receipt? {
-        guard !sent, command == self.command, session == self.session,
+        guard sealedWriter == nil, command == self.command, session == self.session,
               authority.sealInterruptedEdit(revision: revision) else { return nil }
         guard let receipt = proof() else { return nil }
-        sent = true
+        sealedWriter = authority
         return receipt
     }
 
-    package func recheck(session: String) -> Receipt? {
-        guard sent, !answered, self.session == session else { return nil }
-        answered = true
-        return proof()
+    /// A receipt verifies one edit only. It cannot resume the task or its writer.
+    package func confirm(_ echo: Data, session: String) -> String? {
+        guard let writer = sealedWriter else { return nil }
+        sealedWriter = nil
+        guard self.session == session, let fresh = proof(),
+              let expected = try? JSONSerialization.data(withJSONObject: fresh.wire, options: .sortedKeys),
+              echo == expected, writer.confirmInterruptedEdit(revision: revision) else { return nil }
+        return command
     }
 }
