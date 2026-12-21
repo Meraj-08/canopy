@@ -48,6 +48,6 @@ Resource fields stay null unless the session measured installed bytes, peak memo
 python3 scripts/score-voice-trials.py --runs path/to/session.json --format json
 ```
 
-Read `missing_cells`, `failure_counts`, `retries`, privacy faults, Stop dispatch, and `completion.verified_real`. `signoff_ready` is true only when the labelled packet meets the gates in `docs/voice-trials-v13.md`. `model_recommended` is a separate quiet-accuracy and timing judgment. The tool still does not know whether the file came from this Mac.
+Read `missing_cells`, `failure_counts`, `retries`, privacy faults, Stop acceptance, Stop dispatch, and `completion.verified_real`. `signoff_ready` is true only when the labelled packet meets the gates in `docs/voice-trials-v13.md`. `model_recommended` also requires exactly one model artifact, the quiet accuracy gates, and the warm final-text target. The tool still does not know whether the file came from this Mac.
 
 Cleanup removes only the disposable documents and the managed test model. Previous preferences and source files stay. Then stop. V15 through V20, a different default model, recurring downloads, external storage, subscription transcription, extended dictation, and any parity claim remain gated on that packet.
