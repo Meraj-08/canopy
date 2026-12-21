@@ -40,6 +40,13 @@ struct LocalRouteMeasurement: Codable, Equatable, Sendable {
     let medianLatencyMs: Int?
     let successRate: Double?
 
+    /// Returns `successRate` only when finite and within `0...1`.
+    /// Shared by both `summary` and scoring paths so invalid records cannot skew rankings.
+    var validatedSuccessRate: Double? {
+        guard let successRate, successRate.isFinite, (0.0...1.0).contains(successRate) else { return nil }
+        return successRate
+    }
+
     var summary: String? {
         guard sampleCount > 0 else { return nil }
         var parts: [String] = []
@@ -51,8 +58,8 @@ struct LocalRouteMeasurement: Codable, Equatable, Sendable {
                 parts.append("\(medianLatencyMs) ms median")
             }
         }
-        if let successRate, successRate.isFinite, successRate >= 0, successRate <= 1 {
-            parts.append("\(Int((successRate * 100).rounded()))% local pass")
+        if let rate = validatedSuccessRate {
+            parts.append("\(Int((rate * 100).rounded()))% local pass")
         }
         parts.append("\(sampleCount) local run\(sampleCount == 1 ? "" : "s")")
         return parts.joined(separator: " · ")
@@ -65,6 +72,23 @@ struct SetupLocalEvidence: Equatable, Sendable {
     let storedKeyEnvVars: Set<String>
     let physicalMemoryBytes: UInt64
     let measurements: [String: LocalRouteMeasurement]
+    /// False when credential presence was not checked (e.g. Keychain checks disabled during setup).
+    /// Prevents unchecked credentials from being misreported as missing keys.
+    let keyCheckPerformed: Bool
+
+    init(
+        installedRuntimes: Set<SetupLocalRuntime>,
+        storedKeyEnvVars: Set<String>,
+        physicalMemoryBytes: UInt64,
+        measurements: [String: LocalRouteMeasurement],
+        keyCheckPerformed: Bool = true
+    ) {
+        self.installedRuntimes = installedRuntimes
+        self.storedKeyEnvVars = storedKeyEnvVars
+        self.physicalMemoryBytes = physicalMemoryBytes
+        self.measurements = measurements
+        self.keyCheckPerformed = keyCheckPerformed
+    }
 
     var physicalMemoryGB: Int {
         Int((Double(physicalMemoryBytes) / 1_073_741_824.0).rounded())
@@ -72,7 +96,7 @@ struct SetupLocalEvidence: Equatable, Sendable {
 
     static func collect(
         fileExists: (String) -> Bool = { path in FileManager.default.fileExists(atPath: path) },
-        hasStoredKey: (String) -> Bool = { _ in false },
+        hasStoredKey: ((String) -> Bool)? = nil,
         physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory,
         measurementsURL: URL? = defaultMeasurementsURL
     ) -> SetupLocalEvidence {
@@ -84,9 +108,11 @@ struct SetupLocalEvidence: Equatable, Sendable {
         }
 
         var keys = Set<String>()
-        for envVar in BrainProcessManager.knownKeyEnvVars {
-            if hasStoredKey(envVar) {
-                keys.insert(envVar)
+        if let hasStoredKey {
+            for envVar in BrainProcessManager.knownKeyEnvVars {
+                if hasStoredKey(envVar) {
+                    keys.insert(envVar)
+                }
             }
         }
 
@@ -95,7 +121,8 @@ struct SetupLocalEvidence: Equatable, Sendable {
             installedRuntimes: runtimes,
             storedKeyEnvVars: keys,
             physicalMemoryBytes: physicalMemoryBytes,
-            measurements: measurements
+            measurements: measurements,
+            keyCheckPerformed: hasStoredKey != nil
         )
     }
 
@@ -123,6 +150,7 @@ enum SetupRouteReadinessStatus: String, Equatable, Sendable {
     case localRuntimeInstalled
     case localRuntimeMissing
     case keyStoredUnverified
+    case keyUnchecked
     case blockedByPrivacyPolicy
     case missingAPIKey
 
@@ -132,6 +160,7 @@ enum SetupRouteReadinessStatus: String, Equatable, Sendable {
         case .localRuntimeInstalled: "Installed · unverified"
         case .localRuntimeMissing: "Runtime not found"
         case .keyStoredUnverified: "Key saved · unverified"
+        case .keyUnchecked: "Key not checked"
         case .blockedByPrivacyPolicy: "Sharing off"
         case .missingAPIKey: "Key needed"
         }
@@ -143,6 +172,7 @@ enum SetupRouteReadinessStatus: String, Equatable, Sendable {
         case .localRuntimeInstalled: "desktopcomputer"
         case .localRuntimeMissing: "arrow.down.circle"
         case .keyStoredUnverified: "key.fill"
+        case .keyUnchecked: "key.horizontal"
         case .blockedByPrivacyPolicy: "lock.fill"
         case .missingAPIKey: "key"
         }
@@ -257,7 +287,7 @@ enum SetupModelRecommendationEngine {
                         reasons.append("Vision models may feel heavy on \(memGB) GB memory.")
                     }
                 }
-                if let m = evidence.measurements[route.providerSpec], let rate = m.successRate, rate >= 0.8 {
+                if let m = evidence.measurements[route.providerSpec], let rate = m.validatedSuccessRate, rate >= 0.8 {
                     score += 5
                     reasons.append("Strong local measured outcomes (\(m.summary ?? "")).")
                 }
@@ -314,7 +344,7 @@ enum SetupModelRecommendationEngine {
                 score += 4
                 reasons.append("Supports both text planning and screen vision.")
             }
-            if let m = evidence.measurements[route.providerSpec], let rate = m.successRate, rate >= 0.8 {
+            if let m = evidence.measurements[route.providerSpec], let rate = m.validatedSuccessRate, rate >= 0.8 {
                 score += 4
                 reasons.append("Good prior local outcomes (\(m.summary ?? "")).")
             }
@@ -325,6 +355,18 @@ enum SetupModelRecommendationEngine {
                 score: score,
                 reasons: reasons,
                 guidance: "Review sharing/cost caps next. Your key is only verified when you run a task.",
+                measuredSummary: measurement
+            )
+        }
+
+        if !evidence.keyCheckPerformed {
+            return SetupRouteAssessment(
+                route: route,
+                choice: .cloud,
+                status: .keyUnchecked,
+                score: 25,
+                reasons: ["Stored credential presence for \(keyName.isEmpty ? "this provider" : keyName) is not checked during setup."],
+                guidance: "Save an API key in your login Keychain below, or pick Offline practice / a local model.",
                 measuredSummary: measurement
             )
         }
@@ -341,14 +383,50 @@ enum SetupModelRecommendationEngine {
     }
 }
 
+/// In-memory per-setup-session tracker for API key account names saved during onboarding.
+/// Keyed weakly by `FirstRunSetupModel` so entries survive `OnboardingView` page switches
+/// (and `.id(model.page)` view recreation) without leaking across sessions or touching Keychain.
+@MainActor
+enum SetupSessionSavedKeys {
+    private final class Box {
+        var accounts: Set<String> = []
+    }
+
+    private static let table = NSMapTable<FirstRunSetupModel, Box>.weakToStrongObjects()
+
+    static func record(_ account: String, for model: FirstRunSetupModel) {
+        let trimmed = account.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if let existing = table.object(forKey: model) {
+            existing.accounts.insert(trimmed)
+        } else {
+            let box = Box()
+            box.accounts.insert(trimmed)
+            table.setObject(box, forKey: model)
+        }
+    }
+
+    static func accounts(for model: FirstRunSetupModel) -> Set<String> {
+        table.object(forKey: model)?.accounts ?? []
+    }
+}
+
 /// Compact, privacy-preserving recommendation & readiness card for SetupAgentPage.
-/// Never auto-applies a route and never performs network/account verification.
+/// Never auto-applies a route, never reads Keychain secrets in `body`, and never performs
+/// network/account verification.
 struct SetupRecommendationCard: View {
     @ObservedObject var model: FirstRunSetupModel
     @Binding var browser: SetupModelBrowser
+    /// Keys successfully saved during this setup session (avoids any Keychain reads during render/onAppear).
+    var savedKeyAccounts: Set<String> = []
+    /// Optional non-interactive evidence loader (e.g. for metadata-only key presence checks).
+    /// Defaults to zero Keychain reads so rendering never triggers prompts or bypasses setup policy.
+    var evidenceProvider: (() -> SetupLocalEvidence)? = nil
     @Environment(\.colorScheme) private var scheme
     private typealias ViewState = SwiftUI.State<Bool>
+    private typealias EvidenceState = SwiftUI.State<SetupLocalEvidence?>
     @ViewState private var showAlternatives = false
+    @EvidenceState private var cachedEvidence: SetupLocalEvidence?
 
     private var blue: Color { .canopySetupBlue(scheme) }
 
@@ -356,12 +434,36 @@ struct SetupRecommendationCard: View {
         model.roleRoutes[.planning] ?? RouteCatalog.unconfigured(for: .planning)
     }
 
+    private func loadEvidence() -> SetupLocalEvidence {
+        let base = evidenceProvider?() ?? SetupLocalEvidence.collect(hasStoredKey: nil)
+        // Respect privacy policy: do not expose stored key presence while cloud sharing is off.
+        if model.noRemoteSharing {
+            return SetupLocalEvidence(
+                installedRuntimes: base.installedRuntimes,
+                storedKeyEnvVars: [],
+                physicalMemoryBytes: base.physicalMemoryBytes,
+                measurements: base.measurements,
+                keyCheckPerformed: base.keyCheckPerformed
+            )
+        }
+        let sessionKeys = SetupSessionSavedKeys.accounts(for: model).union(savedKeyAccounts)
+        return SetupLocalEvidence(
+            installedRuntimes: base.installedRuntimes,
+            storedKeyEnvVars: base.storedKeyEnvVars.union(sessionKeys),
+            physicalMemoryBytes: base.physicalMemoryBytes,
+            measurements: base.measurements,
+            keyCheckPerformed: base.keyCheckPerformed
+        )
+    }
+
     private var recommendation: SetupRecommendationResult {
-        let evidence = SetupLocalEvidence.collect(
-            hasStoredKey: { envVar in
-                // Read-only Keychain presence check; never copies or logs secret values.
-                (try? KeychainStore().getSecret(for: envVar))?.isEmpty == false
-            }
+        let sessionKeys = SetupSessionSavedKeys.accounts(for: model).union(savedKeyAccounts)
+        let evidence = cachedEvidence ?? SetupLocalEvidence(
+            installedRuntimes: [],
+            storedKeyEnvVars: model.noRemoteSharing ? [] : sessionKeys,
+            physicalMemoryBytes: ProcessInfo.processInfo.physicalMemory,
+            measurements: [:],
+            keyCheckPerformed: false
         )
         return SetupModelRecommendationEngine.recommend(
             currentRoute: currentPlanning,
@@ -475,5 +577,14 @@ struct SetupRecommendationCard: View {
         )
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("setup.recommendation.card")
+        .onAppear {
+            cachedEvidence = loadEvidence()
+        }
+        .onChange(of: model.noRemoteSharing) { _, _ in
+            cachedEvidence = loadEvidence()
+        }
+        .onChange(of: savedKeyAccounts) { _, _ in
+            cachedEvidence = loadEvidence()
+        }
     }
 }

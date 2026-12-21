@@ -13,6 +13,7 @@ public final class ExecutionBroker {
         public fileprivate(set) var state: State
         fileprivate let caller, request, digest: Data
         fileprivate var commands: [Data: Data] = [:]
+        fileprivate var activationRevision: UInt64?
     }
     public struct Grant: Equatable {
         public let id: UUID
@@ -131,9 +132,27 @@ public final class ExecutionBroker {
 
     /// Commit the spent command and in-flight state together before calling the adapter.
     public func consume(_ grant: Grant, command: String, body: Data) throws {
+        try consume(grant, command: command, body: body, isActivation: false, alreadyActive: false)
+    }
+
+    func consumeDesktopAction(_ grant: Grant, action: DesktopAction, sessionID: String,
+                              sourceBundle: String?) throws {
+        let destination = action.args.target.flatMap { DesktopAppLauncher.applications[$0.lowercased()] }
+        try consume(grant, command: action.id, body: action.signedContent(signature: sessionID),
+                    isActivation: action.kind == "open", alreadyActive: destination != nil && sourceBundle == destination)
+    }
+
+    private func consume(_ grant: Grant, command: String, body: Data, isActivation: Bool,
+                         alreadyActive: Bool) throws {
         guard healthy, active == grant, !draining, var receipt = receipts[grant.id],
               receipt.state == .admitted else { throw Failure.revoked }
-        let id = fingerprint(Data(command.utf8)), digest = fingerprint(body)
+        let id = fingerprint(Data(command.utf8))
+        // Only verified app changes open a fresh namespace for activation bodies.
+        // Transport IDs still remain single-use for the entire grant.
+        var revision = receipt.activationRevision ?? 0
+        if alreadyActive && revision > 0 { revision -= 1 }
+        let scopedBody = isActivation ? Data("activation:\(revision):".utf8) + body : body
+        let digest = fingerprint(scopedBody)
         if let old = receipt.commands[id] { throw old == digest ? Failure.revoked : Failure.conflict }
         // A new transport ID cannot turn the same effect into fresh intent.
         guard !receipt.commands.values.contains(digest) else { throw Failure.revoked }
@@ -146,12 +165,20 @@ public final class ExecutionBroker {
 
     /// A native refusal leaves the goal available for a fresh command.
     /// The refused command and its digest remain spent.
-    func returned(_ grant: Grant, result: DesktopResult) {
-        returned(grant, verified: result.verified || result.dispatchCertainty == .notSent)
+    func returned(_ grant: Grant, result: DesktopResult, verifiedAppTransition: Bool = false) {
+        returned(grant, verified: result.verified || result.dispatchCertainty == .notSent,
+                 advanceActivation: result.verified && verifiedAppTransition)
     }
 
     public func returned(_ grant: Grant, verified: Bool) {
+        returned(grant, verified: verified, advanceActivation: false)
+    }
+
+    private func returned(_ grant: Grant, verified: Bool, advanceActivation: Bool) {
         guard active == grant, receipts[grant.id]?.state == .dispatching else { return }
+        if advanceActivation && !draining, let receipt = receipts[grant.id] {
+            receipts[grant.id]?.activationRevision = (receipt.activationRevision ?? 0) &+ 1
+        }
         receipts[grant.id]?.state = verified && !draining ? .admitted : .unresolved
         if draining { active = nil; draining = false }
         try? persist()

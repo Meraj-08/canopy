@@ -6,6 +6,8 @@ DEFAULT_REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 REPO_ROOT="$DEFAULT_REPO_ROOT"
 BUNDLE_DIR=""
+METADATA_ONLY=0
+OPTIONAL_FIELDNOTES=0
 MODE="build" # build | verify-only | dry-run
 JSON_OUTPUT=0
 REQUIRE_PYTHON=0
@@ -33,6 +35,8 @@ Options:
                         Info.plist usage descriptions, and Python/helper layout.
   --dry-run             Non-destructively validate source/layout/signing plan (and verify
                         existing bundles if present) without building or signing.
+  --metadata-only       Verify without executing the packaged Python interpreter.
+  --optional-fieldnotes Allow absent FieldNotes.app, validating it when present.
   --bundle-dir <path>   Directory containing Canopy.app and FieldNotes.app (default: <repo-root>/dist).
   --repo-root <path>    Repository root to validate against (default: script parent directory).
   --python-runtime <p>  Stage a relocatable Python 3.11+ runtime into Contents/Resources/python
@@ -69,6 +73,8 @@ USAGE
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --metadata-only) METADATA_ONLY=1; shift ;;
+        --optional-fieldnotes) OPTIONAL_FIELDNOTES=1; shift ;;
         --verify-only)
             MODE="verify-only"
             shift
@@ -157,6 +163,10 @@ if [[ "$MODE" == "build" && "$WHISPER_HELPER_ONLY" -eq 1 && -z "$WHISPER_HELPER_
     exit 2
 fi
 
+if [[ "$MODE" != verify-only && ( "$METADATA_ONLY" == 1 || "$OPTIONAL_FIELDNOTES" == 1 ) ]]; then
+    echo "--metadata-only and --optional-fieldnotes require --verify-only" >&2
+    exit 2
+fi
 if [[ -z "$BUNDLE_DIR" ]]; then
     BUNDLE_DIR="$REPO_ROOT/dist"
 fi
@@ -167,6 +177,8 @@ trap 'rm -f "$REPORT_FILE"' EXIT
 FAIL_COUNT=0
 WARN_COUNT=0
 PASS_COUNT=0
+CANOPY_CLASS="unknown"
+FIELDNOTES_CLASS=""
 SIGN_CLASS="unknown"
 SIGN_DETAIL=""
 
@@ -336,7 +348,11 @@ validate_source_layout() {
         py_bin="$venv_py"
     fi
 
-    if [[ -n "$py_bin" ]]; then
+    if [[ "$METADATA_ONLY" == 1 && -x "$bundled_py" ]]; then
+        record_check "python_runtime" "warn" "Bundled interpreter present. Version probe skipped for passive verification."
+    elif [[ "$METADATA_ONLY" == 1 ]]; then
+        record_check "python_runtime" "fail" "Missing executable bundled Python."
+    elif [[ -n "$py_bin" ]]; then
         local py_ver=""
         py_ver="$("$py_bin" -I -B -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}")' 2>/dev/null || true)"
         if [[ -n "$py_ver" ]] && version_at_least "$py_ver" 3 11; then
@@ -997,10 +1013,10 @@ sign_nested_runtime_binaries() {
 
 emit_report() {
     if [[ "$JSON_OUTPUT" -eq 1 ]]; then
-        /usr/bin/python3 - "$REPORT_FILE" "$MODE" "$REPO_ROOT" "$BUNDLE_DIR" "$SIGN_CLASS" "$SIGN_DETAIL" "$WHISPER_MODE" "$PASS_COUNT" "$WARN_COUNT" "$FAIL_COUNT" <<'PY'
+        /usr/bin/python3 - "$REPORT_FILE" "$MODE" "$REPO_ROOT" "$BUNDLE_DIR" "$SIGN_CLASS" "$SIGN_DETAIL" "$WHISPER_MODE" "$PASS_COUNT" "$WARN_COUNT" "$FAIL_COUNT" "$CANOPY_CLASS" "$FIELDNOTES_CLASS" <<'PY'
 import json, sys
 
-report_file, mode, repo_root, bundle_dir, sign_class, sign_detail, whisper_mode, p, w, f = sys.argv[1:]
+report_file, mode, repo_root, bundle_dir, sign_class, sign_detail, whisper_mode, p, w, f, canopy_class, fieldnotes_class = sys.argv[1:]
 checks = []
 with open(report_file, "r", encoding="utf-8") as fh:
     for line in fh:
@@ -1023,6 +1039,7 @@ print(json.dumps({
     "repo_root": repo_root,
     "bundle_dir": bundle_dir,
     "signing_class": sign_class,
+    "signing_classes": {"Canopy": canopy_class, **({"FieldNotes": fieldnotes_class} if fieldnotes_class else {})},
     "signing_identity": sign_detail,
     "whisper_mode": whisper_mode,
     "counts": {"pass": int(p), "warn": int(w), "fail": int(f)},
@@ -1085,8 +1102,16 @@ run_verification() {
     validate_source_layout
     local canopy_id="" fieldnotes_id=""
     if [[ "$MODE" == "verify-only" || ( "$MODE" == "dry-run" && ( -d "$BUNDLE_DIR/Canopy.app" || -d "$BUNDLE_DIR/FieldNotes.app" ) ) ]]; then
+        SIGN_CLASS=unknown
+        SIGN_DETAIL=""
         validate_bundle_info_and_helpers Canopy || true
-        validate_bundle_info_and_helpers FieldNotes || true
+        CANOPY_CLASS="$SIGN_CLASS"
+        if [[ "$OPTIONAL_FIELDNOTES" == 0 || -e "$BUNDLE_DIR/FieldNotes.app" || -L "$BUNDLE_DIR/FieldNotes.app" ]]; then
+            SIGN_CLASS=unknown
+            SIGN_DETAIL=""
+            validate_bundle_info_and_helpers FieldNotes || true
+            FIELDNOTES_CLASS="$SIGN_CLASS"
+        fi
         if [[ -f "$BUNDLE_DIR/Canopy.app/Contents/Info.plist" && -f "$BUNDLE_DIR/FieldNotes.app/Contents/Info.plist" ]]; then
             canopy_id="$(plist_get_raw "$BUNDLE_DIR/Canopy.app/Contents/Info.plist" CFBundleIdentifier)"
             fieldnotes_id="$(plist_get_raw "$BUNDLE_DIR/FieldNotes.app/Contents/Info.plist" CFBundleIdentifier)"
