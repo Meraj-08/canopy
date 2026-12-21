@@ -52,3 +52,33 @@ Send a fresh `ax.elements` with the same evidence fields and `cmd_id`, then
 a verified `action.result` for that command. Only a verified transition
 permits the next offer. No attempted step is dispatched twice. Stop or
 disconnect cancels the pending work. An uncertain effect needs inspection.
+
+## Adaptive manual lessons
+
+The same local protocol accepts a constrained request such as “Pip, teach me
+how to show the sidebar and toolbar in Finder” or “Show me how to hide the
+ruler in TextEdit.” An omitted app uses the bound or observed app. The client
+and Brain both check the bundle, workflow, window, opaque surface identity
+and fresh control evidence. These lessons bypass the planner and decline
+handoff, even in Drive.
+
+| Bundle | Supported Show and Hide controls |
+| --- | --- |
+| com.apple.finder | Sidebar, Toolbar, Preview |
+| com.apple.Preview | Sidebar, Toolbar, Inspector |
+| com.apple.Safari | Sidebar, Toolbar |
+| com.apple.TextEdit | Ruler, Toolbar |
+
+The workflow field on the start and task update is `photoshop`,
+`show_workspace` for both sidebar and toolbar, or a pair such as
+`hide_ruler`. Manual steps use `adaptive` until `completed`. Each feature
+requires exactly one visible, enabled AXButton with its exact English
+Show or Hide label. App versions and layouts without these controls cannot
+be verified. For the workspace lesson either control may be used first.
+Brain recomputes the remaining controls on every check. Completion requires
+an earlier incomplete sample and every inverse button visible together.
+
+“Pause lesson” returns a paused update without a reference or observation
+request. “Resume lesson” starts a fresh turn with the same ID and origin
+`resume`. A completed-looking resume sample cannot prove a transition.
+Stop the current lesson before choosing another workflow.

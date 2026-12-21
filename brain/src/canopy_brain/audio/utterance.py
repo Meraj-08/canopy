@@ -101,7 +101,7 @@ def classify_utterance(
     from ..lesson import request
     lesson = request(transcript)
     addressed = awake or bool(re.match(r"^pip[,.:! ]", transcript.strip(), re.I))
-    lesson_turn = (lesson == "teach" and addressed) or (lesson == "handoff" and context.lesson_active)
+    lesson_turn = (lesson == "teach" and addressed) or (lesson in ("handoff", "pause", "resume") and context.lesson_active)
     if not (awake or context.push_to_talk or context.dictating or lesson_turn):
         return confirm("voice_gate_closed")
     if reason := context.evidence.rejection_reason():
