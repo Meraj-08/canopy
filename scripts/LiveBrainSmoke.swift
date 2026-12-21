@@ -142,9 +142,11 @@ private enum LiveBrainSmoke {
             guard gate.admit(detector: detector) else { throw Failure("Drive requires Input Monitoring") }
             defer { detector?.stopLiveMonitor() }
             let client = BrainConnection(url: url, ownerToken: token, authority: gate)
+            let usesLiveRoute = scenario == "voice" || scenario == "visual"
             try await client.connect(mode: launch ? .drive : .background,
                                      targetApp: launch ? nil : bundle, driveConsent: launch,
-                                     reportTaskStarts: ["visual", "model", "review"].contains(scenario))
+                                     reportTaskStarts: usesLiveRoute || ["model", "review"].contains(scenario),
+                                     refreshVoice: usesLiveRoute)
             let draft = ["textedit", "native", "review"].contains(scenario) ? try await Draft.open() : nil
             do {
                 if scenario == "model" || scenario == "visual" {
@@ -199,8 +201,10 @@ private enum LiveBrainSmoke {
         guard case .sessionCreated(let sid) = await events.next(),
               executor.observe()?.bundleID == bundle else { throw Failure("Cannot prepare TextEdit") }
         if visual {
-            try await client.setLive(true, languageHint: "en")
-            guard case .liveState("listening") = await events.next() else { throw Failure("Live mode unavailable") }
+            let route = VoiceRoute(selection: UUID(), language: "en")
+            try await client.setLive(true, route: route)
+            guard case .voiceReady(let ready) = await events.next(), ready == route
+            else { throw Failure("Live mode unavailable") }
         }
         try await client.sendAXElements([], activeApp: bundle)
         if let card { try await client.sendScreenFrame(jpeg: card.jpeg, seq: 1) }
@@ -357,8 +361,9 @@ private enum LiveBrainSmoke {
             if voice {
                 let env = ProcessInfo.processInfo.environment
                 guard let path = env["CANOPY_SMOKE_PCM"] else { throw Failure("Missing audio") }
-                try await client.setLive(true, languageHint: env["CANOPY_SMOKE_LANG"] ?? "auto")
-                guard case .liveState("listening") = await events.next() else {
+                let route = VoiceRoute(selection: UUID(), language: env["CANOPY_SMOKE_LANG"] ?? "auto")
+                try await client.setLive(true, route: route)
+                guard case .voiceReady(let ready) = await events.next(), ready == route else {
                     throw Failure("Local transcription unavailable")
                 }
                 let samples = try Data(contentsOf: URL(fileURLWithPath: path)) + Data(count: 32000)
@@ -374,6 +379,14 @@ private enum LiveBrainSmoke {
             while !finished {
                 guard let event = await events.next() else { throw Failure("Stream ended early") }
                 switch event.lifecycleEvent {
+                case .voiceObservation(let id):
+                    guard voice, !dispatched, let fresh = executor.observe(), fresh.bundleID == target else {
+                        throw Failure("Voice target changed")
+                    }
+                    // The launch scenario only shares app identity, never the foreground controls.
+                    let identity = DesktopObservation(bundleID: target, elements: [], scopeID: fresh.scopeID,
+                                                      scanStatus: fresh.scanStatus, layer: fresh.layer)
+                    try await client.replyToVoiceQuery(id, observation: identity)
                 case .execute(let action):
                     guard !dispatched, action.permit?.targetApp == target,
                           action.kind == (launch ? "open" : "type"),
@@ -387,7 +400,7 @@ private enum LiveBrainSmoke {
                               let after = executor.observe(), after.bundleID == destination,
                               NSWorkspace.shared.frontmostApplication?.bundleIdentifier == destination
                         else { throw Failure("Foreground verification failed. \(result.message)") }
-                        try await client.sendAXElements([], activeApp: after.bundleID)
+                        try await client.sendAXElements([], activeApp: after.bundleID, after: voice ? action.id : nil)
                     } else if let draft {
                         guard draft.text == expected else { throw Failure("Document changed before typing") }
                         result = await executor.execute(action, sessionID: sessionID, mode: .background)
