@@ -134,3 +134,13 @@ class TestReviewedVoiceNonLocalSession(DraftSocket):
         self.feed(1)
         self.assertEqual((await self.read("error")).data["code"], "voice_feedback")
         await self.assert_no_request()
+
+
+class TestReviewedVoiceDriveSession(DraftSocket):
+    options = {**DraftSocket.options, "mode": "drive", "drive_consent": True}
+
+    async def test_drive_keeps_the_written_retry_and_never_offers(self):
+        await self.start_verified()
+        self.feed(1)
+        self.assertEqual((await self.read("error")).data["code"], "voice_feedback")
+        await self.assert_no_request()

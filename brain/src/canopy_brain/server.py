@@ -1746,7 +1746,8 @@ class CanopyBrainServer:
                 return True
 
             can_offer_draft = (selected is not None and selected["language_hint"] == "en"
-                               and data.get("review_draft") is True and session.local_only)
+                               and data.get("review_draft") is True and session.local_only
+                               and session.mode != ExecutionMode.DRIVE)
             voice = VoiceInput(
                 session.live,
                 on_command=lambda text: start(text, speech=True),

@@ -43,7 +43,8 @@ socket. The suggestion stays hidden until you choose to review it. You can edit
 it to a supported command and submit through the usual preview or run button.
 The normal action permissions and approvals still apply. Discard, Stop, focus
 change, context loss, and the 20-second review deadline clear the suggestion.
-Private conversations keep the ordinary written refusal.
+Drive keeps its human-takeover controls and uses the ordinary written refusal,
+as do private conversations.
 
 Replay the same captured recognition outputs and verify the same PCM through the
 production VAD and offer selection. This diagnostic makes no recognizer calls and

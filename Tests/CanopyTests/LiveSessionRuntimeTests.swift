@@ -74,6 +74,21 @@ struct LiveSessionRuntimeTests {
         #expect(session.draft.text.isEmpty && session.statusLine.contains("Repeat"))
     }
 
+    @Test func drivePreservesWrittenRetryWithoutStagingASuggestion() {
+        let session = LiveSessionController(defaults: settings, foreground: { nil })
+        defer { settings.removePersistentDomain(forName: domain) }
+        session.selectMode(.drive)
+        session.isLiveStreaming = true
+        let recording = UUID()
+        session.presentVoiceDraftOffer(.calculator, recording: recording, currentRecording: recording) {
+            Issue.record("Drive must leave suggestion review disabled")
+            return true
+        }
+        #expect(session.voiceDraftReview.stage == .idle && session.draft.text.isEmpty)
+        #expect(session.statusLine.contains("Repeat"))
+        #expect(session.companion.statusText == session.statusLine)
+    }
+
     @Test func expiryDiscardSupersessionAndStopRemoveTheVoiceOffer() {
         let session = LiveSessionController(defaults: settings, foreground: { nil })
         defer { settings.removePersistentDomain(forName: domain) }

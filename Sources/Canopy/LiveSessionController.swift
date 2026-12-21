@@ -1742,7 +1742,8 @@ final class LiveSessionController: ObservableObject {
 
 
     private var voiceDraftPrivacyAllowed: Bool {
-        defaults.bool(forKey: "canopy.localOnly") && !conversations.isPrivate && !external && hudVisible != false
+        activeMode != .drive && defaults.bool(forKey: "canopy.localOnly") &&
+            !conversations.isPrivate && !external && hudVisible != false
     }
 
     private func prepareVoiceDraftRecovery(route: VoiceRoute, target: DesktopTarget?) -> Bool {
@@ -1787,8 +1788,9 @@ final class LiveSessionController: ObservableObject {
     func presentVoiceDraftOffer(_ command: VoiceDraftCommand, recording: UUID, currentRecording: UUID?,
                                 canStage: () -> Bool) {
         guard isLiveStreaming, recording == currentRecording else { return }
-        guard !isRunning, !nativeActionPending, !reviewedVoice.isActive, draft.pendingTranscript == nil,
-              draft.text.isEmpty, voiceDraftReview.stage != .editing, canStage() else {
+        guard activeMode != .drive, !isRunning, !nativeActionPending, !reviewedVoice.isActive,
+              draft.pendingTranscript == nil, draft.text.isEmpty, voiceDraftReview.stage != .editing,
+              canStage() else {
             updateVoiceFeedback(Self.voiceDraftRetry)
             return
         }
