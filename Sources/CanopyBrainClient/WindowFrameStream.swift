@@ -155,18 +155,19 @@ final class WindowFrameCache: Sendable {
     private struct Waiter {
         let since: Double
         let continuation: CheckedContinuation<CapturedObservationFrame?, Never>
+        let timeout: Task<Void, Never>
     }
 
     private struct State {
         var stopped = false
         var newest = -Double.infinity
-        var lastAdmitWallClock = -Double.infinity
+        var lastSeen = -Double.infinity
+        var observedSample: [UInt8] = []
         var sample: [UInt8] = []
         var latest: CapturedObservationFrame?
         var waiters: [UUID: Waiter] = [:]
         var admittedCount = 0
         var deduplicatedCount = 0
-        var rateLimitedCount = 0
         var supersededCount = 0
         var staleGenerationDroppedCount = 0
         var publishedCount = 0
@@ -177,7 +178,6 @@ final class WindowFrameCache: Sendable {
     let scope: WindowCaptureScope
     let generation: UInt64
     let layoutRevision: UInt64
-    let minIntervalSeconds: Double
     let dedupThreshold: Double
     let localizedCellDeltaThreshold: Int
     let minLocalizedChangedCells: Int
@@ -187,7 +187,6 @@ final class WindowFrameCache: Sendable {
         scope: WindowCaptureScope,
         generation: UInt64,
         layoutRevision: UInt64 = 0,
-        minIntervalSeconds: Double = 0,
         dedupThreshold: Double = 0,
         localizedCellDeltaThreshold: Int = 20,
         minLocalizedChangedCells: Int = 4
@@ -195,7 +194,6 @@ final class WindowFrameCache: Sendable {
         self.scope = scope
         self.generation = generation
         self.layoutRevision = layoutRevision
-        self.minIntervalSeconds = max(0, minIntervalSeconds)
         self.dedupThreshold = max(0, dedupThreshold)
         self.localizedCellDeltaThreshold = max(1, localizedCellDeltaThreshold)
         self.minLocalizedChangedCells = max(1, minLocalizedChangedCells)
@@ -210,7 +208,6 @@ final class WindowFrameCache: Sendable {
                 layoutRevision: layoutRevision,
                 admittedCount: $0.admittedCount,
                 deduplicatedCount: $0.deduplicatedCount,
-                rateLimitedCount: $0.rateLimitedCount,
                 supersededCount: $0.supersededCount,
                 staleGenerationDroppedCount: $0.staleGenerationDroppedCount,
                 publishedCount: $0.publishedCount,
@@ -221,51 +218,39 @@ final class WindowFrameCache: Sendable {
     }
 
     func stop() {
-        let pendingWaiters = state.withLock { state -> [CheckedContinuation<CapturedObservationFrame?, Never>] in
+        let pendingWaiters = state.withLock { state -> [Waiter] in
             state.stopped = true
             state.sample = []
+            state.observedSample = []
             state.latest = nil
-            let drained = state.waiters.values.map(\.continuation)
+            let drained = Array(state.waiters.values)
             state.waiters.removeAll(keepingCapacity: false)
             return drained
         }
-        for continuation in pendingWaiters {
-            continuation.resume(returning: nil)
+        for waiter in pendingWaiters {
+            waiter.timeout.cancel()
+            waiter.continuation.resume(returning: nil)
         }
     }
 
     /// Retire old pixels at admission, before asynchronous compression.
     func admit(timestamp: Double, sample: [UInt8], now: Double) -> Bool {
         state.withLock {
-            guard !$0.stopped, timestamp.isFinite, now.isFinite, timestamp > $0.newest,
+            guard !$0.stopped, timestamp.isFinite, now.isFinite, timestamp > $0.lastSeen,
                   timestamp <= now, sample.count == 256 else { return false }
+            $0.lastSeen = timestamp
             guard now - timestamp <= Self.maxAge else {
                 $0.newest = timestamp
-                $0.sample = sample
+                $0.sample = []
+                $0.observedSample = []
                 $0.latest = nil
                 return false
             }
-            if minIntervalSeconds > 0, ($0.lastAdmitWallClock.isFinite && (now - $0.lastAdmitWallClock) < minIntervalSeconds) {
-                $0.rateLimitedCount += 1
-                return false
-            }
-            if let previous = $0.latest, now - previous.timestamp <= Self.maxAge {
-                if previous.sample == sample {
-                    $0.newest = timestamp
-                    $0.sample = sample
-                    $0.deduplicatedCount += 1
-                    return false
-                }
-                if dedupThreshold > 0, isDuplicateSample(previous: previous.sample, current: sample) {
-                    $0.newest = timestamp
-                    $0.sample = sample
-                    $0.deduplicatedCount += 1
-                    return false
-                }
-            }
-            if $0.latest == nil && !$0.sample.isEmpty && dedupThreshold > 0 && isDuplicateSample(previous: $0.sample, current: sample) {
-                $0.newest = timestamp
-                $0.sample = sample
+            $0.observedSample = sample
+            // ScreenCaptureKit owns the minimum interval. A meaningfully changed
+            // frame must retire the previous pixels even if callbacks arrive in a burst.
+            if !$0.sample.isEmpty, now - $0.newest <= Self.maxAge,
+               $0.sample == sample || (dedupThreshold > 0 && isDuplicateSample(previous: $0.sample, current: sample)) {
                 $0.deduplicatedCount += 1
                 return false
             }
@@ -273,7 +258,6 @@ final class WindowFrameCache: Sendable {
                 $0.supersededCount += 1
             }
             $0.newest = timestamp
-            $0.lastAdmitWallClock = now
             $0.sample = sample
             $0.latest = nil
             $0.admittedCount += 1
@@ -296,63 +280,76 @@ final class WindowFrameCache: Sendable {
         return meanDiff < dedupThreshold && localizedChanged < minLocalizedChangedCells
     }
 
-    func publish(_ frame: CapturedObservationFrame) {
-        let readyWaiters = state.withLock { state -> [CheckedContinuation<CapturedObservationFrame?, Never>] in
+    @discardableResult
+    func publish(_ frame: CapturedObservationFrame) -> Bool {
+        let readyWaiters = state.withLock { state -> [Waiter]? in
             guard !state.stopped, frame.captureGeneration == generation, frame.scope == scope else {
                 state.staleGenerationDroppedCount += 1
-                return []
+                return nil
             }
-            guard frame.timestamp == state.newest, frame.seq != 0, !frame.jpeg.isEmpty else {
+            guard frame.timestamp == state.newest, state.latest == nil, frame.sample == state.sample, frame.seq != 0, !frame.jpeg.isEmpty else {
                 state.supersededCount += 1
-                return []
+                return nil
             }
             state.latest = frame
             state.publishedCount += 1
             return drainMatchingWaiters(state: &state, frame: frame)
         }
-        for continuation in readyWaiters {
-            continuation.resume(returning: frame)
+        guard let readyWaiters else { return false }
+        for waiter in readyWaiters {
+            waiter.timeout.cancel()
+            waiter.continuation.resume(returning: frame)
         }
+        return true
     }
 
     /// A verification still advances the same watermark as the stream.
     /// Never restore a pre-write JPEG on a subsequent turn with no cutoff.
-    func publishStill(_ frame: CapturedObservationFrame) {
-        let readyWaiters = state.withLock { state -> [CheckedContinuation<CapturedObservationFrame?, Never>] in
+    @discardableResult
+    func publishStill(_ frame: CapturedObservationFrame) -> Bool {
+        let readyWaiters = state.withLock { state -> [Waiter]? in
             guard !state.stopped, frame.captureGeneration == generation, frame.scope == scope else {
                 state.staleGenerationDroppedCount += 1
-                return []
+                return nil
             }
             guard frame.seq != 0, !frame.jpeg.isEmpty, frame.sample.count == 256,
                   frame.timestamp.isFinite, frame.timestamp > (state.latest?.timestamp ?? -.infinity),
-                  frame.timestamp > state.newest || state.sample == frame.sample else {
+                  frame.timestamp >= state.newest,
+                  frame.timestamp >= state.lastSeen || state.sample == frame.sample else {
                 state.supersededCount += 1
-                return []
+                return nil
             }
-            state.newest = max(state.newest, frame.timestamp)
+            if frame.timestamp >= state.lastSeen {
+                state.lastSeen = frame.timestamp
+                state.observedSample = frame.sample
+            }
+            state.newest = frame.timestamp
             state.sample = frame.sample
             state.latest = frame
             state.publishedCount += 1
             return drainMatchingWaiters(state: &state, frame: frame)
         }
-        for continuation in readyWaiters {
-            continuation.resume(returning: frame)
+        guard let readyWaiters else { return false }
+        for waiter in readyWaiters {
+            waiter.timeout.cancel()
+            waiter.continuation.resume(returning: frame)
         }
+        return true
     }
 
     private func drainMatchingWaiters(
         state: inout State,
         frame: CapturedObservationFrame
-    ) -> [CheckedContinuation<CapturedObservationFrame?, Never>] {
+    ) -> [Waiter] {
         let matchedIDs = state.waiters.compactMap { id, waiter in
             frame.timestamp >= waiter.since ? id : nil
         }
         guard !matchedIDs.isEmpty else { return [] }
-        var continuations: [CheckedContinuation<CapturedObservationFrame?, Never>] = []
+        var continuations: [Waiter] = []
         continuations.reserveCapacity(matchedIDs.count)
         for id in matchedIDs {
             if let removed = state.waiters.removeValue(forKey: id) {
-                continuations.append(removed.continuation)
+                continuations.append(removed)
             }
         }
         state.wakeupCount += continuations.count
@@ -372,12 +369,6 @@ final class WindowFrameCache: Sendable {
             return existing
         }
         let waiterID = UUID()
-        let timeoutTask = Task { [weak self] in
-            try? await Task.sleep(for: timeout)
-            self?.cancelWaiter(id: waiterID)
-        }
-        defer { timeoutTask.cancel() }
-
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 let immediate: (resumeNow: Bool, frame: CapturedObservationFrame?) = state.withLock { state in
@@ -389,10 +380,16 @@ final class WindowFrameCache: Sendable {
                         state.wakeupCount += 1
                         return (true, current)
                     }
-                    if Task.isCancelled {
+                    if Task.isCancelled || timeout <= .zero {
                         return (true, nil)
                     }
-                    state.waiters[waiterID] = Waiter(since: since, continuation: continuation)
+                    // The timer takes the same lock, so it cannot remove the waiter
+                    // until registration has finished.
+                    let timer = Task { [weak self] in
+                        do { try await Task.sleep(for: timeout) } catch { return }
+                        self?.cancelWaiter(id: waiterID)
+                    }
+                    state.waiters[waiterID] = Waiter(since: since, continuation: continuation, timeout: timer)
                     return (false, nil)
                 }
                 if immediate.resumeNow {
@@ -405,16 +402,18 @@ final class WindowFrameCache: Sendable {
     }
 
     private func cancelWaiter(id: UUID) {
-        let removed = state.withLock { state -> CheckedContinuation<CapturedObservationFrame?, Never>? in
-            state.waiters.removeValue(forKey: id)?.continuation
+        let removed = state.withLock { state in
+            state.waiters.removeValue(forKey: id)
         }
-        removed?.resume(returning: nil)
+        removed?.timeout.cancel()
+        removed?.continuation.resume(returning: nil)
     }
 
     func conflicts(with probe: WindowPlanProbe) -> Bool {
         state.withLock {
             $0.stopped || generation != probe.generation || layoutRevision != probe.layoutRevision
-                || probe.differs(sample: $0.sample, at: $0.newest)
+                || ($0.lastSeen.isFinite && $0.observedSample.isEmpty)
+                || probe.differs(sample: $0.observedSample, at: $0.lastSeen)
         }
     }
 
@@ -460,9 +459,13 @@ final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, Send
         channel.continuation.finish()
     }
 
-    func stream(_ stream: SCStream, didStopWithError error: Error) {
+    func interrupt() {
         finish()
         onError?()
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        interrupt()
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer buffer: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -471,7 +474,7 @@ final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, Send
               let info = (CMSampleBufferGetSampleAttachmentsArray(buffer, createIfNecessary: false)
                 as? [[SCStreamFrameInfo: Any]])?.first,
               let raw = info[.status] as? Int, let status = SCFrameStatus(rawValue: raw) else {
-            finish()
+            interrupt()
             return
         }
         let age = CMClockGetTime(CMClockGetHostTimeClock()).seconds - buffer.presentationTimeStamp.seconds
@@ -481,13 +484,12 @@ final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, Send
     func receive(status: SCFrameStatus, pixels: CVPixelBuffer?, age: Double, now: Double) {
         guard !cache.stopped, status != .idle, status != .started else { return }
         guard status == .complete, let pixels, age.isFinite, age >= 0 else {
-            finish()
-            if status == .blank { onError?() }
+            interrupt()
             return
         }
         var converted: CGImage?
         guard VTCreateCGImageFromCVPixelBuffer(pixels, options: nil, imageOut: &converted) == noErr,
-              let image = converted else { finish(); return }
+              let image = converted else { interrupt(); return }
         let sample = ScreenFramePipeline.lumaSample16x16(image)
         let timestamp = now - age
         guard cache.admit(timestamp: timestamp, sample: sample, now: now) else { return }
@@ -519,6 +521,7 @@ package final class WindowFrameStream {
     private var output: WindowStreamOutput?
     private var consumer: Task<Void, Never>?
     private var watchdog: Task<Void, Never>?
+    private var restart: Task<Void, Never>?
     private var generation: UInt64 = 0
     private var layoutRevision: UInt64 = 0
     private var consentRevision: UInt64 = 0
@@ -613,6 +616,8 @@ package final class WindowFrameStream {
     private func disconnect() {
         // A stopped cache must remain invalid even after its delegate is gone.
         generation &+= 1
+        restart?.cancel()
+        restart = nil
         output?.finish()
         output = nil
         consumer?.cancel()
@@ -698,18 +703,49 @@ package final class WindowFrameStream {
         )
     }
 
-    private func recoverAndRestartStream(for updatedScope: WindowCaptureScope) async {
-        let recovered = handleObservedLayoutChange(updatedScope)
-        switch recovered.status {
+    private func recoverAndRestartStream(for updatedScope: WindowCaptureScope) {
+        switch handleObservedLayoutChange(updatedScope).status {
         case .layoutRecovered:
-            if let win = try? await LiveScreenCapturer.resolve(scope: updatedScope, privacy: CapturePrivacyFilter()),
-               output == nil, !closed, !Task.isCancelled {
-                try? start(window: win, scope: updatedScope)
-            }
+            scheduleRestart(for: updatedScope)
         case .blocked(let reason):
             reject(reason: reason)
         default:
             reject(reason: .windowMoved)
+        }
+    }
+
+    static func restartIsCurrent(expectedGeneration: UInt64, expectedConsent: UInt64,
+                                 generation: UInt64, consent: UInt64, hasSource: Bool) -> Bool {
+        expectedGeneration == generation && expectedConsent == consent && !hasSource
+    }
+
+    private func scheduleRestart(for scope: WindowCaptureScope) {
+        let request = generation
+        let consent = consentRevision
+        // Consumer/watchdog callers have just been cancelled by disconnect().
+        restart = Task { @MainActor [weak self] in
+            let window = try? await LiveScreenCapturer.resolve(scope: scope, privacy: CapturePrivacyFilter())
+            guard let self, !Task.isCancelled, !self.closed, self.pinned == scope,
+                  Self.restartIsCurrent(expectedGeneration: request, expectedConsent: consent,
+                                        generation: self.generation, consent: self.consentRevision,
+                                        hasSource: self.output != nil || self.stream != nil) else { return }
+            self.restart = nil
+            switch self.evaluateScope() {
+            case .unchanged(let current) where current == scope: break
+            case .layoutChanged(let updated):
+                self.recoverAndRestartStream(for: updated)
+                return
+            case .invalid(let reason):
+                self.reject(reason: reason)
+                return
+            default: return
+            }
+            guard let window else {
+                self.reject(reason: .windowAmbiguousOrMissing)
+                return
+            }
+            do { try self.start(window: window, scope: scope) }
+            catch { self.reject(reason: .windowAmbiguousOrMissing) }
         }
     }
 
@@ -759,10 +795,7 @@ package final class WindowFrameStream {
                 reject(reason: .windowMoved)
                 return outcome
             }
-            if let window = try? await LiveScreenCapturer.resolve(scope: updated, privacy: CapturePrivacyFilter()),
-               !closed, !Task.isCancelled {
-                try? start(window: window, scope: updated)
-            }
+            scheduleRestart(for: updated)
             return outcome
         case .invalid(let reason):
             reject(reason: reason)
@@ -775,14 +808,15 @@ package final class WindowFrameStream {
             scope: scope,
             generation: generation,
             layoutRevision: layoutRevision,
-            minIntervalSeconds: config.minIntervalSeconds,
             dedupThreshold: 0.008,
             localizedCellDeltaThreshold: 20,
             minLocalizedChangedCells: 4
         )
+        let sourceGeneration = generation
+        let sourceConsent = consentRevision
         let sink = WindowStreamOutput(cache: cache) { [weak self] in
             Task { @MainActor [weak self] in
-                await self?.handleStreamInterruption()
+                self?.handleStreamInterruption(generation: sourceGeneration, consent: sourceConsent)
             }
         }
         let settings = LiveScreenCapturer.configuration(scope: scope, maxDimension: config.maxDimensionPx)
@@ -804,7 +838,7 @@ package final class WindowFrameStream {
                 case .unchanged(let activeScope) where activeScope == scope:
                     break
                 case .layoutChanged(let updatedScope):
-                    await self.recoverAndRestartStream(for: updatedScope)
+                    self.recoverAndRestartStream(for: updatedScope)
                     return
                 case .invalid(let reason):
                     self.reject(reason: reason)
@@ -814,8 +848,8 @@ package final class WindowFrameStream {
                     return
                 }
                 guard let jpeg = await self.encoder.encode(sample.image, config: self.config) else {
-                    sink.finish()
-                    break
+                    sink.interrupt()
+                    return
                 }
                 guard self.output === sink, !Task.isCancelled else { return }
                 let frame = CapturedObservationFrame(
@@ -825,12 +859,12 @@ package final class WindowFrameStream {
                     scope: scope,
                     sample: sample.sample,
                     timestamp: sample.timestamp,
-                    imageSizePx: LiveScreenCapturer.pixelSize(for: scope, maxDimension: self.config.maxDimensionPx)
+                    imageSizePx: ScreenFramePipeline.jpegPixelSize(sample.image, maxDimension: self.config.maxDimensionPx)
                 )
-                cache.publish(frame)
-                self.emitWakeup(.freshSnapshot(frame, layoutChanged: self.layoutRevision != expectedLayoutRevision))
+                if cache.publish(frame) {
+                    self.emitWakeup(.freshSnapshot(frame, layoutChanged: self.layoutRevision != expectedLayoutRevision))
+                }
             }
-            if let self, self.output === sink { self.disconnect() }
         }
         // Static windows may produce no further complete samples.
         watchdog = Task { [weak self] in
@@ -841,7 +875,7 @@ package final class WindowFrameStream {
                 case .unchanged(let activeScope) where activeScope == scope:
                     continue
                 case .layoutChanged(let updatedScope):
-                    await self.recoverAndRestartStream(for: updatedScope)
+                    self.recoverAndRestartStream(for: updatedScope)
                     return
                 case .invalid(let reason):
                     self.reject(reason: reason)
@@ -854,32 +888,25 @@ package final class WindowFrameStream {
         }
         source.startCapture { error in
             if error != nil {
-                sink.finish()
-                Task { @MainActor [weak self] in
-                    await self?.handleStreamInterruption()
-                }
+                sink.interrupt()
             } else if cache.stopped {
                 source.stopCapture(completionHandler: { _ in })
             }
         }
     }
 
-    private func handleStreamInterruption() async {
-        guard !closed, !Task.isCancelled else { return }
+    private func handleStreamInterruption(generation source: UInt64, consent: UInt64) {
+        guard !closed, !Task.isCancelled, source == generation, consent == consentRevision,
+              output?.cache.generation == source else { return }
         switch evaluateScope() {
         case .unchanged(let current) where recoveryBudget.consume(now: Date().timeIntervalSince1970):
             disconnect()
             layoutRevision &+= 1
             layoutRecoveryCount += 1
             emitWakeup(.layoutRecovered(scope: current, generation: generation, layoutRevision: layoutRevision))
-            if let win = try? await LiveScreenCapturer.resolve(scope: current, privacy: CapturePrivacyFilter()),
-               !closed, !Task.isCancelled {
-                try? start(window: win, scope: current)
-            } else {
-                reject(reason: .windowAmbiguousOrMissing)
-            }
+            scheduleRestart(for: current)
         case .layoutChanged(let updated):
-            await recoverAndRestartStream(for: updated)
+            recoverAndRestartStream(for: updated)
         case .invalid(let reason):
             reject(reason: reason)
         default:
@@ -905,7 +932,11 @@ package final class WindowFrameStream {
 
     package func allowsPlan(_ probe: WindowPlanProbe) -> Bool {
         guard consentIsCurrent, owns(probe) else { return false }
-        return output?.cache.conflicts(with: probe) != true
+        return !hasPixelConflict(with: probe)
+    }
+
+    package func hasPixelConflict(with probe: WindowPlanProbe) -> Bool {
+        output?.cache.conflicts(with: probe) == true
     }
 
     func matches(_ selection: VisualFrameBinding) -> Bool {
@@ -944,6 +975,16 @@ package final class WindowFrameStream {
         since: Double = 0,
         timeout: Duration = .milliseconds(450)
     ) async throws -> FreshObservationOutcome {
+        try await observeFreshFrame(since: since, timeout: timeout, canReacquire: true)
+    }
+
+    static func canReacquireAfterRestart(allowed: Bool, previousGeneration: UInt64, generation: UInt64,
+                                         previousConsent: UInt64, consent: UInt64, sameScope: Bool) -> Bool {
+        allowed && previousGeneration != generation && previousConsent == consent && sameScope
+    }
+
+    private func observeFreshFrame(since: Double, timeout: Duration, canReacquire: Bool) async throws
+        -> FreshObservationOutcome {
         let scope: WindowCaptureScope
         var recoveredDuringCheck = false
         switch evaluateScope() {
@@ -967,7 +1008,7 @@ package final class WindowFrameStream {
             )
         }
 
-        if !recoveredDuringCheck, let cached = latest(since: since) {
+        if !recoveredDuringCheck, let cached = latest(since: since), isCurrent(cached) {
             return FreshObservationOutcome(
                 status: .cached,
                 frame: cached,
@@ -981,8 +1022,9 @@ package final class WindowFrameStream {
         }
 
         let consent = consentRevision
+        let selectionGeneration = generation
         guard let resolvedWindow = try await LiveScreenCapturer.resolveWithDisplay(scope: scope, privacy: CapturePrivacyFilter()),
-              !Task.isCancelled, consent == consentRevision else {
+              !Task.isCancelled, consent == consentRevision, selectionGeneration == generation else {
             return FreshObservationOutcome(
                 status: .unavailable,
                 frame: nil,
@@ -1047,7 +1089,8 @@ package final class WindowFrameStream {
         }
         if let cache = output?.cache {
             let now = Date().timeIntervalSince1970
-            if let streamed = await cache.awaitFreshFrame(since: since, now: now, timeout: min(timeout, .milliseconds(160))) {
+            if let streamed = await cache.awaitFreshFrame(since: since, now: now, timeout: min(timeout, .milliseconds(160))),
+               consent == consentRevision, isCurrent(streamed) {
                 return FreshObservationOutcome(
                     status: recoveredDuringCheck ? .layoutRecovered : .fresh,
                     frame: streamed,
@@ -1061,7 +1104,14 @@ package final class WindowFrameStream {
             }
         }
 
-        guard consentRevision == consent, case .unchanged = evaluateScope() else {
+        let scopeStillMatches = reviewedScope() == resolved
+        if Self.canReacquireAfterRestart(allowed: canReacquire, previousGeneration: selectionGeneration,
+            generation: generation, previousConsent: consent, consent: consentRevision, sameScope: scopeStillMatches) {
+            // The retired source's waiter may resume after the replacement is
+            // scheduled. Reacquire once without waiting on a second stream.
+            return try await observeFreshFrame(since: since, timeout: .zero, canReacquire: false)
+        }
+        guard consentRevision == consent, selectionGeneration == generation, scopeStillMatches else {
             return FreshObservationOutcome(
                 status: .unavailable,
                 frame: nil,
@@ -1080,9 +1130,9 @@ package final class WindowFrameStream {
             contentFilter: SCContentFilter(desktopIndependentWindow: resolvedWindow.window),
             configuration: LiveScreenCapturer.configuration(scope: resolved, maxDimension: config.maxDimensionPx)
         )
-        guard request == generation, !Task.isCancelled, case .unchanged = evaluateScope(),
+        guard request == generation, consentRevision == consent, reviewedScope() == resolved,
               let jpeg = await encoder.encode(image, config: config),
-              request == generation, !Task.isCancelled else {
+              request == generation, consentRevision == consent, reviewedScope() == resolved else {
             return FreshObservationOutcome(
                 status: .blocked(.staleGeneration),
                 frame: nil,
@@ -1094,7 +1144,7 @@ package final class WindowFrameStream {
                 evidenceSummary: "Still frame retired by generation change"
             )
         }
-        if let streamed = latest(since: max(since, timestamp)) {
+        if let streamed = latest(since: max(since, timestamp)), isCurrent(streamed) {
             return FreshObservationOutcome(
                 status: .fresh,
                 frame: streamed,
@@ -1125,7 +1175,7 @@ package final class WindowFrameStream {
             scope: resolved,
             sample: ScreenFramePipeline.lumaSample16x16(image),
             timestamp: timestamp,
-            imageSizePx: LiveScreenCapturer.pixelSize(for: resolved, maxDimension: config.maxDimensionPx)
+            imageSizePx: ScreenFramePipeline.jpegPixelSize(image, maxDimension: config.maxDimensionPx)
         )
         guard let cache = output?.cache else {
             return FreshObservationOutcome(
@@ -1139,9 +1189,12 @@ package final class WindowFrameStream {
                 evidenceSummary: "Still fresh frame seq=\(still.seq) gen=\(generation) wid=\(still.scope.windowID)"
             )
         }
-        cache.publishStill(still)
-        emitWakeup(.freshSnapshot(still, layoutChanged: recoveredDuringCheck))
-        let published = latest(since: timestamp) ?? still
+        if cache.publishStill(still) {
+            emitWakeup(.freshSnapshot(still, layoutChanged: recoveredDuringCheck))
+        }
+        guard let published = latest(since: timestamp), isCurrent(published) else {
+            return makeOutcome(.unavailable, scope: resolved, summary: "Still frame superseded before publication")
+        }
         return FreshObservationOutcome(
             status: recoveredDuringCheck ? .layoutRecovered : .fresh,
             frame: published,

@@ -32,13 +32,92 @@ struct PipWatchTests {
         #expect(PipWatchKind.download.signal("Build failed") == nil)
     }
 
+    @Test func genericLogTextIsNotAStatus() {
+        for text in ["Building", "Build succeeded"] {
+            #expect(PipWatchKind.build.signal(text) != nil)
+            #expect(!PipWatchReader.acceptsStatus(role: "AXStaticText", statusParent: false, titlesProgress: false))
+        }
+        #expect(PipWatchReader.acceptsStatus(role: "AXStaticText", statusParent: true, titlesProgress: false))
+        #expect(PipWatchReader.acceptsStatus(role: "AXStaticText", statusParent: false, titlesProgress: true))
+        #expect(PipWatchReader.acceptsStatus(role: "AXProgressIndicator", statusParent: false, titlesProgress: false))
+    }
+
+    @Test func clippedRowsAreSkippedButBadGeometryFails() throws {
+        let clip = CGRect(x: 0, y: 0, width: 120, height: 80)
+        let rows = [0, 80, 120].map { CGRect(x: 0, y: $0, width: 120, height: 40) }
+        let visible = try rows.compactMap { try PipWatchReader.clippedRegion($0, within: clip) }
+        #expect(visible == [rows[0]])
+        #expect(throws: (any Error).self) { try PipWatchReader.clippedRegion(.zero, within: clip) }
+    }
+
+    @Test func clippedIndicatorDoesNotConflictInEitherOrder() throws {
+        let viewport = CGRect(x: 0, y: 0, width: 200, height: 80)
+        let inside = CGRect(x: 5, y: 5, width: 100, height: 20)
+        let outside = inside.offsetBy(dx: 0, dy: 90)
+        for frames in [[inside, outside], [outside, inside]] {
+            var found = false
+            for frame in frames {
+                guard try PipWatchReader.clippedRegion(frame, within: viewport) != nil else { continue }
+                found = try PipWatchReader.candidate(kind: .download, labels: ["Downloading"],
+                                                     alreadyMatched: found) == .running
+            }
+            #expect(found)
+        }
+    }
+
+    @Test func reusedLabelCannotConfirmAnotherProgressControl() async throws {
+        let window = try target()
+        let label = AXUIElementCreateApplication(100_003)
+        let first = PipWatchHandle(label, progress: AXUIElementCreateApplication(100_004))
+        let next = PipWatchHandle(label, progress: AXUIElementCreateApplication(100_005))
+        #expect(first != next)
+        #expect(first != PipWatchHandle(label))
+        var reads = 0
+        let watch = PipWatchController(wait: {}, observeFocus: { _, _ in {} }, read: { _, _ in
+            reads += 1
+            return PipWatchReading(handle: reads == 1 ? first : next, signal: reads == 1 ? .running : .completed)
+        })
+        watch.prepare(window)
+        let task = try #require(watch.start(.download, hints: false) { window })
+        await task.value
+        #expect(reads == 2)
+        guard case .notice(let message) = watch.phase else { Issue.record("Expected stop"); return }
+        #expect(message.hasPrefix("Watch stopped"))
+    }
+
+    @Test func focusRoundTripBetweenPollsRevokesWatch() async throws {
+        let window = try target()
+        var changed: PipWatchFocus.Callback?
+        var removed = false
+        var reads = 0
+        let watch = PipWatchController(wait: { changed?() }, observeFocus: { pid, notify in
+            #expect(pid == window.pid)
+            changed = notify
+            return { removed = true }
+        }, read: { _, _ in
+            reads += 1
+            return PipWatchReading(handle: .init(window.window!), signal: reads == 1 ? .running : .completed)
+        })
+        watch.prepare(window)
+        let task = try #require(watch.start(.build, hints: false) { window })
+        await task.value
+        #expect(reads == 1)
+        #expect(removed && watch.phase == .closed)
+        watch.prepare(window)
+        changed?()
+        #expect(watch.phase == .choosing(window.bundle))
+        let unsupported = PipWatchController(observeFocus: { _, _ in nil })
+        unsupported.prepare(window)
+        #expect(unsupported.start(.build, hints: false) { window } == nil)
+    }
+
     @Test func explicitStartAndWrittenOutcomeOnly() async throws {
         let window = try target()
         let handle = PipWatchHandle(AXUIElementCreateApplication(100_004))
         for kind in PipWatchKind.allCases {
             for outcome in [PipWatchKind.Signal.failed, .completed] {
                 var reads = 0
-                let watch = PipWatchController(wait: {}, read: { _, _ in
+                let watch = PipWatchController(wait: {}, observeFocus: { _, _ in {} }, read: { _, _ in
                     reads += 1
                     return PipWatchReading(handle: handle, signal: reads == 1 ? .running : outcome)
                 })
@@ -70,7 +149,7 @@ struct PipWatchTests {
             let watch = PipWatchController(now: { clock }, wait: {
                 if change == .gap { clock += .seconds(9) }
                 if change == .expired { clock += .seconds(600) }
-            }, read: { _, _ in
+            }, observeFocus: { _, _ in {} }, read: { _, _ in
                 reads += 1
                 if reads == 1 && change != .old { return PipWatchReading(handle: handle, signal: .running) }
                 switch change {

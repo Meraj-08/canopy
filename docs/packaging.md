@@ -160,8 +160,11 @@ Automatic updating is **not** shipped yet. Perform upgrades manually:
 Canopy provides a repeatable local command to package and verify a compressed
 read-only `UDZO` `.dmg` containing `Canopy.app` (and `FieldNotes.app` when
 present), an `/Applications` shortcut symlink, and a `.sha256` sidecar. It
-reuses `scripts/bundle.sh --verify-only --verify-manifest --require-python --check-notary --json`
-and never installs, opens Finder, modifies Keychain/trust settings, signs, or
+checks each included app against the requested signing mode using
+`scripts/bundle.sh --verify-only --optional-fieldnotes --verify-manifest --require-python --check-notary --json`.
+Build and dry-run inputs must be trusted because they probe the bundled Python version.
+Mounted images use `--metadata-only` to avoid executing payload binaries.
+The packager never installs, opens Finder, modifies Keychain/trust settings, signs, or
 hits the network.
 
 ```bash

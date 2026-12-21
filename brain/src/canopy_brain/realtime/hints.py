@@ -1,8 +1,7 @@
 """Opt-in realtime intelligence controller producing scoped incremental written hints for Pip.
 
-Prioritizes a single production provider path: Google Gemini Live (BidiGenerateContent)
-with strict written-only output (`responseModalities: ["TEXT"]`). Grok/xAI and audio
-playback are explicitly disallowed.
+The dedicated question path uses one HTTPS generateContent request. Separately
+negotiated media sessions use a streaming bridge. Both yield display-only text.
 
 Hard invariants:
 - Off by default. Requires `enabled=True`, `explicit_consent=True`, `allow_cloud=True`,
@@ -26,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import os
 import time
 import unicodedata
 import uuid
@@ -35,6 +35,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 from urllib.parse import urlsplit, urlunsplit
 
+import httpx
 import websockets
 
 from ..egress.policy import EgressPolicy, EgressViolation
@@ -54,6 +55,8 @@ SUPPORTED_HINTS_VENDORS: frozenset[str] = frozenset({"gemini"})
 BLOCKED_HINTS_VENDORS: frozenset[str] = frozenset({"grok", "xai"})
 DEFAULT_HINTS_PROVIDER = "gemini:gemini-2.5-flash"
 HINTS_CAPABILITY = "realtime.hints.v1"
+WRITTEN_PROVIDER = "gemini:gemini-3.5-flash-lite"
+WRITTEN_URL = "https://generativelanguage.googleapis.com/v1beta/models/" + WRITTEN_PROVIDER.split(":")[1] + ":generateContent"
 TEXT_HINT_CAPABILITY = "realtime.hints.text.v1"
 
 HINTS_SYSTEM_INSTRUCTION = (
@@ -179,6 +182,11 @@ class RealtimeHintsConfig:
         if not self.explicit_consent:
             raise HintsConsentError("Explicit user consent is required to start realtime hints")
         vendor, model = _parse_provider_route(self.provider)
+        if self.allow_screen_frames and (
+            not self.target_app or not self.scope_id or type(self.window_id) is not int or self.window_id <= 0
+            or type(self.display_id) is not int or self.display_id <= 0
+        ):
+            raise HintsConsentError("Screen hints require a complete window binding")
         if local_only:
             raise EgressViolation("Local-only privacy mode blocks remote Gemini Live hints")
         if not self.allow_cloud:
@@ -376,6 +384,8 @@ class RealtimeHintsController:
         self._audio_queue: deque[dict[str, Any]] = deque()
         self._cancel_queue: deque[dict[str, Any]] = deque()
         self._parent_reservation: Any | None = None
+        self._dispatched = False
+        self._question_only = False
 
         self._partial_buffer: list[str] = []
         self._active_hint_id: str | None = None
@@ -460,7 +470,10 @@ class RealtimeHintsController:
             return
         self._parent_reservation = None
         if self.parent_budget is not None:
-            self.parent_budget.release(res, reason=reason)
+            if self._dispatched:
+                self.parent_budget.mark_pending(res, reason=reason)
+            else:
+                self.parent_budget.release(res, reason=reason)
 
     def _settle_parent_budget(self, in_tokens: int, out_tokens: int) -> None:
         res = self._parent_reservation
@@ -494,12 +507,20 @@ class RealtimeHintsController:
         self.bytes_sent += n
         return True
 
+    def _mark_dispatched(self) -> None:
+        self._dispatched = True
+        self.bridge.mark_turn_dispatched()
+
     async def _send_json_raw(self, payload: dict[str, Any], *, enforce_limit: bool = True) -> bool:
         if self._ws is None:
             return False
         encoded = json.dumps(payload, separators=(",", ":"))
         if enforce_limit and not self._account_outbound_bytes(encoded):
             return False
+        if "realtimeInput" in payload:
+            if self.state != RealtimeSessionState.ACTIVE:
+                return False
+            self._mark_dispatched()
         await self._ws.send(encoded)
         return True
 
@@ -519,7 +540,7 @@ class RealtimeHintsController:
         """One reviewed text turn only. Never reuse the planner or attach context."""
         if (self.parent_budget is None or self.state != RealtimeSessionState.READY
                 or self.turns_started or self.config.allow_audio_input or self.config.allow_screen_frames
-                or self.provider_name != DEFAULT_HINTS_PROVIDER
+                or not self._question_only or self.provider_name != WRITTEN_PROVIDER
                 or not isinstance(question, str) or not question.strip()
                 or len(question.encode()) > 512
                 or any(unicodedata.category(ch).startswith("C") for ch in question)):
@@ -528,11 +549,39 @@ class RealtimeHintsController:
         _, findings = self.injection_guard.quarantine(question)
         if scrubbed != question or findings or self.begin_turn() is None:
             raise HintsConsentError("Question blocked")
-        if not await self._send_json_raw({"clientContent": {
-            "turns": [{"role": "user", "parts": [{"text": question}]}],
-            "turnComplete": True,
-        }}):
-            raise HintsConsentError("Question unavailable")
+        self.egress_policy.validate_url(WRITTEN_URL, vendor=self._vendor)
+        key = os.environ.get(self.config.key_env, "").strip()
+        if not key:
+            raise HintsConsentError("Gemini access required")
+        body = json.dumps({
+            "systemInstruction": {"parts": [{"text": HINTS_SYSTEM_INSTRUCTION}]},
+            "contents": [{"role": "user", "parts": [{"text": question}]}],
+            "generationConfig": {"responseModalities": ["TEXT"],
+                                 "maxOutputTokens": self.config.max_out_tokens_per_turn},
+        })
+        if not self._account_outbound_bytes(body):
+            raise HintsConsentError("Question exceeds byte limit")
+        async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=20) as client:
+            self._mark_dispatched()
+            async with client.stream("POST", WRITTEN_URL, content=body,
+                                     headers={"x-goog-api-key": key, "Content-Type": "application/json"}) as response:
+                response.raise_for_status()
+                data = bytearray()
+                async for chunk in response.aiter_bytes():
+                    self.bytes_received += len(chunk)
+                    if self.bytes_received > self.config.max_inbound_bytes:
+                        raise ValueError("Oversized written response")
+                    data.extend(chunk)
+        candidate, = json.loads(data)["candidates"]
+        parts = candidate["content"]["parts"]
+        if (candidate.get("finishReason") != "STOP" or not parts
+                or any(set(part) - {"text", "thoughtSignature"} or not isinstance(part.get("text"), str)
+                       for part in parts)):
+            raise ValueError("Expected a final text response")
+        self._partial_buffer.append("".join(part["text"] for part in parts))
+        await self._flush_hint(turn_complete=True, expected_epoch=0, expected_gen=1)
+        if not self.hints_emitted:
+            raise ValueError("Empty written response")
 
     async def start(
         self,
@@ -541,9 +590,23 @@ class RealtimeHintsController:
         url_override: str | None = None,
         question_only: bool = False,
     ) -> dict[str, Any]:
-        """Validate consent/egress/budget, connect WebSocket, send text-only setup, await ready."""
+        """Validate consent and budget. Only media sessions open a streaming connection."""
         self.config.validate(local_only=self.egress_policy.local_only_mode)
         self._check_budget_headroom()
+
+        if question_only:
+            if (self.provider_name != WRITTEN_PROVIDER or self.config.allow_audio_input
+                    or self.config.allow_screen_frames or self.parent_budget is None):
+                raise HintsConsentError("Invalid text-only route")
+            self.egress_policy.validate_url(WRITTEN_URL, vendor=self._vendor)
+            self._question_only = True
+            self.bridge.state = RealtimeSessionState.CONNECTING
+            await self._emit_state("connecting")
+            self.bridge.mark_ready()
+            self._started_at_ns = time.monotonic_ns()
+            self._timer_task = asyncio.create_task(self._duration_guard_loop())
+            await self._emit_state("ready")
+            return self.state_payload("ready")
 
         if url_override is not None:
             # Used for local loopback fixture servers only; still validated by EgressPolicy.
@@ -553,13 +616,6 @@ class RealtimeHintsController:
             url, headers = self._resolve_ws_url_and_headers()
 
         setup_payload = self.bridge.prepare_setup(system_instruction, url=url)
-        if question_only:
-            # No tools or media in the dedicated question session.
-            setup_payload["setup"].pop("tools", None)
-            setup_payload["setup"]["generationConfig"]["maxOutputTokens"] = self.config.max_out_tokens_per_turn
-            if self.feature_budget.estimate_usd(self._vendor, self.config.max_in_tokens_per_turn,
-                                                self.config.max_out_tokens_per_turn) > self.feature_budget.max_usd:
-                raise BudgetExceededError("Insufficient hint budget")
         await self._emit_state("connecting")
 
         try:
@@ -610,10 +666,11 @@ class RealtimeHintsController:
 
     def begin_turn(self) -> int | None:
         """Reserve both feature and parent budgets and open a new hint generation."""
-        if self.bridge.state == RealtimeSessionState.STOPPED or self._closing:
+        if self.state not in (RealtimeSessionState.READY, RealtimeSessionState.ACTIVE) or self._closing:
             return None
-        if self.turns_started >= self.config.max_turns_per_session:
+        if self.state != RealtimeSessionState.READY or self.turns_started >= self.config.max_turns_per_session:
             return None
+        self._dispatched = False
         self._reserve_parent_budget()
         try:
             gen = self.bridge.begin_turn(
@@ -640,7 +697,7 @@ class RealtimeHintsController:
         """Queue authorized PCM16 input-only audio with bounded coalescing backpressure."""
         if not (self.config.allow_audio_input and mic_authorized):
             return False
-        if self.bridge.state == RealtimeSessionState.STOPPED or self._closing:
+        if self.state not in (RealtimeSessionState.READY, RealtimeSessionState.ACTIVE) or self._closing:
             return False
         if not pcm16:
             return False
@@ -680,9 +737,9 @@ class RealtimeHintsController:
             return False
         if not (self.config.allow_screen_frames and screen_authorized):
             return False
-        if self.bridge.state == RealtimeSessionState.STOPPED or self._closing:
+        if self.state not in (RealtimeSessionState.READY, RealtimeSessionState.ACTIVE) or self._closing:
             return False
-        if observation_id is not None and self.config.scope_id and observation_id != self.config.scope_id:
+        if observation_id != self.config.scope_id:
             self.on_scope_change(self.config.target_app, observation_id, self.config.window_id)
             return False
         if not jpeg:
@@ -704,7 +761,7 @@ class RealtimeHintsController:
         return True
 
     def trigger_barge_in(self, reason: str = "barge_in") -> dict[str, Any]:
-        """Synchronously revoke active hint turn, purge buffers, release budget, queue cancel."""
+        """Revoke the turn, preserve uncertain charges, purge buffers and queue cancellation."""
         self._reset_partial_buffer()
         self._audio_queue.clear()
         self._release_parent_budget(reason)
@@ -720,6 +777,7 @@ class RealtimeHintsController:
         active_app: str | None,
         scope_id: str | None,
         window_id: int | None,
+        display_id: int | None = None,
     ) -> bool:
         """Invalidate and revoke hint stream when the bound app/scope/window changes.
 
@@ -730,7 +788,8 @@ class RealtimeHintsController:
         app_changed = self.config.target_app is not None and active_app != self.config.target_app
         scope_changed = self.config.scope_id is not None and scope_id != self.config.scope_id
         window_changed = self.config.window_id is not None and window_id != self.config.window_id
-        if app_changed or scope_changed or window_changed:
+        display_changed = self.config.display_id is not None and display_id != self.config.display_id
+        if app_changed or scope_changed or window_changed or display_changed:
             self.scope_invalidations += 1
             self.last_stop_reason = "scope_invalidated"
             self._reset_partial_buffer()
@@ -844,7 +903,7 @@ class RealtimeHintsController:
         try:
             while self._ws is not None and not self._closing and self.bridge.state != RealtimeSessionState.STOPPED:
                 raw = await self._ws.recv()
-                if self._closing or self.bridge.state == RealtimeSessionState.STOPPED:
+                if self._closing or self.state in (RealtimeSessionState.STOPPED, RealtimeSessionState.INTERRUPTED):
                     break
                 raw_str = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw
                 self.bytes_received += len(raw_str.encode("utf-8"))
@@ -870,8 +929,8 @@ class RealtimeHintsController:
                 if kind == "barge_in":
                     self._reset_partial_buffer()
                     self._release_parent_budget("server_interrupted")
-                    await self._emit_state("interrupted")
-                    continue
+                    await self.stop("server_interrupted")
+                    return
                 if kind == "tool_proposals":
                     # Never execute tool calls or partial actions from realtime hints.
                     drained = self.bridge.consume_pending_proposals()

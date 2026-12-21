@@ -3,7 +3,7 @@ import Foundation
 /// One turn on a dedicated authenticated socket. Nothing here enters BrainServerEvent
 /// or the desktop dispatch path, even if a provider returns command-shaped data.
 struct WrittenHint {
-    static let provider = "gemini:gemini-2.5-flash"
+    static let provider = "gemini:gemini-3.5-flash-lite"
     let session: String
     private var ready = false
     private var hintID: String?

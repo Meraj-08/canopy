@@ -201,6 +201,68 @@ class ReceiptBenchmarkTests(unittest.TestCase):
         report = bench.report(bench.load_results(first, workload) + bench.load_results(second, workload))
         self.assertEqual((report["attempted"], report["rejected"]), (6, 0))
 
+    def test_untimed_dispatch_still_bounds_readback_by_previous_dispatch(self):
+        workload = {
+            "ordered": {
+                "outcome": "complete",
+                "steps": [
+                    {"id": "write", "target": "doc:1", "effect_id": "body"},
+                    {"id": "save", "target": "doc:1", "effect_id": "saved"},
+                ],
+            }
+        }
+        attempt = {
+            "id": "impossible-handoff",
+            "scenario": "ordered",
+            "outcome": "complete",
+            "started_ms": 0,
+            "steps": [
+                {
+                    "id": "write",
+                    "dispatches": [{"target": "doc:1", "effect_id": "body", "dispatched_ms": 20}],
+                    "readback": {"target": "doc:1", "effect_id": "body", "matched": True, "verified_ms": 30},
+                },
+                {
+                    "id": "save",
+                    "dispatches": [{"target": "doc:1", "effect_id": "saved"}],
+                    "readback": {"target": "doc:1", "effect_id": "saved", "matched": True, "verified_ms": 10},
+                },
+            ],
+        }
+        result = bench.load_results(packet(attempt), workload)[0]
+        self.assertEqual(result.outcome, "rejected")
+        self.assertIn("invalid_timing", result.issues)
+        self.assertNotIn("first_verified_action_ms", result.measurements)
+
+    def test_legacy_milestones_preserve_engine_admission_origin(self):
+        raw_attempt = {
+            "scenario": "calculator",
+            "evidenceMatched": True,
+            "receipt": {
+                "version": 2,
+                "id": "origin-check",
+                "phase": "complete",
+                "actions": 1,
+                "observations": 4,
+                "dispatchCertainty": "observed_effect",
+                "timeline": [
+                    {"index": 0, "phase": "started", "milliseconds": 5},
+                    {"index": 1, "phase": "observing", "milliseconds": 8},
+                    {"index": 1, "phase": "dispatching", "milliseconds": 12},
+                    {"index": 1, "phase": "verified", "milliseconds": 20},
+                    {"index": 2, "phase": "observing", "milliseconds": 21},
+                    {"index": 2, "phase": "verified", "milliseconds": 22},
+                    {"index": 3, "phase": "observing", "milliseconds": 23},
+                    {"index": 3, "phase": "verified", "milliseconds": 24},
+                    {"index": 3, "phase": "complete", "milliseconds": 25},
+                ],
+            },
+        }
+        result = bench.score_legacy(raw_attempt)
+        self.assertEqual(result.outcome, "historical_match")
+        self.assertEqual(result.measurements["engine_terminal_ms"], 25)
+        self.assertEqual(result.measurements["engine_first_dispatched_goal_verified_ms"], 20)
+
 
 if __name__ == "__main__":
     unittest.main()

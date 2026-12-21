@@ -1064,7 +1064,7 @@ final class LiveSessionController: ObservableObject {
            scope.invalidationReason(comparedTo: frame.scope) == nil, stream.isCurrent(frame) {
             executor.bindVisualFrame(frame, stream: stream)
             let binding = executor.currentCaptureBinding
-            frameProbe = WindowPlanProbe(frame)
+            frameProbe = WindowPlanProbe(frame, layoutRevision: stream.currentLayoutRevision)
             if let voiceQuery {
                 try await conn.replyToVoiceQuery(
                     voiceQuery,
@@ -1659,7 +1659,7 @@ final class LiveSessionController: ObservableObject {
                 var invalid = executor.pollInvalidation(mode: self.activeMode)
                 if !invalid, .now >= nextSample, let probe = self.frameProbe, let stream = self.windowStream {
                     nextSample = .now + .milliseconds(500)
-                    invalid = !stream.owns(probe)
+                    invalid = !stream.owns(probe) || stream.hasPixelConflict(with: probe)
                     var candidate = stream.latest()
                     if !invalid, !stream.isStreaming {
                         let revision = self.observationGeneration

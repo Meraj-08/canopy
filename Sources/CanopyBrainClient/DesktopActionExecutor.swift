@@ -823,12 +823,15 @@ public final class DesktopActionExecutor {
             return .refused("Execution revoked")
         }
         guard let grant, let broker = ExecutionBroker.shared else { return .refused("Execution disabled") }
+        let sourceBundle = app?.bundleIdentifier
         do {
-            try broker.consume(grant, command: action.id, body: action.signedContent(signature: sessionID))
+            try broker.consumeDesktopAction(grant, action: action, sessionID: sessionID, sourceBundle: sourceBundle)
         } catch { return .refused("Missing or spent native grant") }
         let result = await dispatch(action, sessionID: sessionID, mode: mode, authority: authority)
         if result.verified { authority.verified() }
-        broker.returned(grant, result: result)
+        let destination = action.args.target.flatMap { DesktopAppLauncher.applications[$0.lowercased()] }
+        broker.returned(grant, result: result, verifiedAppTransition: action.kind == "open" &&
+            sourceBundle != nil && destination != nil && sourceBundle != destination)
         return result
     }
 
@@ -1141,12 +1144,21 @@ public final class DesktopActionExecutor {
                         let baseline = AXEditorIdentity(pid: target.processIdentifier, scope: scopeID,
                             window: window, field: field, focus: focused, selection: selection, text: prior,
                             writeAttribute: attribute)
-                        return baseline == lease.identity && lease.permits(action, mode: mode, bundle: bundle,
-                            current: editorIdentity(lease.review))
+                        guard baseline == lease.identity, lease.permits(action, mode: mode, bundle: bundle,
+                            current: editorIdentity(lease.review)) else { return false }
                     }
-                    return field.accepts(attribute) && field.editorText?.utf8.elementsEqual(prior.utf8) == true &&
-                        field.selectedRange == selection && root.element(kAXFocusedUIElementAttribute) == field &&
-                        stillCurrent()
+                    if inserting && attribute == kAXValueAttribute {
+                        // The AX walk above may have raced with user typing in
+                        // Background. Check the emptiness evidence last.
+                        guard stillCurrent(), field.accepts(attribute),
+                              AXEditorEvidence.isEmptyInsertion(selection: field.selectedRange, text: field.editorText)
+                        else { return false }
+                        return lease.map { .now < $0.expires } ?? true
+                    }
+                    if let lease { return .now < lease.expires }
+                    return field.accepts(attribute) && stillCurrent() &&
+                        root.element(kAXFocusedUIElementAttribute) == field &&
+                        field.editorText?.utf8.elementsEqual(prior.utf8) == true && field.selectedRange == selection
                 }, write: {
                     guard AXUIElementSetAttributeValue(field, attribute as CFString, replacement as CFString) == .success
                     else { return false }
