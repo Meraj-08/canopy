@@ -26,12 +26,13 @@ struct VoiceDraftReviewTests {
         let original = try #require(first)
         let changed = DesktopTarget(pid: pid, bundle: "com.apple.TextEdit", window: nil)
         let id = UUID()
-        let binding = VoiceDraftBinding(recording: id, captureGeneration: 7, target: original)
-        #expect(binding.matches(recording: id, generation: 7, target: original))
-        #expect(!binding.matches(recording: id, generation: 8, target: original))
-        #expect(!binding.matches(recording: UUID(), generation: 7, target: original))
-        #expect(!binding.matches(recording: id, generation: 7, target: changed))
-        #expect(!binding.matches(recording: id, generation: 7, target: nil))
+        let binding = VoiceDraftBinding(recording: id, captureGeneration: 7, screenGeneration: 4, target: original)
+        #expect(binding.matches(recording: id, generation: 7, screenGeneration: 4, target: original))
+        #expect(!binding.matches(recording: id, generation: 8, screenGeneration: 4, target: original))
+        #expect(!binding.matches(recording: UUID(), generation: 7, screenGeneration: 4, target: original))
+        #expect(!binding.matches(recording: id, generation: 7, screenGeneration: 5, target: original))
+        #expect(!binding.matches(recording: id, generation: 7, screenGeneration: 4, target: changed))
+        #expect(!binding.matches(recording: id, generation: 7, screenGeneration: 4, target: nil))
     }
 
     @Test func editsStayOnTheSupportedLocalCommandPath() {

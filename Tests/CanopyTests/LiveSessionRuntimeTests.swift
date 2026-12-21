@@ -49,6 +49,63 @@ struct LiveSessionRuntimeTests {
         #expect(activity == .reply && !activity.hidesSessionDetails)
     }
 
+    @Test func currentOfferRefusalLeavesExistingDraftAndStaleOffersAreSilent() {
+        let session = LiveSessionController(defaults: settings, foreground: { nil })
+        defer { settings.removePersistentDomain(forName: domain) }
+        session.isLiveStreaming = true
+        let recording = UUID()
+        session.draft.text = "An unsent goal"
+        let before = session.statusLine
+        session.presentVoiceDraftOffer(.calculator, recording: UUID(), currentRecording: recording) {
+            Issue.record("A stale recording must not check eligibility")
+            return true
+        }
+        #expect(session.statusLine == before)
+
+        session.presentVoiceDraftOffer(.calculator, recording: recording, currentRecording: recording) { true }
+        #expect(session.voiceDraftReview.stage == .idle)
+        #expect(session.draft.text == "An unsent goal")
+        #expect(session.statusLine.contains("Repeat"))
+        #expect(session.companion.statusText == session.statusLine)
+
+        session.draft.text = ""
+        session.presentVoiceDraftOffer(.calculator, recording: recording, currentRecording: recording) { false }
+        #expect(session.voiceDraftReview.stage == .idle)
+        #expect(session.draft.text.isEmpty && session.statusLine.contains("Repeat"))
+    }
+
+    @Test func expiryDiscardSupersessionAndStopRemoveTheVoiceOffer() {
+        let session = LiveSessionController(defaults: settings, foreground: { nil })
+        defer { settings.removePersistentDomain(forName: domain) }
+        session.isLiveStreaming = true
+        let recording = UUID()
+        func offer() {
+            session.presentVoiceDraftOffer(.calculator, recording: recording, currentRecording: recording) { true }
+            #expect(session.voiceDraftReview.stage == .available)
+            #expect(session.draft.text.isEmpty && session.statusLine.contains("suggestion"))
+        }
+
+        offer()
+        session.expireVoiceDraft(now: ContinuousClock.now.advanced(by: .seconds(21)))
+        #expect(session.voiceDraftReview.stage == .idle && session.statusLine.contains("Repeat"))
+        #expect(session.companion.statusText == session.statusLine)
+
+        offer()
+        session.discardVoiceDraft()
+        #expect(session.voiceDraftReview.stage == .idle && session.statusLine.contains("Repeat"))
+        #expect(session.companion.statusText == session.statusLine)
+
+        offer()
+        session.updateVoiceFeedback("Try a quieter spot.")
+        #expect(session.voiceDraftReview.stage == .idle && session.statusLine == "Try a quieter spot.")
+        #expect(session.companion.statusText == session.statusLine)
+
+        offer()
+        session.emergencyStop(reason: "Stopped")
+        #expect(session.voiceDraftReview.stage == .idle && session.statusLine == "Stopped")
+        #expect(!session.isLiveStreaming && session.draft.text.isEmpty)
+    }
+
     @Test func demoReflectsSelectedPlannerWithoutPromotingTheMode() {
         let defaults = settings
         defer { defaults.removePersistentDomain(forName: domain) }

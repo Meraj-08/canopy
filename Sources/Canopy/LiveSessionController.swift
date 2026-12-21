@@ -50,6 +50,8 @@ final class LiveSessionController: ObservableObject {
     private var voiceDraftBinding: VoiceDraftBinding?
     private var removeVoiceDraftFocus: (() -> Void)?
     private var voiceDraftActivationObserver: NSObjectProtocol?
+    private static let voiceDraftPrompt = "Review the voice suggestion or type your request."
+    private static let voiceDraftRetry = "I couldn’t verify the words. Repeat after “Canopy” or type your request."
     private var interruptedEdit: InterruptedEdit?
     private var voiceWatch: Task<Void, Never>?
     private var lastAudio = ContinuousClock.now
@@ -861,7 +863,8 @@ final class LiveSessionController: ObservableObject {
         }
     }
 
-    private func endSharing() {
+    private func endSharing(revokeVoiceDraft: Bool = true) {
+        if screenCaptureEnabled && revokeVoiceDraft { revokeVoiceDraftRecovery() }
         writtenHints.cancel()
         windowStream?.close()
         windowStream = nil
@@ -904,6 +907,7 @@ final class LiveSessionController: ObservableObject {
             statusLine = "Grant Screen Recording permission in Setup to share a window"
             return
         }
+        revokeVoiceDraftRecovery()
         windowStream = WindowFrameStream(target: target, authorized: { [weak self] in
             guard let self, self.screenCaptureEnabled, self.hudVisible != false,
                   self.authority?.isActive == true else { return false }
@@ -961,7 +965,6 @@ final class LiveSessionController: ObservableObject {
     }
 
     func emergencyStop(reason: String = "Stopped (Esc×2)", interrupted: Bool = false) {
-        revokeVoiceDraftRecovery()
         writtenHints.cancel()
         authority?.revoke()
         clearLesson()
@@ -983,7 +986,7 @@ final class LiveSessionController: ObservableObject {
         voiceWatch?.cancel()
         requestedVoice = nil
         micEnabled = false
-        endSharing()
+        endSharing(revokeVoiceDraft: false)
         taskStarted = false
         observationWatch?.cancel()
         observationWatch = nil
@@ -1006,6 +1009,7 @@ final class LiveSessionController: ObservableObject {
         Task.detached { await activeConn?.stopAndDisconnect() }
         inputDriver.releaseAllHeldInputs()
         audio.stop()
+        revokeVoiceDraftRecovery()
         inputDriver.removeEscapeMonitors()
         annotationStore.clearAll()
         companion.transition(to: .stopped, text: reason)
@@ -1414,8 +1418,8 @@ final class LiveSessionController: ObservableObject {
                     guard let self, self.requestedVoice == route, current == self.mediaGeneration else { return }
                     if self.voiceDraftBinding != nil && !self.voiceDraftPrivacyAllowed {
                         self.revokeVoiceDraftRecovery()
-                    } else if self.voiceDraftReview.stage != .idle && !self.voiceDraftReview.isCurrent(now: .now) {
-                        self.discardVoiceDraft()
+                    } else {
+                        self.expireVoiceDraft(now: .now)
                     }
                     guard self.lastAudio.duration(to: .now) < .seconds(3),
                           self.voiceChoice.liveRoute(recording: route.recording) == route else {
@@ -1712,16 +1716,12 @@ final class LiveSessionController: ObservableObject {
             break
 
         case .voiceFeedback(let message):
-            if voiceDraftReview.stage == .available { discardVoiceDraft() }
-            presentVoiceFeedback(message)
+            updateVoiceFeedback(message)
 
         case .voiceDraftOffer(let recording, let command):
-            guard let binding = currentVoiceDraftBinding(), recording == binding.recording,
-                  !isRunning, !nativeActionPending, !reviewedVoice.isActive,
-                  draft.pendingTranscript == nil, draft.text.isEmpty,
-                  voiceDraftReview.stage != .editing else { return }
-            voiceDraftReview.offer(command, now: .now)
-            presentVoiceFeedback("Review the voice suggestion or type your request.")
+            presentVoiceDraftOffer(command, recording: recording, currentRecording: confirmedVoice?.recording) {
+                self.currentVoiceDraftBinding()?.recording == recording
+            }
 
         case .error(let msg):
             overlayController.clearGuidance()
@@ -1752,7 +1752,8 @@ final class LiveSessionController: ObservableObject {
               WindowCaptureScope.focused(pid: target.pid, bundle: target.bundle, observedWindow: window) != nil else {
             return false
         }
-        let binding = VoiceDraftBinding(recording: route.recording, captureGeneration: mediaGeneration, target: target)
+        let binding = VoiceDraftBinding(recording: route.recording, captureGeneration: mediaGeneration,
+                                        screenGeneration: screenGeneration, target: target)
         guard let remove = PipWatchFocus.install(pid: target.pid, observeElement: true, changed: { [weak self] in
             guard let self, self.voiceDraftBinding == binding else { return }
             self.revokeVoiceDraftRecovery()
@@ -1774,12 +1775,34 @@ final class LiveSessionController: ObservableObject {
     private func currentVoiceDraftBinding(recheckPrivacy: Bool = false) -> VoiceDraftBinding? {
         guard voiceDraftPrivacyAllowed, isLiveStreaming, micEnabled, authority?.isActive == true,
               let binding = voiceDraftBinding, boundTarget == binding.target, let window = binding.target.window,
-              binding.matches(recording: confirmedVoice?.recording, generation: mediaGeneration, target: foreground())
+              binding.matches(recording: confirmedVoice?.recording, generation: mediaGeneration,
+                              screenGeneration: screenGeneration, target: foreground())
         else { return nil }
         if recheckPrivacy && WindowCaptureScope.focused(
             pid: binding.target.pid, bundle: binding.target.bundle, observedWindow: window
         ) == nil { return nil }
         return binding
+    }
+
+    func presentVoiceDraftOffer(_ command: VoiceDraftCommand, recording: UUID, currentRecording: UUID?,
+                                canStage: () -> Bool) {
+        guard isLiveStreaming, recording == currentRecording else { return }
+        guard !isRunning, !nativeActionPending, !reviewedVoice.isActive, draft.pendingTranscript == nil,
+              draft.text.isEmpty, voiceDraftReview.stage != .editing, canStage() else {
+            updateVoiceFeedback(Self.voiceDraftRetry)
+            return
+        }
+        voiceDraftReview.offer(command, now: .now)
+        presentVoiceFeedback(Self.voiceDraftPrompt)
+    }
+
+    func updateVoiceFeedback(_ message: String) {
+        presentVoiceFeedback(message)
+        if voiceDraftReview.stage == .available { discardVoiceDraft() }
+    }
+
+    func expireVoiceDraft(now: ContinuousClock.Instant) {
+        if !voiceDraftReview.isCurrent(now: now) { discardVoiceDraft() }
     }
 
     func revealVoiceDraft() -> Bool {
@@ -1802,6 +1825,11 @@ final class LiveSessionController: ObservableObject {
             draft.resetVoiceReview()
         }
         voiceDraftReview = VoiceDraftReview()
+        if statusLine == Self.voiceDraftPrompt { statusLine = Self.voiceDraftRetry }
+        if companion.statusText == Self.voiceDraftPrompt {
+            companion.displayVoiceFeedback(Self.voiceDraftRetry)
+            overlayController.update(annotations: annotationStore.items, companion: companion)
+        }
     }
 
     private func revokeVoiceDraftRecovery() {

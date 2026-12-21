@@ -31,9 +31,11 @@ struct VoiceDraftReview {
 struct VoiceDraftBinding: Equatable {
     let recording: UUID
     let captureGeneration: Int
+    let screenGeneration: Int
     let target: DesktopTarget
 
-    func matches(recording: UUID?, generation: Int, target: DesktopTarget?) -> Bool {
-        self.recording == recording && self.captureGeneration == generation && self.target == target
+    func matches(recording: UUID?, generation: Int, screenGeneration: Int, target: DesktopTarget?) -> Bool {
+        self.recording == recording && self.captureGeneration == generation &&
+            self.screenGeneration == screenGeneration && self.target == target
     }
 }
