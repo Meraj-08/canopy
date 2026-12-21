@@ -492,6 +492,7 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
     remaining = iter(receipts)
     scope = None
     placements = {}
+    calculator_display = None
     for index, clause in enumerate(clauses):
         part = clause.lower()
         if not part:
@@ -524,6 +525,26 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
             # An unquoted app name can itself be the dictated text.
             destination = _WRITE_TARGET.search(part)
             target = _APPS[destination[1]] if destination else None
+            number = re.fullmatch(r"enter ([0-9]{1,9})(?: (?:in|into|to) (?:the )?calculator)?", part)
+            if number and (target or scope or receipts[0]["before"]) == "com.apple.calculator":
+                scope = "com.apple.calculator"
+                # A nonzero initial display can already supply the leading digits.
+                display = ""
+                for digit in remaining:
+                    if digit["action"] != "reviewed_click" or digit["after"] != scope:
+                        continue
+                    value = digit.get("effect")
+                    if (not isinstance(value, str) or not value or not number[1].startswith(value)
+                            or digit.get("target") != value[-1]
+                            or (display and value != display + digit["target"])):
+                        return False
+                    display = value
+                    if display == number[1]:
+                        break
+                if display != number[1]:
+                    return False
+                calculator_display = display
+                continue
             actions = _WRITES
         elif re.match(r"^(?:maximize|maximise|full screen|fullscreen)\b", part):
             actions = _LAYOUT
@@ -555,6 +576,11 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
             return False
         if row["action"] in _LAYOUT:
             placements[row["after"]] = (row["action"], row.get("position"))
+    if calculator_display is not None:
+        last_digit = next(r for r in reversed(receipts)
+                          if r["action"] == "reviewed_click" and r["after"] == "com.apple.calculator")
+        if last_digit.get("effect") != calculator_display:
+            return False
     # A later move can undo a verified placement. Check the last one per app.
     for app, expected in placements.items():
         last = next(r for r in reversed(receipts) if r["after"] == app and r["action"] in _LAYOUT)

@@ -56,7 +56,7 @@ Choose **Drive**, enable confirmations, and share the foreground window with the
 The following commands describe planner proposals in top-left JPEG pixels. The second point is an absolute endpoint. Each proposal requires an authenticated local session with `visual.review.v1`, a signed single-use permit and a fresh image matching the preview before and after approval.
 
 - `reviewed_click X Y "7" "17"` requires a visible Calculator keypad digit and an initial display of 1. Local text recognition must see 17 after the click. Only simple integer displays qualify.
-- `reviewed_click X Y "Show Sidebar" "Hide Sidebar"` requires a unique, visible reversible view control in Finder, TextEdit or Preview. The inverse title must appear at the target.
+- `reviewed_click X Y "Show Sidebar" "Hide Sidebar"` requires a unique, visible reversible view control in Finder, TextEdit or Preview. The hit must resolve to an enabled Accessibility button with that exact title outside file rows and document content. The inverse title must appear at the target.
 - `reviewed_drag X Y END_X END_Y "selection" "sample"` selects text in a focused TextEdit text area. Aim at the first and last characters, inclusively. Canopy checks the exact range and confirms the document text stayed unchanged.
 - `reviewed_drag X Y END_X END_Y "Zoom" "75"` adjusts an accessible horizontal presentation slider from its current position to the marked percentage. Canopy reads the value back.
 

@@ -51,6 +51,22 @@ class GesturePolicyTests(unittest.TestCase):
         self.assertEqual(receipt(parse_command(SLIDER), APP, APP, "verified", "")["percent"], 75)
         self.assertEqual(receipt(parse_command(DIGIT), CALC, CALC, "verified", "")["effect"], "123")
 
+    def test_calculator_entry_matches_only_scoped_display_and_digit(self):
+        goal = "Enter 7 in Calculator"
+        evidence = "Calculator display matched the reviewed number"
+        def digit(key, value, app=CALC):
+            return receipt(parse_command(f"reviewed_click 34 91 {key} {value}"), app, app, evidence, goal)
+
+        seven = digit(7, 7)
+        self.assertTrue(_evidence_covers_goal(goal, [seven], CALC))
+        self.assertTrue(_evidence_covers_goal("Enter 17 in Calculator", [digit(1, 1), digit(7, 17)], CALC))
+        self.assertFalse(_evidence_covers_goal(goal, [digit(7, 17)], CALC))
+        self.assertFalse(_evidence_covers_goal(goal, [seven, digit(8, 78)], CALC))
+        self.assertFalse(_evidence_covers_goal(goal, [{**seven, "target": "8"}], CALC))
+        self.assertFalse(_evidence_covers_goal(goal, [digit(7, 7, APP)], APP))
+        self.assertFalse(_evidence_covers_goal("Enter 7 in TextEdit", [seven], CALC))
+        self.assertFalse(_evidence_covers_goal("Enter 7 in TextEdit", [digit(7, 7, APP)], APP))
+
     def test_slider_goal_requires_exact_percentage_and_not_selection(self):
         goal = "Set the zoom to 75%"
         row = receipt(parse_command(SLIDER.replace("Icon Size", "Zoom")), APP, APP,

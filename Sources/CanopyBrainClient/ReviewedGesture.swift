@@ -222,8 +222,55 @@ extension GesturePreview {
         return false
     }
 
+    /// The path is ordered from the hit up to (but excluding) the scoped window.
+    /// An OCR label in a file row or document cannot establish a view control.
+    struct ToggleNode {
+        let role: String
+        var label = ""
+        var enabled = false
+        var containsPoint = false
+    }
+
+    func matchesTogglePath(_ path: [ToggleNode]) -> Bool {
+        guard operation == .toggle else { return false }
+        var matched = false
+        for node in path {
+            switch node.role {
+            case "AXStaticText" where !matched: continue
+            case "AXGroup": continue
+            case "AXToolbar" where matched: continue
+            case "AXButton" where !matched && node.enabled && node.containsPoint && node.label == target:
+                matched = true
+            default: return false
+            }
+        }
+        return matched
+    }
+
+    @MainActor private func toggleHit(_ hit: AXUIElement, at point: CGPoint, window: AXUIElement) -> Bool {
+        var path: [ToggleNode] = []
+        var node = hit
+        while node != window {
+            guard path.count < 10, node.element(kAXWindowAttribute) == window,
+                  !node.sensitive, node.bool("AXHidden") != true,
+                  let parent = node.element(kAXParentAttribute) else { return false }
+            let role = node.string(kAXRoleAttribute)
+            if role == kAXButtonRole {
+                guard let bounds = AXTreeCrawler.frameAttribute(node), frame.scope.bounds.contains(bounds)
+                else { return false }
+                path.append(ToggleNode(role: role, label: node.rawLabel,
+                                       enabled: node.bool(kAXEnabledAttribute) == true,
+                                       containsPoint: bounds.contains(point)))
+            } else {
+                path.append(ToggleNode(role: role))
+            }
+            node = parent
+        }
+        return matchesTogglePath(path)
+    }
+
     /// Require both WindowServer stacking and the system hit test to agree
-    /// about ownership. An AX button or a press action is not required.
+    /// about ownership. Calculator digits can still use visual-only labels.
     @MainActor func frontmost(at point: CGPoint, window: AXUIElement, passiveOverlayID: UInt32?) -> Bool {
         guard let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                     kCGNullWindowID) as? [[String: Any]],
@@ -235,6 +282,7 @@ extension GesturePreview {
               AXUIElementGetPid(hit, &pid) == .success, pid == frame.scope.pid,
               hit == window || hit.element(kAXWindowAttribute) == window,
               !hit.sensitive, hit.bool(kAXEnabledAttribute) != false else { return false }
+        if operation == .toggle { return toggleHit(hit, at: point, window: window) }
         let role = hit.string(kAXRoleAttribute)
         if role == kAXButtonRole { return hit.rawLabel.isEmpty || hit.rawLabel == target }
         return ["AXWindow", "AXGroup", "AXToolbar", "AXStaticText", "AXUnknown"].contains(role)

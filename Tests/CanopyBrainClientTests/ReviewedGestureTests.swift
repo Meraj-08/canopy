@@ -92,6 +92,29 @@ struct ReviewedGestureTests {
         #expect(!click.unobscured(at: point, rows: [row(72, owner + 1), target], passiveOverlayID: 72))
     }
 
+    @Test func viewToggleRequiresMatchingButtonOutsideContent() throws {
+        let click = try #require(try preview("Show Sidebar", "Hide Sidebar", app: "com.apple.finder"))
+        let label = GesturePreview.ToggleNode(role: "AXStaticText", label: "Show Sidebar", enabled: true)
+        let button = GesturePreview.ToggleNode(role: "AXButton", label: "Show Sidebar",
+                                               enabled: true, containsPoint: true)
+        let toolbar = GesturePreview.ToggleNode(role: "AXToolbar")
+        #expect(click.matchesTogglePath([label, button, toolbar]))
+        #expect(click.matchesTogglePath([button]))
+        #expect(!click.matchesTogglePath([label]))
+        #expect(!click.matchesTogglePath([label, .init(role: "AXRow")]))
+        #expect(!click.matchesTogglePath([label, button, .init(role: "AXCell")]))
+        #expect(!click.matchesTogglePath([label, .init(role: "AXTextArea")]))
+        var wrong = button
+        wrong.label = "Show Toolbar"
+        #expect(!click.matchesTogglePath([wrong, toolbar]))
+        var disabled = button
+        disabled.enabled = false
+        #expect(!click.matchesTogglePath([disabled, toolbar]))
+        var missed = button
+        missed.containsPoint = false
+        #expect(!click.matchesTogglePath([missed, toolbar]))
+    }
+
     @Test func uniqueDigitAndExactDisplayTransition() throws {
         let click = try #require(try preview("7", "17"))
         let key = VisualWord(text: "7", rect: CGRect(x: 140, y: 440, width: 30, height: 30))
