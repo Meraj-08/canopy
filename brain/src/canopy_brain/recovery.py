@@ -15,7 +15,7 @@ from .goal_check import (activation_targets, activation_verdict, allows_textedit
                          normalize_app, receipt, requests_document, verify_goal)
 from .guardrails import PromptInjectionGuard
 from .protocol import AXElement
-from .providers import ModelRouter
+from .providers import ImageRouteError, ModelRouter
 from .streaming_risk import StreamingRiskPipeline
 from .subscription import SUBSCRIPTION_ROUTES, SubscriptionError
 from .telemetry import DEFAULT_CLOCK_ORIGIN, AttemptTrace, now_monotonic_ns
@@ -656,6 +656,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
         return finish("timeout", "Task time limit reached")
     except SubscriptionError as exc:
         return finish("blocked", f"Subscription planner unavailable ({exc.code}).")
+    except ImageRouteError as exc:
+        return finish("blocked", str(exc))
     except (RuntimeError, PermissionError):
         return finish("failed", "Planner unavailable or budget exhausted")
     return finish("blocked", "Planning turn limit reached")
