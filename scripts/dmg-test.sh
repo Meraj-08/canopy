@@ -84,6 +84,13 @@ cat > "$STUB_BUNDLE" <<'STUB'
 #!/bin/bash
 set -euo pipefail
 SIGN_CLASS="${STUB_SIGN_CLASS:-ad-hoc}"
+extra=""
+if [[ -n "${STUB_FIELD_CLASS:-}" ]]; then
+    extra=', "FieldNotes": "'"$STUB_FIELD_CLASS"'"'
+fi
+if [[ " $* " == *" --metadata-only "* ]]; then
+    [[ -z "${METADATA_MARKER:-}" ]] || touch "$METADATA_MARKER"
+fi
 NOTARY_PASS="${STUB_NOTARY_PASS:-0}"
 WHISPER_MODE="${STUB_WHISPER_MODE:-none}"
 FORCE_FAIL="${STUB_FAIL:-0}"
@@ -98,7 +105,8 @@ cat <<EOF
   "status": "$overall",
   "repo_root": "/tmp",
   "bundle_dir": "/tmp",
-  "signing_class": "$SIGN_CLASS",
+  "signing_class": "${STUB_FIELD_CLASS:-$SIGN_CLASS}",
+  "signing_classes": {"Canopy": "$SIGN_CLASS"$extra},
   "signing_identity": "stub",
   "whisper_mode": "$WHISPER_MODE",
   "counts": {"pass": 5, "warn": 0, "fail": $fail_count},
@@ -122,6 +130,41 @@ assert_ok "dry-run succeeds on valid ad-hoc bundle" \
     env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=adhoc STUB_WHISPER_MODE=helper-only \
     "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$DMG_DRY" --mode ad-hoc --dry-run --json
 assert_ok "dry-run did not create DMG file" test ! -e "$DMG_DRY"
+
+assert_fail "Developer ID cannot be labeled ad-hoc" \
+    env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=developer-id \
+    "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$DMG_DRY" --mode ad-hoc --dry-run
+assert_fail "FieldNotes cannot mask ad-hoc Canopy in release mode" \
+    env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=ad-hoc STUB_FIELD_CLASS=developer-id STUB_NOTARY_PASS=1 \
+    "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$TMP_ROOT/mixed.dmg" --mode release --dry-run
+assert_fail "Developer ID FieldNotes fails ad-hoc mode" \
+    env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=ad-hoc STUB_FIELD_CLASS=developer-id \
+    "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$DMG_DRY" --mode ad-hoc --dry-run
+
+# Exercise real bundle verification with intentionally incomplete metadata.
+PASSIVE="$TMP_ROOT/passive"
+make_stub_bundle_dir "$PASSIVE"
+printf '#!/bin/sh\ntouch "%s"\n' "$TMP_ROOT/executed" > "$PASSIVE/Canopy.app/Contents/Resources/python/bin/python3"
+passive_report() {
+    "$SCRIPT_DIR/bundle.sh" --verify-only --metadata-only --optional-fieldnotes --bundle-dir "$PASSIVE" --json > "$TMP_ROOT/report.json" || true
+}
+passive_report
+assert_ok "passive verifier reached the runtime check" grep -q 'Version probe skipped' "$TMP_ROOT/report.json"
+assert_ok "passive verifier never executes Python payload" test ! -e "$TMP_ROOT/executed"
+assert_fail "absent optional FieldNotes skipped" grep -q 'FieldNotes' "$TMP_ROOT/report.json"
+mkdir "$PASSIVE/FieldNotes.app"
+passive_report
+assert_ok "included FieldNotes checked" grep -q 'FieldNotes' "$TMP_ROOT/report.json"
+
+LINKED="$TMP_ROOT/linked"
+mkdir "$LINKED"
+ln -s "$B_OK/Canopy.app" "$LINKED/Canopy.app"
+assert_fail "reject linked Canopy root" env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" \
+    "$DMG_SCRIPT" --bundle-dir "$LINKED" --output "$DMG_DRY" --mode ad-hoc --dry-run
+ln -s "$B_OK/Canopy.app" "$B_OK/FieldNotes.app"
+assert_fail "reject linked FieldNotes root" env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" \
+    "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$DMG_DRY" --mode ad-hoc --dry-run
+unlink "$B_OK/FieldNotes.app"
 
 # 2. Missing Canopy.app refused
 B_EMPTY="$TMP_ROOT/bundle-empty"
@@ -172,6 +215,50 @@ assert_ok "ad-hoc DMG and .sha256 sidecar created" test -s "$DMG_ADHOC" -a -s "$
 assert_ok "verify-only passes on valid ad-hoc DMG" \
     env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=adhoc STUB_WHISPER_MODE=helper-only \
     "$DMG_SCRIPT" --verify-only --output "$DMG_ADHOC" --mode ad-hoc --json
+
+# Simulate two busy detach attempts, then let the exit trap retry.
+cat > "$TMP_ROOT/hdiutil" <<'STUB'
+#!/bin/bash
+if [[ "$1" == detach ]]; then
+    echo retry >> "$DETACH_LOG"
+    [[ $(wc -l < "$DETACH_LOG") -gt 2 ]] || exit 1
+fi
+exec /usr/bin/hdiutil "$@"
+STUB
+chmod +x "$TMP_ROOT/hdiutil"
+assert_fail "detach failure fails verification" \
+    env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" CANOPY_DMG_HDIUTIL="$TMP_ROOT/hdiutil" \
+    DETACH_LOG="$TMP_ROOT/detach" METADATA_MARKER="$TMP_ROOT/metadata" \
+    "$DMG_SCRIPT" --verify-only --output "$DMG_ADHOC" --mode ad-hoc --json
+assert_ok "exit trap retried detach" test "$(wc -l < "$TMP_ROOT/detach")" -ge 3
+assert_ok "mounted image requests passive checks" test -e "$TMP_ROOT/metadata"
+
+# Fake only the disk operations to exercise a mounted symlink and failed rebuild.
+cat > "$TMP_ROOT/linked-hdiutil" <<'STUB'
+#!/bin/bash
+set -eu
+case "$1" in
+    create) printf replacement > "${9}" ;;
+    attach)
+        ln -s "$HOST_APP" "$4/Canopy.app"
+        ln -s /Applications "$4/Applications"
+        echo local > "$4/INSTALL-ADHOC.txt"
+        ;;
+    verify|detach) exit 0 ;;
+    *) exit 1 ;;
+esac
+STUB
+chmod +x "$TMP_ROOT/linked-hdiutil"
+cp "$DMG_ADHOC" "$TMP_ROOT/original"
+cp "$DMG_ADHOC.sha256" "$TMP_ROOT/original.sha256"
+if env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" CANOPY_DMG_HDIUTIL="$TMP_ROOT/linked-hdiutil" \
+    HOST_APP="$B_OK/Canopy.app" "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$DMG_ADHOC" --mode ad-hoc --json > "$TMP_ROOT/rebuild.json"; then
+    echo "Unexpectedly accepted linked app on mounted image"
+    exit 1
+fi
+assert_ok "reject mounted symlink" grep -q mounted_app_layout "$TMP_ROOT/rebuild.json"
+assert_ok "failed rebuild preserves image" cmp "$TMP_ROOT/original" "$DMG_ADHOC"
+assert_ok "failed rebuild preserves checksum" cmp "$TMP_ROOT/original.sha256" "$DMG_ADHOC.sha256"
 
 # 9. Tampered DMG fails SHA-256 sidecar check
 printf 'tamper' >> "$DMG_ADHOC"
