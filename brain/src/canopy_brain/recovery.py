@@ -342,8 +342,8 @@ class _LiveTurn:
 
 _SCROLL_PROOF = "AX scrollbar moved in requested direction"
 _MAIL_WRITE = re.compile(
-    r"\b(?:draft|reply|compose|respond|likho|jawab)\b|\bwrite\s+(?:(?:an?|the|my|new)\s+)*(?:email|message|mail|to)\b"
-    r"|लिखो|जवाब|उत्तर|रिप्लाई", re.I)
+    r"\b(?:draft|reply|compose|respond|likh(?:o)?|jawa+b|mas[aou]+da)\b|\bwrite\s+(?:(?:an?|the|my|new)\s+)*(?:email|message|mail|to)\b"
+    r"|\bemail\s+[^\s@]+@|मसौदा|लिख|जवाब|उत्तर|रिप्लाई", re.I)
 _MAIL_DRAFT = re.compile(
     r'(?:open Mail and )?(?:draft|compose|write) (?:an email|a message) to '
     r'([^\s"@,;<>]+@[^\s"@,;<>]+\.[a-z]+) saying "([^"\r\n]+)"(?:, don[\x27’]t send it)?[.!]?', re.I)

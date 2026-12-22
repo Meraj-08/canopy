@@ -288,8 +288,13 @@ class PlannedMail(GeneralActFixture):
 
     async def test_unrelated_mail_activity_cannot_prove_a_reply(self):
         for goal in ("open Mail and draft a reply to Sam, don't send it",
-                     "reply to Sam but do not send it", "Mail kholo aur reply likho, bhejna mat"):
+                     "reply to Sam but do not send it", "Mail kholo aur reply likho, bhejna mat",
+                     "Mail खोलो और सैम के लिए मसौदा तैयार करो, भेजना मत",
+                     "Mail kholo aur Sam ko jawaab likh do, bhejna mat",
+                     "Open Mail and email sam@example.test tomorrow"):
             for cmd, control, proof, after in (
+                ('type "Other"', button(7, "Signature", "AXTextArea", focused=True),
+                 "AX selection replacement matched", []),
                 ("ax_press #7", button(7, "Show Sidebar"), "Sidebar shown", [button(8, "Hide Sidebar")]),
                 ('type "Sam"', button(7, "Search", "AXTextField", focused=True),
                  "AX selection replacement matched", []),
@@ -355,6 +360,24 @@ class PlannedMail(GeneralActFixture):
         self.assertEqual(task["status"], "unverified")
         self.assertEqual(len(self.commands), 1)
         self.assertEqual(len(self.prompts), 2)
+
+    async def test_matching_visible_fields_cannot_identify_a_reply_thread(self):
+        # Different threads may have identical visible participants and subjects.
+        goal = ('Open Mail and draft a reply to Sam in the Atlas thread in composer A '
+                'saying "Thanks", do not send it')
+        fields = [button(4, "Composer A", "AXStaticText"),
+                  button(5, "To", "AXTextField", value_preview="Sam"),
+                  button(6, "Subject", "AXTextField", value_preview="Re: Atlas"),
+                  button(7, "Message Body", "AXTextArea", focused=True, value_preview="")]
+        for proposal in ('type "Thanks"', 'ax_set #7 "Thanks"'):
+            self.setUp()
+            self.s.scan_status = "complete"
+            task = await self.run_goal(['open "Mail"', proposal, 'done "Ready"', "complete"],
+                                       [(launch("Mail", bundle="com.apple.mail"), fields, "com.apple.mail", 2)], goal)
+            self.assertEqual([c["kind"] for c in self.commands], ["open"])
+            self.assertEqual(task["status"], "unverified")
+            self.assertEqual(len(self.prompts), 2)
+            self.assertNotIn("Re: Atlas", str(self.prompts))
 
     async def test_no_reply_edit_in_wrong_app_or_editor(self):
         goal = 'Open Mail and draft a reply to Sam saying "Thanks", do not send it'
