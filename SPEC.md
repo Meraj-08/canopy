@@ -106,14 +106,14 @@ While looking: "Looking for models on this Mac…". This looks at installed tool
 | Row | Second line | Tag and button |
 |---|---|---|
 | ChatGPT plan (Codex) | Uses the plan you already pay for | Found on this Mac · **Check sign-in** / Signed in · **Use** / Signed out · **Sign in** / Not installed · **How to get it** |
-| Gemini plan (Antigravity), Grok plan | Uses the plan you already pay for | same, but see "Extra charges unclear" below |
+| Gemini plan (Antigravity), Grok plan | Uses the plan you already pay for | same |
 | `{Model}` with Ollama or LM Studio | Stays on this Mac. Free. | Found · **Use** / Not running · **How to start it** |
 | Claude | Needs an API key from Anthropic | **Add a key** |
 | Use an API key | OpenAI, Anthropic, Google or OpenRouter. You pay them per use. | **Add a key** |
 
 - One row may carry **Recommended**, with the reason in words, for example "Recommended: already signed in". Order: a model on this Mac that passed its check, then a signed-in plan, then a saved key. Nothing is selected for the user.
 - Under **Check sign-in**: "Asks {Company} about your account only. No task or screen content is sent."
-- **Extra charges unclear.** Canopy cannot yet prove that a Gemini or Grok plan will not cost extra. Until canopy-102 can, those rows say "Can't be used yet. {Company} doesn't tell us whether extra charges are on." and have no **Use** button. Codex can be used after the user agrees to the line about extra credits.
+- **Plans: ChatGPT, Gemini and Grok follow the same terms.** Canopy uses only the company's own tool, shows one clear line about possible extra charges, and starts only after the user clicks **Use {Model}**. It never switches from a plan to a paid API key. A row is hidden only if the company forbids this use.
 - The rows, their order and the recommendation come from the connection service, never from the screen's own guess. Claude is never recommended or shown as ready.
 - "Working" appears only after a real reply (see 5.1). A saved key says "Key saved", never "Working".
 - Choosing an online model opens one sheet:
@@ -123,7 +123,7 @@ While looking: "Looking for models on this Mac…". This looks at installed tool
 > ☐ Also send names, file names and text on screen, so Pip can do more
 > [Use {Model}]  [Cancel]
 
-  The box starts empty. For a plan whose extra charges cannot be checked, add one line: "If you turned on extra credits with {Company}, tasks can use them." Only **Use {Model}** in this sheet counts as agreeing to that.
+  The box starts empty. For every plan, add one line: "This uses your {Company} plan. If extra charges are turned on in your account, tasks can cost extra, and Canopy can't check or limit that." Only **Use {Model}** in this sheet counts as agreeing. The agreement covers that plan only, and is asked again if the user picks another plan.
 - Choosing a local model needs no sheet. The row says "Stays on this Mac".
 - Then: "Checking {Model}…" and either "Working. {Model} answered." or the matching message from 3.9 with **Try again** and **Choose another**.
 - Nothing found: "**No model found yet.** Add an API key, or install Ollama for a free model that stays on this Mac." with **Add a key** and **Get Ollama**.
@@ -300,9 +300,9 @@ One window, 740 by 540, sidebar on the left. Changes apply at once. During a tas
 **Model**
 | Setting | Control | Default |
 |---|---|---|
-| Model Pip uses | list from 3.1 step 2, **Check now** | none |
+| Model Pip uses | list from 3.1 step 2, **Check now**. A plan in use shows "Uses your {Company} plan. Extra charges are possible if you turned them on." with **Stop using this plan** | none |
 | API keys | one row per company: "Saved" or "Not added", **Add**, **Replace**, **Remove** | |
-| If this model is unavailable | "Stop and tell me" or one other connected model | Stop and tell me |
+| If this model is unavailable | "Stop and tell me" or one other connected model. When a plan is in use, API keys are not offered here: "Canopy never moves from a plan to a paid key by itself." | Stop and tell me |
 | Spending limit per session | $0.25 to $50, shown only for pay-per-use keys. "Pip stops at this amount. It is an estimate." | $2 |
 
 **Privacy**
@@ -371,7 +371,7 @@ One window, 740 by 540, sidebar on the left. Changes apply at once. During a tas
 | Signed out | You're signed out of {Company} | Sign in again to keep using {Model}. | Sign in · Choose another |
 | Plan used up | You've used up your {Company} plan for now | {when it resets, if the provider says} | Choose another · Try again |
 | Bad key | {Company} didn't accept your key | Check it, or add a new one. | Replace key |
-| Extra charges unclear | We can't tell if this could cost extra | {Company} doesn't say whether extra charges are on. | Codex: Use it anyway · Choose another. Gemini and Grok: Choose another |
+| Extra charges unclear (any plan, not agreed yet) | This plan could cost extra | {Company} doesn't tell us whether extra charges are on. Canopy can't check or limit them. | Use {Model} · Choose another |
 | Offline | You're offline | {Model} needs the internet. Nothing was sent. | Try again · Use a model on this Mac (if one exists) |
 | Model slow | {Model} is taking a while | Shown after 10 s. | Keep waiting · Stop |
 | Local server off | Ollama isn't running | Open Ollama, then try again. | Try again |
@@ -476,7 +476,9 @@ F Finder, T TextEdit, N Notes, R Reminders, C Calendar, S Safari, P Preview, M M
 
 - **Three separate facts:** found, signed in, working. "Working" needs a real answer from that exact model in this session or a successful task. Listing a model or saving a key proves neither.
 - **ChatGPT, Gemini and Grok plans** go through the company's own tool (Codex, Antigravity, Grok Build). Canopy never reads their sign-in files. A signed-in Gemini app or Gemini CLI alone is not enough; the row must say Antigravity is needed.
-- **Codex** cannot tell us whether paid extra credits are on. So the sheet says it, and **Use {Model}** is the agreement. Whether OpenAI lets other apps use a ChatGPT sign-in this way is **unverified**; A2 must record the page that allows it, or the row stays hidden in a public release.
+- **Extra charges:** Canopy cannot confirm for any of the three plans that extra charges are off. So the sheet says it, and **Use {Model}** is the agreement. Without that click nothing is sent. When a plan runs out, Pip stops and says so. It never falls back to a paid key.
+- **Company rules:** canopy-102 is reading the official pages of OpenAI, Google and xAI. A2 records the page and the date for each. If a company forbids this use, its row is hidden. If no clear page is found, that is **unverified**, and the user hears about it before a public release.
+- `docs/spec/connections-api.md` still says to keep Antigravity and Grok blocked. canopy-102 is updating it; on this point this spec wins.
 - **Claude plans are not offered.** Anthropic does not permit other apps to route requests through Free, Pro, Max or Ultra plan sign-ins ([policy](https://code.claude.com/docs/en/legal-and-compliance), read 22 December 2026). An API key works. Claude Code can still use Canopy as a tool, under Advanced.
 - **Models on this Mac:** Ollama and LM Studio at their standard local addresses. A model that forwards online is not "on this Mac". One is recommended only after it passes the short check task on this Mac.
 - The check for an online model asks for the account status first, which sends no task. The real test sentence is sent only after **Use {Model}**, and may use a little of the plan or key.
@@ -660,7 +662,7 @@ Split of the 20 packages by lead agent: Codex 10 (A2, A3, A4, A5, A6, B2, B4, B6
 - Owns, part 1 (running): `brain/src/canopy_brain/connections.py`, `subscription*.py`, `provider_routes.py`; their tests.
 - Owns, part 2 (needs canopy-1 to extend the session): new `Sources/CanopyBrainClient/ModelConnection/`, `KeychainStore.swift`, `PlannerModels.swift`; `PlannerModelTests.swift`, new `ModelConnectionTests.swift`.
 - Does: finds and describes every connection in 3.1 step 2 through `python -m canopy_brain.connections` (contract: `/tmp/canopy-spec/connections-api.md`). Part 2 is the typed Swift side that B1, B2 and B6 share, plus a key check that asks only whether a key exists. Today `configuredAccounts` reads the secret itself (`KeychainStore.swift:49`).
-- Checks: with fake tools on a test PATH, each row reaches each state in 3.1 and 3.9. A test proves that no sign-in file is opened and nothing goes online before the user asks. A model that never answered is never "Working". A Claude plan is refused and the API key offered.
+- Checks: for each of the three plans, tests show that nothing is sent before **Use {Model}**, and that a used-up plan stops even when an API key is saved. With fake tools on a test PATH, each row reaches each state in 3.1 and 3.9. A test proves that no sign-in file is opened and nothing goes online before the user asks. A model that never answered is never "Working". A Claude plan is refused and the API key offered.
 - Screenshots: none.
 
 **A3. No fake model in the brain** · Codex · S · needs: base; merges after A4
