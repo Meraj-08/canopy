@@ -97,6 +97,31 @@ struct TelemetryDashboardTests {
         #expect(item.summaryText == "Looked at your screen and changed nothing. You stopped it.")
     }
 
+    @Test func planCostsShowNoAmountAndOldReceiptsStayReadable() throws {
+        func item(_ cost: CostMetadata) -> RunReceipt {
+            RunReceipt(id: UUID(), phase: .complete, actions: 0, observations: 0,
+                       timeline: [RunReceipt.Mark(index: 0, phase: .started, milliseconds: 0),
+                                  RunReceipt.Mark(index: 0, phase: .complete, milliseconds: 5)],
+                       cost: cost)
+        }
+        #expect(item(CostMetadata(microUSD: 900, estimated: false, basis: .planExtraCharges)).costText
+                == "Your plan, extra charges possible")
+        #expect(item(CostMetadata(microUSD: 900, estimated: false, basis: .includedInPlan)).costText
+                == "Included in your plan")
+        #expect(item(CostMetadata(microUSD: 900, estimated: true, basis: .unknown)).costText == "Cost unknown")
+        #expect(item(CostMetadata(microUSD: 1_500, estimated: false, basis: .estimate)).costText == "About $0.0015")
+        #expect(item(CostMetadata(microUSD: 1_500, estimated: false)).costText == "$0.0015")
+
+        let old = Data(#"{"microUSD":1500,"estimated":true}"#.utf8)
+        let decoded = try JSONDecoder().decode(CostMetadata.self, from: old)
+        #expect(decoded.basis == nil)
+        let future = Data(#"{"microUSD":1,"estimated":false,"basis":"something new"}"#.utf8)
+        #expect(try JSONDecoder().decode(CostMetadata.self, from: future).basis == nil)
+        let round = try JSONDecoder().decode(CostMetadata.self, from: JSONEncoder().encode(
+            CostMetadata(microUSD: 0, estimated: false, basis: .planExtraCharges)))
+        #expect(round.basis == .planExtraCharges)
+    }
+
     @Test func zeroCostIsNeverShownAsFree() {
         let item = RunReceipt(id: UUID(), phase: .complete, actions: 2, observations: 1,
                               timeline: [RunReceipt.Mark(index: 0, phase: .started, milliseconds: 0),

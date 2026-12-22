@@ -31,12 +31,18 @@ extension RunReceipt {
     }
 
     var costText: String {
-        if let cost, cost.microUSD > 0 {
-            let amount = String(format: "$%.4f", Double(cost.microUSD) / 1_000_000)
-            return cost.estimated ? "About \(amount)" : amount
+        switch cost?.basis {
+        case .planExtraCharges: return "Your plan, extra charges possible"
+        case .includedInPlan: return "Included in your plan"
+        case .unknown: return "Cost unknown"
+        case .estimate, nil:
+            if let cost, cost.microUSD > 0 {
+                let amount = String(format: "$%.4f", Double(cost.microUSD) / 1_000_000)
+                return cost.estimated || cost.basis == .estimate ? "About \(amount)" : amount
+            }
+            // A saved zero cannot tell a free run from a plan with extra charges, so only a run on this Mac is called free.
+            return ranOnThisMac ? "No charge, ran on this Mac" : "Cost unknown"
         }
-        // A saved zero cannot tell a free run from a plan with extra charges, so only a run on this Mac is called free.
-        return ranOnThisMac ? "No charge, ran on this Mac" : "Cost unknown"
     }
 
     var modelText: String {
