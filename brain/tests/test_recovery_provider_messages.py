@@ -1,13 +1,17 @@
 """Offline planner and Guide errors must preserve the reason for stopping."""
 from datetime import datetime
 from time import time
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 if __package__:
     from .test_general_act import GeneralActFixture, ReviewFixture, verified
+    from .test_subscription_codex import FakeCodexTransport, make_standard_handler
 else:
     from test_general_act import GeneralActFixture, ReviewFixture, verified
+    from test_subscription_codex import FakeCodexTransport, make_standard_handler
 
+from canopy_brain import subscription_codex
+from canopy_brain.server import BrainSession
 from canopy_brain.subscription import SubscriptionError
 from canopy_brain.protocol import ExecutionMode
 from canopy_brain.providers import (BudgetExceededError, ModelRouter, ModelUnavailableError,
@@ -84,6 +88,39 @@ class ProviderMessages(GeneralActFixture):
                 self.assertIn(datetime.fromtimestamp(reset).strftime("%H:%M"), message)
             else:
                 self.assertNotIn("reset", message.lower())
+
+    async def test_codex_quota_window_reaches_guide_without_starting_a_turn(self):
+        now = int(time())
+        future = now + 86400
+        local = datetime.fromtimestamp(future).astimezone()
+        for route in ("codex-acp", "codex-app-server"):
+            for reset in (future, None, now - 60, future * 1000, "unsafe", True):
+                with self.subTest(route=route, reset=reset):
+                    window = {"usedPercent": 100}
+                    if reset is not None:
+                        window["resetsAt"] = reset
+                    handler, state = make_standard_handler(rate_limits={"rateLimits": {"primary": window}})
+
+                    async def spawn(*args):
+                        return FakeCodexTransport(handler)
+
+                    adapter = subscription_codex.make_adapter(
+                        route_id=route, binary_path="/bin/codex", transport_factory=spawn)
+                    session = BrainSession(
+                        providers=[parse_provider_spec(f"{route}:gpt-5.4")], mode=ExecutionMode.GUIDE,
+                        subscription_allow_cloud=True, subscription_provider_billing=route)
+                    with patch("canopy_brain.subscription.make_adapter", return_value=adapter):
+                        result = await session.run_task("Check my draft")
+                    self.assertEqual(result["provider_error"], "quota_exhausted")
+                    message = result["task"]["summary"]
+                    self.assertIn("ChatGPT", message)
+                    self.assertNotIn("quota_exhausted", message)
+                    if reset == future:
+                        self.assertIn(f"{local:%d %b %Y at %H:%M %Z}", message)
+                    else:
+                        self.assertNotIn("reset", message.lower())
+                    self.assertEqual(state["thread_starts"], [])
+                    self.assertEqual(state["turn_starts"], [])
 
     async def test_plan_failure_after_an_action_does_not_claim_nothing_was_sent(self):
         self.outcomes = [(verified("Foreground app verified"), [], "com.apple.Notes")]
