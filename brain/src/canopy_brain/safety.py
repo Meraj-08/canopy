@@ -399,6 +399,10 @@ class PrivacyShield:
         self._max_audit = max_audit_entries
 
     def scrub_text(self, text: str) -> tuple[str, dict[str, int]]:
+        return self.scrub_request(text)
+
+    def scrub_request(self, text: str) -> tuple[str, dict[str, int]]:
+        """Preserve unrelated request text. Callers must stop on any redaction."""
         counts: dict[str, int] = {}
         out = text
         for label, pat, repl in PII_PATTERNS:
