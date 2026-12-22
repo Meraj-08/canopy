@@ -242,7 +242,7 @@ public actor BrainProcessManager {
             "-c",
             "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}')"
         ]
-        proc.environment = pythonEnvironment(ProcessInfo.processInfo.environment, executablePath: executablePath)
+        proc.environment = probeEnvironment
         let outPipe = Pipe()
         let errPipe = Pipe()
         proc.standardOutput = outPipe
@@ -676,32 +676,13 @@ public actor BrainProcessManager {
         guard readiness.isReady else {
             throw BrainProcessError.readinessFailed(readiness)
         }
-        self.ownerToken = token
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: plan.executablePath)
         proc.arguments = plan.arguments
         proc.currentDirectoryURL = URL(fileURLWithPath: plan.workingDirectory)
 
-        var env = ProcessInfo.processInfo.environment
-        env["CANOPY_MCP_TOKEN"] = nil
-        env["CANOPY_MCP_PAIRS"] = nil
-        let brainSrc = URL(fileURLWithPath: plan.workingDirectory).appendingPathComponent("brain/src").path
-        env["PYTHONPATH"] = brainSrc
-        env = Self.pythonEnvironment(env, executablePath: plan.executablePath)
-        if brainSrc.contains("/Contents/Resources/") { env["PYTHONNOUSERSITE"] = "1" }
-        env["CANOPY_OWNER_TOKEN"] = token
-        Self.configureBundledSpeech(
-            in: &env,
-            bundle: Bundle.main.bundleURL,
-            verifiedExternalModelPath: verifiedExternalModelPath,
-            managedVoiceRoutes: true
-        )
-        for keyName in Self.knownKeyEnvVars {
-            if let value = try? secrets.getSecret(for: keyName), !value.isEmpty {
-                env[keyName] = value
-            }
-        }
-        proc.environment = env
+        proc.environment = try Self.launchEnvironment(plan: plan, token: token, secrets: secrets,
+                                                       verifiedExternalModelPath: verifiedExternalModelPath)
 
         let logURL = URL(fileURLWithPath: plan.logFilePath)
         try? FileManager.default.createDirectory(at: logURL.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -722,7 +703,9 @@ public actor BrainProcessManager {
             proc.standardError = handle
         }
 
+        try Task.checkCancellation()
         try child.launch(proc)
+        self.ownerToken = token
         activePlan = plan
         requestedPlan = requested
     }
@@ -742,6 +725,7 @@ public actor BrainProcessManager {
     }
 
     private func stopChild() async {
+        ownerToken = nil
         activePlan = nil
         requestedPlan = nil
         let child = child

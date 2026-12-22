@@ -10,20 +10,26 @@ private final class SettingsKeyEditorModel: ObservableObject {
     @Published var showClaudeExternalAgent = false
     private let keychain = KeychainStore()
 
-    func saveKey() {
+    func saveKey(onChange: () -> Void) {
         guard !newKeyValue.isEmpty else { return }
         do {
             try keychain.setSecret(newKeyValue, for: selectedKey)
             statusMessage = "Saved \(selectedKey) (\(KeychainStore.maskedPreview(newKeyValue)))"
             newKeyValue = ""
+            onChange()
         } catch {
             statusMessage = error.localizedDescription
         }
     }
 
-    func deleteKey() {
-        try? keychain.deleteSecret(for: selectedKey)
-        statusMessage = "Removed \(selectedKey)"
+    func deleteKey(onChange: () -> Void) {
+        do {
+            try keychain.deleteSecret(for: selectedKey)
+            statusMessage = "Removed \(selectedKey)"
+            onChange()
+        } catch {
+            statusMessage = "Could not remove the key."
+        }
     }
 }
 
@@ -80,7 +86,10 @@ public struct CanopySettingsView: View {
                             },
                             set: { providerChain = $0 }
                         ))
-                            .onChange(of: providerChain) { _, _ in savedRouteDigest = "" }
+                            .onChange(of: providerChain) { _, _ in
+                                savedRouteDigest = ""
+                                liveSession.plannerPrivacyChanged()
+                            }
                     }
                     Toggle("Allow subscription providers to receive planner context", isOn: $subscriptionCloud)
                         .disabled(localOnly)
@@ -131,8 +140,8 @@ public struct CanopySettingsView: View {
                 }
                 SecureField("Enter API Key", text: $keyEditor.newKeyValue)
                 HStack {
-                    Button("Save Key") { keyEditor.saveKey() }
-                    Button("Delete Key", role: .destructive) { keyEditor.deleteKey() }
+                    Button("Save Key") { keyEditor.saveKey(onChange: liveSession.plannerPrivacyChanged) }
+                    Button("Delete Key", role: .destructive) { keyEditor.deleteKey(onChange: liveSession.plannerPrivacyChanged) }
                     Spacer()
                     if !keyEditor.statusMessage.isEmpty {
                         Text(keyEditor.statusMessage).font(.caption).foregroundStyle(.secondary)
