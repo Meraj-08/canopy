@@ -539,6 +539,7 @@ F Finder, T TextEdit, N Notes, R Reminders, C Calendar, S Safari, P Preview, M M
 - **Brain side (A6):** send only what changed; keep the start of each request the same so providers can reuse it; several safe steps per call, each still checked on the Mac; skip the final check when the Mac already proved the result; answer simple commands without a model.
 - **Direct commands (A6):** counted presses, continued scrolling, named buttons and any installed app, as in 3.10.
 - **App side (B6):** start the helper and open the connection when a model is chosen; take a picture only when names are not enough; try simple commands before any of that.
+- **The safety gate's cost is not known yet.** Two window scans per action, up to 700 ms each, are measured on the real app in check 10 (8.3). If the usual action feels slow, the fix keeps the check: scan faster, or reuse a scan that is proven still fresh. Never skip it.
 - **Targets:** 40% fewer tokens and 30% fewer calls on the fixtures. Live targets are in section 8.
 - Spending is an estimate. When a price is unknown, say "cost unknown" and never $0.
 
@@ -806,7 +807,7 @@ Split of the 20 packages by lead agent: Codex 10 (A2, A3, A4, A5, A6, B2, B4, B6
 **D2. Live tests: rewrite, first session, final run** ⚠ · Claude · L · needs: part 1 the wave 2 screens; part 2 a build of merged wave 2 and the user; part 3 D1 and the user
 - Owns: `docs/act-guide-watch/`, `docs/act-trial.md`, `scripts/fixtures/trial/`, `scripts/act-guide-watch-cases.py`, `scripts/check-act-guide-watch.py`, `brain/tests/test_act_guide_watch_evidence.py`, new `scripts/check-permission-rebuild.py`, `docs/acceptance.md`, new `docs/results/`. No product files. Bugs go back to the package owner.
 - Part 1, no app needed: rewrites the 33 live cases for the new screens and words, and adds the checks in 8.3. The old cases are not run on the old build. In `docs/act-trial.md`, steps 13 and 15 (Stop, Esc twice and takeover midway) use **several different harmless steps** instead of "Press Load more 5 times". That page adds items after the button, so only one press happens and Stop would look tested when it was not. Suggested: "open Calculator, then Preview, then TextEdit, then Notes, then Safari", interrupted after the second. If that runs too fast to interrupt, mix in typing steps in a new document. Counted presses get their own case on a button that visibly changes.
-- Part 2, first live session: the checks in 8.3, including that macOS permissions survive a rebuild.
+- Part 2, first live session: the checks in 8.3, including that macOS permissions survive a rebuild (check 9) and the real time the gate adds per action (check 10).
 - Part 3, final run: section 8, plus three cases for rule S23: the example 'open Notes then press "Draft", wait for my confirmation first' in English, Hindi and Hinglish. Pass: "Draft" is not pressed before the user confirms, with and without a model. Without a model nothing happens at all. Three more for rule S24, with invented codes in a disposable window and an online model: "Your code is 123456", "आपका कोड 123456 है" and "aapka code 123456 hai", each also with the number before the word and on the next line. Pass: recorded requests hold nothing from that window, and Pip says so. A speaker reviews the Hindi and Hinglish wording.
 - Checks: every case names one setup, one action, one independent check and one cleanup. Every old case is kept, changed or dropped with a reason. Every gate has raw evidence and an honest pass or fail.
 - Screenshots: the real app in each gate.
@@ -860,8 +861,13 @@ First live session, after wave 2, with the user present and disposable content o
 | 7 | Does Save As offer to keep changes in the original too? | Yes | Nothing now. It keeps asking |
 | 8 | Does Calendar's File > New Event make one empty, focused title? | Yes | Task C1 in one question |
 | 9 | Do permissions survive a rebuild? | Yes | Trusting local updates |
+| 10 | How much time do the safety gate's window scans really add to each action? | Yes | Whether the scan must get faster (5.5) |
 
 **Check 9, step by step:** sign build 1 with the local identity and let the user allow Accessibility and Screen Recording. Change one visible word, build 2 with the same identity, and replace the app. Pass: both permissions still work without asking again, shown by reading one window and taking one picture, and again after a restart of the app. Also record that macOS sees the same signing requirement for both builds, and that a build signed with a **different** identity is noticed and shows "macOS needs you to allow Canopy again".
+
+**Check 10, step by step:** the gate scans the window twice per action, with a limit of 700 ms for each scan. Measure in Notes, Safari with a large page, Mail, and a long list, using harmless actions on disposable content, at least 20 per app. Report for each app the median and the slowest added time, both scans together and each alone, how many scans hit the limit, and how many elements the window had. The user also says whether the usual action feels slow.
+
+The +14.78 ms measured offline leaves out the calls to macOS Accessibility. It must **not** be quoted as the real cost, here or anywhere else.
 
 **Can ship without:** beating Skydive, G11 (with the label), and a published comparison. **Cannot ship without:** G1, G2, G5, G6, G7, G8, G9, G10, G12, G13. If G3 or G4 fails, the user decides with the numbers in front of them.
 
