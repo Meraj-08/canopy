@@ -24,29 +24,24 @@ extension RunReceipt {
         return String(format: "%.1f s", Double(durationMS) / 1_000)
     }
 
-    /// True only when the saved route points at this Mac's own loopback address.
-    var ranOnThisMac: Bool {
-        guard let endpoint = route?.endpoint, let host = URL(string: endpoint)?.host?.lowercased() else { return false }
-        return ["localhost", "127.0.0.1", "::1"].contains(host)
-    }
+    /// True only when the writer recorded that the route runs on this Mac. A loopback address proves nothing.
+    var provenOnThisMac: Bool { cost?.basis == .onThisMac }
 
     var costText: String {
         switch cost?.basis {
         case .planExtraCharges: return "Your plan, extra charges possible"
         case .includedInPlan: return "Included in your plan"
+        case .onThisMac: return "No charge, ran on this Mac"
         case .unknown: return "Cost unknown"
         case .estimate, nil:
-            if let cost, cost.microUSD > 0 {
-                let amount = String(format: "$%.4f", Double(cost.microUSD) / 1_000_000)
-                return cost.estimated || cost.basis == .estimate ? "About \(amount)" : amount
-            }
-            // A saved zero cannot tell a free run from a plan with extra charges, so only a run on this Mac is called free.
-            return ranOnThisMac ? "No charge, ran on this Mac" : "Cost unknown"
+            guard let cost, cost.microUSD > 0 else { return "Cost unknown" }
+            let amount = String(format: "$%.4f", Double(cost.microUSD) / 1_000_000)
+            return cost.estimated || cost.basis == .estimate ? "About \(amount)" : amount
         }
     }
 
     var modelText: String {
-        if ranOnThisMac { return "A model on this Mac" }
+        if provenOnThisMac { return "A model on this Mac" }
         guard let model = route?.model else { return "Not recorded" }
         return Self.friendlyModelName(model)
     }
@@ -68,7 +63,9 @@ extension RunReceipt {
         switch dispatchCertainty {
         case .observedEffect: sentence = "Made \(changes) and checked the result."
         case .possiblySent: sentence = "Tried \(changes) but could not confirm the result."
-        default: sentence = actions == 0 ? "Looked at your screen and changed nothing." : "Nothing was sent to your Mac."
+        default:
+            if actions > 0 { sentence = "Nothing was sent to your Mac." }
+            else { sentence = observations > 0 ? "Looked at your screen and changed nothing." : "No changes were made." }
         }
         if let reason = issue?.plainReason { sentence += " " + reason }
         return sentence

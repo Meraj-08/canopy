@@ -51,6 +51,7 @@ private enum Look {
     static let danger = dynamic(0xC82333, 0xF87171)
     static let dangerFill = dynamic(0xC82333, 0xF87171, lightAlpha: 0.10, darkAlpha: 0.15)
     static let local = dynamic(0x14804A, 0x34D38B)
+    static let caution = dynamic(0xB45309, 0xFBBF24)
 }
 
 /// A plain-language view of the records Canopy saved locally.
@@ -137,7 +138,7 @@ public struct TelemetryDashboardView: View {
             HStack(alignment: .firstTextBaseline) {
                 Text(receipt.outcomeText)
                     .font(.headline)
-                    .foregroundStyle(receipt.phase == .complete ? Look.primary : Look.danger)
+                    .foregroundStyle(headlineTint(receipt.phase))
                 Spacer()
                 Text(receipt.durationText)
                     .font(.subheadline.monospacedDigit())
@@ -150,7 +151,7 @@ public struct TelemetryDashboardView: View {
                 .fixedSize(horizontal: false, vertical: true)
 
             HStack(alignment: .top, spacing: 20) {
-                summaryItem("Cost", value: receipt.costText, tint: receipt.ranOnThisMac ? Look.local : Look.primary)
+                summaryItem("Cost", value: receipt.costText, tint: receipt.provenOnThisMac ? Look.local : Look.primary)
                 summaryItem("Model", value: receipt.modelText, tint: Look.primary)
             }
 
@@ -175,6 +176,14 @@ public struct TelemetryDashboardView: View {
         .padding(14)
         .background(Look.surface, in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(Look.border, lineWidth: 1))
+    }
+
+    private func headlineTint(_ phase: Phase) -> Color {
+        switch phase {
+        case .blocked: Look.danger
+        case .uncertain: Look.caution
+        default: Look.primary
+        }
     }
 
     private func summaryItem(_ label: String, value: String, tint: Color) -> some View {

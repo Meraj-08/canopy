@@ -110,6 +110,8 @@ public enum CostBasis: String, Codable, Equatable, Sendable {
     case unknown
     case includedInPlan = "included in your plan"
     case planExtraCharges = "plan, extra charges possible"
+    /// Only for a route the writer has verified runs on this Mac. A loopback address alone is not proof.
+    case onThisMac = "on this Mac, no charge"
 
     /// Plan and unknown rows never carry an amount.
     public var carriesAmount: Bool { self == .estimate }

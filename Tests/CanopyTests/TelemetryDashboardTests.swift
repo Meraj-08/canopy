@@ -29,7 +29,7 @@ struct TelemetryDashboardTests {
             timeline: timeline,
             dispatchCertainty: .observedEffect,
             route: RouteMetadata(id: "local", role: .planning, model: "local-model", endpoint: "http://127.0.0.1:11434"),
-            cost: CostMetadata(microUSD: 0, estimated: false)
+            cost: CostMetadata(microUSD: 0, estimated: false, basis: .onThisMac)
         )
         try ReceiptArchive(directory: directory).append(item)
         return item
@@ -122,6 +122,35 @@ struct TelemetryDashboardTests {
         #expect(round.basis == .planExtraCharges)
     }
 
+    @Test func loopbackProxyIsNotProofOfLocalOrFree() {
+        func item(micro: Int, basis: CostBasis?) -> RunReceipt {
+            RunReceipt(id: UUID(), phase: .complete, actions: 1, observations: 1,
+                       timeline: [RunReceipt.Mark(index: 0, phase: .started, milliseconds: 0),
+                                  RunReceipt.Mark(index: 0, phase: .complete, milliseconds: 5)],
+                       route: RouteMetadata(id: "r", role: .planning, model: "claude-sonnet-4",
+                                            endpoint: "http://127.0.0.1:8080"),
+                       cost: CostMetadata(microUSD: micro, estimated: false, basis: basis))
+        }
+        let zero = item(micro: 0, basis: nil)
+        #expect(zero.costText == "Cost unknown")
+        #expect(zero.modelText == "Claude Sonnet 4")
+        #expect(!zero.provenOnThisMac)
+        #expect(item(micro: 2_000, basis: nil).costText == "$0.0020")
+        #expect(!item(micro: 2_000, basis: nil).provenOnThisMac)
+        #expect(item(micro: 0, basis: .planExtraCharges).costText == "Your plan, extra charges possible")
+        #expect(item(micro: 2_000, basis: .estimate).costText == "About $0.0020")
+        let proven = item(micro: 0, basis: .onThisMac)
+        #expect(proven.costText == "No charge, ran on this Mac")
+        #expect(proven.modelText == "A model on this Mac")
+    }
+
+    @Test func zeroObservationsNeverClaimScreenAccess() {
+        let item = RunReceipt(id: UUID(), phase: .blocked, actions: 0, observations: 0,
+                              timeline: [RunReceipt.Mark(index: 0, phase: .started, milliseconds: 0),
+                                         RunReceipt.Mark(index: 0, phase: .blocked, milliseconds: 3)])
+        #expect(item.summaryText == "No changes were made.")
+    }
+
     @Test func zeroCostIsNeverShownAsFree() {
         let item = RunReceipt(id: UUID(), phase: .complete, actions: 2, observations: 1,
                               timeline: [RunReceipt.Mark(index: 0, phase: .started, milliseconds: 0),
@@ -143,7 +172,8 @@ struct TelemetryDashboardTests {
         for (phase, actions, ms, model, endpoint, micro) in [
             (Phase.stopped, 2, 61_000, "claude-sonnet-4-20250514", "https://api.example.com/v1", 3_400),
             (.blocked, 0, 4, nil, nil, nil),
-            (.uncertain, 4, 125_000, "local-model", local, 0)
+            (.uncertain, 4, 125_000, "local-model", local, 0),
+            (.complete, 1, 8_000, "gpt-6-luna", local, 0)
         ] as [(Phase, Int, Int, String?, String?, Int?)] {
             let timeline = [RunReceipt.Mark(index: 0, phase: .started, milliseconds: 0),
                             RunReceipt.Mark(index: 0, phase: phase, milliseconds: ms)]
@@ -151,7 +181,7 @@ struct TelemetryDashboardTests {
                 id: UUID(), phase: phase, actions: actions, observations: 9, timeline: timeline,
                 dispatchCertainty: RunReceipt.deriveCertainty(actions: actions, phase: phase, timeline: timeline),
                 route: model.map { RouteMetadata(id: "r", role: .planning, model: $0, endpoint: endpoint) },
-                cost: micro.map { CostMetadata(microUSD: $0, estimated: false) }))
+                cost: micro.map { CostMetadata(microUSD: $0, estimated: false, basis: model == "local-model" ? .onThisMac : nil) }))
         }
         let filled = TelemetryDashboardModel(archive: ReceiptArchive(directory: directory))
         filled.refresh()
