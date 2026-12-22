@@ -31,7 +31,7 @@ extension ReachTests {
         let snapshot = try table()
         let row = try #require(snapshot.row(3))
         var reads = 0
-        let result = await row.select(current: { true }, refresh: { snapshot }, write: {
+        let result = await row.select(current: { true }, refresh: { try? table() }, write: {
             view.selectRowIndexes([0], byExtendingSelection: false)
             return true
         }, selected: {
@@ -39,13 +39,13 @@ extension ReachTests {
             return view.selectedRowIndexes.map { $0 + 3 }
         })
         #expect(result == .verified && reads == 2)
-        let changed = await row.select(current: { true }, refresh: { snapshot }, write: { true }, selected: {
+        let changed = await row.select(current: { true }, refresh: { try? table() }, write: { true }, selected: {
             reads += 1
             return reads == 3 ? [3] : [3, 4]
         })
         #expect(changed == .unverified)
         let renamed = try table(second: "Changed")
-        let other = try #require(snapshot.row(4))
+        let other = try #require(try table().row(4))
         let stale = await other.select(current: { true }, refresh: { renamed }, write: { true }, selected: { [4] })
         #expect(stale == .refused)
         withExtendedLifetime(data) {}
