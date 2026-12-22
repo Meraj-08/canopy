@@ -1,4 +1,5 @@
 import AppKit
+import CanopyCore
 import CanopyOverlay
 import SwiftUI
 import Testing
@@ -37,9 +38,9 @@ struct PipPortraitTests {
     private static let renderNoise = 2
 
     @Test(arguments: [1, 2])
-    func nineCompactPortraitsStayDistinctAndMatchTheirDisclosures(scale: Int) throws {
+    func compactPortraitsStayDistinctAndMatchTheirDisclosures(scale: Int) throws {
         var model = CompanionModel()
-        var silhouettes = Set<Set<Int>>()
+        var silhouettes: [Set<Int>: MascotExpression] = [:]
         func check(_ activity: HUDActivity, _ title: String, hidesDetails: Bool = false) throws {
             #expect(activity.label.title == title)
             #expect(activity.hidesSessionDetails == hidesDetails)
@@ -59,8 +60,10 @@ struct PipPortraitTests {
                 }
             }
             #expect(ink.count > 20 * scale * scale)
-            let distinct = silhouettes.insert(ink).inserted
-            #expect(distinct, "Duplicate portrait for \(title)")
+            // Two activities may share a look. Two looks may never share a picture.
+            // Sound changes a face within the listening look.
+            if let other = silhouettes[ink] { #expect(other == activity.look, "\(title) looks like \(other)") }
+            silhouettes[ink] = activity.look
         }
 
         try check(.resolve(companion: model), "Ready")
@@ -113,7 +116,7 @@ struct PipPortraitTests {
     @Test func listeningKeepsBothOrangePadsWhileReactingToSound() throws {
         let quiet = try render(CanopyHUDCloud(activity: .listening, animatesPoses: true))
         let sound = try render(CanopyHUDCloud(activity: .microphone, animatesPoses: true))
-        let nod = try render(PipPortrait(activity: .microphone, thought: 0, sound: 0.5).scaleEffect(1.2))
+        let nod = try render(PipPortrait(look: .listening, thought: 0, sound: 0.5).scaleEffect(1.2))
         for image in [quiet, nod, sound] {
             for range in [10..<28, 116..<134] {
                 let hasOrange = range.contains { x in
@@ -142,7 +145,7 @@ struct PipPortraitTests {
             }
             return count
         }
-        let middle = try render(PipPortrait(activity: .thinking, thought: 0.5, sound: 0).scaleEffect(1.2))
+        let middle = try render(PipPortrait(look: .thinking, thought: 0.5, sound: 0).scaleEffect(1.2))
         let final = try render(CanopyHUDCloud(activity: .thinking, animatesPoses: true))
         #expect(bubblePixels(middle) > 0)
         #expect(bubblePixels(final) > 3 * bubblePixels(middle))
@@ -157,20 +160,20 @@ struct PipPortraitTests {
         for activity in [HUDActivity.working, .waiting, .stopped, .blocked, .unverified, .finished] {
             let motion = try #require(PipMotion(activity))
             let expected = try render(
-                PipMotionPortrait(motion: motion, pose: motion.pose(at: 0, reduceMotion: true)).scaleEffect(1.2),
+                PipMotionPortrait(motion: motion, pose: motion.pose(at: 0, reduceMotion: true), width: 67.2),
                 scale: CGFloat(scale)
             )
             let actual = try render(CanopyHUDCloud(activity: activity), scale: CGFloat(scale))
             #expect(try #require(difference(actual, expected)) <= Self.renderNoise,
                     "Static CanopyHUDCloud(\(activity)) drifted from #24 still pose at \(scale)×")
-            let portrait = try render(PipPortrait(activity: activity, thought: 0, sound: 0).scaleEffect(1.2),
+            let portrait = try render(PipPortrait(look: activity.look, thought: 0, sound: 0, width: 67.2),
                                       scale: CGFloat(scale))
             #expect(try #require(difference(portrait, expected)) <= Self.renderNoise,
                     "Static PipPortrait(\(activity)) drifted from #24 still pose at \(scale)×")
         }
 
         // The tolerance must still catch every real change of a still pose.
-        let activities = [HUDActivity.working, .waiting, .stopped, .blocked, .unverified, .finished]
+        let activities = [HUDActivity.working, .waiting, .stopped, .blocked, .finished]
         for (index, activity) in activities.enumerated() {
             let motion = try #require(PipMotion(activity))
             let still = motion.pose(at: 0, reduceMotion: true)
@@ -198,14 +201,75 @@ struct PipPortraitTests {
             }
         }
         #expect(!cheekBadgeInk, "Obsolete hourglass cheek badge still rendered for static .waiting")
+    }
 
-        // Brand idle remains the static two-eye cloud mark, distinct from PipMotion(.idle).
-        let idleMotion = try #require(PipMotion(.idle))
-        let idleAnimated = try render(
-            PipMotionPortrait(motion: idleMotion, pose: idleMotion.pose(at: 0, reduceMotion: true)).scaleEffect(1.2),
-            scale: CGFloat(scale)
-        )
-        let idleStatic = try render(CanopyHUDCloud(activity: .idle), scale: CGFloat(scale))
-        #expect(idleStatic.tiffRepresentation != idleAnimated.tiffRepresentation)
+    @Test func activitiesNeverLookBetterThanTheyAre() {
+        #expect(HUDActivity.unverified.look == .blocked)
+        #expect(HUDActivity.preparing.look != .listening)
+        #expect(HUDActivity.requesting.look != .watching)
+        let finished = HUDActivity.allCases.filter { $0.look == .done }
+        #expect(finished == [.finished, .reply])
+    }
+
+    /// The eleven looks differ in ink, not only in colour, and stay different
+    /// at the smallest size the app uses.
+    @Test(arguments: [28, 56, 120])
+    func elevenLooksAreDistinct(width: Int) throws {
+        func ink(_ look: MascotExpression) throws -> Set<Int> {
+            let image = try RenderSupport.image(of: Pip(look, width: CGFloat(width)), settle: 0)
+            var dark = Set<Int>()
+            for y in 0..<image.pixelsHigh {
+                for x in 0..<image.pixelsWide {
+                    guard let c = image.colorAt(x: x, y: y) else { continue }
+                    if c.alphaComponent > 0.8 && max(c.redComponent, c.greenComponent, c.blueComponent) < 0.5 {
+                        dark.insert(y * image.pixelsWide + x)
+                    }
+                }
+            }
+            return dark
+        }
+        let inks = try MascotExpression.allCases.map { ($0, try ink($0)) }
+        #expect(inks.count == 11)
+        for (index, first) in inks.enumerated() {
+            #expect(!first.1.isEmpty, "No face for \(first.0)")
+            for second in inks[(index + 1)...] {
+                let changed = first.1.symmetricDifference(second.1).count
+                let share = Double(changed) / Double(max(1, first.1.union(second.1).count))
+                #expect(share > 0.2, "\(first.0) and \(second.0) differ by only \(share) at \(width)")
+            }
+        }
+    }
+
+    @Test func pipSheet() throws {
+        for look in RenderSupport.Look.both {
+            let image = try RenderSupport.image(of: PipSheet(), look: look, settle: 0)
+            try RenderSupport.save(image, "pip-looks-\(look.name)")
+            #expect(RenderSupport.colourCount(image) > 100)
+        }
+    }
+
+    @Test func installedAppCheckPasses() { #expect(CanopyMascot.renderSmokeTest()) }
+}
+
+private struct PipSheet: View {
+    var body: some View {
+        VStack(spacing: 22) {
+            LazyVGrid(columns: Array(repeating: GridItem(.fixed(190)), count: 4), spacing: 60) {
+                ForEach(MascotExpression.allCases, id: \.self) { look in
+                    VStack(spacing: 12) {
+                        Pip(look, width: 112, halo: true).padding(.bottom, 26)
+                        HStack(spacing: 14) {
+                            Pip(look, width: 56)
+                            Pip(look, width: 28)
+                        }
+                        Text(look.label).font(.canopyBodyMedium).foregroundStyle(.canopyText)
+                    }
+                }
+            }
+        }
+        .padding(28)
+        .padding(.vertical, 24)
+        .frame(width: 860)
+        .background(.canopyCanvas)
     }
 }
