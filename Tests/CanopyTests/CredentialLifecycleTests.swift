@@ -105,9 +105,21 @@ struct CredentialLifecycleTests {
         try await start(gemini, expected: ["original", "replaced", "absent", "original"])
         hints.presented = true
         hints.question = "Where is Export?"
+        #expect(session.saveTextChoice(choice, revision: session.sharingRevision))
+        let revision = session.sharingRevision
+        try #require(session.activeTextChoice == choice)
+        try #require(await manager.isRunning)
+        let pending = Task<Void, Error> { try await Task.sleep(for: .seconds(10)) }
+        defer { pending.cancel() }
+        session.connectionAttempt = pending
         hints.send(toGoogleWithConsent: session)
         #expect(hints.request != nil)
         await retire()
+        #expect(pending.isCancelled && session.connectionAttempt == nil)
+        #expect(session.requiresFreshSetupPlan)
+        #expect(session.sharingRevision != revision)
+        #expect(!session.saveTextChoice(choice, revision: revision))
+        #expect(session.activeTextChoice == nil)
         #expect(!hints.presented && hints.request == nil)
         try await start(plan("anthropic:fixture"), expected: ["original", "replaced", "absent", "original", "anthropic"])
         try await expectUnavailable()
