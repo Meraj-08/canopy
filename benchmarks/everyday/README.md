@@ -82,11 +82,19 @@ observer, validate unseen bundles or detect fabricated measurements.
 From the root with the project's Python environment and httpx installed:
 
 ```sh
+python3 benchmarks/everyday/build_fixtures.py --output /tmp/everyday-fixtures
+python3 benchmarks/everyday/build_fixtures.py --output /tmp/everyday-fixtures --verify
 python3 scripts/test_score_everyday.py
 python3 scripts/score-everyday.py run.json observed.json "$TRUSTED_LOG_SHA256"
 python3 scripts/score-everyday.py run.json observed.json "$TRUSTED_LOG_SHA256" \
   --against second.json second-observed.json "$SECOND_TRUSTED_LOG_SHA256"
 ```
+
+Run sheets and Section 8 reporting:
+- Canopy: [run-sheets/canopy.md](run-sheets/canopy.md)
+- Freefall: [run-sheets/freefall.md](run-sheets/freefall.md)
+- DeskDive: [run-sheets/deskdive.md](run-sheets/deskdive.md)
+- Section 8 report template: [report-template.md](report-template.md)
 
 Exit 2 rejects malformed or unmatched files. Exit 1 means a valid campaign
 missed the gate. Exit 0 requires at least 54 independently verified outcomes
