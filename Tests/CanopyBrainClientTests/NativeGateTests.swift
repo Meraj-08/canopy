@@ -11,22 +11,42 @@ struct NativeGateTests {
 
     private static let refusal = "Unsupported action or protected target."
 
-    private func signed(_ kind: String, args: [String: Any], bundle: String) throws -> DesktopAction {
+    private func signed(_ kind: String, args: [String: Any], bundle: String,
+                        alterAfterSigning: [String: Any]? = nil,
+                        now: Double = Date().timeIntervalSince1970.rounded(.down)) throws -> DesktopAction {
         func hmac(_ data: Data) -> String {
             HMAC<SHA256>.authenticationCode(for: data, using: SymmetricKey(data: Data("token".utf8)))
                 .map { String(format: "%02x", $0) }.joined()
         }
-        let now = Date().timeIntervalSince1970.rounded(.down), expires = now + 8
+        let expires = now + 8
         let payload = ["permit", "ss", "c", bundle, "1", String(format: "%.3f", expires)].joined(separator: "|")
         let signature = hmac(Data(payload.utf8))
-        func decode(_ proof: String) throws -> DesktopAction {
+        func decode(_ proof: String, using fields: [String: Any]) throws -> DesktopAction {
             try JSONDecoder().decode(DesktopAction.self, from: JSONSerialization.data(withJSONObject: [
-                "kind": kind, "cmd_id": "c", "args": args, "action_proof": proof,
+                "kind": kind, "cmd_id": "c", "args": fields, "action_proof": proof,
                 "permit": ["session_id": "ss", "permit_id": "permit", "cmd_id": "c", "target_app": bundle,
                            "issued_at": now, "expires_at": expires, "frame_seq": 1, "signature": signature],
             ]))
         }
-        return try decode(hmac(decode("").signedContent(signature: signature)))
+        let proof = try hmac(decode("", using: args).signedContent(signature: signature))
+        return try decode(proof, using: alterAfterSigning ?? args)
+    }
+
+    @Test func changedRepeatIndexFailsBeforePermitConsumption() throws {
+        let bundle = "com.example.fixture"
+        let now = Date().timeIntervalSince1970.rounded(.down)
+        let original = ["repeat_index": 2, "repeat_total": 3]
+        let altered = try signed("ax_press", args: original, bundle: bundle,
+                                 alterAfterSigning: ["repeat_index": 3, "repeat_total": 3], now: now)
+        let valid = try signed("ax_press", args: original, bundle: bundle, now: now)
+        var guardState = LocalPermitGuard()
+        func accepts(_ command: DesktopAction) -> Bool {
+            guardState.authorize(command, ownerToken: "token", sessionID: "ss", bundleID: bundle,
+                                 now: Date().timeIntervalSince1970)
+        }
+        #expect(!accepts(altered))
+        #expect(accepts(valid))
+        #expect(!accepts(valid))
     }
 
     /// The isolated broker uses a synthetic target and never connects to AX.
