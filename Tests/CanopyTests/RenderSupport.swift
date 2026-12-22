@@ -63,20 +63,22 @@ enum RenderSupport {
             .environment(\._accessibilityReduceMotion, look.reduceMotion)
             .environment(\._accessibilityReduceTransparency, look.reduceTransparency)
             .environment(\.controlActiveState, .key)))
-        let window = OffscreenWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: false)
+        host.appearance = look.appearance
+        var size = size ?? host.fittingSize
+        // Whole points, or a line of pixels at the edge is left empty.
+        size = CGSize(width: size.width.rounded(.down), height: size.height.rounded(.down))
+        // The size is settled before the window sees the view. At zero width,
+        // wrapped text asks for a huge height and pushes everything out of sight.
+        host.sizingOptions = []
+        host.frame = CGRect(origin: .zero, size: size)
+        let window = OffscreenWindow(contentRect: host.frame, styleMask: .borderless, backing: .buffered, defer: false)
         window.scale = scale
         window.isReleasedWhenClosed = false
         window.appearance = look.appearance
         window.isOpaque = false
         window.backgroundColor = .clear
-        host.appearance = look.appearance
         window.contentView = host
         defer { window.contentView = nil; window.close() }
-        var size = size ?? host.fittingSize
-        // Whole points, or a line of pixels at the edge is left empty.
-        size = CGSize(width: size.width.rounded(.down), height: size.height.rounded(.down))
-        window.setContentSize(size)
-        host.frame = CGRect(origin: .zero, size: size)
         host.layoutSubtreeIfNeeded()
         RunLoop.main.run(until: Date(timeIntervalSinceNow: settle))
         host.layoutSubtreeIfNeeded()

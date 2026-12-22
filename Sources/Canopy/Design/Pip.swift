@@ -50,15 +50,24 @@ extension View {
 }
 
 /// A soft patch of sky. Broken into dashes when there is no model.
-private struct PipHalo: View {
+struct PipHalo: View {
     let isBroken: Bool
+
+    /// Slows down as it nears nothing. A straight fade ends in a visible ring.
+    static func falloff(_ strength: Double) -> [Gradient.Stop] {
+        (0...12).map { step in
+            let x = Double(step) / 12
+            let ease = (1 - x * x) * (1 - x * x)
+            return .init(color: PipColor.halo.opacity(strength * ease), location: x)
+        }
+    }
 
     var body: some View {
         GeometryReader { geometry in
             let side = geometry.size.width
             ZStack {
-                Circle().fill(RadialGradient(colors: [PipColor.halo.opacity(isBroken ? 0.10 : 0.24), PipColor.halo.opacity(0)],
-                                             center: .center, startRadius: side * 0.12, endRadius: side * 0.5))
+                Rectangle().fill(RadialGradient(stops: Self.falloff(isBroken ? 0.10 : 0.24),
+                                                center: .center, startRadius: 0, endRadius: side * 0.5))
                 if isBroken {
                     Circle().inset(by: side * 0.13)
                         .stroke(.canopyControlBorder.opacity(0.7),

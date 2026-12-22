@@ -36,7 +36,7 @@ struct CanopySidebar<Item: Hashable, Header: View>: View {
             ForEach(Array(groups.enumerated()), id: \.offset) { index, entries in
                 if index > 0 { Divider().padding(.vertical, 2) }
                 ForEach(entries) { entry in
-                    Label(entry.title, systemImage: entry.symbol)
+                    Label { Text(entry.title) } icon: { SidebarSymbol(name: entry.symbol, isSelected: entry.id == selection) }
                         .font(.canopyBody)
                         .tag(entry.id)
                 }
@@ -49,5 +49,18 @@ struct CanopySidebar<Item: Hashable, Header: View>: View {
                 .padding(.vertical, Theme.Space.s)
         }
         .navigationSplitViewColumnWidth(width)
+    }
+}
+
+private struct SidebarSymbol: View {
+    let name: String
+    let isSelected: Bool
+    /// Raised when macOS fills the selected row with the accent colour.
+    @Environment(\.backgroundProminence) private var prominence
+
+    var body: some View {
+        Image(systemName: name)
+            .symbolRenderingMode(.monochrome)
+            .foregroundStyle(prominence == .increased ? .canopyOnAccent : isSelected ? .canopyAccentText : .canopyTextSecondary)
     }
 }

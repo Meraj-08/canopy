@@ -86,7 +86,8 @@ struct ContrastTests {
 
 @MainActor
 struct DesignRenderTests {
-    nonisolated private static let looks: [RenderSupport.Look] = [.light, .dark,
+    nonisolated private static let looks: [RenderSupport.Look] = [.light, .dark, .init(reduceTransparency: true),
+                                                                      .init(dark: true, reduceMotion: false),
                                                       .init(highContrast: true, reduceTransparency: true),
                                                       .init(dark: true, highContrast: true, reduceTransparency: true)]
 
@@ -130,6 +131,12 @@ struct DesignRenderTests {
         }
     }
 
+    @Test func emptyStateSheet() throws {
+        for image in try RenderSupport.pictures("empty-state", of: EmptyStateSheet(), size: CGSize(width: 480, height: 640)) {
+            #expect(RenderSupport.colourCount(image) > 60)
+        }
+    }
+
     @Test func menuBarIconIsATemplateWithThreeDifferentShapes() throws {
         var shapes = Set<Data>()
         for style in PipMenuBarIcon.Style.allCases {
@@ -141,6 +148,13 @@ struct DesignRenderTests {
         #expect(shapes.count == 3)
         #expect(PipMenuBarIcon.image(for: .noModel).accessibilityDescription == "Canopy, No model connected")
         try RenderSupport.pictures("menu-bar-icon", of: MenuBarSheet())
+    }
+
+    /// Wrapped text once pushed the whole view outside the picture.
+    @Test func helperKeepsWrappedTextInsideThePicture() throws {
+        let view = EmptyState("Pip", message: String(repeating: "wrapped words ", count: 12)) { Pip(.idle) } actions: {}
+        let image = try RenderSupport.image(of: view, size: CGSize(width: 480, height: 300))
+        #expect(RenderSupport.colourCount(image) > 60)
     }
 
     @Test func helperDrawsAtTheSizeAndScaleAsked() throws {
@@ -177,6 +191,39 @@ private struct MenuBarSheet: View {
     }
 }
 
+/// The kit put together: Pip over the panel, with nothing connected.
+private struct EmptyStateSheet: View {
+    @KitState private var mode = PipMode.act
+    @KitState private var goal = ""
+
+    var body: some View {
+        VStack(spacing: 28) {
+            EmptyState("No model connected", message: "Pip needs an AI model to work. Connect one you already use, or run one on this Mac.") {
+                Pip(.noModel, width: 104, halo: true).padding(40)
+            } actions: {
+                Button("Connect a model") {}.buttonStyle(.canopyPrimary).controlSize(.large)
+            }
+            VStack(spacing: 6) {
+                Pip(.idle, width: 56)
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        SegmentPicker.modes($mode)
+                        Spacer()
+                        ModelTag(place: .thisMac(model: "Qwen3-VL")) {}
+                    }
+                    TextField("Task", text: $goal, prompt: Text("Type a task").foregroundStyle(.canopyTextTertiary)).canopyField(isFocused: true)
+                    Text("In Notes").font(.canopyCallout).foregroundStyle(.canopyTextSecondary)
+                }
+                .padding(16)
+                .frame(width: Theme.Size.panelWidth)
+                .canopyPanelSurface(shadow: true)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(.canopyCanvas)
+    }
+}
+
 private struct SidebarSheet: View {
     @KitState private var page: String? = "Models"
 
@@ -195,7 +242,7 @@ private struct SidebarSheet: View {
             VStack(alignment: .leading, spacing: Theme.Space.xl) {
                 Text("Models").font(.canopyTitle).foregroundStyle(.canopyText)
                 CardSection("On this Mac", note: "Nothing leaves your Mac") {
-                    ChoiceRow("Qwen 3 · Ollama", detail: "Slower on a Mac with 16 GB of memory",
+                    ChoiceRow("Qwen3-VL · Ollama", detail: "Slower on a Mac with 16 GB of memory",
                               tags: [Tag("Ready", tone: .success)], isSelected: true, select: {})
                 }
                 Spacer()
@@ -269,6 +316,7 @@ private struct ComponentSheet: View {
             .frame(width: 440)
         }
         .padding(28)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(.canopyCanvas)
     }
 
@@ -317,8 +365,8 @@ private struct ComponentSheet: View {
                 BusyRing(); LiveDot()
             }
             HStack(spacing: 2) {
-                ModelTag(place: .thisMac(model: "Qwen 3")) {}
-                ModelTag(place: .online(model: "GPT-5.2", company: "OpenAI")) {}
+                ModelTag(place: .thisMac(model: "Qwen3-VL")) {}
+                ModelTag(place: .online(model: "GPT-6 Luna", company: "OpenAI")) {}
                 ModelTag(place: .none) {}
             }
             StepDots(current: 2, total: 4)

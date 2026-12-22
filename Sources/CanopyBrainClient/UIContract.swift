@@ -54,6 +54,9 @@ public enum Blocker: Equatable, Sendable {
     case passwordOnScreen
     /// A code or secret was found. Nothing from that window went to the online company.
     case secretOnScreen
+    /// The user's own request seems to hold a password, code or card number, so
+    /// Canopy stopped. Keep the text in the field and out of History.
+    case secretInRequest
     case humanCheck, helperRestarted(changed: Bool?), busy
 }
 

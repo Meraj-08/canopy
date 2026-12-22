@@ -45,8 +45,9 @@ struct SegmentPicker<Value: Hashable>: View {
                 .frame(minHeight: 24)
                 .background {
                     if isOn {
-                        Capsule().fill(scheme == .dark ? .canopyBorder : .canopySurface)
-                            .overlay { Capsule().strokeBorder(.canopyHairline) }
+                        Capsule(style: .circular).fill(scheme == .dark ? .canopyBorder : .canopySurface)
+                            .overlay { Capsule(style: .circular).strokeBorder(.canopyHairline) }
+                            .compositingGroup()
                             .shadow(color: .black.opacity(scheme == .dark ? 0.25 : 0.10), radius: 1.5, y: 0.5)
                             .matchedGeometryEffect(id: "choice", in: space)
                     }
@@ -101,7 +102,7 @@ extension SegmentPicker where Value == PipMode {
 extension View {
     /// Puts a plain text field in Canopy's well, with the macOS focus colour.
     ///
-    ///     TextField("Type a task", text: $text)
+    ///     TextField("Task", text: $text, prompt: Text("Type a task").foregroundStyle(.canopyTextTertiary))
     ///         .focused($focused)
     ///         .canopyField(isFocused: focused)
     func canopyField(isFocused: Bool) -> some View {
@@ -119,7 +120,6 @@ private struct FieldSurface: ViewModifier {
         content
             .textFieldStyle(.plain)
             .font(.canopyBody)
-            .foregroundStyle(.canopyText)
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
             .frame(minHeight: 32)
