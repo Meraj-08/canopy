@@ -717,7 +717,7 @@ extension ActionRisk {
     static func slider(_ control: RiskControl) -> Self {
         guard control.role == "AXSlider", !control.web, !control.secure, !control.sensitiveWord,
               !control.label.isEmpty, ([control.label] + control.hints).allSatisfy({
-                  danger(in: $0) == nil && !AXControlPolicy.humanCheck($0)
+                  danger(in: $0) == nil && !AXControlPolicy.humanCheck(in: $0)
               }) else { return .refuse("Cannot verify this slider.") }
         return .run
     }
