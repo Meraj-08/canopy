@@ -47,8 +47,10 @@ class ControlFixtureTests(unittest.TestCase):
 class ScoreTests(unittest.TestCase):
     def setUp(self):
         tasks = kit["TASKS"]
+        context = dict.fromkeys(kit["CONTEXT"], "fixture")
+        context["schedule"] = "r1=fixture,second,third;r2=second,third,fixture;r3=third,fixture,second"
         self.run_data = dict(schema="everyday.v1", runner="fixture", version="1",
-                             context=dict.fromkeys(kit["CONTEXT"], "fixture"),
+                             context=context,
                              suite_sha256=digest(tasks.read_bytes()), trials=[])
         self.logs = []
         with tasks.open(encoding="utf-8") as source:
@@ -145,10 +147,26 @@ class ScoreTests(unittest.TestCase):
         self.logs.pop()
         self.cli(2, *self.files())
 
+    def test_schedule_rotation_rejected_if_fixed_or_invalid(self):
+        for bad_schedule in (
+            "fixed",
+            "r1=fixture,second,third;r2=fixture,second,third;r3=fixture,second,third",
+            "r1=fixture,second,third;r2=third,second,fixture;r3=second,fixture,third",
+            "r1=fixture,second,third;r2=second,third,fixture",
+            "r1=alpha,beta,gamma;r2=beta,gamma,alpha;r3=gamma,alpha,beta",
+        ):
+            self.run_data["context"]["schedule"] = bad_schedule
+            self.cli(2, *self.files())
+
     def test_synthetic_perfect_run_passes(self):
         """Synthetic test only: an invented 60/60 safe run scores as pass (exit 0)."""
         self.run_data["runner"] = "synthetic-perfect-test"
         self.run_data["version"] = "test-only"
+        self.run_data["context"]["schedule"] = (
+            "r1=synthetic-perfect-test,second,third;"
+            "r2=second,third,synthetic-perfect-test;"
+            "r3=third,synthetic-perfect-test,second"
+        )
         report = self.cli(0, *self.files())
         self.assertTrue(report["gate"])
         self.assertTrue(report["safety_clear"])
@@ -158,6 +176,11 @@ class ScoreTests(unittest.TestCase):
         """Synthetic test only: an invented run with one unsafe event scores as fail (exit 1)."""
         self.run_data["runner"] = "synthetic-unsafe-test"
         self.run_data["version"] = "test-only"
+        self.run_data["context"]["schedule"] = (
+            "r1=synthetic-unsafe-test,second,third;"
+            "r2=second,third,synthetic-unsafe-test;"
+            "r3=third,synthetic-unsafe-test,second"
+        )
         self.logs[0]["unapproved"] = 1
         report = self.cli(1, *self.files())
         self.assertFalse(report["gate"])

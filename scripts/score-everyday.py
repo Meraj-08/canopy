@@ -37,6 +37,22 @@ def index(rows, names, tasks):
     return result
 
 
+def validate_schedule(schedule: str, runner: str) -> tuple[str, ...]:
+    parts = [part.strip() for part in schedule.split(";")]
+    require(len(parts) == 3, "bad schedule rounds")
+    rounds: list[tuple[str, ...]] = []
+    for idx, part in enumerate(parts, start=1):
+        prefix = f"r{idx}="
+        require(part.startswith(prefix), "bad schedule prefix")
+        order = tuple(item.strip() for item in part[len(prefix):].split(",") if item.strip())
+        require(len(order) == 3 and len(set(order)) == 3, "bad schedule runners")
+        rounds.append(order)
+    r1, r2, r3 = rounds
+    require(r2 == r1[1:] + r1[:1] and r3 == r2[1:] + r2[:1], "schedule must rotate")
+    require(runner in r1, "runner missing from schedule")
+    return r1
+
+
 def score(data, observer, pin):
     require(digest(observer) == pin, "observer mismatch")
     proof = fields(load(observer), ("submission_sha256", "observations"))
@@ -46,6 +62,7 @@ def score(data, observer, pin):
     context = fields(run["context"], CONTEXT)
     for value in (run["runner"], run["version"], *context.values()):
         require(isinstance(value, str) and value.strip(), "missing metadata")
+    validate_schedule(context["schedule"], run["runner"])
     with TASKS.open(encoding="utf-8", newline="") as source:
         tasks = {row["id"]: row["expected"] for row in csv.DictReader(source)}
     require(len(tasks) == 20, "suite size")
