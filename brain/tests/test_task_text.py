@@ -1,5 +1,7 @@
 """Capture real planner inputs at synthetic adapter boundaries. No sockets or model calls."""
+import asyncio
 import json
+import uuid
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -15,7 +17,7 @@ else:
 from canopy_brain.egress.catalog import GEMINI_WRITTEN, OPENAI_PLANNER
 from canopy_brain.egress.policy import EgressViolation
 from canopy_brain.goal_check import verify_goal
-from canopy_brain.protocol import AXElement, MediaRequirement, SameLabel, make_owner_proof
+from canopy_brain.protocol import AXElement, Envelope, MediaRequirement, SameLabel, make_owner_proof
 from canopy_brain.providers import BaseAdapter, GeminiAdapter, parse_provider_spec
 from canopy_brain.server import CanopyBrainServer
 
@@ -29,12 +31,13 @@ class Capture(BaseAdapter):
         super().__init__(spec)
         self.requests = requests
         self.fail = fail
+        self.reply = 'say "Check the available options"'
 
     async def stream_lines(self, *, prompt, system, frame_jpeg):
         self.requests.append((self.spec.full_name, json.loads(prompt), frame_jpeg))
         if self.fail:
             raise RuntimeError("synthetic refusal")
-        yield 'say "Check the available options"'
+        yield self.reply
 
 
 class TaskText(unittest.IsolatedAsyncioTestCase):
@@ -67,14 +70,22 @@ class TaskText(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(image)
 
     async def test_default_mismatch_and_invalid(self):
-        for choice in (None, {}, dict(CHOICE, company="OpenAI"), dict(CHOICE, provider=OPENAI_PLANNER),
+        for choice in (None, {}, [], "yes", dict(CHOICE, company="OpenAI"), dict(CHOICE, provider=OPENAI_PLANNER),
                        dict(CHOICE, provider="gemini:gemini-4-carbon"), dict(CHOICE, send_names_and_text=1),
+                       dict(CHOICE, send_names_and_text="true"), dict(CHOICE, provider=[]), dict(CHOICE, company=1),
                        dict(CHOICE, send_names_and_text=False), dict(CHOICE, screenshot=True)):
             with self.subTest(choice=choice):
                 await self.session(choice).run_task(GOAL)
                 self.basic(self.requests[0])
         await self.session(CHOICE, owner=False).run_task(GOAL)
         self.basic(self.requests[0])
+
+    async def test_other_sessions_cannot_acquire_the_grant(self):
+        for options in (dict(local_only=True), dict(integration_mode="external_agent_uses_canopy"),
+                        dict(capabilities=["realtime.hints.v1", "realtime.hints.text.v1"], max_spend_usd=0.1)):
+            s = self.session(CHOICE, **options)
+            self.assertIsNone(s.task_text_recipient)
+            self.assertFalse(s.screen_authorized)
 
     async def test_opt_in_and_reconnect_without_grant(self):
         s = self.session(CHOICE)
@@ -89,10 +100,11 @@ class TaskText(unittest.IsolatedAsyncioTestCase):
         self.basic(self.requests[0])
 
     async def test_fallback_does_not_inherit(self):
-        await self.session(CHOICE, (GEMINI_WRITTEN, OPENAI_PLANNER)).run_task(GOAL)
-        first, second = self.requests
-        self.assertIn("private.pdf", str(first))
-        self.basic(second)
+        for fallback in (OPENAI_PLANNER, GEMINI_WRITTEN):
+            await self.session(CHOICE, (GEMINI_WRITTEN, fallback)).run_task(GOAL)
+            first, second = self.requests
+            self.assertIn("private.pdf", str(first))
+            self.basic(second)
 
     async def test_untrusted_control_metadata(self):
         s = self.session()
@@ -183,3 +195,77 @@ class TaskText(unittest.IsolatedAsyncioTestCase):
             audit, = s.privacy.audit_log()
             self.assertEqual(audit["char_count"], len(part["text"]))
             self.assertFalse(audit["frame_included"])
+
+    async def test_live_recovery_two_turns(self):
+        for choice in (None, dict(CHOICE, send_names_and_text=False), CHOICE, dict(CHOICE, provider=OPENAI_PLANNER)):
+            with self.subTest(choice=choice):
+                s = self.session(choice, mode="drive", drive_consent=True, screen_authorized=True)
+                s.active_app = "com.apple.TextEdit"
+                s.elements[1].role = "AXTextField"
+                s.latest_frame_jpeg = b"synthetic"
+                s.frame_observation = s.observation_id
+                s.router.adapters[0].reply = "focus #1"
+                s.desktop = AsyncMock()
+
+                async def observe(command, permit):
+                    s.elements[1].focused = True
+                    s.update_elements(list(s.elements.values()))
+                    return {"ok": True, "status": "verified", "evidence": "private feedback"}
+
+                s.desktop.execute.side_effect = observe
+                await s.run_task(GOAL)
+                first, second = self.requests
+                self.assertEqual(second[1]["feedback"][0]["action"], "focus")
+                for _, payload, frame in (first, second):
+                    self.assertEqual(payload["goal"], GOAL)
+                    self.assertIsNone(frame)
+                    for marker in ("private.pdf", "private collection", "private page", "private memory"):
+                        self.assertEqual(marker in str(payload), choice == CHOICE, marker)
+                self.assertEqual("private feedback" in str(second), choice == CHOICE)
+
+    async def test_switch_away_and_back_does_not_restore_consent(self):
+        route = "antigravity-acp"
+        spec = parse_provider_spec(route + ":model")
+        server = CanopyBrainServer(providers=[spec], owner_token=TOKEN, subscription_allow_cloud=True)
+        inbound, outbound = asyncio.Queue(), asyncio.Queue()
+
+        class Wire:
+            async def __aiter__(self):
+                while (message := await inbound.get()) is not None:
+                    yield message
+
+            async def send(self, wire):
+                outbound.put_nowait(Envelope.from_json(wire))
+
+        async def read(kind):
+            event = await asyncio.wait_for(outbound.get(), 2)
+            self.assertEqual(event.type, kind)
+            return event
+
+        connection = asyncio.create_task(server.handle_connection(Wire()))
+        try:
+            inbound.put_nowait(Envelope("session.create", dict(
+                owner_nonce="test", owner_proof=make_owner_proof(TOKEN, "test"),
+                task_text=dict(CHOICE, provider=spec.full_name), capabilities=["planner.model.switch"]
+            )).to_json())
+            sid = (await read("session.created")).session
+            s = server.sessions[sid]
+            self.assertEqual(s.task_text_recipient, spec)
+            s.update_elements([AXElement(1, "AXButton", "private.pdf", (1, 2, 3, 4))])
+            for vendor in ("codex-acp", route):
+                sub = adapter(vendor)
+                with patch("canopy_brain.subscription.make_adapter", return_value=sub):
+                    inbound.put_nowait(Envelope("planner.model.switch", dict(
+                        request_id=str(uuid.uuid4()), provider=vendor + ":model",
+                        subscription_allow_cloud=True, task_text=CHOICE), session=sid).to_json())
+                    for status in ("pending", "applied"):
+                        self.assertEqual((await read("planner.model.switch.result")).data["status"], status)
+                    await s.run_task(GOAL)
+                    await read("planner.model.active")
+                    request = sub.complete.await_args.kwargs
+                    self.assertNotIn("private.pdf", request["user"])
+                    self.assertEqual(json.loads(request["user"])["goal"], GOAL)
+                    self.assertEqual(request["images"], [])
+        finally:
+            inbound.put_nowait(None)
+            await asyncio.wait_for(connection, 2)
