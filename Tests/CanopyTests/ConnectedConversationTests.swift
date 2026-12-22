@@ -118,6 +118,21 @@ struct ConnectedConversationTests {
         #expect(last.steps.first?.verification == .uncertain)
     }
 
+    @Test func dispatchedStepsAreNeverShownAsVerifiedOrCompleted() throws {
+        let store = ConversationStore(inMemory: true)
+        let turn = try #require(ConversationTurn(store: store, requestID: UUID(), goal: "Next page",
+                                                 target: "app", mode: .background))
+        turn.pending(id: "1", review: false)
+        turn.record(id: "1", kind: "ax_press", verified: false, certainty: .dispatched)
+        #expect(!turn.uncertain)
+        turn.finish(ConversationTurn.status("dispatched"), summary: "Sent 1 step.")
+        let entry = try #require(store.selectedConversation?.entries.first)
+        #expect(entry.status == .sent && entry.reply == "Sent 1 step.")
+        #expect(entry.workspaceStatus == "Sent, not verified")
+        #expect(entry.steps.first?.verification == .sent)
+        #expect(entry.steps.first?.verification.workspaceLabel == "Sent, not verified")
+    }
+
     @Test func interruptedEditConfirmationDoesNotCompleteTheTurn() throws {
         let store = ConversationStore(inMemory: true)
         let turn = try #require(ConversationTurn(store: store, requestID: UUID(), goal: "private",

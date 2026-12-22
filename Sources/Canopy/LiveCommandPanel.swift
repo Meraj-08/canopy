@@ -159,6 +159,7 @@ struct LiveCommandStatus: View {
         switch status {
         case .blocked: ("Blocked", "exclamationmark.triangle")
         case .uncertain: ("Uncertain outcome", "questionmark.circle")
+        case .sent: ("Sent, not verified", "arrow.up.circle")
         case .running, .completed, .preview, .refused, .failed, .stopped, .interrupted: nil
         }
     }
@@ -169,6 +170,7 @@ struct LiveCommandStatus: View {
         case .refused: ("Refused", "hand.raised")
         case .verified: ("Verified", "checkmark.circle")
         case .uncertain: ("Uncertain", "questionmark.circle")
+        case .sent: ("Sent, not verified", "arrow.up.circle")
         }
     }
 }

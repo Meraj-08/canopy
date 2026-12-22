@@ -97,6 +97,10 @@ DRAW_KINDS = frozenset({
 
 REVIEWED_GESTURES = frozenset({CommandKind.REVIEWED_CLICK, CommandKind.REVIEWED_DRAG})
 
+# Steps the Mac classifies itself under act.general.v1. It may run them, ask the
+# user in place or refuse. The Brain can only ask for more care, never less.
+GENERAL_STEPS = frozenset({CommandKind.AX_PRESS, CommandKind.CLICK, CommandKind.MENU, CommandKind.SELECT})
+
 
 def valid_gesture(kind: CommandKind, args: dict[str, Any]) -> bool:
     # dx/dy are absolute end pixels here. All four fields are already signed.
@@ -665,6 +669,13 @@ class CommandStreamGuard:
                 return False, f"duplicate_click_suppressed ({fp})"
             self._recent_actions[fp] = t
 
+        return self._check_draw(cmd, t)
+
+    def release(self, cmd: Command) -> None:
+        """A changed window or an unsent command makes the same line new intent."""
+        self._recent_actions.pop(cmd.fingerprint, None)
+
+    def _check_draw(self, cmd: Command, t: float) -> tuple[bool, str | None]:
         if cmd.is_draw:
             if cmd.kind == CommandKind.CLEAR:
                 self._kept_ids.clear()

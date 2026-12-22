@@ -6,7 +6,7 @@ extension ConversationEntry {
     var messageOutcome: String? {
         if hasUncertainEffect { return "Possible changes · inspect the target" }
         switch status {
-        case .preview, .refused, .blocked, .failed, .stopped, .interrupted:
+        case .preview, .refused, .blocked, .failed, .stopped, .interrupted, .sent:
             return workspaceStatus
         case .running, .completed, .uncertain:
             return nil
@@ -24,6 +24,7 @@ extension ConversationEntry {
         case .stopped: "Stopped"
         case .failed: "Failed"
         case .interrupted: "Interrupted"
+        case .sent: "Sent, not verified"
         }
     }
 
@@ -38,6 +39,7 @@ extension ConversationEntry {
         case .stopped: "stop.circle"
         case .failed: "exclamationmark.circle"
         case .interrupted: "stop.circle"
+        case .sent: "arrow.up.circle"
         }
     }
 
@@ -51,11 +53,13 @@ extension ConversationStep.Verification {
         case .refused: "Refused"
         case .verified: "Verified"
         case .uncertain: "Uncertain"
+        case .sent: "Sent, not verified"
         }
     }
 
     var workspaceIcon: String {
         switch self {
+        case .sent: "arrow.up.circle"
         case .pending: "clock"
         case .refused: "hand.raised"
         case .verified: "checkmark.circle"

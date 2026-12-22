@@ -261,7 +261,7 @@ struct AXPresentationControls {
         authority.commitWrite() && AXUIElementPerformAction(element, operation as CFString) == .success
     }
 
-    private static func child(_ parent: AXUIElement, role: String, title: String? = nil) -> AXUIElement? {
+    static func child(_ parent: AXUIElement, role: String, title: String? = nil) -> AXUIElement? {
         guard let children = parent.read(kAXChildrenAttribute) as? [AXUIElement], children.count <= 128 else { return nil }
         let matches = children.filter {
             $0.string(kAXRoleAttribute) == role && (title == nil || $0.string(kAXTitleAttribute) == title)

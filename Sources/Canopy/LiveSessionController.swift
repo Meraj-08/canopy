@@ -1498,6 +1498,7 @@ final class LiveSessionController: ObservableObject {
                 try await conn.connect(
                     mode: mode, driveConsent: driveConsent, confirmations: confirmations,
                     reportTaskStarts: true, refreshVoice: true, lessons: !external, visualReview: !external,
+                    generalActions: !external && lesson == nil,
                     micAuthorized: micEnabled,
                     screenAuthorized: screenCaptureEnabled, maxSpendUSD: maxSpendUSD,
                     localOnly: localOnly, integrationMode: integrationMode,
@@ -1529,7 +1530,13 @@ final class LiveSessionController: ObservableObject {
                 defaults.set(digest, forKey: "canopy.savedRouteDigest")
             }
         }
+        let general = await conn.supportsGeneralActions
+        guard gate.isActive, !Task.isCancelled else {
+            await conn.stopAndDisconnect()
+            throw CancellationError()
+        }
         executor = DesktopActionExecutor(ownerToken: ownerToken, authority: gate)
+        executor?.generalActions = general
         connectedMode = mode
         self.connection = conn
         plannerSwitchSupported = supportsSwitch && !external && integrationMode == .canopyUsesPlanner
@@ -2619,7 +2626,23 @@ final class LiveSessionController: ObservableObject {
                 }
             }
         }
+        if executor.generalActions, !external, defaults.object(forKey: "canopy.confirmations") as? Bool != false {
+            let detector = takeoverDetector
+            executor.confirmAction = { [weak self] request, stillValid in
+                guard let self, self.connection === conn else { return false }
+                self.pendingApproval = "Waiting for your approval"
+                self.companion.transition(to: .confirming, text: "Waiting for your approval")
+                defer { if self.connection === conn { self.pendingApproval = nil } }
+                return await self.reviewPanel.confirmAction(request, detector: detector) { [weak self] in
+                    guard let self else { return false }
+                    return self.connection === conn && self.authority === gate && gate?.isActive == true && stillValid() &&
+                        self.defaults.object(forKey: "canopy.confirmations") as? Bool != false &&
+                        (self.activeMode != .drive || self.defaults.bool(forKey: "canopy.driveConsent"))
+                }
+            }
+        }
         defer {
+            executor.confirmAction = nil
             executor.reviewGesture = nil
             executor.passiveOverlayID = nil
             executor.gestureConsent = nil
@@ -2673,7 +2696,8 @@ final class LiveSessionController: ObservableObject {
         }
         do {
             try await observeTarget(on: conn, target: executor.targetAfter(action, result: result),
-                                    allowWindowChange: result.verified && action.kind == "minimize",
+                                    allowWindowChange: result.verified && action.kind == "minimize" ||
+                                        result.dispatchCertainty == .dispatched && result.changeObserved,
                                     after: action.id, capture: action.kind != "inspect" && result.ok, frameSince: cutoff)
             guard connection === conn, generation == actionGeneration, currentTurn === conversation,
                   authority === gate, gate?.activeRevision == revision,
@@ -2734,6 +2758,14 @@ final class LiveSessionController: ObservableObject {
                 action: kind,
                 target: target,
                 status: "verified",
+                evidence: summary
+            ))
+        } else if certainty == .dispatched {
+            unresolvedActions.append(ClaudeHandoffActionRecord(
+                actionID: id,
+                action: kind,
+                target: target,
+                status: "dispatched_not_verified",
                 evidence: summary
             ))
         } else if certainty != .notSent {

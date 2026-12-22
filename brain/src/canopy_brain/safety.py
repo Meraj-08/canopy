@@ -134,7 +134,11 @@ class SafetyGate:
         drive_consent: bool = False,
         target_app: str | None = None,
         excluded_apps: set[str] | None = None,
+        general: bool = False,
     ) -> None:
+        # The authenticated Mac classifies each input itself (act.general.v1).
+        # This gate stays a second, stricter opinion and never approves for it.
+        self.general = general
         self.confirmations_enabled = confirmations_enabled
         self.drive_consent = drive_consent
         self.target_app = target_app
@@ -234,7 +238,11 @@ class SafetyGate:
                         or len(matches) != 1 or matches[0].role != "AXButton" or matches[0].secure
                         or not matches[0].enabled or matches[0].ambiguous):
                     return RiskAssessment(SafetyDecision.DENY, "unique_reversible_visual_button_required")
-            if cmd.kind == CommandKind.MENU:
+            if cmd.kind == CommandKind.MENU and self.general:
+                if self.confirmations_enabled and CONFIRM_ELEMENT_LABELS.search(cmd.args.get("value", "")):
+                    return RiskAssessment(SafetyDecision.CONFIRM, "confirm_high_impact_menu", risk_score=0.85,
+                                          countdown_s=30)
+            elif cmd.kind == CommandKind.MENU:
                 if cmd.args.get("target") != "View" or not _VIEW_COMMAND.fullmatch(cmd.args.get("value", "")):
                     return RiskAssessment(SafetyDecision.DENY, "unsupported_menu_action")
             if cmd.kind in (CommandKind.TYPE, CommandKind.PRESS) and elements:
@@ -506,6 +514,7 @@ class PermitIssuer:
         frame_seq: int,
         now: float | None = None,
         reviewed_gesture: bool = False,
+        native_question: bool = False,
         capture_generation: int | None = None,
         window_id: int | None = None,
         display_id: int | None = None,
@@ -513,8 +522,8 @@ class PermitIssuer:
     ) -> DispatchPermit:
         t = time.time() if now is None else now
         pid = secrets.token_hex(12)
-        # Only the native visual path holds a signed proposal across its 30s review.
-        exp = t + (35.0 if reviewed_gesture else self.ttl_s)
+        # Only a step the Mac may ask about holds its permit across a 30s question.
+        exp = t + (35.0 if reviewed_gesture or native_question else self.ttl_s)
         sig = self._sign(
             pid,
             session_id,
@@ -548,6 +557,9 @@ class PermitIssuer:
                   "x", "y", "dx", "dy", "count", "ms")
         values = [permit.signature, command["kind"], command.get("element")]
         values.extend(command["args"].get(field) for field in fields)
+        # Appended only when present, so older commands keep the same proof.
+        if "review" in command["args"]:
+            values.append(command["args"]["review"])
         payload = bytearray(b"canopy action\n")
         for value in values:
             if value is None:

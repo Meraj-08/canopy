@@ -249,6 +249,7 @@ public actor BrainConnection {
     public private(set) var sessionID: String?
     public private(set) var routeHandshake: BrainRouteHandshake?
     public private(set) var supportsPlannerSwitch = false
+    package private(set) var supportsGeneralActions = false
     private var receiveLoopTask: Task<Void, Never>?
     private var voiceRefreshUnavailable = true
     private var voiceGate = VoiceGate.idle
@@ -311,6 +312,7 @@ public actor BrainConnection {
         refreshVoice: Bool = false,
         lessons: Bool = false,
         visualReview: Bool = false,
+        generalActions: Bool = false,
         micAuthorized: Bool = false,
         screenAuthorized: Bool = false,
         maxSpendUSD: Double? = nil,
@@ -355,6 +357,13 @@ public actor BrainConnection {
         if visualReview, mode == .drive, driveConsent, confirmations, ownerToken?.isEmpty == false,
            var features = payload["capabilities"] as? [String] {
             features.append("visual.review.v1")
+            payload["capabilities"] = features
+        }
+        // Native code makes the final risk decision, so this only tells the Brain
+        // which commands this Mac can classify, ask about and report.
+        if generalActions, mode == .drive || mode == .background, ownerToken?.isEmpty == false,
+           var features = payload["capabilities"] as? [String] {
+            features.append("act.general.v1")
             payload["capabilities"] = features
         }
         let hintCapabilities = ["realtime.hints.v1", "realtime.hints.text.v1"]
@@ -414,6 +423,7 @@ public actor BrainConnection {
             self.routeHandshake = handshake
             supportsPlannerSwitch = (data["capabilities"] as? [String])?.contains("planner.model.switch") == true
             let capabilities = data["capabilities"] as? [String] ?? []
+            supportsGeneralActions = generalActions && ownerToken != nil && capabilities.contains("act.general.v1")
             voiceRefreshUnavailable = !refreshVoice || !capabilities.contains("voice.observe") ||
                 !capabilities.contains("voice.route.v1")
             if mode == .drive && authority?.isActive != true { throw CancellationError() }

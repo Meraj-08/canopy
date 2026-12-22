@@ -1,0 +1,226 @@
+import AppKit
+import ApplicationServices
+import Carbon.HIToolbox
+
+/// What the user is asked before one risky input. Built only from facts the
+/// Mac reports. The planner's reasoning is never shown as a reason to agree.
+package struct ActionConfirmation: Equatable, Sendable {
+    package let app: String
+    package let title: String
+    package let detail: String
+    package let reason: String
+
+    /// Labels are untrusted. Show them on one line, bounded and without
+    /// characters that could hide or reorder part of the text.
+    static func quoted(_ text: String, limit: Int = 160) -> String {
+        var clean = String.UnicodeScalarView()
+        for scalar in text.unicodeScalars {
+            switch scalar.properties.generalCategory {
+            case .control, .lineSeparator, .paragraphSeparator: clean.append(" ")
+            case .format where scalar.value != 0x200C && scalar.value != 0x200D: continue
+            default: clean.append(scalar)
+            }
+        }
+        let line = String(clean).split(separator: " ").joined(separator: " ")
+        return line.isEmpty ? "(no name)" : "“" + (line.count > limit ? line.prefix(limit) + "…" : line) + "”"
+    }
+}
+
+/// One input with a native risk decision. The only repetition here is reading.
+@MainActor
+enum GeneralAction {
+    enum Delivery: Equatable {
+        case delivered
+        /// The app may or may not have received the input.
+        case unknown
+        /// Only a harmless first part was sent, such as opening a menu.
+        case abandoned(String)
+    }
+
+    enum Effect: Equatable {
+        case none
+        case changed
+        case verified(String)
+    }
+
+    struct Timing {
+        var settle = Duration.milliseconds(1200)
+        var interval = Duration.milliseconds(80)
+    }
+
+    static func perform(_ action: DesktopAction, authority: LiveExecutionAuthority, risk: ActionRisk,
+                        confirm: ((String) async -> Bool)?,
+                        current: () -> Bool, recheck: () -> ActionRisk, prepare: () -> Void = {},
+                        write: () async -> Delivery, effect: () -> Effect,
+                        evidence: String, timing: Timing = .init()) async -> DesktopResult {
+        guard let turn = authority.activeRevision, !authority.hasUnresolvedWrite, current() else {
+            return .refused("Control changed before the action", refresh: true)
+        }
+        var decision = risk
+        switch action.args.review {
+        case nil: break
+        case "required": decision = decision.raised(to: .ask("This step was flagged for your approval."))
+        default: return .refused("Unknown review request")
+        }
+        var asked = false
+        switch decision {
+        case .refuse(let reason): return .refused(reason)
+        case .ask(let reason):
+            guard let confirm else {
+                return .refused(reason + " Canopy must ask first, and approvals are turned off.")
+            }
+            asked = true
+            guard await confirm(reason) else { return .refused("You did not approve this step.") }
+        case .run: break
+        }
+        guard !Task.isCancelled, authority.activeRevision == turn, !authority.hasUnresolvedWrite, current() else {
+            return .refused("The window changed before the action. Nothing was sent.", refresh: !asked)
+        }
+        // The answer covers what was shown. A control that now looks riskier
+        // or different is a new question.
+        guard recheck() == risk else { return .refused("The control changed before the action. Nothing was sent.") }
+        prepare()
+        guard current() else { return .refused("The window changed before the action. Nothing was sent.") }
+        guard let permit = action.permit, permit.cmdID == action.id,
+              permit.expiresAt > Date().timeIntervalSince1970, authority.activeRevision == turn,
+              authority.commitWrite() else { return .refused("Action expired or stopped") }
+        let delivery = await write()
+        if case .abandoned(let reason) = delivery, !asked, !Task.isCancelled, authority.activeRevision == turn {
+            return .dispatched(reason, changed: false)
+        }
+        let deadline = ContinuousClock.now + timing.settle
+        var changed = false
+        while !Task.isCancelled, authority.activeRevision == turn {
+            switch effect() {
+            case .verified(let proof):
+                guard authority.activeRevision == turn, !Task.isCancelled else { break }
+                return .success(proof)
+            case .changed: changed = true
+            case .none: break
+            }
+            guard .now < deadline else { break }
+            do { try await Task.sleep(for: timing.interval) } catch { break }
+        }
+        guard !Task.isCancelled, authority.activeRevision == turn else {
+            return .failure("Stopped after the input was sent. Check the app before continuing.")
+        }
+        if changed { return .dispatched(evidence + " The app changed. The result is not verified.", changed: true) }
+        // Silence after a reversible input is harmless. Silence after a send,
+        // a deletion or a timed-out delivery is not, so the task stops there.
+        guard delivery == .delivered, !asked else {
+            return .failure("Sent, but nothing visibly changed. Check the app before continuing.")
+        }
+        return .dispatched(evidence + " No visible change.", changed: false)
+    }
+}
+
+/// A bounded, local fingerprint of what the user can see. It never leaves the
+/// Mac and proves only that something is different.
+struct AXChangeProbe: Equatable {
+    private let window: AXUIElement?
+    private let windows: Int
+    private let title: String
+    private let focus: AXUIElement?
+    private let target: [String]
+    private let content: Int?
+
+    @MainActor
+    init(root: AXUIElement, target element: AXUIElement?) {
+        let front = root.element(kAXFocusedWindowAttribute) ?? root.element(kAXMainWindowAttribute)
+        window = front
+        windows = (root.read(kAXWindowsAttribute) as? [AXUIElement])?.count ?? -1
+        title = front?.string(kAXTitleAttribute) ?? ""
+        focus = root.element(kAXFocusedUIElementAttribute)
+        target = element.map { [$0.string(kAXRoleAttribute), $0.rawLabel, Self.state($0)] } ?? []
+        content = front.flatMap(Self.fingerprint)
+    }
+
+    /// Unreadable content on either side is no evidence either way.
+    func differs(from other: Self) -> Bool {
+        window != other.window || windows != other.windows || title != other.title || focus != other.focus ||
+            target != other.target || (content != nil && other.content != nil && content != other.content)
+    }
+
+    private static func state(_ element: AXUIElement) -> String {
+        guard !element.sensitive else { return "" }
+        return [kAXValueAttribute, kAXSelectedAttribute, kAXExpandedAttribute, kAXEnabledAttribute].map {
+            let value = element.read($0)
+            return (value as? String) ?? (value as? NSNumber)?.stringValue ?? "-"
+        }.joined(separator: "|")
+    }
+
+    private static func fingerprint(_ window: AXUIElement) -> Int? {
+        let deadline = ContinuousClock.now + .milliseconds(120)
+        var queue = [window], offset = 0
+        var hash = Hasher()
+        while offset < queue.count, offset < 120 {
+            guard .now < deadline else { return nil }
+            let node = queue[offset]
+            offset += 1
+            AXUIElementSetMessagingTimeout(node, 0.04)
+            hash.combine(node.string(kAXRoleAttribute))
+            hash.combine(node.rawLabel)
+            hash.combine(state(node))
+            guard let children = node.read(kAXChildrenAttribute) as? [AXUIElement] else { continue }
+            hash.combine(children.count)
+            queue.append(contentsOf: children.prefix(max(0, 240 - queue.count)))
+        }
+        return hash.finalize()
+    }
+}
+
+extension RiskControl {
+    /// Read every name the control has. A missing attribute is only a missing
+    /// hint, while the role, surface and label decide what is recognized.
+    @MainActor
+    init(_ element: AXUIElement, chain: [AXUIElement], window: AXUIElement, bundle: String) {
+        let role = element.string(kAXRoleAttribute)
+        self.init(role: role, bundle: bundle)
+        subrole = element.string(kAXSubroleAttribute)
+        label = element.rawLabel
+        secure = element.sensitive
+        var names = [element.string(kAXDescriptionAttribute), element.string(kAXHelpAttribute),
+                     element.string(kAXIdentifierAttribute), element.string(kAXPlaceholderValueAttribute)]
+        if let title = element.element(kAXTitleUIElementAttribute), !title.sensitive {
+            names += [title.rawLabel, title.string(kAXValueAttribute)]
+        }
+        hints = names.filter { !$0.isEmpty && $0 != label }.map { String($0.prefix(512)) }
+        // Look past the active layer. A menu or popover can sit inside a dialog.
+        var ancestors = chain
+        var parent = chain.last?.element(kAXParentAttribute)
+        while let node = parent, ancestors.count < 48, !ancestors.contains(node) {
+            ancestors.append(node)
+            parent = node.element(kAXParentAttribute)
+        }
+        let roles = ancestors.map { $0.string(kAXRoleAttribute) }
+        web = roles.contains("AXWebArea")
+        isChoice = role == kAXMenuItemRole && roles.contains(kAXPopUpButtonRole)
+        let dialog = window.bool(kAXModalAttribute) == true || (ancestors + [window]).contains {
+            ["AXSheet", "AXDialog"].contains($0.string(kAXRoleAttribute)) ||
+                ["AXDialog", "AXSystemDialog", "AXApplicationDialog", "AXApplicationAlertDialog", "AXApplicationAlert"]
+                    .contains($0.string(kAXSubroleAttribute))
+        }
+        surface = roles.dropFirst().contains(kAXMenuRole) ? .menu : dialog ? .dialog : .window
+        isDefault = (ancestors + [window]).contains { $0.element(kAXDefaultButtonAttribute) == element }
+        if role == "AXLink" {
+            url = (element.read(kAXURLAttribute) as? URL)?.absoluteString ?? element.string(kAXURLAttribute)
+        }
+    }
+}
+
+extension AXUIElement {
+    func supports(_ operation: String) -> Bool {
+        var names: CFArray?
+        guard AXUIElementCopyActionNames(self, &names) == .success else { return false }
+        return (names as? [String])?.contains(operation) == true
+    }
+
+    /// Some apps answer a press only after the resulting dialog closes, so a
+    /// timeout says nothing about whether the press arrived.
+    @MainActor
+    func pressOnce() -> GeneralAction.Delivery {
+        AXUIElementSetMessagingTimeout(self, 0.6)
+        defer { AXUIElementSetMessagingTimeout(self, 0.04) }
+        return AXUIElementPerformAction(self, kAXPressAction as CFString) == .success ? .delivered : .unknown
+    }
+}

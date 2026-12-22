@@ -12,6 +12,8 @@ struct Conversation: Codable, Equatable, Identifiable {
 struct ConversationEntry: Codable, Equatable, Identifiable {
     enum Status: String, Codable {
         case running, completed, preview, refused, blocked, failed, stopped, interrupted, uncertain
+        /// Every step was accepted, but the goal itself is not proven.
+        case sent
     }
 
     let id: UUID
@@ -30,6 +32,8 @@ struct ConversationEntry: Codable, Equatable, Identifiable {
 struct ConversationStep: Codable, Equatable, Identifiable {
     enum Verification: String, Codable {
         case pending, refused, verified, uncertain
+        /// Accepted by the app, without proof of the intended result.
+        case sent
     }
 
     let id: String

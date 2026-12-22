@@ -14,6 +14,7 @@ public final class ExecutionBroker {
         fileprivate let caller, request, digest: Data
         fileprivate var commands: [Data: Data] = [:]
         fileprivate var activationRevision: UInt64?
+        fileprivate var stepRevision: UInt64?
         fileprivate var uncertaintyAcknowledged: Bool?
     }
 
@@ -208,11 +209,27 @@ public final class ExecutionBroker {
                               sourceBundle: String?) throws {
         let destination = action.args.target.flatMap { DesktopAppLauncher.applications[$0.lowercased()] }
         try consume(grant, command: action.id, body: action.signedContent(signature: sessionID),
-                    isActivation: action.kind == "open", alreadyActive: destination != nil && sourceBundle == destination)
+                    isActivation: action.kind == "open", alreadyActive: destination != nil && sourceBundle == destination,
+                    isStep: Self.steps.contains(action.kind))
+    }
+
+    /// Pressing "Next" twice is ordinary use of an app. The same input is new
+    /// intent only after an observed change, never after an uncertain effect.
+    private static let steps: Set<String> = ["ax_press", "click", "press", "menu", "select", "type", "ax_set",
+                                             "focus", "scroll", "pixel_click"]
+
+    /// Text can not reopen itself: typing the same words again would double them.
+    static func opensStep(_ action: DesktopAction, _ result: DesktopResult) -> Bool {
+        guard steps.contains(action.kind) else { return false }
+        // A stale reference was refused before any input. Nothing can repeat.
+        if result.dispatchCertainty == .notSent, result.retryable { return true }
+        guard action.kind != "type", action.kind != "ax_set" else { return false }
+        return result.dispatchCertainty == .dispatched && result.changeObserved ||
+            result.verified && result.dispatchCertainty == .observedEffect && ["scroll", "focus"].contains(action.kind)
     }
 
     private func consume(_ grant: Grant, command: String, body: Data, isActivation: Bool,
-                         alreadyActive: Bool) throws {
+                         alreadyActive: Bool, isStep: Bool = false) throws {
         guard healthy, active == grant, !draining, var receipt = receipts[grant.id],
               receipt.state == .admitted else { throw Failure.revoked }
         let id = fingerprint(Data(command.utf8))
@@ -220,7 +237,9 @@ public final class ExecutionBroker {
         // Transport IDs still remain single-use for the entire grant.
         var revision = receipt.activationRevision ?? 0
         if alreadyActive && revision > 0 { revision -= 1 }
-        let scopedBody = isActivation ? Data("activation:\(revision):".utf8) + body : body
+        let step = isStep ? receipt.stepRevision ?? 0 : 0
+        let scopedBody = isActivation ? Data("activation:\(revision):".utf8) + body :
+            step > 0 ? Data("step:\(step):".utf8) + body : body
         let digest = fingerprint(scopedBody)
         if let old = receipt.commands[id] { throw old == digest ? Failure.revoked : Failure.conflict }
         // A new transport ID cannot turn the same effect into fresh intent.
@@ -234,19 +253,23 @@ public final class ExecutionBroker {
 
     /// A native refusal leaves the goal available for a fresh command.
     /// The refused command and its digest remain spent.
-    func returned(_ grant: Grant, result: DesktopResult, verifiedAppTransition: Bool = false) {
-        returned(grant, verified: result.verified || result.partialChange || result.dispatchCertainty == .notSent,
-                 advanceActivation: result.verified && verifiedAppTransition)
+    func returned(_ grant: Grant, result: DesktopResult, verifiedAppTransition: Bool = false, opensStep: Bool = false) {
+        returned(grant, verified: result.verified || result.partialChange || result.dispatchCertainty == .notSent ||
+                    result.dispatchCertainty == .dispatched,
+                 advanceActivation: result.verified && verifiedAppTransition, advanceStep: opensStep)
     }
 
     public func returned(_ grant: Grant, verified: Bool) {
         returned(grant, verified: verified, advanceActivation: false)
     }
 
-    private func returned(_ grant: Grant, verified: Bool, advanceActivation: Bool) {
+    private func returned(_ grant: Grant, verified: Bool, advanceActivation: Bool, advanceStep: Bool = false) {
         guard active == grant, receipts[grant.id]?.state == .dispatching else { return }
         if advanceActivation && !draining, let receipt = receipts[grant.id] {
             receipts[grant.id]?.activationRevision = (receipt.activationRevision ?? 0) &+ 1
+        }
+        if advanceStep && !draining, let receipt = receipts[grant.id] {
+            receipts[grant.id]?.stepRevision = (receipt.stepRevision ?? 0) &+ 1
         }
         receipts[grant.id]?.state = verified ? (draining ? .stopped : .admitted) : .unresolved
         if draining { active = nil; draining = false }

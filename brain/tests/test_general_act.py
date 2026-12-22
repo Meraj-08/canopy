@@ -1,0 +1,266 @@
+"""General Act steps with a scripted planner and desktop. No native input or model calls."""
+import asyncio
+import json
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from canopy_brain.commands import CommandStreamGuard, parse_command
+from canopy_brain.dispatch import DesktopDispatch
+from canopy_brain.protocol import AXElement, Envelope, ExecutionMode
+from canopy_brain.recovery import GENERAL_SYSTEM, SYSTEM
+from canopy_brain.safety import PermitIssuer, SafetyDecision, SafetyGate
+from canopy_brain.server import BrainSession
+
+if __package__:
+    from .test_edit_review import ReviewFixture
+else:
+    from test_edit_review import ReviewFixture
+
+APP = "com.apple.finder"
+
+
+def button(ref=1, label="Next", role="AXButton", **extra):
+    return AXElement(ref, role, label, (1, 2, 3, 4), **extra)
+
+
+def sent(changed=True, text="Pressed the control once. The app changed. The result is not verified."):
+    return dict(ok=True, verified=False, evidence=text, dispatch_certainty="dispatched", change_observed=changed)
+
+
+def refused(message="You did not approve this step.", retryable=False):
+    return dict(ok=False, verified=False, message=message, retryable=retryable, dispatch_certainty="not_sent")
+
+
+def verified(evidence="AX tab selected"):
+    return dict(ok=True, verified=True, evidence=evidence, dispatch_certainty="observed_effect")
+
+
+class GeneralActFixture(unittest.IsolatedAsyncioTestCase):
+    general = True
+
+    def setUp(self):
+        self.s = BrainSession(mode=ExecutionMode.DRIVE, drive_consent=True)
+        self.s.active_app = APP
+        self.s.update_elements([button()])
+        self.commands, self.permits, self.prompts, self.systems = [], [], [], []
+        self.outcomes = []
+        self.s.desktop = DesktopDispatch(self.s.session_id, self.native, 5)
+        if self.general:
+            self.s.enable_general_act()
+
+    async def native(self, raw):
+        """Plays the Mac: a fresh observation, then one result."""
+        event = Envelope.from_json(raw)
+        self.assertEqual(event.type, "action.execute")
+        self.commands.append(event.data)
+        self.permits.append(event.data["permit"])
+        result, controls, *app = self.outcomes.pop(0)
+        if app:
+            self.s.active_app = app[0]
+        if controls is not None:
+            self.s.update_elements(controls, window_id=app[1] if len(app) > 1 else None)
+        data = {"cmd_id": event.data["cmd_id"], **result}
+        self.assertTrue(self.s.desktop.receive(Envelope("action.result", data, session=self.s.session_id)))
+
+    async def run_goal(self, plans, outcomes, goal="Go forward two pages"):
+        self.outcomes = list(outcomes)
+        plans = [[p] if isinstance(p, str) else p for p in plans]
+
+        async def plan(**kw):
+            self.systems.append(kw["system"])
+            self.prompts.append(json.loads(kw["prompt"]))
+            return "local:fixture", plans.pop(0), 1.0
+
+        self.s.router.stream_plan = plan
+        return (await self.s.run_task(goal))["task"]
+
+
+class GeneralPlanTests(GeneralActFixture):
+    async def test_dispatched_step_continues_from_a_fresh_observation_and_ends_honestly(self):
+        task = await self.run_goal(
+            ["ax_press #1", "ax_press #2", 'done "finished"'],
+            [(sent(), [button(2, "Bold")]), (sent(changed=False), [button(3, "Bold")])])
+        self.assertEqual([c["element"] for c in self.commands], [1, 2])
+        self.assertEqual(self.prompts[1]["controls"][0]["ref"], 2)
+        self.assertEqual(self.prompts[1]["feedback"][-1]["status"], "dispatched")
+        self.assertEqual(task["status"], "dispatched")
+        self.assertEqual(task["commands_verified"], 0)
+        self.assertIn("Sent 2 steps", task["summary"])
+        self.assertIsNone(self.s.pending_effect)
+        self.assertNotIn("verified", json.dumps([p["feedback"] for p in self.prompts]).replace("not verified", ""))
+
+    async def test_same_press_repeats_only_after_an_observed_change(self):
+        same = [button()]
+        task = await self.run_goal(["ax_press #1"] * 4 + ['done "ok"'],
+                                   [(sent(), same), (sent(changed=False), same)])
+        self.assertEqual(len(self.commands), 2)
+        self.assertEqual(len({p["permit_id"] for p in self.permits}), 2)
+        self.assertEqual(task["status"], "dispatched")
+        self.assertIn("already ran", self.prompts[-1]["feedback"][-1]["evidence"])
+
+    async def test_uncertain_or_declined_step_ends_the_task(self):
+        for result, status in ((dict(ok=False, verified=False, message="Sent, but nothing visibly changed.",
+                                     dispatch_certainty="possibly_sent"), "failed"), (refused(), "failed")):
+            with self.subTest(result=result):
+                self.setUp()
+                task = await self.run_goal(["ax_press #1", "ax_press #1"], [(result, [button()])])
+                self.assertEqual(task["status"], status)
+                self.assertEqual(len(self.commands), 1)
+                self.assertEqual(self.s.pending_effect is None, result["dispatch_certainty"] == "not_sent")
+
+    async def test_missing_observation_or_other_app_never_continues(self):
+        for outcome, status in (((sent(), None), "unverified"), ((sent(), [button()], "com.apple.Safari"), "stale")):
+            with self.subTest(status=status):
+                self.setUp()
+                task = await self.run_goal(["ax_press #1", "ax_press #1"], [outcome])
+                self.assertEqual(task["status"], status)
+                self.assertEqual(len(self.commands), 1)
+
+    async def test_new_window_of_the_same_app_is_followed(self):
+        self.s.update_elements([button()], window_id=10)
+        task = await self.run_goal(["ax_press #1", 'done "ok"'], [(sent(), [button(7)], APP, 11)])
+        self.assertEqual(task["status"], "dispatched")
+        self.assertEqual(self.prompts[1]["controls"][0]["ref"], 7)
+
+        self.setUp()
+        self.s.update_elements([button()], window_id=10)
+        task = await self.run_goal(["ax_press #1"], [(sent(changed=False), [button(7)], APP, 11)])
+        self.assertEqual(task["status"], "stale")
+
+    async def test_unsent_refusal_lets_the_planner_choose_again(self):
+        task = await self.run_goal(["ax_press #1", "ax_press #1", 'done "ok"'],
+                                   [(refused("Control changed before the action", retryable=True), [button()]),
+                                    (sent(), [button()])])
+        self.assertEqual(len(self.commands), 2)
+        self.assertEqual(task["status"], "dispatched")
+        self.assertIn("No input sent", self.prompts[1]["feedback"][-1]["evidence"])
+
+    async def test_only_the_general_planner_gets_general_instructions(self):
+        await self.run_goal(["ax_press #1", 'done "ok"'], [(sent(), [button()])])
+        self.assertEqual(self.systems[0], GENERAL_SYSTEM)
+        self.assertIn("send/delete content", SYSTEM)
+        self.assertNotIn("send/delete content", GENERAL_SYSTEM)
+
+
+class GeneralSigningTests(GeneralActFixture):
+    async def press(self, line, control, outcome=None):
+        self.s.update_elements([control])
+        self.s.stream_guard.release(parse_command(line))  # Each case is separate intent.
+        self.outcomes = [(outcome or sent(), [control])]
+        return await self.s.process_command(parse_command(line), provider_name="local:fixture")
+
+    async def test_brain_can_only_raise_the_risk(self):
+        await self.press("ax_press #1", button())
+        self.assertNotIn("review", self.commands[-1]["args"])
+        for label in ("Send", "Delete", "Pay now"):
+            await self.press("ax_press #1", button(label=label))
+            command = self.commands[-1]
+            self.assertEqual(command["args"]["review"], "required")
+            permit = command["permit"]
+            proof = self.s.permits.action_proof
+            issued = type("P", (), {"signature": permit["signature"]})
+            self.assertEqual(command["action_proof"], proof(command, issued))
+            lowered = {**command, "args": {k: v for k, v in command["args"].items() if k != "review"}}
+            self.assertNotEqual(command["action_proof"], proof(lowered, issued))
+
+    async def test_permit_lasts_through_a_native_question_only_for_general_steps(self):
+        await self.press("ax_press #1", button())
+        self.assertAlmostEqual(self.permits[-1]["expires_at"] - self.permits[-1]["issued_at"], 35, delta=0.1)
+        await self.press("focus #1", button(role="AXTextField"), verified("AX focus matched"))
+        self.assertAlmostEqual(self.permits[-1]["expires_at"] - self.permits[-1]["issued_at"], 15, delta=0.1)
+
+    async def test_secure_ambiguous_and_disabled_controls_stay_denied(self):
+        for control in (button(secure=True), button(ambiguous=True), button(enabled=False)):
+            result = await self.press("ax_press #1", control)
+            self.assertEqual(result["status"], "denied")
+        self.assertEqual(self.commands, [])
+
+    async def test_inconsistent_dispatched_claims_are_never_accepted(self):
+        for change in (dict(verified=True), dict(change_observed="yes"), dict(change_observed=None),
+                       dict(evidence=" "), dict(ok=None)):
+            with self.subTest(change=change):
+                self.setUp()
+                result = await self.press("ax_press #1", button(), {**sent(), **change})
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["dispatch_certainty"], "possibly_sent")
+                self.assertIsNotNone(self.s.pending_effect)
+
+    async def test_dispatched_is_refused_for_kinds_with_exact_proof(self):
+        result = await self.press("focus #1", button(role="AXTextField"))
+        self.assertEqual((result["ok"], result["status"]), (False, "unverified"))
+
+
+class OldClientTests(GeneralActFixture):
+    general = False
+
+    async def test_without_the_capability_the_old_policy_holds(self):
+        task = await self.run_goal(['menu "File" "New Folder"'], [])
+        self.assertEqual((task["status"], self.commands), ("denied", []))
+        self.assertEqual(self.systems, [SYSTEM])
+        self.s.update_elements([button()])
+        self.outcomes = [(sent(), [button()])]
+        result = await self.s.process_command(parse_command("ax_press #1"), provider_name="local:fixture")
+        self.assertEqual((result["ok"], result["status"]), (False, "unverified"))
+
+
+class GeneralConnectionTests(ReviewFixture):
+    """The production handshake and socket, with an in-memory transport."""
+    options = dict(mode="background", target_app="com.apple.TextEdit",
+                   capabilities=["task.started", "capture.invalidation", "act.general.v1"])
+
+    async def test_capability_is_granted_and_an_unproven_step_finishes_as_dispatched(self):
+        self.assertTrue(self.session.general_act and self.session.safety.general and self.session.desktop.general)
+        control = button(4, "Send").safe_summary()
+        self.post("ax.elements", active_app="com.apple.TextEdit", elements=[control])
+        self.session.router.stream_plan = AsyncMock(side_effect=[
+            ("local:fixture", ["ax_press #4"], 1), ("local:fixture", ['done "sent"'], 1)])
+        self.post("input.text.append", text="Press the button in this window")
+        await self.read("task.started")
+        action = (await self.read("action.execute")).data
+        self.assertEqual(action["args"], {"review": "required"})
+        self.post("ax.elements", active_app="com.apple.TextEdit", elements=[control], cmd_id=action["cmd_id"])
+        self.post("action.result", cmd_id=action["cmd_id"], **sent())
+        await self.status("dispatched")
+
+
+class NoGeneralGrantTests(ReviewFixture):
+    options = dict(mode="dry-run", capabilities=["task.started", "capture.invalidation", "act.general.v1"])
+
+    async def test_preview_modes_and_old_clients_never_get_it(self):
+        self.assertFalse(self.session.general_act or self.session.safety.general)
+
+
+class GeneralPolicyTests(unittest.TestCase):
+    def assess(self, line, *, general=True, mode=ExecutionMode.DRIVE, elements=()):
+        gate = SafetyGate(drive_consent=True, general=general)
+        return gate.evaluate(parse_command(line), mode=mode, active_app=APP,
+                             elements={e.ref: e for e in elements}).decision
+
+    def test_menus(self):
+        line = 'menu "File" "New Folder"'
+        self.assertEqual(self.assess(line, general=False), SafetyDecision.DENY)
+        self.assertEqual(self.assess(line), SafetyDecision.ALLOW)
+        self.assertEqual(self.assess('menu "File" "Delete"'), SafetyDecision.CONFIRM)
+        self.assertEqual(self.assess(line, mode=ExecutionMode.GUIDE), SafetyDecision.DENY)
+
+    def test_release_only_forgets_the_same_line(self):
+        guard = CommandStreamGuard()
+        one, two = parse_command("ax_press #1"), parse_command("ax_press #2")
+        self.assertTrue(guard.check(one, 1)[0] and guard.check(two, 1)[0])
+        guard.release(one)
+        self.assertTrue(guard.check(one, 1.1)[0])
+        self.assertFalse(guard.check(two, 1.1)[0])
+
+    def test_proof_without_review_matches_the_older_format(self):
+        issuer = PermitIssuer(secret=b"k" * 32)
+        permit = issuer.issue(session_id="s", cmd_id="c", target_app=APP, frame_seq=0)
+        plain = parse_command("ax_press #1").to_wire("c")
+        self.assertNotEqual(issuer.action_proof(plain, permit),
+                            issuer.action_proof({**plain, "args": {"review": "required"}}, permit))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -41,7 +41,8 @@ final class ConversationTurn {
     func record(id: String, kind: String, verified: Bool, certainty: DispatchCertainty) {
         guard !finished else { return }
         if pendingAction == id { pendingAction = nil }
-        let state: ConversationStep.Verification = verified ? .verified : certainty == .notSent ? .refused : .uncertain
+        let state: ConversationStep.Verification = verified ? .verified : certainty == .notSent ? .refused
+            : certainty == .dispatched ? .sent : .uncertain
         if state == .uncertain { uncertainCommands.insert(id) }
         // Neither AX evidence nor action arguments belong in conversation history.
         let label = kind.replacingOccurrences(of: "_", with: " ").capitalized
@@ -60,6 +61,7 @@ final class ConversationTurn {
         case "refused", "denied", "declined", "expired": .refused
         case "blocked", "stale", "unavailable": .blocked
         case "uncertain", "unverified": .uncertain
+        case "dispatched": .sent
         case "stopped", "cancelled": .stopped
         case "interrupted": .interrupted
         default: .failed

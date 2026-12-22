@@ -6,6 +6,8 @@ public struct DesktopAction: Decodable, Sendable, Equatable {
     public struct Arguments: Decodable, Sendable, Equatable {
         public let text, value, keys, target, app, position, button, expect: String?
         public let x, y, dx, dy, count, ms: Int?
+        /// The Brain can only raise the risk. "required" is the one known value.
+        public let review: String?
     }
     public let id: String
     public let kind: String
@@ -24,6 +26,8 @@ public struct DesktopAction: Decodable, Sendable, Equatable {
         for number in [args.x, args.y, args.dx, args.dy, args.count, args.ms] {
             values.append(number.map(String.init))
         }
+        // Appended only when present, so every older command keeps its proof.
+        if let review = args.review { values.append(review) }
         for value in values {
             if let value {
                 data.append(contentsOf: "\(value.utf8.count):".utf8)
@@ -46,6 +50,8 @@ public enum DispatchCertainty: String, Sendable {
     case notSent = "not_sent"
     case possiblySent = "possibly_sent"
     case observedEffect = "observed_effect"
+    /// The app accepted the input. Whether it did what was wanted is unknown.
+    case dispatched
 }
 
 public struct DesktopResult: Sendable, Equatable {
@@ -56,9 +62,12 @@ public struct DesktopResult: Sendable, Equatable {
     public let retryable: Bool
     public let partialChange: Bool
     public let dispatchCertainty: DispatchCertainty
+    /// Something in the app changed after a dispatched input. Not proof of the goal.
+    public let changeObserved: Bool
 
     init(ok: Bool, verified: Bool, message: String, evidence: String, retryable: Bool,
-         partialChange: Bool = false, dispatchCertainty: DispatchCertainty = .possiblySent) {
+         partialChange: Bool = false, dispatchCertainty: DispatchCertainty = .possiblySent,
+         changeObserved: Bool = false) {
         self.ok = ok
         self.verified = verified
         self.message = message
@@ -66,6 +75,13 @@ public struct DesktopResult: Sendable, Equatable {
         self.retryable = retryable
         self.partialChange = partialChange
         self.dispatchCertainty = dispatchCertainty
+        self.changeObserved = changeObserved
+    }
+
+    /// Sent once and accepted, with no proof of the intended result.
+    static func dispatched(_ evidence: String, changed: Bool) -> Self {
+        .init(ok: true, verified: false, message: "Sent, not verified", evidence: evidence, retryable: false,
+              dispatchCertainty: .dispatched, changeObserved: changed)
     }
 
     static func failure(_ message: String, retryable: Bool = false) -> Self {
@@ -93,8 +109,12 @@ public struct DesktopResult: Sendable, Equatable {
     }
 
     func wire(id: String) -> [String: Any] {
-        ["cmd_id": id, "ok": ok, "verified": verified, "message": message,
-         "evidence": evidence, "retryable": retryable, "partial_change": partialChange, "dispatch_certainty": dispatchCertainty.rawValue]
+        var data: [String: Any] = [
+            "cmd_id": id, "ok": ok, "verified": verified, "message": message, "evidence": evidence,
+            "retryable": retryable, "partial_change": partialChange, "dispatch_certainty": dispatchCertainty.rawValue
+        ]
+        if dispatchCertainty == .dispatched { data["change_observed"] = changeObserved }
+        return data
     }
 }
 

@@ -38,7 +38,8 @@
     "task.started",
     "privacy.shield",
     "budget.guard",
-    "capture.invalidation"
+    "capture.invalidation",
+    "act.general.v1"
   ],
   "x-client-errors": [
     "stale_target",

@@ -25,7 +25,7 @@ from .audio.stream import VoiceInput
 from .audio.utterance import VoiceContext, VoiceIntentKind, classify_utterance
 from .dispatch import DesktopDispatch
 from .commands import (Command, CommandKind, CommandStreamGuard, CommandParseError,
-                       REVIEWED_GESTURES, parse_command)
+                       GENERAL_STEPS, REVIEWED_GESTURES, parse_command)
 from .decider import DecisionConfig, DecisionEngine, DecisionKind
 from .egress.policy import EgressPolicy, LOOPBACK_HOSTS
 from .goal_check import APP_NAMES, normalize_app
@@ -54,7 +54,7 @@ from .protocol import (
 )
 from .providers import (BudgetExceededError, BudgetGuard, ImageRouteError, ModelRouter, ProviderSpec, compute_route_digest,
                         parse_provider_spec, SubscriptionPlannerAdapter, validate_subscription_chain)
-from .recovery import _LiveTurn, run_live_plan, challenge_visible, describe
+from .recovery import _LiveTurn, run_live_plan, challenge_visible, describe, sent_summary
 from .streaming_risk import escalate
 from .routines import RoutineEngine
 from .review import PendingReview, editor_for, review_edit, reviewable_editor
@@ -92,6 +92,8 @@ class TaskRecord:
             "commands_verified": self.commands_verified,
             "summary": self.summary,
         }
+
+GENERAL_CAPABILITY = "act.general.v1"
 
 
 @dataclass(slots=True)
@@ -252,6 +254,7 @@ class BrainSession:
         self.lesson_document = None
         self.lesson_status_verified = False
         self.visual_review = False
+        self.general_act = False
         self.visual_binding_complete = False
         self.review_enabled = confirmations
         self.safety = SafetyGate(
@@ -322,6 +325,13 @@ class BrainSession:
         for t in self.tasks.values():
             if t.status in {"running", "waiting_confirm"}:
                 t.status = "stopped"
+
+    def enable_general_act(self) -> None:
+        """The connected Mac classifies, asks about and reports every general step."""
+        self.general_act = True
+        self.safety.general = True
+        if isinstance(self.desktop, DesktopDispatch):
+            self.desktop.general = True
 
     def set_mode(self, mode: ExecutionMode, *, drive_consent: bool | None = None) -> None:
         if self.review:
@@ -666,6 +676,7 @@ class BrainSession:
             record_outcome(pending_id, False, failed_reason="stale")
             return {"ok": False, "status": "stale", "reason": "Observation needs inspection"}
         gesture = cmd.kind in REVIEWED_GESTURES
+        general = self.general_act and cmd.kind in GENERAL_STEPS
 
         def gesture_ready() -> bool:
             return (task is not None and self.can_review_gesture()
@@ -739,7 +750,7 @@ class BrainSession:
         )
         if live_turn is not None:
             if check_age and assessment.decision != SafetyDecision.DENY:
-                if not gesture and (mandatory_edit or assessment.decision == SafetyDecision.CONFIRM):
+                if not gesture and not general and (mandatory_edit or assessment.decision == SafetyDecision.CONFIRM):
                     if exclusion := review_exclusion():
                         return exclusion
                     if reviewable_editor(self, cmd, self.target_app or self.active_app) is None:
@@ -829,6 +840,13 @@ class BrainSession:
                     or self.observation_id != lesson_review.revision + 1):
                 return {"ok": False, "status": "stale"}
             cmd_id = "review-" + lesson_review.identifier
+        elif general:
+            # The Mac asks in place, about the control it can see. This flag is
+            # signed and can only raise the risk, whatever the planner wrote.
+            if assessment.decision == SafetyDecision.CONFIRM:
+                cmd = replace(cmd, args={**cmd.args, "review": "required"})
+            review = False
+            cmd_id = self.next_cmd_id()
         elif review:
             if exclusion := review_exclusion():
                 return exclusion
@@ -889,6 +907,7 @@ class BrainSession:
             target_app=target,
             frame_seq=self.latest_frame_seq,
             reviewed_gesture=gesture,
+            native_question=general,
             capture_generation=self.capture_generation if bind_capture else None,
             window_id=self.bound_window_id,
             display_id=self.bound_display_id,
@@ -927,7 +946,7 @@ class BrainSession:
         certainty = result.get("dispatch_certainty")
         if certainty != "not_sent":
             trace.mark("native_commit", monotonic_ns=dispatch_ns)
-        if result.get("ok") and certainty not in ("not_sent", "possibly_sent"):
+        if result.get("ok") and certainty not in ("not_sent", "possibly_sent", "dispatched"):
             trace.mark("observed_effect")
         # In tracked sessions the connection accepts exactly one AX snapshot
         # tagged with this pending action's ID. A partial change is never a
@@ -948,7 +967,9 @@ class BrainSession:
         ):
             result = dict(ok=False, status="stale", reason="Expected application was not observed")
         acknowledged_navigation = first_party_navigation and not self.voice_v1 and not delivery_unknown
-        if mutation and (partial or certainty == "not_sent" or acknowledged_navigation or (
+        # The Mac settles an accepted general step itself. It proves nothing about
+        # the goal, and planning continues only from a fresh observation.
+        if mutation and (partial or certainty in ("not_sent", "dispatched") or acknowledged_navigation or (
                 not defer_document_receipt and result["ok"]
                 and result["status"] == "verified" and certainty == "observed_effect"
                 and (not (self.voice_v1 or self.tracked_observations) or self.observation_id == revision + 1))):
@@ -1019,7 +1040,7 @@ class BrainSession:
                 return results
             if cmd.kind == CommandKind.DONE:
                 break
-            if result["status"] == "verified" and any(
+            if result["status"] in ("verified", "dispatched") and any(
                 not c.is_read_only for c in commands[index + 1:]
             ):
                 if (self.observation_id <= revision or not self.active_app or
@@ -1027,7 +1048,10 @@ class BrainSession:
                     task.status = "stale"
                     task.summary = "Cannot continue without a fresh observation of the expected application"
                     return results
-        if task.commands_verified:
+        if sent := sum(r["status"] == "dispatched" for r in results):
+            task.status = "dispatched"
+            task.summary = sent_summary(sent)
+        elif task.commands_verified:
             task.status = "completed"
             task.summary = summary or f"Verified {task.commands_verified} desktop action(s)"
         elif self.mode in (ExecutionMode.DRY_RUN, ExecutionMode.GUIDE):
@@ -1417,6 +1441,13 @@ class CanopyBrainServer:
                     reply["capabilities"].append("visual.review.v1")
                 session.permits = PermitIssuer(secret=key)
                 session.desktop = DesktopDispatch(session.session_id, websocket.send, self.action_timeout)
+                if (self.host in LOOPBACK_HOSTS and isinstance(requested, list)
+                        and all(c in requested for c in ("task.started", "capture.invalidation", GENERAL_CAPABILITY))
+                        and (mode == ExecutionMode.BACKGROUND
+                             or mode == ExecutionMode.DRIVE and session.safety.drive_consent)
+                        and integration_mode == "canopy_uses_planner"):
+                    session.enable_general_act()
+                    reply["capabilities"].append(GENERAL_CAPABILITY)
                 reply["capabilities"].extend(["permits.hmac", "action.execute", "live"])
             reply["server_proof"] = hmac.digest(
                 key, f"canopy brain\n{nonce}\n{session.session_id}".encode(), "sha256"

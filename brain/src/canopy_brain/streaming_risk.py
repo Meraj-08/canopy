@@ -54,6 +54,7 @@ class _Snapshot:
     confirmations: bool
     excluded: frozenset[str]
     controls: tuple[_Control, ...]
+    general: bool = False
 
     @classmethod
     def capture(cls, session):
@@ -64,7 +65,7 @@ class _Snapshot:
             for ref, el in session.elements.items()
         )
         return cls(session.mode, session.active_app, gate.target_app, gate.drive_consent,
-                   gate.confirmations_enabled, frozenset(gate.excluded_apps), controls)
+                   gate.confirmations_enabled, frozenset(gate.excluded_apps), controls, gate.general)
 
 
 _DENIED = RiskAssessment(SafetyDecision.DENY, "stale_or_invalid_plan")
@@ -72,7 +73,8 @@ _DENIED = RiskAssessment(SafetyDecision.DENY, "stale_or_invalid_plan")
 
 async def _assess(snapshot: _Snapshot, cmd: Command, decider: DecisionEngine) -> RiskAssessment:
     gate = SafetyGate(confirmations_enabled=snapshot.confirmations, drive_consent=snapshot.consent,
-                      target_app=snapshot.target, excluded_apps=set(snapshot.excluded))
+                      target_app=snapshot.target, excluded_apps=set(snapshot.excluded),
+                      general=snapshot.general)
     elements = {
         c.ref: AXElement(c.ref, c.role, c.label, (0, 0, 0, 0), c.enabled, c.focused,
                          c.secure, ambiguous=c.ambiguous)

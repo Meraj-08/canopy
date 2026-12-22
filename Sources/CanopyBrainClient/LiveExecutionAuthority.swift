@@ -172,7 +172,10 @@ public final class LiveExecutionAuthority: Sendable {
                 if result.dispatchCertainty == .notSent { return result }
                 return .refused(result.verified ? "No native effect was dispatched" : result.message)
             }
-            if (result.verified && result.dispatchCertainty == .observedEffect) || result.partialChange,
+            // An accepted input is settled, not proven. The caller must observe
+            // again before another command can bind to a target.
+            let accepted = result.ok && !result.verified && result.dispatchCertainty == .dispatched
+            if (result.verified && result.dispatchCertainty == .observedEffect) || result.partialChange || accepted,
                $0.active, $0.revision == command.revision, !Task.isCancelled {
                 $0.unresolved = false
                 return result

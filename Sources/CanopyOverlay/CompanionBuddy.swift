@@ -123,7 +123,7 @@ public struct CompanionModel: Sendable, Equatable {
         switch status {
         case "completed": outcome = .finished
         case "blocked", "failed", "refused", "denied", "stale": outcome = .blocked
-        case "unverified": outcome = .unverified
+        case "unverified", "dispatched": outcome = .unverified
         case "stopped", "cancelled": outcome = .stopped
         default: break
         }

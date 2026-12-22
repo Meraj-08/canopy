@@ -87,6 +87,42 @@ final class EditReviewPanel {
         return answer == true && current() && !Task.isCancelled
     }
 
+    /// One risky input, described only with facts read on this Mac.
+    func confirmAction(_ request: ActionConfirmation, detector: HumanTakeoverDetector?,
+                       current: @MainActor () -> Bool) async -> Bool {
+        guard panel == nil, current() else { return false }
+        var answer: Bool?
+        present(title: "Canopy · Allow this step?", reply: { answer = $0 }) { finish in
+            VStack(alignment: .leading, spacing: 12) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(verbatim: request.title).font(.title3.bold())
+                        Text(verbatim: request.app + (request.detail.isEmpty ? "" : " · " + request.detail))
+                            .font(.headline).lineLimit(2)
+                        Text(verbatim: request.reason)
+                        Text("Canopy cannot undo this for you.").foregroundStyle(.secondary)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }
+                HStack {
+                    Text("Expires in 30 seconds").font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Decline") { finish(false) }
+                    Button("Allow once") { finish(true) }.buttonStyle(.borderedProminent)
+                }
+            }.padding(20).frame(width: 460, height: 335)
+        }
+        let original = panel
+        detector?.setReviewWindow(windowNumber)
+        defer {
+            if panel === original { dismiss() }
+            if panel == nil { detector?.setReviewWindow(nil) }
+        }
+        while panel === original && answer == nil && !Task.isCancelled && current() {
+            try? await Task.sleep(for: .milliseconds(40))
+        }
+        return answer == true && current() && !Task.isCancelled
+    }
+
     func presentLesson(document: String, step: String, effect: String, switchMode: Bool,
                        appName: String = "Photoshop", reply: @escaping @MainActor (Bool) -> Void) {
         present(title: "Canopy · " + appName, reply: reply) { finish in
