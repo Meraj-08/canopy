@@ -1049,6 +1049,7 @@ class BrainSession:
             task.status = "blocked"
             task.summary = "Plan is empty or exceeds the 24 action limit"
             return results
+        scope = self.scope_id, self.mode, self.target_app
         for index, cmd in enumerate(commands):
             revision = self.observation_id
             before = self.active_app
@@ -1078,10 +1079,16 @@ class BrainSession:
             if result["status"] in ("verified", "dispatched") and any(
                 not c.is_read_only for c in commands[index + 1:]
             ):
-                if (self.observation_id <= revision or not self.active_app or
+                if (self.observation_id != revision + 1 or not self.active_app
+                        or self.observation_invalidated.is_set() or self.stopped or self.capture_held
+                        or self.scope_revoked or scope != (self.scope_id, self.mode, self.target_app)
+                        or self.scan_status not in (None, "complete") or self.transient_layer
+                        or self.has_secure_control() or challenge_visible(self.elements) or
                         (cmd.kind != CommandKind.OPEN and before != self.active_app)):
                     task.status = "stale"
-                    task.summary = "Cannot continue without a fresh observation of the expected application"
+                    task.summary = (f"Stopped after step {index + 1} ({result['status']}). "
+                                    f"Step {index + 2} was not sent. I need a fresh observation "
+                                    "of the expected app without a dialog or security check.")
                     return results
         if sent := sum(r["status"] == "dispatched" for r in results):
             task.status = "dispatched"
