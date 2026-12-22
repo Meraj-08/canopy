@@ -392,7 +392,7 @@ def build_actionable_fixes(
                 "permission",
                 "app_accessibility",
                 "Canopy.app does not have Accessibility permission (access that a terminal or editor already has does not count).",
-                f"In Canopy, open Setup > Permissions and press Allow. Then switch on Canopy in {SETTINGS_PATHS['accessibility']}. If it is already on there, that entry belongs to an older build: remove it and press Allow again.",
+                f"In Canopy, open Setup > Permissions and press Allow. Then allow Canopy in {SETTINGS_PATHS['accessibility']}. If it is already allowed there, that entry belongs to an older build: remove it and press Allow again.",
             )
 
         if not perms.get("screen_recording", False) or "screen_recording" in issues:

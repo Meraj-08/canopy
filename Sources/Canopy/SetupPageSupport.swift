@@ -22,7 +22,7 @@ enum SetupMicrophoneAccess: Equatable, Sendable {
 }
 
 enum SetupPermissionButton: Equatable, Sendable {
-    /// macOS shows its own dialog and lists Canopy, so the user never has to add it by hand.
+    /// macOS shows its own dialog and offers Canopy by name, so nobody has to find the app file.
     case ask
     case allowMicrophone
     case recheck
@@ -46,7 +46,7 @@ enum SetupPermissionActions {
 
     /// What to do in System Settings once macOS has been asked.
     static func nextStep(_ permission: CanopyPermission) -> String {
-        let step = "In Privacy & Security > \(permission.settingsName), switch on Canopy. This page updates by itself."
+        let step = permission.allowStep + " This page updates by itself."
         return permission.mayNeedReopen
             ? step + " If it still says Not allowed, quit and reopen Canopy." : step
     }
@@ -96,13 +96,13 @@ enum SetupPermissionActions {
     static func hint(for button: SetupPermissionButton, permission: CanopyPermission) -> String {
         switch button {
         case .ask:
-            "macOS asks, and lists Canopy under \(permission.settingsName). Only you can switch it on."
+            "macOS asks first. Then you allow Canopy under \(permission.settingsName)."
         case .allowMicrophone:
             "macOS asks once. Canopy does not turn microphone input on from this button."
         case .recheck:
             "Reads the current permission again. Does not prompt or send anything."
         case .openSettings:
-            "Opens Privacy & Security for \(permission.settingsName). Turn on Canopy there, then return."
+            "Opens Privacy & Security for \(permission.settingsName). Allow Canopy there, then return."
         }
     }
 }

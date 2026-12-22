@@ -818,7 +818,7 @@ public final class FirstRunSetupModel: ObservableObject {
                 detail: permissions.accessibility
                     ? "Accessibility granted for reading UI controls (separate from Drive input authority)."
                     : "Accessibility not granted. Typed input and local Dry Run remain usable.",
-                actionableFix: permissions.accessibility ? nil : "In Setup > Permissions, press Allow, then switch on Canopy in \(CanopyPermission.accessibility.settingsName).",
+                actionableFix: permissions.accessibility ? nil : "In Setup > Permissions, press Allow. \(CanopyPermission.accessibility.allowStep)",
                 systemSettingsPermission: .accessibility
             )
         )

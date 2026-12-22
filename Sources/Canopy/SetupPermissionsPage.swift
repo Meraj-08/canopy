@@ -107,7 +107,7 @@ public struct SetupPermissionsPage: View {
         if granted {
             return "Everything your chosen features need is allowed."
         }
-        return "Canopy asks for one permission at a time, and only when you press Allow. Nothing else needs to be added by hand."
+        return "Canopy asks for one permission at a time, and only when you press Allow. Canopy is the only app that needs them."
     }
 
     private func foldedRow(_ permission: CanopyPermission) -> some View {
@@ -277,7 +277,7 @@ public struct SetupPermissionsPage: View {
     private func why(_ permission: CanopyPermission) -> String {
         switch permission {
         case .accessibility:
-            "Lets Pip read and use controls in the app in front. Guide, Background, Drive and Watch need it. macOS will warn that this is broad access to your Mac."
+            "Lets Pip read and use controls in the app in front. Guide, Background, Drive and Watch need it. macOS will warn that this is broad access. You can limit it to chosen apps there."
         case .screenRecording:
             "Lets Pip see a window you share. Only for screen images."
         case .microphone:

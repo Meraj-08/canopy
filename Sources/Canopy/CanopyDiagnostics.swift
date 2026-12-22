@@ -94,7 +94,7 @@ enum CanopyDiagnosticIssue: String, Equatable, Hashable, Sendable {
         case .unresolvedEffects:
             "A desktop change may already have occurred. Do not retry automatically. Inspect the target app and History; only eligible window geometry has a supported Undo."
         case .accessibility:
-            "Open Setup > Permissions and press Allow, then switch on Canopy in Privacy & Security > \(CanopyPermission.accessibility.settingsName). If it is already on, that entry may belong to an older build: remove it and press Allow again."
+            "Open Setup > Permissions and press Allow. \(CanopyPermission.accessibility.allowStep) If it is already allowed, that entry may belong to an older build: remove it and press Allow again."
         case .screenRecording:
             "Turn window sharing off, or allow the running Canopy.app in Privacy & Security > \(CanopyPermission.screenRecording.settingsName). Return to Canopy and explicitly enable sharing again."
         case .microphone:

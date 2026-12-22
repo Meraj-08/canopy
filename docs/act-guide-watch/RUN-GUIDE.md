@@ -14,8 +14,9 @@ acceptance criteria. The steps below were written later, for build `2a63a40`.
 **Build.** Run `dist/Canopy.app` from a commit that contains `affb9f1` or later. In older
 builds the app's Python version check writes into the app and breaks its signature. Record the revision and code hash (`codesign -dvvv <app>`) with every attempt.
 
-**Permissions.** In Canopy, open **Setup > Permissions** and press **Allow**. macOS lists Canopy on the matching
-Privacy & Security page, and the user switches it on there. Canopy is the only app that needs access:
+**Permissions.** In Canopy, open **Setup > Permissions** and press **Allow**. The user then allows
+Canopy on the matching Privacy & Security page. On macOS 27.3, if Canopy is not listed, press **+** and pick
+it under **Recently Requested**. Canopy is the only app that needs access:
 never add a test helper, Terminal or Python.
 
 | Order | Permission | Needed for | Relaunch Canopy after? |

@@ -19,6 +19,16 @@ extension CanopyPermission {
         }
     }
 
+    /// Where the user allows Canopy once macOS has been asked. The 27.3 page has no switches: an app that
+    /// asked is either in the list or in the + menu, and macOS then shows its own review.
+    public var allowStep: String { allowStep(on: ProcessInfo.processInfo.operatingSystemVersion) }
+
+    func allowStep(on macOS: OperatingSystemVersion) -> String {
+        let page = "Privacy & Security > \(settingsName(on: macOS))"
+        guard self == .accessibility, settingsName(on: macOS) != rawValue else { return "In \(page), switch on Canopy." }
+        return "In \(page), allow Canopy. If it is not listed, press + and pick Canopy under Recently Requested."
+    }
+
     /// macOS may keep answering "no" to a running app after the switch is turned on.
     public var mayNeedReopen: Bool { self == .inputMonitoring || self == .screenRecording }
 }
@@ -37,7 +47,7 @@ extension PermissionManager {
     }
 
     /// The only place Canopy asks macOS for access. Call it from a button the user pressed: macOS shows
-    /// its own dialog and lists Canopy on the matching page, and only the user can turn it on there.
+    /// its own dialog and offers Canopy on the matching page, and only the user can allow it there.
     @MainActor public static func ask(for permission: CanopyPermission) async {
         switch permission {
         case .accessibility:

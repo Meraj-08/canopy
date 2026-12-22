@@ -20,6 +20,10 @@ import Testing
         #expect(CanopyPermission.screenRecording.settingsName(on: macOS(14, 5)) == "Screen Recording")
         #expect(CanopyPermission.screenRecording.settingsName(on: macOS(15, 0)) == "Screen & System Audio Recording")
         #expect(CanopyPermission.inputMonitoring.settingsName(on: macOS(27, 3)) == "Input Monitoring")
+        // The 27.3 page has a + menu and no switches.
+        #expect(accessibility.allowStep(on: macOS(27, 3)).contains("Recently Requested"))
+        #expect(accessibility.allowStep(on: macOS(26, 0)) == "In Privacy & Security > Accessibility, switch on Canopy.")
+        #expect(CanopyPermission.inputMonitoring.allowStep(on: macOS(27, 3)).contains("switch on Canopy"))
     }
 
     @Test func aGrantFromAnOlderSignatureIsNoticed() throws {
