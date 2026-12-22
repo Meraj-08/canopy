@@ -20,7 +20,7 @@ _NUMBER = re.compile(r"(?<!\d)\d(?:[\s\-‐‑–—]*\d){3,7}(?!\d)")
 _PIN = re.compile(r"(?<![^\W_])(?:pin|पिन)(?![^\W_])", re.I)
 _PROVIDER_CODE = re.compile(r"(?<!\w)G[- ]\d{6}(?!\d)", re.I)
 _VALUE = re.compile(
-    r"""\s*+(?P<link>[:=]|(?:is|hai|है)(?=\s|$))?\s*+(?P<value>"[^"]+"|'[^']+'|“[^”]+”|[^\s,;]+)""", re.I)
+    r"""\s*+(?P<link>[:=]|(?:is|hai|है)(?=[:=\s]|$)\s*+[:=]?)?\s*+(?P<value>"[^"]+"|'[^']+'|“[^”]+”|[^\s,;]+)""", re.I)
 
 
 def _fold(line: str) -> str:
@@ -52,8 +52,21 @@ def sensitive_lines(lines: list[str]) -> set[int]:
     """Detect on original, unclipped areas. Include both halves of adjacent code pairs."""
     folded = [_fold(line) for line in lines]
     marked = set()
+    sources = [_ordinary_removed(line) for line in folded]
     for i, line in enumerate(folded):
-        ordinary_removed = _ordinary_removed(line)
+        ordinary_removed = sources[i]
+        # AX can split either a word (Pass / word) or a phrase
+        # (verification / code). Preserve boundaries with surrounding text.
+        if i and sources[i - 1].strip() and ordinary_removed.strip():
+            left, right = sources[i - 1].rstrip(), ordinary_removed.lstrip()
+            for separator in ("", " "):
+                pair = left + separator + right
+                if any(m.start() < len(left) and m.end() > len(left) + len(separator)
+                       for pattern in (_SECRET, _PIN) for m in pattern.finditer(pair)):
+                    marked.update((i - 1, i))
+                    if i >= 2 and _NUMBER.search(folded[i - 2]):
+                        marked.add(i - 2)
+                    break
         if _SECRET.search(ordinary_removed) or _PIN.search(ordinary_removed) or _PROVIDER_CODE.search(line):
             marked.add(i)
         if _CONTEXT.search(ordinary_removed):

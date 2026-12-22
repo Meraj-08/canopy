@@ -64,6 +64,17 @@ class SecretTextTests(unittest.TestCase):
         self.assertEqual(self.shield.REQUEST_BLOCKED, "Your request seems to contain a password, code or card number, "
                          "so Canopy stopped. Please type it into the app yourself.")
 
+    def test_punctuated_links_and_fragmented_labels(self):
+        for link in ("is:", "is :", "hai:", "है:", "is="):
+            text = f"my password {link} sample then save"
+            self.assertEqual(self.shield.scrub_request(text)[0],
+                             f"my password {link} [REDACTED_SECRET] then save")
+        for value in ("123456 is your\nverification\ncode", "Pass\nword: secret123"):
+            text = f"Public\n{value}\n\nEnd"
+            for recipient in ("online", "unknown"):
+                self.assertEqual(self.shield.scrub_area(text, recipient=recipient)[0], "")
+            self.assertEqual(self.shield.scrub_area(text, recipient="local")[0], "Public\n\nEnd")
+
     def test_split_identifier_and_request_boundaries(self):
         for route in ("local", "online"):
             self.assertEqual(self.shield.scrub_area("sk-1234567890\nabcdefghijklmnop", recipient=route)[0], "")
