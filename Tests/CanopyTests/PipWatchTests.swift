@@ -13,6 +13,8 @@ struct PipWatchTests {
 
     @Test func onlyOneUnambiguousWholeLabel() throws {
         for (kind, active, done) in [(PipWatchKind.build, "Building…", "Build succeeded"),
+                                     (.upload, "Uploading 15%", "Upload complete"),
+                                     (.render, "Rendering…", "Render finished"),
                                      (.download, "Downloading 100%", "Download complete."),
                                      (.export, "Exporting...", "Export finished")] {
             #expect(kind.signal(active) == .running)
@@ -100,7 +102,7 @@ struct PipWatchTests {
         #expect(message.hasPrefix("Watch stopped"))
     }
 
-    @Test func focusRoundTripBetweenPollsRevokesWatch() async throws {
+    @Test func lifecycleRevocationBetweenPollsStopsWatch() async throws {
         let window = try target()
         var changed: PipWatchFocus.Callback?
         var removed = false
@@ -126,6 +128,11 @@ struct PipWatchTests {
         #expect(unsupported.start(.build, hints: false) { window } == nil)
     }
 
+    @Test func resultAttributesStatusToWindow() {
+        #expect(PipWatchKind.upload.result(.completed, hints: false) == "The window reports upload completion.")
+        #expect(PipWatchKind.render.result(.failed, hints: false) == "The window reports render failure.")
+    }
+
     @Test func explicitStartAndWrittenOutcomeOnly() async throws {
         let window = try target()
         let handle = PipWatchHandle(AXUIElementCreateApplication(100_004))
@@ -142,7 +149,7 @@ struct PipWatchTests {
                 let hints = outcome == .failed
                 let task = try #require(watch.start(kind, hints: hints) { window })
                 await task.value
-                #expect(reads == 2)
+                #expect(reads == 3)
                 #expect(watch.phase == .notice(kind.result(outcome, hints: hints)))
                 #expect(kind.result(outcome, hints: true).count > kind.result(outcome, hints: false).count)
                 #expect(watch.start(kind, hints: false) { window } == nil)
@@ -227,7 +234,7 @@ struct PipWatchTests {
             #expect(watch.selectedKind == .build && reads == 0)
             let task = try #require(watch.start(.build, hints: false) { window })
             await task.value
-            #expect(reads == 3)
+            #expect(reads == 4)
             if terminal == .completed {
                 #expect(watch.phase == .ended("Watch khatam ho gaya."))
             } else {
@@ -253,20 +260,21 @@ struct PipWatchTests {
                     }
                 }, observeFocus: { _, _ in {} }, bind: { _ in { true } }, read: { _, _ in
                     reads += 1
-                    let terminal = reads == (limit == .expiry ? 101 : 2)
-                    if limit == .expiry && terminal { clock += .seconds(1) + .milliseconds(offset) }
-                    if limit == .read && terminal { clock += .seconds(2) + .milliseconds(offset) }
+                    let firstTerminal = limit == .expiry ? 101 : 2
+                    let terminal = reads >= firstTerminal
+                    if limit == .expiry && reads == firstTerminal { clock += .seconds(1) + .milliseconds(offset) }
+                    if limit == .read && reads == firstTerminal { clock += .seconds(2) + .milliseconds(offset) }
                     return .init(handle: handle, signal: terminal ? .completed : .running)
                 })
                 watch.prepare(window)
                 let task = try #require(watch.start(.build, hints: false) { window })
                 await task.value
                 if limit == .expiry {
-                    #expect(reads == 101)
+                    #expect(reads == (offset < 0 ? 102 : 101))
                     #expect(watch.phase == (offset < 0 ? success : .notice("Watch ended after 10 minutes.")))
                 } else {
                     #expect((watch.phase == success) == (offset < 0))
-                    #expect(reads == (limit == .gap && offset >= 0 ? 1 : 2))
+                    #expect(reads == (offset < 0 ? 3 : (limit == .gap ? 1 : 2)))
                 }
             }
         }
@@ -324,7 +332,7 @@ struct PipWatchTests {
         release?.resume()
         await first.value
         await second.value
-        #expect(reads == 4 && removed == 2)
+        #expect(reads == 5 && removed == 2)
         #expect(watch.phase == .notice(PipWatchKind.download.result(.failed, hints: false)))
     }
 
@@ -344,5 +352,170 @@ struct PipWatchTests {
         let task = try #require(watch.start(.build, hints: false) { window })
         await task.value
         #expect(watch.phase == .notice("Watch stopped. Pip lost track of the selected job or window."))
+    }
+
+    @Test func extendedLabelsRequireOneFreshConsent() async throws {
+        #expect(PipWatchKind.upload.extendedVerb("Upload has finished.") == .finished)
+        #expect(PipWatchKind.upload.extendedVerb("Upload has finished. Send it") == nil)
+        enum Trial: CaseIterable { case off, enabled, conflict, stale, initiallyDone, unsafe }
+        let window = try target()
+        for trial in Trial.allCases {
+            var calls = 0
+            var reads = 0
+            let watch = PipWatchController(wait: {}, observeFocus: { _, _ in {} }, verifyVerb: { verb in
+                calls += 1
+                #expect(verb == .finished)
+                return trial != .conflict
+            }, bind: { _ in { true } }, read: { _, _ in
+                reads += 1
+                let handle = PipWatchHandle(window.window!)
+                if reads == 1 && trial != .initiallyDone { return .init(handle: handle, signal: .running, windowID: 1) }
+                if trial == .unsafe { return nil }
+                return .init(handle: handle, signal: .completed, windowID: trial == .stale ? 2 : 1, verb: .finished)
+            })
+            watch.prepare(window, kind: .upload)
+            if trial != .off { watch.allowVerbCheck(true) }
+            let started = watch.startBackground(hints: false, current: { window }, allowed: { true })
+            let task = try #require(started)
+            await task.value
+            #expect(calls == (trial == .enabled || trial == .conflict ? 1 : 0))
+            let success = PipWatchController.Phase.notice(PipWatchKind.upload.result(.completed, hints: false))
+            #expect((watch.phase == success) == (trial == .enabled))
+            watch.prepare(window)
+            #expect(!watch.assistsWithVerbs)
+        }
+    }
+
+    @Test func backgroundEventsStayPinnedAndPublishOnce() async throws {
+        let original = try target()
+        let other = try target(100_007)
+        // Exercise event ordering independently of main-actor contention.
+        let instant = ContinuousClock.now
+        var review = EditReviewAdmission()
+        let ticket = EditReviewAdmission.Ticket(reviewID: "review", taskID: "draft", generation: 1,
+                                                revision: 1, deadline: instant + .seconds(30))
+        var foreground = original
+        var wake: PipWatchFocus.Callback?
+        var removed = 0
+        var reads = 0
+        let watch = PipWatchController(now: { instant }, observeFocus: { _, _ in {} }, observeEvents: { _, _, change, _ in
+            wake = change
+            foreground = other
+            let offered = review.offer(ticket)
+            #expect(offered)
+            for _ in 0..<20 { change() }
+            return { removed += 1 }
+        }, bind: { _ in { true } }, read: { target, _ in
+            #expect(target == original)
+            reads += 1
+            return .init(handle: .init(original.window!), signal: reads == 1 ? .running : .completed)
+        })
+        watch.prepare(original, kind: .upload)
+        let started = watch.startBackground(hints: false, current: { foreground }, allowed: { true })
+        let task = try #require(started)
+        await task.value
+        wake?()
+        #expect(foreground == other)
+        #expect(review.resolve(ticket, allow: false, generation: 1, revision: 1, now: instant) == .decline)
+        #expect(review.resolve(ticket, allow: true, generation: 1, revision: 1, now: instant) == nil)
+        #expect(reads == 3 && removed == 1)
+        #expect(watch.phase == .notice(PipWatchKind.upload.result(.completed, hints: false)))
+    }
+
+    @Test func ambiguousOrReplacedWindowCannotConfirm() throws {
+        let frame = CGRect(x: 10, y: 20, width: 320, height: 200)
+        let row: [String: Any] = [kCGWindowOwnerPID as String: pid_t(22), kCGWindowLayer as String: 0,
+                                  kCGWindowBounds as String: frame.dictionaryRepresentation,
+                                  kCGWindowNumber as String: CGWindowID(7)]
+        #expect(PipWatchReader.uniqueWindow(pid: 22, frame: frame, rows: [row]) == 7)
+        #expect(PipWatchReader.uniqueWindow(pid: 22, frame: frame, rows: [row, row]) == nil)
+        #expect(PipWatchReader.uniqueWindow(pid: 23, frame: frame, rows: [row]) == nil)
+        #expect(PipWatchReader.uniqueWindow(pid: 22, frame: frame, rows: []) == nil)
+        let handle = PipWatchHandle(AXUIElementCreateApplication(100_008))
+        let anchor = PipWatchReading(handle: handle, signal: .running, windowID: 7, document: "first")
+        var result = PipWatchReading(handle: handle, signal: .completed, windowID: 8, document: "first")
+        #expect(!result.continues(anchor))
+        result.windowID = 7
+        result.document = "second"
+        #expect(!result.continues(anchor))
+    }
+
+    @Test func stopDuringRegistrationCleansUp() async throws {
+        let original = try target()
+        var reads = 0
+        var removed = 0
+        let watch = PipWatchController(observeFocus: { _, _ in {} }, observeEvents: { _, _, _, revoke in
+            revoke()
+            return { removed += 1 }
+        }, bind: { _ in { true } }, read: { _, _ in
+            reads += 1
+            return .init(handle: .init(original.window!), signal: .running)
+        })
+        watch.prepare(original)
+        let started = watch.startBackground(hints: false, current: { original }, allowed: { true })
+        let task = try #require(started)
+        await task.value
+        #expect(reads == 1 && removed == 1)
+    }
+
+    @Test func scopedStopPreservesUnrelatedDraft() throws {
+        let original = try target()
+        let session = LiveSessionController(defaults: UserDefaults(suiteName: UUID().uuidString)!, foreground: { original })
+        session.selectMode(.background)
+        session.pipWatch.prepare(original, kind: .render)
+        session.draft.text = "Research the corrected topic"
+        #expect(session.sendCommand("Stop watching", mode: .background))
+        #expect(session.pipWatch.phase == .closed)
+        #expect(session.draft.text == "Research the corrected topic")
+    }
+
+    @Test func sharedMutationRevokesBeforeRead() throws {
+        let original = try target()
+        let unrelated = try #require(DesktopTarget(pid: 100_009, bundle: "other.fixture", window: nil))
+        let watch = PipWatchController(observeFocus: { _, _ in {} }, bind: { _ in { true } },
+                                       read: { _, _ in Issue.record("Revoked read"); return nil })
+        watch.prepare(original)
+        watch.startBackground(hints: false, current: { original }, allowed: { true })
+        watch.cancelPicker()
+        watch.beforeCommand("move_window", destination: unrelated)
+        watch.beforeCommand("inspect", destination: original)
+        watch.beforeCommand("verify", destination: original)
+        #expect(watch.phase == .establishing(.export))
+        watch.beforeCommand("move_window", destination: original)
+        guard case .notice = watch.phase else { Issue.record("Expected lost job notice"); return }
+    }
+
+    // Run alone with CANOPY_WATCH_COST=1 to exclude other suites from process counters.
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["CANOPY_WATCH_COST"] == "1"))
+    func idleWatchCost() async throws {
+        func usage() throws -> rusage_info_v2 {
+            var info = rusage_info_v2()
+            let code = withUnsafeMutablePointer(to: &info) {
+                $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
+                    proc_pid_rusage(getpid(), RUSAGE_INFO_V2, $0)
+                }
+            }
+            #expect(code == 0)
+            return info
+        }
+        let original = try target()
+        var reads = 0
+        let watch = PipWatchController(observeFocus: { _, _ in {} }, observeEvents: { _, _, _, _ in nil },
+                                       bind: { _ in { true } }, read: { _, _ in
+            reads += 1
+            return .init(handle: .init(original.window!), signal: reads < 5 ? .running : .completed)
+        })
+        watch.prepare(original)
+        let before = try usage()
+        let start = ContinuousClock.now
+        let started = watch.startBackground(hints: false, current: { original }, allowed: { true })
+        let task = try #require(started)
+        await task.value
+        let after = try usage()
+        let cpu = after.ri_user_time - before.ri_user_time + after.ri_system_time - before.ri_system_time
+        print("Watch fixture elapsed", ContinuousClock.now - start, "reads", reads, "CPU ns", cpu,
+              "idle wakeups", after.ri_pkg_idle_wkups - before.ri_pkg_idle_wkups,
+              "interrupt wakeups", after.ri_interrupt_wkups - before.ri_interrupt_wkups)
+        #expect(reads == 6)
     }
 }

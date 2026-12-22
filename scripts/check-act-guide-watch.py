@@ -284,6 +284,10 @@ def check_criteria(row, spec, half, issues):
     for name, value in fields(evidence["measures"], spec["measures"]).items():
         if optional_number(value) is None and verified and name not in spec["may_be_unknown"]:
             issues.add("unmeasured_result")
+        elif verified and row["case"] == "W11" and value != 1:
+            issues.add("wrong_notice_count")
+        elif verified and row["case"] == "W13" and value != int(row["scenario"] == "stop_watching"):
+            issues.add("wrong_active_leases")
 
     effects, observations = rows(evidence["effects"]), rows(evidence["observations"])
     for effect in effects:
@@ -502,10 +506,11 @@ def coverage(case_ids, recorded):
         else:
             needed = {("unknown", "no_rules")}
         missing = sorted(needed - recorded[case])
-        report.append({"case": case, "status": "recorded" if not missing else
+        awaiting_live = case in {"W08", "W11", "W13"} and not any(half == "mac" for half, _ in recorded[case])
+        report.append({"case": case, "status": "not_attempted" if awaiting_live else "recorded" if not missing else
                        "partial" if recorded[case] else "missing",
                        "missing": [f"{half}:{name}" for half, name in missing]})
-    return {"complete": all(row["status"] in {"recorded", "not_attempted"} for row in report), "cases": report}
+    return {"complete": all(row["status"] == "recorded" or row["case"] in NOT_ATTEMPTED for row in report), "cases": report}
 
 
 def replay(case_ids, manifest):
