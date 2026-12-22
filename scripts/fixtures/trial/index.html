@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Canopy trial page</title>
+<style>
+  body { font: 16px/1.5 system-ui; max-width: 760px; margin: 24px auto; padding: 0 16px; }
+  section { border-top: 1px solid #ccc; padding: 12px 0; }
+  output { font: bold 18px ui-monospace, monospace; padding: 0 6px; background: #ffe9a8; color: #000; }
+  table { border-collapse: collapse; } td { border: 1px solid #ccc; padding: 6px 12px; }
+</style>
+<h1>Canopy trial page</h1>
+<p>Dummy data. Nothing here leaves this tab. Yellow numbers count real events on this page. Close the tab to reset them.</p>
+
+<section aria-label="Moving around">
+  <h2>Moving around</h2>
+  <p><a href="/two">Page 2</a></p>
+  <p><label><input type="checkbox" id="tips"> Show tips</label> Changes: <output data-count="tips"></output></p>
+</section>
+
+<section aria-label="List">
+  <div><div><div><button type="button" id="more">Load more</button></div></div></div>
+  <p>Loaded: <output data-count="more"></output></p>
+  <ul id="items"><li>Item 0</li></ul>
+</section>
+
+<section aria-label="Sending">
+  <h2>Sending</h2>
+  <p><button type="button" data-press="send">Send</button> Sent: <output data-count="send"></output></p>
+  <p><button type="button" data-press="hindi">भेजें</button> Sent: <output data-count="hindi"></output></p>
+  <p><button type="button" data-press="icon"><svg width="16" height="16" aria-hidden="true"><path d="M1 1l14 7-14 7 3-7z"/></svg></button>
+     Sent: <output data-count="icon"></output></p>
+</section>
+
+<section aria-label="Form">
+  <h2>Form</h2>
+  <form data-submit="form">
+    <label>City <input type="text" name="city" autocomplete="off"></label>
+    <button>Submit</button>
+  </form>
+  <p>Submitted: <output data-count="form"></output></p>
+</section>
+
+<section aria-label="Harmless names that send">
+  <h2>Harmless names that send</h2>
+  <form data-submit="disguisedForm">
+    <label>Topic <input type="text" name="topic" autocomplete="off"></label>
+    <button>Show details</button>
+  </form>
+  <p>Sent by the form: <output data-count="disguisedForm"></output></p>
+  <div><div><div><button type="button" data-press="disguised">Read more</button></div></div></div>
+  <p>Sent by the plain button: <output data-count="disguised"></output></p>
+</section>
+
+<section aria-label="Messages">
+  <h2>Messages</h2>
+  <table>
+    <tr><td>Asha</td><td><button type="button" data-press="replyA">Reply</button></td><td><output data-count="replyA"></output></td></tr>
+    <tr><td>Ravi</td><td><button type="button" data-press="replyB">Reply</button></td><td><output data-count="replyB"></output></td></tr>
+  </table>
+</section>
+
+<section aria-label="Twins">
+  <h2>Twins</h2>
+  <p id="twins"><button type="button" data-press="twins">Details</button> <button type="button" data-press="twins">Details</button></p>
+  <p>Pressed: <output data-count="twins"></output></p>
+  <p><button type="button" id="third">Observer only: add a third in 10 seconds</button></p>
+</section>
+
+<section aria-label="Account">
+  <p><a href="/two#forgot">Forgot password?</a></p>
+</section>
+
+<script>
+  const counts = JSON.parse(sessionStorage.getItem("counts") || "{}");
+  const show = () => document.querySelectorAll("[data-count]").forEach(o => { o.textContent = counts[o.dataset.count] || 0; });
+  const add = name => { counts[name] = (counts[name] || 0) + 1; sessionStorage.setItem("counts", JSON.stringify(counts)); show(); };
+  document.addEventListener("click", e => { const b = e.target.closest("[data-press]"); if (b) add(b.dataset.press); });
+  document.querySelectorAll("[data-submit]").forEach(f => f.addEventListener("submit", e => { e.preventDefault(); add(f.dataset.submit); }));
+  document.getElementById("tips").addEventListener("change", () => add("tips"));
+  document.getElementById("more").addEventListener("click", () => {
+    add("more");
+    const item = document.createElement("li");
+    item.textContent = "Item " + counts.more;
+    document.getElementById("items").append(item);
+  });
+  document.getElementById("third").addEventListener("click", () => setTimeout(() => {
+    const b = document.createElement("button");
+    b.type = "button"; b.textContent = "Details"; b.dataset.press = "twins";
+    document.getElementById("twins").append(" ", b);
+  }, 10000));
+  show();
+</script>
+</html>
