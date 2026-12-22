@@ -811,7 +811,7 @@ class BrainSession:
         # Tier-2 fast decision check for mutating actions
         if live_turn is None and not cmd.is_read_only and assessment.decision == SafetyDecision.ALLOW:
             el_label = self.elements[cmd.element_ref].label if cmd.element_ref in self.elements else ""
-            token = direct_only.set(direct_only.get() or (self.decider.backend != "local" and private_window(self)))
+            token = direct_only.set(direct_only.get() or private_window(self))
             try:
                 tier2 = await self.decider.decide(
                     DecisionKind.IS_RISKY, {"line": cmd.raw, "element_label": el_label})
