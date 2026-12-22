@@ -178,6 +178,17 @@ class InstalledApps(GeneralActFixture):
                     else:
                         self.assertNotIn("Which app", task["summary"])
 
+    async def test_two_requested_apps_open_in_order_despite_a_third_exclusion(self):
+        for goal in ("Keep Notes closed while you open Safari and Calendar",
+                     "don't open Notes, open Safari and Calendar"):
+            with self.subTest(goal=goal):
+                self.setUp()
+                self.s.scan_status = "complete"
+                await self.run_goal(['open "Safari"', 'open "Calendar"', 'say "Check the apps"'],
+                                    [(verified("Foreground app verified"), [], "com.apple.Safari", 2),
+                                     (verified("Foreground app verified"), [], "com.apple.iCal", 3)], goal)
+                self.assertEqual([c["args"]["target"] for c in self.commands], ["Safari", "Calendar"])
+
     async def test_standalone_refusal_needs_no_lookup_or_planner(self):
         for goal in ("Zed mat kholo", "Zed मत खोलो", "नोट्स मत खोलो", "Zed nahin kholo",
                      "Zed na kholo", "Zed नहीं खोलो", "never open Notes", "Please don't open Zed",
