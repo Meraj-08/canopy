@@ -74,6 +74,11 @@ enum SettingsRequest {
 }
 
 struct SettingsScreen: View {
+    enum ScrollTarget: Hashable { case apiKeys }
+    static func showAPIKeys(_ scroll: ScrollViewProxy) {
+        scroll.scrollTo(ScrollTarget.apiKeys, anchor: .top)
+    }
+
     enum Page: String, CaseIterable {
         case general = "General", model = "Model", privacy = "Privacy", safety = "Safety"
         case voice = "Voice", history = "History", advanced = "Advanced"
@@ -143,7 +148,7 @@ struct SettingsScreen: View {
                             Spacer()
                             if page == .model {
                                 if !content.rows.isEmpty && !content.keyCompanies.isEmpty {
-                                    Button("Show API keys") { scroll.scrollTo(Page.model, anchor: .top) }
+                                    Button("Show API keys") { Self.showAPIKeys(scroll) }
                                         .buttonStyle(.canopyQuiet)
                                 }
                                 Button("Check now") { send(.refresh) }
