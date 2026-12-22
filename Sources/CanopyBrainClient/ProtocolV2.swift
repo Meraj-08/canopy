@@ -271,6 +271,19 @@ public struct AXElementSnapshot: Codable, Sendable, Equatable {
 }
 
 public struct BudgetReport: Codable, Sendable, Equatable {
+    public enum CostBasis: String, Codable, Sendable {
+        case estimate, unknown
+        case included = "included in your plan"
+        case managed = "plan, extra charges possible"
+    }
+
+    public let costBasis: CostBasis?
+    var isValid: Bool {
+        calls >= 0 && inputTokens >= 0 && outputTokens >= 0 &&
+        spentUSD.isFinite && spentUSD >= 0 && maxUSD.isFinite && maxUSD >= 0 &&
+        remainingUSD.isFinite && remainingUSD <= maxUSD + 0.000001
+    }
+
     public let calls: Int
     public let inputTokens: Int
     public let outputTokens: Int
@@ -285,5 +298,6 @@ public struct BudgetReport: Codable, Sendable, Equatable {
         case spentUSD = "spent_usd"
         case maxUSD = "max_usd"
         case remainingUSD = "remaining_usd"
+        case costBasis = "cost_basis"
     }
 }

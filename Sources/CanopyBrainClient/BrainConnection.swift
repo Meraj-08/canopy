@@ -63,6 +63,7 @@ public enum BrainServerEvent: Sendable, Equatable {
     case taskStarted(mode: BrainExecutionMode, target: String?)
     case taskUpdated(status: String, summary: String)
     case budgetUpdate(BudgetReport)
+    case invalidBudget
     case privacyRedacted(count: Int)
     case liveState(String)
     case voiceReady(VoiceRoute)
@@ -193,10 +194,10 @@ public enum BrainServerEvent: Sendable, Equatable {
 
         case "budget.update", "budget.report":
             if let budgetData = try? JSONSerialization.data(withJSONObject: data),
-               let report = try? JSONDecoder().decode(BudgetReport.self, from: budgetData) {
+               let report = try? JSONDecoder().decode(BudgetReport.self, from: budgetData), report.isValid {
                 return .budgetUpdate(report)
             }
-            return nil
+            return .invalidBudget
 
         case "privacy.redacted":
             let count = (data["count"] as? Int) ?? 1

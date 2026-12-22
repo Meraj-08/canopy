@@ -239,10 +239,25 @@ extension LiveSessionController {
             }
             overlayController.update(annotations: annotationStore.items, companion: companion)
 
+        case .invalidBudget:
+            costBasis = .unknown
+            emergencyStop(reason: "Pip stopped because it couldn’t verify the spending limit.")
         case .budgetUpdate(let report):
+            costBasis = report.costBasis
             spentUSD = report.spentUSD
-            maxUSD = report.maxUSD
-            if report.remainingUSD <= 0 {
+            if report.costBasis == .included || report.costBasis == .managed {
+                // A wire label alone cannot turn a metered key into a plan.
+                guard let model = preferredPlannerModel, isSupportedSubscriptionModel(model),
+                      connectedProviders.first == model.providerSpec, plannerCloudConsent, !plannerLocalOnly,
+                      report.costBasis != .managed ||
+                        defaults.string(forKey: "canopy.providerManagedPlannerModel") == model.providerSpec else {
+                    costBasis = .unknown
+                    return emergencyStop(reason: "Pip stopped because it couldn’t verify the plan.")
+                }
+                return
+            }
+            maxUSD = min(maxUSD, report.maxUSD)
+            if report.remainingUSD <= 0 || spentUSD >= maxUSD {
                 emergencyStop(reason: "BudgetGuard cap reached")
             }
 

@@ -87,6 +87,7 @@ final class LiveSessionController: ObservableObject {
     }
 
     @Published var statusLine: String = "Ready"
+    @Published var costBasis: BudgetReport.CostBasis?
     @Published var spentUSD: Double = 0.0
     @Published var maxUSD: Double = 2.0
     @Published var redactionCount: Int = 0
