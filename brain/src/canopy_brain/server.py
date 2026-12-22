@@ -105,6 +105,7 @@ class TaskRecord:
         }
 
 GENERAL_CAPABILITY = "act.general.v1"
+REPEAT_CAPABILITY = "act.repeat.v1"
 PAUSE_SECONDS = 30 * 60
 REVIEW_AFTER_SECONDS = 5 * 60
 
@@ -268,6 +269,7 @@ class BrainSession:
         self.lesson_status_verified = False
         self.visual_review = False
         self.general_act = False
+        self.repeat_display = False
         self.visual_binding_complete = False
         self.review_enabled = confirmations
         self.safety = SafetyGate(
@@ -647,7 +649,8 @@ class BrainSession:
                               trace_context: dict[str, Any] | None = None,
                               live_turn: _LiveTurn | None = None,
                               defer_document_receipt: bool = False,
-                              repeated: bool = False, named_lookup: bool = False) -> dict[str, Any]:
+                              repeated: bool = False, named_lookup: bool = False,
+                              repeat_position: tuple[int, int] | None = None) -> dict[str, Any]:
         """Run a single Command through StreamGuard -> SafetyGate -> PermitIssuer -> Telemetry."""
         admission_ns = now_monotonic_ns()
         entry_revision = self.observation_id
@@ -918,6 +921,10 @@ class BrainSession:
             record_outcome(cmd_id, False, failed_reason="blocked")
             return {"ok": False, "status": "blocked", "reason": "Insufficient time for visual review"}
         command = cmd.to_wire(cmd_id)
+        # Display only. Keep position out of repeat detection and safety decisions.
+        if general and self.repeat_display and cmd.kind == CommandKind.AX_PRESS and repeat_position is not None:
+            index, total = repeat_position
+            command["args"] = {**command["args"], "repeat_index": index, "repeat_total": total}
         bind_capture = (
             self.capture_generation > 0
             or self.bound_window_id is not None
@@ -1644,6 +1651,9 @@ class CanopyBrainServer:
                         reply["capabilities"].append("task.progress")
                     session.enable_general_act()
                     reply["capabilities"].append(GENERAL_CAPABILITY)
+                    if REPEAT_CAPABILITY in requested:
+                        session.repeat_display = True
+                        reply["capabilities"].append(REPEAT_CAPABILITY)
                 reply["capabilities"].extend(["permits.hmac", "action.execute", "live"])
             reply["server_proof"] = hmac.digest(
                 key, f"canopy brain\n{nonce}\n{session.session_id}".encode(), "sha256"

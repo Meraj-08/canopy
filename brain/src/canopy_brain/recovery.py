@@ -366,8 +366,9 @@ async def _direct(session, task, request):
             if index:
                 session.stream_guard.release(cmd)
         task.attempts += 1
+        position = (index + 1, count) if not scrolling and count > 1 else None
         result = await session.process_command(cmd, provider_name="instant:local", task=task,
-                                               repeated=not scrolling and index > 0)
+                                               repeated=not scrolling and index > 0, repeat_position=position)
         results.append(result)
         task.commands_dispatched += int(result.get("dispatched", False))
         expected += 1

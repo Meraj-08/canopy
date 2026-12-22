@@ -577,6 +577,13 @@ class PermitIssuer:
         # Appended only when present, so older commands keep the same proof.
         if "review" in command["args"]:
             values.append(command["args"]["review"])
+        args = command["args"]
+        if "repeat_index" in args or "repeat_total" in args:
+            index, total = args.get("repeat_index"), args.get("repeat_total")
+            if (command["kind"] != "ax_press" or type(index) is not int or type(total) is not int
+                    or not 1 <= index <= total or not 2 <= total <= 20):
+                raise ValueError("Invalid press position")
+            values.extend(("repeat", index, total))
         payload = bytearray(b"canopy action\n")
         for value in values:
             if value is None:
