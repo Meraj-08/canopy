@@ -62,8 +62,10 @@ enum DesktopAppLauncher {
         let workspace = NSWorkspace.shared
         guard action.kind == "open", let name = action.args.target,
               let bundle = applications[name.lowercased()],
-              let url = OpenGoalReview.uniqueApplication(for: bundle),
+              case .unique(let match) = resolve(name, refresh: true), match.bundle == bundle,
+              match.hasNativeExecutable,
               !Task.isCancelled else { return .refused("Unsupported or unavailable application") }
+        let url = match.url
         guard Bundle(url: url)?.bundleIdentifier == bundle else {
             return .refused("Resolved application bundle identity mismatch for \(bundle)")
         }
@@ -84,7 +86,7 @@ enum DesktopAppLauncher {
             if request.failed { return .failure("Application launch failed") }
             var sample: Sample?
             if let app = request.app, ContinuousClock.now < deadline {
-                guard app.bundleIdentifier == bundle else { return .failure("Launch identity mismatch for \(bundle)") }
+                guard app.bundleIdentifier == bundle, app.bundleURL?.standardizedFileURL.path == url.path else { return .failure("Launch identity mismatch for \(bundle)") }
                 let pid = app.processIdentifier
                 let state = await windowState(pid: pid)
                 let front = workspace.frontmostApplication
@@ -125,5 +127,61 @@ enum DesktopAppLauncher {
         }
         guard let window, AXUIElementSetMessagingTimeout(window, 0.1) == .success else { return (visible, nil) }
         return (visible, window.bool(kAXMinimizedAttribute))
+    }
+}
+
+extension DesktopAppLauncher {
+    private static var catalog = OpenGoalReview.Catalog()
+
+    static func resolve(_ requested: String, refresh: Bool = false) -> OpenGoalReview.Match {
+        catalog.lookup(requested, refresh: refresh)
+    }
+
+    /// Only attach a successful receipt after Verification has seen two samples.
+    struct OpenReply: Encodable, Equatable, Sendable {
+        enum State: String, Encodable { case opened, alreadyOpen = "already_open", ambiguous, notFound = "not_found" }
+        let requested: String
+        let state: State
+        let bundleID: String?
+        let cameForward: Bool?
+        let candidates: [String]
+
+        init?(requested: String, match: OpenGoalReview.Match, alreadyOpen: Bool? = nil, verified: Bool = false) {
+            self.requested = requested
+            switch match {
+            case .unavailable: return nil
+            case .unique(let app):
+                guard verified, let alreadyOpen else { return nil }
+                state = alreadyOpen ? .alreadyOpen : .opened
+                bundleID = app.bundle
+                cameForward = true
+                candidates = []
+            case .ambiguous(let names):
+                guard !verified else { return nil }
+                state = .ambiguous
+                candidates = Array(names.prefix(5))
+                bundleID = nil
+                cameForward = nil
+            case .notFound:
+                guard !verified else { return nil }
+                state = .notFound
+                candidates = []
+                bundleID = nil
+                cameForward = nil
+            }
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case requested, state, candidates, bundleID = "bundle_id", cameForward = "came_forward"
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var fields = encoder.container(keyedBy: CodingKeys.self)
+            try fields.encode(requested, forKey: .requested)
+            try fields.encode(state, forKey: .state)
+            try fields.encode(bundleID, forKey: .bundleID)
+            try fields.encode(cameForward, forKey: .cameForward)
+            if state == .ambiguous { try fields.encode(candidates, forKey: .candidates) }
+        }
     }
 }
