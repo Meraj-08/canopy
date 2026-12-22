@@ -151,6 +151,7 @@ extension LiveSessionController {
     }
 
     func resetConversationContext() {
+        pendingAppChoice = nil
         progressID = nil
         discardPausedTask()
         progressConversation = nil
@@ -177,6 +178,7 @@ extension LiveSessionController {
 
     func beginTurn(goal: String, target: DesktopTarget?, mode: BrainExecutionMode,
                            liveVoice: Bool = false, transientReply: Bool = false) -> Bool {
+        pendingAppChoice = nil
         targetBundle = target?.bundle
         currentTurn = ConversationTurn(store: conversations, requestID: UUID(), goal: goal,
                                        target: targetBundle, mode: mode, liveVoice: liveVoice, transientReply: transientReply)

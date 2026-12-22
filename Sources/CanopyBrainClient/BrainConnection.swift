@@ -685,6 +685,25 @@ public actor BrainConnection {
         try await sendEnvelope(type: "action.readback", data: receipt.wire)
     }
 
+    /// Run on the caller's actor before crossing into the transport. No
+    /// candidate list survives in the result passed to sendActionResult.
+    package static func prepareActionResult(_ result: DesktopResult,
+                                            onChoice: (AmbiguousAppChoice?) -> Void) -> DesktopResult {
+        guard let open = result.open, open.state == .ambiguous else {
+            onChoice(nil)
+            return result
+        }
+        var outbound = result
+        outbound.open = DesktopAppLauncher.OpenReply(requested: open.requested, match: .ambiguous([]))
+        guard !result.ok, !result.verified, !result.retryable, !result.partialChange,
+              result.dispatchCertainty == .notSent, !open.candidates.isEmpty else {
+            onChoice(nil)
+            return outbound
+        }
+        onChoice(AmbiguousAppChoice(requested: open.requested, candidates: Array(open.candidates.prefix(5))))
+        return outbound
+    }
+
     public func sendActionResult(id: String, result: DesktopResult) async throws {
         try await sendEnvelope(type: "action.result", data: result.wire(id: id))
     }

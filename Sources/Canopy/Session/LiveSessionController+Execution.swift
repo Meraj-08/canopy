@@ -76,6 +76,7 @@ extension LiveSessionController {
     }
 
     func executeServerAction(_ action: DesktopAction) async {
+        pendingAppChoice = nil
         guard let executor, let conn = connection, let sid = await conn.sessionID,
               connection === conn, !Task.isCancelled else { return }
         overlayController.clearGuidance()
@@ -221,7 +222,10 @@ extension LiveSessionController {
                 noteTextEditFailure("new_document.post_action_binding")
                 return emergencyStop(reason: "New TextEdit document lost its original binding", interrupted: true)
             }
-            try await conn.sendActionResult(id: action.id, result: result)
+            let outbound = BrainConnection.prepareActionResult(result) { choice in
+                receiveAppChoice(choice, from: conn)
+            }
+            try await conn.sendActionResult(id: action.id, result: outbound)
             if ["reviewed_click", "reviewed_drag"].contains(action.kind),
                result.dispatchCertainty == .possiblySent, connection === conn {
                 emergencyStop(reason: "Visual effect uncertain. Check the window before continuing.", interrupted: true)

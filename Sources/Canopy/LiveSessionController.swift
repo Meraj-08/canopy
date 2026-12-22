@@ -77,6 +77,7 @@ final class LiveSessionController: ObservableObject {
     private var lockObserver: AnyCancellable?
     var pauseExpiry: Task<Void, Never>?
 
+    @Published var pendingAppChoice: PendingAppChoice?
     @Published var pendingCorrection: String?
     var progressID: UUID?
     var progressConversation: UUID?
