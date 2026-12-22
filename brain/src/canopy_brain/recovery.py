@@ -140,6 +140,9 @@ def _visible_controls(session: BrainSession) -> list[AXElement]:
 
 
 def _input_name(session: BrainSession, cmd: Command) -> tuple | None:
+    if cmd.kind == K.PRESS and cmd.args.get("keys") in ("return", "enter"):
+        # Focus can move as a consequence of submitting a form.
+        return (session.active_app, K.PRESS, "return")
     control = session.elements.get(cmd.element_ref)
     if cmd.element_ref is None and cmd.kind in (K.TYPE, K.PRESS):
         control = next((e for e in session.elements.values() if e.focused), None)

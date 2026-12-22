@@ -126,6 +126,30 @@ struct ReviewFindingsTests {
         #expect(try !goal.repeats(goal.command("type", args: ["text": "hi"]), target: 3)) // Another field.
     }
 
+    @Test func declineBlocksRedrawButAsksAboutAnotherVisibleRow() throws {
+        let goal = try Goal()
+        let name = ExecutionBroker.ControlName(role: "AXButton", label: "Reply")
+        try goal.broker.consumeDesktopAction(goal.grant, action: goal.command("ax_press", element: 1),
+                                             sessionID: "s", sourceBundle: "x", target: 0, name: name)
+        goal.broker.returned(goal.grant, result: .refused("Declined"))
+        #expect(throws: ExecutionBroker.Failure.self) {
+            try goal.broker.consumeDesktopAction(goal.grant, action: goal.command("ax_press", element: 2),
+                                                 sessionID: "s", sourceBundle: "x", target: 1, name: name)
+        }
+        let ask = try goal.broker.consumeDesktopAction(goal.grant, action: goal.command("ax_press", element: 3),
+                                                       sessionID: "s", sourceBundle: "x", target: 2, name: name,
+                                                       stillVisible: { $0 == 0 })
+        #expect(ask)
+    }
+
+    @Test func approvedReturnFollowsFocus() throws {
+        let goal = try Goal()
+        let first = try goal.command("press", args: ["keys": "return", "review": "required"])
+        try goal.run(first, target: 0, .dispatched("changed", changed: true))
+        #expect(try goal.repeats(goal.command("press", args: ["keys": "enter"]), target: 1))
+        #expect(try !goal.repeats(goal.command("press", args: ["keys": "tab"]), target: 1))
+    }
+
     @Test func navigationNeedsVerificationAndPreservesDeclines() throws {
         for kind in ["scroll", "focus"] {
             let goal = try Goal()
