@@ -226,3 +226,46 @@ extension AXUIElement {
         return AXUIElementPerformAction(self, kAXPressAction as CFString) == .success ? .delivered : .unknown
     }
 }
+
+/// Key events for one classified chord, sent to one process only.
+enum KeyDelivery {
+    /// The character a key produces on a keyboard layout, without modifiers.
+    private static func character(_ code: CGKeyCode, source: TISInputSource?) -> String? {
+        guard let source, let raw = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return nil }
+        let data = Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue() as Data
+        var dead: UInt32 = 0, length = 0
+        var units = [UniChar](repeating: 0, count: 4)
+        let status = data.withUnsafeBytes { bytes in
+            bytes.bindMemory(to: UCKeyboardLayout.self).baseAddress.map {
+                UCKeyTranslate($0, code, UInt16(kUCKeyActionDown), 0, UInt32(LMGetKbdType()),
+                               OptionBits(kUCKeyTranslateNoDeadKeysMask), &dead, units.count, &length, &units)
+            } ?? OSStatus(paramErr)
+        }
+        return status == noErr && length > 0 ? String(utf16CodeUnits: units, count: length).lowercased() : nil
+    }
+
+    /// Key codes are positions. On another layout Command-A could be Command-Q,
+    /// so a printable key must produce the character that was classified.
+    static func matchesLayout(_ keys: String, produced: String?, ascii: String?) -> Bool {
+        guard let key = keys.split(separator: "+").last.map(String.init) else { return false }
+        guard key.count == 1 else { return true }
+        if produced == key { return true }
+        // Hindi and other non-Latin layouts use a Latin layout for Command keys.
+        guard keys.contains("cmd+"), let produced, produced.unicodeScalars.allSatisfy({ !$0.isASCII }) else { return false }
+        return ascii == key
+    }
+
+    @MainActor
+    static func events(_ keys: String) -> [CGEvent]? {
+        guard let spec = MacKeyMapper.parseChord(keys), matchesLayout(keys,
+                  produced: character(spec.keyCode, source: TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue()),
+                  ascii: character(spec.keyCode, source: TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue())),
+              let down = CGEvent(keyboardEventSource: nil, virtualKey: spec.keyCode, keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: spec.keyCode, keyDown: false) else { return nil }
+        for event in [down, up] {
+            event.flags = event.flags.subtracting([.maskCommand, .maskShift, .maskAlternate, .maskControl]).union(spec.flags)
+            event.setIntegerValueField(.eventSourceUserData, value: HumanTakeoverConfig().injectedEventMagicTag)
+        }
+        return [down, up]
+    }
+}

@@ -303,7 +303,10 @@ class SafetyGate:
                 editor = (elements or {}).get(cmd.element_ref)
                 if not editor or not editor.focused or editor.role not in {"AXTextField", "AXTextArea", "AXComboBox"}:
                     return RiskAssessment(SafetyDecision.DENY, "focused_editor_required")
-            if live and (not is_selection_shortcut(combo) or set(cmd.args) != {"keys"}):
+            if live and self.general and cmd.element_ref is None and set(cmd.args) == {"keys"}:
+                if mode != ExecutionMode.DRIVE and not is_selection_shortcut(combo):
+                    return RiskAssessment(SafetyDecision.DENY, "shortcut_requires_drive")
+            elif live and (not is_selection_shortcut(combo) or set(cmd.args) != {"keys"}):
                 return RiskAssessment(SafetyDecision.DENY, "unsupported_shortcut")
 
         # Label-based confirmation for sends/deletes/payments

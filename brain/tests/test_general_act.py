@@ -160,6 +160,13 @@ class GeneralTextTests(GeneralActFixture):
         self.assertEqual(task["commands_verified"], 1)
         self.assertEqual(task["status"], "dispatched")
 
+    async def test_shortcut_repeats_after_change_and_destructive_keys_are_flagged(self):
+        self.s.update_elements([self.FIELD])
+        await self.run_goal(["press tab", "press tab", "press cmd+w", 'done "ok"'],
+                            [(sent(), [self.FIELD])] * 3)
+        self.assertEqual([c["args"] for c in self.commands],
+                         [{"keys": "tab"}, {"keys": "tab"}, {"keys": "cmd+w", "review": "required"}])
+
     async def test_same_words_are_never_typed_twice(self):
         self.s.update_elements([self.FIELD])
         await self.run_goal(['type "hello"'] * 3 + ['done "ok"'], [(sent(), [self.FIELD])])
@@ -275,6 +282,19 @@ class GeneralPolicyTests(unittest.TestCase):
         self.assertEqual(self.assess(line), SafetyDecision.ALLOW)
         self.assertEqual(self.assess('menu "File" "Delete"'), SafetyDecision.CONFIRM)
         self.assertEqual(self.assess(line, mode=ExecutionMode.GUIDE), SafetyDecision.DENY)
+
+    def test_shortcuts(self):
+        for line, mode, expected in (
+                ("press cmd+f", ExecutionMode.DRIVE, SafetyDecision.ALLOW),
+                ("press return", ExecutionMode.DRIVE, SafetyDecision.ALLOW),  # The Mac decides and asks.
+                ("press cmd+q", ExecutionMode.DRIVE, SafetyDecision.CONFIRM),
+                ("press cmd+f", ExecutionMode.BACKGROUND, SafetyDecision.DENY),
+                ("press cmd+a", ExecutionMode.BACKGROUND, SafetyDecision.ALLOW)):
+            with self.subTest(line=line, mode=mode):
+                self.assertEqual(self.assess(line, mode=mode), expected)
+        self.assertEqual(self.assess("press cmd+f", general=False), SafetyDecision.DENY)
+        secure = AXElement(1, "AXTextField", "Password", (0, 0, 9, 9), focused=True, secure=True)
+        self.assertEqual(self.assess("press return", elements=[secure]), SafetyDecision.DENY)
 
     def test_release_only_forgets_the_same_line(self):
         guard = CommandStreamGuard()

@@ -77,7 +77,9 @@ tab, pop-up button or disclosure control. Pressing a text field focuses it.
 menu "File" "New Folder" chooses an item from any menu in the menu bar, by its exact
 visible names. type "text" inserts in the focused field and ax_set #N "text" fills a
 field, both without an approval while the text is reversible. Replacing existing text,
-line breaks and anything like a password are asked. select #N "Choice" picks an item from any pop-up button (Drive only).
+line breaks and anything like a password are asked. press KEYS sends one shortcut to
+this app in Drive, such as press cmd+f, press tab, press cmd+z or press return. Return
+can send or submit, so it is usually asked. Type text first, then press return. select #N "Choice" picks an item from any pop-up button (Drive only).
 Reversible steps run at once. The Mac asks the user before anything that may send,
 delete, pay, sign in or confirm, so propose such a step only when the goal asks for it.
 Never describe a step as safe or approved. Nothing you write changes what is asked.

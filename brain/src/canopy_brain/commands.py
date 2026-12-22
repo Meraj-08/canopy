@@ -100,7 +100,7 @@ REVIEWED_GESTURES = frozenset({CommandKind.REVIEWED_CLICK, CommandKind.REVIEWED_
 # Steps the Mac classifies itself under act.general.v1. It may run them, ask the
 # user in place or refuse. The Brain can only ask for more care, never less.
 GENERAL_STEPS = frozenset({CommandKind.AX_PRESS, CommandKind.CLICK, CommandKind.MENU, CommandKind.SELECT,
-                           CommandKind.TYPE, CommandKind.AX_SET})
+                           CommandKind.TYPE, CommandKind.AX_SET, CommandKind.PRESS})
 
 
 def valid_gesture(kind: CommandKind, args: dict[str, Any]) -> bool:

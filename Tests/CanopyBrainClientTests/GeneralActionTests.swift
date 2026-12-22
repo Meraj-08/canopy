@@ -221,4 +221,14 @@ struct GeneralActionTests {
         #expect(ActionConfirmation.quoted("क्\u{200D}ष भेजें").contains("भेजें"))
         #expect(ActionConfirmation.quoted(String(repeating: "a", count: 500)).count == 163)
     }
+
+    @Test func keysMustMatchTheActiveLayout() {
+        #expect(KeyDelivery.matchesLayout("cmd+a", produced: "a", ascii: "a"))
+        #expect(!KeyDelivery.matchesLayout("cmd+a", produced: "q", ascii: "a")) // AZERTY would quit the app.
+        #expect(KeyDelivery.matchesLayout("cmd+c", produced: "म", ascii: "c"))
+        #expect(!KeyDelivery.matchesLayout("cmd+c", produced: "म", ascii: "j"))
+        #expect(!KeyDelivery.matchesLayout("c", produced: "म", ascii: "c"))
+        #expect(!KeyDelivery.matchesLayout("cmd+c", produced: nil, ascii: "c"))
+        #expect(KeyDelivery.matchesLayout("return", produced: nil, ascii: nil))
+    }
 }

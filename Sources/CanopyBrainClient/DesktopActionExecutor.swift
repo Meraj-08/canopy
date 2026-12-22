@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon.HIToolbox
 
 /// A submission binds to a process and an AX window, never just a bundle name.
 /// A missing window can identify an app for Open but cannot authorize field edits.
@@ -1228,7 +1229,7 @@ public final class DesktopActionExecutor {
             return layer.1 == .complete && layer.0 == menu
         }
         if activeLayer != nil && !["ax_press", "click", "focus", "ax_set", "verify", "inspect"].contains(action.kind),
-           !generalActions || !["select", "type"].contains(action.kind) {
+           !generalActions || !["select", "type", "press"].contains(action.kind) {
             return .refused("An active transient obscures the window")
         }
         if ["press", "type", "scroll"].contains(action.kind) && !scanAllows(action) {
@@ -1244,6 +1245,12 @@ public final class DesktopActionExecutor {
                 }
                 return await pressGeneral(action, control: control, snapshot: snapshot, in: context)
             case "menu": return await menuGeneral(action, in: context)
+            case "press":
+                // Caret and selection keys keep their exact, silent AX route.
+                if action.args.review == nil, let keys = action.args.keys, let field = focused, isObservedEditor(field),
+                   let text = field.editorText, let range = field.selectedRange,
+                   AXPresentationPolicy.selection(keys: keys, value: text, current: range) != nil { break }
+                return await shortcutGeneral(action, in: context)
             case "type", "ax_set":
                 // An approved edit review still takes the older, reviewed path below.
                 guard lease == nil else { break }
@@ -1509,7 +1516,7 @@ public final class DesktopActionExecutor {
     private func scanAllows(_ action: DesktopAction) -> Bool {
         if scanStatus == .complete { return true }
         return generalActions && scanStatus == .truncated && layerStatus == .complete &&
-            ["ax_press", "click", "select", "focus", "type", "ax_set"].contains(action.kind)
+            ["ax_press", "click", "select", "focus", "type", "ax_set", "press"].contains(action.kind)
     }
 
     private struct GeneralContext {
@@ -1687,6 +1694,46 @@ public final class DesktopActionExecutor {
             return (DesktopObservation(bundleID: context.bundle, elements: [editor], scopeID: self.scopeID),
                     self.currentCaptureBinding)
         }
+    }
+
+    private func shortcutGeneral(_ action: DesktopAction, in context: GeneralContext) async -> DesktopResult {
+        guard context.mode == .drive else { return .refused("Shortcuts need Drive mode") }
+        guard action.element == nil, let raw = action.args.keys, let keys = ActionRisk.canonicalKeys(raw) else {
+            return .refused("Unknown shortcut.", refresh: true)
+        }
+        let window = context.window, identity = binding, field = focused
+        guard let events = KeyDelivery.events(keys) else {
+            return .refused("This shortcut does not match the current keyboard layout.", refresh: true)
+        }
+        func risk() -> ActionRisk {
+            let owner = activeLayer ?? window
+            let layer = RiskControl(owner, chain: [owner], window: window, bundle: context.bundle)
+            let role = activeLayer?.string(kAXRoleAttribute)
+            guard field.map({ !$0.sensitive }) ?? true, !IsSecureEventInputEnabled() else {
+                return .refuse("Canopy does not type into secure fields.")
+            }
+            let editor = field.flatMap { field -> RiskControl? in
+                guard field.editable else { return nil }
+                return RiskControl(field, chain: path(field, through: owner) ?? [field], window: window, bundle: context.bundle)
+            }
+            return .shortcut(keys, bundle: context.bundle, field: editor,
+                             inMenu: role == kAXMenuRole || role == "AXPopover",
+                             inDialog: layer.surface == .dialog || editor?.surface == .dialog)
+        }
+        guard CGPreflightPostEventAccess() else { return .refused("Accessibility permission is needed for shortcuts") }
+        var before: AXChangeProbe?
+        return await GeneralAction.perform(action, authority: context.authority, risk: risk(),
+            confirm: confirmation(action, title: "Press " + ActionConfirmation.quoted(keys) + "?",
+                                  detail: window.string(kAXTitleAttribute), in: context),
+            current: { context.stillCurrent() && observationCurrent(identity) && context.target.isActive },
+            recheck: risk, prepare: { before = AXChangeProbe(root: context.root, target: field) },
+            write: {
+                // Always release the key, even if Stop arrives in between.
+                for event in events { event.postToPid(context.target.processIdentifier) }
+                return .delivered
+            }, effect: {
+                before.map { AXChangeProbe(root: context.root, target: field).differs(from: $0) } == true ? .changed : .none
+            }, evidence: "Pressed the shortcut once.")
     }
 
     private func menuGeneral(_ action: DesktopAction, in context: GeneralContext) async -> DesktopResult {
