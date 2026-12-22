@@ -304,7 +304,17 @@ def _read_byok_models(
 
     Never reads ``auth.json``. Returns ``(config_ok, byok_model_ids)``.
     """
-    path = _default_config_path(env) if config_path is None else config_path
+    # The user's TOML may embed actual API keys. Never open it. Without an
+    # isolated profile we cannot prove that a model isn't a paid override.
+    if config_path is None:
+        try:
+            _default_config_path(env).lstat()
+        except FileNotFoundError:
+            return True, frozenset()
+        except OSError:
+            pass
+        raise SubscriptionError("key_override_unknown", "Grok model overrides could not be excluded.")
+    path = config_path
     if not path.exists():
         return True, frozenset()
     try:

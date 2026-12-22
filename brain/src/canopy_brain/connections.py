@@ -64,12 +64,12 @@ _CHECKABLE = set(_NAMES) - {"claude-code"}
 
 def _model_id(value: object) -> bool:
     return (isinstance(value, str) and bool(re.fullmatch(r"[\w][\w./:+-]{0,159}", value))
-            and not value.lower().startswith(("fake:", "sk-", "ghp-", "eyj")))
+            and not value.lower().startswith(("fake:", "sk-", "ghp-", "eyj", "aiza", "xai-")))
 
 
-async def _local(route: Route, verified: Sequence[str]) -> Connection:
+async def _local(route: Route, verified: Sequence[str], env: dict[str, str]) -> Connection:
     name, command = _LOCAL[route.provider]
-    installed = bool(shutil.which(command) or Path(f"/Applications/{name}.app").is_dir())
+    installed = bool(shutil.which(command, path=env["PATH"]) or Path(f"/Applications/{name}.app").is_dir())
     row = Connection(route.id, name, "This Mac", True, installed)
     try:
         async with asyncio.timeout(2), httpx.AsyncClient(trust_env=False, follow_redirects=False) as client:
@@ -146,37 +146,55 @@ async def _command(binary: str, args: tuple[str, ...], env: dict[str, str]) -> b
             await proc.communicate()
 
 
-async def _codex(row: Connection, binary: str, env: dict[str, str], managed: bool) -> Connection:
-    adapter = codex.make_adapter(row.route_id, binary_path=binary, base_env=env)
+async def _plan(
+    row: Connection, adapter: subscription.SubscriptionAdapter, managed: bool,
+    groups: Mapping[str, bool] | None = None,
+) -> Connection:
     try:
         evidence = await adapter.discover()
     finally:
         await adapter.aclose()
     if not evidence.available or evidence.identity is not Identity.SUBSCRIPTION:
         raise subscription.SubscriptionError("auth_required", "")
-    models = tuple(m.model for m in evidence.models if _model_id(m.model))
-    row = replace(row, signed_in=True, models=models)
+    row = replace(row, signed_in=True)
     if evidence.quota_available is False:
-        return row.status("limit_reached", "Codex usage limit reached. Wait for it to reset.")
+        return row.status("limit_reached", f"{row.name} usage limit reached. Wait for it to reset.")
     if evidence.quota_available is None:
-        return row.status("quota_unknown", "Codex hasn’t confirmed remaining usage.")
+        return row.status("quota_unknown", f"{row.name} hasn’t confirmed remaining usage.")
+    if not evidence.no_paid_fallback and not evidence.provider_managed_eligible:
+        return row.status("model_unverified", f"Canopy couldn’t verify that {row.name} uses your plan.")
+    if not evidence.models:
+        return row.status("no_model", f"{row.name} didn’t list any available models.")
+
+    # Determine which models could be selected after agreement. This performs no
+    # requests. The runtime must recheck and confirm the ACP selection on use.
+    models = []
+    exhausted = False
+    for offer in evidence.models:
+        if not _model_id(offer.model):
+            continue
+        request = RouteRequest(row.route_id, offer.model, Billing.INCLUDED, allow_cloud=True,
+                               allow_provider_managed_billing=True)
+        check = select_route(request, evidence)
+        if check.ready or check.acp_config is not None:
+            if groups and (groups.get("all") is False or groups.get(agy._model_family(offer.model)) is False):
+                exhausted = True
+                continue
+            models.append(offer.model)
+    if not models and exhausted:
+        return row.status("limit_reached", f"{row.name} usage limit reached. Wait for it to reset.")
     if not models:
-        return row.status("no_model", "Codex didn’t list any available models.")
-    for model in models:
-        request = RouteRequest(row.route_id, model, Billing.INCLUDED, allow_cloud=True,
-                               allow_provider_managed_billing=managed)
-        if select_route(request, evidence).ready:
-            detail = "Codex is available. OpenAI may charge for extra usage." if not evidence.no_paid_fallback else (
-                "Codex reports included usage available.")
-            return replace(row, usable=True, provider_spec=f"{row.route_id}:{model}").status("ready", detail)
+        return row.status("model_unverified", f"Canopy couldn’t verify an exact {row.name} chat model.")
+    row = replace(row, models=tuple(models))
     if not evidence.no_paid_fallback and not managed:
-        return row.status("billing_unverified", "Check Codex billing. Extra usage may cost money.")
-    return row.status("model_unverified", "Canopy couldn’t verify an exact Codex chat model.")
+        return row.status("billing_unverified", f"If extra credits are on, {row.recipient} may charge for them. "
+                          "Canopy can’t see that setting.")
+    detail = (f"{row.name} reports included usage available." if evidence.no_paid_fallback
+              else f"{row.recipient} may charge for extra usage.")
+    return replace(row, usable=True, provider_spec=f"{row.route_id}:{models[0]}").status("ready", detail)
 
 
-async def _subscription(route: Route, check: str | None, managed: bool) -> Connection:
-    env = subscription._provider_environment()
-    env["PATH"] = os.pathsep.join(p for p in env.get("PATH", "").split(os.pathsep) if os.path.isabs(p))
+async def _subscription(route: Route, check: str | None, managed: bool, env: dict[str, str]) -> Connection:
     row = Connection(route.id, _NAMES[route.id], _RECIPIENT[route.provider], False)
     if route.id == "claude-code":
         return replace(row, installed=claude.resolve_claude_binary(env=env) is not None).status(
@@ -193,7 +211,7 @@ async def _subscription(route: Route, check: str | None, managed: bool) -> Conne
             ]))
     row = replace(row, installed=bool(binary))
     if not binary:
-        if route.id == "antigravity-acp" and shutil.which("gemini"):
+        if route.id == "antigravity-acp" and shutil.which("gemini", path=env["PATH"]):
             return row.status("unsupported", "Gemini CLI detected. Install Antigravity to connect through Google.")
         return row.status("not_installed", f"Install {row.name} to connect.")
     if route.id != check:
@@ -201,22 +219,34 @@ async def _subscription(route: Route, check: str | None, managed: bool) -> Conne
     try:
         async with asyncio.timeout(10):
             if route.id == "codex-app-server":
-                return await _codex(row, binary, env, managed)
-            if route.id == "antigravity-acp":
-                await _command(binary, ("login", "--status"), env)
-                parser = agy.parse_usage_payload
-            else:
-                status = await grok.check_auth_status(binary=binary, env=env)
-                if not status.authenticated:
-                    raise subscription.SubscriptionError(status.code, "")
-                parser = grok.parse_usage_payload
+                adapter = codex.make_adapter(row.route_id, binary_path=binary, base_env=env)
+                return await _plan(row, adapter, managed)
+            if route.id == "grok-acp":
+                return await _plan(row, grok.make_adapter(binary=binary, env=env), managed)
+
+            # Check the limit before starting ACP. Reuse these results only
+            # inside this discovery so the CLI is not queried twice.
+            await _command(binary, ("login", "--status"), env)
             row = replace(row, signed_in=True)
-            usage = await _command(binary, ("usage", "--json"), env)
-            if parser(usage.decode()).quota_available is False:
+            usage = (await _command(binary, ("usage", "--json"), env)).decode()
+            snapshot = agy.parse_usage_payload(usage)
+            if snapshot.quota_available is False:
                 return row.status("limit_reached", f"{row.name} usage limit reached. Wait for it to reset.")
-            # Status alone cannot exclude key overrides or paid overages.
-            return row.status("billing_unverified", "Signed in. Canopy couldn’t verify subscription billing.")
+            if snapshot.pay_as_you_go:
+                return row.status("model_unverified", "Switch Antigravity to your Google plan.")
+
+            async def observed(argv: Sequence[str], _env: Mapping[str, str], _timeout: float):
+                if tuple(argv[1:]) == ("login", "--status"):
+                    return 0, "", ""
+                if tuple(argv[1:]) == ("usage", "--json"):
+                    return 0, usage, ""
+                raise ValueError
+
+            adapter = agy.make_adapter(binary=binary, env=env, command_runner=observed)
+            return await _plan(row, adapter, managed, snapshot.group_availability)
     except subscription.SubscriptionError as error:
+        if error.code == "key_override_unknown":
+            return row.status("model_unverified", "Canopy can’t rule out an API key in Grok’s custom settings.")
         if error.code == "auth_required":
             return replace(row, signed_in=False).status("signed_out", f"Sign in to {row.name} and try again.")
         if error.code == "quota_exhausted":
@@ -251,8 +281,10 @@ async def discover_connections(
         or not all(map(_model_id, v)) for k, v in local.items()
     ):
         raise ValueError
-    probes = [_local(r, local.get(r.id, ())) for r in routes if r.identity is Identity.LOCAL]
-    probes.extend(_subscription(r, check_online, managed_billing) for r in routes if r.id in _NAMES)
+    env = subscription._provider_environment()
+    env["PATH"] = os.pathsep.join(p for p in env.get("PATH", "").split(os.pathsep) if os.path.isabs(p))
+    probes = [_local(r, local.get(r.id, ()), env) for r in routes if r.identity is Identity.LOCAL]
+    probes.extend(_subscription(r, check_online, managed_billing, env) for r in routes if r.id in _NAMES)
     rows = tuple(await asyncio.gather(*probes)) + tuple(_key(r, keys.get(r.id)) for r in routes if r.id in api_ids)
     recommended = next((r.route_id for r in rows if r.usable), None)
     return ConnectionReport("ready" if recommended else "no_model", recommended, rows)

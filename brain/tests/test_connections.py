@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -12,7 +13,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 
 from canopy_brain import connections as c
-from canopy_brain.provider_routes import Capability, ModelOffer, RouteEvidence
+from canopy_brain.provider_routes import AcpSession, Capability, ModelOffer, RouteEvidence
 
 
 class Connections(unittest.IsolatedAsyncioTestCase):
@@ -23,7 +24,7 @@ class Connections(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(c.codex, "resolve_codex_binary", return_value="/unused"))
         self.enterContext(patch.object(c.claude, "resolve_claude_binary", return_value="/unused"))
         self.enterContext(patch.object(c.agy, "_read_cli_settings", side_effect=AssertionError))
-        self.enterContext(patch.object(c.grok, "_read_byok_models", side_effect=AssertionError))
+
         self.responses = {}
         self.calls = []
         client = httpx.AsyncClient
@@ -81,6 +82,17 @@ class Connections(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(self.calls), {f"http://127.0.0.1:{p}/v1/models" for p in (11434, 1234, 8000)})
         self.assertIsNone(report.recommended)
 
+    async def test_search_path_is_absolute_and_key_shapes_never_escape(self):
+        env = {"PATH": f".:relative::{self.directory}"}
+        with patch.object(c.subscription, "_provider_environment", return_value=env), \
+             patch.object(c.shutil, "which", return_value=None) as which:
+            await self.scan()
+        for call in which.call_args_list:
+            self.assertTrue(all(os.path.isabs(part) for part in call.kwargs["path"].split(os.pathsep)))
+        self.assertTrue({"gemini", "ollama", "lms", "vllm"}.issubset({call.args[0] for call in which.call_args_list}))
+        for value in ("AIzaExample", "xai-example", "XAI-example"):
+            self.assertFalse(c._model_id(value))
+
     async def test_local_scope_and_ranking(self):
         self.responses[11434] = httpx.Response(200, json={"data": [
             {"id": "a-cloud"}, {"id": "z:7b"}, {"id": "remote", "remote_host": "elsewhere"}]})
@@ -108,12 +120,71 @@ esac""")
             self.assertNotIn("private-output", str(report))
 
     async def test_grok_status_without_config(self):
-        self.executable("grok", """[ "$*" = 'usage --json' ] && echo '{}'""")
-        with patch.object(c.grok, "check_auth_status", new_callable=AsyncMock) as status:
-            status.return_value.authenticated = True
-            _, rows = await self.scan(check_online="grok-acp")
-            self.assertTrue(rows["grok-acp"].signed_in)
-            self.assertEqual(rows["grok-acp"].code, "billing_unverified")
+        binary = self.directory / "grok"
+        binary.write_text("#!" + sys.executable + """
+import json, sys
+if sys.argv[1:] == ["usage", "--json"]:
+    print(json.dumps({"weeklyPool": {"remainingPercent": 70}}))
+    sys.exit()
+assert sys.argv[1:] == ["agent", "--no-leader", "stdio"]
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg["method"] == "initialize":
+        result = {"protocolVersion": 1, "authMethods": [{"id": "cached_token"}]}
+    elif msg["method"] == "authenticate":
+        assert msg["params"]["methodId"] == "cached_token"
+        result = {}
+    elif msg["method"] == "session/new":
+        result = {"sessionId": "test", "configOptions": [
+            {"id": "model", "category": "model", "type": "select", "currentValue": "grok-4.7",
+             "options": [{"value": "grok-4.7", "name": "Grok 4.7"}]}]}
+    else:
+        sys.exit(99)
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+""")
+        binary.chmod(0o700)
+        with patch.object(c.grok, "_default_config_path", return_value=self.directory / "missing"):
+            for managed in (False, True):
+                _, rows = await self.scan(check_online="grok-acp", managed_billing=managed)
+                self.assertTrue(rows["grok-acp"].signed_in)
+                self.assertEqual(rows["grok-acp"].code, "ready" if managed else "billing_unverified")
+
+    async def test_grok_custom_settings_never_opened(self):
+        self.executable("grok", "exit 99")
+        config = self.directory / "config.toml"
+        config.touch()
+        with patch.object(c.grok, "_default_config_path", return_value=config), patch("io.open") as opened:
+            report, rows = await self.scan(check_online="grok-acp", managed_billing=True)
+        opened.assert_not_called()
+        self.assertEqual(rows["grok-acp"].code, "model_unverified")
+        self.assertIsNone(report.recommended)
+
+    async def test_managed_plan_requires_exact_acp_and_positive_quota(self):
+        for route, module, command in [("grok-acp", c.grok, "grok"), ("antigravity-acp", c.agy, "agy")]:
+            self.executable(command, """echo '{"quotas":[{"group":"Gemini","remainingPercent":50}]}'""")
+            evidence = RouteEvidence(
+                route, (ModelOffer("chat", frozenset({Capability.TEXT}), exact_model=True),),
+                available=True, identity=c.Identity.SUBSCRIPTION, billing=c.Billing.INCLUDED,
+                quota_available=True, provider_managed_eligible=True, exact_routing=True,
+                acp_session=AcpSession("session", "model", frozenset({"chat"}), "chat"))
+            with patch.object(module, "make_adapter", return_value=AsyncMock()) as make:
+                adapter = make.return_value
+                adapter.discover.return_value = evidence
+                _, rows = await self.scan(check_online=route)
+                self.assertTrue(rows[route].signed_in)
+                self.assertFalse(rows[route].usable)
+                self.assertEqual(rows[route].code, "billing_unverified")
+                self.assertEqual(rows[route].models, ("chat",))
+                for change, expected in [({}, "ready"), ({"quota_available": False}, "limit_reached"),
+                                         ({"quota_available": None}, "quota_unknown"),
+                                         ({"provider_managed_eligible": False}, "model_unverified"),
+                                         ({"acp_session": None}, "model_unverified"),
+                                         ({"identity": c.Identity.API_KEY}, "signed_out")]:
+                    adapter.discover.return_value = replace(evidence, **change)
+                    report, rows = await self.scan(check_online=route, managed_billing=True)
+                    self.assertEqual(rows[route].code, expected)
+                    self.assertEqual(report.recommended, route if expected == "ready" else None)
+                adapter.complete.assert_not_called()
 
     async def test_codex_managed_billing_and_quota(self):
         route = "codex-app-server"
