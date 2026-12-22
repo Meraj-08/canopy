@@ -246,9 +246,20 @@ extension ActionRisk {
                      "line numbers", "preview", "bookmarks bar", "favorites bar", "formatting bar", "bookmarks sidebar",
                      "navigator", "inspector", "thumbnails", "details", "more", "less"]
         let hindi = ["साइडबार", "टूलबार"], hinglish = ["sidebar", "toolbar"]
-        return names(parts.flatMap { ["show " + $0, "hide " + $0] } +
-                     hindi.flatMap { [$0 + " दिखाएं", $0 + " छिपाएं"] } +
-                     hinglish.flatMap { [$0 + " dikhao", $0 + " chhupao"] })
+        var labels: [String] = []
+        for part in parts {
+            labels.append("show " + part)
+            labels.append("hide " + part)
+        }
+        for part in hindi {
+            labels.append(part + " दिखाएं")
+            labels.append(part + " छिपाएं")
+        }
+        for part in hinglish {
+            labels.append(part + " dikhao")
+            labels.append(part + " chhupao")
+        }
+        return names(labels)
     }()
 
     /// The only page buttons that can run. A page can still lie about a name.
