@@ -185,41 +185,45 @@ Maintain concentric spacing: `outerRadius = innerRadius + padding`.
 
 ### 4.2 Rows (Settings, Permissions, History)
 - **Standard Settings Row:** `min-height: 44pt`, `padding: 10pt 14pt`, left title + concise 1-line subtitle (`text.secondary`), right-aligned single control (toggle switch, pop-up menu, or action button). Separated by `1px solid border.subtle` inset `14pt` from left.
-- **Provider / Model Row:** `min-height: 54pt`, provider badge (`32×32`), friendly name (`Codex`, `Claude`, `Gemini`, `Grok`, `Ollama · Qwen 2.5`), origin pill (`Signed-in CLI` / `Local` / `API Key`), readiness pill (`Ready` / `Needs sign-in`), trailing `Connect` or radio checkmark. Never show raw `providerSpec` or env var strings unless inside `Advanced`.
+- **Provider / Model Row:** `min-height: 54pt`, provider badge (`32×32`), friendly name (`Ollama · Qwen 3`, `Codex`, `Gemini`, `Grok`), origin pill (`On this Mac` / `Sign-in on this Mac` / `API Key`), readiness pill (`Ready` / `Allow status check` / `Needs sign-in` / `Unsupported`), trailing `Use`, `Check status`, or radio checkmark. Recommendations and availability come strictly from `canopy_brain.connections` (local verified models first, then approved subscriptions; `claude-code` is never shown as recommended or ready because it is `unsupported`). Never show `"CLI"` or raw `providerSpec` / env var strings outside `Advanced`.
 - **Permission Row (Onboarding):** Exactly 2 rows — `Accessibility` and `Screen Recording`. Each row shows icon tile, plain reason (`"Lets Pip click and type in apps you approve"` / `"Lets Pip see the active window when you ask"`), current status pill (`Allowed` / `Not allowed`), and a single `Allow in System Settings` button on the active missing row.
 
 ### 4.3 Cards
-- **Privacy Disclosure Callout (Inline & Settings):** `radius.md`, `accent.tint` or `status.localBg` fill, `3pt` vertical accent bar on leading edge, **one clear sentence** stating who receives what (e.g., *"Selected app text and screenshots of the active window go to OpenAI when you run a task."*), plus one explicit confirmation button or toggle.
+- **Privacy Disclosure Callout (Inline & Settings):** `radius.md`, `accent.tint` or `status.localBg` fill, `3pt` vertical inset accent bar on leading edge, **one clear sentence** matching the approved privacy rule: by default, an online model receives **only your request and the names of buttons and fields** — **not** file names, note names, page text, or screenshots (which are separate switches, off by default, with the recipient named). Local models keep everything on this Mac.
 - **Receipt / Step Card (History & Running):** `bg.surface`, `1px solid border.subtle`, `radius.md`, `14pt` padding. Header: target app icon + friendly app name + mode pill + timestamp (`tabular-nums`). Body: concise step checklist with `Verified` / `Refused` / `Uncertain` icons.
 
 ### 4.4 Sidebars
-- **Settings Sidebar:** `200pt` fixed width, `bg.sidebar`, `12pt` padding, `28pt` row height, `radius.sm`. Six plain-English sections:
+- **Settings Sidebar:** `200pt` fixed width, `bg.sidebar`, `12pt` padding, `28pt` row height, `radius.sm`. Seven plain-English sections:
   1. `General` (`gearshape`)
   2. `Models` (`cpu`)
   3. `Privacy` (`hand.raised.fill` / `lock.shield`)
-  4. `Safety & Speed` (`shield.lefthalf.filled`)
-  5. `History` (`clock.arrow.circlepath`)
-  6. `Advanced` (`wrench.and.screwdriver` — separated by hairline divider; holds diagnostics, MCP server pairing, developer flags).
+  4. `Safety` (`shield.lefthalf.filled`)
+  5. `Voice` (`mic.fill`)
+  6. `History` (`clock.arrow.circlepath`)
+  7. `Advanced` (`wrench.and.screwdriver` — separated by hairline divider; holds diagnostics, MCP server pairing, developer flags).
 - **Workspace / History Sidebar:** `220pt` width, `New Task (⌘N)` top button, search input, grouped chronologically (`Today`, `Yesterday`, `Previous 7 Days`, `Older`), subtle running spinner on active task row.
 
 ### 4.5 Approval Card (Non-Activating Floating Review)
 Must never steal keyboard focus from the user's target editor (`nonactivatingPanel`), yet must command unmistakable visual clarity:
 - **Risk Tier Header:**
-  - *Reversible / Edit*: `accent.tint` badge (`Review edit`), Pip in `waitingApproval` pose.
-  - *Irreversible (Send, Delete, Pay, Password)*: `status.dangerBg` badge (`Irreversible action · Ask before continuing`) + explicit warning `"Canopy cannot undo this for you."`
+  - *Can be undone / Edit*: `accent.tint` badge (`Review edit`), Pip in `waitingApproval` pose.
+  - *Can't be undone (Send, Delete, Pay, Password)*: `status.dangerBg` badge (`Can't be undone · Ask before continuing`) + explicit warning `"Canopy cannot undo this for you."`
 - **Target Context Bar:** App icon + friendly app name + window title (no raw `pid` or `AXTextArea #4`).
 - **Action Preview:** Plain-English action headline (`"Send email to Alex?"` or `"Replace selected paragraph in Notes"`), optional highlighted screenshot crop with clean `2pt` `accent.primary` / `#F59E0B` target ring, and scrollable monospace preview box for exact text.
 - **Countdown & Actions:** Thin `3pt` animated 30-second countdown bar above the footer (`"Expires in 24s"` in `tabular-nums`), `Decline (Esc)` secondary button on left/trailing, `Allow once` primary button on far right.
 
 ### 4.6 Status Indicators
 - **Mode Segmented Pill (Command Panel):** `[ Act | Guide | Watch ]` compact segmented pill (`radius.pill`). Active segment uses elevated `bg.surface` pill with `accent.primary` icon.
-- **Model & Privacy Pill:** `[ ● Local · Qwen 2.5 ]` (green dot) or `[ ☁︎ Claude Sonnet ]` (sky blue dot) or `[ ○ No model connected ]` (caution/muted dot). Clicking opens quick model switcher / Connect flow.
+- **Model & Privacy Pill:** `[ ● Local · Qwen 3 ]` (green dot) or `[ ☁︎ Codex · Ready ]` (sky blue dot) or `[ ○ No model connected ]` (caution/muted dot). Live step counters and elapsed timers reflect only true runtime data (never display `"Step X of Y"` unless the total step count is known). Clicking opens quick model switcher / Connect flow.
 - **Watch Live Strip:** Shows target app icon, job type (`Build`, `Export`, `Download`), live status read directly from the window (e.g., `"Compiling CanopyTests (68%)"`), elapsed time (`02:14 / 10:00`), and `"Stop watching"`.
 
 ### 4.7 Empty & Error States
-- **No-Model State (Honest, Zero Mocks):** Never silently fall back to `fake:demo`. Show Pip (`noModel` pose — calm curious tilt with small disconnected cloud glyph), headline `"No AI model connected yet"`, one-sentence explanation (`"Connect a signed-in AI tool, a local model on this Mac, or an API key to give Pip a brain."`), primary `"Connect a model"` button (opens Models picker / onboarding step), and subtle `"Open Settings"` link.
-- **Missing Permission Banner:** Inline `status.cautionBg` card naming the exact permission (`Accessibility` or `Screen Recording`), one plain sentence on why it is needed for this mode, and a `"Grant in System Settings"` button.
-- **Provider / Network Error State:** Plain-English title (`"Could not reach Claude"` or `"Ollama isn't running"`), specific actionable next step (`"Start Ollama on this Mac, or switch models in Settings."`), and `"Switch model"` / `"Retry"` buttons. Never print raw stack traces or JSON errors in primary UI.
+- **No-Model State (Honest, Zero Mocks):** Never silently fall back to `fake:demo`. Show Pip (`noModel` pose — calm curious tilt), headline `"Pip needs a model to plan tasks"`, one-sentence explanation (`"Canopy never uses fake or scripted replies. Connect an AI sign-in on this Mac, a local model, or an API key to get started."`), primary `"Connect a model"` button (opens Models picker / onboarding step), and subtle `"Open Settings"` link.
+- **Missing Permission State:** Inline `status.cautionBg` card naming the exact missing permission (`Accessibility` or `Screen Recording`), one plain sentence on why it is needed for this mode, `"Open System Settings"` primary button, `"Recheck"` button, and non-blocked mode hint (`"Typing or Watch still works"`).
+- **Limit Reached or Offline State:** Inline `status.cautionBg` or `status.dangerBg` card with plain-English headline (`"Codex usage limit reached"` or `"You appear to be offline"`), honest next step (`"Switch to a model on this Mac, or try again later."`), and `"Use local model"` / `"Open Models"` actions.
+- **Paused Task with Resume:** Shown in Command Panel when the user pauses a running task: displays completed steps vs remaining steps, inline edit box (`"Actually, …"` to adjust remaining steps), `"Stop"` (`Esc×2`), and primary `"Resume"` button.
+- **First Mic Use Offer:** Shown inline only the first time the user activates the microphone: explains that spoken input supports English, Hindi, and Hinglish, audio stays on this Mac, and replies are always written, offering `Apple Speech (Built-in)` or `Download Whisper (148 MB, contacts Hugging Face once)` with `Keep typing` fallback.
+- **Provider / Network Error State:** Plain-English title (`"Could not reach OpenAI"` or `"Ollama isn't running"`), specific actionable next step (`"Start Ollama on this Mac, or switch models in Settings."`), and `"Switch model"` / `"Retry"` buttons. Never print raw stack traces or JSON errors in primary UI.
 
 ---
 
@@ -266,5 +270,5 @@ Unify `MascotExpression` (`Sources/CanopyCore/MascotExpression.swift`), `PipFace
 
 5. **Keyboard Navigation & Safety Shortcuts:**
    - **Global Emergency Stop:** `Esc` pressed twice (`Esc×2`) immediately halts Act/Guide/Voice and revokes permits, regardless of window focus.
-   - **Panel & Dialog Keys:** `⌘⇧Space` toggles Command Panel; `↩` or `⌘↩` submits goal; `Esc` declines an open Approval Card or collapses the Command Panel; `⌘N` starts a new task in Workspace; `⌘,` opens Settings.
+   - **Panel & Dialog Keys:** Shows only the real shortcut registered on this Mac (`⌃Space`, or `⌃⌥Space` / `⌃⇧Space` fallback if taken; never a hardcoded unverified shortcut); `↩` or `⌘↩` submits goal; `Esc` declines an open Approval Card or collapses the Command Panel; `⌘N` starts a new task in Workspace; `⌘,` opens Settings.
    - **Focus Ring:** Every keyboard-focusable control renders a crisp `2pt` `accent.primary` outer ring (`offset: 2pt`) on `:focus-visible`. Approval cards stay `nonactivatingPanel` so they never steal focus from the target app's active selection, while still supporting `Esc` to decline and explicit click/shortcut to approve.

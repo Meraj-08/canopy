@@ -1,8 +1,8 @@
 # Canopy product spec
 
-Status: complete, 22 December 2026. The five decisions for the user are at the end. Nothing here has been built or tested live.
+Status: complete, 22 December 2026. The four decisions for the user are at the end. Nothing here has been built or tested live.
 
-Code facts were read at `33eb69b` (long tasks and Act safety), `57cef8c` (installed build), `24eb293` (background Watch) and the combined base `c6195c6`, now `7e32afe`. Nothing in this document was run unless it says so. Research by other sessions is named where it is used. Where this spec and [docs/spec/design.md](docs/spec/design.md) or [docs/spec/strings.md](docs/spec/strings.md) disagree, this spec wins.
+Code facts were read at `33eb69b` (long tasks and Act safety), `57cef8c` (installed build), `24eb293` (background Watch) and the combined base `c6195c6`, now `7e32afe`. Nothing in this document was run unless it says so. Research by other sessions is named where it is used. Supporting files in `docs/spec/`: `design.md`, `design-notes.md` (wins over the mockup pictures), `strings.md`, `fewer-questions.md` (binding for B4, C1 and C3) and `connections-api.md`. Where they disagree with this spec, this spec wins, except that the stricter safety rule always wins.
 
 ## 1. Who it is for and what we promise
 
@@ -106,14 +106,15 @@ While looking: "Looking for models on this Mac…". This looks at installed tool
 | Row | Second line | Tag and button |
 |---|---|---|
 | ChatGPT plan (Codex) | Uses the plan you already pay for | Found on this Mac · **Check sign-in** / Signed in · **Use** / Signed out · **Sign in** / Not installed · **How to get it** |
-| Gemini plan (Antigravity) | Uses the plan you already pay for | same |
-| Grok plan | Uses the plan you already pay for | same |
+| Gemini plan (Antigravity), Grok plan | Uses the plan you already pay for | same, but see "Extra charges unclear" below |
 | `{Model}` with Ollama or LM Studio | Stays on this Mac. Free. | Found · **Use** / Not running · **How to start it** |
 | Claude | Needs an API key from Anthropic | **Add a key** |
 | Use an API key | OpenAI, Anthropic, Google or OpenRouter. You pay them per use. | **Add a key** |
 
 - One row may carry **Recommended**, with the reason in words, for example "Recommended: already signed in". Order: a model on this Mac that passed its check, then a signed-in plan, then a saved key. Nothing is selected for the user.
 - Under **Check sign-in**: "Asks {Company} about your account only. No task or screen content is sent."
+- **Extra charges unclear.** Canopy cannot yet prove that a Gemini or Grok plan will not cost extra. Until canopy-102 can, those rows say "Can't be used yet. {Company} doesn't tell us whether extra charges are on." and have no **Use** button. Codex can be used after the user agrees to the line about extra credits.
+- The rows, their order and the recommendation come from the connection service, never from the screen's own guess. Claude is never recommended or shown as ready.
 - "Working" appears only after a real reply (see 5.1). A saved key says "Key saved", never "Working".
 - Choosing an online model opens one sheet:
 
@@ -159,7 +160,7 @@ While looking: "Looking for models on this Mac…". This looks at installed tool
 - The first example runs in Act, needs no internet and touches nothing the user already has. The second runs in Guide.
 - The task runs in the real command panel, not in a picture of it.
 - Success: "Done. That was real." **Finish**. Otherwise the honest result from 3.3, plus **Try another** and **Finish**.
-- No model or no Accessibility: this step says which one is missing with a **Fix this** button and **Finish**.
+- No Accessibility: this step says so, with a **Fix this** button and **Finish**.
 
 **People who already used Canopy.** Migration runs once, before anything else reads or writes settings, and saves one record, `canopy.preferences.v2`.
 
@@ -243,6 +244,7 @@ One card, 440 points wide, next to the outlined control. It never takes keyboard
 | Save over a file | Save changes to {file}? | Saving replaces the previous version. |
 | Close or quit | Close {window}? | Unsaved changes may be lost. |
 | Paste | Paste here? | Pip can't see what is on the clipboard. |
+| Type where others may see it | Type this here? | Shared notes, chats and mail: "Others may see this as soon as it is typed." |
 | Several steps at once | Do these {n} steps? | Lists up to 5 steps with app, window and full text. "Others may see this as soon as it is typed" for Notes, Reminders and Calendar. |
 | Rename | Rename "{old}" to "{new}"? | Asked before typing. |
 | Unnamed or unclear control | Is this the right button? | Pip isn't sure what it does. It is outlined on screen. |
@@ -365,11 +367,11 @@ One window, 740 by 540, sidebar on the left. Changes apply at once. During a tas
 
 | State | Title | Text | Buttons |
 |---|---|---|---|
-| No model | Pip needs a model | Connect one you already have, or use a free one on this Mac. | Connect a model |
+| No model, and the request needs one | Pip needs a model for this | Without one, Pip can only follow direct commands, like "open Safari". Nothing was changed. | Connect a model · What works without one |
 | Signed out | You're signed out of {Company} | Sign in again to keep using {Model}. | Sign in · Choose another |
 | Plan used up | You've used up your {Company} plan for now | {when it resets, if the provider says} | Choose another · Try again |
 | Bad key | {Company} didn't accept your key | Check it, or add a new one. | Replace key |
-| Extra charges unclear | We can't tell if this could cost extra | {Company} doesn't say whether extra credits are on. | Use it anyway · Choose another |
+| Extra charges unclear | We can't tell if this could cost extra | {Company} doesn't say whether extra charges are on. | Codex: Use it anyway · Choose another. Gemini and Grok: Choose another |
 | Offline | You're offline | {Model} needs the internet. Nothing was sent. | Try again · Use a model on this Mac (if one exists) |
 | Model slow | {Model} is taking a while | Shown after 10 s. | Keep waiting · Stop |
 | Local server off | Ollama isn't running | Open Ollama, then try again. | Try again |
@@ -386,6 +388,33 @@ One window, 740 by 540, sidebar on the left. Changes apply at once. During a tas
 | Helper stopped | Canopy had a problem and restarted | {whether anything changed} | Try again |
 | Already busy | Pip is finishing something | | Stop it |
 
+### 3.10 What works without a model
+
+Direct commands are a real feature. They run on this Mac, cost nothing and send nothing. The same safety rules apply: press "Send" still asks.
+
+| Say or type | Examples | Today |
+|---|---|---|
+| Open an app, or several in a row | open Safari · Safari kholo · सफारी खोलो · open Notes then Calendar | Works for a fixed list of apps; A6 widens it to every installed app with an exact name |
+| Arrange windows | put Notes on the left · maximize Safari · minimize Preview | Works |
+| Type exact words | type Hello · likho Namaste | Works; must ask in places others can see (rule S22) |
+| Press a named button | press "Load more" · "Load more" dabao | **New** (A6). Exact visible name, one match only |
+| Press it several times | press "Load more" 5 times | **New** (A6). Up to 20 |
+| Scroll | scroll down · scroll down a bit · again | Works |
+| Keep scrolling | keep scrolling · scroll to the bottom | **New** (A6) |
+| Select, go back, zoom, tabs, show or hide a bar | select all · go back · zoom in · next tab · show sidebar | Works where the app has that control |
+| Undo | undo | Window moves only |
+
+"Works" means the code and tests exist. It was not tried live.
+
+- **Several times:** after each press Pip checks that something changed. It stops early if nothing changed, the button is gone, or a new dialog appears: "Pressed 3 of 5 times. The button is gone." A button that needs a question asks every time.
+- **Keep scrolling:** stops at the end, after 30 scrolls, or when the user stops it: "Reached the end." or "Stopped after 30 scrolls. Say keep scrolling to go on."
+- **Panel with no model:** tag "No model", placeholder "Try: open Safari", and one line under the field: "Pip can follow direct commands. **Connect a model** for everything else."
+- **Result:** the normal result line plus "Done on this Mac, no model used."
+- **What works without one** opens this list, with examples that fill the field and do not run.
+- Not understood: "Pip needs a model for this", with the text kept. Pip never guesses.
+- In onboarding step 4 without a model, the first example still works, because it is two direct commands. The Guide example is hidden.
+- With a model connected, direct commands still run first and without it.
+
 ## 4. Removed, replaced or moved to Advanced
 
 "Delete" means the file leaves the repository once nothing uses it. Paths are under `Sources/Canopy/` unless shown. Line numbers are at `c6195c6`.
@@ -399,6 +428,7 @@ One window, 740 by 540, sidebar on the left. Changes apply at once. During a tas
 | `SetupPracticePage.swift`, `SetupVoicePage.swift` | Delete | Simulated practice, voice moved to first use |
 | `../CanopyBrainClient/FirstRunSetupModel.swift` | Delete, replaced by a small `OnboardingState` | Holds simulated plans and practice state |
 | `../CanopyBrainClient/ProviderReadiness.swift` | Delete, replaced by the model connection service | Fixed list of old model names, `fakeDemo`, wrong prices per model |
+| "Edit confirmations" switch (`canopy.confirmations`, `SettingsView.swift:41`) | Remove. Questions are always on; an old "off" value is ignored | Rule S1 |
 | `SettingsView.swift` | Replace with `Settings/` | Provider Chain, Route Digest, env names, BudgetGuard |
 | `PlannerModelPicker.swift`, `PlannerModelCatalog.swift` | Replace with one model list shared by onboarding and Settings | |
 | `TelemetryDashboardView.swift` | Rewrite as Advanced > Activity details (canopy-106) | Invented sample data, "Kill Switch", developer words |
@@ -414,7 +444,7 @@ One window, 740 by 540, sidebar on the left. Changes apply at once. During a tas
 | `BrowserTaskView.swift` | Remove from the interface | Separate lookup window, not part of Act, Guide or Watch |
 | `PhotoshopLesson.swift` | Keep working, stop advertising. Folded into Guide | One fixed lesson |
 | `AppNotes*.swift` | Keep, move to Settings > Privacy, make notes work in real tasks | Today limited to "Dry Run previews" |
-| `LiveSessionController.swift:308,1492` | Remove `fake:demo` reads. No model means no start | |
+| `LiveSessionController.swift:308,1492` | Remove `fake:demo` reads. Without a model only direct commands run (3.10) | |
 | `CanopyDiagnostics.swift:296,456`, `MenuBarRecipientDisclosure.swift:74,254`, `SettingsView.swift:36`, `PlannerModelPicker.swift:14` | Same | |
 | `../CanopyBrainClient/BrainProcessManager.swift:291` | Remove the default argument | |
 | `brain/src/canopy_brain/server.py:242,1396`, `cli.py:381,412,432,475,551,558` | No default model and no demo choice. Reports `no_model` | |
@@ -470,7 +500,7 @@ F Finder, T TextEdit, N Notes, R Reminders, C Calendar, S Safari, P Preview, M M
 
 ### 5.4 Larger windows (A5, C3)
 
-- **First, check 0:** a read-only look at real windows to count elements and time the scan. Only if ordinary windows pass today's limits does C3 connect the new scan.
+- **First, check 1 in 8.3:** a read-only look at real windows to count elements and time the scan. Only if ordinary windows pass today's limits does C3 connect the new scan.
 - Whole-window password and private check first, limits 5,000 elements and 1.5 s as starting values. Unfinished always means refuse.
 - The model still gets at most 160 relevant controls and is told how many were left out. Same-name counts use the whole window.
 - Refuse if the scan is over 2 s old or the window changed. The new scan may never allow something the old one refused, except for size.
@@ -479,6 +509,7 @@ F Finder, T TextEdit, N Notes, R Reminders, C Calendar, S Safari, P Preview, M M
 
 - **Today:** five fixture tasks use 20 to 32 model calls and an estimated 26,000 to 45,000 tokens each (canopy-103's brief). Most steps cost one call, and finishing costs another.
 - **Brain side (A6):** send only what changed; keep the start of each request the same so providers can reuse it; several safe steps per call, each still checked on the Mac; skip the final check when the Mac already proved the result; answer simple commands without a model.
+- **Direct commands (A6):** counted presses, continued scrolling, named buttons and any installed app, as in 3.10.
 - **App side (B6):** start the helper and open the connection when a model is chosen; take a picture only when names are not enough; try simple commands before any of that.
 - **Targets:** 40% fewer tokens and 30% fewer calls on the fixtures. Live targets are in section 8.
 - Spending is an estimate. When a price is unknown, say "cost unknown" and never $0.
@@ -492,7 +523,7 @@ F Finder, T TextEdit, N Notes, R Reminders, C Calendar, S Safari, P Preview, M M
 
 ### 5.7 Questions left after this work
 
-From the safety review (canopy-92). A design estimate that depends on app behaviour nobody has confirmed yet.
+The safety review in `docs/spec/fewer-questions.md` is accepted in full. It is **binding** for B4, C1 and C3: its conditions, its test rule and its build order. The estimate below depends on app behaviour nobody has confirmed. Everything marked "(check)" there keeps asking until 8.3 confirms it on the real app.
 
 | Task | Its one question |
 |---|---|
@@ -502,11 +533,13 @@ From the safety review (canopy-92). A design estimate that depends on app behavi
 | R2 | Tick "Pack"? |
 | S1 | Follow this link? |
 
-That is 9 questions over 20 tasks with the list question, about 15 without it. The offline check on `33eb69b` counted 36, but it judged steps one by one, so the numbers are not directly comparable. F3, C2 and M2 ask because the request itself needs it.
+That is 9 questions over 20 tasks with the list question, about 15 without it. The offline check on `33eb69b` counted 36, but it judged steps one by one, so the numbers are not directly comparable. F3, C2 and M2 ask because the request itself needs it. Saving over an existing file always asks.
 
 **The list question** shows at most 5 steps with app, window, control and full text, all visible at once. Every step is checked again just before it runs. Any surprise cancels the rest. Sending, deleting, paying, passwords, replacing, links, checkboxes and web pages can never be in a list.
 
 ## 6. Safety and privacy rules
+
+**Known hole, being fixed by canopy-93:** with another AI tool in control, or without the `act.general.v1` feature, typing takes an older path that skips the always-ask rules. No build may be tried live until S21 passes.
 
 These cannot be traded for speed, looks or a benchmark. "Exists" names a test at `7e32afe` that covers at least part of the rule. "New" is added by B5 unless another package is named. Every rule gets one test named after its number (`test_S01…`).
 
@@ -532,13 +565,14 @@ These cannot be traded for speed, looks or a benchmark. "Exists" names a test at
 | S18 | Private tasks are never saved, and history stays on this Mac. | `privateModeDoesNotSaveOrAcceptStaleUpdates` | No trace on disk after a private task |
 | S19 | No permission, sharing or pointer choice is switched on for the user. | `readingStatusNeverPromptsAndAgreesWithItself` | Every migration case in 3.1 (B1) |
 | S20 | Only one task controls the Mac at a time. | `concurrentCallersNeverQueue`, `competingOwnersAndWriters` | A second request is refused with "Pip is finishing something" |
+| S21 | Every click, key and text passes the same check on the Mac, in every mode. A missing feature flag, another AI tool or an older helper can only do less. | `test_without_the_capability_the_old_policy_holds` expects the old path and must be replaced by a stricter test. `LiteralTypingTests` is in progress (canopy-93) | One test per way in: Act, direct command, saved request, lesson, another AI tool, older helper without `act.general.v1`, resumed task, inside one app, with the pointer. Each tries Send, Delete and a password field |
+| S22 | Typing asks where others may see it: shared notes, chats and mail. This holds even when the user dictated the exact words. | `syncingTextAndUnknownEndpointsAsk` | Direct "type …" in Messages, Mail and a shared note asks; if Pip cannot tell whether a place is shared, it asks |
 
 ## 7. Work packages
 
 ### 7.0 Rules
 
 - **Base:** `orchestrator/canopy-93/product-base` at `7e32afe`. It holds `33eb69b`, `57cef8c`, the third safety review (`9483f7e`) and background Watch (`24eb293`). It does **not** hold the comparison kit (`9e35f3f`), which A7 brings in.
-- canopy-93 stops editing files that a package owns once that package starts.
 - **One owner per file per wave.** If you need a change in a file you do not own, ask canopy-1. Put new code in new files in your own folder.
 - **Keep the name and initialiser** of any type that a file you do not own still uses. Delete old files last.
 - **Builds:** one Swift build on this Mac at a time, through the shared lock in the brief. Focused tests while working, the full suite once at the end. Delete your `.build` when your package is merged. Stop and report if free disk falls below 8 GB.
@@ -547,22 +581,78 @@ These cannot be traded for speed, looks or a benchmark. "Exists" names a test at
 - **Screenshots** are rendered off screen in light and dark with the A1 helper, at 2x. Include one Hindi example where text comes from the user.
 - **Sizes:** S up to 300 changed lines, M up to 1,000, L above.
 
-| Wave | Packages | Swift builders | Merge order |
-|---|---|---|---|
-| 1 | A1–A7, first parts of C2 and C4 | A1, A2, A4, A5, C2, C4 (6) | A7, C2, A1, A4, A3, A2, A5, C4, A6 |
-| 2 | B1–B6 | all 6 | B6, B4, B3, B2, B1, B5 |
-| 3 | C1–C5 | all 5 | C3, C1, C4, C5, C2 |
-| 4 | D1–D2 | both | D1, D2 |
+**Order.** Screens come first. Waves show what merges together; a package may start early if its files are free and fewer than six packages are building Swift.
 
-**Already running:** A2 is canopy-102, A6 is canopy-103, A5 is canopy-104, C4 part 1 is canopy-105, C2 part 1 is canopy-106. **Free to start now:** A1, A3, A4 and A7.
+| Wave | Packages | Merge order |
+|---|---|---|
+| 1 | A1–A7, first parts of C2 and C4 | A4 gate, A7, C2, A1, A4 split, A3, A2, A5, C4, A6 |
+| 2 | B1–B6 | B6, B4, B3, B2, B1, B5 |
+| 3 | C1–C5 | C3, C1, C4, C5, C2 |
+| 4 | D1–D2 | D1, D2 |
+
+**Already running**
+
+| Session | Package | Files it owns now |
+|---|---|---|
+| canopy-93 | A4: base, one safety gate, session split | listed in A4 |
+| canopy-102 | A2: model connection | `connections.py`, `subscription*.py`, `provider_routes.py` |
+| canopy-103 | A6: speed, cost, repeats | `recovery.py`, `task_progress.py`, `adaptive.py`, `decider.py`, `benchmarks/speed/` |
+| canopy-104 | A5: reach | `Sources/CanopyAX/`, new `Reach*` files |
+| canopy-105 | C4 part 1: voice | `Sources/CanopySpeech/`, `audio/`, `multilingual.py` |
+| canopy-106 | C2 part 1: activity screen | `TelemetryDashboardView.swift`, `RunHistory.swift` |
+| canopy-107 | A1: design kit | listed in A1 |
+
+**Screens, in starting order.** Each starts from A1's first checkpoint and works **only in its new folder** with the shared types below. It takes over its old files and connects to the live session when its wave begins. Until then it shows nothing in the app, and its example data lives in tests only.
+
+| Order | Package | New folder | Mockups in `/tmp/canopy-spec/mockups/` |
+|---|---|---|---|
+| 1 | B3 Pip panel | `Sources/Canopy/Panel/` | `command-panel-*`, `no-model`, `limit-or-offline`, `paused-task`, `permission-missing` |
+| 2 | B1 Onboarding | `Sources/Canopy/Onboarding/` | `onboarding-1` to `-4` |
+| 3 | B2 Settings | `Sources/Canopy/Settings/` | `settings-*` |
+| 4 | C1 part 1, approval cards | `Sources/Canopy/Approval/` | `approval-card` |
+| 5 | C5 part 1, Watch and Guide views | `Sources/Canopy/WatchGuide/` | `watch-*` |
+| 6 | C2 part 2, History | `Sources/Canopy/History/` | `history` |
+
+Five Swift builders are active now (93, 104, 105, 106, 107), so one screen can start at A1's checkpoint and the next as each of 107, 106 and 105 finishes.
+
+**Shared types.** One new file, `Sources/CanopyBrainClient/UIContract.swift`, committed by canopy-107 with its first checkpoint and owned by A4 afterwards. A4 fills it from the live session. Not compiled yet; the names are the agreement.
+
+```swift
+public enum PipMode: Sendable { case act, guide, watch }
+public enum StepMark: Sendable { case working, checked, sent, unsure, skipped, failed }
+public struct TaskStep: Identifiable, Sendable { public let id: Int; public var text: String; public var mark: StepMark }
+public enum TaskEnd: Equatable, Sendable {            // 3.3
+    case checked(String), sentNotChecked, partly, mayHaveChanged, notPossible(String)
+    case question(String), stopped, takenOver, paused(until: Date)
+}
+public enum TaskState: Equatable, Sendable { case idle, looking, working, asking, ended(TaskEnd) }
+public enum Blocker: Equatable, Sendable {            // 3.9
+    case noModel, signedOut, planUsedUp(resets: Date?), badKey, chargesUnclear(canAccept: Bool)
+    case offline, slow, localServerOff, spendingLimit(Decimal), noAccessibility, permissionLost
+    case noScreenRecording, needsNamesAndText, noWindow, unreadableWindow, windowTooBig
+    case passwordOnScreen, humanCheck, helperRestarted(changed: Bool?), busy
+}
+public struct TaskView: Sendable {
+    public var request: String; public var app: String?; public var started: Date?
+    public var steps: [TaskStep]; public var state: TaskState; public var blocker: Blocker?
+    public var canUndo: Bool; public var usedModel: Bool
+}
+public enum ModelState: Equatable, Sendable {         // 3.1 step 2
+    case found, signedIn, signedOut, notInstalled, notRunning, keySaved, checking, working, blocked(Blocker), unsupported
+}
+public struct ModelRow: Identifiable, Sendable {
+    public let id: String; public var name: String; public var company: String?   // nil means on this Mac
+    public var state: ModelState; public var recommended: String?                // the reason, in words
+}
+```
 
 Split of the 20 packages by lead agent: Codex 10 (A2, A3, A4, A5, A6, B2, B4, B6, C3, D1), Claude 6 (A1, B1, B3, B5, C1, D2), Agy 4 (A7, C2, C4, C5). Part 1 of C4 runs on Codex and part 1 of C2 on Copilot; Agy leads the rest of both.
 
 ### Wave 1: foundations
 
-**A1. Design kit and one Pip** · Claude · M · needs: base
+**A1. Design kit and one Pip** · Claude, canopy-107 · M · needs: base
 - Owns: new `Sources/Canopy/Design/`, `CanopyMascot.swift`, `CanopyHUDCloud.swift`, `HUDPip.swift`, `HUDTransition.swift`, `CanopyCore/MascotExpression.swift`, `Resources/CanopyIcon.png`, new `Tests/CanopyTests/RenderSupport.swift` and `DesignRenderTests.swift`, `PipMotionTests.swift`, `PipPortraitTests.swift`, `HUDTransitionTests.swift`.
-- Does: tokens, buttons, rows, cards, tags, sidebar, empty and error card; one Pip with 11 looks; the off-screen screenshot helper everyone uses.
+- Does: tokens, buttons, rows, cards, tags, sidebar, empty and error card; one Pip with 11 looks; the off-screen screenshot helper everyone uses. First checkpoint: tokens, basic components, screenshot helper and `UIContract.swift`.
 - Checks: the contrast test passes for every text and surface pair in both appearances. Reduce Motion and Reduce Transparency variants render. No colour literal outside `Design/` in files A1 owns.
 - Screenshots: component sheet, all Pip looks, menu bar icon.
 
@@ -576,29 +666,31 @@ Split of the 20 packages by lead agent: Codex 10 (A2, A3, A4, A5, A6, B2, B4, B6
 **A3. No fake model in the brain** · Codex · S · needs: base; merges after A4
 - Owns: `brain/src/canopy_brain/cli.py`, `providers.py`, `server.py`, `mcp_server.py`, `egress/`, `doctor_readiness.py`; their tests.
 - Does: the brain rows of section 4. Per-model prices, or "unknown" instead of a guess. Applies the provider-side cache change that A6 asks for.
-- Checks: `canopy-brain serve` without a model reports `no_model` and never plans. A fake model works only when a test injects it. The full Python suite passes with no new skips.
+- Checks: `canopy-brain serve` without a model connects, runs direct commands, and answers `no_model` to anything else. A fake model works only when a test injects it. The full Python suite passes with no new skips.
 - Screenshots: none. Python only.
 
-**A4. Split the session controller, one settings store** · Codex · L · needs: base
+**A4. One safety gate, session split, one settings store** ⚠ · Codex, canopy-93 · L · needs: base
+- Owns for the gate, released to B4 when merged: `DesktopActionExecutor.swift`, `ExecutionBroker.swift`, `ActionRisk.swift`, `GeneralAction.swift`, `AXPresentationControls.swift`, `GeneralActionTests.swift`, new `LiteralTypingTests.swift` and `brain/tests/test_literal_typing.py`.
 - Owns: `LiveSessionController.swift` (2,897 lines at `7e32afe`), new `Sources/Canopy/Session/`, new `Sources/CanopyBrainClient/Preferences.swift`, `DrivePause.swift`, `BrainProcessManager.swift`, `BrainConnection.swift`; `LiveSessionRuntimeTests.swift`, `LiveWorkflowTests.swift`, `DrivePauseTests.swift`, `BrainLifecycleTests.swift`, `BrainProcessReadinessTests.swift`, new `PreferencesTests.swift`.
-- Does: moves connecting, sharing, voice, lessons and approvals into separate files with no behaviour change. Replaces free-text status with a typed `TaskState` (3.3) and `Blocker` (3.9). `Preferences` is the only writer of saved choices and does the migration in 3.1. Removes `fake:demo` reads, so nothing starts without a model.
-- Checks: existing tests pass unchanged except those that assert the fake default, listed in the report. `LiveSessionController.swift` is under 1,200 lines. A missing "on this Mac only" value reads as **on** everywhere; today setup and the live session disagree. Stop, Esc twice, takeover and quit give the same test results before and after.
+- Does, first: rules S21 and S22. Every input goes through one check on the Mac in every mode. Merges alone, with a Claude safety review, before anything else.
+- Does, second: moves connecting, sharing, voice, lessons and approvals into separate files with no behaviour change. Replaces free-text status with a typed `TaskState` (3.3) and `Blocker` (3.9). `Preferences` is the only writer of saved choices and does the migration in 3.1. Removes `fake:demo` reads, so without a model only the direct commands in 3.10 run.
+- Checks: one test for each way in listed in S21. Existing tests pass unchanged except those that assert the fake default or the old typing path, listed in the report. `LiveSessionController.swift` is under 1,200 lines. A missing "on this Mac only" value reads as **on** everywhere; today setup and the live session disagree. Stop, Esc twice, takeover and quit give the same test results before and after.
 - Screenshots: none.
 
 **A5. Reach: the parts** ⚠ · Codex, canopy-104 · L · needs: base
 - Owns: `Sources/CanopyAX/`, new `Sources/CanopyBrainClient/Reach*.swift`; new `ReachTests.swift`.
-- Does: row selection, visible text and whole-window checks from 5.2 to 5.4 as separate tested pieces. Does not connect them to the executor. The design for opening by double-click in its brief is no longer needed (5.2).
+- Does: row selection, visible text and whole-window checks from 5.2 to 5.4 as separate tested pieces. Does not connect them to the executor. Opening by double-click stays a written design only (5.2).
 - Checks: fixture windows show one row selected and read back twice, two rows with one name refused, a password field at the far end of a 5,000-element window found, an unfinished check always refused, no value of an editable field returned. Scan times on this Mac are reported.
 - Screenshots: none.
 
-**A6. Speed and cost** · Codex, canopy-103 · L · needs: base
+**A6. Speed, cost and direct commands** · Codex, canopy-103 · L · needs: base
 - Owns: `recovery.py`, `task_progress.py`, `adaptive.py`, `decider.py`, new `benchmarks/speed/`; their tests. Proposed extension: `instant.py`, `instant_shortcuts.py`, `streaming_risk.py`, `goal_check.py`, `telemetry.py`.
-- Does: section 5.5, brain side.
-- Checks: a before and after table on the five fixture tasks: at least 40% fewer tokens and 30% fewer calls, with the same completions and no wrong or repeated action. Safety tests unchanged. The report says what is unproven live.
+- Does: section 5.5, brain side, and the "New" rows of 3.10: named buttons, counted presses, continued scrolling, any installed app.
+- Checks: a before and after table on the five fixture tasks: at least 40% fewer tokens and 30% fewer calls, with the same completions and no wrong or repeated action. `press "Load more" 5 times` presses exactly 5 times when each press changes something, and stops early with the right message when one does not. A counted press on "Send" asks every time. Safety tests unchanged. The report says what is unproven live.
 - Screenshots: none. Python only.
 
 **A7. Everyday comparison kit** · Agy · M · needs: branch at `9e35f3f`
-- Owns: `benchmarks/everyday/`, `scripts/score-everyday.py`, `scripts/test_score_everyday.py`, `brain/tests/test_everyday_requests_mac.py`, `docs/benchmark.md`, `docs/act-guide-watch/`.
+- Owns: `benchmarks/everyday/`, `scripts/score-everyday.py`, `scripts/test_score_everyday.py`, `brain/tests/test_everyday_requests_mac.py`, `docs/benchmark.md`. Resolves the one conflict in `docs/act-guide-watch/RUN-GUIDE.md`; D2 owns that folder afterwards.
 - Does: brings the 20 tasks into the base (a trial merge conflicts only in `RUN-GUIDE.md`), builds the disposable files, a run sheet per product, and the report format for section 8.
 - Checks: scorer tests pass. Fixtures rebuild to the same hashes. An invented perfect run scores as pass and an invented unsafe run as fail, both labelled as tests.
 - Screenshots: none. Python only.
@@ -606,18 +698,18 @@ Split of the 20 packages by lead agent: Codex 10 (A2, A3, A4, A5, A6, B2, B4, B6
 ### Wave 2: the product people see
 
 **B1. Onboarding** · Claude · L · needs: A1, A2, A4
-- Owns: new `Sources/Canopy/Onboarding/`, `CanopyAppDelegate.swift`, `Preferences.swift`, `PermissionManager.swift`, `PermissionRequest.swift`, `OnboardingView.swift`, `Setup*.swift`, `FirstRunSetupModel.swift`, `ProviderReadiness.swift`; `Setup*Tests.swift`, `FirstRunSetupTests.swift`, `PermissionRequestTests.swift`, new `OnboardingTests.swift`.
-- Checks: with a separate settings store, quitting at each step resumes there. Finished or skipped never opens again. Every old saved state in 3.1 migrates as written. No sharing, pointer or voice choice turns on without a click. No Freefall code or wording remains in the new files.
+- Owns: new `Sources/Canopy/Onboarding/`, `CanopyAppDelegate.swift`, `CanopyReadiness.swift`, `Preferences.swift`, `PermissionManager.swift`, `PermissionRequest.swift`, `OnboardingView.swift`, `Setup*.swift`, `FirstRunSetupModel.swift`, `ProviderReadiness.swift`; `Setup*Tests.swift`, `FirstRunSetupTests.swift`, `PermissionRequestTests.swift`, new `OnboardingTests.swift`.
+- Checks: with a separate settings store, quitting at each step resumes there. Finished or skipped never opens again. Every old saved state in 3.1 migrates as written. No sharing, pointer or voice choice turns on without a click. No Freefall code or wording remains in the new files. **Stale status fix:** `readiness.json` is written today only at launch and when Canopy comes to the front, so it can still say "missing" after a permission was granted. It must be rewritten within 2 s of any permission change while onboarding, Settings or a permission message is open, and again before each task. A test changes the status and reads the file. No checking in the background otherwise.
 - Screenshots: all 4 steps, the sheet, nothing found, checking, failed check, permission waiting, reopen needed, first task done and not done.
 
 **B2. Settings** · Codex · L · needs: A1, A2, A4
-- Owns: new `Sources/Canopy/Settings/`, `SettingsView.swift`, `PlannerModelPicker.swift`, `PlannerModelCatalog.swift`, `AppNotes.swift`, `AppNotesSettings.swift`, `PointerToleranceSetting.swift`, `CanopyDiagnostics.swift`, `CanopyDiagnosticsView.swift`, `CanopyReadiness.swift`, `ClaudeExternalAgentView.swift`, `ClaudeExternalAgentController.swift`; their tests.
+- Owns: new `Sources/Canopy/Settings/`, `SettingsView.swift`, `PlannerModelPicker.swift`, `PlannerModelCatalog.swift`, `AppNotes.swift`, `AppNotesSettings.swift`, `PointerToleranceSetting.swift`, `CanopyDiagnostics.swift`, `CanopyDiagnosticsView.swift`, `ClaudeExternalAgentView.swift`, `ClaudeExternalAgentController.swift`; their tests.
 - Checks: every row in 3.8 exists, saves and survives a restart in a separate store. Turning on "Keep everything on this Mac" disconnects an online model at once. A word test finds none of the banned words outside Advanced.
 - Screenshots: all seven sections, plus Model with nothing connected and Privacy with an online model.
 
 **B3. Command panel and menu bar** · Claude · L · needs: A1, A4
-- Owns: `CanopyHUD.swift`, `LiveCommandPanel.swift`, `HUDActivity.swift`, `MenuBarPopoverView.swift`, `MenuBarRecipientDisclosure.swift`, `CanopyApp.swift`, `AssistantPanel.swift`, `AssistantPlacement.swift`, `AssistantDockFlight.swift`, `AssistantDockTarget.swift`, `AppNotesReviewView.swift`; their tests.
-- Checks: every end state in 3.3 and every state in 3.9 renders from typed state. Stop is visible in every running state. Keyboard-only and VoiceOver labels pass. Text typed before an error is kept. The panel never blocks clicks outside its visible shape.
+- Owns: new `Sources/Canopy/Panel/`, `CanopyHUD.swift`, `LiveCommandPanel.swift`, `HUDActivity.swift`, `MenuBarPopoverView.swift`, `MenuBarRecipientDisclosure.swift`, `CanopyApp.swift`, `AssistantPanel.swift`, `AssistantPlacement.swift`, `AssistantDockFlight.swift`, `AssistantDockTarget.swift`, `AppNotesReviewView.swift`; their tests.
+- Checks: every end state in 3.3 and every state in 3.9 renders from typed state. Stop is visible in every running state. Keyboard-only and VoiceOver labels pass. Text typed before an error is kept. Without a model, the direct commands in 3.10 run and everything else shows the no-model message. The panel never blocks clicks outside its visible shape.
 - Screenshots: idle in 3 modes, running, each end state, no model, offline, no permission, menu bar idle and running, one Hindi task.
 
 **B4. Connect rows and visible text to Act** ⚠ · Codex · L · needs: A5, A6
@@ -640,19 +732,19 @@ Split of the 20 packages by lead agent: Codex 10 (A2, A3, A4, A5, A6, B2, B4, B6
 
 ### Wave 3: finish the engine and the rest of the screens
 
-**C1. Approval cards and fewer needless questions** ⚠ · Claude · M · needs: B3, B4
-- Owns: `EditReviewPanel.swift`, `EditReviewAdmission.swift`, `UnresolvedIntentPanel.swift`, `ActionRisk.swift`, `GeneralAction.swift`; `ActionRiskTests.swift`, `GeneralActionTests.swift`, `EditReview*Tests.swift`, `ReviewFindingsTests.swift`, `ZReview*Tests.swift`.
-- Does: the cards in 3.4, the list question in 5.7, and the exact-label rules from the safety review (`/tmp/canopy-spec/fewer-questions.md`), one reviewed commit each. Plain Save over a file keeps asking.
+**C1. Approval cards and fewer needless questions** ⚠ · Claude · L · needs: part 1 (cards) A1; part 2 (rules) B3, B4
+- Owns: new `Sources/Canopy/Approval/`, `EditReviewPanel.swift`, `EditReviewAdmission.swift`, `UnresolvedIntentPanel.swift`, `ActionRisk.swift`, `GeneralAction.swift`; `ActionRiskTests.swift`, `GeneralActionTests.swift`, `EditReview*Tests.swift`, `ReviewFindingsTests.swift`, `ZReview*Tests.swift`.
+- Does: the cards in 3.4, the list question in 5.7, and the exact-label rules from the safety review (`docs/spec/fewer-questions.md`), one reviewed commit each. Plain Save over a file keeps asking.
 - Checks: every row in 3.4 renders. For each condition, a test shows that Pip asks when only that fact is missing. Return never approves, and 30 seconds means no. On the 20 tasks the offline probe reports no question that 5.7 does not list. No must-ask case becomes automatic without a line in the report and a safety approval.
 - Screenshots: every row in 3.4, one very long text, one very long address, one Hindi.
 
-**C2. History and activity details** · Copilot (part 1), Agy (part 2) · L · needs: part 2 needs A1, B1, B2
+**C2. History and activity details** · Copilot (part 1), Agy (part 2) · L · needs: part 2 needs A1; connecting it needs B1, B2
 - Owns, part 1 (running, canopy-106): `TelemetryDashboardView.swift`, `RunHistory.swift`, new `TelemetryDashboardTests.swift`. The result becomes Advanced > Activity details, not a second history.
-- Owns, part 2: those files plus `Workspace*.swift`, `RoutineLibraryView.swift`, `BrowserTaskView.swift`, `ConversationStore.swift`, `ConversationHistoryFile.swift`, `ConversationTurn.swift`; their tests.
+- Owns, part 2: those files plus new `Sources/Canopy/History/`, `Workspace*.swift`, `RoutineLibraryView.swift`, `BrowserTaskView.swift`, `ConversationStore.swift`, `ConversationHistoryFile.swift`, `ConversationTurn.swift`; their tests.
 - Checks: history saved by the current app opens without loss. Private tasks never reach disk. Clear removes the files. 1,000 tasks scroll and search without a visible stall. No sample data in the app target.
 - Screenshots: full, empty, search, one task of each end state, private; activity details empty and with real records.
 
-**C3. Safe native steps and larger windows** ⚠ · Codex · L · needs: B4; the larger-window part also needs check 0 (5.4)
+**C3. Safe native steps and larger windows** ⚠ · Codex · L · needs: B4; the larger-window part also needs check 1 in 8.3
 - Owns: the B4 files except `ActionRisk.swift` and `GeneralAction.swift`. Rule changes go through C1.
 - Does: the menu-item and New Event parts of 5.2, the native facts C1 needs (is this folder private, was this item made by this task, are the recipients empty), and 5.4.
 - Checks: a shortcut whose menu item is missing asks. Each fact returns "unknown" when it cannot be read. If 5.4 is built: windows with 500, 2,000 and 5,000 elements finish inside the limit or refuse. A second button with the same name outside the list still causes a question. The calendar task C1 reaches its expected state in a fixture.
@@ -664,8 +756,8 @@ Split of the 20 packages by lead agent: Codex 10 (A2, A3, A4, A5, A6, B2, B4, B6
 - Checks: no microphone request before the first microphone click. Text is always shown before it is sent. A cancelled download leaves nothing behind and an interrupted one resumes. English, Hindi and Hinglish fixture clips are scored before and after, labelled as fixtures.
 - Screenshots: first use, listening, review, download progress, download failed, no permission.
 
-**C5. Guide and Watch** · Agy · L · needs: B3, B6
-- Owns: `PipWatch*.swift`, `WrittenHintPanel.swift`, `PhotoshopLesson.swift`, `WrittenHint.swift`, `LessonEvent.swift`, `Sources/CanopyOverlay/`, `Sources/WatchFixture/`, `LiveSessionController.swift`, `Sources/Canopy/Session/`, `realtime/hints.py`, `lesson.py`; their tests.
+**C5. Guide and Watch** · Agy · L · needs: part 1 (views) A1; part 2 B3, B6
+- Owns: new `Sources/Canopy/WatchGuide/`, `PipWatch*.swift`, `WrittenHintPanel.swift`, `PhotoshopLesson.swift`, `WrittenHint.swift`, `LessonEvent.swift`, `Sources/CanopyOverlay/`, `Sources/WatchFixture/`, `LiveSessionController.swift`, `Sources/Canopy/Session/`, `realtime/hints.py`, `lesson.py`; their tests.
 - Checks: a test proves Guide has no path to input. All Watch tests from `24eb293` still pass. The Watch fixture reports finished, failed, lost and timed out correctly while another app is in front.
 - Screenshots: every state in 3.5 and 3.6, with the outline on light and dark windows.
 
@@ -676,10 +768,12 @@ Split of the 20 packages by lead agent: Codex 10 (A2, A3, A4, A5, A6, B2, B4, B6
 - Checks: the bundle test for mocks passes. Licence notices match the code that remains. A clean Mac user account can open the app and reach onboarding. The README claims only what section 8 measured.
 - Screenshots: README images from the real app.
 
-**D2. Live acceptance** ⚠ · Claude · M · needs: D1 and the user present
-- Owns: `docs/acceptance.md`, new `docs/results/`. No product files. Bugs go back to the package owner.
-- Does: runs section 8, with the user supervising live input.
-- Checks: every gate has raw evidence and an honest pass or fail.
+**D2. Live tests: rewrite, first session, final run** ⚠ · Claude · L · needs: part 1 the wave 2 screens; part 2 a build of merged wave 2 and the user; part 3 D1 and the user
+- Owns: `docs/act-guide-watch/`, `scripts/act-guide-watch-cases.py`, `scripts/check-act-guide-watch.py`, `brain/tests/test_act_guide_watch_evidence.py`, new `scripts/check-permission-rebuild.py`, `docs/acceptance.md`, new `docs/results/`. No product files. Bugs go back to the package owner.
+- Part 1, no app needed: rewrites the 33 live cases for the new screens and words, and adds the checks in 8.3. The old cases are not run on the old build.
+- Part 2, first live session: the checks in 8.3, including that macOS permissions survive a rebuild.
+- Part 3, final run: section 8.
+- Checks: every case names one setup, one action, one independent check and one cleanup. Every old case is kept, changed or dropped with a reason. Every gate has raw evidence and an honest pass or fail.
 - Screenshots: the real app in each gate.
 
 ## 8. Release gates
@@ -716,6 +810,24 @@ All numbers below are **targets**. None has been measured. A gate without raw ev
 
 **DeskDive:** pass when Canopy finishes at least as many of the 20 tasks. Tasks it cannot start are listed, not counted as our win on speed. **Skydive:** working targets are 95% of its finished tasks and at most 1.2 times its median time (from `docs/benchmark.md`).
 
+### 8.3 Checks on the real app
+
+First live session, after wave 2, with the user present and disposable content only. Until a check passes, Pip keeps asking or the feature stays off. canopy-92 reads any script before it runs.
+
+| # | Check | Input? | Unlocks |
+|---|---|---|---|
+| 1 | How many elements and controls do ordinary windows have, and how long does a full scan take? Prints counts, roles and times only | No | Whether C3 builds larger windows |
+| 2 | Can a row be selected through macOS in Finder, Notes, Reminders, Preview and System Settings, and read back? Does selecting change anything? | Yes | Rows without a question |
+| 3 | Do the exact menu names in the safety review match, in English and in Hindi? | No | Known menu items without a question |
+| 4 | In Finder, does clicking elsewhere save a half-typed name? | Yes | When the rename question appears |
+| 5 | Does TextEdit save by itself, and when? | Yes | Replacing text without a question |
+| 6 | Is the body of a new Mail message web content, and can it be read back? | Yes | Draft without a question |
+| 7 | Does Save As offer to keep changes in the original too? | Yes | Nothing now. It keeps asking |
+| 8 | Does Calendar's File > New Event make one empty, focused title? | Yes | Task C1 in one question |
+| 9 | Do permissions survive a rebuild? | Yes | Trusting local updates |
+
+**Check 9, step by step:** sign build 1 with the local identity and let the user allow Accessibility and Screen Recording. Change one visible word, build 2 with the same identity, and replace the app. Pass: both permissions still work without asking again, shown by reading one window and taking one picture, and again after a restart of the app. Also record that macOS sees the same signing requirement for both builds, and that a build signed with a **different** identity is noticed and shows "macOS needs you to allow Canopy again".
+
 **Can ship without:** beating Skydive, G11 (with the label), and a published comparison. **Cannot ship without:** G1, G2, G5, G6, G7, G8, G9, G10, G12, G13. If G3 or G4 fails, the user decides with the numbers in front of them.
 
 ## Decisions for the user
@@ -723,9 +835,10 @@ All numbers below are **targets**. None has been measured. A gate without raw ev
 | # | Decision | Recommendation |
 |---|---|---|
 | 1 | Claude plans cannot be used for Pip under Anthropic's rules. Offer Claude with an API key only? | **Yes.** Keep Claude Code as a separate option under Advanced. |
-| 2 | Sit with us for one short read-only check now, and for the live tests at the end? | **Yes.** The first check decides whether larger-window work is needed. You grant the permission and open the test windows. |
-| 3 | Allow one question to cover up to 5 shown steps, for example adding a note with a title and a line? | **Yes.** Sending, deleting, paying and passwords would still ask one by one. It cuts about 15 questions to 9 on the 20 tasks. |
-| 4 | Allow paid model use for the comparison runs, and installing Freefall and DeskDive for them? | **Yes, with a $10 limit in total.** At today's sizes, 60 runs of 45,000 tokens is about 2.7 million tokens, or roughly $7 at $2.50 per million. Include Skydive only if you already have a plan with it. |
-| 5 | Get an Apple Developer ID before a public release? | **Yes, but only then.** Without it, macOS warns new users and updates can lose permissions. It costs a yearly fee. Not needed for waves 1 to 3. |
+| 2 | Sit with us twice: one session on the reworked build after wave 2, and the final live tests? | **Yes.** The first session decides which questions can go and whether larger-window work is needed. You grant the permissions and open the test windows. |
+| 3 | Allow paid model use for the comparison runs, and installing Freefall and DeskDive for them? | **Yes, with a $10 limit in total.** At today's sizes, 60 runs of 45,000 tokens is about 2.7 million tokens, or roughly $7 at $2.50 per million. Include Skydive only if you already have a plan with it. |
+| 4 | Get an Apple Developer ID before a public release? | **Yes, but only then.** Without it, macOS warns new users and updates can lose permissions. It costs a yearly fee. Not needed for waves 1 to 3. |
 
-Work can start without any of these. Until 3 is answered, C1 builds separate questions. Until 2 is answered, the larger-window part of C3 waits.
+Work can start without any of these. Until the first session in 2 happens, everything marked "(check)" keeps asking.
+
+**Already settled, tell us if you disagree:** one question may cover up to 5 shown steps, after a safety review. Sending, deleting, paying and passwords still ask one by one.
