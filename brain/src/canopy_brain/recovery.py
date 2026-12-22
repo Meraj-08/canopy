@@ -152,7 +152,7 @@ def _document_editor(session: BrainSession) -> tuple[int, int | None, str | None
     return None
 
 
-def describe(session: BrainSession, feedback: list[dict], goal: str, steps=()) -> str:
+def describe(session: BrainSession, feedback: list[dict], goal: str, steps=(), unproven=()) -> str:
     def clean(text):
         return GUARD.quarantine(session.privacy.scrub_text(text)[0])[0][:160]
 
@@ -160,6 +160,7 @@ def describe(session: BrainSession, feedback: list[dict], goal: str, steps=()) -
     return json.dumps({
         "goal": goal, "mode": session.mode.value, "app": session.active_app, "preferences": clean(session.memory_text),
         "feedback": feedback,
+        **({"unproven_steps": unproven} if unproven else {}),
         "verified_goal_steps_1_based": [i + 1 for i, step in enumerate(steps) if step["done"]],
         "prior_steps": [[i + 1, step["state"], step["request"]] for i, step in enumerate(steps)
                         if step["state"] in ("sent", "skipped")],
@@ -471,7 +472,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 feedback = history[-2:]
                 if len(history) > 2:
                     feedback = [dict(verified_steps=task.commands_verified, dispatched_unproven=sent)] + feedback
-                prompt = describe(session, feedback, goal, task.steps)
+                # Keep dispatched actions visible even after feedback compaction.
+                pending_proof = [dict(action=h["action"]) for h in history if h.get("status") == "dispatched"]
+                prompt = describe(session, feedback, goal, task.steps, pending_proof)
                 # A pre-action image is stale after desktop input, even when AX is fresh.
                 frame = (
                     session.latest_frame_jpeg
@@ -579,8 +582,6 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                             revision != session.observation_id or session.observation_invalidated.is_set()
                             or session.current_capture_binding() != binding):
                         return finish("stale", "Observation changed during goal verification")
-                    if not passed and sent:
-                        return finish("dispatched", sent_summary(sent))
                     if not passed:
                         return finish("unverified", "Verified steps do not establish the full goal")
                     done_trace = AttemptTrace(
@@ -875,7 +876,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     if (not sent and cursor == len(task.steps) and not challenge_visible(session.elements)
                             and layout_complete(goal, receipts, session.active_app)):
                         return finish("completed", f"Verified all {cursor} app and window steps")
-                    if (activation and activation_verdict(goal, receipts, session.active_app)
+                    if (activation and not sent and activation_verdict(goal, receipts, session.active_app)
                             and not challenge_visible(session.elements)):
                         return finish("completed", f"Verified requested order of {len(activation[0])} applications")
                 history.append(dict(action=cmd.kind.value, ref=cmd.element_ref, status=result["status"],
