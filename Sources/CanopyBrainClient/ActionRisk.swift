@@ -305,6 +305,33 @@ extension ActionRisk {
         "com.mitchellh.ghostty", "org.alacritty", "io.alacritty", "com.github.wez.wezterm", "co.zeit.hyper"
     ]
 
+    private static let developmentBundles = [
+        "com.microsoft.vscode", "com.microsoft.visual-studio", "com.jetbrains.", "com.apple.dt.xcode",
+        "com.google.android.studio", "com.sublimetext.", "com.sublimehq.", "dev.zed.", "com.todesktop.230313mzl4w4u92",
+        "com.cursor.", "com.exafunction.windsurf", "com.vscodium.", "com.visualstudio.code", "com.github.atom",
+        "com.panic.nova", "com.barebones.bbedit", "com.macromates.textmate", "org.eclipse.", "org.vim.",
+        "org.gnu.emacs", "org.neovide.", "org.rstudio.", "com.posit.", "com.google.antigravity"
+    ]
+
+    private static func developmentWarning(_ field: RiskControl) -> String? {
+        let id = field.bundle.lowercased()
+        let shellNames: Set<String> = ["terminal", "shell", "zsh", "bash", "powershell", "xterm", "iterm"]
+        if terminalBundles.contains(where: id.hasPrefix) ||
+            ["com.apple.terminal", "com.termius.", "com.panic.prompt", "com.github.wez.", "co.zeit.hyper",
+             "com.electron.hyper", "org.tabby", "com.fig.", "com.cmuxterm.", "com.mitchellh.ghostty"].contains(where: id.hasPrefix) ||
+            ([field.label, field.identifier] + field.hints).contains(where: { !shellNames.isDisjoint(with: words($0)) }) {
+            return "Text in a terminal can run commands."
+        }
+        let host = field.page.flatMap { URLComponents(string: $0)?.host?.lowercased() }
+        if developmentBundles.contains(where: id.hasPrefix) ||
+            ["vscode.dev", "github.dev", "replit.com", "codesandbox.io", "stackblitz.com"].contains(where: {
+                host == $0 || host?.hasSuffix("." + $0) == true
+            }) {
+            return "This editor may save or run changes automatically."
+        }
+        return nil
+    }
+
     private static func protected(_ bundle: String) -> Bool {
         bundle.isEmpty || protectedBundles.contains(bundle.lowercased()) ||
             !CapturePrivacyFilter().allowsWindow(bundleID: bundle)
@@ -424,6 +451,9 @@ extension ActionRisk {
             return .ask("This link leads to another site.")
         }
         let path = to.path.split(separator: "/").map(String.init)
+        if path.isEmpty && to.fragment != nil {
+            return .ask("The page may act on this link.")
+        }
         guard !downloads.contains(path.last.map { ($0 as NSString).pathExtension.lowercased() } ?? "") else {
             return .ask("This link may download a file.")
         }
@@ -508,7 +538,8 @@ extension ActionRisk {
     /// means existing characters would be lost, which only the user can judge.
     static func text(_ text: String, into field: RiskControl, replaces: Bool) -> Self {
         let decision = textDecision(text, into: field, replaces: replaces)
-        guard live(field) else { return decision }
+        let development = developmentWarning(field)
+        guard live(field) || development != nil else { return decision }
         let reason: String
         switch decision {
         case .refuse: return decision
@@ -516,7 +547,7 @@ extension ActionRisk {
         case .run: reason = ""
         }
         let warning = "Others may see this text as soon as it is typed."
-        return .ask(reason + warning +
+        return .ask(reason + (development.map { $0 + " " } ?? "") + warning +
                     (replaces ? " This replaces existing text." : ""))
     }
 
@@ -553,12 +584,11 @@ extension ActionRisk {
         if field.web, field.page.flatMap({ URLComponents(string: $0)?.host }) == nil {
             return .ask("Canopy cannot read which page this field belongs to.")
         }
-        if terminalBundles.contains(field.bundle.lowercased()) { return .ask("Text in a terminal can run commands.") }
         if settingsBundles.contains(field.bundle.lowercased()), field.subrole != "AXSearchField" {
             return .ask("This changes a system setting.")
         }
         if text.utf16.count > 2048 { return .ask("This is a long piece of text.") }
-        if replaces, !live(field), field.web || field.subrole != "AXSearchField" { return .ask("This replaces text that is already there.") }
+        if replaces, !live(field), developmentWarning(field) == nil, field.web || field.subrole != "AXSearchField" { return .ask("This replaces text that is already there.") }
         return .run
     }
 

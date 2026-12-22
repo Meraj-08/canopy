@@ -269,6 +269,22 @@ struct ActionRiskTests {
         }
     }
 
+    @Test func rootFragmentsAndDevelopmentToolsAsk() {
+        for suffix in ["/#optout", "#upvote", "/?page=2#anything", "/#"] {
+            let link = RiskControl(role: "AXLink", label: "Read more", bundle: "com.apple.Safari", web: true,
+                                   url: "https://example.com" + suffix, page: "https://example.com/")
+            #expect(ActionRisk.press(link).asks)
+        }
+        for app in ["com.microsoft.VSCode", "com.microsoft.VSCodeInsiders", "com.jetbrains.intellij",
+                    "com.jetbrains.PyCharm", "com.apple.dt.Xcode", "dev.zed.Zed", "com.sublimetext.4",
+                    "com.google.android.studio", "org.alacritty", "com.googlecode.iterm2"] {
+            let field = RiskControl(role: "AXTextArea", label: "Draft", bundle: app)
+            #expect(ActionRisk.text("hello", into: field, replaces: false).asks, "App: \(app)")
+        }
+        let shell = RiskControl(role: "AXTextArea", label: "Terminal 1, zsh", bundle: "com.example.app")
+        #expect(ActionRisk.text("hello", into: shell, replaces: false).asks)
+    }
+
     @Test func syncingTextAndUnknownEndpointsAsk() {
         for app in ["com.apple.mail", "com.apple.AddressBook", "com.apple.reminders", "com.apple.iCal"] {
             let field = RiskControl(role: "AXTextArea", label: "Body", bundle: app)
