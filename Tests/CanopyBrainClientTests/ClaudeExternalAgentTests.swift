@@ -83,6 +83,8 @@ struct ClaudeExternalAgentTests {
         let fixture = #"""
         #!/bin/sh
         [ -z "$CANOPY_OWNER_TOKEN$OPENAI_API_KEY$ANTHROPIC_API_KEY$CANOPY_MCP_PAIRS" ] || exit 3
+        [ "$PATH" = "/usr/bin:/bin" ] && [ "$PYTHONNOUSERSITE" = 1 ] || exit 4
+        [ -z "$CLAUDE_CODE_EXECUTABLE$CANOPY_CLAUDE_ACP_COMMAND$CLAUDE_CONFIG_DIR" ] || exit 5
         case "$*" in
           *"external-agent status --enable-external-agent --attach-mcp"*)
             printf '%s' '{"schema_version":1,"agent":"claude-code","opt_in_enabled":true,"code":"ready","detail":"Ready","deployment_terms":"Terms","docs":[],"claude_binary":{"installed":true,"path":"/bin/claude"},"acp_adapter":{"installed":true,"path":"/bin/acp"},"auth":{"authenticated":true,"auth_method":"claudeai","subscription_type":"max","code":"authenticated","detail":"ok","supported_methods":["claudeai","console","sso","native"]},"mcp":{"native":"available","external_agent_mcp":"unknown","managed_policy":"none","detail":"Check tools separately"}}'
@@ -102,7 +104,8 @@ struct ClaudeExternalAgentTests {
             repoRoot: root,
             optInEnabled: true,
             attachMCP: true,
-            mcpToken: String(repeating: "t", count: 32)
+            mcpToken: String(repeating: "t", count: 32),
+            extraEnv: ["PATH": root.path, "CLAUDE_CODE_EXECUTABLE": "other", "CLAUDE_CONFIG_DIR": root.path]
         )
         #expect(status.code == "ready")
         #expect(status.auth.authenticated == true)
@@ -245,5 +248,70 @@ struct ClaudeExternalAgentTests {
         #expect(seenReady)
         #expect(seenChunk.contains("handoff:handoff-swift-1:verified=1:perm=allow-once"))
         #expect(seenCancelled)
+    }
+}
+
+extension ClaudeExternalAgentTests {
+    @Test func hostileSearchAndConfigOverridesCannotReachPython() throws {
+        let hostile = [
+            "PATH": ".:/tmp/untrusted", "HOME": "/tmp/untrusted", "SHELL": "/tmp/untrusted/sh",
+            "CLAUDE_CODE_EXECUTABLE": "/tmp/untrusted/claude", "CANOPY_CLAUDE_EXECUTABLE": "claude",
+            "CANOPY_CLAUDE_ACP_COMMAND": "acp", "CLAUDE_CONFIG_DIR": "/tmp/config",
+            "CLAUDE_MODEL_CONFIG": "other", "XDG_CONFIG_HOME": "/tmp/xdg",
+            "PYTHONPATH": "/tmp/modules", "PYTHONHOME": "/tmp/python", "PYTHONNOUSERSITE": "0",
+            "CANOPY_MCP_TOKEN": "untrusted", "CANOPY_OWNER_TOKEN": "fixture",
+            "CANOPY_MCP_PAIRS": "fixture", "ANTHROPIC_API_KEY": "fixture", "TMPDIR": "relative",
+        ]
+        for extra in [[:], hostile] {
+            let env = try ClaudeExternalAgentUtility.sanitizedEnvironment(
+                executablePath: "/test/.venv/bin/python3", brainSourcePath: "/test/brain/src",
+                extraEnv: extra, ambient: { hostile[$0] }
+            )
+            #expect(Set(env.keys) == ["HOME", "PATH", "PYTHONPATH", "PYTHONNOUSERSITE", "PYTHONDONTWRITEBYTECODE"])
+            #expect(env["HOME"]?.hasPrefix("/") == true)
+            #expect(env["HOME"] != hostile["HOME"])
+            #expect(env["PATH"] == "/usr/bin:/bin")
+            #expect(env["PYTHONPATH"] == "/test/brain/src")
+            #expect(env["PYTHONNOUSERSITE"] == "1")
+            #expect(env["PYTHONDONTWRITEBYTECODE"] == "1")
+        }
+        let scoped = try ClaudeExternalAgentUtility.sanitizedEnvironment(
+            executablePath: "/test/bridge", brainSourcePath: "/test/brain/src", mcpToken: "scoped",
+            extraEnv: hostile, ambient: { ["LANG": "C", "TMPDIR": "/tmp"][$0] }
+        )
+        #expect(scoped["CANOPY_MCP_TOKEN"] == "scoped")
+        #expect(scoped["LANG"] == "C")
+        #expect(scoped["TMPDIR"] == "/tmp")
+    }
+
+    @Test func missingRuntimeCannotUseSearchPathForAnyOperation() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let decoy = root.appendingPathComponent("python3")
+        try Data("#!/bin/sh\n: > launched\nexit 1\n".utf8).write(to: decoy)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: decoy.path)
+        let env = ["PATH": root.path, "HOME": root.path, "CANOPY_CLAUDE_EXECUTABLE": decoy.path]
+        let missing = BrainProcessError.executableNotFound("python/bin/python3 or .venv/bin/python3")
+        await #expect(throws: missing) {
+            _ = try await ClaudeExternalAgentUtility.status(repoRoot: root, optInEnabled: true, extraEnv: env)
+        }
+        await #expect(throws: missing) {
+            _ = try await ClaudeExternalAgentUtility.login(repoRoot: root, optInEnabled: true, extraEnv: env)
+        }
+        let session = ClaudeExternalAgentSession()
+        await #expect(throws: missing) {
+            _ = try await session.start(repoRoot: root, cwd: root, optInEnabled: true, extraEnv: env)
+        }
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("launched").path))
+        let link = root.appendingPathComponent("alias")
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "/usr/bin/env")
+        for path in ["python3", "/usr/bin/env", "/bin/sh", link.path] {
+            #expect(throws: BrainProcessError.self) {
+                _ = try ClaudeExternalAgentUtility.launchPlan(repoRoot: root, pythonExecutable: path)
+            }
+        }
+        let explicit = try ClaudeExternalAgentUtility.launchPlan(repoRoot: root, pythonExecutable: decoy.path)
+        #expect(explicit.executablePath == decoy.path)
     }
 }

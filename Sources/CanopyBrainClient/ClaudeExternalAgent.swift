@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Official native authentication methods offered by the user's unmodified `claude` CLI.
@@ -360,32 +361,54 @@ public enum ClaudeExternalAgentEvent: Equatable, Sendable {
 
 /// Runs sanitized one-shot `canopy-brain external-agent` commands without injecting Canopy Keychain secrets.
 public enum ClaudeExternalAgentUtility {
+    // The general launch plan permits an env fallback. External-agent commands
+    // must have a runtime before Python can apply its own helper discovery rules.
+    static func launchPlan(repoRoot: URL, pythonExecutable: String?) throws -> BrainLaunchPlan {
+        guard let interpreter = pythonExecutable ?? BrainProcessManager.resolveRuntimePython(in: repoRoot) else {
+            throw BrainProcessError.executableNotFound("python/bin/python3 or .venv/bin/python3")
+        }
+        let plan = try BrainProcessManager.makeLaunchPlan(repoRoot: repoRoot, pythonExecutable: interpreter)
+        let target = URL(fileURLWithPath: plan.executablePath).resolvingSymlinksInPath()
+        guard !["env", "sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish"].contains(target.lastPathComponent),
+              try target.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+            throw BrainProcessError.executableNotFound(plan.executablePath)
+        }
+        // Keep the original venv path, even if its interpreter is a symlink.
+        return plan
+    }
+
+    // Match external_claude._account_home without consulting HOME or shell startup files.
+    private static func accountHome() throws -> String {
+        var entry = passwd()
+        var result: UnsafeMutablePointer<passwd>?
+        var buffer = [CChar](repeating: 0, count: 16_384)
+        return try buffer.withUnsafeMutableBufferPointer { storage in
+            guard getpwuid_r(getuid(), &entry, storage.baseAddress!, storage.count, &result) == 0,
+                  let directory = result?.pointee.pw_dir, String(cString: directory).hasPrefix("/") else {
+                throw BrainProtocolError.invalidEnvelope("Could not locate the account home for Claude Code.")
+            }
+            return String(cString: directory)
+        }
+    }
+
     static func sanitizedEnvironment(
         executablePath: String,
         brainSourcePath: String,
         mcpToken: String? = nil,
-        extraEnv: [String: String] = [:]
-    ) -> [String: String] {
-        let permitted = [
-            "HOME", "PATH", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "SHELL", "TERM",
-            "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR",
-            "NO_BROWSER", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY",
-            "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_EXECUTABLE", "CLAUDE_MODEL_CONFIG",
-            "CANOPY_CLAUDE_EXECUTABLE", "CANOPY_CLAUDE_ACP_COMMAND",
+        extraEnv: [String: String] = [:],
+        ambient: (String) -> String? = { getenv($0).map { String(cString: $0) } }
+    ) throws -> [String: String] {
+        // Python independently selects Claude and ACP from known installation
+        // directories and builds the tool PATH from their parents and system bins.
+        var env = [
+            "HOME": try accountHome(), "PATH": "/usr/bin:/bin",
+            "PYTHONPATH": brainSourcePath, "PYTHONNOUSERSITE": "1",
         ]
-        var env = ProcessInfo.processInfo.environment.filter { permitted.contains($0.key) }
-        env["PYTHONPATH"] = brainSourcePath
-        for (k, v) in extraEnv where permitted.contains(k) {
-            env[k] = v
+        for key in ["LANG", "LC_ALL", "TERM"] {
+            env[key] = extraEnv[key] ?? ambient(key)
         }
-        if let mcpToken, !mcpToken.isEmpty {
-            env["CANOPY_MCP_TOKEN"] = mcpToken
-        } else {
-            env.removeValue(forKey: "CANOPY_MCP_TOKEN")
-        }
-        // Never leak Canopy's own WebSocket owner token or Keychain keys.
-        env.removeValue(forKey: "CANOPY_OWNER_TOKEN")
-        env.removeValue(forKey: "CANOPY_MCP_PAIRS")
+        if let temp = ambient("TMPDIR"), temp.hasPrefix("/") { env["TMPDIR"] = temp }
+        if let mcpToken, !mcpToken.isEmpty { env["CANOPY_MCP_TOKEN"] = mcpToken }
         return BrainProcessManager.pythonEnvironment(env, executablePath: executablePath)
     }
 
@@ -400,14 +423,13 @@ public enum ClaudeExternalAgentUtility {
         extraEnv: [String: String] = [:]
     ) async throws -> ClaudeExternalAgentStatus {
         try await Task.detached(priority: .userInitiated) {
-            let plan = try BrainProcessManager.makeLaunchPlan(
+            let plan = try launchPlan(
                 repoRoot: repoRoot,
                 pythonExecutable: pythonExecutable
             )
             let process = Process()
             process.executableURL = URL(fileURLWithPath: plan.executablePath)
-            let launcher = plan.executablePath == "/usr/bin/env" ? ["python3"] : []
-            var args = launcher + ["-m", "canopy_brain.cli", "external-agent", "status"]
+            var args = ["-m", "canopy_brain.cli", "external-agent", "status"]
             if optInEnabled { args.append("--enable-external-agent") }
             if attachMCP { args.append("--attach-mcp") }
             if skipAuthCheck { args.append("--skip-auth-check") }
@@ -416,10 +438,10 @@ public enum ClaudeExternalAgentUtility {
             }
             process.arguments = args
             process.currentDirectoryURL = repoRoot
-            process.environment = sanitizedEnvironment(
+            process.environment = try sanitizedEnvironment(
                 executablePath: plan.executablePath,
                 brainSourcePath: plan.brainSourcePath,
-                mcpToken: mcpToken,
+                mcpToken: attachMCP ? mcpToken : nil,
                 extraEnv: extraEnv
             )
             let output = Pipe()
@@ -446,20 +468,19 @@ public enum ClaudeExternalAgentUtility {
         extraEnv: [String: String] = [:]
     ) async throws -> ClaudeExternalLoginReport {
         try await Task.detached(priority: .userInitiated) {
-            let plan = try BrainProcessManager.makeLaunchPlan(
+            let plan = try launchPlan(
                 repoRoot: repoRoot,
                 pythonExecutable: pythonExecutable
             )
             let process = Process()
             process.executableURL = URL(fileURLWithPath: plan.executablePath)
-            let launcher = plan.executablePath == "/usr/bin/env" ? ["python3"] : []
-            var args = launcher + [
+            var args = [
                 "-m", "canopy_brain.cli", "external-agent", "login", "--method", method.rawValue,
             ]
             if optInEnabled { args.append("--enable-external-agent") }
             process.arguments = args
             process.currentDirectoryURL = repoRoot
-            process.environment = sanitizedEnvironment(
+            process.environment = try sanitizedEnvironment(
                 executablePath: plan.executablePath,
                 brainSourcePath: plan.brainSourcePath,
                 mcpToken: nil,
@@ -516,14 +537,13 @@ public actor ClaudeExternalAgentSession {
         guard optInEnabled else {
             throw BrainProtocolError.invalidEnvelope("Enable the local Claude Code external agent opt-in first")
         }
-        let plan = try BrainProcessManager.makeLaunchPlan(
+        let plan = try ClaudeExternalAgentUtility.launchPlan(
             repoRoot: repoRoot,
             pythonExecutable: pythonExecutable
         )
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: plan.executablePath)
-        let launcher = plan.executablePath == "/usr/bin/env" ? ["python3"] : []
-        var args = launcher + [
+        var args = [
             "-m", "canopy_brain.cli", "external-agent", "run",
             "--enable-external-agent",
             "--cwd", cwd.path,
@@ -535,7 +555,7 @@ public actor ClaudeExternalAgentSession {
         }
         proc.arguments = args
         proc.currentDirectoryURL = repoRoot
-        proc.environment = ClaudeExternalAgentUtility.sanitizedEnvironment(
+        proc.environment = try ClaudeExternalAgentUtility.sanitizedEnvironment(
             executablePath: plan.executablePath,
             brainSourcePath: plan.brainSourcePath,
             mcpToken: attachMCP ? mcpToken : nil,
