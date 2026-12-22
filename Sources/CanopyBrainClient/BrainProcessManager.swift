@@ -200,6 +200,17 @@ public actor BrainProcessManager {
             || (version.major == minimumPythonVersion.major && version.minor >= minimumPythonVersion.minor)
     }
 
+    /// Every Python launch must use this environment. A bytecode cache written
+    /// inside Canopy.app adds unsealed files and invalidates its code signature.
+    static func pythonEnvironment(_ base: [String: String], executablePath: String) -> [String: String] {
+        var env = base
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        if isSealedBundleRuntime(executablePath: executablePath) {
+            env["PYTHONNOUSERSITE"] = "1"
+        }
+        return env
+    }
+
     public static func probePythonVersion(at executablePath: String) -> String? {
         guard executablePath != "/usr/bin/env",
               executablePath.hasPrefix("/"),
@@ -212,6 +223,7 @@ public actor BrainProcessManager {
             "-c",
             "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}')"
         ]
+        proc.environment = pythonEnvironment(ProcessInfo.processInfo.environment, executablePath: executablePath)
         let outPipe = Pipe()
         let errPipe = Pipe()
         proc.standardOutput = outPipe
@@ -650,11 +662,8 @@ public actor BrainProcessManager {
         env["CANOPY_MCP_PAIRS"] = nil
         let brainSrc = URL(fileURLWithPath: plan.workingDirectory).appendingPathComponent("brain/src").path
         env["PYTHONPATH"] = brainSrc
-        if Self.isSealedBundleRuntime(executablePath: plan.executablePath)
-            || brainSrc.contains("/Contents/Resources/") {
-            env["PYTHONNOUSERSITE"] = "1"
-            env["PYTHONDONTWRITEBYTECODE"] = "1"
-        }
+        env = Self.pythonEnvironment(env, executablePath: plan.executablePath)
+        if brainSrc.contains("/Contents/Resources/") { env["PYTHONNOUSERSITE"] = "1" }
         env["CANOPY_OWNER_TOKEN"] = token
         Self.configureBundledSpeech(
             in: &env,
