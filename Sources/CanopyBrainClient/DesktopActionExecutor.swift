@@ -1742,6 +1742,7 @@ public final class DesktopActionExecutor {
             return .refused("The field already has this text.", refresh: true)
         }
         let replaces = inserting ? (selection?.length ?? 0) > 0 : !prior.isEmpty
+        let title = window.string(kAXTitleAttribute)
         let label = field.rawLabel
         func facts() -> RiskControl { RiskControl(field, chain: chain, window: window, bundle: context.bundle) }
         let seen = facts()
@@ -1750,9 +1751,10 @@ public final class DesktopActionExecutor {
         return await GeneralAction.perform(action, authority: context.authority, risk: risk(), repeated: context.repeated,
             confirm: confirmation(action, title: (replaces ? "Replace text in " : "Type in ") +
                                   ActionConfirmation.quoted(label) + "?",
-                                  detail: windowDetail(window), text: text, in: context),
+                                  detail: ActionConfirmation.detail(window: title), text: text, in: context),
             current: {
                 // Contents and selection are compared last: they are what the edit was planned against.
+                window.string(kAXTitleAttribute) == title &&
                 unchanged(field, snapshot, label: label, chain: chain, identity: identity, in: context) &&
                     field.accepts(attribute) && field.selectedRange == selection &&
                     field.editorText?.utf8.elementsEqual(prior.utf8) == true
@@ -1791,6 +1793,52 @@ public final class DesktopActionExecutor {
         }
     }
 
+    /// Resolve Command alone from the active app. Never open a menu to discover a shortcut.
+    private func shortcutItem(_ keys: String, in context: GeneralContext) -> RiskControl? {
+        guard ["cmd+n", "cmd+t", "cmd+f"].contains(keys),
+              let focus = context.root.element(kAXFocusedUIElementAttribute),
+              let chain = path(focus, through: context.window),
+              chain.allSatisfy({ !["", "AXWebArea"].contains($0.string(kAXRoleAttribute)) }),
+              let bar = context.root.element(kAXMenuBarAttribute),
+              let headings = bar.read(kAXChildrenAttribute) as? [AXUIElement], headings.count <= 32 else { return nil }
+        let deadline = ContinuousClock.now + .milliseconds(350)
+        var remaining = 512
+        var match: RiskControl?
+        for heading in headings {
+            guard heading.string(kAXRoleAttribute) == kAXMenuBarItemRole,
+                  let menus = heading.read(kAXChildrenAttribute) as? [AXUIElement], menus.count == 1 else { return nil }
+            var pending = menus
+            while let item = pending.popLast() {
+                guard remaining > 0, ContinuousClock.now < deadline else { return nil }
+                remaining -= 1
+                let role = item.string(kAXRoleAttribute)
+                guard role == kAXMenuRole || role == kAXMenuItemRole else { return nil }
+                var children: CFTypeRef?
+                let status = AXUIElementCopyAttributeValue(item, kAXChildrenAttribute as CFString, &children)
+                if status == .success, let nodes = children as? [AXUIElement], nodes.count <= remaining {
+                    pending += nodes
+                } else if role == kAXMenuRole || ![AXError.noValue, .attributeUnsupported].contains(status) {
+                    return nil
+                }
+                guard role == kAXMenuItemRole else { continue }
+                var value: CFTypeRef?
+                let keyStatus = AXUIElementCopyAttributeValue(item, kAXMenuItemCmdCharAttribute as CFString, &value)
+                if keyStatus == .noValue || keyStatus == .attributeUnsupported { continue }
+                guard keyStatus == .success, let key = value as? String else { return nil }
+                guard key.lowercased() == String(keys.suffix(1)) else { continue }
+                guard let modifiers = item.read(kAXMenuItemCmdModifiersAttribute) as? NSNumber else { return nil }
+                guard modifiers.intValue == 0 else { continue }
+                guard match == nil, item.bool(kAXEnabledAttribute) == true, !item.sensitive,
+                      !item.rawLabel.isEmpty, !heading.rawLabel.isEmpty else { return nil }
+                var facts = RiskControl(item, chain: [item], window: context.window, bundle: context.bundle)
+                facts.menuBar = heading.rawLabel
+                facts.surface = .menu
+                match = facts
+            }
+        }
+        return match
+    }
+
     private func shortcutGeneral(_ action: DesktopAction, in context: GeneralContext) async -> DesktopResult {
         guard context.mode == .drive else { return .refused("Shortcuts need Drive mode") }
         guard action.element == nil, let raw = action.args.keys, let keys = ActionRisk.canonicalKeys(raw) else {
@@ -1800,6 +1848,7 @@ public final class DesktopActionExecutor {
         guard let events = KeyDelivery.events(keys) else {
             return .refused("This shortcut does not match the current keyboard layout.", refresh: true)
         }
+        let menuItem = shortcutItem(keys, in: context)
         func risk() -> ActionRisk {
             let owner = activeLayer ?? window
             let layer = RiskControl(owner, chain: [owner], window: window, bundle: context.bundle)
@@ -1813,15 +1862,18 @@ public final class DesktopActionExecutor {
             }
             return .shortcut(keys, bundle: context.bundle, field: editor,
                              inMenu: role == kAXMenuRole || role == "AXPopover",
-                             inDialog: layer.surface == .dialog || editor?.surface == .dialog)
+                             inDialog: layer.surface == .dialog || editor?.surface == .dialog, menuItem: menuItem)
         }
         guard CGPreflightPostEventAccess() else { return .refused("Accessibility permission is needed for shortcuts") }
         var before: AXChangeProbe?
         return await GeneralAction.perform(action, authority: context.authority, risk: risk(), repeated: context.repeated,
             confirm: confirmation(action, title: "Press " + ActionConfirmation.quoted(keys) + "?",
-                                  detail: windowDetail(window), in: context),
+                                  detail: windowDetail(window) + (menuItem.map { " · " + ActionConfirmation.quoted($0.label) } ?? ""), in: context),
             current: { context.stillCurrent() && observationCurrent(identity) && context.target.isActive },
-            recheck: risk, prepare: { before = AXChangeProbe(root: context.root, target: field) },
+            recheck: {
+                guard shortcutItem(keys, in: context) == menuItem else { return .refuse("The shortcut changed.") }
+                return risk()
+            }, prepare: { before = AXChangeProbe(root: context.root, target: field) },
             write: {
                 // Always release the key, even if Stop arrives in between.
                 for event in events { event.postToPid(context.target.processIdentifier) }

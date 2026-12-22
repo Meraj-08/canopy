@@ -439,6 +439,16 @@ extension ActionRisk {
         guard (to.fragment ?? "").unicodeScalars.allSatisfy({ isWord($0) || $0 == "-" || $0 == "_" }) else {
             return .ask("The address of this link carries instructions for the site.")
         }
+        // A benign label cannot turn an arbitrary endpoint into navigation.
+        let numbered = path.count == 2 && ["page", "article", "articles", "post", "posts"].contains(path[0]) &&
+            (1...8).contains(path[1].count) && path[1].utf8.allSatisfy { (48...57).contains($0) }
+        let documentation = path.count == 2 && path[0] == "docs" &&
+            ["intro", "introduction", "overview", "getting-started", "reference"].contains(path[1])
+        let pagination = query.count == 1 && (path.isEmpty || path == ["news"] || path == ["list"])
+        guard to.percentEncodedPath == to.path, !to.path.contains("//"),
+              path.isEmpty || documentation || numbered || pagination else {
+            return .ask("This address may do more than open a page.")
+        }
         let number = label.hasPrefix("page ") ? String(label.dropFirst(5)) : label
         guard pageLinks.contains(label) || (1...4).contains(number.count) && number.allSatisfy(\.isNumber) else {
             return .ask("Canopy cannot be sure what this link does.")
@@ -475,6 +485,7 @@ extension ActionRisk {
     /// Everything typed here can reach other people before it is submitted.
     /// Canopy cannot tell whether one document is shared, so it asks for all.
     private static let liveBundles = [
+        "com.apple.mail", "com.apple.addressbook", "com.apple.reminders", "com.apple.ical",
         "com.apple.notes", "com.apple.mobilesms", "com.apple.iwork.", "com.microsoft.word", "com.microsoft.excel",
         "com.microsoft.powerpoint", "com.microsoft.onenote", "com.microsoft.teams", "com.tinyspeck.slackmacgap", "notion.id",
         "com.figma.desktop", "com.hnc.discord", "net.whatsapp.", "ru.keepcoder.telegram", "org.telegram.", "com.linear",
@@ -496,6 +507,20 @@ extension ActionRisk {
     /// Typed characters stay editable until something submits them. `replaces`
     /// means existing characters would be lost, which only the user can judge.
     static func text(_ text: String, into field: RiskControl, replaces: Bool) -> Self {
+        let decision = textDecision(text, into: field, replaces: replaces)
+        guard live(field) else { return decision }
+        let reason: String
+        switch decision {
+        case .refuse: return decision
+        case .ask(let detail): reason = detail + " "
+        case .run: reason = ""
+        }
+        let warning = "Others may see this text as soon as it is typed."
+        return .ask(reason + warning +
+                    (replaces ? " This replaces existing text." : ""))
+    }
+
+    private static func textDecision(_ text: String, into field: RiskControl, replaces: Bool) -> Self {
         guard !field.secure else { return .refuse("Canopy does not type into secure fields.") }
         guard !protected(field.bundle) else { return .refuse("Canopy does not operate this app.") }
         guard ["AXTextField", "AXTextArea", "AXComboBox"].contains(field.role) else {
@@ -528,13 +553,12 @@ extension ActionRisk {
         if field.web, field.page.flatMap({ URLComponents(string: $0)?.host }) == nil {
             return .ask("Canopy cannot read which page this field belongs to.")
         }
-        if live(field) { return .ask("Others may see this text while it is typed.") }
         if terminalBundles.contains(field.bundle.lowercased()) { return .ask("Text in a terminal can run commands.") }
         if settingsBundles.contains(field.bundle.lowercased()), field.subrole != "AXSearchField" {
             return .ask("This changes a system setting.")
         }
         if text.utf16.count > 2048 { return .ask("This is a long piece of text.") }
-        if replaces, field.web || field.subrole != "AXSearchField" { return .ask("This replaces text that is already there.") }
+        if replaces, !live(field), field.web || field.subrole != "AXSearchField" { return .ask("This replaces text that is already there.") }
         return .run
     }
 
@@ -574,7 +598,7 @@ extension ActionRisk {
     /// `field` is the focused editor, when one is known. `inMenu` is an open
     /// menu or popover, which Escape only closes.
     static func shortcut(_ keys: String, bundle: String, field: RiskControl?, inMenu: Bool = false,
-                         inDialog: Bool = false) -> Self {
+                         inDialog: Bool = false, menuItem: RiskControl? = nil) -> Self {
         guard let keys = canonicalKeys(keys) else { return .refuse("Unknown shortcut.") }
         guard !protected(bundle) else { return .refuse("Canopy does not operate this app.") }
         guard field?.secure != true else { return .refuse("Canopy does not type into secure fields.") }
@@ -594,10 +618,17 @@ extension ActionRisk {
         case "cmd+s": return .ask("Saving replaces the previous version.")
         case "escape":
             return inMenu ? .run : .ask("Escape may discard what is open.")
-        case "tab", "shift+tab", "cmd+c", "cmd+a", "cmd+f", "cmd+g", "shift+cmd+g", "pageup", "pagedown", "home", "end":
+        case "cmd+n", "cmd+t", "cmd+f":
+            guard !inMenu, !inDialog, !isBrowser(bundle), field?.web != true,
+                  let item = menuItem, item.bundle == bundle, !item.web, item.role == "AXMenuItem",
+                  item.surface == .menu, item.menuBar != nil else {
+                return .ask("Canopy cannot verify what this shortcut does here.")
+            }
+            return press(item)
+        case "tab", "shift+tab", "cmd+c", "cmd+a", "cmd+g", "shift+cmd+g", "pageup", "pagedown", "home", "end":
             guard !terminalBundles.contains(id) || keys.contains("cmd") else { break }
             return .run
-        case "cmd+=", "shift+cmd+=", "cmd+-", "cmd+0", "cmd+n", "cmd+t":
+        case "cmd+=", "shift+cmd+=", "cmd+-", "cmd+0":
             return .run
         case "cmd+z", "shift+cmd+z":
             if field != nil { return .run }

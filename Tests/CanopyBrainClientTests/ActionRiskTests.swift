@@ -255,11 +255,44 @@ struct ActionRiskTests {
         #expect(type(String(repeating: "a", count: 9000)) == .refuse)
     }
 
+    @Test func shortcutRequiresReadableNativeMeaning() {
+        let app = "com.example.app"
+        for chord in ["cmd+n", "cmd+t", "cmd+f"] {
+            #expect(ActionRisk.shortcut(chord, bundle: app, field: nil).asks)
+            var item = RiskControl(role: "AXMenuItem", label: "Send", bundle: app, surface: .menu, menuBar: "File")
+            #expect(ActionRisk.shortcut(chord, bundle: app, field: nil, menuItem: item).asks)
+            item.label = "New Tab"
+            let web = RiskControl(role: "AXTextArea", bundle: app, web: true)
+            #expect(ActionRisk.shortcut(chord, bundle: app, field: web, menuItem: item).asks)
+            item.bundle = "com.apple.Safari"
+            #expect(ActionRisk.shortcut(chord, bundle: item.bundle, field: nil, menuItem: item).asks)
+        }
+    }
+
+    @Test func syncingTextAndUnknownEndpointsAsk() {
+        for app in ["com.apple.mail", "com.apple.AddressBook", "com.apple.reminders", "com.apple.iCal"] {
+            let field = RiskControl(role: "AXTextArea", label: "Body", bundle: app)
+            #expect(ActionRisk.text("hello", into: field, replaces: false).asks)
+            guard case .ask(let prompt) = ActionRisk.text("hello", into: field, replaces: true) else {
+                Issue.record("Expected approval before replacing shared text")
+                continue
+            }
+            #expect(prompt.contains("as soon as it is typed") && prompt.contains("replaces existing text"))
+        }
+        for path in ["optout", "logoff", "salir", "close-account", "upvote", "deconnexion", "abmelden", "unknown"] {
+            let link = RiskControl(role: "AXLink", label: "Read more", bundle: "com.apple.Safari", web: true,
+                                   url: "https://example.com/" + path, page: "https://example.com/")
+            #expect(ActionRisk.press(link).asks)
+        }
+    }
+
     @Test func shortcutsSeparateSubmitFromEditing() {
         let note = RiskControl(role: "AXTextArea", label: "Body", bundle: "com.apple.TextEdit")
         func keys(_ keys: String, _ bundle: String = "com.example.app", _ field: RiskControl? = nil,
                   menu: Bool = false, dialog: Bool = false) -> Outcome {
-            outcome(.shortcut(keys, bundle: bundle, field: field, inMenu: menu, inDialog: dialog))
+            let title = ["cmd+n": "New Document", "cmd+t": "New Tab", "cmd+f": "Find…"][keys]
+            let item = title.map { RiskControl(role: "AXMenuItem", label: $0, bundle: bundle, surface: .menu, menuBar: "File") }
+            return outcome(.shortcut(keys, bundle: bundle, field: field, inMenu: menu, inDialog: dialog, menuItem: item))
         }
         for chord in ["cmd+a", "command+C", "cmd+f", "tab", "shift+tab", "cmd+n", "cmd+t", "pagedown", "cmd+="] {
             #expect(keys(chord) == .run, "\(chord)")
