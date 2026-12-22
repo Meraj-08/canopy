@@ -1630,11 +1630,15 @@ public final class DesktopActionExecutor {
             return .refused("This control cannot be pressed. Choose another control.", refresh: true)
         }
         let twin = snapshot.sameLabel
+        let prompt = PressContext(index: action.args.repeat_index?.number, total: action.args.repeat_total?.number,
+                                  repeated: context.repeated || action.args.review != nil || askAboutTwin,
+                                  row: twin, frame: AXTreeCrawler.frameAttribute(control), hasFields: action.args.hasRepeat)
         func facts() -> RiskControl { RiskControl(control, chain: chain, window: window, bundle: context.bundle) }
         let seen = facts()
         func risk() -> ActionRisk {
             let decision = GeneralAction.recheck(seen, facts()) { .press($0, among: twin) }
-            return askAboutTwin ? decision.raised(to: .ask("You declined another control with this name.")) : decision
+            if askAboutTwin { return decision.raised(to: .ask("You declined another control with this name.")) }
+            return prompt.needsReview ? decision.raised(to: .ask("Check the highlighted control before pressing.")) : decision
         }
         guard sameLabelUnchanged(snapshot.ref, bundle: context.bundle, window: window) else {
             return .refused("The controls with this name changed. Nothing was sent.", refresh: true)
@@ -1669,15 +1673,15 @@ public final class DesktopActionExecutor {
         }
         return await GeneralAction.perform(action, authority: context.authority, risk: risk(), repeated: context.repeated,
             confirm: confirmation(action, title: "Press " + ActionConfirmation.quoted(label) + "?",
-                                  detail: windowDetail(window, control: seen), place: twin?.place,
-                                  mark: twin == nil ? nil : AXTreeCrawler.frameAttribute(control), in: context),
+                                  detail: windowDetail(window, control: seen), place: prompt.place,
+                                  mark: prompt.mark, in: context),
             current: { sameTwins && unchanged(control, snapshot, label: label, chain: chain, identity: identity, in: context) },
             recheck: risk, prepare: {
                 before = AXChangeProbe(root: context.root, target: control)
                 // After any approval and right before the last check and the press.
                 sameTwins = sameLabelUnchanged(snapshot.ref, bundle: context.bundle, window: window)
             },
-            ready: context.stillCurrent, write: {
+            ready: context.stillCurrent, requireVerification: !generalActions, write: {
                 guard field else { return control.pressOnce() }
                 return AXUIElementSetAttributeValue(control, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success
                     ? .delivered : .unknown
@@ -2007,7 +2011,7 @@ public final class DesktopActionExecutor {
                 return now.command == command && command.rawLabel == label
             },
             recheck: risk, prepare: { before = AXChangeProbe(root: context.root, target: nil) },
-            ready: context.stillCurrent, write: { command.pressOnce() }, effect: {
+            ready: context.stillCurrent, requireVerification: !generalActions, write: { command.pressOnce() }, effect: {
                 if let inverse, find() == nil,
                    AXPresentationControls.child(menu, role: kAXMenuItemRole, title: inverse) != nil {
                     return .verified("AX menu changed to its inverse")
@@ -2050,7 +2054,7 @@ public final class DesktopActionExecutor {
             confirm: ask,
             current: { unchanged(control, snapshot, label: label, chain: chain, identity: identity, in: context) },
             recheck: risk, prepare: { before = AXChangeProbe(root: context.root, target: control) },
-            ready: context.stillCurrent, write: { [self] in
+            ready: context.stillCurrent, requireVerification: !generalActions, write: { [self] in
                 @MainActor func close(_ menu: AXUIElement, _ reason: String) -> GeneralAction.Delivery {
                     guard !Task.isCancelled, controlsMenuCurrent(context, menu: menu),
                           let permit = action.permit, permit.expiresAt > Date().timeIntervalSince1970,

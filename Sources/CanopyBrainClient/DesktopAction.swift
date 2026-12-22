@@ -8,6 +8,33 @@ public struct DesktopAction: Decodable, Sendable, Equatable {
         public let x, y, dx, dy, count, ms: Int?
         /// The Brain can only raise the risk. "required" is the one known value.
         public let review: String?
+        let repeat_index, repeat_total: RepeatField?
+        var hasRepeat: Bool { repeat_index != nil || repeat_total != nil }
+    }
+
+    /// Preserve the signed representation even for an invalid display value.
+    enum RepeatField: Decodable, Sendable, Equatable {
+        case integer(Int), invalid(String)
+
+        init(from decoder: Decoder) throws {
+            let field = try decoder.singleValueContainer()
+            if let value = try? field.decode(Bool.self) { self = .invalid(value ? "True" : "False") }
+            else if let value = try? field.decode(Int.self) { self = .integer(value) }
+            else if let value = try? field.decode(String.self) { self = .invalid(value) }
+            else { self = .invalid(String(try field.decode(Double.self))) }
+        }
+
+        var number: Int? {
+            if case .integer(let value) = self { return value }
+            return nil
+        }
+
+        var signed: String {
+            switch self {
+            case .integer(let value): String(value)
+            case .invalid(let text): text
+            }
+        }
     }
     public let id: String
     public let kind: String
@@ -18,7 +45,7 @@ public struct DesktopAction: Decodable, Sendable, Equatable {
 
     // Match PermitIssuer.action_proof. Byte lengths distinguish nil, empty,
     // embedded separators and multi-byte Hindi text without JSON normalization.
-    func signedContent(signature: String) -> Data {
+    func signedContent(signature: String, includeRepeat: Bool = true) -> Data {
         var data = Data("canopy action\n".utf8)
         var values: [String?] = [signature, kind, element.map(String.init), args.text,
                                 args.value, args.keys, args.target, args.app, args.position,
@@ -28,6 +55,9 @@ public struct DesktopAction: Decodable, Sendable, Equatable {
         }
         // Appended only when present, so every older command keeps its proof.
         if let review = args.review { values.append(review) }
+        if includeRepeat && args.hasRepeat {
+            values.append(contentsOf: ["repeat", args.repeat_index?.signed, args.repeat_total?.signed])
+        }
         for value in values {
             if let value {
                 data.append(contentsOf: "\(value.utf8.count):".utf8)

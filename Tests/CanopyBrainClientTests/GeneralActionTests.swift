@@ -56,6 +56,7 @@ struct GeneralActionTests {
         let app = App()
         app.onReady = { [weak app] in app?.current = false }
         let result = try await run(app)
+        #expect(result.retryable && result.message.contains("window changed"))
         #expect(result.dispatchCertainty == .notSent && app.writes == 0)
     }
 
@@ -63,6 +64,7 @@ struct GeneralActionTests {
         let app = App()
         app.onReady = { [weak app] in app?.risk = .ask("Delete?") }
         let result = try await run(app)
+        #expect(result.retryable && result.message.contains("window changed"))
         #expect(result.dispatchCertainty == .notSent && app.writes == 0)
     }
 

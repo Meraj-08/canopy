@@ -378,7 +378,7 @@ public actor BrainConnection {
         // which commands this Mac can classify, ask about and report.
         if generalActions, mode == .drive || mode == .background, ownerToken?.isEmpty == false,
            var features = payload["capabilities"] as? [String] {
-            features.append("act.general.v1")
+            features.append(contentsOf: ["act.general.v1", "act.repeat.v1"])
             if mode == .drive && reportTaskStarts { features.append("task.progress") }
             payload["capabilities"] = features
         }

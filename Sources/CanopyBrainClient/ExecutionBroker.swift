@@ -233,7 +233,7 @@ public final class ExecutionBroker {
             askAboutTwin = true
         }
         let times = input.map { attempts[$0, default: 0] } ?? 0
-        try consume(grant, command: action.id, body: action.signedContent(signature: sessionID),
+        try consume(grant, command: action.id, body: action.signedContent(signature: sessionID, includeRepeat: false),
                     isActivation: action.kind == "open", alreadyActive: destination != nil && sourceBundle == destination,
                     attempt: general ? times : 0)
         if let input { attempts[input] = times + 1 }

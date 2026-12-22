@@ -126,8 +126,10 @@ enum GeneralAction {
         }
         // The layer scan can take hundreds of milliseconds. Re-read the risk
         // and check focus, label and hit target after it, immediately before commit.
-        guard ready(), recheck() == risk, current(),
-              let permit = action.permit, permit.cmdID == action.id,
+        guard ready(), recheck() == risk, current() else {
+            return .refused("The window changed before the action. Nothing was sent.", refresh: !asked)
+        }
+        guard let permit = action.permit, permit.cmdID == action.id,
               permit.expiresAt > Date().timeIntervalSince1970, authority.activeRevision == turn,
               authority.commitWrite() else { return .refused("Action expired or stopped") }
         let delivery = await write()
@@ -399,5 +401,25 @@ enum KeyDelivery {
             event.setIntegerValueField(.eventSourceUserData, value: HumanTakeoverConfig().injectedEventMagicTag)
         }
         return [down, up]
+    }
+}
+
+/// A requested press number is display context only. It cannot identify a
+/// control, lower risk, replace an approval or authorize another press.
+struct PressContext {
+    let place: String?
+    let mark: CGRect?
+    let needsReview: Bool
+
+    init(index: Int?, total: Int?, repeated: Bool, row: AXSameLabel?, frame: CGRect?, hasFields: Bool = false) {
+        let numbered = hasFields || index != nil || total != nil
+        let valid = index.flatMap { i in
+            total.flatMap { n in (2...20).contains(n) && i > 0 && i <= n ? "Press \(i) of \(n)" : nil }
+        }
+        needsReview = repeated || (numbered && (valid == nil || index != 1))
+        let step = valid ?? (needsReview ? "Repeated press. Count unavailable" : nil)
+        let lines = [step, row?.place].compactMap { $0 }
+        place = lines.isEmpty ? nil : lines.joined(separator: "\n")
+        mark = place == nil ? nil : frame
     }
 }
