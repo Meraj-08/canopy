@@ -128,6 +128,11 @@ struct PipWatchTests {
         #expect(unsupported.start(.build, hints: false) { window } == nil)
     }
 
+    @Test func resultAttributesStatusToWindow() {
+        #expect(PipWatchKind.upload.result(.completed, hints: false) == "The window reports upload completion.")
+        #expect(PipWatchKind.render.result(.failed, hints: false) == "The window reports render failure.")
+    }
+
     @Test func explicitStartAndWrittenOutcomeOnly() async throws {
         let window = try target()
         let handle = PipWatchHandle(AXUIElementCreateApplication(100_004))

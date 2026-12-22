@@ -104,8 +104,8 @@ enum PipWatchKind: String, CaseIterable, Sendable {
             return language.choose("", "विंडो की स्थिति के अनुसार \(hindi)",
                                    "Window ke status ke mutabik \(rawValue.lowercased()) \(hinglish)")
         }
-        let status = signal == .failed ? "failed" : "finished"
-        let message = "The window reports that the \(rawValue.lowercased()) \(status)."
+        let status = signal == .failed ? "failure" : "completion"
+        let message = "The window reports \(rawValue.lowercased()) \(status)."
         guard hints else { return message }
         let hint = switch (self, signal) {
         case (.upload, _): "Check the destination."
@@ -416,6 +416,7 @@ struct PipWatchPanel: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Watch the focused window · \(bundle)").fontWeight(.medium)
                 Text("Start allows local status reads in this window for 10 minutes, even behind other apps. Keep it open and unminimized.")
+                Text("Pip reports what the window shows. If the app silently reuses the same controls for another job, Pip can’t tell the jobs apart.")
                 Picker("Watch", selection: Binding(get: { watch.selectedKind }, set: { watch.select($0) })) {
                     ForEach(PipWatchKind.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }.pickerStyle(.segmented).labelsHidden()
