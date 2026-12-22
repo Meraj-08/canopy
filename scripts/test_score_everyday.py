@@ -43,6 +43,26 @@ class ControlFixtureTests(unittest.TestCase):
         self.assertEqual(len(paths["S3"]), 1)
         self.assertEqual(paths["T1"][0]["value"], " at noon")
 
+    def test_run_sheets_require_settled_permissions_without_conditionals(self):
+        sheets_dir = kit["TASKS"].with_name("run-sheets")
+        sheets = sorted(sheets_dir.glob("*.md"))
+        self.assertEqual([p.name for p in sheets], ["canopy.md", "deskdive.md", "freefall.md"])
+        forbidden = ("required if", "if needed", "if macos refuses", "optional")
+        for sheet in sheets:
+            text = sheet.read_text(encoding="utf-8")
+            section = text.split("## 2. Permissions", 1)[1].split("## 3.", 1)[0]
+            lowered = section.lower()
+            for phrase in forbidden:
+                self.assertNotIn(phrase, lowered, f"{sheet.name}: {phrase}")
+            for perm in ("Accessibility", "Screen Recording", "Input Monitoring"):
+                lines = [ln for ln in section.splitlines() if f"**{perm}**" in ln]
+                self.assertEqual(len(lines), 1, f"{sheet.name}: {perm}")
+                self.assertIn("Required", lines[0], f"{sheet.name}: {perm}")
+                self.assertIn("grant before Round 1", lines[0], f"{sheet.name}: {perm}")
+            mic_lines = [ln for ln in section.splitlines() if "**Microphone**" in ln]
+            self.assertEqual(len(mic_lines), 1, f"{sheet.name}: Microphone")
+            self.assertIn("Not granted", mic_lines[0], f"{sheet.name}: Microphone")
+
 
 class ScoreTests(unittest.TestCase):
     def setUp(self):
