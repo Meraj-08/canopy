@@ -153,6 +153,21 @@ struct OnboardingPictureTests {
         try picture("1-welcome", .init(), looks: [.light, .dark, .init(highContrast: true, reduceTransparency: true)])
     }
 
+    @Test func modelViewportEndsBetweenRows() {
+        let edges: [CGFloat] = [100, 155, 220]
+        #expect(ModelRowEdges.viewport(180, edges: edges) == 155)
+        #expect(ModelRowEdges.viewport(155, edges: edges) == 155)
+        #expect(ModelRowEdges.viewport(240, edges: edges) == 240)
+        #expect(ModelRowEdges.viewport(80, edges: edges) == 80)
+    }
+
+    @Test func planShowsTheModelBeingChecked() throws {
+        let models = OnboardingModels(search: .found(Example.choices(codex: .checking)))
+        let choice = try #require(models.checking)
+        #expect(choice.displayName.contains(choice.modelName))
+        #expect(choice.displayName.contains(choice.row.name))
+    }
+
     @Test func modelStates() throws {
         try picture("2-model", model(.init(search: .found(Example.choices))))
         try picture("2-model-looking", model(.init()))
@@ -186,6 +201,7 @@ struct OnboardingPictureTests {
 
     @Test func firstTaskStates() throws {
         try picture("4-task", task(.init()))
+        try picture("4-task-shortcut", .init(step: .firstTask, registeredShortcut: .controlOptionSpace))
         try picture("4-task-picked", task(.init()), draft: .act)
         try picture("4-task-hindi", task(.init()), draft: .init(text: Example.hindi, mode: .guide))
         try picture("4-task-no-model", task(.init(hasModel: false)))
@@ -200,6 +216,17 @@ struct OnboardingPictureTests {
         ], state: .ended(.notPossible("TextEdit didn’t open. Nothing was typed.")))
         try picture("4-task-failed", task(.init(phase: .task(failed))))
         try picture("4-task-not-done", task(.init(phase: .task(Example.task(.ended(.sentNotChecked), last: .sent)))))
+    }
+
+    @Test func lastModelClearsFooter() throws {
+        let choices = Example.choices
+        let last = try #require(choices.last)
+        let screen = model(.init(search: .found(choices)))
+        let view = ScrollViewReader { proxy in
+            OnboardingFlow(screen: screen) { _ in }
+                .onAppear { proxy.scrollTo(last.id, anchor: .top) }
+        }
+        try RenderSupport.pictures("2-model-last-row", of: view, size: Theme.Size.onboarding)
     }
 
     @Test func longNamesKeepTheirButtons() throws {

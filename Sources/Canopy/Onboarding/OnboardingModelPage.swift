@@ -64,6 +64,13 @@ struct OnboardingModelPage: View {
                 ForEach(choices) { choice in
                     if choice.id != choices.first?.id { RowDivider(inset: 60) }
                     OnboardingModelRow(choice: choice, reasonShown: choice.id == models.failed, send: send)
+                        .background {
+                            GeometryReader { row in
+                                Color.clear.preference(key: ModelRowEdges.self,
+                                    value: [row.frame(in: .named(ModelRowEdges.space)).maxY])
+                            }
+                        }
+                        .id(choice.id)
                         .disabled(models.checking != nil && models.checking?.id != choice.id)
                 }
             }
@@ -104,7 +111,7 @@ struct OnboardingModelPage: View {
     private var look: MascotExpression {
         if models.problem != nil || models.search == .couldNotLook { return .blocked }
         if models.search == .looking || models.checking != nil { return .thinking }
-        if models.search == .nothingFound { return .noModel }
+        if models.search == .nothingFound { return .idle }
         return models.working != nil ? .done : .idle
     }
 }
@@ -117,13 +124,13 @@ struct OnboardingModelRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            SettingRow(choice.row.name, detail: choice.detail, symbol: symbol) {
+            SettingRow(choice.displayName, detail: choice.detail, symbol: symbol) {
                 HStack(spacing: Theme.Space.s) {
                     if let tag { tag }
                     if let button {
                         Button(button.title) { send(button.action) }
                             .buttonStyle(.canopySecondary)
-                            .accessibilityLabel("\(button.title), \(choice.row.name)")
+                            .accessibilityLabel("\(button.title), \(choice.displayName)")
                     }
                 }
                 .fixedSize()
@@ -198,12 +205,21 @@ struct OnboardingAgreement: View {
                 .accessibilityAddTraits(.isHeader)
             Text("When you run a task, your request and the names of the buttons and fields in the app go to \(Text(choice.company).bold()).")
                 .font(.canopyBody).foregroundStyle(.canopyText)
-            Toggle("Also send names, file names and text on screen, so Pip can do more", isOn: $sendNamesAndText)
+            Text("By default, Pip leaves out file and note names, page text and screenshots.")
+                .font(.canopyBody).foregroundStyle(.canopyTextSecondary)
+            Toggle("Also send file and note names and on-screen text to \(choice.company)", isOn: $sendNamesAndText)
                 .toggleStyle(.checkbox)
                 .font(.canopyBody).foregroundStyle(.canopyText)
+                .overlay(alignment: .leading) {
+                    if !sendNamesAndText {
+                        RoundedRectangle(cornerRadius: 3).strokeBorder(.canopyTextSecondary)
+                            .frame(width: 14, height: 14).allowsHitTesting(false).accessibilityHidden(true)
+                    }
+                }
+            Text("Screenshots stay off unless you turn them on separately in Settings > Privacy.")
+                .font(.canopyCallout).foregroundStyle(.canopyTextSecondary)
             if let charge = choice.charge { MessageCard(message: charge, tone: .caution) }
             HStack(spacing: Theme.Space.s) {
-                Text("You can change this in Settings.").font(.canopyCallout).foregroundStyle(.canopyTextSecondary)
                 Spacer(minLength: Theme.Space.s)
                 Button("Cancel") { send(.cancelUse) }.buttonStyle(.canopySecondary).keyboardShortcut(.cancelAction)
                 Button("Use \(choice.modelName)") { send(.use(choice.id, sendNamesAndText: sendNamesAndText)) }
