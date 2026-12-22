@@ -29,7 +29,7 @@ struct CredentialLifecycleTests {
         try Data("[project]\n".utf8).write(to: root.appending(path: "brain/pyproject.toml"))
         let script = #"""
         #!/bin/sh
-        if [ "$1" = -c ]; then echo probe >> probes; echo 3.12.0; exit; fi
+        if [ "$1" = -c ]; then echo probe >> "$0.probes"; echo 3.12.0; exit; fi
         case "$GEMINI_API_KEY:$ANTHROPIC_API_KEY" in
           first:) echo original ;;
           second:) echo replaced ;;
@@ -90,7 +90,7 @@ struct CredentialLifecycleTests {
         #expect(session.saveTextChoice(choice, revision: session.sharingRevision))
         let original = await manager.ownerToken
         try #require(original != nil)
-        let probes = root.appending(path: "probes")
+        let probes = python.appendingPathExtension("probes")
         let before = try Data(contentsOf: probes)
         let reads = store.readCount
         for chain in ["gemini:fixture,codex-app-server:chat", "codex-app-server:chat,gemini:fixture",
