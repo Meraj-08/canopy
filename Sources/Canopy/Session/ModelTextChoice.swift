@@ -16,21 +16,20 @@ struct ModelTextChoice: Codable, Equatable {
     }
 
     static func company(for model: PlannerModelSelection) -> String? {
-        switch model.routeID {
-        case "openai", "codex-app-server": "OpenAI"
-        case "gemini", "antigravity-acp": "Google"
-        case "anthropic": "Anthropic"
-        case "grok-acp": "xAI"
-        default: nil
-        }
+        TaskTextPermission.company(for: model)
     }
 }
 
 extension LiveSessionController {
     private static let textKey = "canopy.modelTextChoice.v1"
 
+    var taskTextPermission: TaskTextPermission? {
+        guard !external, let choice = activeTextChoice, choice.sendNamesAndText else { return nil }
+        return TaskTextPermission(model: choice.model)
+    }
+
     func canShareText(with model: PlannerModelSelection) -> Bool {
-        !plannerLocalOnly && preferredPlannerModel == model &&
+        !external && !plannerLocalOnly && preferredPlannerModel == model &&
             defaults.string(forKey: "canopy.preferredPlannerModel") == model.providerSpec &&
             (ModelAccountCheck(rawValue: model.routeID) == nil || plannerCloudConsent) &&
             (defaults.string(forKey: "canopy.integrationMode") ?? BrainIntegrationMode.canopyUsesPlanner.rawValue)
@@ -55,6 +54,10 @@ extension LiveSessionController {
         guard revision == sharingRevision, canShareText(with: choice.model),
               ModelTextChoice.company(for: choice.model) == choice.company,
               let data = try? JSONEncoder().encode(choice) else { return false }
+        if activeTextChoice?.sendNamesAndText != choice.sendNamesAndText {
+            if isRunning || liveEnabled || pausedTask != nil { emergencyStop(reason: "Sharing changed") }
+            else if connection != nil || connectionAttempt != nil { detachSession() }
+        }
         sharingRevision = UUID()
         defaults.set(data, forKey: Self.textKey)
         return activeTextChoice == choice
@@ -64,8 +67,6 @@ extension LiveSessionController {
         guard revision == sharingRevision, activeTextChoice == choice,
               let updated = ModelTextChoice(model: choice.model, company: choice.company,
                                             sendNamesAndText: enabled) else { return }
-        if isRunning || liveEnabled || pausedTask != nil { emergencyStop(reason: "Sharing changed") }
-        else if connection != nil { detachSession() }
         saveTextChoice(updated, revision: revision)
     }
 }

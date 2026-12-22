@@ -335,6 +335,7 @@ public actor BrainConnection {
         integrationMode: BrainIntegrationMode? = nil,
         expectedRouteDigest: String? = nil,
         expectedProviders: [String]? = nil,
+        taskText: TaskTextPermission? = nil,
         writtenHintOnly: Bool = false,
         revokedTasks: Set<UUID> = []
     ) async throws {
@@ -400,12 +401,19 @@ public actor BrainConnection {
         }
         if let ownerToken {
             let nonce = UUID().uuidString.replacingOccurrences(of: "-", with: "") + UUID().uuidString.replacingOccurrences(of: "-", with: "")
+            if let taskText, !writtenHintOnly, localOnly == false, integrationMode == .canopyUsesPlanner,
+               url.scheme == "ws", url.host == "127.0.0.1", BrainProcessManager.isValidOwnerToken(ownerToken),
+               expectedProviders == [taskText.provider] {
+                payload["task_text"] = ["provider": taskText.provider, "company": taskText.company,
+                                        "send_names_and_text": true] as [String: Any]
+            }
             payload["revoked_tasks"] = revokedTasks.map { $0.uuidString.lowercased() }
             payload["owner_nonce"] = nonce
             payload["owner_proof"] = OwnerProof.sign(token: ownerToken, nonce: nonce)
         }
 
         do {
+            try Task.checkCancellation()
             try await sendEnvelope(type: "session.create", data: payload)
             guard case .string(let response) = try await ws.receive(),
                   let object = try JSONSerialization.jsonObject(with: Data(response.utf8)) as? [String: Any],

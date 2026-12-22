@@ -64,6 +64,8 @@ extension LiveSessionController {
 
     private func connect(mode: BrainExecutionMode) async throws {
         try Task.checkCancellation()
+        let disclosure = taskTextPermission
+        let revision = sharingRevision
         let autoStart = defaults.object(forKey: "canopy.autoStartBrain") as? Bool ?? true
         let savedCap = defaults.double(forKey: "canopy.maxSpendUSD")
         let maxSpendUSD = savedCap > 0 ? savedCap : self.maxUSD
@@ -167,6 +169,8 @@ extension LiveSessionController {
                 throw BrainProtocolError.invalidEnvelope("Local brain stopped before it was ready")
             }
             do {
+                try Task.checkCancellation()
+                guard revision == sharingRevision, disclosure == taskTextPermission else { throw CancellationError() }
                 let revoked = drivePause.revoked
                 try await conn.connect(
                     mode: mode, driveConsent: driveConsent, confirmations: confirmations,
@@ -175,10 +179,12 @@ extension LiveSessionController {
                     micAuthorized: micEnabled,
                     screenAuthorized: screenCaptureEnabled, maxSpendUSD: maxSpendUSD,
                     localOnly: localOnly, integrationMode: integrationMode,
-                    expectedRouteDigest: expectedDigest, expectedProviders: expectedProviders, revokedTasks: revoked
+                    expectedRouteDigest: expectedDigest, expectedProviders: expectedProviders,
+                    taskText: disclosure, revokedTasks: revoked
                 )
                 drivePause.acknowledge(revoked)
-                guard drivePause.revoked.isEmpty else {
+                guard drivePause.revoked.isEmpty, revision == sharingRevision,
+                      disclosure == taskTextPermission else {
                     await conn.stopAndDisconnect()
                     throw CancellationError()
                 }
@@ -195,7 +201,7 @@ extension LiveSessionController {
         }
         let handshake = await conn.routeHandshake
         let supportsSwitch = await conn.supportsPlannerSwitch
-        guard gate.isActive, !Task.isCancelled else {
+        guard gate.isActive, !Task.isCancelled, revision == sharingRevision, disclosure == taskTextPermission else {
             await conn.stopAndDisconnect()
             throw CancellationError()
         }
@@ -211,7 +217,7 @@ extension LiveSessionController {
         let granted = await conn.supportsGeneralActions
         let general = DesktopActionExecutor.allowsGeneralActions(requested: !external && lesson == nil,
             granted: granted, paired: external, integration: integrationMode)
-        guard gate.isActive, !Task.isCancelled else {
+        guard gate.isActive, !Task.isCancelled, revision == sharingRevision, disclosure == taskTextPermission else {
             await conn.stopAndDisconnect()
             throw CancellationError()
         }
