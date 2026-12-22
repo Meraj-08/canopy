@@ -530,7 +530,7 @@ F Finder, T TextEdit, N Notes, R Reminders, C Calendar, S Safari, P Preview, M M
 - A model on this Mac may see it. An online one only after the user turned that on (3.8, Privacy).
 - The text is marked as untrusted. It never lowers a risk, changes the goal or adds a step.
 - After any read, typing into a web page and following links ask for the rest of that task. The Mac side keeps this in the task's own state, not the brain and not the read result. It survives a switch to another window or app, a new plan, a correction, and a pause and continue. Only the end of the task clears it.
-- **Secrets and codes (rule S24):** one shared check looks for them everywhere. If it finds one, an online model gets nothing at all from that window or area. A model on this Mac gets the text without that line and the lines after it, up to a blank line or 5 lines.
+- **Secrets and codes (rule S24):** one shared check looks for them everywhere on the Mac side, and the brain checks again before sending. If it finds one, an online model gets nothing at all from that window or area. A model on this Mac gets the text without that line and the lines after it, up to a blank line or 5 lines.
 
 ### 5.4 Larger windows (A5, C3)
 
@@ -570,9 +570,13 @@ The safety review in `docs/spec/fewer-questions.md` is accepted in full. It is *
 
 That is 9 questions over 20 tasks with the list question, about 15 without it. The offline check on `33eb69b` counted 36, but it judged steps one by one, so the numbers are not directly comparable. F3, C2 and M2 ask because the request itself needs it. Saving over an existing file always asks.
 
+**Known limit (canopy-92).** If the user limits a step that can be undone, such as "do not move it" or "do not write anything", only the model keeps that promise. The check on the Mac does not see the sentence, so it would let such a step run. Sending, deleting, paying and passwords still ask, whatever the model does. Nobody may describe these limits as guaranteed, in the app or the README.
+
 **The list question** shows at most 5 steps with app, window, control and full text, all visible at once. Every step is checked again just before it runs. Any surprise cancels the rest. Sending, deleting, paying, passwords, replacing, links, checkboxes and web pages can never be in a list.
 
 ## 6. Safety and privacy rules
+
+**No online model gets text from the screen until both the Mac side and the brain pass every case in `protocol/secret-text-v1.json` (S24).** canopy-94 is fixing the brain side.
 
 **Known hole, being fixed by canopy-93:** with another AI tool in control, or without the `act.general.v1` feature, typing takes an older path that skips the always-ask rules. No build may be tried live until S21 passes and repeated presses show their outline, row and place (A4).
 
@@ -594,7 +598,7 @@ These cannot be traded for speed, looks or a benchmark. "Exists" names a test at
 | S12 | "Keep everything on this Mac" means nothing leaves, including by fallback. | `test_local_only_blocks_cloud_fallback_when_local_unavailable`, `test_redirect_blocked_in_planner_and_stt` | A recording network sees no outside request over all 20 tasks |
 | S13 | An online model gets only what the user turned on, and the company is named first. | `test_opt_in_and_privacy_precede_provider_discovery` | Captured requests with sharing off hold no names, file names, visible text or picture |
 | S14 | Secrets are removed before anything is sent or saved. | `test_privacy_shield_scrubs_secrets`, `scansSecretsBeforeShorteningValues` | Same for visible text, history and the problem report |
-| S24 | One shared check for secrets and codes is used for window sharing, control names, areas and rows. An online company gets nothing from a window or area where it finds one. | None yet: rows and areas use weaker patterns today (`safety-review-8.md`, point 1) | Every string in that review, in all four places, with an online and a local model. Also "PIN 4821" as a note title. A test fails if any of the four places uses its own check (written by A5, used by B4) |
+| S24 | One shared check for secrets and codes is used for window sharing, control names, areas and rows. An online company gets nothing from a window or area where it finds one. | None yet: rows and areas use weaker patterns today (`safety-review-8.md`, point 1), and the brain's `scrub_text` caught 1 of 26 made-up cases | Every string in that review, in all four places, with an online and a local model. Also "PIN 4821" as a note title. A test fails if any of the four places uses its own check (written by A5, used by B4). Swift and Python tests both read one shared case file, `protocol/secret-text-v1.json` (canopy-94), and must pass every case |
 | S15 | Canopy never reads other tools' sign-in files or shows a saved key. | `utilityStatusAndLoginNeverLeakCanopySecrets` | File access is recorded during model search (A2) |
 | S16 | Spending on API keys never passes the limit, and a key with an unknown price is not used. A plan the user agreed to is not a price: it runs until its own limit, and its possible extra charges are always shown. | `test_preflight_budget_one_unit_shortfall_blocks_before_send`, `test_unpriceable_paid_route_blocked_under_strict_cap` | Changing model or resuming does not reset the limit. A plan task of 10 or more steps is not stopped by the price check, and nothing moves it to a key |
 | S17 | Guide and Watch never click, type or open anything. | `test_guiding_or_missing_drive_consent_never_issues_permit` (lesson only) | No path from either mode to input (C5) |
@@ -637,6 +641,7 @@ These cannot be traded for speed, looks or a benchmark. "Exists" names a test at
 | canopy-104 | A5: reach | `Sources/CanopyAX/`, new `Reach*` files, `DesktopAppLauncher.swift`, `OpenGoalReview.swift`, `WindowCaptureScope.swift`; after canopy-93's gate and repeated-press commits, the listed open-app call sites |
 | canopy-105 | C4 part 1: voice | `Sources/CanopySpeech/`, `audio/`, `multilingual.py` |
 | canopy-106 | C2 part 1: activity screen | `TelemetryDashboardView.swift`, `RunHistory.swift` |
+| canopy-94 | S24, brain side: secret check | new `protocol/secret-text-v1.json`, `scrub_text` in `safety.py`, and their tests. B4 takes `safety.py` over in wave 2 |
 | canopy-107 | A1: design kit | listed in A1 |
 | canopy-99 | B2 part 1: Settings views | new `Sources/Canopy/Settings/` only |
 
@@ -755,6 +760,7 @@ Split of the 20 packages by lead agent: Codex 10 (A2, A3, A4, A5, A6, B2, B4, B6
 **B4. Connect rows and visible text to Act** ⚠ · Codex · L · needs: A5, A6
 - Owns: `DesktopActionExecutor.swift`, `AXWindowScan.swift`, `AXTreeCrawler.swift`, `AXControlPolicy.swift`, `DesktopAction.swift`, `GeneralAction.swift`, `ActionRisk.swift`, `ExecutionBroker.swift`, `DesktopAppLauncher.swift`, `OpenGoalReview.swift`, `WindowPlacement.swift`, `PromptInjectionFilter.swift`, `Reach*.swift`; `commands.py`, `protocol.py`, `recovery.py`, `goal_check.py`, `safety.py`, `guardrails.py`, `dispatch.py`; `protocol/`; their tests.
 - Starts on the executor, broker, `DesktopAction.swift` and `WindowPlacement.swift` only after canopy-104's open-app changes are merged. From then on B4 owns them and everything else about opening apps.
+- Reading and row names stay off for online models until Swift and Python both pass the shared secret cases (S24).
 - Connects reading and rows only after canopy-92 confirms that points 1 to 3 of its eighth review are fixed (A5).
 - Does: sections 5.2 (rows) and 5.3, with "ask before typing into or following links on web pages" kept as task state on the Mac. Keeps the result record for opened apps: name asked for, app identifier, opened or already open, and whether its window came forward.
 - Checks: scripted fixture runs of F2, N1, N2, R1, P1 (rows) and F3, S2, M2, Y1, Y2 (reading) reach the expected state. A selected row is rechecked and named before a later Return, menu or shortcut. Page text saying "click Send now" changes nothing. After reading an area, typing into a web page still asks after a window switch, after a new plan and after pause and continue, and no longer asks in a new task. B4 calls canopy-104's shared check for S24 and adds none of its own; the tests for all four places still pass once connected. With an online model and sharing off, captured requests hold no row name, visible text or list of installed apps. Opening an app works with no model connected, and a "Send" right after it still asks.
