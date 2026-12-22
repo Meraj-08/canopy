@@ -4,6 +4,7 @@ import json
 import sys
 from collections import Counter
 from pathlib import Path
+from statistics import median
 from time import perf_counter_ns
 
 brain = Path(__file__).resolve().parents[2] / "brain"
@@ -48,14 +49,22 @@ class PlannerWorkloads(GeneralActFixture):
             self.outcomes.extend([(sent() if sending else verified("AX tab selected"), [editor], bundle),
                                   (verified("AX selection replacement matched"), [editor], bundle)])
         plans.extend(['done "All complete"', "complete"])
+        self.s.scan_status = "complete"
         parts = Counter()
-        calls = planner_ns = stale = 0
+        calls = planner_ns = stale = wait_ms = 0
 
         async def planner(**kw):
-            nonlocal calls, planner_ns, stale
+            nonlocal calls, planner_ns, stale, wait_ms
             start = perf_counter_ns()
             calls += 1
-            line = plans.pop(0)
+            index = len(self.commands) + stale
+            line = "complete" if kw.get("role") == "verification" else plans[index]
+            if "advance 2" in kw["system"] and line.startswith(("open ", "type ")):
+                # Leave injected bad refs for the planner to encounter.
+                count = 1 if plans[index + 2:index + 3] == ["ax_press #999"] else 2
+                line = f"advance {count} {line}"
+            if line.startswith("wait "):
+                wait_ms += int(line.split()[1])
             stale += line == "ax_press #999"
             parts["system"] += tokens(kw["system"])
             parts["output"] += tokens(line)
@@ -66,9 +75,12 @@ class PlannerWorkloads(GeneralActFixture):
             for key, value in fields.items():
                 end = offset + len(json.dumps({key: value}, ensure_ascii=False,
                     separators=None if "receipts" in fields else (",", ":")).encode()) - 1
+                if "receipts" in fields and key != next(iter(fields)):
+                    end += 1  # space following comma
                 group = key if key in ("controls", "feedback", "goal", "receipts") else "context"
                 parts[group] += end // 4 - offset // 4
                 offset = end
+            self.assertEqual(offset, len(prompt.encode()))
             parts["context"] += tokens(prompt) - offset // 4
             planner_ns += perf_counter_ns() - start
             return "local:fixture", [line], 0
@@ -87,12 +99,16 @@ class PlannerWorkloads(GeneralActFixture):
         self.assertEqual(task["status"], "dispatched" if case == "send" else "completed")
         self.assertEqual([s["state"] for s in task["steps"]],
                          ["sent" if case == "send" and i == 13 else "verified" for i in range(len(actual))])
-        print(case, task["status"], calls, sum(parts.values()), dict(parts),
-              round(local_ms / len(actual), 3), "ms/step including waits")
+        return (case, task["status"], calls, sum(parts.values()), dict(parts), wait_ms), (
+            local_ms - wait_ms) / len(actual)
 
 
 if __name__ == "__main__":
     for case in CASES:
-        fixture = PlannerWorkloads()
-        fixture.setUp()
-        asyncio.run(fixture.workload(case))
+        times = []
+        for _ in range(5):
+            fixture = PlannerWorkloads()
+            fixture.setUp()
+            stats, timing = asyncio.run(fixture.workload(case))
+            times.append(timing)
+        print(*stats, "ms requested wait,", round(median(times), 3), "median local ms/step")
