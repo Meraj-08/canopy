@@ -11,6 +11,8 @@ final class SessionActivity {
          recorder: ActivityRecorder) {
         self.session = session
         session.$isRunning.assign(to: &model.$isTaskActive)
+        // Late saves refresh the screen and a failed save shows as a plain note.
+        model.bind(to: recorder)
         // Budget updates are cumulative, have no task ID and may arrive late.
         // Only a task-keyed source can ever supplement the unknown initial cost.
         session.onTaskFinished = { [weak model] turn, status in
@@ -18,6 +20,8 @@ final class SessionActivity {
         }
     }
 
+    /// Revocation and the emergency stop run first and never wait on Activity bookkeeping,
+    /// which only happens afterwards through `onTaskFinished`.
     func stop() {
         guard let session, session.isRunning else { return }
         session.emergencyStop()
