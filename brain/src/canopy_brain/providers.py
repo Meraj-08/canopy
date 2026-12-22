@@ -23,7 +23,7 @@ from typing import Any, AsyncIterator
 
 import httpx
 
-from .egress.catalog import MODEL_CATALOG
+from .egress.catalog import DECISIONS_RATE, MODEL_CATALOG, UNAVAILABLE
 from .egress.policy import EgressPolicy, EgressViolation, LOCAL_VENDORS
 from .provider_routes import Billing, Capability, RouteRequest, select_route
 from . import subscription
@@ -58,32 +58,36 @@ DEFAULT_BASE_URLS: dict[str, str] = {
     "vllm": "http://127.0.0.1:8000/v1",
 }
 
-# Paid rates must match an exact model. Never substitute a vendor average.
-MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
-    **{entry.spec: (entry.input_usd_per_1m, entry.output_usd_per_1m) for entry in MODEL_CATALOG
-       if entry.input_usd_per_1m is not None and entry.output_usd_per_1m is not None},
-    # Realtime adapters use the openai vendor name. Text rates as of 2026-12-22.
-    # https://developers.openai.com/api/docs/models/gpt-4o-realtime-preview
-    "openai:gpt-4o-realtime-preview": (5.00, 20.00),
-    "ollama": (0.0, 0.0),
-    "lmstudio": (0.0, 0.0),
-    "vllm": (0.0, 0.0),
-}
+# Endpoint-specific keys keep Decisions output pricing out of planner requests.
+_RATES = {entry.spec: entry for entry in MODEL_CATALOG}
+_RATES["decisions:" + DECISIONS_RATE.spec] = DECISIONS_RATE
+MODEL_PRICING_PER_1M = {vendor: (0.0, 0.0) for vendor in LOCAL_VENDORS}
+CACHE_RATES: dict[str, tuple[float, float | None]] = {}
+for _key, _entry in _RATES.items():
+    if _entry.input_usd_per_1m is not None and _entry.output_usd_per_1m is not None:
+        MODEL_PRICING_PER_1M[_key] = (_entry.input_usd_per_1m, _entry.output_usd_per_1m)
+        if _entry.cache_read is not None:
+            CACHE_RATES[_key] = (_entry.cache_read, _entry.cache_write)
+        if _entry.long_context:
+            _, _input, _output, _read, _write = _entry.long_context
+            MODEL_PRICING_PER_1M["long:" + _key] = (_input, _output)
+            CACHE_RATES["long:" + _key] = (_read, _write)
 
 
-# USD per million input tokens (read, five-minute write), 2026-12-22.
-# Sources are the matching model pricing pages in egress/catalog.py.
-CACHE_RATES: dict[str, tuple[float, float | None]] = {
-    "openai:gpt-5": (0.125, None),
-    "gemini:gemini-3.5-flash-lite": (0.03, None),
-    "anthropic:claude-sonnet-4-20250514": (0.30, 3.75),
-}
+def _tier(key: str, inputs: int) -> str:
+    entry = _RATES.get(key)
+    if entry and entry.long_context and inputs > entry.long_context[0]:
+        return "long:" + key
+    return key
 
 
-def _price_key(vendor: str, model: str) -> str:
+def _price_key(vendor: str, model: str, role: str = "planner", inputs: int = 0) -> str:
     if vendor in LOCAL_VENDORS or vendor in subscription.SUBSCRIPTION_ROUTES:
         return vendor
-    return f"{vendor}:{model}"
+    key = f"{vendor}:{model}"
+    if role == "decider" and key == DECISIONS_RATE.spec:
+        key = "decisions:" + key
+    return _tier(key, inputs)
 
 
 def parse_provider_spec(spec: str, *, key_env: str | None = None, base_url: str | None = None) -> ProviderSpec:
@@ -106,6 +110,20 @@ def parse_provider_spec(spec: str, *, key_env: str | None = None, base_url: str 
 
 class BudgetExceededError(RuntimeError):
     pass
+
+
+class ModelUnavailableError(BudgetExceededError):
+    code = "model_unavailable"
+
+    def __init__(self):
+        super().__init__("This model is no longer available. Choose a new model in Settings.")
+
+
+class PriceUnknownError(BudgetExceededError):
+    code = "price_unknown"
+
+    def __init__(self):
+        super().__init__("Model cost unknown. Choose a model with a known price.")
 
 
 class InterruptedPlannerReply(RuntimeError):
@@ -295,9 +313,12 @@ class BudgetGuard:
         # Subscription quota is gated separately. No API dollars reserved.
         if vendor in subscription.SUBSCRIPTION_ROUTES:
             return 0.0
+        if vendor in UNAVAILABLE:
+            raise ModelUnavailableError()
+        vendor = _tier(vendor, in_tok)
         if vendor not in MODEL_PRICING_PER_1M:
             self.price_unknown = True
-            raise BudgetExceededError("Model cost unknown. Choose a model with a known price.")
+            raise PriceUnknownError()
         in_rate, out_rate = MODEL_PRICING_PER_1M[vendor]
         return (max(0, in_tok) * in_rate + max(0, out_tok) * out_rate) / 1_000_000.0
 
@@ -320,7 +341,7 @@ class BudgetGuard:
         model: str = "",
         role: str = "planner",
     ) -> BudgetReservation:
-        pricing = _price_key(vendor, model)
+        pricing = _price_key(vendor, model, role, max_in_tok)
         est_usd = self.estimate_usd(pricing, max_in_tok, max_out_tok)
         # Never count on a hit. Reserve up to the full input at the write rate.
         if pricing in CACHE_RATES and (write := CACHE_RATES[pricing][1]) is not None:
@@ -365,7 +386,7 @@ class BudgetGuard:
                 or min(cache_read, cache_creation) < 0 or cache_read + cache_creation > in_tok):
             self.mark_usage_unknown(res)
             return
-        pricing = _price_key(res.vendor, res.model)
+        pricing = _price_key(res.vendor, res.model, res.role, in_tok)
         read_rate, write_rate = CACHE_RATES.get(pricing, (None, None))
         if (cache_read and read_rate is None) or (cache_creation and write_rate is None):
             self.price_unknown = True
@@ -697,6 +718,9 @@ class OpenAICompatibleAdapter(_SSEAdapter):
         }
         if self.spec.vendor == "openai" and self.endpoint_url() == f"{DEFAULT_BASE_URLS['openai']}/chat/completions":
             payload["stream_options"] = {"include_usage": True}
+            if self.spec.full_name in _RATES:
+                payload.pop("temperature")
+                payload["max_completion_tokens"] = payload.pop("max_tokens")
         return headers, payload
 
     def _decode(self, chunk: dict) -> tuple[str, bool]:
@@ -761,7 +785,6 @@ class AnthropicAdapter(_SSEAdapter):
         payload = {
             "model": self.spec.model,
             "max_tokens": _MAX_OUTPUT_TOKENS,
-            "temperature": 0.0,
             "stream": True,
             "system": [{"type": "text", "text": system,
                         "cache_control": {"type": "ephemeral", "ttl": "5m"}}] if cacheable else system,
@@ -819,7 +842,7 @@ class GeminiAdapter(_SSEAdapter):
         payload = {
             "system_instruction": {"parts": [{"text": system}]},
             "contents": [{"role": "user", "parts": parts}],
-            "generationConfig": {"temperature": 0.0, "maxOutputTokens": _MAX_OUTPUT_TOKENS},
+            "generationConfig": {"maxOutputTokens": _MAX_OUTPUT_TOKENS},
         }
         return {"x-goog-api-key": key}, payload
 
@@ -979,6 +1002,10 @@ class ModelRouter:
         self.last_timing: dict[str, Any] | None = None
         self.before_planner_turn: Callable[[], Awaitable[None]] | None = None
         self.on_planner_success: Callable[[str], Awaitable[None]] | None = None
+
+    @property
+    def primary_unavailable(self) -> bool:
+        return bool(self.specs and self.specs[0].full_name in UNAVAILABLE)
 
     @property
     def primary_price_unknown(self) -> bool:

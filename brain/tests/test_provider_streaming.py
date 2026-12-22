@@ -218,7 +218,7 @@ class PlannerStreaming(unittest.IsolatedAsyncioTestCase):
                                  {"include_usage": True} if vendor == "openai" else None)
 
     def test_only_static_anthropic_block_is_cached_and_write_cost_reserved(self):
-        spec = parse_provider_spec("anthropic:claude-sonnet-4-20250514")
+        spec = parse_provider_spec("anthropic:claude-sonnet-5-6")
         adapter = ModelRouter([spec]).adapters[0]
         _, payload = adapter._request("private", "static", b"frame")
         self.assertEqual(payload["system"], [{"type": "text", "text": "static",
@@ -226,7 +226,7 @@ class PlannerStreaming(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("cache_control", json.dumps(payload["messages"]))
         self.assertEqual(payload["messages"][0]["content"][0]["text"], "private")
         with self.assertRaises(BudgetExceededError):
-            BudgetGuard(max_usd=3.74).reserve(spec.vendor, 1_000_000, 0, model=spec.model)
+            BudgetGuard(max_usd=2.49, max_tokens=1_000_000).reserve(spec.vendor, 1_000_000, 0, model=spec.model)
 
     async def test_invalid_or_unpriced_cache_usage_holds_reservation(self):
         for details in ({"cached_tokens": 8}, {"cache_write_tokens": 1}):

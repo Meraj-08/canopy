@@ -216,7 +216,7 @@ class TestRoutinesAndRouter(unittest.IsolatedAsyncioTestCase):
                 yield ""  # pragma: no cover
 
         from planner_fixture import FakeAdapter
-        router = ModelRouter([parse_provider_spec("openai:gpt-5"), parse_provider_spec("ollama:fixture")])
+        router = ModelRouter([parse_provider_spec("openai:gpt-6.2-sol"), parse_provider_spec("ollama:fixture")])
         router.adapters[1] = FakeAdapter(router.specs[1])
         router.adapters[0] = BrokenAdapter(router.specs[0])
         provider, lines, _ = await router.stream_plan(prompt="test failover")
@@ -224,7 +224,7 @@ class TestRoutinesAndRouter(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(len(lines) >= 2)
 
         tight = BudgetGuard(max_usd=0.001)
-        tight.record("openai:gpt-5", 1000, 1000)
+        tight.record("openai:gpt-6.2-sol", 1000, 1000)
         with self.assertRaises(BudgetExceededError):
             tight.check_before_call()
 
