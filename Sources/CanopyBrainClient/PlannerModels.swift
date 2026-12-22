@@ -94,13 +94,17 @@ public struct PlannerProviderReport: Decodable, Equatable, Sendable {
 public enum PlannerProviderUtility {
     public enum Action: String, Sendable { case status, models, login }
 
+    static func searchPath(_ path: String) -> String {
+        let paths = path.split(separator: ":").filter { $0.hasPrefix("/") }
+        return paths.isEmpty ? "/usr/bin:/bin" : paths.joined(separator: ":")
+    }
+
     static func helperEnvironment(for plan: BrainLaunchPlan) -> [String: String] {
         var environment = [String: String]()
         for key in ["HOME", "PATH", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "XDG_CONFIG_HOME"] {
             if let value = getenv(key) { environment[key] = String(cString: value) }
         }
-        let paths = (environment["PATH"] ?? "").split(separator: ":").filter { $0.hasPrefix("/") }
-        environment["PATH"] = paths.joined(separator: ":")
+        environment["PATH"] = searchPath(environment["PATH"] ?? "")
         environment["PYTHONPATH"] = plan.brainSourcePath
         environment["PYTHONNOUSERSITE"] = "1"
         return BrainProcessManager.pythonEnvironment(environment, executablePath: plan.executablePath)

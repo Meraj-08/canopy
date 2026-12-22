@@ -17,6 +17,7 @@ public struct ModelConnection: Decodable, Identifiable, Equatable, Sendable {
         case signedOut = "signed_out", limitReached = "limit_reached", wrongVersion = "wrong_version"
         case keyUnknown = "key_unknown", keyMissing = "key_missing", keyUnverified = "key_unverified"
         case billingUnverified = "billing_unverified", quotaUnknown = "quota_unknown"
+        case modelUnavailable = "model_unavailable"
         case modelUnverified = "model_unverified", localUnverified = "local_unverified"
         case accessDenied = "access_denied", noModel = "no_model"
     }
@@ -33,11 +34,12 @@ public struct ModelConnection: Decodable, Identifiable, Equatable, Sendable {
     public let detail: String
     public let models: [String]
     public let providerSpec: String?
+    public let resetAt: Int?
     public var id: String { routeID }
 
     enum CodingKeys: String, CodingKey {
         case routeID = "route_id", signedIn = "signed_in", keyStored = "key_stored"
-        case providerSpec = "provider_spec"
+        case providerSpec = "provider_spec", resetAt = "reset_at"
         case name, recipient, local, installed, usable, code, detail, models
     }
 
@@ -112,9 +114,11 @@ public struct ModelConnectionReport: Sendable {
         } else if let plan = rows.first(where: { !$0.local && ($0.usable || $0.needsCreditAgreement) }) {
             recommended = plan
             recommendationReason = "You’re already signed in."
-        } else if let key = rows.first(where: { $0.keyStored == true && $0.code == .keyUnverified }) {
+        } else if !rows.contains(where: { $0.code == .limitReached }),
+                  !rows.contains(where: { $0.code == .modelUnavailable }),
+                  let key = rows.first(where: { $0.keyStored == true && $0.code == .keyUnverified }) {
             recommended = key
-            recommendationReason = "You’ve already saved a key."
+            recommendationReason = "You’ve saved a key. You pay per use."
         } else {
             recommended = nil
             recommendationReason = nil
@@ -127,6 +131,7 @@ struct ConnectionRequest: Encodable, Sendable {
     let managed_billing: Bool
     let stored_keys: [String: Bool]
     let verified_local: [String: [String]]
+    var saved_api_model: String? = nil
 }
 
 public enum ModelConnectionError: Error, Equatable {

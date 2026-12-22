@@ -26,6 +26,7 @@ public actor ModelConnectionService {
         checkOnline: ModelAccountCheck? = nil,
         creditsApprovedFor: ModelAccountCheck? = nil,
         verifiedLocal: [String: [String]] = [:],
+        savedAPIModel: PlannerModelSelection? = nil,
         answered: PlannerModelSelection? = nil
     ) async throws -> ModelConnectionReport {
         cancel()
@@ -38,7 +39,8 @@ public actor ModelConnectionService {
                 check_online: checkOnline?.rawValue,
                 managed_billing: checkOnline != nil && creditsApprovedFor == checkOnline,
                 stored_keys: accounts.compactMapValues(presence),
-                verified_local: verifiedLocal
+                verified_local: verifiedLocal,
+                saved_api_model: savedAPIModel?.providerSpec
             )
             let data = try await Self.run(request, root: root)
             try Task.checkCancellation()
@@ -60,6 +62,18 @@ public actor ModelConnectionService {
         }
     }
 
+    static func send(_ input: Data, to handle: FileHandle) throws {
+        guard fcntl(handle.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else {
+            throw ModelConnectionError.helperUnavailable
+        }
+        do {
+            try handle.write(contentsOf: input)
+            try handle.close()
+        } catch {
+            throw ModelConnectionError.helperUnavailable
+        }
+    }
+
     private static func run(_ request: ConnectionRequest, root: URL) async throws -> Data {
         let input = try JSONEncoder().encode(request)
         guard input.count <= 65536 else { throw ModelConnectionError.requestTooLarge }
@@ -77,7 +91,12 @@ public actor ModelConnectionService {
         try Task.checkCancellation()
         try process.run()
         let stop: @Sendable () -> Void = {
-            if process.isRunning { process.terminate() }
+            guard process.isRunning else { return }
+            process.terminate()
+            // Allow the Python signal handler to reap its own tools before escalation.
+            DispatchQueue.global().asyncAfter(deadline: .now() + 2) {
+                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+            }
         }
         let deadline = DispatchWorkItem(block: stop)
         DispatchQueue.global().asyncAfter(deadline: .now() + 20, execute: deadline)
@@ -89,8 +108,7 @@ public actor ModelConnectionService {
         }
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
-            try stdin.fileHandleForWriting.write(contentsOf: input)
-            try stdin.fileHandleForWriting.close()
+            try send(input, to: stdin.fileHandleForWriting)
             var data = Data()
             while let chunk = try stdout.fileHandleForReading.read(upToCount: 16384), !chunk.isEmpty {
                 guard data.count + chunk.count <= 4_194_304 else { throw ModelConnectionError.invalidReport }
@@ -98,7 +116,7 @@ public actor ModelConnectionService {
             }
             process.waitUntilExit()
             try Task.checkCancellation()
-            guard process.terminationStatus == 0 else { throw ModelConnectionError.helperUnavailable }
+            guard process.terminationStatus == 0, !data.isEmpty else { throw ModelConnectionError.helperUnavailable }
             return data
         } onCancel: { stop() }
     }

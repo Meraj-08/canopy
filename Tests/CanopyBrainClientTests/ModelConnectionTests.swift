@@ -125,3 +125,66 @@ struct ModelConnectionTests {
         }
     }
 }
+
+extension ModelConnectionTests {
+    @Test func searchPathNeverFallsBackToCurrentDirectory() {
+        #expect(PlannerProviderUtility.searchPath(".::relative") == "/usr/bin:/bin")
+        #expect(PlannerProviderUtility.searchPath(":/one:bin:/two") == "/one:/two")
+    }
+
+    @Test func exhaustedPlanDoesNotPromotePaidKey() throws {
+        let exhausted = plan.replacingOccurrences(of: "billing_unverified", with: "limit_reached")
+            .replacingOccurrences(of: #""models":"#, with: #""reset_at":1800000000,"models":"#)
+        let report = try decode([exhausted, saved])
+        #expect(report.recommended == nil)
+        #expect(report.connections.first?.resetAt == 1800000000)
+        #expect(report.connections.last?.keyStored == true)
+    }
+
+    @Test func helperExitingBeforeReadDoesNotCrashApp() throws {
+        let process = Process()
+        let input = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+        process.standardInput = input
+        try process.run()
+        process.waitUntilExit()
+        #expect(throws: ModelConnectionError.helperUnavailable) {
+            try ModelConnectionService.send(Data("{}".utf8), to: input.fileHandleForWriting)
+        }
+    }
+
+    @Test func newerScanReapsUnresponsiveHelper() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let launcher = root.appendingPathComponent(".venv/bin/python3")
+        try FileManager.default.createDirectory(at: launcher.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let script = #"""
+        #!/bin/sh
+        /bin/cat >/dev/null
+        if [ ! -f started ]; then
+            trap '' TERM
+            echo $$ > started
+            exec /bin/sleep 12
+        fi
+        printf '%s' '{"schema_version":1,"state":"no_model","connections":[]}'
+        """#
+        try Data(script.utf8).write(to: launcher)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: launcher.path)
+        let service = ModelConnectionService(repoRoot: root) { _ in nil }
+        let first = Task { try await service.discover() }
+        defer { first.cancel() }
+        let marker = root.appendingPathComponent("started")
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !FileManager.default.fileExists(atPath: marker.path), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let text = try String(contentsOf: marker, encoding: .utf8)
+        let pid = try #require(Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)))
+        let start = ContinuousClock.now
+        let second = try await service.discover()
+        #expect(!second.hasUsableModel)
+        await #expect(throws: CancellationError.self) { try await first.value }
+        #expect(ContinuousClock.now - start < .seconds(8))
+        #expect(kill(pid, 0) == -1)
+    }
+}
