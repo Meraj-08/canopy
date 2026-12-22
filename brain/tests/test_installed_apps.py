@@ -190,7 +190,7 @@ class InstalledApps(GeneralActFixture):
                 self.assertEqual([c["args"]["target"] for c in self.commands], ["Safari", "Calendar"])
 
     async def test_standalone_refusal_needs_no_lookup_or_planner(self):
-        for goal in ("Zed mat kholo", "Zed मत खोलो", "नोट्स मत खोलो", "Zed nahin kholo",
+        for goal in ("Zed mat kholo", "Zed मत खोलो", "नोट्स मत खोलो", "“Notes” mat kholo", "Zed nahin kholo",
                      "Zed na kholo", "Zed नहीं खोलो", "never open Notes", "Please don't open Zed",
                      "dont open Zed", "don’t open Zed", 'do not open "Zed Studio"'):
             with self.subTest(goal=goal):

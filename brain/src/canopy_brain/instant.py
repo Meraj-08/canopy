@@ -95,9 +95,12 @@ _NO_KHOLO = r"(?:mat|मत|nahi|nahin|नहीं|na) (?:kholo|kholna|खो�
 _PRONOUNS = {"", "it", "that", "this", "इसे", "isko", "ise", "anything", "anything else", "कुछ", "kuch"}
 
 
+_LAUNCH_QUOTES = str.maketrans({'’': "'", '“': '"', '”': '"'})
+
+
 def only_refuses_open(text: str) -> bool:
     """Only a complete, standalone refusal can bypass the planner."""
-    text = text.strip().rstrip(".!।").casefold().replace("’", "'")
+    text = text.strip().rstrip(".!।").casefold().translate(_LAUNCH_QUOTES)
     match = re.fullmatch(rf"(?:please )?(?:{_NO_OPEN} (.+)|(.+) {_NO_KHOLO})", text)
     if not match:
         return False
@@ -108,7 +111,7 @@ def only_refuses_open(text: str) -> bool:
 
 def open_conflicts_with_request(goal: str, target: str) -> bool:
     """Constrain launches only. Never infer a prohibition from unrelated verbs."""
-    text = " ".join(goal.casefold().replace("’", "'").split())
+    text = " ".join(goal.casefold().translate(_LAUNCH_QUOTES).split())
     wanted = (_resolve_app(target) or target).casefold()
     aliases = {wanted} | {k for k, v in APP_ALIASES.items() if v.casefold() == wanted}
 
