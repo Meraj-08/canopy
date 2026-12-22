@@ -22,7 +22,7 @@ public struct AmbiguousAppChoice: Identifiable, Equatable, Sendable {
               candidates.filter({ $0.localizedCaseInsensitiveCompare(name) == .orderedSame }).count == 1
         else { return nil }
         let goal = "Open \"\(name)\""
-        guard !RequestSecrets.blocks(goal), OpenGoalReview.check(goal, isPrivate: false) == .unchanged else { return nil }
+        guard RequestGuard.allows(goal), OpenGoalReview.check(goal, isPrivate: false) == .unchanged else { return nil }
         return goal
     }
 }
