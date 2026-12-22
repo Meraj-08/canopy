@@ -423,7 +423,9 @@ Direct commands are a real feature. They run on this Mac, cost nothing and send 
   - Two or more matches: "Which one do you mean?" with up to 5 names, shown on this Mac only and never saved in History. The answer is checked again as a new request. None: "I can't find an app called {name} on this Mac."
   - Never a path, web address, script, installer, disk image or an app outside those folders. Rule S21 applies, and opening an app approves nothing that follows.
   - The result says whether the app was opened or already open, and whether its window came forward.
-  - "Which one" and "can't find" are finished answers. Nothing was opened, and no model is asked to guess.
+  - "Which one" is a finished answer. Nothing was opened, and no model is asked to guess.
+  - "Can't find" without a model is finished too. With a model connected, the user's whole request goes to it once, and it may then open only an app whose name stands word for word in the user's own sentence.
+  - A question such as "open Notes?" is not a command, so Pip does nothing by itself.
   - The list of installed apps never goes to an online model. A name the user typed may.
 - **Several times:** after each press Pip checks that something changed. It stops early if nothing changed, the button is gone, or a new dialog appears: "Pressed 3 of 5 times. The button is gone." The first press follows the normal rules. **From the second press on it asks every time**, whatever the button is called, because a press is never proof that it worked. The question shows its place, for example "2 of 5", and **Don't allow** ends the rest.
 - **Who supplies the count:** the brain sends two optional numbers, index and total, taken only from the user's own sentence. The Mac's card shows them. They never lower a risk or skip a question. If they are missing or make no sense (index above total, total above 20), the card leaves them out and still asks.
@@ -432,6 +434,7 @@ Direct commands are a real feature. They run on this Mac, cost nothing and send 
 - **Result:** the normal result line plus "Done on this Mac, no model used."
 - **What works without one** opens this list, with examples that fill the field and do not run.
 - **All or nothing (rule S23):** Pip acts by itself only when it understood the whole request and nothing in it is conditional. With leftover words, "if", "wait" or "ask me first", it does not take even the first step. The whole request goes to the model.
+- **"Don't open X" refuses only X.** This applies when a model plans the request. "Don't open Notes, open Safari" opens Safari and never Notes. A "not" on any other verb, or inside text to be written, never blocks opening an app: "open Mail and draft a reply, don't send it" may open Mail, and sending still asks. If only "it" is refused and no app is clearly asked for, nothing opens. The exact table, in English, Hindi and Hinglish, is at the end of [the open-app contract](docs/spec/open-app-contract.md).
 - Not understood and no model: "Pip needs a model for this", with the text kept. Nothing was done. Pip never guesses.
 - In onboarding step 4 without a model, the first example still works, because it is two direct commands. The Guide example is hidden.
 - With a model connected, fully understood direct commands still run first and without it.
@@ -635,6 +638,7 @@ These cannot be traded for speed, looks or a benchmark. "Exists" names a test at
 | canopy-105 | C4 part 1: voice | `Sources/CanopySpeech/`, `audio/`, `multilingual.py` |
 | canopy-106 | C2 part 1: activity screen | `TelemetryDashboardView.swift`, `RunHistory.swift` |
 | canopy-107 | A1: design kit | listed in A1 |
+| canopy-99 | B2 part 1: Settings views | new `Sources/Canopy/Settings/` only |
 
 **Screens, in starting order.** Each starts from A1's first checkpoint and works **only in its new folder** with the shared types below. It takes over its old files and connects to the live session when its wave begins. Until then it shows nothing in the app, and its example data lives in tests only.
 
@@ -647,7 +651,7 @@ These cannot be traded for speed, looks or a benchmark. "Exists" names a test at
 | 5 | C5 part 1, Watch and Guide views | `Sources/Canopy/WatchGuide/` | `watch-*` |
 | 6 | C2 part 2, History | `Sources/Canopy/History/` | `history` |
 
-Five Swift builders are active now (93, 104, 105, 106, 107), so one screen can start at A1's checkpoint and the next as each of 107, 106 and 105 finishes.
+B2 part 1 has started with canopy-99. Never more than six packages build Swift at once; the next screen starts when one of them finishes. canopy-1 keeps the count.
 
 **Shared types.** One new file, `Sources/CanopyBrainClient/UIContract.swift`, committed by canopy-107 with its first checkpoint and owned by A4 afterwards. A4 fills it from the live session. The file is the authority; the text below shows its names, without the public initialisers. A step on screen is `TaskStepItem`, because `TaskStep` is already the brain's message (`BrainConnection.swift:41`).
 
@@ -721,8 +725,8 @@ Split of the 20 packages by lead agent: Codex 10 (A2, A3, A4, A5, A6, B2, B4, B6
 
 **A6. Speed, cost and direct commands** · Codex, canopy-103 · L · needs: base
 - Owns: `recovery.py`, `task_progress.py`, `adaptive.py`, `decider.py`, new `benchmarks/speed/`; their tests. Also `instant.py` and `dispatch.py`, and the `open` reply handling in `server.py` after A3 is merged. Proposed extension: `instant_shortcuts.py`, `streaming_risk.py`, `goal_check.py`, `telemetry.py`.
-- Does: section 5.5, brain side, and the "New" rows of 3.10: named buttons, counted presses and continued scrolling. For opening apps, Python only sends the name the user said; it never looks through folders.
-- Checks: a before and after table on the five fixture tasks: at least 40% fewer tokens and 30% fewer calls, with the same completions and no wrong or repeated action. `press "Load more" 5 times` presses exactly 5 times when each press changes something, and stops early with the right message when one does not. Every press after the first asks. A counted "Send" asks from the first. The brain sends index and total with each press. Rule S23 holds for canopy-95's example, 'open Notes then press "Draft", wait for my confirmation first', and its Hindi and Hinglish versions: no step is sent without the model. The Hindi and Hinglish wording is reviewed by a speaker. Safety tests unchanged. The report says what is unproven live.
+- Does: section 5.5, brain side, and the "New" rows of 3.10: named buttons, counted presses and continued scrolling. For opening apps, Python only sends the name the user said; it never looks through folders. It also refuses a model's proposal to open an app the user said not to open.
+- Checks: a before and after table on the five fixture tasks: at least 40% fewer tokens and 30% fewer calls, with the same completions and no wrong or repeated action. `press "Load more" 5 times` presses exactly 5 times when each press changes something, and stops early with the right message when one does not. Every press after the first asks. A counted "Send" asks from the first. The brain sends index and total with each press. Rule S23 holds for canopy-95's example, 'open Notes then press "Draft", wait for my confirmation first', and its Hindi and Hinglish versions: no step is sent without the model. The Hindi and Hinglish wording is reviewed by a speaker. Every row of the "must be allowed" and "must be refused" table in the open-app contract is a test. Safety tests unchanged. The report says what is unproven live.
 - Screenshots: none. Python only.
 
 **A7. Everyday comparison kit** · Agy · M · needs: branch at `9e35f3f`
@@ -738,7 +742,7 @@ Split of the 20 packages by lead agent: Codex 10 (A2, A3, A4, A5, A6, B2, B4, B6
 - Checks: with a separate settings store, quitting at each step resumes there. Finished or skipped never opens again. Every old saved state in 3.1 migrates as written. No sharing, pointer or voice choice turns on without a click. No Freefall code or wording remains in the new files. **Stale status fix:** `readiness.json` is written today only at launch and when Canopy comes to the front, so it can still say "missing" after a permission was granted. It must be rewritten within 2 s of any permission change while onboarding, Settings or a permission message is open, and again before each task. A test changes the status and reads the file. No checking in the background otherwise.
 - Screenshots: all 4 steps, the sheet, nothing found, checking, failed check, permission waiting, reopen needed, first task done and not done.
 
-**B2. Settings** · Codex · L · needs: A1, A2, A4
+**B2. Settings** · Codex, part 1 canopy-99 · L · needs: A1, A2, A4
 - Owns: new `Sources/Canopy/Settings/`, `SettingsView.swift`, `PlannerModelPicker.swift`, `PlannerModelCatalog.swift`, `AppNotes.swift`, `AppNotesSettings.swift`, `PointerToleranceSetting.swift`, `CanopyDiagnostics.swift`, `CanopyDiagnosticsView.swift`, `ClaudeExternalAgentView.swift`, `ClaudeExternalAgentController.swift`; their tests.
 - Checks: agreements to plans are read and removed through `Preferences`, one per company, and removing one stops that plan. Every row in 3.8 exists, saves and survives a restart in a separate store. Turning on "Keep everything on this Mac" disconnects an online model at once. A word test finds none of the banned words outside Advanced.
 - Screenshots: all seven sections, plus Model with nothing connected and Privacy with an online model.
@@ -895,7 +899,9 @@ How should you talk to Pip in Guide? Live voice is switched off now. Nothing in 
 
 These are canopy-100's estimates, **not measurements**: one question in a minute, 30 seconds of speech, a short answer, no history. More talking, silence that is sent, and longer tasks cost more. I checked the sums, not the price pages.
 
-**Recommendation: A for 1.0** (canopy-100 and canopy-1 agree). The words are shown before they are sent, like all voice typing. B can come later as a separate choice, off by default, with answers still in writing. Google's live models and OpenAI's always-on ones answer in sound and cost more, so they stay off. What the plans officially allow for this is still being checked.
+**Recommendation: A for 1.0** (canopy-100 and canopy-1 agree). The words are shown before they are sent, like all voice typing. B can come later as a separate choice, off by default, with answers still in writing. Google's live models and OpenAI's always-on ones answer in sound and cost more, so they stay off.
+
+**Why not live voice on a plan you already pay for:** canopy-100 found no company that documents a stable way for another app to open its own live voice stream on a personal plan. OpenAI's Codex has one marked experimental. Google and xAI offer voice inside their own tools only. So live voice would need an API key that you pay for by use. I have not re-read those pages.
 
 **If the user says yes to A:** C5 connects voice typing to Guide's written question, with no path to clicking or typing. B6 lets that question use the connected plan or key; today it works only with a Google key. Test English, Hindi and Hinglish separately before promising quality.
 

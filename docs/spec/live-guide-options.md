@@ -2,7 +2,23 @@
 
 22 December 2026 · Source review at `454c935` · Public documentation only
 
-**Recommendation (engineering judgment).** Restore push-to-talk first. Reuse local Whisper (`brain/src/canopy_brain/server.py:2036–2078`) and pass the final transcript to Guide’s written-question path (`realtime/hints.py:537–590`). Keep audio and pictures on the Mac. With cloud consent, only the question and instructions go to the named provider. This needs a Guide-specific bridge between the two sessions, with no action dispatch. For continuous speech, interruption and optional screen context, trial OpenAI Realtime mini next. Keep replies written. Test English, Hindi and Hinglish separately before promising quality.
+**Recommendation (engineering judgment).** Start with push-to-talk on the Mac and send the final written question through the plan the user already connected. Keep written replies. Offer local read-aloud only if the user enables it and the written-only product rule changes. For continuous voice with optional screen context, trial OpenAI Realtime mini separately with explicit API billing consent. Test English, Hindi and Hinglish separately.
+
+## Can Guide use a subscription for live voice?
+
+**Yes inside some vendors’ own tools.** I found no stable, documented way for Canopy to open its own continuous voice stream with guaranteed subscription billing. Native voice availability, an audio attachment and a third-party live connection are different permissions.
+
+| Vendor | Documented | Experimental or not stated |
+|---|---|---|
+| ChatGPT / Codex | [ChatGPT sign-in](https://developers.openai.com/codex/auth/) supports Codex subscriptions. [ChatGPT Voice](https://help.openai.com/en/articles/20001274-chatgpt-voice) has plan limits and can share usage with Codex. The [app-server README](https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md#local-realtime-calls) describes observing an already accepted Live call. | The official [protocol declarations](https://github.com/openai/codex/blob/main/codex-rs/app-server-protocol/src/protocol/common.rs#L1186-L1215) mark `thread/realtime/start`, `appendAudio` and `stop` experimental. [Opt-in](https://developers.openai.com/codex/app-server/) is required. No guarantee that third-party call creation, text-only output or charging against this user’s allowance works. Research candidate only. |
+| Google Antigravity | [CLI voice](https://antigravity.google/docs/cli/commands/voice/) supports two-way speech and separate dictation. Google assigns voice and dictation to [Antigravity plan quota](https://antigravity.google/docs/models/), even with a personal key active in the desktop app. | [ACP](https://antigravity.google/docs/ide/extensions/acp/) supports audio attachments. No documented live audio channel through ACP or assurance that an attached recording gets voice-mode billing. |
+| Grok Build | [Voice chat](https://docs.grok.com/build/agents-window/agent/voice-chat) requires account sign-in, excludes key-authenticated sessions and has a daily limit. Supported surfaces include the Agents Window, IDE, web and iOS. | No documented third-party live stream through the CLI or ACP, or per-minute allowance for Canopy. |
+
+### No online speech processing
+
+Proposed path at `454c935` under `brain/src/canopy_brain/`. Reuse `audio/stt.py:142–194` and `server.py:2036–2078` for local Whisper. Connect finalized text to a Guide-only, tools-disabled subscription turn (`providers.py:908–927`). The existing written path at `realtime/hints.py:537–590` calls Gemini by API key, so it needs a separate plan transport. Send only the consented question and necessary instructions to the named provider. Keep microphone samples and pictures local. Review sensitive text before sending. Stop at quota or missing consent, never switch to a key.
+
+For optional speech, read the displayed answer locally with [AVSpeechSynthesizer](https://developer.apple.com/documentation/avfaudio/avspeechsynthesizer) and a [downloaded Mac voice](https://support.apple.com/en-euro/guide/mac-help/mchlp2290/27/mac/27). Require offline verification, interrupt on speech or Stop, and fall back to text if a voice is missing. Keep provider audio blocked. **Incremental voice API cost is $0/min** after local setup. Text still uses plan quota and may incur agreed extras. This adds transcription and turn latency compared with streaming, but avoids exporting raw audio. A connected local text model would also keep the question on the Mac.
 
 ## What a minute might cost
 
