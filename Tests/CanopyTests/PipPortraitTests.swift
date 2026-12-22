@@ -12,6 +12,30 @@ struct PipPortraitTests {
         return NSBitmapImageRep(cgImage: try #require(renderer.cgImage))
     }
 
+    /// Largest difference in any channel, 0 to 255. Nil when the sizes or formats differ.
+    private func difference(_ a: NSBitmapImageRep, _ b: NSBitmapImageRep) -> Int? {
+        guard a.pixelsWide == b.pixelsWide, a.pixelsHigh == b.pixelsHigh, a.samplesPerPixel == b.samplesPerPixel,
+              a.bitsPerSample == 8, b.bitsPerSample == 8, a.bitsPerPixel == b.bitsPerPixel, a.bitmapFormat == b.bitmapFormat,
+              let left = a.bitmapData, let right = b.bitmapData else { return nil }
+        let width = a.pixelsWide * a.bitsPerPixel / 8
+        var largest = 0
+        for y in 0..<a.pixelsHigh {
+            for x in 0..<width {
+                largest = max(largest, abs(Int(left[y * a.bytesPerRow + x]) - Int(right[y * b.bytesPerRow + x])))
+            }
+        }
+        return largest
+    }
+
+    /// Rendering the same still pose twice can differ by up to 2 in a channel at
+    /// 1x and 1 at 2x, seen only for .working. Real changes measured far higher:
+    /// another resting pose 229, another activity 187, one degree of roll 129.
+    ///
+    /// This does not detect animation frames right at the start or end of a move.
+    /// They differ from the still pose by only 1 or 2. Check animation timing on
+    /// the values of `PipMotion.pose(at:)`, not on pixels.
+    private static let renderNoise = 2
+
     @Test(arguments: [1, 2])
     func nineCompactPortraitsStayDistinctAndMatchTheirDisclosures(scale: Int) throws {
         var model = CompanionModel()
@@ -137,12 +161,32 @@ struct PipPortraitTests {
                 scale: CGFloat(scale)
             )
             let actual = try render(CanopyHUDCloud(activity: activity), scale: CGFloat(scale))
-            #expect(actual.tiffRepresentation == expected.tiffRepresentation,
+            #expect(try #require(difference(actual, expected)) <= Self.renderNoise,
                     "Static CanopyHUDCloud(\(activity)) drifted from #24 still pose at \(scale)×")
             let portrait = try render(PipPortrait(activity: activity, thought: 0, sound: 0).scaleEffect(1.2),
                                       scale: CGFloat(scale))
-            #expect(portrait.tiffRepresentation == expected.tiffRepresentation,
+            #expect(try #require(difference(portrait, expected)) <= Self.renderNoise,
                     "Static PipPortrait(\(activity)) drifted from #24 still pose at \(scale)×")
+        }
+
+        // The tolerance must still catch every real change of a still pose.
+        let activities = [HUDActivity.working, .waiting, .stopped, .blocked, .unverified, .finished]
+        for (index, activity) in activities.enumerated() {
+            let motion = try #require(PipMotion(activity))
+            let still = motion.pose(at: 0, reduceMotion: true)
+            func image(_ motion: PipMotion, _ pose: PipMotion.Pose) throws -> NSBitmapImageRep {
+                try render(PipMotionPortrait(motion: motion, pose: pose).scaleEffect(1.2), scale: CGFloat(scale))
+            }
+            let expected = try image(motion, still)
+            // The first rest lasts 1.75 of the 3.2 units before the next one starts.
+            let resting = motion.pose(at: still.nextUpdate / 1.75 * 3.3)
+            var tilted = still
+            tilted.roll += 1
+            let neighbor = try #require(PipMotion(activities[(index + 1) % activities.count]))
+            for (change, other) in [("another resting pose", try image(motion, resting)), ("1° of roll", try image(motion, tilted)),
+                                    ("another activity", try image(neighbor, neighbor.pose(at: 0, reduceMotion: true)))] {
+                #expect(try #require(difference(other, expected)) > 100, "\(change) of \(activity) at \(scale)×")
+            }
         }
 
         // The obsolete .waiting cheek badge sat around (15.5, 7) from center.
