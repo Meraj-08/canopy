@@ -7,6 +7,8 @@ struct OnboardingScreen: Equatable {
     var models = OnboardingModels()
     var permissions = OnboardingPermissions()
     var task = OnboardingTask()
+    /// The shortcut actually registered by the session, including any fallback.
+    var registeredShortcut: AssistantShortcut?
 }
 
 /// One way to connect a model: the shared row, plus the facts the connection
@@ -25,6 +27,10 @@ struct OnboardingChoice: Identifiable, Equatable {
 
     var id: String { row.id }
     var modelName: String { model ?? row.name }
+    var displayName: String {
+        guard let model, model != row.name else { return row.name }
+        return "\(row.name) · \(model)"
+    }
     var company: String { row.company ?? "this Mac" }
 
     var detail: String {

@@ -58,12 +58,27 @@ struct OnboardingFlow: View {
     }
 }
 
+/// Row positions are relative to the content, so scrolling never resizes the viewport.
+struct ModelRowEdges: PreferenceKey {
+    static let space = "onboarding.modelContent"
+    static let defaultValue: [CGFloat] = []
+    static func reduce(value: inout [CGFloat], nextValue: () -> [CGFloat]) {
+        value.append(contentsOf: nextValue())
+    }
+
+    static func viewport(_ available: CGFloat, edges: [CGFloat]) -> CGFloat {
+        guard let last = edges.max(), last > available else { return available }
+        return edges.filter { $0 <= available }.max() ?? available
+    }
+}
+
 /// Pip beside the title. It stays put while the rest scrolls.
 struct OnboardingPage<Content: View>: View {
     let look: MascotExpression
     let title: String
     let text: String
     @ViewBuilder let content: Content
+    @KitState private var rowEdges: [CGFloat] = []
     @AccessibilityFocusState private var titleFocused: Bool
 
     var body: some View {
@@ -82,14 +97,19 @@ struct OnboardingPage<Content: View>: View {
             .padding(.horizontal, Theme.Space.xxl)
             .padding(.top, Theme.Space.s)
             .padding(.bottom, Theme.Space.l)
-            ScrollView {
-                VStack(alignment: .leading, spacing: Theme.Space.m) { content }
-                    .padding(.horizontal, Theme.Space.xxl)
-                    // Room for focus rings and the shadow of a card.
-                    .padding(.top, 3)
-                    .padding(.bottom, Theme.Space.l)
+            GeometryReader { area in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: Theme.Space.m) { content }
+                        .padding(.horizontal, Theme.Space.xxl)
+                        .padding(.top, 3)
+                        .padding(.bottom, Theme.Space.l)
+                        .coordinateSpace(name: ModelRowEdges.space)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .scrollIndicatorsFlash(trigger: rowEdges)
+                .frame(height: ModelRowEdges.viewport(area.size.height, edges: rowEdges))
+                .onPreferenceChange(ModelRowEdges.self) { rowEdges = $0 }
             }
-            .scrollBounceBehavior(.basedOnSize)
         }
         .onAppear { titleFocused = true }
     }
@@ -147,6 +167,9 @@ struct OnboardingFooter: View {
                 Button("Skip setup") { send(.skipSetup) }.buttonStyle(.canopyQuiet)
                     .help("Canopy won’t show this again by itself. Everything is in Settings.")
             }
+            if screen.step == .firstTask, let shortcut = screen.registeredShortcut, shortcut != .disabled {
+                Keycap(shortcut.title).fixedSize().accessibilityLabel("Shortcut, \(shortcut.title)")
+            }
             Spacer()
             main
         }
@@ -170,10 +193,15 @@ struct OnboardingFooter: View {
             if screen.models.working != nil {
                 primary("Continue", .next)
             } else {
-                Button("Skip for now") { send(.next) }.buttonStyle(.canopySecondary)
+                Button("Continue without a model") { send(.next) }.buttonStyle(.canopySecondary)
                     .help("Without a model, Pip can still follow direct commands, like “open Safari”.")
             }
-        case .permissions: primary("Continue", .next)
+        case .permissions:
+            if screen.permissions.all.allSatisfy({ $0.1 == .allowed }) {
+                primary("Continue", .next)
+            } else {
+                Button("Continue") { send(.next) }.buttonStyle(.canopySecondary)
+            }
         case .firstTask: task
         }
     }
@@ -189,7 +217,10 @@ struct OnboardingFooter: View {
         } else {
             Button("Finish without a task") { send(.finish) }.buttonStyle(.canopyQuiet)
             if screen.task.phase == .choosing {
-                primary("Start", .start(request)).disabled(request.text.isEmpty)
+                Button("Start") { send(.start(request)) }
+                    .buttonStyle(CanopyButtonStyle(kind: request.text.isEmpty ? .secondary : .primary))
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(request.text.isEmpty)
             }
         }
     }

@@ -11,13 +11,15 @@ struct OnboardingPermissionPage: View {
     var body: some View {
         OnboardingPage(look: look, title: OnboardingStep.permissions.title,
                        text: "macOS asks you to allow two things. You can change both later in System Settings.") {
+            let nextPermission = permissions.all.allSatisfy { $0.1 == .missing || $0.1 == .allowed }
+                ? permissions.all.first { $0.1 == .missing }?.0 : nil
             CardSection {
                 OnboardingPermissionRow(permission: .accessibility, state: permissions.accessibility,
-                                        why: "So Pip can find buttons, click and type", symbol: "accessibility", send: send)
+                                        why: "So Pip can find buttons, click and type", symbol: "accessibility", prominent: nextPermission == .accessibility, send: send)
                 RowDivider(inset: 60)
                 OnboardingPermissionRow(permission: .screenRecording, state: permissions.screenRecording,
                                         why: "So Pip can look at a window when names are not enough",
-                                        symbol: "macwindow", send: send)
+                                        symbol: "macwindow", prominent: nextPermission == .screenRecording, send: send)
             }
             if permissions.all.contains(where: { $0.1 == .needsReopen }) { OnboardingReopenCard(send: send) }
             ForEach(permissions.all, id: \.0) { permission, state in
@@ -66,6 +68,7 @@ struct OnboardingPermissionRow: View {
     let state: OnboardingPermission
     let why: String
     let symbol: String
+    var prominent = false
     let send: (OnboardingAction) -> Void
 
     var body: some View {
@@ -73,7 +76,8 @@ struct OnboardingPermissionRow: View {
             HStack(spacing: Theme.Space.s) {
                 if state != .missing { Tag(state.words, tone: state.tone) }
                 if state == .missing || state == .olderCopy {
-                    Button("Allow") { send(.allow(permission)) }.buttonStyle(.canopySecondary)
+                    Button("Allow") { send(.allow(permission)) }
+                        .buttonStyle(CanopyButtonStyle(kind: prominent ? .primary : .secondary))
                         .accessibilityLabel("Allow \(permission.rawValue)")
                 }
             }
@@ -104,7 +108,7 @@ struct OnboardingPermissionHelp: View {
 
     private func card(_ title: String, _ text: String, _ tone: Tone) -> some View {
         MessageCard(title, message: text, tone: tone) {
-            Button("Open System Settings") { send(.openSystemSettings(permission)) }.buttonStyle(.canopySecondary)
+            Button("Open System Settings") { send(.openSystemSettings(permission)) }.buttonStyle(.canopyPrimary)
                 .accessibilityLabel("Open System Settings for \(permission.rawValue)")
         }
     }
@@ -116,7 +120,7 @@ struct OnboardingReopenCard: View {
     var body: some View {
         MessageCard("Almost there", message: "macOS needs Canopy to reopen before this takes effect. We’ll come back to this step.",
                     tone: .caution, symbol: "arrow.clockwise") {
-            Button("Reopen Canopy") { send(.reopenCanopy) }.buttonStyle(.canopySecondary)
+            Button("Reopen Canopy") { send(.reopenCanopy) }.buttonStyle(.canopyPrimary)
         }
     }
 }
