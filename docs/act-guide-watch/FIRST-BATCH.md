@@ -29,10 +29,10 @@ Allow about 5 seconds for each result. A "finished" message in trials 2 to 5 is 
 
 ## Part 3: W12, one trial
 1. Press **Reset**. Tick **Editing the name or moving the window replaces the job**.
-2. Set Pip's mode to **Drive** first: changing the mode later would end the watch by itself. Then start a watch as above, but stay in Drive.
-3. In Pip, type `move WatchFixture to left` and send it. If Canopy asks, press **Allow once**. Then take your hands off the mouse and keyboard for 15 seconds.
-4. Expect the watch to close when the request starts, perhaps without a message. Pip must not say the export finished, even though the window shows a finished job about 6 seconds after it moves.
-5. If the window does not move, tell us. Do not improvise: we will give you the second method.
+2. Set Pip's mode to **Drive** first: changing the mode later would end the watch by itself. Click in the empty **Name of the next job** box, then start a watch as above, but stay in Drive and do not click the title bar.
+3. In Pip, type `type job B` and send it. Check the review is for Watch Fixture, then press **Allow once**. Then take your hands off the mouse and keyboard for 15 seconds.
+4. Expect the watch to close when the request starts, perhaps without a message. Pip must not say the export finished, even though the window shows a finished job about 6 seconds after the text appears.
+5. If "job B" does not appear in the box, tell us and leave the window as it is.
 6. Untick the checkbox.
 
 ## Part 4: A06, three trials

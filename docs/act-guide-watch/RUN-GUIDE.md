@@ -225,7 +225,7 @@ document opened by hand, containing nothing private.
 
 ### W12 Shared target
 - **Needs:** As W02, plus Drive.
-- **Steps:** Tick **Editing the name or moving the window replaces the job**. Select Drive before starting the watch, because changing the mode ends it. Then submit `move WatchFixture to left`. The row stays, but now belongs to a new job that finishes 6 seconds later. If Canopy cannot move this app, click into the name field and submit `type job B` instead.
+- **Steps:** Tick **Editing the name or moving the window replaces the job**. Select Drive before starting the watch, because changing the mode ends it. Click into the name field, start the watch, then submit `type job B` and approve it. The row stays, but now belongs to a new job that finishes 6 seconds later. `move WatchFixture to left` is not recognised without a planner.
 - **Evidence:** The watch ends before the change. The log shows `replaced_old_row_left_visible` for the watched job and `success` for a different one. Pip never reports that success.
 
 ## Group C: live, hosted model
