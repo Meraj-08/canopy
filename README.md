@@ -15,7 +15,7 @@
 
 - **Preview before acting.** Try a request without sending desktop input. Switch to Guide for help finding a control.
 - **Work in the background.** Ask Pip to scroll a supported document while you keep control of the pointer.
-- **Review proposed edits.** Inspect the target and text, then approve once or decline.
+- **Approve risky steps.** Reversible steps run on their own. Canopy asks before sending, deleting, paying, or anything it is unsure about.
 - **Check the result.** Open Task history to see what Canopy verified and return to the conversation.
 
 [Example requests](#example-requests) · [Models and tools](#models-voice-and-integrations) · [Evidence and limits](#evidence-and-limits)
@@ -97,7 +97,7 @@ The examples use recognized commands and need no model key. The demo planner can
 
 Choose **New Chat** or **Search conversations** in the sidebar. Type into **Send a message**. The mode menu travels with the draft, so check it before submitting. **Saved prompts…** loads reusable text for review. A history follow-up also returns to the draft for review.
 
-**Task history** links work back to the conversation. A **Verified** step has evidence for the observed effect. **Preview complete** describes a preview. **Uncertain** means check the app before retrying. On reopening history, a previously running task is marked **Interrupted**. Stop cancels pending work and cannot recall input that already took effect. Handle sending, deletion and payment yourself.
+**Task history** links work back to the conversation. A **Verified** step has evidence for the observed effect. **Preview complete** describes a preview. **Uncertain** means check the app before retrying. On reopening history, a previously running task is marked **Interrupted**. Stop cancels pending work and cannot recall input that already took effect. **Sent, not verified** means the input was delivered and something changed, but Canopy cannot prove the result. Canopy asks before a step that may send, delete or pay.
 
 <details>
 <summary>See Task history</summary>
@@ -273,7 +273,7 @@ This table describes documented features. It provides no parity, speed or safety
 | [OpenAI Skydive](https://help.openai.com/en/articles/20001745-using-skydive-on-mac-and-windows) | ChatGPT desktop on macOS 26+ and Windows, subject to plan and region. | Typed or spoken requests, on-screen guidance and permissioned actions. | Unverified. |
 | [HeyClicky](https://www.heyclicky.com/for-mac) | macOS 14.2+ and Windows 10+. | Desktop guidance and dictation. See the vendor for current features and access. | Unverified. |
 
-Canopy does not implement unrestricted desktop control, arbitrary coordinate clicks on the native planner path, or arbitrary browser and app integrations. Windows and Linux preview clients do not currently connect to the brain or stream frames. Bundled runtime staging is available, with clean-Mac install and upgrade still needing qualification. Updates are manual. [Preview client scope](docs/frame-recipients.md) · [Packaging and upgrade gates](docs/packaging.md).
+Canopy does not implement unrestricted desktop control. A click on an image point works only in Drive with a current shared window image, and always asks first. General presses and typing in ordinary apps have fixture coverage and still need qualification in real apps. Windows and Linux preview clients do not currently connect to the brain or stream frames. Bundled runtime staging is available, with clean-Mac install and upgrade still needing qualification. Updates are manual. [Preview client scope](docs/frame-recipients.md) · [Packaging and upgrade gates](docs/packaging.md).
 
 ## Development
 

@@ -21,7 +21,7 @@ For general planning, configure a provider in Settings before starting a session
 
 In Drive and Background, supported providers stream one command per line. Canopy can dispatch the first complete, approved command while the provider is still generating text. A partial line waits for a newline or a valid provider completion event. A disconnect cannot complete a partial command. Subscription planners return a batch, which is validated before the first command is considered. Guide and Dry Run remain previews.
 
-The risk check runs while the provider continues streaming. Canopy may check one extra line locally, then discards it. Only the first command can reach the safety gate and a single-use permit. An edit still requires its own review. Canopy must verify the effect against a fresh observation tagged with the dispatched command ID before planning another step. This also applies to batch planners and clients without task lifecycle events. A malformed stream after dispatch stops further planning, even if the first action took effect.
+The risk check runs while the provider continues streaming. Canopy may check one extra line locally, then discards it. Only the first command can reach the safety gate and a single-use permit. Canopy needs a fresh observation tagged with the dispatched command ID before planning another step. This also applies to batch planners and clients without task lifecycle events. A malformed stream after dispatch stops further planning, even if the first action took effect.
 
 A failed stream cannot switch providers after any text arrives. Stop cancels pending reads and checks. An interrupted request can leave its reservation against the session cap when final usage is unknown. Deliberately closing a stream after a prefix can charge the full output allowance against that cap. [Typed decisions](typed-decisions.md) are optional and share the session budget. A separate `serve --decider-allow-plan-age` opt-in allows a yes/no staleness veto using only elapsed planner milliseconds. Speculative lines never trigger a model request.
 
@@ -31,7 +31,7 @@ After a verified vertical scroll, “again” and “a little more” can repeat
 
 1. The client and brain authenticate using a per-launch owner token. Only one task runs per connection. A second request receives a busy error.
 2. The Mac sends the observed bundle and accessibility references. The planner receives sanitized labels without field values. The server drops speculative commands after the next step and requests a new observation through the client's post-action refresh.
-3. The native executor checks the application, session, command ID, action arguments, expiry and single-use permit. Supported actions include named launches, placement, accessible text updates, vertical scrolling, focus and allowlisted presentation controls, slider changes, and text navigation shortcuts. Arbitrary coordinate clicks are disabled.
+3. The native executor checks the application, session, command ID, action arguments, expiry and single-use permit. Supported actions include named launches, placement, accessible text updates, vertical scrolling, focus and allowlisted presentation controls, slider changes, and text navigation shortcuts. Sessions with general actions add the steps described in [Which steps ask first](#which-steps-ask-first).
 4. The client returns `action.result` with the same session and command ID. A positive acknowledgement needs both `verified` and evidence. A detached client, preview, denial, unsupported action or unverified mutation cannot establish success.
 5. The planner can reassess at most two stale reference failures explicitly rejected before input. A timeout, ambiguous effect or unexpected application switch ends the attempt. The general planner has a ten-turn, 90-second limit and a 12-second action timeout.
 
@@ -39,7 +39,25 @@ The macOS app negotiates `task.started` and tags each updated Accessibility snap
 
 For explicit app-switch sequences, Canopy checks the requested order before dispatch and compares the observed bundle IDs after each activation. For other goals, a separate model request assesses the verified receipts. Only a single `complete` verdict is accepted. The reviewer cannot issue actions. The same provider can handle both calls, so this verdict can still be wrong.
 
-Proposed text mutations pause for a single review. The client checks the same editor, selection, prior contents, window and process again before applying an approved edit. Approval expires after 30 seconds. Decline, expiry or target changes stop the task. Payments, sends and deletions still require manual handling.
+## Which steps ask first
+
+The Mac app and the brain agree on general actions with the `act.general.v1` capability. The Mac app classifies every general step just before input. The brain can raise a step to a question. Nothing from the brain, the model or the page can lower the result.
+
+| Result | Examples |
+| --- | --- |
+| Runs | Ordinary named controls such as Back, tabs, checkboxes and view menus. Reversible text in an ordinary field. Shortcuts such as copy and undo. |
+| Asks | Anything that may send, delete, pay, sign in or change permissions, in English, Hindi or Hinglish. Unlabeled or unknown controls. Return where it may submit. Every pixel click. |
+| Refused | Password and other secure fields, human-verification challenges, system-wide shortcuts, and targets that changed since they were observed. |
+
+A question covers one step on one target. Canopy checks the app, window and target again after approval. Decline, expiry, Stop, double Esc or taking over sends no input.
+
+Many presses have no known end state. When input was delivered and something changed, the receipt says **Sent, not verified** and the planner continues from a fresh observation. If a question was asked or time ran out and no change was seen, the effect is uncertain and the task ends. Canopy does not repeat it.
+
+Shortcuts, pop-up choices and pixel clicks need Drive. A pixel click also needs a current shared window image, a point that is not a listed control, and unchanged pixels. The question shows the image with the point marked.
+
+Current limits: scrolling needs one writable vertical scrollbar, controls that share a label can be refused as ambiguous, menu items that open submenus are refused, and a window showing a secure field is blocked. These paths are tested with fixtures, not in real third-party apps.
+
+Sessions without general actions keep the older policy: each text change pauses for one review, approval expires after 30 seconds, and payments, sends and deletions are left to you.
 
 Approving a live edit continues the same task. Emergency stop ends the session and invalidates pending reviews. Submitting the same request in a new session starts a new task and can repeat earlier work. Check the desktop before restarting.
 
