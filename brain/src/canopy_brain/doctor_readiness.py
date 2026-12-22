@@ -448,7 +448,7 @@ def build_actionable_fixes(
                 "provider",
                 "app_planner_key",
                 "Selected planner route is missing credentials in Canopy.app (keys are never read by doctor).",
-                "Open Canopy Settings > API Keys for the selected provider, or switch to a model on this Mac.",
+                "Open Canopy Settings > Models for the selected provider, or switch to a model on this Mac.",
             )
 
         if "speech_key" in issues:
@@ -457,7 +457,7 @@ def build_actionable_fixes(
                 "provider",
                 "app_speech_key",
                 "Selected transcription route is missing credentials in Canopy.app.",
-                "Choose local Whisper in Setup > Voice, or configure the selected transcription credential in Canopy Settings.",
+                "Choose local Whisper in Settings > Voice, or configure the selected transcription credential in Canopy Settings.",
             )
 
         if "planner_route" in issues or (
@@ -480,7 +480,7 @@ def build_actionable_fixes(
                 "provider",
                 "app_speech_route",
                 "Transcription route configuration needs review.",
-                "Choose a configured transcription route in Setup > Voice, or keep the microphone off and use typed input.",
+                "Choose a configured transcription route in Settings > Voice, or keep the microphone off and use typed input.",
             )
 
         shortcut_status = shortcut.get("status", "unknown")

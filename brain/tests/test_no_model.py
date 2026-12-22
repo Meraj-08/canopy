@@ -5,10 +5,26 @@ from contextlib import redirect_stderr
 from unittest.mock import patch
 
 from canopy_brain.cli import main
+from canopy_brain.doctor_readiness import build_actionable_fixes
 from canopy_brain.egress.catalog import MODEL_CATALOG
 from canopy_brain.protocol import ExecutionMode
 from canopy_brain.providers import BudgetExceededError, ModelRouter, ProviderSpec, parse_provider_spec
 from canopy_brain.server import BrainSession, CanopyBrainServer
+
+
+class DisconnectedCLI(unittest.TestCase):
+    def test_serve_without_provider_still_listens(self):
+        stderr = io.StringIO()
+        with (redirect_stderr(stderr), patch("canopy_brain.cli.take_lifeline", return_value=None),
+              patch.object(CanopyBrainServer, "serve_forever", autospec=True) as serve):
+            self.assertEqual(main(["serve"]), 0)
+        serve.assert_awaited_once()
+        self.assertEqual(serve.call_args.args[0].providers, [])
+        self.assertIn("no_model", stderr.getvalue())
+
+    def test_doctor_offers_connection(self):
+        fixes = build_actionable_fixes({"planner_recipient": "no_model"}, {})
+        self.assertTrue(any(f["id"] == "no_model" and "Settings > Models" in f["fix"] for f in fixes))
 
 
 class DisconnectedTests(unittest.IsolatedAsyncioTestCase):
@@ -46,7 +62,11 @@ class DisconnectedTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(exc.exception.code, 2)
 
     async def test_unknown_model_on_known_vendor_stops_before_send(self):
-        router = ModelRouter([parse_provider_spec("openai:unknown-model")])
+        session = BrainSession(providers=[parse_provider_spec("openai:unknown-model")])
+        router = session.router
+        out = await session.run_task("Describe the window")
+        self.assertEqual(out["provider_error"], "cost_unknown")
+        self.assertEqual(out["budget"]["cost_basis"], "unknown")
         with patch.object(router.adapters[0], "stream_lines") as send:
             with self.assertRaisesRegex(BudgetExceededError, "cost unknown"):
                 await router.stream_plan(prompt="test")

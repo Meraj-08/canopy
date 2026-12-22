@@ -69,6 +69,12 @@ MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
 }
 
 
+def _price_key(vendor: str, model: str) -> str:
+    if vendor in LOCAL_VENDORS or vendor in subscription.SUBSCRIPTION_ROUTES:
+        return vendor
+    return f"{vendor}:{model}"
+
+
 def parse_provider_spec(spec: str, *, key_env: str | None = None, base_url: str | None = None) -> ProviderSpec:
     if ":" not in spec:
         raise ValueError(f"Provider spec must be 'vendor:model', got {spec!r}")
@@ -297,8 +303,7 @@ class BudgetGuard:
         model: str = "",
         role: str = "planner",
     ) -> BudgetReservation:
-        route = f"{vendor}:{model}"
-        pricing = vendor if vendor in LOCAL_VENDORS | subscription.SUBSCRIPTION_ROUTES else route
+        pricing = _price_key(vendor, model)
         est_usd = self.estimate_usd(pricing, max_in_tok, max_out_tok)
         est_tok = max(0, max_in_tok) + max(0, max_out_tok)
         committed_usd = self.spent_usd + self.reserved_usd
@@ -337,8 +342,7 @@ class BudgetGuard:
             return
         self.reserved_usd = max(0.0, self.reserved_usd - res.reserved_usd)
         self.reserved_tokens = max(0, self.reserved_tokens - res.reserved_tokens)
-        route = f"{res.vendor}:{res.model}"
-        pricing = res.vendor if res.vendor in LOCAL_VENDORS | subscription.SUBSCRIPTION_ROUTES else route
+        pricing = _price_key(res.vendor, res.model)
         actual = self.estimate_usd(pricing, in_tok, out_tok, strict_cap=False)
         self.calls += 1
         self.input_tokens += max(0, in_tok)
@@ -916,6 +920,13 @@ class ModelRouter:
         self.last_timing: dict[str, Any] | None = None
         self.before_planner_turn: Callable[[], Awaitable[None]] | None = None
         self.on_planner_success: Callable[[str], Awaitable[None]] | None = None
+
+    @property
+    def primary_price_unknown(self) -> bool:
+        if not self.specs:
+            return False
+        primary = self.specs[0]
+        return _price_key(primary.vendor, primary.model) not in MODEL_PRICING_PER_1M
 
     def select_subscription(self, specs: list[ProviderSpec], *, managed_billing: bool = False) -> None:
         self.has_subscription = validate_subscription_chain(specs)

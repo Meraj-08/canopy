@@ -1092,11 +1092,19 @@ class BrainSession:
                             input_tokens=b.input_tokens + b.reserved_tokens, output_tokens=b.output_tokens)
         return task, self.route_digest(), usage, self.session_id, *task.checkpoint_target
 
-    def _no_model(self, task: TaskRecord) -> dict:
+    def _planner_blocker(self, task: TaskRecord) -> dict | None:
+        if not self.router.specs:
+            code = "no_model"
+            task.summary = "Pip needs a model. Connect a model to continue."
+        elif self.router.primary_price_unknown:
+            code = "cost_unknown"
+            self.budget.price_unknown = True
+            task.summary = "Model cost unknown. Choose a model with a known price."
+        else:
+            return None
         task.status = "blocked"
-        task.summary = "Pip needs a model. Connect a model to continue."
         return {"task": task.to_dict(), "results": [], "route": "planner",
-                "provider_error": "no_model", "budget": self.budget.report()}
+                "provider_error": code, "budget": self.budget.report()}
 
     async def resume_task(self, saved: tuple | None, request: str) -> dict:
         def blocked():
@@ -1112,8 +1120,8 @@ class BrainSession:
                 or self.has_secure_control() or self.observation_invalidated.is_set()
                 or self.scan_status != "complete" or self.transient_layer):
             return blocked()
-        if not self.router.specs:
-            return self._no_model(task)
+        if blocked_plan := self._planner_blocker(task):
+            return blocked_plan
         goal = task.text
         if request.strip().casefold() != "resume":
             correction = re.fullmatch(r"actually,? +(.+)", request.strip(), re.I)
@@ -1213,8 +1221,8 @@ class BrainSession:
                     "budget": self.budget.report(),
                 }
 
-        if not self.router.specs:
-            return self._no_model(task)
+        if blocked_plan := self._planner_blocker(task):
+            return blocked_plan
 
         # Only the preview path may use a complete batch from the model.
         if self.mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND):

@@ -30,7 +30,7 @@ from .external_claude import (
 )
 from .mcp_server import CanopyMCPServer
 from .protocol import ExecutionMode
-from .providers import BudgetGuard, DEFAULT_KEY_ENVS, parse_provider_spec
+from .providers import BudgetGuard, DEFAULT_KEY_ENVS, ProviderSpec, parse_provider_spec
 from .egress.policy import EgressViolation
 from .subscription import bridge
 from .qualification import (
@@ -428,6 +428,12 @@ def _cmd_doctor(
     return 1 if report["status"] == "blocked" else 0
 
 
+def _providers(chain: str | None) -> list[ProviderSpec]:
+    if not chain or not chain.strip():
+        return []
+    return [parse_provider_spec(spec) for spec in chain.split(",")]
+
+
 def _decision_config(args: argparse.Namespace) -> DecisionConfig:
     config = DecisionConfig(backend=args.decider, allow_text=args.decider_allow_text,
                             allow_paid=args.decider_allow_paid, timeout_s=args.decider_timeout,
@@ -438,7 +444,7 @@ def _decision_config(args: argparse.Namespace) -> DecisionConfig:
 
 
 async def _cmd_run(args: argparse.Namespace) -> int:
-    specs = [parse_provider_spec(p) for p in args.provider.split(",")] if args.provider is not None else []
+    specs = _providers(args.provider)
     mode = ExecutionMode(args.mode)
     session = BrainSession(
         providers=specs,
@@ -520,14 +526,14 @@ def main(argv: list[str] | None = None) -> int:
 
     p_run = sub.add_parser("run", help="Run a single request through Canopy Brain")
     p_run.add_argument("--text", required=True, help="Request in English, Hindi, or Hinglish")
-    p_run.add_argument("--provider", default=None, help="Comma-separated fallback chain. Cloud attempts may incur charges.")
+    p_run.add_argument("--provider", help="Comma-separated fallback chain. Cloud attempts may incur charges.")
     p_run.add_argument("--mode", default="dry-run", choices=["dry-run", "guide", "background", "drive"])
     p_run.add_argument("--max-cost", type=_max_cost, default=2.0, help="Estimated USD budget for this run")
 
     p_serve = sub.add_parser("serve", help="Start the local WebSocket brain server")
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", type=int, default=8765)
-    p_serve.add_argument("--provider", default=None)
+    p_serve.add_argument("--provider")
     p_serve.add_argument("--max-cost", type=_max_cost, default=2.0, help="Estimated USD budget for this server")
     p_serve.add_argument("--local-only", action="store_true", help="Block all remote outbound destinations")
 
@@ -592,7 +598,6 @@ def main(argv: list[str] | None = None) -> int:
 
     p_replay = sub.add_parser("replay", help="Print 7-clock timing table from a JSONL telemetry file")
     p_replay.add_argument("path", type=Path)
-
 
     p_qualify = sub.add_parser(
         "qualify",
@@ -693,7 +698,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "serve":
         lifeline = take_lifeline()
         try:
-            specs = [parse_provider_spec(p) for p in args.provider.split(",")] if args.provider is not None else []
+            specs = _providers(args.provider)
             decider = _decision_config(args)
             owner_token = os.getenv("CANOPY_OWNER_TOKEN")
             if decider.allow_text:
