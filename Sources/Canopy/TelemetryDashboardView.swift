@@ -111,6 +111,7 @@ public struct TelemetryDashboardView: View {
                         .overlay(Capsule().stroke(Look.danger, lineWidth: 1))
                 }
                 .buttonStyle(.plain)
+                .padding(1)
             }
         }
     }

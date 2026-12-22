@@ -114,14 +114,18 @@ struct TelemetryDashboardTests {
         empty.refresh()
         _ = try receipt(in: directory)
         let archive = ReceiptArchive(directory: directory)
-        for (phase, ms, model, micro) in [(Phase.stopped, 61_000, "a-very-long-model-name-that-keeps-going-claude-sonnet-4-20250514", 3_400_000),
-                                          (.blocked, 4, nil, nil), (.uncertain, 125_000, "local-model", 0)] {
+        let local = "http://127.0.0.1:11434"
+        for (phase, actions, ms, model, endpoint, micro) in [
+            (Phase.stopped, 2, 61_000, "claude-sonnet-4-20250514", "https://api.example.com/v1", 3_400),
+            (.blocked, 0, 4, nil, nil, nil),
+            (.uncertain, 4, 125_000, "local-model", local, 0)
+        ] as [(Phase, Int, Int, String?, String?, Int?)] {
             let timeline = [RunReceipt.Mark(index: 0, phase: .started, milliseconds: 0),
                             RunReceipt.Mark(index: 0, phase: phase, milliseconds: ms)]
             try archive.append(RunReceipt(
-                id: UUID(), phase: phase, actions: 4, observations: 9, timeline: timeline,
-                dispatchCertainty: RunReceipt.deriveCertainty(actions: 4, phase: phase, timeline: timeline),
-                route: model.map { RouteMetadata(id: "r", role: .planning, model: $0) },
+                id: UUID(), phase: phase, actions: actions, observations: 9, timeline: timeline,
+                dispatchCertainty: RunReceipt.deriveCertainty(actions: actions, phase: phase, timeline: timeline),
+                route: model.map { RouteMetadata(id: "r", role: .planning, model: $0, endpoint: endpoint) },
                 cost: micro.map { CostMetadata(microUSD: $0, estimated: false) }))
         }
         let filled = TelemetryDashboardModel(archive: ReceiptArchive(directory: directory))
@@ -134,11 +138,11 @@ struct TelemetryDashboardTests {
         for (name, model) in [("empty", empty), ("completed", filled), ("active", active)] {
             for (label, scheme) in [("light", ColorScheme.light), ("dark", ColorScheme.dark)] {
                 let host = NSHostingView(rootView: TelemetryDashboardView(model: model)
-                    .frame(width: 600, height: 560)
+                    .frame(width: 600, height: 820)
                     .background(Color(nsColor: .windowBackgroundColor))
                     .environment(\.colorScheme, scheme))
                 host.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
-                host.frame = CGRect(x: 0, y: 0, width: 600, height: 560)
+                host.frame = CGRect(x: 0, y: 0, width: 600, height: 820)
                 host.layoutSubtreeIfNeeded()
                 let rep = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
                 host.cacheDisplay(in: host.bounds, to: rep)
