@@ -2625,7 +2625,7 @@ final class LiveSessionController: ObservableObject {
             executor.gestureConsent = nil
         }
         let previousWrite = authority?.lastWriteTimestamp
-        pipWatch.beforeMutation(executor.observedTarget)
+        pipWatch.beforeCommand(action.kind, destination: executor.observedTarget)
         let result = await executor.execute(action, sessionID: sid, mode: activeMode, grant: grant)
         let completed = Date().timeIntervalSince1970
         let lastWrite = gate?.lastWriteTimestamp

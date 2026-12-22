@@ -206,8 +206,8 @@ final class PipWatchController: ObservableObject {
         if case .choosing = phase { dismiss() }
     }
 
-    func beforeMutation(_ destination: DesktopTarget?) {
-        guard let target else { return }
+    func beforeCommand(_ kind: String, destination: DesktopTarget?) {
+        guard kind != "inspect", kind != "verify", let target else { return }
         if destination == nil || destination?.pid == target.pid { unavailable() }
     }
 
@@ -266,7 +266,33 @@ final class PipWatchController: ObservableObject {
             var previousStart: ContinuousClock.Instant?
             while let started = self?.beginRead(token: token, end: end, previous: previousStart,
                                                target: target, current: current, stillEligible: stillEligible) {
-                let reading = await read(target, kind)
+                let sample = await read(target, kind)
+                @MainActor func validated(_ sample: PipWatchReading?) -> PipWatchReading? {
+                    guard let self, checkScope(token: token, target: target, current: current,
+                                               stillEligible: stillEligible) else { return nil }
+                    let observed = now()
+                    guard checkDeadline(observed, end: end) else { return nil }
+                    guard observed - started < .seconds(2), let sample, sample.continues(anchor) else {
+                        unavailable()
+                        return nil
+                    }
+                    return sample
+                }
+                guard var reading = validated(sample) else { return }
+                if anchor != nil, reading.signal != .running {
+                    // A scan can outlive the label it read. Confirm even when AX
+                    // notifications are unsupported, within the original deadline.
+                    self?.pendingChange = false
+                    let confirmation = await read(target, kind)
+                    guard let latest = validated(confirmation) else { return }
+                    guard self?.pendingChange == false,
+                          latest.signal == .failed || (reading.signal == .completed && latest.signal == .completed)
+                    else {
+                        self?.unavailable()
+                        return
+                    }
+                    reading = latest
+                }
                 guard let next = self?.accept(reading, anchor: anchor, kind: kind, token: token,
                                               started: started, end: end, hints: hints, target: target,
                                               current: current, stillEligible: stillEligible) else { return }
@@ -360,17 +386,10 @@ final class PipWatchController: ObservableObject {
         return started
     }
 
-    private func accept(_ reading: PipWatchReading?, anchor: PipWatchReading?, kind: PipWatchKind,
+    private func accept(_ reading: PipWatchReading, anchor: PipWatchReading?, kind: PipWatchKind,
                         token: UUID, started: ContinuousClock.Instant, end: ContinuousClock.Instant, hints: Bool,
                         target: DesktopTarget, current: @MainActor () -> DesktopTarget?,
                         stillEligible: PipWatchSession.Eligible) -> PipWatchReading? {
-        guard checkScope(token: token, target: target, current: current, stillEligible: stillEligible) else { return nil }
-        let observed = now()
-        guard checkDeadline(observed, end: end) else { return nil }
-        guard observed - started < .seconds(2), let reading, reading.continues(anchor) else {
-            unavailable()
-            return nil
-        }
         if reading.signal == .running {
             if anchor == nil { phase = .watching(kind) }
             var next = reading
@@ -392,7 +411,7 @@ final class PipWatchController: ObservableObject {
             let confirmed = verifyVerb(verb)
             guard checkScope(token: token, target: target, current: current, stillEligible: stillEligible),
                   checkDeadline(now(), end: end) else { return nil }
-            guard confirmed, now() - started < .seconds(2) else { unavailable(); return nil }
+            guard confirmed, !pendingChange, now() - started < .seconds(2) else { unavailable(); return nil }
         }
         if notification == .failureOnly && reading.signal == .completed {
             close(as: .ended(language.choose("Watch ended.", "निगरानी समाप्त हुई।", "Watch khatam ho gaya.")))

@@ -172,10 +172,19 @@ struct PipWatchReader: Sendable {
     }
 
     static func candidate(kind: PipWatchKind, labels: [String], alreadyMatched: Bool) throws -> PipWatchKind.Signal? {
-        let signals = Set(labels.compactMap(kind.signal))
-        guard !signals.isEmpty else { return nil }
-        guard signals.count == 1, !alreadyMatched else { throw Failure.unavailable }
-        return signals.first
+        // Title, description and value can update independently. An unknown status
+        // (including cancellation) must not disappear beside an old success label.
+        let fields = labels.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let canonical = fields.compactMap(kind.signal)
+        let extended = fields.compactMap(kind.extendedVerb)
+        guard !canonical.isEmpty || !extended.isEmpty else { return nil }
+        guard !alreadyMatched else { throw Failure.unavailable }
+        if !extended.isEmpty {
+            guard extended.count == fields.count, Set(extended).count == 1 else { throw Failure.unavailable }
+            return extended.first?.expected
+        }
+        guard canonical.count == fields.count, Set(canonical).count == 1 else { throw Failure.unavailable }
+        return canonical.first
     }
 
     static func clippedRegion(_ frame: CGRect, within clip: CGRect) throws -> CGRect? {
@@ -298,12 +307,7 @@ struct PipWatchReader: Sendable {
             guard Self.acceptsStatus(role: role, statusParent: statusParent, titlesProgress: linked != nil) else { return }
             let value = try attribute(node, kAXValueAttribute) as? String ?? ""
             let labels = [title, description, value]
-            let verbs = Set(labels.compactMap(kind.extendedVerb))
-            let canonical = try Self.candidate(kind: kind, labels: labels, alreadyMatched: match != nil)
-            guard verbs.isEmpty || (verbs.count == 1 && canonical == nil && match == nil) else {
-                throw Failure.unavailable
-            }
-            if let signal = canonical ?? verbs.first?.expected {
+            if let signal = try Self.candidate(kind: kind, labels: labels, alreadyMatched: match != nil) {
                 var display = CGDirectDisplayID()
                 var count: UInt32 = 0
                 guard clip.contains(frame),
@@ -320,7 +324,7 @@ struct PipWatchReader: Sendable {
                 match = PipWatchReading(
                     handle: .init(node, progress: linked, lineage: lineage, progressLineage: linkedLineage),
                     signal: signal, percent: percents.first, reportsStart: labels.contains(where: kind.reportsStart),
-                    verb: verbs.first
+                    verb: labels.compactMap(kind.extendedVerb).first
                 )
             }
             return
