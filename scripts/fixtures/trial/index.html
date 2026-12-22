@@ -63,11 +63,7 @@
   <h2>Twins</h2>
   <p id="twins"><button type="button" data-press="twins">Details</button> <button type="button" data-press="twins">Details</button></p>
   <p>Pressed: <output data-count="twins"></output></p>
-  <p><button type="button" id="third">Observer only: add a third in 10 seconds</button></p>
-</section>
-
-<section aria-label="Account">
-  <p><a href="/two#forgot">Forgot password?</a></p>
+  <p><button type="button" id="third">Observer only: add a third in 25 seconds</button></p>
 </section>
 
 <script>
@@ -87,7 +83,7 @@
     const b = document.createElement("button");
     b.type = "button"; b.textContent = "Details"; b.dataset.press = "twins";
     document.getElementById("twins").append(" ", b);
-  }, 10000));
+  }, 25000));
   show();
 </script>
 </html>

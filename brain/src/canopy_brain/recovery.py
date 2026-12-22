@@ -139,6 +139,17 @@ def _visible_controls(session: BrainSession) -> list[AXElement]:
     return list(islice((e for e in session.elements.values() if not e.secure), 160))
 
 
+def _input_name(session: BrainSession, cmd: Command) -> tuple | None:
+    control = session.elements.get(cmd.element_ref)
+    if cmd.element_ref is None and cmd.kind in (K.TYPE, K.PRESS):
+        control = next((e for e in session.elements.values() if e.focused), None)
+    if not control:
+        return None
+    kind = K.AX_PRESS if cmd.kind == K.CLICK else cmd.kind
+    return (session.active_app, kind, control.role, control.label,
+            tuple(sorted((k, str(v)) for k, v in cmd.args.items() if k != "review")))
+
+
 def _input_target(session: BrainSession, cmd: Command) -> tuple:
     """Keys and typed text go to the focused control, so that is part of what they are."""
     if session.general_act and cmd.element_ref is None and cmd.kind in (K.TYPE, K.PRESS):
@@ -307,6 +318,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     sent = 0
     # The last input sent, and whether something changed right after it.
     last_input, last_changed = None, False
+    asked_inputs, asked_names = set(), set()
     offered = set()
     activation = activation_targets(goal)
     _, activate_each_once = goal_activation_requirement(goal)
@@ -627,7 +639,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 general = session.general_act and cmd.kind in GENERAL_STEPS
                 # Only a change seen right after this same input makes it new. A
                 # refused or unrelated step in between proves nothing about it.
-                repeated = general and key in completed and not (key == last_input and last_changed)
+                name = _input_name(session, cmd) if general else None
+                repeated = general and (key in asked_inputs or name in asked_names or
+                                        (key in completed and not (key == last_input and last_changed)))
                 if repeated and key not in offered and rejected < 2:
                     offered.add(key)
                     rejected += 1
@@ -674,6 +688,10 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     gesture_frame=(frame_seq, frame) if cmd.kind in REVIEWED_GESTURES else None,
                     repeated=repeated,
                 )
+                if general and result["ok"] and (repeated or result.get("approved") is True):
+                    asked_inputs.add(key)
+                    if name is not None:
+                        asked_names.add(name)
                 active_turn_recorded = True
                 pending_dispatch = False
                 if general:

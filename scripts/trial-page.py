@@ -18,7 +18,7 @@ import urllib.request
 from pathlib import Path
 
 PAGES = Path(__file__).resolve().parent / "fixtures" / "trial"
-ROUTES = {"/": "index.html", "/two": "two.html", "/password": "password.html"}
+ROUTES = {"/": "index.html", "/two": "two.html", "/forgot": "forgot.html", "/password": "password.html"}
 STATE = Path(tempfile.gettempdir()) / f"canopy-trial-page-{os.getuid()}.json"
 MARK = "Canopy-Trial-Page"
 # The pages cannot load, connect or submit anywhere, even if one is edited.
@@ -72,7 +72,7 @@ def main():
         STATE.write_text(json.dumps({"pid": child.pid, "port": args.port}))
         for _ in range(50):
             if running():
-                print(f"Trial page:    http://127.0.0.1:{args.port}/\nPassword page: http://127.0.0.1:{args.port}/password")
+                print(f"Trial page:    http://127.0.0.1:{args.port}/\nAccount link:  http://127.0.0.1:{args.port}/forgot\nPassword page: http://127.0.0.1:{args.port}/password")
                 return 0
             if child.poll() is not None:
                 break

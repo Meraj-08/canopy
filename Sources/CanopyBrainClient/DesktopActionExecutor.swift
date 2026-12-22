@@ -81,6 +81,7 @@ public final class DesktopActionExecutor {
     private var app: NSRunningApplication?
     private var window: AXUIElement?
     private var focused: AXUIElement?
+    private var approvedActionID: String?
     private var inputTargets: (grant: ExecutionBroker.Grant?, controls: [AXUIElement]) = (nil, [])
     private var createdDocument: (window: AXUIElement, field: AXUIElement)?
     private var handles: [Int: AXUIElement] = [:]
@@ -1078,12 +1079,20 @@ public final class DesktopActionExecutor {
         let repeated: Bool
         do {
             let input = generalActions ? inputTarget(action, grant: grant) : nil
-            repeated = generalActions && broker.mayHaveRun(action, sourceBundle: sourceBundle, target: input)
+            let ref = action.element ?? input.flatMap { index in
+                handles.first { $0.value == inputTargets.controls[index] }?.key
+            }
+            let name = ref.flatMap { snapshots[$0] }.map {
+                ExecutionBroker.ControlName(role: $0.role, label: $0.label)
+            }
+            repeated = generalActions && broker.mayHaveRun(action, sourceBundle: sourceBundle, target: input, name: name)
             try broker.consumeDesktopAction(grant, action: action, sessionID: sessionID, sourceBundle: sourceBundle,
-                                            target: input, asking: repeated, general: generalActions)
+                                            target: input, name: name, asking: repeated, general: generalActions)
         } catch { return authority.endCommand(.refused("Missing or spent native grant")) }
+        approvedActionID = nil
         let dispatched = await dispatch(action, sessionID: sessionID, mode: mode, repeated: repeated, authority: authority)
-        let result = authority.endCommand(dispatched)
+        var result = authority.endCommand(dispatched)
+        result.approved = approvedActionID == action.id
         let destination = action.args.target.flatMap { DesktopAppLauncher.applications[$0.lowercased()] }
         broker.returned(grant, result: result, verifiedAppTransition: action.kind == "open" &&
             sourceBundle != nil && destination != nil && sourceBundle != destination,
@@ -1610,13 +1619,17 @@ public final class DesktopActionExecutor {
         guard let confirmAction else { return nil }
         let identity = binding, revision = context.authority.activeRevision
         let name = context.target.localizedName ?? context.bundle
+        let question = context.repeated && !title.hasSuffix(" again?")
+            ? String(title.dropLast(title.hasSuffix("?") ? 1 : 0)) + " again?" : title
         return { reason in
-            await confirmAction(ActionConfirmation(app: name, title: title, detail: detail, reason: reason,
+            let approved = await confirmAction(ActionConfirmation(app: name, title: question, detail: detail, reason: reason,
                                                    place: place, mark: mark, text: text, picture: picture)) { [weak self] in
                 guard let self, let permit = action.permit else { return false }
                 return revision != nil && context.authority.activeRevision == revision &&
                     self.observationCurrent(identity) && permit.expiresAt > Date().timeIntervalSince1970
             }
+            if approved { self.approvedActionID = action.id }
+            return approved
         }
     }
 

@@ -191,6 +191,8 @@ public final class ExecutionBroker {
         active = grant
         attempts = [:]
         sentInputs = []
+        askedInputs = []
+        askedNames = []
         declined = []
         (pendingInput, reopened) = (nil, nil)
         return .accepted(grant)
@@ -209,17 +211,19 @@ public final class ExecutionBroker {
     }
 
     func consumeDesktopAction(_ grant: Grant, action: DesktopAction, sessionID: String,
-                              sourceBundle: String?, target: Int? = nil, asking: Bool = false, general: Bool = true) throws {
+                              sourceBundle: String?, target: Int? = nil, name: ControlName? = nil, asking: Bool = false, general: Bool = true) throws {
         let destination = action.args.target.flatMap { DesktopAppLauncher.applications[$0.lowercased()] }
         // Older sessions keep their one rule: the same body never runs twice.
         let input = general && Self.steps.contains(action.kind) ? Input(action, bundle: sourceBundle, target: target) : nil
-        guard asking || !repeats(input), input.map(declined.contains) != true else { throw Failure.revoked }
+        guard asking || !repeats(input, name: name), input.map(declined.contains) != true else { throw Failure.revoked }
         let times = input.map { attempts[$0, default: 0] } ?? 0
         try consume(grant, command: action.id, body: action.signedContent(signature: sessionID),
                     isActivation: action.kind == "open", alreadyActive: destination != nil && sourceBundle == destination,
                     attempt: times)
         if let input { attempts[input] = times + 1 }
         pendingInput = input
+        pendingName = name
+        pendingQuestion = asking || action.args.review == "required"
     }
 
     /// What an input does and to which control, whatever number or review flag
@@ -242,6 +246,29 @@ public final class ExecutionBroker {
     }
 
     // Held in memory for the active grant only. No loaded receipt can repeat.
+    struct ControlName: Hashable {
+        let role: String
+        let label: String
+    }
+
+    private struct NamedInput: Hashable {
+        let name: ControlName?
+        let kind: String
+        let bundle: String?
+        let details: [String?]
+
+        init(_ input: Input, _ name: ControlName?) {
+            self.name = name
+            kind = input.kind
+            bundle = input.bundle
+            details = Array(input.details.dropFirst())
+        }
+    }
+
+    private var pendingName: ControlName?
+    private var pendingQuestion = false
+    private var askedInputs = Set<Input>()
+    private var askedNames = Set<NamedInput>()
     private var attempts: [Input: Int] = [:]
     private var sentInputs = Set<Input>()
     /// Refused for good, for example by the user. Asking at once again would only nag.
@@ -250,15 +277,16 @@ public final class ExecutionBroker {
     /// The last input sent, if something changed right after it.
     private var reopened: Input?
 
-    private func repeats(_ input: Input?) -> Bool {
+    private func repeats(_ input: Input?, name: ControlName?) -> Bool {
         guard let input else { return false }
+        if askedInputs.contains(input) || askedNames.contains(NamedInput(input, name)) { return true }
         return sentInputs.contains(input) && reopened != input
     }
 
     /// The same input may already have reached this control. Only the user can
     /// decide to send it again.
-    func mayHaveRun(_ action: DesktopAction, sourceBundle: String?, target: Int?) -> Bool {
-        Self.steps.contains(action.kind) && repeats(Input(action, bundle: sourceBundle, target: target))
+    func mayHaveRun(_ action: DesktopAction, sourceBundle: String?, target: Int?, name: ControlName? = nil) -> Bool {
+        Self.steps.contains(action.kind) && repeats(Input(action, bundle: sourceBundle, target: target), name: name)
     }
 
     private func settleInput(_ result: DesktopResult, opens: Bool) {
@@ -270,6 +298,10 @@ public final class ExecutionBroker {
             return
         }
         declined = []
+        if pendingQuestion || result.approved {
+            askedInputs.insert(input)
+            if pendingName != nil { askedNames.insert(NamedInput(input, pendingName)) }
+        }
         sentInputs.insert(input)
         reopened = opens ? input : nil
     }

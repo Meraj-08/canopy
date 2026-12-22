@@ -101,6 +101,20 @@ struct ReviewFindingsTests {
         #expect(try goal.repeats(goal.command("ax_press", element: 8), target: 0)) // One answer, one input.
     }
 
+    @Test func approvedSendSurvivesRedraw() throws {
+        let goal = try Goal()
+        let name = ExecutionBroker.ControlName(role: "AXButton", label: "Send")
+        let send = try goal.command("ax_press", element: 1)
+        try goal.broker.consumeDesktopAction(goal.grant, action: send, sessionID: "s", sourceBundle: "x",
+                                             target: 0, name: name)
+        var result = DesktopResult.dispatched("changed", changed: true)
+        result.approved = true
+        goal.broker.returned(goal.grant, result: result, opensStep: true)
+        let next = try goal.command("ax_press", element: 2)
+        #expect(goal.broker.mayHaveRun(next, sourceBundle: "x", target: 1, name: name))
+        #expect(!goal.broker.mayHaveRun(next, sourceBundle: "y", target: 1, name: name))
+    }
+
     @Test func onlyItsOwnChangeReopensAnInput() throws {
         let goal = try Goal()
         try goal.run(goal.command("ax_press", element: 5), target: 0, .dispatched("x", changed: true))

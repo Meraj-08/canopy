@@ -64,6 +64,7 @@ public struct DesktopResult: Sendable, Equatable {
     public let dispatchCertainty: DispatchCertainty
     /// Something in the app changed after a dispatched input. Not proof of the goal.
     public let changeObserved: Bool
+    var approved = false
 
     init(ok: Bool, verified: Bool, message: String, evidence: String, retryable: Bool,
          partialChange: Bool = false, dispatchCertainty: DispatchCertainty = .possiblySent,
@@ -114,6 +115,7 @@ public struct DesktopResult: Sendable, Equatable {
             "retryable": retryable, "partial_change": partialChange, "dispatch_certainty": dispatchCertainty.rawValue
         ]
         if dispatchCertainty == .dispatched { data["change_observed"] = changeObserved }
+        if approved { data["approved"] = true }
         return data
     }
 }

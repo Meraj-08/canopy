@@ -92,6 +92,14 @@ class GeneralPlanTests(GeneralActFixture):
         self.assertIsNone(self.s.pending_effect)
         self.assertNotIn("verified", json.dumps([p["feedback"] for p in self.prompts]).replace("not verified", ""))
 
+    async def test_approved_send_redrawn_after_window_change(self):
+        self.s.update_elements([button(1, "Send")], window_id=1)
+        await self.run_goal(["ax_press #1", "ax_press #2", "ax_press #2"],
+                            [(sent(), [button(2, "Send")], APP, 2), (refused(), [button(2, "Send")], APP, 2)])
+        self.assertEqual([c["element"] for c in self.commands], [1, 2])
+        self.assertIn("already ran", self.prompts[-1]["feedback"][-1]["evidence"])
+        self.assertEqual(self.commands[-1]["args"]["review"], "required")
+
     async def test_same_press_repeats_only_after_an_observed_change(self):
         same = [button()]
         task = await self.run_goal(["ax_press #1"] * 4 + ['done "ok"'],
