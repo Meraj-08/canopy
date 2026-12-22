@@ -122,11 +122,13 @@ def _projection(kind: DecisionKind, context: dict, privacy: PrivacyShield) -> st
     else:
         fields = {"evidence": _text(context, "evidence")}
 
+    if privacy.scrub_area("\n".join(fields.values()))[1]:
+        raise ValueError("Private decision input")
     for text in fields.values():
         if len(text) > 1024 or not text.isprintable():
             raise ValueError("Unbounded or non-text input")
         normalized = normalize_obfuscated_text(text)
-        if (_PRIVATE.search(normalized) or privacy.scrub_text(text)[1]
+        if (_PRIVATE.search(normalized) or privacy.scrub_area(normalized)[1]
                 or PrivacyShieldScrubber().scrub(text).hits or PrivacyShieldScrubber().scrub(normalized).hits):
             raise ValueError("Private decision input")
     return json.dumps(fields, ensure_ascii=False)

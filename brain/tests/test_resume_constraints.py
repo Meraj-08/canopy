@@ -38,7 +38,18 @@ class ConsumedCorrection(checkpoints.ReviewFixture):
     observe_target = checkpoints.DismissalReview.observe_target
     pause_and_reconnect = checkpoints.DismissalReview.pause_and_reconnect
 
-    async def test_refusal_ends_resume_and_only_returns_a_short_scrubbed_excerpt(self):
+    async def test_private_correction_consumes_checkpoint_without_starting_work(self):
+        token = await self.pause_and_reconnect()
+        self.session.router.stream_plan = checkpoints.AsyncMock()
+        for text in ("type 4111 1111 1111 1111", "type card 4111 1111 1111 1111 please"):
+            self.post("task.resume", resume_id=token, text="resume", correction="Actually, " + text)
+            reply = (await self.read("task.updated")).data
+            self.assertEqual(reply, self.session.private_request_stop())
+            self.assertNotIn(token, self.server.paused)
+            self.assertFalse(self.session.tasks)
+        self.session.router.stream_plan.assert_not_awaited()
+
+    async def test_private_saved_request_ends_resume_with_only_the_privacy_notice(self):
         token = await self.pause_and_reconnect()
         task = self.server.paused[token][1][0]
         task.text = "wait for 4111 1111 1111 1111\n" + "x" * 512
@@ -59,7 +70,7 @@ class ConsumedCorrection(checkpoints.ReviewFixture):
             self.assertNotIn("\n", reply["summary"])
             self.assertLess(len(reply["summary"]), 256)
             if not i:
-                self.assertIn("[REDACTED_CARD]", reply["summary"])
+                self.assertEqual(reply["summary"], self.session.privacy.REQUEST_BLOCKED)
             else:
                 self.assertIn("nothing to resume", reply["summary"].lower())
         self.session.router.stream_plan.assert_not_awaited()
