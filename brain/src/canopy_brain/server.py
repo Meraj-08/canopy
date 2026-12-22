@@ -57,7 +57,8 @@ from .protocol import (
 from .providers import (BudgetExceededError, BudgetGuard, ImageRouteError, ModelRouter, ProviderSpec, compute_route_digest,
                         ModelUnavailableError, PriceUnknownError, parse_provider_spec, SubscriptionPlannerAdapter,
                         validate_subscription_chain)
-from .recovery import _LiveTurn, run_live_plan, challenge_visible, describe, provider_stop, sent_summary, subscription_stop
+from .recovery import (_LiveTurn, run_live_plan, challenge_visible, describe, planned_destination,
+                       provider_stop, sent_summary, subscription_stop)
 from .streaming_risk import escalate
 from .routines import RoutineEngine
 from .review import PendingReview, editor_for, review_edit, reviewable_editor
@@ -891,7 +892,10 @@ class BrainSession:
         if not cmd.is_read_only and (blocker := self.is_visual_turn_blocked()):
             record_outcome(cmd_id, False, failed_reason="blocked")
             return {"ok": False, "status": "blocked", "reason": blocker}
-        destination = normalize_app(cmd) if cmd.kind == CommandKind.OPEN else None
+        destination = None
+        if cmd.kind == CommandKind.OPEN:
+            planned = task is not None and provider_name not in {"direct", "instant:local", "routine:local"}
+            destination = planned_destination(cmd) if planned else normalize_app(cmd)
         native_lookup = (cmd.kind == CommandKind.OPEN and destination is None
                          and (provider_name == "instant:local" or named_lookup) and self.mode == ExecutionMode.DRIVE
                          and is_app_display_name(cmd.args.get("target")))

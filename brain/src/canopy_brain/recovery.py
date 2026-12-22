@@ -342,6 +342,15 @@ class _LiveTurn:
 _SCROLL_PROOF = "AX scrollbar moved in requested direction"
 
 
+def planned_destination(cmd: Command) -> str | None:
+    # Mail may be launched, but this must not widen window-management
+    # authority or authorize arbitrary planner-supplied bundle identifiers.
+    if cmd.kind == K.OPEN and cmd.args["target"].casefold() == "mail":
+        cmd.args["target"] = "Mail"
+        return "com.apple.mail"
+    return normalize_app(cmd)
+
+
 def _named_in_goal(goal: str, name: str) -> bool:
     # Python's word boundaries split vowel signs and decomposed accents.
     def continues(char):
@@ -785,7 +794,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 named_lookup = lookup_miss and cmd.kind == K.OPEN
                 if named_lookup and not _named_in_goal(goal, cmd.args["target"]):
                     return finish("blocked", "The requested application must be named in your request.")
-                destination = normalize_app(cmd)
+                destination = planned_destination(cmd)
                 if cmd.kind == K.OPEN and open_conflicts_with_request(goal, cmd.args["target"]):
                     return finish("blocked", "Which app should I open? Please name only that app.")
                 # Mixed tasks may return to another app. A once-only activation

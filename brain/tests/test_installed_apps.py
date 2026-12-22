@@ -263,3 +263,45 @@ class InstalledApps(GeneralActFixture):
         out = await self.request(reply, self.s.active_app)
         self.assertEqual(out["task"]["status"], "response")
         self.assertIn("can't find an app called Zéd", out["task"]["summary"])
+
+
+class PlannedMail(GeneralActFixture):
+    async def test_drive_opens_only_mail_for_draft_requests(self):
+        for goal in ("open Mail and draft a reply to Sam, don't send it",
+                     "reply to Sam but do not send it", "Mail kholo aur reply likho, bhejna mat",
+                     "open Mail, don't open any attachments"):
+            with self.subTest(goal=goal):
+                self.setUp()
+                self.s.scan_status = "complete"
+                await self.run_goal(['open "Mail"', 'say "Check the draft"'],
+                                    [(verified("Foreground app verified"), [], "com.apple.mail", 2)], goal)
+                self.assertEqual([(c["kind"], c["args"]) for c in self.commands], [("open", {"target": "Mail"})])
+                self.assertEqual(len(self.permits), 1)
+                self.assertEqual(self.s.last_app, "Mail")
+
+    async def test_no_followup_after_invalid_mail_observation(self):
+        for result, controls, app in (
+            (verified("Foreground app verified"), None, "com.apple.mail"),
+            (verified("Foreground app verified"), [], "org.example.mail"),
+            (launch("Mail", bundle="org.example.mail"), [], "com.apple.mail"),
+        ):
+            self.setUp()
+            task = await self.run_goal(['open "Mail"', 'open "Notes"'], [(result, controls, app)],
+                                       "Prepare a draft and check Notes")
+            self.assertEqual([c["args"]["target"] for c in self.commands], ["Mail"])
+            self.assertFalse(self.s.last_app)
+            self.assertNotEqual(task["status"], "completed")
+
+    async def test_planned_mail_does_not_extend_direct_command_authority(self):
+        from canopy_brain.commands import parse_command
+        result = await self.s.process_command(parse_command('open "Mail"'))
+        self.assertFalse(result["ok"])
+        self.assertFalse(self.commands)
+
+    async def test_no_mail_open_outside_authority(self):
+        for mode, goal in ((ExecutionMode.DRIVE, "don't open Mail, open Notes"),
+                           (ExecutionMode.BACKGROUND, "prepare a reply")):
+            self.setUp()
+            self.s.mode = mode
+            await self.run_goal(['open "Mail"'], [], goal)
+            self.assertFalse(self.commands)
