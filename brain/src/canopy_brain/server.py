@@ -1058,10 +1058,27 @@ class BrainSession:
             task.summary = "Plan is empty or exceeds the 24 action limit"
             return results
         scope = self.scope_id, self.mode, self.target_app
+        routine_window = self.observed_window_id
+        original = dict(self.elements) if routine_target else {}
         for index, cmd in enumerate(commands):
             if routine_target is not None and self.active_app != routine_target:
                 task.status, task.summary = "blocked", "The routine's app is no longer in front."
                 return results
+            if routine_target and index:
+                if (not routine_window or self.observed_window_id != routine_window
+                        or self.scan_status != "complete"):
+                    task.status, task.summary = "stale", "Stopped. I could not verify the original routine window."
+                    return results
+                if cmd.element_ref is not None:
+                    # A ref is local to one scan. Preserve the initial binding,
+                    # never fuzzy-match a different label after the first input.
+                    old = original[cmd.element_ref]
+                    matches = [e for e in self.elements.values() if (e.role, e.label) == (old.role, old.label)]
+                    if (not old.label or len(matches) != 1 or not matches[0].enabled or matches[0].secure
+                            or matches[0].ambiguous or matches[0].same_label):
+                        task.status, task.summary = "stale", f"Stopped before step {index + 1}. The control changed."
+                        return results
+                    cmd = parse_command(cmd.raw.replace(f"#{old.ref}", f"#{matches[0].ref}", 1))
             revision = self.observation_id
             before = self.active_app
             step_ctx = None
