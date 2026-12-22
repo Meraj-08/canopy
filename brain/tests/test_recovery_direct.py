@@ -144,7 +144,9 @@ class DirectAdmission(GeneralActFixture):
     async def test_direct_and_unrecognized_requests_without_admissible_planner(self):
         from canopy_brain.providers import parse_provider_spec
         from canopy_brain.protocol import ExecutionMode
-        for providers, code in [([], "no_model"), ([parse_provider_spec("openai:unknown-model")], "cost_unknown")]:
+        for providers, code in [([], "no_model"),
+                                ([parse_provider_spec("openai:unknown-model")], "price_unknown"),
+                                ([parse_provider_spec("openai:gpt-5")], "model_unavailable")]:
             for goal, outcomes in [
                     ('press "Load more" 2 times', [(sent(), page(1)), (sent(), page(2))]),
                     ("keep scrolling", [(MOVED, []), (END, [])]),
