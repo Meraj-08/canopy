@@ -110,6 +110,22 @@ public struct PlannerProviderReport: Decodable, Equatable, Sendable {
 public enum PlannerProviderUtility {
     public enum Action: String, Sendable { case status, models, login }
 
+    static func searchPath(_ path: String) -> String {
+        let paths = path.split(separator: ":").filter { $0.hasPrefix("/") }
+        return paths.isEmpty ? "/usr/bin:/bin" : paths.joined(separator: ":")
+    }
+
+    static func helperEnvironment(for plan: BrainLaunchPlan) -> [String: String] {
+        var environment = [String: String]()
+        for key in ["HOME", "PATH", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "XDG_CONFIG_HOME"] {
+            if let value = getenv(key) { environment[key] = String(cString: value) }
+        }
+        environment["PATH"] = searchPath(environment["PATH"] ?? "")
+        environment["PYTHONPATH"] = plan.brainSourcePath
+        environment["PYTHONNOUSERSITE"] = "1"
+        return BrainProcessManager.pythonEnvironment(environment, executablePath: plan.executablePath)
+    }
+
     public static func run(_ action: Action, routeID: String, repoRoot: URL) async throws -> PlannerProviderReport {
         try await Task.detached(priority: .userInitiated) {
             let plan = try BrainProcessManager.makeLaunchPlan(repoRoot: repoRoot)
@@ -120,10 +136,7 @@ public enum PlannerProviderUtility {
                 "-m", "canopy_brain.cli", "subscription", action.rawValue, "--route", routeID, "--allow-cloud",
             ]
             process.currentDirectoryURL = repoRoot
-            let permitted = ["HOME", "PATH", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "XDG_CONFIG_HOME"]
-            var environment = ProcessInfo.processInfo.environment.filter { permitted.contains($0.key) }
-            environment["PYTHONPATH"] = plan.brainSourcePath
-            process.environment = BrainProcessManager.pythonEnvironment(environment, executablePath: plan.executablePath)
+            process.environment = helperEnvironment(for: plan)
             let output = Pipe()
             process.standardOutput = output
             process.standardError = FileHandle.nullDevice

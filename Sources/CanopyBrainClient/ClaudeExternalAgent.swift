@@ -600,7 +600,14 @@ public actor ClaudeExternalAgentSession {
             throw BrainProtocolError.invalidEnvelope("External Claude Code session is not active")
         }
         let data = try JSONSerialization.data(withJSONObject: payload) + Data([0x0A])
-        try handle.write(contentsOf: data)
+        guard fcntl(handle.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else {
+            throw BrainProtocolError.invalidEnvelope("Could not prepare the Claude Code connection")
+        }
+        do {
+            try handle.write(contentsOf: data)
+        } catch {
+            throw BrainProtocolError.invalidEnvelope("Could not send to Claude Code. Reconnect and try again.")
+        }
     }
 
     public func sendPrompt(_ text: String) throws {
