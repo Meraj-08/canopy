@@ -633,12 +633,12 @@ These cannot be traded for speed, looks or a benchmark. "Exists" names a test at
 
 Five Swift builders are active now (93, 104, 105, 106, 107), so one screen can start at A1's checkpoint and the next as each of 107, 106 and 105 finishes.
 
-**Shared types.** One new file, `Sources/CanopyBrainClient/UIContract.swift`, committed by canopy-107 with its first checkpoint and owned by A4 afterwards. A4 fills it from the live session. Not compiled yet; the names are the agreement.
+**Shared types.** One new file, `Sources/CanopyBrainClient/UIContract.swift`, committed by canopy-107 with its first checkpoint and owned by A4 afterwards. A4 fills it from the live session. The file is the authority; the text below shows its names, without the public initialisers. A step on screen is `TaskStepItem`, because `TaskStep` is already the brain's message (`BrainConnection.swift:41`).
 
 ```swift
-public enum PipMode: Sendable { case act, guide, watch }
-public enum StepMark: Sendable { case working, checked, sent, unsure, skipped, failed }
-public struct TaskStep: Identifiable, Sendable { public let id: Int; public var text: String; public var mark: StepMark }
+public enum PipMode: CaseIterable, Sendable { case act, guide, watch }
+public enum StepMark: CaseIterable, Sendable { case working, checked, sent, unsure, skipped, failed }
+public struct TaskStepItem: Identifiable, Equatable, Sendable { public let id: Int; public var text: String; public var mark: StepMark }
 public enum TaskEnd: Equatable, Sendable {            // 3.3
     case checked(String), sentNotChecked, partly, mayHaveChanged, notPossible(String)
     case question(String), stopped, takenOver, paused(until: Date)
@@ -650,15 +650,15 @@ public enum Blocker: Equatable, Sendable {            // 3.9
     case noScreenRecording, needsNamesAndText, noWindow, unreadableWindow, windowTooBig
     case passwordOnScreen, humanCheck, helperRestarted(changed: Bool?), busy
 }
-public struct TaskView: Sendable {
+public struct TaskView: Equatable, Sendable {
     public var request: String; public var app: String?; public var started: Date?
-    public var steps: [TaskStep]; public var state: TaskState; public var blocker: Blocker?
+    public var steps: [TaskStepItem]; public var state: TaskState; public var blocker: Blocker?
     public var canUndo: Bool; public var usedModel: Bool
 }
 public enum ModelState: Equatable, Sendable {         // 3.1 step 2
     case found, signedIn, signedOut, notInstalled, notRunning, keySaved, checking, working, blocked(Blocker), unsupported
 }
-public struct ModelRow: Identifiable, Sendable {
+public struct ModelRow: Identifiable, Equatable, Sendable {
     public let id: String; public var name: String; public var company: String?   // nil means on this Mac
     public var state: ModelState; public var recommended: String?                // the reason, in words
 }
