@@ -93,6 +93,13 @@ class BudgetExceededError(RuntimeError):
     pass
 
 
+class ModelUnavailableError(BudgetExceededError):
+    code = "model_unavailable"
+
+    def __init__(self):
+        super().__init__("This model is no longer available. Choose a new model in Settings.")
+
+
 class ImageRouteError(EgressViolation):
     """The selected planner could not handle the shared window image."""
 
