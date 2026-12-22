@@ -15,6 +15,7 @@ import os
 import secrets
 import sys
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -171,6 +172,21 @@ class TestConsentAndPolicyGates(unittest.TestCase):
         self.assertEqual(parsed["kind"], "error")
         self.assertEqual(parsed["code"], 429)
         self.assertFalse(parsed["playback_allowed"])
+
+
+class GuideAvailability(unittest.IsolatedAsyncioTestCase):
+    async def test_written_default_never_opens_live_media(self):
+        self.assertEqual(DEFAULT_HINTS_PROVIDER, WRITTEN_PROVIDER)
+        config = RealtimeHintsConfig(enabled=True, explicit_consent=True, allow_cloud=True)
+        ctrl = RealtimeHintsController(config)
+        with self.assertRaisesRegex(HintsConsentError, "Ask a written question"):
+            await ctrl.start()
+        config = replace(config, allow_audio_input=True)
+        with self.assertRaisesRegex(HintsConsentError, "Ask a written question"):
+            RealtimeHintsController(config)
+        config = replace(config, provider="gemini:gemini-2.5-flash")
+        with self.assertRaisesRegex(HintsConsentError, "Choose a new model"):
+            RealtimeHintsController(config)
 
 
 class TestRealtimeHintsLoopbackProductionPath(unittest.IsolatedAsyncioTestCase):
@@ -869,7 +885,7 @@ class TestWrittenQuestion(unittest.IsolatedAsyncioTestCase):
             _, event = await self.connect(**invalid)
             self.assertEqual(event.type, "error")
         for invalid in ({"explicit_consent": False}, {"allow_cloud": False}, {"provider": "other"},
-                        {"allow_screen_frames": True}, {"explicit_consent": 1}, {"provider": DEFAULT_HINTS_PROVIDER}):
+                        {"allow_screen_frames": True}, {"explicit_consent": 1}, {"provider": "gemini:gemini-2.5-flash"}):
             ws, created = await self.connect()
             await ws.send(Envelope("realtime.hints.start", {**self.start, **invalid}, session=created.session).to_json())
             self.assertEqual(Envelope.from_json(await asyncio.wait_for(ws.recv(), 2)).type, "realtime.error")

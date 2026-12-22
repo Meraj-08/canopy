@@ -239,7 +239,7 @@ class BrainSession:
         self.voice_v1 = False
         self.pending_effect: PendingEffect | None = None
 
-        specs = providers or [parse_provider_spec("fake:demo")]
+        specs = providers or []
         self.egress = egress if egress is not None else EgressPolicy(local_only_mode=local_only)
         if local_only:
             self.egress.local_only_mode = True
@@ -1088,9 +1088,25 @@ class BrainSession:
         # stays charged even if the original transport has gone away.
         b = self.budget
         usage = BudgetGuard(max_usd=b.max_usd, max_tokens=b.max_tokens,
-                            spent_usd=b.spent_usd + b.reserved_usd,
-                            input_tokens=b.input_tokens + b.reserved_tokens, output_tokens=b.output_tokens)
+                            spent_usd=b.spent_usd, reserved_usd=b.reserved_usd,
+                            price_unknown=b.price_unknown, provider_managed_attempts=b.provider_managed_attempts,
+                            input_tokens=b.input_tokens + b.reserved_tokens, output_tokens=b.output_tokens,
+                            cache_read_tokens=b.cache_read_tokens, cache_creation_tokens=b.cache_creation_tokens)
         return task, self.route_digest(), usage, self.session_id, *task.checkpoint_target
+
+    def _planner_blocker(self, task: TaskRecord) -> dict | None:
+        if not self.router.specs:
+            code = "no_model"
+            task.summary = "Pip needs a model. Connect a model to continue."
+        elif self.router.primary_price_unknown:
+            code = "price_unknown"
+            self.budget.price_unknown = True
+            task.summary = "Canopy doesn't know this model's price, so it can't keep to your limit."
+        else:
+            return None
+        task.status = "blocked"
+        return {"task": task.to_dict(), "results": [], "route": "planner",
+                "provider_error": code, "budget": self.budget.report()}
 
     async def resume_task(self, saved: tuple | None, request: str) -> dict:
         def blocked():
@@ -1106,6 +1122,8 @@ class BrainSession:
                 or self.has_secure_control() or self.observation_invalidated.is_set()
                 or self.scan_status != "complete" or self.transient_layer):
             return blocked()
+        if blocked_plan := self._planner_blocker(task):
+            return blocked_plan
         goal = task.text
         if request.strip().casefold() != "resume":
             correction = re.fullmatch(r"actually,? +(.+)", request.strip(), re.I)
@@ -1127,7 +1145,12 @@ class BrainSession:
         self.budget.max_tokens = min(self.budget.max_tokens, usage.max_tokens)
         self.budget.max_usd = min(self.budget.max_usd, usage.max_usd)
         self.budget.spent_usd += usage.spent_usd
+        self.budget.reserved_usd += usage.reserved_usd
+        self.budget.price_unknown |= usage.price_unknown
+        self.budget.provider_managed_attempts += usage.provider_managed_attempts
         self.budget.input_tokens += usage.input_tokens
+        self.budget.cache_read_tokens += usage.cache_read_tokens
+        self.budget.cache_creation_tokens += usage.cache_creation_tokens
         self.budget.output_tokens += usage.output_tokens
         try:
             self.budget.check_before_call()
@@ -1204,6 +1227,9 @@ class BrainSession:
                     "results": results,
                     "budget": self.budget.report(),
                 }
+
+        if blocked_plan := self._planner_blocker(task):
+            return blocked_plan
 
         # Only the preview path may use a complete batch from the model.
         if self.mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND):
@@ -1393,7 +1419,7 @@ class CanopyBrainServer:
     ) -> None:
         self.host = host
         self.port = port
-        self.providers = providers or [parse_provider_spec("fake:demo")]
+        self.providers = providers or []
         if validate_subscription_chain(self.providers):
             if host not in LOOPBACK_HOSTS:
                 raise ValueError("Subscription server routes require a loopback host.")
@@ -1511,6 +1537,7 @@ class CanopyBrainServer:
             "local_only": session.local_only,
             "integration_mode": session.integration_mode,
             "providers": [s.full_name for s in session.router.specs],
+            **({"provider_error": "no_model"} if not session.router.specs else {}),
             "route_digest": digest,
             "capabilities": ["ax.elements", "ax.verify", "routines", "privacy.shield", "budget.guard"],
         }

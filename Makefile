@@ -1,4 +1,4 @@
-.PHONY: app brain test test-brain test-swift test-clients test-dmg dmg dmg-verify demo serve mcp doctor bench local-dev-sign local-dev-app local-signing local-app
+.PHONY: app brain test test-brain test-swift test-clients test-dmg dmg dmg-verify serve mcp doctor bench local-dev-sign local-dev-app local-signing local-app
 
 brain:
 	python3 -m venv .venv
@@ -44,9 +44,6 @@ local-signing:
 local-app:
 	@python3 "$(CURDIR)/scripts/local-signing.py" build
 
-demo:
-	PYTHONPATH=brain/src python3 -m canopy_brain.cli demo
-
 doctor:
 	PYTHONPATH=brain/src python3 -m canopy_brain.cli doctor
 
@@ -57,4 +54,4 @@ mcp:
 	PYTHONPATH=brain/src python3 -m canopy_brain.cli mcp
 
 bench:
-	PYTHONPATH=brain/src python3 -m canopy_brain.cli bench --rounds 3
+	PYTHONPATH=brain/src python3 scripts/latency-replay.py bench --rounds 3

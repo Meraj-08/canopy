@@ -56,6 +56,9 @@ class IncrementalFixture(ReviewFixture):
         # No key source, and no traffic can leave the mock transport.
         specs = [ProviderSpec("openai", name, "https://api.openai.com/v1")
                  for name in ("fixture", "must-not-replay")]
+        self.enterContext(patch.dict("canopy_brain.providers.MODEL_PRICING_PER_1M", {
+            spec.full_name: (2.5, 10) for spec in specs
+        }))
         self.session.router = ModelRouter(specs, budget=self.session.budget,
                                           transport=httpx.MockTransport(respond))
 
