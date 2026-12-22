@@ -113,6 +113,8 @@ struct ClaudeExternalAgentView: View {
                             }.font(.caption)
                             Text("Mode: \(candidate.mode) · \(candidate.verifiedActions.count) verified completed action(s) marked DO NOT REPLAY · \(candidate.unresolvedActions.count) unresolved")
                                 .font(.caption).foregroundStyle(.secondary)
+                        } else if !RequestGuard.allows(draftGoal) {
+                            Text(RequestGuard.refusal).font(.caption)
                         } else {
                             Text("Enter a goal, then finish or stop the current task and turn off Live before handing off.")
                                 .font(.caption).foregroundStyle(.secondary)
@@ -242,7 +244,7 @@ struct ClaudeExternalAgentView: View {
 
     private func submitPrompt() {
         let text = presentation.promptInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        guard !text.isEmpty, controller.acceptsPrompt(text) else { return }
         presentation.promptInput = ""
         Task { await controller.sendPrompt(text) }
     }
