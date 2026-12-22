@@ -79,6 +79,7 @@ class TaskRecord:
     commands_blocked: int = 0
     commands_verified: int = 0
     summary: str = ""
+    steps: list[dict] = field(default_factory=list)
     created_at: float = field(default_factory=time.time)
 
     def to_dict(self) -> dict[str, Any]:
@@ -90,6 +91,7 @@ class TaskRecord:
             "commands_dispatched": self.commands_dispatched,
             "commands_blocked": self.commands_blocked,
             "commands_verified": self.commands_verified,
+            "steps": self.steps,
             "summary": self.summary,
         }
 
@@ -269,6 +271,7 @@ class BrainSession:
         self.live = LiveSession(LiveConfig(), decider=self.decider)
 
         self.tasks: dict[str, TaskRecord] = {}
+        self.on_progress = None
         self.undo_stack: list[UndoEntry] = []
         self.review: PendingReview | None = None
         self.review_timeout = 30.0

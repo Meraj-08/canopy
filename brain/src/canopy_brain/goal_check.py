@@ -1023,3 +1023,52 @@ def verify_post_action_effects(
         rejected_non_proof_sources=rejected_sources,
         safety_violations=violations,
     )
+
+
+def task_steps(goal: str) -> list[dict]:
+    """Split outside quoted literals. The original goal remains authoritative."""
+    quotes = [m[0] for m in _QUOTED.finditer(goal)]
+    parts = _clauses(goal)
+    if "\ufffc" in goal or len(parts) > 128:
+        return [dict(request=goal, condition="Independent readback and goal review", done=False)]
+    steps = []
+    for part in parts:
+        if not part:
+            continue
+        request = re.sub(r"\ufffc(\d+)", lambda m: quotes[int(m[1])] if int(m[1]) < len(quotes) else m[0], part)
+        if match := _ACTIVATE.fullmatch(part):
+            condition = f"{match[1]} verified frontmost"
+        elif _NEW_DOCUMENT.match(part):
+            condition = "New focused TextEdit document verified"
+        elif re.match(r"^(type|insert|write|enter) ", part, re.I):
+            condition = "Requested text read back in the intended editor"
+        elif _POSITION.search(part) or re.match(r"^(maximize|minimize) ", part, re.I):
+            condition = "Requested window position or state verified"
+        else:
+            condition = "Independent readback and goal review"
+        steps.append(dict(request=request, condition=condition, done=False))
+    return steps
+
+
+def advance_step(steps: list[dict], row: dict, index: int) -> bool:
+    """Only exact local predicates can advance before the final independent review."""
+    if index >= len(steps):
+        return False
+    step = steps[index]
+    part = step["request"]
+    app = APP_NAMES.get(row["after"], "")
+    if match := _ACTIVATE.fullmatch(part):
+        matched = row["action"] == "open" and app.casefold() == match[1].casefold()
+    elif _NEW_DOCUMENT.match(part):
+        matched = row["action"] == "new_document" and _verified_document_receipt(row, row.get("document_id"))
+    elif re.fullmatch(r"(?:type|insert|write|enter) .+", part, re.I):
+        matched = row["action"] in _WRITES and row.get("exact_document_literal") is True
+    elif re.fullmatch(rf"(?:maximize|minimize) ({_APP})", part, re.I):
+        matched = part.casefold() == f"{row['action']} {app}".casefold()
+    elif re.fullmatch(rf"(?:move|place|snap) ({_APP}) (?:to (?:the )?)?(?:left|right|center)", part, re.I):
+        matched = (row["action"] == "move_window" and app.casefold() in part.casefold()
+                   and _matches_parameters(index, part.lower(), row))
+    else:
+        return False
+    step["done"] = bool(matched)
+    return step["done"]

@@ -10,12 +10,12 @@ from typing import TYPE_CHECKING
 
 from .commands import Command, CommandKind as K, CommandParseError, GENERAL_STEPS, REVIEWED_GESTURES, parse_command
 from .dispatch import DispatchCertainty
-from .goal_check import (activation_targets, activation_verdict, allows_textedit_creation,
+from .goal_check import (advance_step, task_steps, activation_targets, activation_verdict, allows_textedit_creation,
                          document_insertion, document_readback_matches, goal_activation_requirement,
                          normalize_app, receipt, requests_document, verify_goal)
 from .guardrails import PromptInjectionGuard
 from .protocol import AXElement
-from .providers import ImageRouteError, ModelRouter
+from .providers import BudgetExceededError, ImageRouteError, ModelRouter
 from .streaming_risk import StreamingRiskPipeline
 from .subscription import SUBSCRIPTION_ROUTES, SubscriptionError
 from .telemetry import DEFAULT_CLOCK_ORIGIN, AttemptTrace, now_monotonic_ns
@@ -60,7 +60,7 @@ With a current window image in Drive, visual_click X Y "Show Sidebar" "Hide Side
 targets a unique observed AXButton at top-left-origin JPEG pixels. Only reversible
 Show/Hide view buttons and their exact inverse title qualify. Never guess pixels.
 If a control is still loading, use wait 500 to refresh this app without input
-(50 to 1500 ms, twice per task). Use the new refs. Waiting never proves success.
+(50 to 1500 ms, twice per verified step). Use the new refs. Waiting never proves success.
 For window placement use a half, quadrant,
 center, or maximize optionally followed by on display N (1-based), or frame X Y W H
 on a visible display. Never use global shortcuts or raw coordinate drag.
@@ -261,7 +261,7 @@ class _LiveTurn:
 
 
 async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, redactions: dict,
-                        *, max_turns: int = 10, deadline: float = 90,
+                        *, max_turns: int = 128, deadline: float = 1200,
                         admission_ns: int | None = None) -> dict:
     # Cleanup may settle a completed stream or leave an interrupted call reserved.
     # Require command-tagged observations throughout the task, including batch
@@ -279,6 +279,14 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
 async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, redactions: dict,
                          max_turns: int, deadline: float, admission_ns: int | None) -> dict:
     history, results, receipts = [], [], []
+    task.steps = task_steps(goal)
+    cursor = stalled = 0
+    visits = {}
+    async def publish():
+        if session.on_progress:
+            await session.on_progress(task)
+
+    await publish()
     used = None
     inference = 0.0
     rejected = waits = turns = 0
@@ -341,6 +349,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     def finish(status, message):
         if status not in {"completed", "response"}:
             record_turn_failure(status, message)
+        if status == "completed":
+            for step in task.steps:
+                step["done"] = True
         task.status, task.summary = status, message
         if status not in {"completed", "response", "stopped"}:
             task.commands_blocked += 1
@@ -403,7 +414,19 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     continue
                 refs = {e.ref for e in _visible_controls(session) if e.enabled and not e.ambiguous}
                 snapshot = session._subscription_snapshot()
-                prompt = describe(session, history, goal)
+                # Ref numbers and capture revisions churn even on a stationary screen.
+                state = (app, session.observed_window_id, tuple(
+                    (e.role, e.label, e.enabled, e.focused, e.ambiguous) for e in _visible_controls(session)))
+                visits[state] = visits.get(state, 0) + 1
+                if visits[state] > 5:
+                    return finish("blocked", "Repeated screen without verified step progress")
+                if stalled >= 10:
+                    return finish("blocked", "No verified step progress in ten attempts")
+                stalled += 1
+                feedback = history[-4:]
+                if len(history) > 4:
+                    feedback = [dict(verified_prefix=cursor, dispatched_unproven=sent)] + feedback
+                prompt = describe(session, feedback, goal)
                 # A pre-action image is stale after desktop input, even when AX is fresh.
                 frame = (
                     session.latest_frame_jpeg
@@ -422,7 +445,13 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     session.router.last_timing = None
                 turn = _LiveTurn(session, snapshot_ready_ns)
                 try:
-                    used, cmd, latency = await turn.propose(cleanup, prompt, frame, redactions)
+                    # Only a complete, allowlisted Drive sequence can bypass inference.
+                    if (activation and len(activation[0]) > 1 and mode.value == "drive"
+                            and activation[1] == activation[0][-1] and cursor < len(activation[0])):
+                        used, latency = "local:activation", 0.0
+                        cmd = parse_command(f'open "{activation[0][cursor]}"')
+                    else:
+                        used, cmd, latency = await turn.propose(cleanup, prompt, frame, redactions)
                 except Exception:
                     last_timing = getattr(session.router, "last_timing", None)
                     if isinstance(last_timing, dict):
@@ -480,7 +509,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 repeated_open = cmd.kind == K.OPEN and (destination == app or activate_each_once) and any(
                     r["action"] == "open" and r["after"] == destination for r in receipts
                 )
-                if cmd.kind == K.DONE and sent and (not receipts or history[-1]["status"] != "verified"):
+                if cmd.kind == K.DONE and sent:
                     # The planner's opinion is not evidence. Say what was sent.
                     return finish("dispatched", sent_summary(sent))
                 if cmd.kind == K.DONE or (repeated_open and not activation):
@@ -737,6 +766,13 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                                                 readback_matched=True))
                     else:
                         receipts.append(receipt(cmd, app, session.active_app, safe, goal))
+                    if verified and advance_step(task.steps, receipts[-1], cursor):
+                        cursor += 1
+                        stalled = waits = rejected = 0
+                        visits.clear()
+                        await publish()
+                        if session.stopped:
+                            return finish("stopped", "Stopped")
                     if (activation and activation_verdict(goal, receipts, session.active_app)
                             and not challenge_visible(session.elements)):
                         return finish("completed", f"Verified requested order of {len(activation[0])} applications")
@@ -752,6 +788,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
         return finish("blocked", f"Subscription planner unavailable ({exc.code}).")
     except ImageRouteError as exc:
         return finish("blocked", str(exc))
+    except BudgetExceededError:
+        return finish("blocked", "User spend limit reached")
     except (RuntimeError, PermissionError):
         return finish("failed", "Planner unavailable or budget exhausted")
     return finish("blocked", "Planning turn limit reached")

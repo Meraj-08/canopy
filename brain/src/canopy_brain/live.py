@@ -35,7 +35,7 @@ class LiveConfig:
     early_start_min_words: int = 3
     language_hint: str = "auto"  # auto | en | hi
     settle_timeout_s: float = 1.5
-    goal_timeout_s: float = 90.0
+    goal_timeout_s: float = 1200.0
     max_turns: int = 10
 
 
