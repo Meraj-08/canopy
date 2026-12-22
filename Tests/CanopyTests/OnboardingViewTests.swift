@@ -218,15 +218,17 @@ struct OnboardingPictureTests {
         try picture("4-task-not-done", task(.init(phase: .task(Example.task(.ended(.sentNotChecked), last: .sent)))))
     }
 
-    @Test func lastModelClearsFooter() throws {
-        let choices = Example.choices
+    @Test(arguments: [false, true])
+    func lastModelClearsFooter(checking: Bool) throws {
+        let choices = Example.choices(codex: checking ? .checking : .signedIn)
         let last = try #require(choices.last)
         let screen = model(.init(search: .found(choices)))
         let view = ScrollViewReader { proxy in
             OnboardingFlow(screen: screen) { _ in }
                 .onAppear { proxy.scrollTo(last.id, anchor: .top) }
         }
-        try RenderSupport.pictures("2-model-last-row", of: view, size: Theme.Size.onboarding)
+        let name = checking ? "2-model-checking-last-row" : "2-model-last-row"
+        try RenderSupport.pictures(name, of: view, size: Theme.Size.onboarding)
     }
 
     @Test func longNamesKeepTheirButtons() throws {
