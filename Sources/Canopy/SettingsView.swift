@@ -94,6 +94,12 @@ public struct CanopySettingsView: View {
                             savedRouteDigest = ""
                             liveSession.plannerPrivacyChanged()
                         }
+                    if let choice = liveSession.activeTextChoice {
+                        let revision = liveSession.sharingRevision
+                        Toggle("Also send file and note names and on-screen text to \(choice.company) (\(choice.model.modelID))", isOn: Binding(
+                            get: { liveSession.activeTextChoice == choice && choice.sendNamesAndText },
+                            set: { liveSession.setTaskText($0, for: choice, revision: revision) }))
+                    }
                     Toggle("Start local Canopy Brain automatically", isOn: $autoStartBrain)
                     if !savedRouteDigest.isEmpty {
                         HStack {
