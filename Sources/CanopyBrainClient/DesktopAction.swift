@@ -95,6 +95,8 @@ public struct DesktopResult: Sendable, Equatable {
     /// Something in the app changed after a dispatched input. Not proof of the goal.
     public let changeObserved: Bool
     var approved = false
+    var open: DesktopAppLauncher.OpenReply?
+    var openPID: pid_t? // Local handoff only. Never include in the wire receipt.
 
     init(ok: Bool, verified: Bool, message: String, evidence: String, retryable: Bool,
          partialChange: Bool = false, dispatchCertainty: DispatchCertainty = .possiblySent,
@@ -146,6 +148,9 @@ public struct DesktopResult: Sendable, Equatable {
         ]
         if dispatchCertainty == .dispatched { data["change_observed"] = changeObserved }
         if approved { data["approved"] = true }
+        if let open, let payload = try? JSONEncoder().encode(open) {
+            data["open"] = try? JSONSerialization.jsonObject(with: payload)
+        }
         return data
     }
 }

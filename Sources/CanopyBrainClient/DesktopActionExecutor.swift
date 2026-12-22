@@ -457,7 +457,8 @@ public final class DesktopActionExecutor {
         }
         guard action.kind == "open", result.verified else { return observedTarget }
         guard let name = action.args.target, let next = DesktopTarget.foreground(),
-              DesktopAppLauncher.applications[name.lowercased()] == next.bundle else { return nil }
+              result.open?.requested == name, result.open?.bundleID == next.bundle,
+              result.openPID == next.pid else { return nil }
         return next
     }
 
@@ -1128,7 +1129,7 @@ public final class DesktopActionExecutor {
         let dispatched = await dispatch(action, sessionID: sessionID, mode: mode, repeated: repeated, askAboutTwin: askAboutTwin, authority: authority)
         var result = authority.endCommand(dispatched)
         result.approved = approvedActionID == action.id
-        let destination = action.args.target.flatMap { DesktopAppLauncher.applications[$0.lowercased()] }
+        let destination = result.open?.bundleID
         broker.returned(grant, result: result, verifiedAppTransition: action.kind == "open" &&
             sourceBundle != nil && destination != nil && sourceBundle != destination,
             opensStep: generalActions && ExecutionBroker.opensStep(action, result))
@@ -1212,7 +1213,15 @@ public final class DesktopActionExecutor {
         }
         if route == .activate, activeLayer == nil, mode == .drive, requiredDocument == nil, requiredPID == nil {
             createdDocument = nil
-            return await DesktopAppLauncher.open(action, authority: authority)
+            guard !OpenGoalReview.Catalog.excluded(bundle),
+                  !OpenGoalReview.Catalog.excluded(target.localizedName ?? "") else {
+                return .refused("Protected application")
+            }
+            return await DesktopAppLauncher.open(action, authority: authority, current: {
+                target.isActive && observedTarget == DesktopTarget.foreground() && !self.invalidated &&
+                    !self.scopeRevoked && self.activeLayer == nil && !self.captureHeld &&
+                    (self.window.map { self.scopeMatches(root: root, window: $0) && self.bindingMatches(root: root, window: $0) } ?? true)
+            })
         }
         if route == .newDocument {
             // A recognized standalone Open panel can supply its own New
@@ -1516,7 +1525,7 @@ public final class DesktopActionExecutor {
         case .inspection where action.kind == "inspect":
             guard let name = action.args.app, !name.isEmpty,
                   name == bundle || name == target.localizedName ||
-                  DesktopAppLauncher.applications[name.lowercased()] == bundle else {
+                  DesktopAppLauncher.destination(name) == bundle else {
                 return .refused("Inspection requires the exact targeted application")
             }
             return .inspection("Selected window inspected")

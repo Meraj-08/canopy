@@ -4,7 +4,9 @@ import AppKit
 /// filesystem path, AppleScript, or command-line arguments.
 @MainActor
 enum DesktopAppLauncher {
-    static let applications = OpenGoalReview.applications
+    static func destination(_ name: String) -> String? {
+        resolve(name).bundle
+    }
 
     struct Sample {
         let pid: pid_t
@@ -58,48 +60,91 @@ enum DesktopAppLauncher {
         var failed = false
     }
 
-    static func open(_ action: DesktopAction, authority: LiveExecutionAuthority) async -> DesktopResult {
-        let workspace = NSWorkspace.shared
-        guard action.kind == "open", let name = action.args.target,
-              let bundle = applications[name.lowercased()],
-              case .unique(let match) = resolve(name, refresh: true), match.bundle == bundle,
-              match.hasNativeExecutable,
-              !Task.isCancelled else { return .refused("Unsupported or unavailable application") }
-        let url = match.url
-        guard Bundle(url: url)?.bundleIdentifier == bundle else {
-            return .refused("Resolved application bundle identity mismatch for \(bundle)")
+    typealias Poll = @MainActor () async throws -> Sample?
+
+    /// Inject only OS boundaries in offline tests. Identity checks, the write
+    /// fence and result construction are shared with the live path.
+    static func open(_ action: DesktopAction, authority: LiveExecutionAuthority,
+                     current: () -> Bool,
+                     lookup: @MainActor (String) -> OpenGoalReview.Match = { resolve($0, refresh: true) },
+                     prepare: @MainActor (OpenGoalReview.Installed) -> Bool? = prepareLaunch,
+                     activate: @MainActor (OpenGoalReview.Installed) -> Poll = activateApp
+    ) async -> DesktopResult {
+        guard authority.mode == .drive, authority.isActive, !Task.isCancelled, current(),
+              action.kind == "open", let name = action.args.target,
+              !OpenGoalReview.Catalog.excluded(name) else { return .refused("Application unavailable") }
+        let match = lookup(name)
+        guard case .unique(let app) = match else {
+            var result = DesktopResult.refused("Application unavailable")
+            result.open = OpenReply(requested: name, match: match)
+            return result
         }
+        guard !ActionRisk.protected(app.bundle), !ActionRisk.terminalBundles.contains(app.bundle.lowercased()),
+              !OpenGoalReview.Catalog.excluded(app.bundle),
+              !app.names.contains(where: OpenGoalReview.Catalog.excluded),
+              !OpenGoalReview.Catalog.excluded(app.display),
+              let already = prepare(app), current(),
+              !Task.isCancelled, authority.commitWrite() else { return .refused("Application unavailable or changed") }
+        let poll = activate(app)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        var verification = Verification(expected: app.bundle)
+        while !Task.isCancelled && authority.isActive {
+            let sample: Sample?
+            do { sample = try await poll() }
+            catch { return .failure("Application launch or identity check failed") }
+            guard !Task.isCancelled, authority.isActive else { break }
+            if var result = verification.observe(sample, expired: ContinuousClock.now >= deadline) {
+                if result.verified, let pid = verification.pid {
+                    result.openPID = pid
+                    result.open = OpenReply(requested: name, match: match, alreadyOpen: already, verified: true)
+                }
+                return result
+            }
+            do { try await Task.sleep(for: .milliseconds(75)) } catch { break }
+        }
+        return .failure("Application activation interrupted")
+    }
+
+    static func prepareLaunch(_ app: OpenGoalReview.Installed) -> Bool? {
+        // A third-party bundle can copy Mail's name and identifier.
+        if app.bundle == "com.apple.mail", app.url.standardizedFileURL.path != "/System/Applications/Mail.app" {
+            return nil
+        }
+        guard app.hasNativeExecutable else { return nil }
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier: app.bundle)
+            .filter { !$0.isTerminated }
+        guard running.allSatisfy({ $0.bundleURL?.standardizedFileURL.path == app.url.standardizedFileURL.path })
+        else { return nil }
+        return !running.isEmpty
+    }
+
+    private static func activateApp(_ match: OpenGoalReview.Installed) -> Poll {
+        let workspace = NSWorkspace.shared
+        let url = match.url, bundle = match.bundle
         let config = NSWorkspace.OpenConfiguration()
         config.activates = true
         config.createsNewApplicationInstance = false
         let request = Request()
-        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
-        guard authority.commitWrite() else { return .refused("Launch cancelled") }
         workspace.openApplication(at: url, configuration: config) { app, error in
             Task { @MainActor in
                 request.failed = error != nil || app == nil
                 request.app = app
             }
         }
-        var verification = Verification(expected: bundle)
-        while !Task.isCancelled && authority.isActive {
-            if request.failed { return .failure("Application launch failed") }
-            var sample: Sample?
-            if let app = request.app, ContinuousClock.now < deadline {
-                guard app.bundleIdentifier == bundle, app.bundleURL?.standardizedFileURL.path == url.path else { return .failure("Launch identity mismatch for \(bundle)") }
-                let pid = app.processIdentifier
-                let state = await windowState(pid: pid)
-                let front = workspace.frontmostApplication
-                sample = Sample(pid: pid, bundle: app.bundleIdentifier, terminated: app.isTerminated,
-                                finished: app.isFinishedLaunching && !app.isHidden,
-                                frontPID: front?.processIdentifier, frontBundle: front?.bundleIdentifier,
-                                visibleOnSpace: state.visible, minimized: state.minimized)
-            }
-            guard !Task.isCancelled, authority.isActive else { break }
-            if let result = verification.observe(sample, expired: ContinuousClock.now >= deadline) { return result }
-            do { try await Task.sleep(for: .milliseconds(75)) } catch { break }
+        return {
+            guard !request.failed else { throw CocoaError(.executableLoad) }
+            guard let app = request.app else { return nil }
+            guard app.bundleIdentifier == bundle,
+                  app.bundleURL?.standardizedFileURL.path == url.standardizedFileURL.path
+            else { throw CocoaError(.executableLoad) }
+            let pid = app.processIdentifier
+            let state = await windowState(pid: pid)
+            let front = workspace.frontmostApplication
+            return Sample(pid: pid, bundle: app.bundleIdentifier, terminated: app.isTerminated,
+                          finished: app.isFinishedLaunching && !app.isHidden,
+                          frontPID: front?.processIdentifier, frontBundle: front?.bundleIdentifier,
+                          visibleOnSpace: state.visible, minimized: state.minimized)
         }
-        return .failure("Application activation interrupted")
     }
 
     // WindowServer can confirm visibility on the current Space, but cannot

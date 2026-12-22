@@ -179,7 +179,7 @@ public enum WindowPlacement {
     @MainActor static func matchesTarget(_ action: DesktopAction, bundle: String) -> Bool {
         guard ["move_window", "minimize", "maximize"].contains(action.kind),
               let name = action.kind == "move_window" ? action.args.app : action.args.target else { return false }
-        return DesktopAppLauncher.applications[name.lowercased()] == bundle
+        return DesktopAppLauncher.destination(name) == bundle
     }
 
     @MainActor static func apply(
