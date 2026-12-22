@@ -308,7 +308,9 @@ class SafetyGate:
 
         # Label-based confirmation for sends/deletes/payments
         if cmd.element_ref is not None and elements and (el := elements.get(cmd.element_ref)):
-            if CONFIRM_ELEMENT_LABELS.search(el.label):
+            # Text in a field named "Send a message" stays editable until it is submitted.
+            typing = self.general and cmd.kind == CommandKind.AX_SET
+            if CONFIRM_ELEMENT_LABELS.search(el.label) and not typing:
                 if self.confirmations_enabled and mode != ExecutionMode.DRY_RUN:
                     return RiskAssessment(
                         SafetyDecision.CONFIRM,

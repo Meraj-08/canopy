@@ -218,4 +218,14 @@ struct ActionRiskTests {
         #expect(keys("tab", "com.apple.Safari", search) == .refuse)
         #expect(keys("cmd+a", "com.apple.Passwords") == .refuse)
     }
+
+    @Test func typedTextCannotHideItsReadingOrder() {
+        let field = RiskControl(role: "AXTextArea", label: "Note", bundle: "com.example.notes")
+        #expect(ActionRisk.text("नमस्ते क्\u{200D}ष", into: field, replaces: false) == .run)
+        for mark in ["\u{202E}", "\u{2066}"] {
+            guard case .refuse = ActionRisk.text("abc" + mark + "def", into: field, replaces: false) else {
+                Issue.record("Expected a refusal"); continue
+            }
+        }
+    }
 }

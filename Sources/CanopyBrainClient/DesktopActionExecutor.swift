@@ -1096,8 +1096,9 @@ public final class DesktopActionExecutor {
             return .refused("Permit rejected")
         }
         if lease != nil || (action.id.hasPrefix("review-") && action.kind != "lesson_press") ||
-            action.kind == "ax_set" || action.args.expect == "new_document" ||
-            (action.kind == "type" && createdDocument != nil) {
+            // General sessions classify text natively and ask in place instead.
+            (!generalActions && (action.kind == "ax_set" || action.args.expect == "new_document" ||
+                (action.kind == "type" && createdDocument != nil))) {
             guard let lease, lease.permits(action, mode: mode, bundle: bundle,
                                           current: editorIdentity(lease.review)) else {
                 return .refused("Edit approval expired or target changed")
@@ -1227,10 +1228,10 @@ public final class DesktopActionExecutor {
             return layer.1 == .complete && layer.0 == menu
         }
         if activeLayer != nil && !["ax_press", "click", "focus", "ax_set", "verify", "inspect"].contains(action.kind),
-           !generalActions || action.kind != "select" {
+           !generalActions || !["select", "type"].contains(action.kind) {
             return .refused("An active transient obscures the window")
         }
-        if ["press", "type", "scroll"].contains(action.kind) && scanStatus != .complete {
+        if ["press", "type", "scroll"].contains(action.kind) && !scanAllows(action) {
             return .refused("AX subtree incomplete", refresh: true)
         }
         if generalActions {
@@ -1243,6 +1244,14 @@ public final class DesktopActionExecutor {
                 }
                 return await pressGeneral(action, control: control, snapshot: snapshot, in: context)
             case "menu": return await menuGeneral(action, in: context)
+            case "type", "ax_set":
+                // An approved edit review still takes the older, reviewed path below.
+                guard lease == nil else { break }
+                defer { createdDocument = nil }
+                guard let field = action.kind == "type" ? focused : referenced else {
+                    return .refused("Text needs a focused, ordinary field", refresh: true)
+                }
+                return await textGeneral(action, field: field, in: context)
             case "select":
                 guard let ref = action.element, let control = referenced, let snapshot = snapshots[ref] else {
                     return .refused("Use an observed control")
@@ -1456,21 +1465,10 @@ public final class DesktopActionExecutor {
                 }, write: {
                     guard AXUIElementSetAttributeValue(field, attribute as CFString, replacement as CFString) == .success
                     else { return false }
-                    if let ref = lease?.review.editorRef, let editor = snapshots[ref] {
-                        interruptedEdit = InterruptedEdit(action: action, revision: revision, scope: scopeID,
-                                                          editor: editor) { [weak self] in
-                            guard let self, self.app == target, !target.isTerminated,
-                                  mode == .background || target.isActive,
-                                  self.window == window, self.handles[ref] == field,
-                                  self.activeLayer == nil, self.scanStatus == .complete,
-                                  !self.requiresHuman, !self.visualHold, self.guidanceFrame(ref: ref) != nil,
-                                  self.snapshots[ref] == editor, field.editable,
-                                  field.element(kAXWindowAttribute) == window,
-                                  field.editorText?.utf8.elementsEqual(expected.utf8) == true,
-                                  self.bindingMatches(root: root, window: window) else { return nil }
-                            return (DesktopObservation(bundleID: bundle, elements: [editor], scopeID: self.scopeID),
-                                    self.currentCaptureBinding)
-                        }
+                    if let ref = lease?.review.editorRef {
+                        recordInterruptible(action, field: field, ref: ref, expected: expected, revision: revision,
+                            in: GeneralContext(target: target, bundle: bundle, root: root, window: window, mode: mode,
+                                               authority: authority, stillCurrent: stillCurrent))
                     }
                     return true
                 }, readback: { field.editorText?.utf8.elementsEqual(expected.utf8) == true })
@@ -1511,7 +1509,7 @@ public final class DesktopActionExecutor {
     private func scanAllows(_ action: DesktopAction) -> Bool {
         if scanStatus == .complete { return true }
         return generalActions && scanStatus == .truncated && layerStatus == .complete &&
-            ["ax_press", "click", "select", "focus"].contains(action.kind)
+            ["ax_press", "click", "select", "focus", "type", "ax_set"].contains(action.kind)
     }
 
     private struct GeneralContext {
@@ -1528,13 +1526,14 @@ public final class DesktopActionExecutor {
             !captureHeld && !scopeRevoked
     }
 
-    private func confirmation(_ action: DesktopAction, title: String, detail: String,
+    private func confirmation(_ action: DesktopAction, title: String, detail: String, text: String? = nil,
                               in context: GeneralContext) -> ((String) async -> Bool)? {
         guard let confirmAction else { return nil }
         let identity = binding, revision = context.authority.activeRevision
         let name = context.target.localizedName ?? context.bundle
         return { reason in
-            await confirmAction(ActionConfirmation(app: name, title: title, detail: detail, reason: reason)) { [weak self] in
+            await confirmAction(ActionConfirmation(app: name, title: title, detail: detail, reason: reason,
+                                                   text: text)) { [weak self] in
                 guard let self, let permit = action.permit else { return false }
                 return revision != nil && context.authority.activeRevision == revision &&
                     self.observationCurrent(identity) && permit.expiresAt > Date().timeIntervalSince1970
@@ -1608,6 +1607,86 @@ public final class DesktopActionExecutor {
                 return before.map { AXChangeProbe(root: context.root, target: control).differs(from: $0) } == true
                     ? .changed : .none
             }, evidence: "Pressed the control once.")
+    }
+
+    private func textGeneral(_ action: DesktopAction, field: AXUIElement,
+                             in context: GeneralContext) async -> DesktopResult {
+        let window = context.window, identity = binding, inserting = action.kind == "type"
+        guard let ref = handles.first(where: { $0.value == field })?.key, let snapshot = snapshots[ref],
+              let chain = ancestry[ref], !inserting || isObservedEditor(field),
+              field.element(kAXWindowAttribute) == window,
+              let text = inserting ? action.args.text : action.args.value,
+              let prior = field.editorText else {
+            return .refused("A readable, ordinary text field is required", refresh: true)
+        }
+        let selection = field.selectedRange
+        let attribute: String, expected: String
+        if inserting {
+            guard let selection, let result = Self.inserting(text, into: prior, selection: selection) else {
+                return .refused("The insertion point is not readable. Press the field first.", refresh: true)
+            }
+            if field.accepts(kAXSelectedTextAttribute) {
+                attribute = kAXSelectedTextAttribute
+            } else if AXEditorEvidence.isEmptyInsertion(selection: selection, text: prior), field.accepts(kAXValueAttribute) {
+                attribute = kAXValueAttribute // Only an empty field can be set without losing text.
+            } else { return .refused("This field does not accept inserted text", refresh: true) }
+            expected = result
+        } else {
+            guard field.accepts(kAXValueAttribute) else { return .refused("This field is not writable", refresh: true) }
+            attribute = kAXValueAttribute
+            expected = text
+        }
+        guard !prior.utf8.elementsEqual(expected.utf8) else {
+            return .refused("The field already has this text.", refresh: true)
+        }
+        let replaces = inserting ? (selection?.length ?? 0) > 0 : !prior.isEmpty
+        let label = field.rawLabel
+        func risk() -> ActionRisk {
+            .text(text, into: RiskControl(field, chain: chain, window: window, bundle: context.bundle), replaces: replaces)
+        }
+        guard let revision = context.authority.activeRevision else { return .refused("Stopped") }
+        return await GeneralAction.perform(action, authority: context.authority, risk: risk(),
+            confirm: confirmation(action, title: (replaces ? "Replace text in " : "Type in ") +
+                                  ActionConfirmation.quoted(label) + "?",
+                                  detail: window.string(kAXTitleAttribute), text: text, in: context),
+            current: {
+                // Contents and selection are compared last: they are what the edit was planned against.
+                unchanged(field, snapshot, label: label, chain: chain, identity: identity, in: context) &&
+                    field.accepts(attribute) && field.selectedRange == selection &&
+                    field.editorText?.utf8.elementsEqual(prior.utf8) == true
+            }, recheck: risk, write: {
+                guard AXUIElementSetAttributeValue(field, attribute as CFString, text as CFString) == .success
+                else { return .unknown }
+                recordInterruptible(action, field: field, ref: ref, expected: expected, revision: revision, in: context)
+                return .delivered
+            }, effect: {
+                guard let now = field.editorText else { return .none }
+                if now.utf8.elementsEqual(expected.utf8) {
+                    return .verified(inserting ? "AX selection replacement matched" : "AX field value matched")
+                }
+                return now.utf8.elementsEqual(prior.utf8) ? .none : .changed
+            }, evidence: "Typed in the field once.")
+    }
+
+    /// Lets a stopped edit prove what it did. It can never resume the task.
+    private func recordInterruptible(_ action: DesktopAction, field: AXUIElement, ref: Int, expected: String,
+                                     revision: UInt64, in context: GeneralContext) {
+        guard let editor = snapshots[ref] else { return }
+        let target = context.target, window = context.window, root = context.root
+        interruptedEdit = InterruptedEdit(action: action, revision: revision, scope: scopeID,
+                                          editor: editor) { [weak self] in
+            guard let self, self.app == target, !target.isTerminated,
+                  context.mode == .background || target.isActive,
+                  self.window == window, self.handles[ref] == field,
+                  self.activeLayer == nil, self.scanStatus == .complete,
+                  !self.requiresHuman, !self.visualHold, self.guidanceFrame(ref: ref) != nil,
+                  self.snapshots[ref] == editor, field.editable,
+                  field.element(kAXWindowAttribute) == window,
+                  field.editorText?.utf8.elementsEqual(expected.utf8) == true,
+                  self.bindingMatches(root: root, window: window) else { return nil }
+            return (DesktopObservation(bundleID: context.bundle, elements: [editor], scopeID: self.scopeID),
+                    self.currentCaptureBinding)
+        }
     }
 
     private func menuGeneral(_ action: DesktopAction, in context: GeneralContext) async -> DesktopResult {

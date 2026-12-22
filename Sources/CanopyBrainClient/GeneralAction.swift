@@ -9,6 +9,8 @@ package struct ActionConfirmation: Equatable, Sendable {
     package let title: String
     package let detail: String
     package let reason: String
+    /// The exact text to be typed, shown in full.
+    package var text: String?
 
     /// Labels are untrusted. Show them on one line, bounded and without
     /// characters that could hide or reorder part of the text.

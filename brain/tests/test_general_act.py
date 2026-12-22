@@ -145,6 +145,36 @@ class GeneralPlanTests(GeneralActFixture):
         self.assertNotIn("send/delete content", GENERAL_SYSTEM)
 
 
+class GeneralTextTests(GeneralActFixture):
+    FIELD = AXElement(1, "AXTextField", "Send a message", (0, 0, 9, 9), focused=True)
+
+    async def test_reversible_text_needs_no_brain_review_and_keeps_exact_proof(self):
+        self.s.update_elements([self.FIELD])
+        task = await self.run_goal(
+            ['type "please delete the old draft"', 'ax_set #1 "hello"', 'done "ok"'],
+            [(verified("AX selection replacement matched"), [self.FIELD]), (sent(), [self.FIELD])],
+            goal="Write a reply")
+        self.assertEqual([c["kind"] for c in self.commands], ["type", "ax_set"])
+        self.assertTrue(all("review" not in c["args"] for c in self.commands))
+        self.assertIsNone(self.s.review)
+        self.assertEqual(task["commands_verified"], 1)
+        self.assertEqual(task["status"], "dispatched")
+
+    async def test_same_words_are_never_typed_twice(self):
+        self.s.update_elements([self.FIELD])
+        await self.run_goal(['type "hello"'] * 3 + ['done "ok"'], [(sent(), [self.FIELD])])
+        self.assertEqual(len(self.commands), 1)
+
+    async def test_secure_focus_and_shell_text_stay_denied(self):
+        for line, field in (('type "hello"', AXElement(1, "AXTextField", "Password", (0, 0, 9, 9), focused=True, secure=True)),
+                            ('type "sudo rm -rf /"', self.FIELD), ('ax_set #1 "x"', button(secure=True))):
+            with self.subTest(line=line):
+                self.s.update_elements([field])
+                result = await self.s.process_command(parse_command(line), provider_name="local:fixture")
+                self.assertEqual(result["status"], "denied")
+        self.assertEqual(self.commands, [])
+
+
 class GeneralSigningTests(GeneralActFixture):
     async def press(self, line, control, outcome=None):
         self.s.update_elements([control])

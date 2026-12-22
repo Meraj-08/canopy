@@ -100,6 +100,11 @@ final class EditReviewPanel {
                         Text(verbatim: request.app + (request.detail.isEmpty ? "" : " · " + request.detail))
                             .font(.headline).lineLimit(2)
                         Text(verbatim: request.reason)
+                        if let text = request.text {
+                            Text(verbatim: text).font(.body.monospaced()).textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading).padding(8)
+                                .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+                        }
                         Text("Canopy cannot undo this for you.").foregroundStyle(.secondary)
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }

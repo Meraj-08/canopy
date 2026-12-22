@@ -363,6 +363,10 @@ extension ActionRisk {
         for scalar in text.unicodeScalars where scalar.properties.generalCategory == .control {
             guard ["\n", "\r", "\t"].contains(scalar) else { return .refuse("This text contains control characters.") }
         }
+        // Direction overrides make text read differently from what is typed.
+        if text.unicodeScalars.contains(where: {
+            (0x202A...0x202E).contains($0.value) || (0x2066...0x2069).contains($0.value)
+        }) { return .refuse("This text contains hidden formatting.") }
         if text.unicodeScalars.contains(where: { ["\n", "\r", "\t", "\u{2028}", "\u{2029}"].contains($0) }) {
             return .ask("A line break or tab can submit what is typed.")
         }

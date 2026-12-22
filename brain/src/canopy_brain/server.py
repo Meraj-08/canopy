@@ -729,7 +729,9 @@ class BrainSession:
                                      self.active_app, cmd.args.get("target"), cmd.args.get("expect"))))
                              or cmd.args.get("value") != lesson_review.identifier):
             return {"ok": False, "status": "blocked", "reason": "Lesson approval required"}
-        mandatory_edit = cmd.kind == CommandKind.AX_SET or (cmd.kind == CommandKind.TYPE and not literal_input)
+        # A Mac with general actions classifies the field and the text itself.
+        mandatory_edit = not general and (
+            cmd.kind == CommandKind.AX_SET or (cmd.kind == CommandKind.TYPE and not literal_input))
 
         def review_exclusion() -> dict[str, Any] | None:
             if cmd.kind not in (CommandKind.AX_SET, CommandKind.TYPE):
@@ -843,7 +845,10 @@ class BrainSession:
         elif general:
             # The Mac asks in place, about the control it can see. This flag is
             # signed and can only raise the risk, whatever the planner wrote.
-            if assessment.decision == SafetyDecision.CONFIRM:
+            # Words being typed are not an instruction to send, pay or delete, so
+            # keyword votes do not apply to text. A denial above still stands.
+            if (assessment.decision == SafetyDecision.CONFIRM
+                    and cmd.kind not in (CommandKind.TYPE, CommandKind.AX_SET)):
                 cmd = replace(cmd, args={**cmd.args, "review": "required"})
             review = False
             cmd_id = self.next_cmd_id()

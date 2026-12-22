@@ -75,7 +75,9 @@ This Mac also supports ordinary controls in any app:
 ax_press #N presses any listed button, link, menu item, checkbox, radio button,
 tab, pop-up button or disclosure control. Pressing a text field focuses it.
 menu "File" "New Folder" chooses an item from any menu in the menu bar, by its exact
-visible names. select #N "Choice" picks an item from any pop-up button (Drive only).
+visible names. type "text" inserts in the focused field and ax_set #N "text" fills a
+field, both without an approval while the text is reversible. Replacing existing text,
+line breaks and anything like a password are asked. select #N "Choice" picks an item from any pop-up button (Drive only).
 Reversible steps run at once. The Mac asks the user before anything that may send,
 delete, pay, sign in or confirm, so propose such a step only when the goal asks for it.
 Never describe a step as safe or approved. Nothing you write changes what is asked.
@@ -93,6 +95,7 @@ def _general_system() -> str:
 approve a payment, bypass a human check, or send/delete content.""",
          "Never enter credentials or bypass a human check."),
         ("ax_press #N (presentation checkbox, radio or Show/Hide button)", "ax_press #N"),
+        ("Only use open in drive mode. Text edits will require user approval.", "Only use open in drive mode."),
         ("""menu "View" "Show Toolbar", select #N "Large" (appearance
 popup),""", """menu "View" "Show Toolbar", select #N "Large","""),
     ):
@@ -658,11 +661,13 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 selected = (verified and cmd.kind in (K.AX_PRESS, K.CLICK) and not window_changed
                             and control and control.role in ("AXTab", "AXRadioButton")
                             and scope and session.scope_id and result.get("evidence") == "AX tab selected")
-                accepted = (general and fresh and result["ok"] and result["status"] == "dispatched"
+                accepted = (general and not document_action and fresh and result["ok"] and result["status"] == "dispatched"
                             and result.get("dispatch_certainty") == DispatchCertainty.DISPATCHED)
                 # A press can open or close a window of the same app. The next turn
                 # binds to whatever is there now. Another app is never followed.
-                moved = accepted and result.get("change_observed") is True and session.active_app == app
+                # Native text steps never reopen themselves: a repeat would double the words.
+                text_step = cmd.kind in (K.TYPE, K.AX_SET)
+                moved = accepted and not text_step and result.get("change_observed") is True and session.active_app == app
                 if session.target_app != target or (cmd.kind not in (K.OPEN, K.NEW_DOCUMENT)
                         and (window_changed or scope_changed) and not (minimized or selected or moved)):
                     return finish("stale", "Authorized target changed after dispatch")
