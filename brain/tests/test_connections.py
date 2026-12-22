@@ -66,6 +66,21 @@ class Connections(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(rows["openai-api"].key_stored)
         self.assertIn("upstream", rows["openrouter-api"].recipient)
 
+    async def test_passive_scan_does_not_open_sign_in_files_or_launch_tools(self):
+        for tool in ("agy", "grok", "codex", "claude"):
+            self.executable(tool, "exit 99")
+        with patch("builtins.open") as opened, patch("io.open") as path_opened, \
+             patch("asyncio.create_subprocess_exec") as launched:
+            report, rows = await self.scan()
+        opened.assert_not_called()
+        path_opened.assert_not_called()
+        launched.assert_not_called()
+        for route in ("antigravity-acp", "grok-acp", "codex-app-server"):
+            self.assertEqual(rows[route].code, "consent_required")
+            self.assertIsNone(rows[route].signed_in)
+        self.assertEqual(set(self.calls), {f"http://127.0.0.1:{p}/v1/models" for p in (11434, 1234, 8000)})
+        self.assertIsNone(report.recommended)
+
     async def test_local_scope_and_ranking(self):
         self.responses[11434] = httpx.Response(200, json={"data": [
             {"id": "a-cloud"}, {"id": "z:7b"}, {"id": "remote", "remote_host": "elsewhere"}]})
