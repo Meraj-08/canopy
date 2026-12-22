@@ -1,3 +1,4 @@
+import SwiftUI
 import Foundation
 import Testing
 @testable import Canopy
@@ -56,6 +57,73 @@ struct OnlineConsentHostTests {
             #expect(store.readCount == reads + 1)
             let launches = try String(contentsOf: root.appending(path: "launches"), encoding: .utf8)
             #expect(launches == "launched\n")
+        }
+    }
+
+    @Test func settingsScreenUsesExactChoiceAndRejectsStaleWrites() async throws {
+        try await fixture { session, root in
+            let row = ModelRow(id: model.providerSpec, name: "fixture", company: "OpenAI", state: .keySaved)
+            var value = SettingsContent(version: "1", shortcuts: [], language: .india, whisperSize: "", keyCompanies: [])
+            value.discovery = .results([row])
+            value.localOnly = false
+            value.active = row
+            value.eligible = [row.id]
+            let host = SettingsConsentHost(session: session)
+            var accepted = false
+            @MainActor func screen() -> SettingsScreen {
+                host.screen(content: Binding(get: { value }, set: { value = $0 }),
+                    send: { _ in Issue.record("Unexpected forwarding") }, saveKey: { _, _ in },
+                    approval: { _ in grant(session, root) }, completed: { accepted = $0 })
+            }
+            let use = SettingsRequest.use(row, shareText: true, creditNotice: nil)
+            screen().send(use)
+            let cancelled = host.pending
+            host.dismiss()
+            await cancelled?.value
+            #expect(!accepted && session.activeTextChoice == nil)
+            #expect(!FileManager.default.fileExists(atPath: root.appending(path: "launches").path))
+            screen().send(use)
+            await host.pending?.value
+            #expect(accepted && session.taskTextPermission != nil)
+            let current = screen()
+            #expect(current.content.shareText == ["OpenAI"] && current.content.sharePictures.isEmpty)
+            current.content.shareText = []
+            #expect(session.taskTextPermission == nil)
+            current.content.shareText = ["OpenAI"]
+            #expect(session.taskTextPermission == nil)
+            screen().content.shareText = ["OpenAI"]
+            #expect(session.taskTextPermission != nil)
+            let stale = screen()
+            session.persistPlannerModel(.init(routeID: "openai", modelID: "other"))
+            stale.content.shareText = ["OpenAI"]
+            #expect(session.activeTextChoice == nil)
+            host.dismiss()
+        }
+    }
+
+    @Test func settingsRejectsRowChangeDuringReply() async throws {
+        try await fixture { session, root in
+            let row = ModelRow(id: model.providerSpec, name: "fixture", company: "OpenAI", state: .keySaved)
+            var value = SettingsContent(version: "1", shortcuts: [], language: .india, whisperSize: "", keyCompanies: [])
+            value.discovery = .results([row])
+            value.localOnly = false
+            value.active = row
+            value.eligible = [row.id]
+            let host = SettingsConsentHost(session: session)
+            var result: Bool?
+            let screen = host.screen(content: Binding(get: { value }, set: { value = $0 }),
+                send: { _ in Issue.record("Unexpected forwarding") }, saveKey: { _, _ in },
+                approval: { _ in grant(session, root) }, completed: { result = $0 })
+            try Data().write(to: root.appending(path: "delay"))
+            screen.send(.use(row, shareText: true, creditNotice: nil))
+            let input = root.appending(path: "input")
+            for _ in 0..<100 where !FileManager.default.fileExists(atPath: input.path) {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            try #require(FileManager.default.fileExists(atPath: input.path))
+            value.active = ModelRow(id: "openai:other", name: "other", company: "OpenAI", state: .keySaved)
+            await host.pending?.value
+            #expect(result == false && session.activeTextChoice == nil)
         }
     }
 

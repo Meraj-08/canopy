@@ -37,6 +37,7 @@ struct SettingsTextConsent {
 
     /// The host supplies a distinct, approved fixed-check grant after Use.
     func use(_ request: SettingsRequest, in content: SettingsContent,
+             stillSelected: () -> Bool = { true },
              approval: () -> OnlineModelCheck?) async throws -> Bool {
         guard revision == session.sharingRevision, !content.localOnly,
               case .use(let row, let enabled, let notice) = request,
@@ -53,6 +54,6 @@ struct SettingsTextConsent {
         let id = UUID()
         let proof = try await check.check(model, id: id, for: session)
         try Task.checkCancellation()
-        return proof.sessionID == id && proof.model == model && session.saveTextChoice(choice, revision: current)
+        return stillSelected() && proof.sessionID == id && proof.model == model && session.saveTextChoice(choice, revision: current)
     }
 }
