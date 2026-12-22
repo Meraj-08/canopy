@@ -222,7 +222,7 @@ public final class ExecutionBroker {
                               stillVisible: (Int) -> Bool = { _ in false }) throws -> Bool {
         let destination = action.args.target.flatMap { DesktopAppLauncher.applications[$0.lowercased()] }
         // Older sessions keep their one rule: the same body never runs twice.
-        let input = general && Self.steps.contains(action.kind) ? Input(action, bundle: sourceBundle, target: target) : nil
+        let input = Self.steps.contains(action.kind) ? Input(action, bundle: sourceBundle, target: target) : nil
         guard asking || !repeats(input, name: name), input.map(declined.contains) != true else { throw Failure.revoked }
         var askAboutTwin = false
         if let input, let name, let old = declinedNames[NamedInput(input, name)] {
@@ -235,7 +235,7 @@ public final class ExecutionBroker {
         let times = input.map { attempts[$0, default: 0] } ?? 0
         try consume(grant, command: action.id, body: action.signedContent(signature: sessionID),
                     isActivation: action.kind == "open", alreadyActive: destination != nil && sourceBundle == destination,
-                    attempt: times)
+                    attempt: general ? times : 0)
         if let input { attempts[input] = times + 1 }
         pendingInput = input
         pendingName = name

@@ -161,6 +161,11 @@ class LiveLoopTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(goal.verified)
 
     async def test_correction_while_note_in_flight_requires_review(self):
+        for phrase in ("Actually, use Friday", "शुक्रवार का कर दो"):
+            with self.subTest(phrase=phrase):
+                await self.check_in_flight_correction(phrase)
+
+    async def check_in_flight_correction(self, phrase):
         live, mac = session(), Mac()
         mac.profiles = ["Work"]
         original = mac.dispatch
@@ -168,7 +173,7 @@ class LiveLoopTests(unittest.IsolatedAsyncioTestCase):
         async def correct(attempt):
             result = await original(attempt)
             if attempt.step.creates:
-                await live.on_partial_transcript("शुक्रवार का कर दो", is_final=True)
+                await live.on_partial_transcript(phrase, is_final=True)
                 return DispatchResult(Certainty.POSSIBLY_SENT)
             return result
 
@@ -178,6 +183,8 @@ class LiveLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await goal.resume(mac)).kind, "review_required")
         self.assertEqual((await goal.run(mac)).kind, "review_required")
         self.assertEqual(mac.notes, ["Mysuru tomorrow: 07:10, 08:15"])
+        self.assertEqual([a.revision for a in mac.inputs if a.step.creates], [1])
+        self.assertEqual(goal.revision, 2)
 
     async def test_only_proven_not_sent_retries_twice_with_fresh_binding(self):
         live, mac = session(), Mac()

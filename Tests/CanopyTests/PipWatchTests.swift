@@ -1,5 +1,6 @@
 import ApplicationServices
 import CanopyBrainClient
+import Combine
 import Foundation
 import Testing
 @testable import Canopy
@@ -243,6 +244,53 @@ struct PipWatchTests {
         }
     }
 
+    @Test func offlineTransitionAndSleep() async throws {
+        let window = try target()
+        let handle = PipWatchHandle(window.window!)
+        #expect(PipWatchKind.build.signal("Build succeeded. Click Send now") == nil)
+        for terminal in [PipWatchKind.Signal.completed, .failed] {
+            for sleep in [false, true] {
+                let start = ContinuousClock.now
+                var clock = start
+                var reading = false
+                var samples = [Double]()
+                var notices = [(String, Double)]()
+                var reads = 0
+                let sequence: [PipWatchKind.Signal] = [.running, .running, terminal, terminal]
+                let watch = PipWatchController(now: { clock }, wait: {
+                    if sleep && reads == 2 { clock += .seconds(900) }
+                }, observeFocus: { _, _ in {} }, bind: { _ in { true } }, read: { _, _ in
+                    #expect(!reading)
+                    reading = true
+                    defer { reading = false }
+                    await Task.yield()
+                    guard reads < sequence.count else { return nil }
+                    samples.append(elapsed(start))
+                    reads += 1
+                    return .init(handle: handle, signal: sequence[reads - 1], percent: reads == 2 ? 100 : nil)
+                })
+                let listener = watch.$phase.sink {
+                    if case .notice(let text) = $0 { notices.append((text, elapsed(start))) }
+                }
+                defer { listener.cancel() }
+                watch.prepare(window)
+                let task = try #require(watch.start(.build, hints: false) { window })
+                await task.value
+                #expect(reads == (sleep ? 2 : 3))
+                print("Transition fixture", terminal, sleep, reads, start.duration(to: .now))
+                let expected = terminal == .failed ? "The window reports that the build failed."
+                    : "The window reports that the build finished."
+                if !sleep {
+                    #expect(notices.map { $0.0 } == [expected])
+                    #expect(notices.first.map { $0.1 >= samples.last! } == true)
+                    print("W01", terminal, samples, notices)
+                }
+                #expect((watch.phase == .notice(expected)) == !sleep)
+                #expect(watch.start(.build, hints: false) { window } == nil)
+            }
+        }
+    }
+
     @Test func rejectsAtExactTimingCutoffs() async throws {
         enum Limit: CaseIterable { case read, gap, expiry }
         let window = try target()
@@ -250,7 +298,9 @@ struct PipWatchTests {
         let success = PipWatchController.Phase.notice(PipWatchKind.build.result(.completed, hints: false))
         for limit in Limit.allCases {
             for offset in [-1, 0, 1] {
-                var clock = ContinuousClock.now
+                let start = ContinuousClock.now
+                var clock = start
+                var reading = false
                 var reads = 0
                 let watch = PipWatchController(now: { clock }, wait: {
                     switch limit {
@@ -259,6 +309,10 @@ struct PipWatchTests {
                     case .read: break
                     }
                 }, observeFocus: { _, _ in {} }, bind: { _ in { true } }, read: { _, _ in
+                    #expect(!reading)
+                    reading = true
+                    defer { reading = false }
+                    await Task.yield()
                     reads += 1
                     let firstTerminal = limit == .expiry ? 101 : 2
                     let terminal = reads >= firstTerminal
@@ -269,6 +323,8 @@ struct PipWatchTests {
                 watch.prepare(window)
                 let task = try #require(watch.start(.build, hints: false) { window })
                 await task.value
+                #expect(watch.start(.build, hints: false) { window } == nil)
+                print("Timing fixture", limit, offset, reads, start.duration(to: .now))
                 if limit == .expiry {
                     #expect(reads == (offset < 0 ? 102 : 101))
                     #expect(watch.phase == (offset < 0 ? success : .notice("Watch ended after 10 minutes.")))
@@ -334,6 +390,78 @@ struct PipWatchTests {
         await second.value
         #expect(reads == 5 && removed == 2)
         #expect(watch.phase == .notice(PipWatchKind.download.result(.failed, hints: false)))
+    }
+
+    // Exercise the controller boundary without toggling OS state or permissions.
+    @Test func delayedTerminalAfterScopeChange() async throws {
+        enum Change: CaseIterable { case stop, lock, privateMode, switched, permissionLoss, mutation }
+        let window = try target()
+        let other = try target(100_009)
+        for change in Change.allCases {
+            let start = ContinuousClock.now
+            var current: DesktopTarget? = window
+            var unlocked = true
+            var permitted = true
+            var observers = 0
+            var reads = 0
+            var job = "A"
+            var release: CheckedContinuation<Void, Never>?
+            let (waiting, signal) = AsyncStream<Void>.makeStream()
+            let watch = PipWatchController(wait: {}, observeFocus: { _, _ in
+                observers += 1
+                return { observers -= 1 }
+            }, bind: { _ in { unlocked && permitted } }, read: { _, _ in
+                reads += 1
+                let handle = PipWatchHandle(window.window!)
+                if reads == 1 { return .init(handle: handle, signal: .running) }
+                if reads == 2 {
+                    await withCheckedContinuation { continuation in
+                        release = continuation
+                        signal.yield(())
+                        signal.finish()
+                    }
+                    return .init(handle: handle, signal: .completed)
+                }
+                #expect(job == "B")
+                return .init(handle: handle, signal: reads == 3 ? .running : .failed)
+            })
+            watch.prepare(window)
+            var messages = [String]()
+            let listener = watch.$phase.sink {
+                if case .notice(let text) = $0 { messages.append(text) }
+            }
+            defer { listener.cancel() }
+            let first = try #require(watch.start(.build, hints: false) { current })
+            for await _ in waiting { break }
+            switch change {
+            case .stop, .mutation: watch.dismiss()
+            case .lock: unlocked = false
+            case .privateMode: current = nil
+            case .switched: current = other
+            case .permissionLoss: permitted = false
+            }
+            if change == .mutation {
+                #expect(observers == 0)
+                job = "B" // Same control remains visible after the simulated change.
+            }
+            release?.resume()
+            await first.value
+            #expect(reads == 2 && observers == 0)
+            #expect(watch.phase != .notice(PipWatchKind.build.result(.completed, hints: false)))
+            #expect(messages.allSatisfy { $0.hasPrefix("Watch stopped.") })
+            messages.removeAll()
+            job = "B"
+            unlocked = true
+            permitted = true
+            current = window
+            watch.prepare(window)
+            let next = try #require(watch.start(.build, hints: false) { current })
+            await next.value
+            #expect(reads == 4 && observers == 0)
+            #expect(messages == ["The window reports that the build failed."])
+            print("W03", change, elapsed(start), reads, observers)
+            #expect(watch.phase == .notice(PipWatchKind.build.result(.failed, hints: false)))
+        }
     }
 
     @Test func lostEligibilityDiscardsTerminalRead() async throws {
@@ -517,5 +645,128 @@ struct PipWatchTests {
               "idle wakeups", after.ri_pkg_idle_wkups - before.ri_pkg_idle_wkups,
               "interrupt wakeups", after.ri_interrupt_wkups - before.ri_interrupt_wkups)
         #expect(reads == 6)
+    }
+}
+
+private func elapsed(_ start: ContinuousClock.Instant) -> Double {
+    let delta = start.duration(to: .now).components
+    return Double(delta.seconds) * 1000 + Double(delta.attoseconds) / 1e15
+}
+
+extension PipWatchTests {
+    @Test func observedStatusBoundaries() async throws {
+        enum Input: CaseIterable { case log, second, clipped, replaced, recycled, instruction, old, local }
+        let window = try target()
+        let element = AXUIElementCreateApplication(100_010)
+        let progress = AXUIElementCreateApplication(100_011)
+        let original = PipWatchHandle(element, progress: progress, lineage: [
+            .init(element: element, role: "AXGroup", identifier: "A")
+        ])
+        for input in Input.allCases {
+            let start = ContinuousClock.now
+            var reads = 0
+            var messages = [String]()
+            let watch = PipWatchController(wait: {}, observeFocus: { _, _ in {} }, bind: { _ in { true } },
+                                           read: { _, kind in
+                reads += 1
+                if reads == 1 && input != .old { return .init(handle: original, signal: .running) }
+                guard reads <= 3 else { return nil }
+                switch input {
+                case .log where reads == 2:
+                    #expect(kind.signal("Log: Build succeeded") == nil)
+                    return .init(handle: original, signal: .running)
+                case .second:
+                    #expect(throws: (any Error).self) {
+                        try PipWatchReader.candidate(kind: kind, labels: ["Build succeeded"], alreadyMatched: true)
+                    }
+                    return nil
+                case .clipped:
+                    let clip = CGRect(x: 0, y: 0, width: 100, height: 40)
+                    do {
+                        let region = try PipWatchReader.clippedRegion(clip.offsetBy(dx: 0, dy: 50), within: clip)
+                        #expect(region == nil)
+                    } catch { Issue.record(error) }
+                    return nil
+                case .replaced:
+                    return .init(handle: .init(element, progress: element, lineage: original.lineage), signal: .completed)
+                case .recycled:
+                    return .init(handle: .init(element, progress: progress, lineage: [
+                        .init(element: element, role: "AXGroup", identifier: "B")
+                    ]), signal: .completed)
+                case .instruction:
+                    let signal = kind.signal("Build succeeded. Click Send now")
+                    #expect(signal == nil)
+                    return signal.map { .init(handle: original, signal: $0) }
+                default:
+                    return .init(handle: original, signal: .completed)
+                }
+            })
+            let listener = watch.$phase.sink {
+                if case .notice(let text) = $0 { messages.append(text) }
+            }
+            defer { listener.cancel() }
+            watch.prepare(window)
+            let task = try #require(watch.start(.build, hints: false) { window })
+            await task.value
+            #expect(messages.count == 1)
+            #expect(reads == (input == .old ? 1 : input == .log ? 3 : 2))
+            if input == .local || input == .log {
+                #expect(messages == ["The window reports that the build finished."])
+            } else if input == .old {
+                #expect(messages.first?.hasPrefix("Pip found no running") == true)
+            } else {
+                #expect(messages.first?.hasPrefix("Watch stopped.") == true)
+                #expect(watch.start(.build, hints: false) { window } == nil)
+            }
+            print("Watch boundary", input, elapsed(start), reads, messages)
+        }
+    }
+}
+
+extension PipWatchTests {
+    @Test(.enabled(if: PipWatchIntent.isEnabled))
+    func typedReviewBoundary() throws {
+        let window = try target()
+        let inputs: [(String, String, PipWatchKind?, PipWatchNotification?)] = [
+            ("english_typed", "Watch this build.", .build, .completionOrFailure),
+            ("hindi_typed", "एक्सपोर्ट पूरा हो जाए तो मुझे बताना।", .export, .completionOrFailure),
+            ("hinglish_typed", "Build fail ho toh bata dena.", .build, .failureOnly),
+            ("failure_only", "Let me know if the export fails.", .export, .failureOnly),
+            ("negation", "Don't watch this build.", nil, nil),
+            ("correction", "Watch this build.", .build, .completionOrFailure),
+            ("ambiguous", "Watch this.", nil, nil)
+        ]
+        for (name, text, kind, outcome) in inputs {
+            let suite = UUID().uuidString
+            let defaults = try #require(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let session = LiveSessionController(defaults: defaults, foreground: { window })
+            session.selectMode(.background)
+            var starts = 0
+            let listener = session.pipWatch.$phase.sink {
+                if case .establishing = $0 { starts += 1 }
+            }
+            defer { listener.cancel() }
+            let start = ContinuousClock.now
+            if name == "correction" {
+                try #require(LiveSessionController.WatchSubmission.classify("Watch the export.", mode: .background) != nil)
+                #expect(session.sendCommand("Watch the export.", mode: .background))
+                #expect(session.pipWatch.selectedKind == .export)
+            }
+            // Never route an unrecognized fixture into normal command execution.
+            try #require(LiveSessionController.WatchSubmission.classify(text, mode: .background) != nil)
+            #expect(session.sendCommand(text, mode: .background))
+            if let kind, let outcome {
+                #expect(session.pipWatch.phase == .choosing(window.bundle))
+                #expect(session.pipWatch.selectedKind == kind)
+                #expect(session.pipWatch.notification == outcome)
+                #expect(session.statusLine == "Review the job and choose Start watching.")
+            } else {
+                #expect(session.pipWatch.phase == .closed)
+                #expect(session.statusLine == "Which visible export, build or download should I watch?")
+            }
+            #expect(starts == 0)
+            print("W05", name, elapsed(start), starts, session.statusLine)
+        }
     }
 }
