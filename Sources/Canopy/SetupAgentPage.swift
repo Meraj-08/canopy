@@ -3,13 +3,12 @@ import Foundation
 import SwiftUI
 
 enum SetupAgentProvider: String, CaseIterable, Identifiable {
-    case fake, ollama, lmstudio, openai, anthropic, gemini, openrouter
+    case ollama, lmstudio, openai, anthropic, gemini, openrouter
 
     var id: Self { self }
 
     var title: String {
         switch self {
-        case .fake: "Demo"
         case .ollama: "Ollama"
         case .lmstudio: "LM Studio"
         case .openai: "OpenAI"
@@ -32,7 +31,7 @@ enum SetupAgentProvider: String, CaseIterable, Identifiable {
     /// A quick choice replaces that chain; per-role customization remains available.
     @MainActor
     static func select(_ option: RoleRouteConfiguration, in model: FirstRunSetupModel) {
-        if Self.forRoute(option) == .fake {
+        if option.providerSpec.isEmpty {
             model.applyPreset(.safeOfflineBaseline)
             return
         }
@@ -64,7 +63,7 @@ enum SetupModelChoice: CaseIterable {
 
     var detail: String {
         switch self {
-        case .offline: "Try scripted replies without a key or connection."
+        case .offline: "Try direct commands without a model or API key."
         case .local: "Run a model on this Mac with Ollama or LM Studio."
         case .cloud: "Use your API key. Review sharing and costs next."
         }
@@ -72,10 +71,9 @@ enum SetupModelChoice: CaseIterable {
 
     var options: [RoleRouteConfiguration] {
         RouteCatalog.options(for: .planning).filter { route in
-            guard let provider = SetupAgentProvider.forRoute(route) else { return false }
             switch self {
-            case .offline: return provider == .fake
-            case .local: return provider != .fake && !route.isRemoteDestination
+            case .offline: return route.providerSpec.isEmpty
+            case .local: return !route.providerSpec.isEmpty && !route.isRemoteDestination
             case .cloud: return route.isRemoteDestination
             }
         }
@@ -108,7 +106,7 @@ struct SetupModelBrowser {
 
     mutating func open(_ choice: SetupModelChoice, model: FirstRunSetupModel) {
         if choice == .offline {
-            SetupModelChoice.choose(RouteCatalog.fakeDemo(for: .planning), in: model)
+            SetupModelChoice.choose(RouteCatalog.unconfigured(for: .planning), in: model)
             browsing = nil
         } else {
             browsing = choice
@@ -197,7 +195,7 @@ struct SetupAgentPage: View {
                     SetupChoiceButton(choice: choice, model: model, browser: $browser)
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("setup.choice.\(choice)")
-                    .accessibilityHint(choice == .offline ? "Use scripted replies" : "Shows models below. Choose one to switch.")
+                    .accessibilityHint(choice == .offline ? "Use direct commands without a model" : "Shows models below. Choose one to switch.")
                 }
             }
             .background(scheme == .dark ? Color.white.opacity(0.055) : .white)

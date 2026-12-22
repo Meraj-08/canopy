@@ -11,7 +11,7 @@ private final class PlannerPickerPresentation: ObservableObject {
 struct PlannerModelPicker: View {
     @ObservedObject var session: LiveSessionController
     @ObservedObject private var modelCatalog: PlannerModelCatalog
-    @AppStorage("canopy.providerChain") private var providerChain = "fake:demo"
+    @AppStorage("canopy.providerChain") private var providerChain = ""
     @AppStorage("canopy.subscriptionAllowCloud") private var subscriptionCloud = false
     @AppStorage("canopy.integrationMode") private var integrationMode = BrainIntegrationMode.canopyUsesPlanner.rawValue
     @AppStorage("canopy.localOnly") private var localOnly = false
@@ -26,7 +26,7 @@ struct PlannerModelPicker: View {
         let presets = RouteCatalog.options(for: .planning).filter { !$0.providerSpec.isEmpty }
         let localSpecs = Set(presets.filter { !$0.isRemoteDestination }.map(\.providerSpec))
         var seen = Set<PlannerModelSelection>()
-        let specs = providerChain.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }
+        let specs = PlannerModelSelection.runtimeChain(providerChain).split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }
             + presets.map(\.providerSpec)
         let choices = specs.compactMap { spec -> PlannerCatalogModel? in
             guard !localOnly || localSpecs.contains(spec),

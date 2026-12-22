@@ -102,13 +102,14 @@ final class LiveSessionController: ObservableObject {
     @Published var plannerFallback: PlannerModelSelection?
     @Published var connectedProviders: [String] = []
 
-    var usesDemoPlanner: Bool {
-        if let first = connectedProviders.first { return first.hasPrefix("fake:") }
-        if !external, defaults.string(forKey: "canopy.integrationMode") != BrainIntegrationMode.externalAgentUsesCanopy.rawValue,
-           let preferredPlannerModel { return preferredPlannerModel.routeID == "fake" }
-        let chain = defaults.string(forKey: "canopy.providerChain") ?? "fake:demo"
-        return chain.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("fake:")
+    var configuredProviderChain: String {
+        // Retiring an explicit selection must not reactivate an older cloud route.
+        if PlannerModelSelection.isRetired(defaults.string(forKey: "canopy.preferredPlannerModel") ?? "") {
+            return ""
+        }
+        return PlannerModelSelection.runtimeChain(defaults.string(forKey: "canopy.providerChain"))
     }
+
     @Published var plannerSwitch = PlannerSwitchState()
     @Published var plannerSelectionError: String?
     @Published var plannerCatalogStatus: String?

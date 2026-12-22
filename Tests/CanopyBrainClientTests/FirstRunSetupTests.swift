@@ -160,11 +160,11 @@ struct FirstRunSetupTests {
         #expect(defaultVision.readiness.status == .unconfigured)
         #expect(defaultVision.readiness.disclosedVersion == "unknown")
 
-        // 2. degraded (default fake:demo planning route)
+        // 2. unconfigured planning route
         let defaultPlanning = try #require(model.roleRoutes[.planning])
-        #expect(defaultPlanning.readiness.status == .degraded)
-        #expect(defaultPlanning.endpoint == "in-process://canopy-dry-run")
-        #expect(defaultPlanning.ownership == .builtInOffline)
+        #expect(defaultPlanning.readiness.status == .unconfigured)
+        #expect(defaultPlanning.endpoint == "none")
+        #expect(defaultPlanning.providerSpec.isEmpty)
 
         // 3. blocked (selecting remote Gemini while noRemoteSharing == true)
         model.selectRoute(RouteCatalog.geminiFlash(for: .planning), for: .planning)
@@ -296,6 +296,11 @@ struct FirstRunSetupTests {
         }
         let recheckReport = model.runPreflightChecks()
         #expect(recheckReport.hasBlockers == false)
+        for id in ["model-planning", "model-verification"] {
+            #expect(recheckReport.items.contains { $0.id == id && $0.status == .warning })
+        }
+        model.inputPreferences.screenImagesOptIn = true
+        #expect(model.runPreflightChecks().items.contains { $0.id == "model-vision" && $0.status == .blocked })
         #expect(recheckReport.items.contains { $0.category == .signedHelper && $0.status == .passed })
         #expect(recheckReport.items.contains { $0.category == .appAvailability && $0.status == .passed })
     }
@@ -348,7 +353,7 @@ struct FirstRunSetupTests {
         // 5. Persist stores compatible preferences.
         model.persist(to: defaults)
         #expect(defaults.bool(forKey: "canopy.localOnly") == true)
-        #expect(defaults.string(forKey: "canopy.providerChain") == "fake:demo")
+        #expect(defaults.string(forKey: "canopy.providerChain") == "")
         #expect(defaults.bool(forKey: "canopy.driveConsent") == false)
 
         // Undo cannot run again when content is already restored.

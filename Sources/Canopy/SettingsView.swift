@@ -33,7 +33,7 @@ public struct CanopySettingsView: View {
     var shortcut: AssistantShortcutController? = nil
     @AppStorage("canopy.subscriptionAllowCloud") private var subscriptionCloud = false
     @AppStorage("canopy.integrationMode") private var integrationModeRaw = BrainIntegrationMode.canopyUsesPlanner.rawValue
-    @AppStorage("canopy.providerChain") private var providerChain = "fake:demo"
+    @AppStorage("canopy.providerChain") private var providerChain = ""
     @AppStorage("canopy.localOnly") private var storedLocalOnly: Bool?
     var localOnly: Bool { storedLocalOnly ?? Preferences.localOnly(liveSession.defaults) }
 
@@ -73,7 +73,13 @@ public struct CanopySettingsView: View {
                 Section("Canopy uses a planner") {
                     PlannerModelPicker(session: liveSession)
                     DisclosureGroup("Advanced route configuration") {
-                        TextField("Provider Chain", text: $providerChain)
+                        TextField("Provider Chain", text: Binding(
+                            get: {
+                                providerChain.components(separatedBy: ",")
+                                    .filter { !PlannerModelSelection.isRetired($0) }.joined(separator: ",")
+                            },
+                            set: { providerChain = $0 }
+                        ))
                             .onChange(of: providerChain) { _, _ in savedRouteDigest = "" }
                     }
                     Toggle("Allow subscription providers to receive planner context", isOn: $subscriptionCloud)

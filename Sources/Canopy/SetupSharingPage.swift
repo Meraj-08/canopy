@@ -20,7 +20,6 @@ struct SetupSharingDestinations {
 
     var modelNames: [String] {
         chain.map { spec in
-            if spec == "fake:demo" { return "Demo on this Mac" }
             guard let route = RouteCatalog.options(for: .planning).first(where: { $0.providerSpec == spec }),
                   let provider = SetupAgentProvider.forRoute(route) else { return spec }
             return "\(provider.title) · \(route.modelID)"

@@ -66,10 +66,10 @@ struct SetupWindowTests {
         #expect(!session.needsManagedLaunch(running: true, active: plan, requested: plan))
         session.isRunning = true
         #expect(!session.applySetup(model))
-        #expect(session.usesDemoPlanner)
+        #expect(session.plannerModelTitle == "No planner configured")
         session.isRunning = false
         #expect(session.applySetup(model))
-        #expect(!session.usesDemoPlanner)
+        #expect(session.plannerModelTitle != "No planner configured")
         #expect(session.preferredPlannerModel == nil)
         #expect(session.plannerModelTitle == model.legacyProviderChainString)
         #expect(session.needsManagedLaunch(running: true, active: plan, requested: plan))
@@ -156,9 +156,9 @@ struct SetupWindowTests {
         defer { defaults.removePersistentDomain(forName: suite) }
         let model = makeModel(defaults)
         #expect(SetupModelChoice.selected(for: customPlanningRoute()) == nil)
-        #expect(SetupModelChoice.selected(for: RouteCatalog.unconfigured(for: .planning)) == nil)
+        #expect(SetupModelChoice.selected(for: RouteCatalog.unconfigured(for: .planning)) == .offline)
         let options = SetupModelChoice.allCases.flatMap { $0.options }
-        #expect(Set(options.map(\.providerSpec)) == Set(RouteCatalog.options(for: .planning).map(\.providerSpec).filter { !$0.isEmpty }))
+        #expect(Set(options.map(\.providerSpec)) == Set(RouteCatalog.options(for: .planning).map(\.providerSpec)))
         for choice in SetupModelChoice.allCases {
             for option in choice.options {
                 #expect(SetupModelChoice.selected(for: option) == choice)
@@ -168,7 +168,7 @@ struct SetupWindowTests {
         let cloud = RouteCatalog.geminiFlash(for: .planning)
         SetupModelChoice.choose(cloud, in: model)
         #expect(model.noRemoteSharing)
-        #expect(model.legacyProviderChainString == "fake:demo")
+        #expect(model.legacyProviderChainString == "")
         model.selectRoute(RouteCatalog.ollamaQwenVL(for: .verification), for: .verification)
         let routes = model.roleRoutes
         SetupModelChoice.choose(cloud, in: model)
@@ -220,7 +220,7 @@ struct SetupWindowTests {
         #expect(try secrets.getSecret(for: "OPENAI_API_KEY") == nil)
         #expect(model.noRemoteSharing)
         try press(.offline)
-        #expect(model.roleRoutes[.planning]?.providerSpec == "fake:demo")
+        #expect(model.roleRoutes[.planning]?.providerSpec == "")
     }
 
     @Test func shortWindowInteraction() throws {

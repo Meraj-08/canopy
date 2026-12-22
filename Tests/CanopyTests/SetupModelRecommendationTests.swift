@@ -18,7 +18,7 @@ struct SetupModelRecommendationTests {
             evidence: evidence
         )
 
-        #expect(result.primary.route.providerSpec == "fake:demo")
+        #expect(result.primary.route.providerSpec == "")
         #expect(result.primary.status == .readyOffline)
         #expect(!result.respectsSavedChoice)
 
@@ -45,7 +45,7 @@ struct SetupModelRecommendationTests {
         )
 
         let result = SetupModelRecommendationEngine.recommend(
-            currentRoute: RouteCatalog.fakeDemo(for: .planning),
+            currentRoute: RouteCatalog.unconfigured(for: .planning),
             noRemoteSharing: true,
             evidence: evidence
         )

@@ -71,7 +71,7 @@ public struct MenuBarRecipientDisclosure: Equatable, Sendable {
         let integration = target == .external
             ? BrainIntegrationMode.externalAgentUsesCanopy
             : (integrationRaw.flatMap(BrainIntegrationMode.init(rawValue:)) ?? .canopyUsesPlanner)
-        let providerChain = defaults.string(forKey: "canopy.providerChain") ?? "fake:demo"
+        let providerChain = liveSession.configuredProviderChain
 
         let planner = resolvePlannerRecipient(
             integrationMode: integration,
@@ -206,7 +206,8 @@ public struct MenuBarRecipientDisclosure: Equatable, Sendable {
         if let preferredPlannerModel {
             return recipient(routeID: preferredPlannerModel.routeID, role: .planning)
         }
-        let first = providerChain.split(separator: ",").first.map(String.init) ?? ""
+        let first = PlannerModelSelection.runtimeChain(providerChain).split(separator: ",").first.map(String.init) ?? ""
+        guard !first.isEmpty else { return .unavailable }
         return PlannerModelSelection(providerSpec: first)
             .map { recipient(routeID: $0.routeID, role: .planning) } ?? .unknown
     }

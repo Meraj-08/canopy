@@ -29,7 +29,7 @@ class LiveState(str, Enum):
 
 @dataclass(slots=True)
 class LiveConfig:
-    live_provider: str = "gemini-live:gemini-2.5-flash"
+    live_provider: str = "disabled"
     max_fps_active: float = 1.5
     max_fps_idle: float = 0.25
     early_start_min_words: int = 3
