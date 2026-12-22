@@ -31,7 +31,20 @@ _AMBIENT = dict.fromkeys((
 
 
 class ExternalEnvironmentTests(unittest.TestCase):
+    def setUp(self):
+        self.lookup = self.enterContext(patch.object(mod, "_account_home", return_value=None))
+
+    def test_failed_account_lookup_never_reuses_launcher_home(self):
+        source = {"HOME": "/fixture/untrusted"}
+        with patch.object(mod.os, "environ", source):
+            for result in (None, Path("relative")):
+                self.lookup.return_value = result
+                for base in (None, source):
+                    self.assertNotIn("HOME", mod.build_external_agent_env(base_env=base))
+
     def test_only_explicit_helper_and_local_directories_survive(self):
+        account = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.lookup.return_value = account
         source = {**_AMBIENT, "HOME": "/fixture/home", "TMPDIR": "/fixture/tmp",
                   "PATH": "/ambient:.:", "CLAUDE_CODE_EXECUTABLE": "/ambient/claude"}
         with patch.object(mod.os, "environ", source):
@@ -40,7 +53,7 @@ class ExternalEnvironmentTests(unittest.TestCase):
                     base_env=base, claude_binary="/cli/bin/claude",
                     extra_path_dirs=("/acp/bin", "/acp/bin", ".", "/one:/two"))
                 self.assertEqual(child, {
-                    "HOME": "/fixture/home", "TMPDIR": "/fixture/tmp",
+                    "HOME": str(account), "TMPDIR": "/fixture/tmp",
                     "PATH": os.pathsep.join(("/acp/bin", "/cli/bin", *mod._SYSTEM_BIN_DIRS)),
                     "CLAUDE_CODE_EXECUTABLE": "/cli/bin/claude",
                 })
@@ -74,6 +87,7 @@ def _make_fake_claude_script(tmp: Path, *, logged_in: bool = True, login_exit: i
         with open({str(log_file)!r}, "a", encoding="utf-8") as f:
             f.write(json.dumps({{
                 "argv": sys.argv[1:],
+                "home": os.environ.get("HOME"),
                 "has_ambient": any(key in os.environ for key in {tuple(_AMBIENT)!r}),
                 "has_owner_token": "CANOPY_OWNER_TOKEN" in os.environ,
                 "has_mcp_pairs": "CANOPY_MCP_PAIRS" in os.environ,
@@ -119,6 +133,7 @@ def _make_fake_acp_script(tmp: Path, *, behavior: str = "normal") -> tuple[Path,
 
         log({{
             "event": "startup",
+            "home": os.environ.get("HOME"),
             "claude_exec": os.environ.get("CLAUDE_CODE_EXECUTABLE"),
             "has_ambient": any(key in os.environ for key in {tuple(_AMBIENT)!r}),
             "has_owner_token": "CANOPY_OWNER_TOKEN" in os.environ,
@@ -343,6 +358,10 @@ class ExternalDiscoveryTests(unittest.TestCase):
 
 
 class ExternalClaudeTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.account = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(mod, "_account_home", return_value=self.account))
+
     async def test_opt_in_disabled_by_default_blocks_login_and_acp_without_spawning(self):
         with (
             patch("asyncio.create_subprocess_exec") as mock_exec,
@@ -531,6 +550,7 @@ class ExternalClaudeTests(unittest.IsolatedAsyncioTestCase):
                         json.loads(line)
                         for line in (tmp / "claude_invocations.jsonl").read_text(encoding="utf-8").splitlines()
                     ]
+                    self.assertEqual({record["home"] for record in records}, {str(self.account)})
                     self.assertFalse(any(record["has_ambient"] for record in records))
                     last = records[-1]
                     self.assertEqual(last["argv"], expected_argv)
@@ -607,6 +627,7 @@ class ExternalClaudeTests(unittest.IsolatedAsyncioTestCase):
 
             records = [json.loads(line) for line in record_file.read_text(encoding="utf-8").splitlines()]
             startup = records[0]
+            self.assertEqual(startup["home"], str(self.account))
             self.assertEqual(startup["claude_exec"], str(fake_claude))
             self.assertFalse(startup["has_ambient"])
             self.assertFalse(startup["has_owner_token"])

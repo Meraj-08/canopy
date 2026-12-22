@@ -228,10 +228,13 @@ def build_external_agent_env(
     """Allow local CLI state and scratch space without inheriting host credentials."""
     source = os.environ if base_env is None else base_env
     env = {}
-    for key in ("HOME", "TMPDIR"):
-        directory = source.get(key)
-        if directory and os.path.isabs(directory):
-            env[key] = directory
+    # The launcher must not redirect the helper's settings or login state.
+    home = _account_home()
+    if home is not None and home.is_absolute():
+        env["HOME"] = str(home)
+    scratch = source.get("TMPDIR")
+    if scratch and os.path.isabs(scratch):
+        env["TMPDIR"] = scratch
 
     # Support env-based shebangs without searching the host PATH or the workspace.
     path_parts: list[str] = []
