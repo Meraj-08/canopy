@@ -101,6 +101,24 @@ class GeneralPlanTests(GeneralActFixture):
         self.assertEqual(task["status"], "dispatched")
         self.assertIn("already ran", self.prompts[-1]["feedback"][-1]["evidence"])
 
+    async def test_clock_change_cannot_reopen_press_even_on_insistence(self):
+        self.s.update_elements([button(), button(2, "10:01", "AXStaticText")])
+        task = await self.run_goal(["ax_press #1"] * 3,
+                                   [(sent(), [button(), button(2, "10:02", "AXStaticText")])],
+                                   'press "Next" then press "Next"')
+        self.assertEqual(len(self.commands), 1)
+        self.assertEqual(task["status"], "dispatched")
+
+    async def test_same_press_repeats_only_after_an_observed_change(self):
+        changed = [button(focused=True)]
+        task = await self.run_goal(["ax_press #1"] * 4 + ['done "ok"'],
+                                   [(sent(), changed), (sent(changed=False), changed), (refused(), changed)],
+                                   'press "Next" then press "Next"')
+        self.assertEqual([c["args"] for c in self.commands], [{}, {}, {"review": "required"}])
+        self.assertEqual(len({p["permit_id"] for p in self.permits}), 3)
+        self.assertIn("already ran", self.prompts[-1]["feedback"][-1]["evidence"])
+        self.assertEqual(task["status"], "failed")  # Declined.
+
     async def test_uncertain_or_declined_step_ends_the_task(self):
         for result, status in ((dict(ok=False, verified=False, message="Sent, but nothing visibly changed.",
                                      dispatch_certainty="possibly_sent"), "failed"), (refused(), "failed")):
@@ -169,8 +187,22 @@ class GeneralTextTests(GeneralActFixture):
 
     async def test_same_words_are_never_typed_twice(self):
         self.s.update_elements([self.FIELD])
-        await self.run_goal(['type "hello"'] * 3 + ['done "ok"'], [(sent(), [self.FIELD])])
+        await self.run_goal(['type "hello"'] * 2 + ['done "ok"'], [(sent(), [self.FIELD])])
         self.assertEqual(len(self.commands), 1)
+        # Insisting reaches the user as a question, never the field directly.
+        self.setUp()
+        self.s.update_elements([self.FIELD])
+        await self.run_goal(['type "hello"'] * 3, [(sent(), [self.FIELD]), (refused(), [self.FIELD])])
+        self.assertEqual([c["args"].get("review") for c in self.commands], [None, "required"])
+
+    async def test_same_words_in_another_field_are_a_new_input(self):
+        def fields(focused):
+            return [AXElement(n, "AXTextField", f"Line {n}", (0, 0, 9, 9), focused=n == focused) for n in (1, 2)]
+        self.s.update_elements(fields(1))
+        await self.run_goal(['type "hello"', "ax_press #2", 'type "hello"', 'done "ok"'],
+                            [(sent(), fields(1)), (sent(), fields(2)), (sent(), fields(2))])
+        self.assertEqual([c["kind"] for c in self.commands], ["type", "ax_press", "type"])
+        self.assertTrue(all("review" not in c["args"] for c in self.commands))
 
     async def test_secure_focus_and_shell_text_stay_denied(self):
         for line, field in (('type "hello"', AXElement(1, "AXTextField", "Password", (0, 0, 9, 9), focused=True, secure=True)),

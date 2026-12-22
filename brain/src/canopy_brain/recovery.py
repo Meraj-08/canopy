@@ -136,6 +136,13 @@ def _visible_controls(session: BrainSession) -> list[AXElement]:
     return list(islice((e for e in session.elements.values() if not e.secure), 160))
 
 
+def _input_target(session: BrainSession, cmd: Command) -> tuple:
+    """Keys and typed text go to the focused control, so that is part of what they are."""
+    if session.general_act and cmd.element_ref is None and cmd.kind in (K.TYPE, K.PRESS):
+        return tuple(e.ref for e in session.elements.values() if e.focused)
+    return ()
+
+
 def _document_editor(session: BrainSession) -> tuple[int, int | None, str | None] | None:
     focused = [e for e in session.elements.values() if e.focused]
     if len(focused) == 1 and session.active_app == "com.apple.TextEdit":
@@ -308,11 +315,15 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     verified_edits = set()
     replay_blocked = False
     unproven = set()
+    ambiguous_changes = set()
     prior_inputs = tuple(task.verified_inputs) if resuming else ()
     activation_revision = 0
     # Mirrors the native broker. The same press is new intent only after an
     # observed change, or when the Mac refused it before sending anything.
-    step_revision = sent = 0
+    sent = 0
+    # The last input sent, and whether something changed right after it.
+    last_input, last_changed = None, False
+    offered = set()
     activation = activation_targets(goal)
     _, activate_each_once = goal_activation_requirement(goal)
     needs_document = requests_document(goal)
@@ -615,7 +626,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 if cmd.kind == K.NEW_DOCUMENT and (not needs_document or not allows_textedit_creation(goal)):
                     return finish("blocked", "Creating a blank document requires an explicit request")
                 # Compare model instructions before adding internal execution constraints.
-                key = (app, cmd.fingerprint, activation_revision if cmd.kind == K.OPEN else step_revision)
+                key = (app, cmd.fingerprint, activation_revision if cmd.kind == K.OPEN else _input_target(session, cmd))
                 bound_edit = needs_document and cmd.kind in (K.TYPE, K.AX_SET)
                 document_action = cmd.kind == K.NEW_DOCUMENT or bound_edit
                 if bound_edit:
@@ -669,18 +680,27 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 if repeats(effect, prior_inputs):
                     return finish("blocked", "That step was already verified before the pause. Check the remaining steps.")
                 replay = repeats(effect, unproven)
-                replay_blocked |= replay
                 verified_repeat = key in completed or repeats(effect, verified_edits)
-                repeated = verified_repeat or replay
-                if repeated and session.general_act and cmd.kind in GENERAL_STEPS and rejected < 2:
+                general = session.general_act and cmd.kind in GENERAL_STEPS
+                # Only a new, explicit step can reuse an immediately changed
+                # control. Never infer permission from unrelated screen churn.
+                next_requested = cursor in matching_inputs(task.steps, cmd, control)
+                changed_again = effect == last_input and last_changed and next_requested
+                repeated = general and (verified_repeat or (replay and not changed_again))
+                if repeated and key not in offered and rejected < 2:
+                    replay_blocked |= replay
+                    offered.add(key)
                     rejected += 1
                     record_turn_failure("blocked", "Repeated step without an observed change")
                     history.append(dict(action=cmd.kind.value, ref=cmd.element_ref, status="blocked", app=app,
-                                        evidence="No input sent. That step already ran. Choose another, or finish."))
+                                        evidence="No input sent. That step already ran and may have worked. Choose "
+                                                 "another, or finish. Repeating requires user approval."))
                     continue
-                if replay:
+                if repeated and repeats(effect, ambiguous_changes):
                     return finish("dispatched", sent_summary(sent))
-                if verified_repeat and not (activation and cmd.kind == K.OPEN):
+                if repeated and key not in offered:
+                    return finish("blocked", "Repeated input needs confirmation")
+                if verified_repeat and not general and not (activation and cmd.kind == K.OPEN):
                     return finish("blocked", "Repeated action after verification")
                 if cmd.element_ref is not None and cmd.element_ref not in refs:
                     if rejected >= 2:
@@ -705,7 +725,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 previously_safe = task.resumable
                 if pending_dispatch:
                     task.resumable = False
-                general = session.general_act and cmd.kind in GENERAL_STEPS
+                if general and (repeated or changed_again):
+                    session.stream_guard.release(cmd)
                 step_started = asyncio.get_running_loop().time()
                 if general:
                     # The Mac may be waiting for the user. That time is theirs.
@@ -716,6 +737,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     defer_document_receipt=document_action,
                     gesture_deadline=task_timeout.when(),
                     gesture_frame=(frame_seq, frame) if cmd.kind in REVIEWED_GESTURES else None,
+                    repeated=repeated,
                 )
                 active_turn_recorded = True
                 pending_dispatch = False
@@ -764,18 +786,17 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     evidence = "Stale control rejected before input. Re-evaluate the new controls."
                     if general:
                         evidence = "No input sent. " + str(result.get("reason") or "")
-                        step_revision += 1
                         session.stream_guard.release(cmd)
                 elif accepted:
                     if session.active_app != app or session.mode != mode:
                         return finish("stale", "Application or mode changed unexpectedly")
                     sent += 1
-                    # Even a relevant change proves progress only. A later
-                    # refusal, ref change or revision cannot authorize replay.
                     unproven.add(effect)
-                    if moved:
-                        step_revision += 1
-                        session.stream_guard.release(cmd)
+                    last_input = effect
+                    last_changed = (moved and not window_changed and not scope_changed
+                                    and target_changed(control, session.elements))
+                    if moved and not last_changed:
+                        ambiguous_changes.add(effect)
                     evidence = result["evidence"]
                 else:
                     certainty = result.get("dispatch_certainty")
@@ -810,16 +831,17 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         completed.add(key)
                     if cmd.kind == K.OPEN and session.active_app != app:
                         activation_revision += 1
-                    if session.general_act and cmd.kind in (K.SCROLL, K.FOCUS):
-                        step_revision += 1
+                    if not cmd.is_read_only:
+                        last_input, last_changed = effect, False
                     evidence = result["evidence"]
                 safe = GUARD.quarantine(session.privacy.scrub_text(evidence)[0])[0][:200]
                 matched = matching_inputs(task.steps, cmd, control)
                 prior_cursor = cursor
                 if accepted:
                     cursor = account(task.steps, cursor, dict(after=app, matched_steps=matched), sent=True)
-                    if moved and not window_changed and not scope_changed and target_changed(control, session.elements):
+                    if last_changed:
                         stalled = waits = rejected = 0
+                        last_changed = cursor == prior_cursor + 1
                 if result["ok"] and not accepted:
                     if document_action:
                         receipts.append(receipt(cmd, app, session.active_app, safe, goal,
