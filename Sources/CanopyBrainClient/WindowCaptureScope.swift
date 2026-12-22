@@ -228,8 +228,7 @@ public struct WindowCaptureScope: Sendable, Equatable {
         if text.isEmpty { return true }
         guard text.utf8.count <= 8192 else { return false }
         let filter = PromptInjectionFilter()
-        let normalized = filter.normalize(text)
-        return !(words && AXTreeCrawler.sensitiveRoleHints.contains(where: normalized.contains)) &&
+        return !ScreenSecrets.blocksLabel(text, words: words) &&
             filter.redactSecrets(text).redactionCount == 0 && !filter.scanAndQuarantine(text).detected
     }
 

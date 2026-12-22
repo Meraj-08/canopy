@@ -116,3 +116,95 @@ struct OpenGoalReviewTests {
         }
     }
 }
+
+extension OpenGoalReviewTests {
+    @Test func installedExactNamesAndRefresh() throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        _ = try fixture("Zed", id: "dev.zed.Zed", name: "Zéd", french: "Zed", spanish: "Zed")
+        var catalog = OpenGoalReview.Catalog(roots: [root.resolvingSymlinksInPath()])
+        for request in ["Zed", "ZÉD", "zed"] {
+            guard case .unique(let app) = catalog.lookup(request) else { Issue.record("Missing exact match"); return }
+            #expect(app.bundle == "dev.zed.Zed")
+        }
+        for request in ["Zed if I say yes", "Zed?", "Zed please wait", "Ze", "Zed.app",
+                        "Zed --args", "dev.zed.Zed", "example.com", "file:///Zed.app",
+                        "/Applications/Zed.app", "Zed.scpt", "Zed.sh", "Zed.dmg", "Zed.pkg",
+                        "https://example.com", "Zed\n", "Zed; reboot"] {
+            #expect(catalog.lookup(request) == .notFound)
+        }
+        _ = try fixture("Utilities/Cafe", id: "test.cafe", name: "Café", french: "Café", spanish: "Café")
+        guard case .unique(let cafe) = catalog.lookup("CAFÉ") else { Issue.record("Miss did not refresh"); return }
+        #expect(cafe.bundle == "test.cafe")
+        _ = try fixture("Another", id: "test.another", name: "Cafe", french: "Other", spanish: "Other")
+        guard case .ambiguous(let options) = catalog.lookup("cafe", refresh: true) else {
+            Issue.record("A second installation must prevent launch"); return
+        }
+        #expect(options.count == 2)
+    }
+
+    @Test func ignoresEscapesAndInstallers() throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        _ = try fixture("Outside", id: "test.outside", name: "Outside", french: "Outside", spanish: "Outside")
+        _ = try fixture("Inside/Installer", id: "test.setup", name: "Setup", french: "Setup", spanish: "Setup")
+        _ = try fixture("Inside/Notes", id: notes, name: "Notes", french: "Notes", spanish: "Notes")
+        let inside = root.appending(path: "Inside")
+        try FileManager.default.createSymbolicLink(at: inside.appending(path: "Escape.app"),
+                                                  withDestinationURL: root.appending(path: "Outside.app"))
+        var catalog = OpenGoalReview.Catalog(roots: [inside.resolvingSymlinksInPath()])
+        for name in ["Outside", "Escape", "Installer", "Setup"] { #expect(catalog.lookup(name) == .notFound) }
+        guard case .unique(let app) = catalog.lookup("नोट्स") else { Issue.record("Alias missing"); return }
+        #expect(app.bundle == notes)
+    }
+}
+
+extension OpenGoalReviewTests {
+    @Test func rejectsScriptBundleAndDuplicateIdentity() throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let contents = root.appending(path: "Runner.app/Contents")
+        let executable = contents.appending(path: "MacOS/Runner")
+        try FileManager.default.createDirectory(at: executable.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        let info = ["CFBundleIdentifier": "test.runner", "CFBundleName": "Runner",
+                    "CFBundlePackageType": "APPL", "CFBundleExecutable": "Runner"]
+        try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+            .write(to: contents.appending(path: "Info.plist"))
+        try Data("#!/bin/sh\n".utf8).write(to: executable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        _ = try fixture("First", id: "test.copy", name: "First", french: "First", spanish: "First")
+        _ = try fixture("Second", id: "test.copy", name: "Second", french: "Second", spanish: "Second")
+        var catalog = OpenGoalReview.Catalog(roots: [root.resolvingSymlinksInPath()])
+        #expect(catalog.lookup("Runner") == .notFound)
+        guard case .ambiguous(let choices) = catalog.lookup("First") else {
+            Issue.record("Copies of a bundle must be ambiguous"); return
+        }
+        #expect(choices.count == 2)
+    }
+}
+
+extension OpenGoalReviewTests {
+    @Test func conditionalNamesNeverBecomeLocalLaunches() throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let names = ["Zed if I say yes", "Zed later", "Zed please wait", "Don't open Zed", "Zed nahi",
+                     "Zed baad", "Zed agar", "Zed जब", "Zed मत", "Zed नहीं", "Zed बाद", "Zed अगर"]
+        for (index, name) in names.enumerated() {
+            _ = try fixture("App \(index)", id: "test.name\(index)", name: name, french: name, spanish: name)
+        }
+        var catalog = OpenGoalReview.Catalog(roots: [root.resolvingSymlinksInPath()])
+        for name in names { #expect(catalog.lookup(name) == .notFound) }
+    }
+}
+
+extension OpenGoalReviewTests {
+    @Test func installedNamesReachSignedLookupVerbatim() {
+        for goal in ["Open Mail", "open Zéd Studio", "Open 3D Viewer", "open Mail, then inspect Notes"] {
+            #expect(OpenGoalReview.check(goal, isPrivate: false) == .unchanged)
+            #expect(OpenGoalReview.check(goal, isPrivate: true) == .refused)
+        }
+        for name in ["1Password", "Bitwarden", "KeePassXC", "Keychain Access", "KeychainAccess",
+                     "Passwords", "LastPass", "Dashlane"] {
+            #expect(OpenGoalReview.Catalog.excluded(name))
+            #expect(OpenGoalReview.Catalog.excluded("com.example." + name.lowercased()))
+            #expect(OpenGoalReview.check("open " + name, isPrivate: false) == .refused)
+        }
+    }
+}

@@ -220,7 +220,7 @@ public final class ExecutionBroker {
                               sourceBundle: String?, target: Int? = nil, name: ControlName? = nil,
                               asking: Bool = false, general: Bool = true,
                               stillVisible: (Int) -> Bool = { _ in false }) throws -> Bool {
-        let destination = action.args.target.flatMap { DesktopAppLauncher.applications[$0.lowercased()] }
+        let destination = action.kind == "open" ? action.args.target.flatMap { DesktopAppLauncher.destination($0) } : nil
         // Older sessions keep their one rule: the same body never runs twice.
         let input = Self.steps.contains(action.kind) ? Input(action, bundle: sourceBundle, target: target) : nil
         guard asking || !repeats(input, name: name), input.map(declined.contains) != true else { throw Failure.revoked }
