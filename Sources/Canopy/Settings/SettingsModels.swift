@@ -69,7 +69,7 @@ extension SettingsScreen {
                     }
                 }
             }
-            .id(Page.model)
+            .id(ScrollTarget.apiKeys)
         }
         if let active = content.active {
             let plan = content.plans.contains(active.id)

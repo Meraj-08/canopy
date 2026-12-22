@@ -144,6 +144,23 @@ struct SettingsViewTests {
         }
     }
 
+    @Test func showAPIKeysScrollsToHeading() throws {
+        var data = settings
+        // Leave enough space after the heading for top alignment, even on a short page.
+        data.keyCompanies += (1...8).map { "Provider \($0)" }
+        data.agreements = (1...6).map { "Plan \($0)" }
+        let screen = SettingsScreen(content: .constant(data), page: .model,
+                                    send: { _ in Issue.record("Unexpected action") },
+                                    saveKey: { _, _ in Issue.record("Unexpected save") })
+        let jump = ScrollViewReader { proxy in
+            screen.onAppear { SettingsScreen.showAPIKeys(proxy) }
+        }
+        let before = try RenderSupport.image(of: screen, size: Theme.Size.settings)
+        let after = try RenderSupport.image(of: jump, size: Theme.Size.settings, settle: 0.15)
+        #expect(before.tiffRepresentation != after.tiffRepresentation)
+        try RenderSupport.save(after, "settings-api-keys-jump")
+    }
+
     @Test func modelPageScrolledToEnd() throws {
         var data = settings
         data.active = key
