@@ -67,6 +67,24 @@ extension LiveSessionController {
         return selected?.joined(separator: ",") ?? configuredProviderChain
     }
 
+    func prepareManagedConnection(_ plan: BrainLaunchPlan, autoStart: Bool) async throws {
+        let running = await processManager.isRunning
+        let previous = await processManager.requestedPlan
+        if !needsManagedLaunch(running: running, active: previous, requested: plan) {
+            if try await processManager.credentialsMatch(plan: plan, secrets: keychain) { return }
+            try Task.checkCancellation()
+            writtenHints.cancel()
+            revokeTextChoice()
+            requiresFreshSetupPlan = true
+            if !autoStart { await processManager.stop() }
+        }
+        guard autoStart else { throw BrainProtocolError.invalidEnvelope("Restart the local Brain") }
+        try Task.checkCancellation()
+        try await processManager.start(plan: plan, secrets: keychain)
+        try Task.checkCancellation()
+        requiresFreshSetupPlan = false
+    }
+
     private func connect(mode: BrainExecutionMode) async throws {
         try Task.checkCancellation()
         await credentialShutdown?.value
@@ -148,15 +166,10 @@ extension LiveSessionController {
                     defaults.string(forKey: "canopy.providerManagedPlannerModel")
                     ? preferred?.routeID : nil
             )
-            let brainAlreadyRunning = await processManager.isRunning
-            // Compare what was asked for: the brain may be on another port because this one was busy.
-            let runningPlan = await processManager.requestedPlan
-            if needsManagedLaunch(running: brainAlreadyRunning, active: runningPlan, requested: plan) {
-                try Task.checkCancellation()
-                try await processManager.start(plan: plan, secrets: keychain)
-                try Task.checkCancellation()
-                requiresFreshSetupPlan = false
-            }
+            try await prepareManagedConnection(plan, autoStart: true)
+        } else if let requested = await processManager.requestedPlan,
+                  requested.providerChain == providerChain, requested.localOnly == localOnly {
+            try await prepareManagedConnection(requested, autoStart: false)
         }
         let ownerToken = await processManager.ownerToken
 

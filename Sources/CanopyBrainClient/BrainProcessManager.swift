@@ -713,6 +713,18 @@ public actor BrainProcessManager {
         requestedPlan = requested
     }
 
+    /// Called only when opening a new connection to an otherwise reusable child.
+    /// Do not interrupt a connected task or discard an unchanged paused session.
+    package func credentialsMatch(plan: BrainLaunchPlan, secrets: any SecretStoring) throws -> Bool {
+        guard requestedPlan == plan, child.isRunning else { return false }
+        for account in plan.plannerAccounts {
+            try Task.checkCancellation()
+            let current = try? secrets.getSecret(for: account)
+            guard child.matchesCredential(account, value: current) else { return false }
+        }
+        return true
+    }
+
     public var isRunning: Bool { child.isRunning }
 
     public func stop() async {

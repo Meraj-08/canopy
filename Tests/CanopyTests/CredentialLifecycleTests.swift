@@ -50,8 +50,7 @@ struct CredentialLifecycleTests {
         let gemini = try plan("gemini:fixture")
         let starts = root.appending(path: "starts")
         func start(_ plan: BrainLaunchPlan, expected: [String]) async throws {
-            try await manager.start(plan: plan, secrets: store)
-            session.requiresFreshSetupPlan = false
+            try await session.prepareManagedConnection(plan, autoStart: true)
             for _ in 0..<100 {
                 let lines = (try? String(contentsOf: starts, encoding: .utf8)) ?? ""
                 if lines.split(separator: "\n").count >= expected.count { break }
@@ -89,26 +88,35 @@ struct CredentialLifecycleTests {
         session.persistPlannerModel(model)
         let choice = try #require(ModelTextChoice(model: model, company: "Google", sendNamesAndText: true))
         #expect(session.saveTextChoice(choice, revision: session.sharingRevision))
+        let original = await manager.ownerToken
+        try await start(gemini, expected: ["original"])
+        #expect(await manager.ownerToken == original)
+        #expect(session.activeTextChoice == choice)
         try store.setSecret("second", for: "GEMINI_API_KEY")
-        let reuse = !session.needsManagedLaunch(running: await manager.isRunning,
-                                               active: await manager.requestedPlan, requested: gemini)
-        print("Same-plan reconnect would reuse child after external replacement: \(reuse)")
-        hints.send(toGoogleWithConsent: session)
-        #expect(hints.request != nil)
-        await retire()
-        #expect(!hints.presented && hints.request == nil)
         try await start(gemini, expected: ["original", "replaced"])
+        #expect(await manager.ownerToken != original)
+        #expect(session.activeTextChoice == nil)
         try store.deleteSecret(for: "GEMINI_API_KEY")
-        let reuseDeleted = !session.needsManagedLaunch(running: await manager.isRunning,
-                                                      active: await manager.requestedPlan, requested: gemini)
-        print("Same-plan reconnect would reuse child after external deletion: \(reuseDeleted)")
-        await retire()
         try await start(gemini, expected: ["original", "replaced", "absent"])
         #expect(await !manager.hasGeminiCredential)
         try await expectUnavailable()
         await retire()
-        try await start(plan("anthropic:fixture"), expected: ["original", "replaced", "absent", "anthropic"])
+        try store.setSecret("first", for: "GEMINI_API_KEY")
+        try await start(gemini, expected: ["original", "replaced", "absent", "original"])
+        hints.presented = true
+        hints.question = "Where is Export?"
+        hints.send(toGoogleWithConsent: session)
+        #expect(hints.request != nil)
+        await retire()
+        #expect(!hints.presented && hints.request == nil)
+        try await start(plan("anthropic:fixture"), expected: ["original", "replaced", "absent", "original", "anthropic"])
         try await expectUnavailable()
+        try store.deleteSecret(for: "ANTHROPIC_API_KEY")
+        do {
+            try await session.prepareManagedConnection(plan("anthropic:fixture"), autoStart: false)
+            Issue.record("Reused a revoked credential")
+        } catch is BrainProtocolError {}
+        #expect(await !manager.isRunning)
         defaults.set(true, forKey: "canopy.localOnly")
         hints.presented = true
         hints.question = "Where is Export?"

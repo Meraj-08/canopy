@@ -15,6 +15,18 @@ final class BrainChild: @unchecked Sendable {
     var isRunning: Bool { lock.withLock { process?.isRunning ?? false } }
     var processIdentifier: pid_t? { lock.withLock { process?.processIdentifier } }
 
+    func matchesCredential(_ account: String, value: String?) -> Bool {
+        lock.withLock {
+            guard let process, process.isRunning else { return false }
+            // Compare the bytes supplied at launch, without retaining a second copy.
+            switch (process.environment?[account], value) {
+            case (nil, nil): return true
+            case let (old?, new?): return old.utf8.elementsEqual(new.utf8)
+            default: return false
+            }
+        }
+    }
+
     func launch(_ process: Process) throws {
         try lock.withLock {
             guard !closed else { throw BrainProcessError.shuttingDown }
