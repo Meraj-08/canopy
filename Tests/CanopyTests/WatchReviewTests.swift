@@ -1,11 +1,37 @@
 import ApplicationServices
 import CanopyBrainClient
+import Foundation
 import Testing
 @testable import Canopy
 
 /// Only opaque handles and injected observations. No native monitor or live AX read.
 @MainActor
 struct WatchReviewTests {
+    @Test func rawStatusValuesCannotHideConflicts() throws {
+        func signal(_ value: Any?, max: Any? = 1, label: String = "Upload complete",
+                    progress: Bool = true) throws -> PipWatchKind.Signal? {
+            try PipWatchReader.status(kind: .upload, labels: [label, ""], value: value,
+                                      progress: progress, maximum: max, alreadyMatched: false).0
+        }
+        let quarter = NSNumber(value: 0.25)
+        #expect(throws: (any Error).self) { try signal(quarter) }
+        #expect(throws: (any Error).self) { try signal(quarter, label: "Upload has finished") }
+        #expect(throws: (any Error).self) { try signal(1, max: nil) }
+        #expect(throws: (any Error).self) { try signal(NSNumber(value: true)) }
+        #expect(throws: (any Error).self) { try signal(1, max: true) }
+        #expect(throws: (any Error).self) { try signal(1, progress: false) }
+        #expect(throws: (any Error).self) { try signal(NSNull()) }
+        #expect(throws: (any Error).self) { try signal(Double.nan) }
+        #expect(throws: (any Error).self) { try signal(2) }
+        #expect(throws: (any Error).self) { try signal(NSAttributedString(string: "Upload cancelled")) }
+        #expect(try signal(NSAttributedString(string: "Upload complete")) == .completed)
+        #expect(try signal(quarter, label: "Uploading") == .running)
+        #expect(try signal(quarter, label: "Upload failed") == .failed)
+        #expect(try signal(25, max: 25) == .completed)
+        #expect(try signal(1, label: "") == nil)
+        #expect(try signal(1, label: "Uploading") == .running)
+    }
+
     @Test func cancellationContradictsStaleCompletionOnSameControl() throws {
         // A title left over from a prior upload and a fresh AX value.
         let labels = ["Upload complete", "", "Upload cancelled"]

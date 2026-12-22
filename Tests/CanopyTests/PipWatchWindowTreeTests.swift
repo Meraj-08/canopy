@@ -78,7 +78,14 @@ struct PipWatchWindowTreeTests {
         }
         let running = try #require(try read(element))
         #expect(running.signal == .running)
+        let progress = try #require(running.handle.progress)
+        bar.doubleValue = bar.maxValue / 4
+        let value = try #require(attribute(progress, kAXValueAttribute) as? NSNumber)
+        let maximum = try #require(attribute(progress, kAXMaxValueAttribute) as? NSNumber)
+        #expect(value.doubleValue == maximum.doubleValue / 4)
         label.stringValue = "Export complete"
+        #expect(throws: (any Error).self) { try read(element) }
+        bar.doubleValue = bar.maxValue
         let done = try #require(try read(element))
         #expect(done.signal == .completed && done.continues(running))
     }

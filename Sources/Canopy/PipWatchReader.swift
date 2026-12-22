@@ -144,12 +144,19 @@ struct PipWatchReader: Sendable {
         return id
     }
 
+    private static func text(_ value: Any?) throws -> String {
+        guard let value else { return "" }
+        if let text = value as? String { return text }
+        if let text = value as? NSAttributedString { return text.string }
+        throw Failure.unavailable
+    }
+
     private func safeLabels(_ node: AXUIElement, role: String) throws -> (String, String) {
         for key in ["AXPrivate", "AXProtectedContent", "AXHidden"] {
             if let flag = try attribute(node, key), flag as? Bool != false { throw Failure.unavailable }
         }
 
-        func string(_ key: String) throws -> String { try attribute(node, key) as? String ?? "" }
+        func string(_ key: String) throws -> String { try Self.text(attribute(node, key)) }
         let subrole = try string(kAXSubroleAttribute)
         guard subrole != kAXSecureTextFieldSubrole else { throw Failure.unavailable }
         let title = try string(kAXTitleAttribute)
@@ -169,6 +176,36 @@ struct PipWatchReader: Sendable {
               point.x.isFinite, point.y.isFinite, size.width.isFinite, size.height.isFinite,
               size.width > 0, size.height > 0 else { throw Failure.unavailable }
         return CGRect(origin: point, size: size)
+    }
+
+    // Keep the actual AX type until both the status text and any progress
+    // reading have been checked. CFBoolean also bridges to NSNumber.
+    static func status(kind: PipWatchKind, labels: [String], value: Any?, progress: Bool,
+                       maximum: Any?, alreadyMatched: Bool) throws -> (PipWatchKind.Signal?, [String]) {
+        var fields = labels
+        let belowMaximum: Bool
+        if progress, let number = value as? NSNumber {
+            guard let limit = maximum as? NSNumber,
+                  CFGetTypeID(number) != CFBooleanGetTypeID(), CFGetTypeID(limit) != CFBooleanGetTypeID(),
+                  number.doubleValue.isFinite, limit.doubleValue.isFinite,
+                  number.doubleValue >= 0, limit.doubleValue > 0,
+                  number.compare(limit) != .orderedDescending else { throw Failure.unavailable }
+            belowMaximum = number.compare(limit) == .orderedAscending
+        } else {
+            fields.append(try text(value))
+            belowMaximum = false
+        }
+        let signal = try candidate(kind: kind, labels: fields, alreadyMatched: alreadyMatched)
+        guard !belowMaximum || signal != .completed else { throw Failure.unavailable }
+        return (signal, fields)
+    }
+
+    private func readStatus(_ node: AXUIElement, labels: [String], progress: Bool,
+                        alreadyMatched: Bool) throws -> (PipWatchKind.Signal?, [String]) {
+        let value = try attribute(node, kAXValueAttribute)
+        let maximum = try progress && value is NSNumber ? attribute(node, kAXMaxValueAttribute) : nil
+        return try Self.status(kind: kind, labels: labels, value: value, progress: progress,
+                               maximum: maximum, alreadyMatched: alreadyMatched)
     }
 
     static func candidate(kind: PipWatchKind, labels: [String], alreadyMatched: Bool) throws -> PipWatchKind.Signal? {
@@ -305,9 +342,9 @@ struct PipWatchReader: Sendable {
         if leaf, let frame {
             let linked = try role == kAXStaticTextRole ? linkedProgress(node) : nil
             guard Self.acceptsStatus(role: role, statusParent: statusParent, titlesProgress: linked != nil) else { return }
-            let value = try attribute(node, kAXValueAttribute) as? String ?? ""
-            let labels = [title, description, value]
-            if let signal = try Self.candidate(kind: kind, labels: labels, alreadyMatched: match != nil) {
+            let (candidate, labels) = try readStatus(node, labels: [title, description],
+                                                 progress: role == kAXProgressIndicatorRole, alreadyMatched: match != nil)
+            if let signal = candidate {
                 var display = CGDirectDisplayID()
                 var count: UInt32 = 0
                 guard clip.contains(frame),
@@ -317,8 +354,12 @@ struct PipWatchReader: Sendable {
                     throw Failure.unavailable
                 }
                 let linkedLineage: [PipWatchHandle.Control]
-                if let linked { linkedLineage = try progressLineage(linked) }
-                else { linkedLineage = [] }
+                if let linked {
+                    linkedLineage = try progressLineage(linked)
+                    let (linkedTitle, linkedDescription) = try safeLabels(linked, role: kAXProgressIndicatorRole)
+                    _ = try readStatus(linked, labels: labels + [linkedTitle, linkedDescription],
+                                   progress: true, alreadyMatched: false)
+                } else { linkedLineage = [] }
                 let percents = Set(labels.compactMap(kind.runningPercent))
                 guard percents.count <= 1 else { throw Failure.unavailable }
                 match = PipWatchReading(
