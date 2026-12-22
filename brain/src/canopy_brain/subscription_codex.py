@@ -182,6 +182,7 @@ class CodexQuotaAssessment:
     primary_used_percent: float | None = None
     secondary_used_percent: float | None = None
     rate_limit_reached: bool = False
+    reset_at: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -380,6 +381,7 @@ def evaluate_rate_limits(payload: Any) -> CodexQuotaAssessment:
     secondary_pct: float | None = None
     reached = False
     saw_valid_window = False
+    resets: list[int] = []
 
     for bucket in buckets:
         if plan_type is None and isinstance(bucket.get("planType"), str):
@@ -395,6 +397,11 @@ def evaluate_rate_limits(payload: Any) -> CodexQuotaAssessment:
 
         p_pct = _parse_used_percent(bucket.get("primary"))
         s_pct = _parse_used_percent(bucket.get("secondary"))
+        for window, percent in (("primary", p_pct), ("secondary", s_pct)):
+            if percent is not None and percent >= 100:
+                timestamp = bucket[window].get("resetsAt")
+                if type(timestamp) is int and 0 < timestamp < 253402300800:
+                    resets.append(timestamp)
         if p_pct is not None:
             saw_valid_window = True
             if primary_pct is None or p_pct > primary_pct:
@@ -425,6 +432,7 @@ def evaluate_rate_limits(payload: Any) -> CodexQuotaAssessment:
         primary_used_percent=primary_pct,
         secondary_used_percent=secondary_pct,
         rate_limit_reached=reached,
+        reset_at=max(resets, default=None),
     )
 
 
@@ -682,14 +690,14 @@ class SubprocessCodexTransport:
                 pass
         if self._proc.returncode is None:
             try:
-                await asyncio.wait_for(self._proc.wait(), timeout=2.0)
+                await asyncio.wait_for(self._proc.wait(), timeout=0.4)
             except asyncio.TimeoutError:
                 try:
                     self._proc.terminate()
                 except ProcessLookupError:
                     pass
                 try:
-                    await asyncio.wait_for(self._proc.wait(), timeout=2.0)
+                    await asyncio.wait_for(self._proc.wait(), timeout=0.4)
                 except asyncio.TimeoutError:
                     try:
                         self._proc.kill()
@@ -970,7 +978,7 @@ class CodexSubscriptionAdapter:
             await client.aclose()
             workdir.cleanup()
             raise classify_codex_error(message=exc.raw_message, rpc_code=exc.code) from None
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             await client.aclose()
             workdir.cleanup()
             raise
@@ -1121,6 +1129,7 @@ class CodexSubscriptionAdapter:
             identity=Identity.SUBSCRIPTION,
             billing=Billing.INCLUDED,
             quota_available=quota.quota_available,
+            reset_at=quota.reset_at,
             no_paid_fallback=quota.no_paid_fallback,
             provider_managed_eligible=True,
             exact_routing=bool(offers),
