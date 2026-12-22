@@ -17,7 +17,10 @@ extension BrainLaunchPlan {
             case "anthropic": account = "ANTHROPIC_API_KEY"
             case "gemini": account = "GEMINI_API_KEY"
             case "openrouter": account = "OPENROUTER_API_KEY"
-            case "ollama", "lmstudio", "vllm", "codex-app-server", "antigravity-acp", "grok-acp": continue
+            case "ollama", "lmstudio", "vllm": continue
+            // Subscription routes cannot mix with API fallbacks in either order.
+            // Discard the entire list before the first secret lookup.
+            case "codex-app-server", "antigravity-acp", "grok-acp": return []
             default: return []
             }
             if !accounts.contains(account) { accounts.append(account) }

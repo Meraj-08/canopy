@@ -24,6 +24,10 @@ struct BrainLaunchEnvironmentTests {
         let cases: [(String, Bool, [String])] = [
             ("", false, []), ("openai:chat", true, []), ("ollama:chat:7b", false, []),
             ("codex-app-server:chat,antigravity-acp:test,grok-acp:test", false, []),
+            ("codex-app-server:chat,openai:chat", false, []),
+            ("openai:chat,codex-app-server:chat", false, []),
+            ("gemini:chat,antigravity-acp:test", false, []),
+            ("grok-acp:test,anthropic:chat", false, []),
             ("fake:test,openai:chat", false, []), ("openai:,gemini:test", false, []),
             ("other:openai:chat,openai:chat", false, []),
             ("openai-realtime:chat,gemini-live:test,dexter:test", false, []),
@@ -76,13 +80,18 @@ struct BrainLaunchEnvironmentTests {
         #expect(store.lookups.isEmpty)
         let manager = BrainProcessManager()
         defer { _ = manager.stopForQuit() }
-        for (index, chain) in ["openai:chat", "openai:chat", "gemini:test", ""].enumerated() {
+        let chains = ["openai:chat", "openai:chat", "gemini:test", "",
+                      "codex-app-server:chat,openai:chat", "openai:chat,codex-app-server:chat"]
+        for (index, chain) in chains.enumerated() {
+            if index == 4 { try store.setSecret("fixture", for: "OPENAI_API_KEY") }
             if index == 1 { try store.deleteSecret(for: "OPENAI_API_KEY") }
             let p = try BrainProcessManager.makeLaunchPlan(repoRoot: root, providerChain: chain)
             let plan = BrainLaunchPlan(executablePath: p.executablePath, arguments: p.arguments,
                 workingDirectory: p.workingDirectory, host: p.host, port: p.port, providerChain: p.providerChain,
                 maxSpendUSD: p.maxSpendUSD, localOnly: false, logFilePath: root.appendingPathComponent("log").path)
+            let previous = store.lookups
             try await manager.start(plan: plan, secrets: store)
+            if index >= 3 { #expect(store.lookups == previous) }
             for _ in 0..<100 {
                 if try String(contentsOf: capture, encoding: .utf8).split(separator: "\n").count >= 3 + 2 * index { break }
                 try await Task.sleep(for: .milliseconds(10))
@@ -91,7 +100,8 @@ struct BrainLaunchEnvironmentTests {
         await manager.stop()
         let lines = try String(contentsOf: capture, encoding: .utf8).split(separator: "\n").map(String.init)
         #expect(lines == ["probe", "probe", "serve owner source openai", "probe", "serve owner source",
-                          "probe", "serve owner source gemini", "probe", "serve owner source"])
+                          "probe", "serve owner source gemini", "probe", "serve owner source",
+                          "probe", "serve owner source", "probe", "serve owner source"])
         #expect(store.lookups == ["OPENAI_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"])
     }
 }
