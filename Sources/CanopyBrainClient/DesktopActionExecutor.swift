@@ -1076,7 +1076,7 @@ public final class DesktopActionExecutor {
         }
         interruptedEdit = nil
         let sourceBundle = app?.bundleIdentifier
-        let repeated: Bool
+        let repeated, askAboutTwin: Bool
         do {
             let input = generalActions ? inputTarget(action, grant: grant) : nil
             let ref = action.element ?? input.flatMap { index in
@@ -1086,11 +1086,17 @@ public final class DesktopActionExecutor {
                 ExecutionBroker.ControlName(role: $0.role, label: $0.label)
             }
             repeated = generalActions && broker.mayHaveRun(action, sourceBundle: sourceBundle, target: input, name: name)
-            try broker.consumeDesktopAction(grant, action: action, sessionID: sessionID, sourceBundle: sourceBundle,
-                                            target: input, name: name, asking: repeated, general: generalActions)
+            askAboutTwin = try broker.consumeDesktopAction(grant, action: action, sessionID: sessionID, sourceBundle: sourceBundle,
+                                            target: input, name: name, asking: repeated, general: generalActions) { old in
+                guard self.inputTargets.controls.indices.contains(old) else { return false }
+                return self.handles.contains { ref, handle in
+                    handle == self.inputTargets.controls[old] && self.snapshots[ref]?.role == name?.role &&
+                        self.snapshots[ref]?.label == name?.label
+                }
+            }
         } catch { return authority.endCommand(.refused("Missing or spent native grant")) }
         approvedActionID = nil
-        let dispatched = await dispatch(action, sessionID: sessionID, mode: mode, repeated: repeated, authority: authority)
+        let dispatched = await dispatch(action, sessionID: sessionID, mode: mode, repeated: repeated, askAboutTwin: askAboutTwin, authority: authority)
         var result = authority.endCommand(dispatched)
         result.approved = approvedActionID == action.id
         let destination = action.args.target.flatMap { DesktopAppLauncher.applications[$0.lowercased()] }
@@ -1115,7 +1121,7 @@ public final class DesktopActionExecutor {
     }
 
     private func dispatch(_ action: DesktopAction, sessionID: String, mode: BrainExecutionMode, repeated: Bool,
-                          authority: LiveExecutionAuthority) async -> DesktopResult {
+                          askAboutTwin: Bool, authority: LiveExecutionAuthority) async -> DesktopResult {
         let approval = approvedLesson
         approvedLesson = nil
         preparedLesson = nil
@@ -1297,7 +1303,7 @@ public final class DesktopActionExecutor {
                 guard let ref = action.element, let control = referenced, let snapshot = snapshots[ref] else {
                     return .refused("Use an observed control")
                 }
-                return await pressGeneral(action, control: control, snapshot: snapshot, in: context)
+                return await pressGeneral(action, control: control, snapshot: snapshot, askAboutTwin: askAboutTwin, in: context)
             case "menu": return await menuGeneral(action, in: context)
             case "pixel_click": return await pixelGeneral(action, in: context)
             case "press":
@@ -1644,7 +1650,7 @@ public final class DesktopActionExecutor {
         return snapshot.frame == [frame.minX, frame.minY, frame.width, frame.height]
     }
 
-    private func pressGeneral(_ action: DesktopAction, control: AXUIElement, snapshot: AXElementSnapshot,
+    private func pressGeneral(_ action: DesktopAction, control: AXUIElement, snapshot: AXElementSnapshot, askAboutTwin: Bool,
                               in context: GeneralContext) async -> DesktopResult {
         guard action.args.x == nil, action.args.y == nil, action.args.button ?? "left" == "left",
               action.args.count ?? 1 == 1, let chain = ancestry[snapshot.ref] else {
@@ -1658,7 +1664,10 @@ public final class DesktopActionExecutor {
         let twin = snapshot.sameLabel
         func facts() -> RiskControl { RiskControl(control, chain: chain, window: window, bundle: context.bundle) }
         let seen = facts()
-        func risk() -> ActionRisk { GeneralAction.recheck(seen, facts()) { .press($0, among: twin) } }
+        func risk() -> ActionRisk {
+            let decision = GeneralAction.recheck(seen, facts()) { .press($0, among: twin) }
+            return askAboutTwin ? decision.raised(to: .ask("You declined another control with this name.")) : decision
+        }
         guard sameLabelUnchanged(snapshot.ref, bundle: context.bundle, window: window) else {
             return .refused("The controls with this name changed. Nothing was sent.", refresh: true)
         }
