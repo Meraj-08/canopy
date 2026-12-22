@@ -113,8 +113,13 @@ def _sanitize_hint_text(
     max_chars: int,
 ) -> tuple[str, int, int]:
     """Scrub secrets, quarantine prompt-injection text, strip control chars, and cap length."""
-    scrubbed, redactions = privacy.scrub_text(raw)
-    quarantined, findings = injection_guard.quarantine(scrubbed)
+    scrubbed, redactions = privacy.scrub_area(raw)
+    if redactions:
+        # Report the withheld turn without displaying any provider fragments.
+        quarantined = "Pip withheld a hint that may contain private information."
+        findings = injection_guard.scan(raw)
+    else:
+        quarantined, findings = injection_guard.quarantine(scrubbed)
     cleaned_chars: list[str] = []
     for ch in quarantined:
         cat = unicodedata.category(ch)
@@ -536,6 +541,8 @@ class RealtimeHintsController:
 
     async def send_question(self, question: str) -> None:
         """One reviewed text turn only. Never reuse the planner or attach context."""
+        if isinstance(question, str) and self.privacy.scrub_request(question)[1]:
+            raise HintsConsentError(PrivacyShield.REQUEST_BLOCKED)
         if (self.parent_budget is None or self.state != RealtimeSessionState.READY
                 or self.turns_started or self.config.allow_audio_input or self.config.allow_screen_frames
                 or not self._question_only or self.provider_name != WRITTEN_PROVIDER
@@ -543,9 +550,8 @@ class RealtimeHintsController:
                 or len(question.encode()) > 512
                 or any(unicodedata.category(ch).startswith("C") or ch in "\u2028\u2029" for ch in question)):
             raise HintsConsentError("Invalid written question")
-        scrubbed, _ = self.privacy.scrub_text(question)
         _, findings = self.injection_guard.quarantine(question)
-        if scrubbed != question or findings or self.begin_turn() is None:
+        if findings or self.begin_turn() is None:
             raise HintsConsentError("Question blocked")
         self.egress_policy.validate_url(WRITTEN_URL, vendor=self._vendor)
         key = os.environ.get(self.config.key_env, "").strip()
