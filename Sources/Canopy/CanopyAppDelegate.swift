@@ -4,6 +4,7 @@ import SwiftUI
 
 @MainActor
 final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private var introduction: OnboardingLaunch?
     private var setupModel: FirstRunSetupModel?
     // The same session backs the assistant, Workspace, Settings and menu extra.
     private(set) lazy var liveSession = LiveSessionController()
@@ -24,17 +25,18 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     )
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let setup = startupWindow(
+        let state = OnboardingLaunch.prepare(
             defaults: .standard,
-            hasPriorData: FileManager.default.fileExists(atPath: URL.applicationSupportDirectory.appending(path: "Canopy").path)
+            prior: FileManager.default.fileExists(atPath: URL.applicationSupportDirectory.appending(path: "Canopy").path)
         )
         assistant.start()
-        if let setup { present(setup) }
         shortcut.start()
+        if let state { showIntroduction(state) }
         refreshReadiness()
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
+        introduction?.refresh()
         refreshReadiness()
     }
 
@@ -68,6 +70,8 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationWillTerminate(_ notification: Notification) {
+        introduction?.dismiss()
+        introduction = nil
         setupModel?.rememberSetup()
         shortcut.stop()
         assistant.stop()
@@ -123,7 +127,38 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     func openSetup() {
-        present(setupWindowForPresentation())
+        if let setupWindow { present(setupWindow); return }
+        if let state = OnboardingLaunch.prepare(defaults: liveSession.defaults, prior: true, manual: true) {
+            showIntroduction(state)
+        } else { openSettings() }
+    }
+
+    private func showIntroduction(_ state: OnboardingState) {
+        let launch = OnboardingLaunch(state: state, session: liveSession)
+        launch.screen.registeredShortcut = shortcut.active
+        if let root = Bundle.main.resourceURL {
+            launch.service = ModelConnectionService(repoRoot: root)
+        }
+        launch.close = { [weak self] in self?.setupWindow?.close() }
+        launch.settings = { [weak self] in self?.openSettings() }
+        launch.reopen = { [weak self] in
+            guard let self, !self.liveSession.isRunning, !self.liveSession.liveEnabled else { return }
+            let config = NSWorkspace.OpenConfiguration()
+            config.createsNewApplicationInstance = true
+            NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: config) { app, error in
+                if app != nil && error == nil { Task { @MainActor in NSApp.terminate(nil) } }
+            }
+        }
+        introduction = launch
+        let window = makeWindow("Canopy Setup", content: OnboardingHost(launch: launch))
+        window.sharingType = .none
+        window.delegate = self
+        window.contentMinSize = Theme.Size.onboarding
+        window.setContentSize(Theme.Size.onboarding)
+        window.center()
+        setupWindow = window
+        present(window)
+        if state.step == .model { launch.discover() }
     }
 
     func setupWindowForPresentation(makeModel: () -> FirstRunSetupModel = { OnboardingView.makeModel() }) -> NSWindow {
@@ -153,6 +188,8 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             return
         }
         guard window === setupWindow else { return }
+        introduction?.dismiss()
+        introduction = nil
         setupModel?.rememberSetup()
         setupModel = nil
         setupWindow = nil
