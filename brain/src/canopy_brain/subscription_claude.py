@@ -26,7 +26,6 @@ This module therefore:
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
@@ -70,21 +69,6 @@ UNSUPPORTED_DETAIL = (
     "an API key instead."
 )
 
-_KNOWN_BIN_DIRS: tuple[str, ...] = (
-    ".local/bin",
-    ".npm-global/bin",
-    ".npm/bin",
-    ".bun/bin",
-    ".volta/bin",
-)
-_SYSTEM_BIN_DIRS: tuple[str, ...] = (
-    "/opt/homebrew/bin",
-    "/usr/local/bin",
-    "/opt/local/bin",
-    "/usr/bin",
-    "/bin",
-)
-
 
 @dataclass(frozen=True, slots=True)
 class ClaudeSubscriptionStatus:
@@ -120,37 +104,15 @@ def resolve_claude_binary(
     home: Path | None = None,
     extra_dirs: Sequence[str | Path] = (),
 ) -> str | None:
-    """Locate an installed ``claude`` binary without executing it or reading credentials."""
-    effective_env = os.environ if env is None else env
-    home_dir = Path.home() if home is None else Path(home)
+    """Match launcher discovery without consulting environment overrides or running helpers."""
+    from .external_claude import resolve_claude_binary as locate
 
-    search_dirs: list[Path] = []
-    seen: set[str] = set()
-
-    def _add(raw_dir: str | Path) -> None:
-        text = str(raw_dir).strip()
-        if not text or text in seen:
-            return
-        seen.add(text)
-        search_dirs.append(Path(text))
-
-    for item in extra_dirs:
-        _add(item)
-    for part in effective_env.get("PATH", "").split(os.pathsep):
-        _add(part)
-    for rel in _KNOWN_BIN_DIRS:
-        _add(home_dir / rel)
-    for sys_dir in _SYSTEM_BIN_DIRS:
-        _add(sys_dir)
-
-    for directory in search_dirs:
-        candidate = directory / "claude"
-        try:
-            if candidate.is_file() and os.access(candidate, os.X_OK):
-                return str(candidate)
-        except OSError:
-            continue
-    return None
+    # Only explicitly supplied directories can extend the normal install search.
+    for directory in extra_dirs:
+        candidate = Path(directory) / "claude"
+        if candidate.is_absolute() and (found := locate(explicit=str(candidate))):
+            return found
+    return locate(home=home)
 
 
 def unavailable_evidence(route_id: str = ROUTE_ID) -> RouteEvidence:

@@ -15,8 +15,51 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 
-from canopy_brain import connections as c
+from canopy_brain import connections as c, external_claude
 from canopy_brain.provider_routes import AcpSession, Capability, ModelOffer, RouteEvidence
+
+
+class ClaudeMetadata(unittest.IsolatedAsyncioTestCase):
+    async def test_installation_matches_launcher_without_enabling_subscription(self):
+        route = next(r for r in c.discover_routes() if r.id == "claude-code")
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        home = root / "account"
+        ambient = root / "other/.local/bin/claude"
+        trusted = home / ".local/bin/claude"
+        for path in (ambient, trusted):
+            path.parent.mkdir(parents=True)
+            path.write_text("fixture")
+        ambient.chmod(0o700)
+        env = {"PATH": str(ambient.parent), "HOME": str(root / "other"),
+               "CANOPY_CLAUDE_EXECUTABLE": str(ambient), "CLAUDE_CODE_EXECUTABLE": str(ambient)}
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(external_claude, "_account_home", return_value=home),
+            patch.object(external_claude, "_SYSTEM_BIN_DIRS", ()),
+            patch("asyncio.create_subprocess_exec") as launch,
+            patch("subprocess.Popen") as spawn,
+            patch("io.open") as read,
+        ):
+            for installed in (False, True):
+                trusted.chmod(0o700 if installed else 0o600)
+                expected = str(trusted) if installed else None
+                self.assertEqual(external_claude.resolve_claude_binary(), expected)
+                self.assertEqual(c.claude.resolve_claude_binary(env=env), expected)
+                status = await c.claude.inspect_status(check_binary=True, env=env)
+                row = await c._subscription(route, None, False, env)
+                self.assertIs(status.binary_installed, installed)
+                self.assertIs(row.installed, installed)
+                self.assertFalse(status.supported or status.available or status.authenticated)
+                self.assertEqual(status.recommended_route, "anthropic-api")
+                self.assertEqual(row.code, "unsupported")
+                self.assertFalse(row.usable)
+                self.assertIsNone(row.provider_spec)
+                self.assertIsNone(row.signed_in)
+            trusted.unlink()
+            self.assertFalse((await c._subscription(route, None, False, env)).installed)
+            launch.assert_not_called()
+            spawn.assert_not_called()
+            read.assert_not_called()
 
 
 class Connections(unittest.IsolatedAsyncioTestCase):
@@ -272,7 +315,7 @@ class Bridge(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "POSIX signal handling")
     def test_sigterm_reaps_unresponsive_vendor_before_escalation(self):
         program = """
-from canopy_brain import connections as c
+from canopy_brain import connections as c, external_claude
 async def offline(route, *_):
     return c.Connection(route.id, route.provider, "This Mac", True)
 c._local = offline
