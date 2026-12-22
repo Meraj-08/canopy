@@ -88,10 +88,29 @@ struct SettingsViewTests {
         #expect(data.localOnly && data.shareText.isEmpty && data.sharePictures.isEmpty)
         data.shareText.insert("Google")
         data.sharePictures.insert("OpenAI")
-        #expect(!data.disclosure(for: "Google").contains("pictures"))
-        #expect(!data.disclosure(for: "OpenAI").contains("file names"))
-        #expect(data.disclosure(for: "Google").contains("file names"))
-        #expect(data.disclosure(for: "OpenAI").contains("pictures"))
+        func message(_ company: String) -> String {
+            OnlineSharing.disclosure(company: company, text: data.shareText.contains(company),
+                                     pictures: data.sharePictures.contains(company))
+        }
+        #expect(message("Google").contains("Screenshots stay on this Mac"))
+        #expect(message("Google").contains("plus names, file names and text on screen"))
+        #expect(message("OpenAI").contains("plus screenshots"))
+        #expect(!message("OpenAI").contains("plus names"))
+        #expect(message("Anthropic").contains("File names, note names, page text and screenshots stay on this Mac"))
+        data.sharePictures.insert("Google")
+        #expect(message("Google").contains("text on screen and screenshots"))
+        #expect(!message("Google").contains("stay on this Mac"))
+    }
+
+    @Test func agreementPictures() throws {
+        for look in RenderSupport.Look.both {
+            let sheet = ModelAgreement(row: plan, notice: settings.creditNotices[plan.id]) { _, _, _ in
+                Issue.record("Rendering cannot authorize a model")
+            }
+            let image = try RenderSupport.image(of: sheet, look: look)
+            #expect(RenderSupport.colourCount(image, step: 15) > 10)
+            try RenderSupport.save(image, "settings-agreement-\(look.name)")
+        }
     }
 
     @Test func clearsSecretAndIgnoresBlankInput() {

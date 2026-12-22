@@ -128,14 +128,8 @@ extension SettingsScreen {
                       isOn: Binding(get: { content.localOnly }, set: { send(.localOnly($0)) }))
         }
         if let company = content.active?.company, !content.localOnly {
-            let text = sharing(company, \.shareText)
-            let pictures = sharing(company, \.sharePictures)
-            MessageCard("What \(company) receives", message: content.disclosure(for: company), symbol: "hand.raised.fill")
-            CardSection {
-                ToggleRow("Send names and text on screen to \(company)", detail: "Includes file and note names.", isOn: text)
-                RowDivider()
-                ToggleRow("Send pictures of the window to \(company)", detail: "Only the window Pip is using.", isOn: pictures)
-            }
+            OnlineSharing(company: company, text: sharing(company, \.shareText),
+                          pictures: sharing(company, \.sharePictures))
         } else {
             MessageCard("On this Mac", message: "No online model is receiving your tasks.", tone: .success, symbol: "desktopcomputer")
         }
@@ -210,11 +204,33 @@ extension SettingsScreen {
     }
 }
 
-extension SettingsContent {
-    func disclosure(for company: String) -> String {
-        var items = ["your request", "the names of buttons and fields"]
-        if shareText.contains(company) { items.append("names, file names and text on screen") }
-        if sharePictures.contains(company) { items.append("pictures of the window Pip is using") }
-        return "When you run a task, \(company) receives \(items.formatted(.list(type: .and)))."
+struct OnlineSharing: View {
+    let company: String
+    @Binding var text: Bool
+    @Binding var pictures: Bool
+
+    static func disclosure(company: String, text: Bool, pictures: Bool) -> String {
+        let basic = "\(company) receives your request and the names of buttons and fields"
+        switch (text, pictures) {
+        case (false, false):
+            return "\(basic). File names, note names, page text and screenshots stay on this Mac."
+        case (true, false):
+            return "\(basic), plus names, file names and text on screen. Screenshots stay on this Mac."
+        case (false, true):
+            return "\(basic), plus screenshots of the window Pip is using. These may show file names, note names and page text."
+        case (true, true):
+            return "\(basic), plus names, file names, text on screen and screenshots of the window Pip is using."
+        }
+    }
+
+    var body: some View {
+        MessageCard("What \(company) receives",
+                    message: Self.disclosure(company: company, text: text, pictures: pictures),
+                    symbol: "hand.raised.fill")
+        CardSection {
+            ToggleRow("Send names and text on screen to \(company)", detail: "Includes file and note names.", isOn: $text)
+            RowDivider()
+            ToggleRow("Send pictures of the window to \(company)", detail: "Only the window Pip is using.", isOn: $pictures)
+        }
     }
 }
