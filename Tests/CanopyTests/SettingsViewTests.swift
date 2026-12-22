@@ -96,15 +96,21 @@ struct SettingsViewTests {
         #expect(message("Google").contains("plus names, file names and text on screen"))
         #expect(message("OpenAI").contains("plus screenshots"))
         #expect(!message("OpenAI").contains("plus names"))
-        #expect(message("Anthropic").contains("File names, note names, page text and screenshots stay on this Mac"))
+        #expect(message("Anthropic").contains("By default, Pip leaves out file and note names, page text and screenshots."))
         data.sharePictures.insert("Google")
         #expect(message("Google").contains("text on screen and screenshots"))
         #expect(!message("Google").contains("stay on this Mac"))
     }
 
+    @Test func agreementAndPrivacyDescribeTheSameDefault() {
+        let message = OnlineSharing.defaultDisclosure("OpenAI")
+        #expect(message.contains("your request and the names of the buttons and fields in the app go to OpenAI"))
+        #expect(message == OnlineSharing.disclosure(company: "OpenAI", text: false, pictures: false))
+    }
+
     @Test func agreementPictures() throws {
         for look in RenderSupport.Look.both {
-            let sheet = ModelAgreement(row: plan, notice: settings.creditNotices[plan.id]) { _, _, _ in
+            let sheet = ModelAgreement(row: plan, notice: settings.creditNotices[plan.id]) { _, _ in
                 Issue.record("Rendering cannot authorize a model")
             }
             let image = try RenderSupport.image(of: sheet, look: look)
@@ -135,6 +141,23 @@ struct SettingsViewTests {
             data.active = plan
             data.localOnly = false
             try render(data, .privacy, "privacy-online", look)
+        }
+    }
+
+    @Test func modelPageScrolledToEnd() throws {
+        var data = settings
+        data.active = key
+        data.localOnly = false
+        data.savedKeys = ["Google"]
+        data.discovery = .results(data.rows + [key])
+        for look in RenderSupport.Look.both {
+            let screen = SettingsScreen(content: .constant(data), page: .model,
+                                        send: { _ in Issue.record("Unexpected action") },
+                                        saveKey: { _, _ in Issue.record("Unexpected save") })
+                .defaultScrollAnchor(.bottom)
+            let image = try RenderSupport.image(of: screen, size: Theme.Size.settings, look: look)
+            #expect(RenderSupport.colourCount(image, step: 15) > 10)
+            try RenderSupport.save(image, "settings-model-bottom-\(look.name)")
         }
     }
 
