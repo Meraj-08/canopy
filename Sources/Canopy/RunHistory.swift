@@ -21,8 +21,10 @@ extension RunReceipt {
     }
 
     var costText: String {
-        guard let cost else { return "Not recorded" }
-        return String(format: "$%.4f", Double(cost.microUSD) / 1_000_000)
+        // A saved zero cannot tell a free local run from a plan with extra charges, so it is never shown as $0.00.
+        guard let cost, cost.microUSD > 0 else { return "Cost unknown" }
+        let amount = String(format: "$%.4f", Double(cost.microUSD) / 1_000_000)
+        return cost.estimated ? "About \(amount)" : amount
     }
 
     var modelText: String {
