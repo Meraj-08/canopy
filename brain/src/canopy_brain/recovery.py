@@ -95,13 +95,53 @@ def _document_editor(session: BrainSession) -> tuple[int, int | None, str | None
     return None
 
 
-def describe(session: BrainSession, feedback: list[dict], goal: str) -> str:
+PRIVATE_WINDOW = "Pip withheld this window because it may contain private information."
+
+
+def private_window(session: BrainSession, feedback=()) -> bool:
+    """Check the complete AX area, including off-prompt controls.
+
+    A single control name has label semantics. Joining all fragments separately
+    from labels also catches a value split across controls or stored off-prompt.
+    Always use the online policy because a fallback can change the recipient.
+    """
+    privacy = session.privacy
+    labels, area = [], []
+    for e in session.elements.values():
+        if e.secure:
+            continue  # Never projected. Secure windows cannot include an image.
+        if e.label:
+            if privacy.scrub_label(e.label)[1]:
+                return True
+            labels.append(e.label)
+            area.append(e.label)
+        if e.value_preview:
+            if not isinstance(e.value_preview, str):
+                return True
+            area.append(e.value_preview)
+        if privacy.scrub_label(e.role)[1]:
+            return True
+    if len(labels) > 1 and privacy.scrub_area("\n".join(labels))[1]:
+        return True
+    if area != labels and privacy.scrub_area("\n".join(area))[1]:
+        return True
+    messages = [v for row in feedback for v in row.values() if isinstance(v, str) and v]
+    return bool(privacy.scrub_area("\n".join(messages))[1]
+                or privacy.scrub_area(session.active_app or "")[1]
+                or privacy.scrub_area(session.transient_layer or "")[1])
+
+
+def describe(session: BrainSession, feedback: list[dict], goal: str) -> str | None:
+    if private_window(session, feedback):
+        return None
+
     def clean(text):
-        return GUARD.quarantine(session.privacy.scrub_text(text)[0])[0][:160]
+        return GUARD.quarantine(session.privacy.scrub_label(text)[0])[0][:160]
 
     # Values are intentionally excluded. AX names and tool messages are untrusted.
     return json.dumps({
-        "goal": goal, "mode": session.mode.value, "app": session.active_app, "preferences": clean(session.memory_text),
+        "goal": goal, "mode": session.mode.value, "app": session.active_app,
+        "preferences": GUARD.quarantine(session.privacy.scrub_area(session.memory_text)[0])[0][:160],
         "feedback": feedback,
         "ax_scan": session.scan_status, "transient_layer": clean(session.transient_layer or ""),
         "controls": [
@@ -351,6 +391,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 refs = {e.ref for e in _visible_controls(session) if e.enabled and not e.ambiguous}
                 snapshot = session._subscription_snapshot()
                 prompt = describe(session, history, goal)
+                if prompt is None:
+                    return finish("blocked", PRIVATE_WINDOW)
                 # A pre-action image is stale after desktop input, even when AX is fresh.
                 frame = (
                     session.latest_frame_jpeg
@@ -436,6 +478,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         return finish("stopped", "Stopped")
                     if (session._subscription_snapshot() != snapshot or session.current_capture_binding() != binding):
                         return finish("stale", "Observation changed before goal verification")
+                    if private_window(session, receipts):
+                        return finish("blocked", PRIVATE_WINDOW)
                     passed, latency = await verify_goal(session, goal, receipts, redactions)
                     inference += latency
                     active_turn_ctx.setdefault("external_intervals", {})["goal_verification_ms"] = {
@@ -482,7 +526,10 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     active_turn_recorded = True
                     return finish("completed", f"Goal checked against {len(receipts)} verified actions")
                 if cmd.kind in (K.SAY, K.ANSWER):
-                    return finish("handoff", session.privacy.scrub_text(cmd.args.get("text", ""))[0][:240])
+                    answer, sensitive = session.privacy.scrub_area(cmd.args.get("text", ""))
+                    if sensitive:
+                        return finish("blocked", "Pip withheld private text.")
+                    return finish("handoff", GUARD.quarantine(answer)[0][:240])
                 if cmd.kind in {K.VISUAL_CLICK, *REVIEWED_GESTURES} and not frame:
                     return finish("blocked", "Visual targeting needs the current window image")
                 if cmd.kind not in ALLOWED:
@@ -635,7 +682,12 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     if cmd.kind == K.OPEN and session.active_app != app:
                         activation_revision += 1
                     evidence = result["evidence"]
-                safe = GUARD.quarantine(session.privacy.scrub_text(evidence)[0])[0][:200]
+                screened, sensitive = session.privacy.scrub_area(evidence)
+                if sensitive:
+                    result.pop("evidence", None)
+                    result.pop("reason", None)
+                    return finish("blocked", PRIVATE_WINDOW)
+                safe = GUARD.quarantine(screened)[0][:200]
                 if result["ok"]:
                     if document_action:
                         receipts.append(receipt(cmd, app, session.active_app, safe, goal,
