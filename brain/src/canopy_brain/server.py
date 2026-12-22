@@ -1154,6 +1154,19 @@ class BrainSession:
                 return blocked()
             done = [s["request"] for s in task.steps if s["done"]]
             remaining = " then ".join(s["request"] for s in task.steps if not s["done"])
+            # The checklist can strip punctuation and clause prefixes. Match
+            # the original text too, before either replacement or weekday edits.
+            from .goal_check import requested_app
+            parts = re.split(r" (?:then|फिर|phir) ", goal, flags=re.I)
+            literal = r'"[^"]+"'
+            plain = rf'(?:(?:press|type|likho|लिखो) {literal}|{literal} (?:दबाओ|dabao))'
+            if (len(parts) != len(task.steps) or not remaining or any(
+                    not step["done"] and (part != step["request"] or not (
+                        requested_app(part) or re.fullmatch(plain, part, re.I)))
+                    for part, step in zip(parts, task.steps))):
+                pending = remaining if parts == [s["request"] for s in task.steps] else goal
+                return dict(task={**task.to_dict(), "status": "blocked",
+                                  "summary": f"This task still has: {pending}. Tell me the whole request again."})
             change = correction[1]
             day = r"(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)"
             if match := re.fullmatch(rf"use ({day})", change, re.I):
