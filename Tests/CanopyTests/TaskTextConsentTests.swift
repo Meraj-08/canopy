@@ -48,7 +48,7 @@ struct TaskTextConsentTests {
             launch.checkReply = { selected, id, credits in
                 #expect(!credits)
                 requests.append(selected)
-                return (selected, id)
+                return ModelReplyProof(model: selected, sessionID: id)
             }
             launch.send(.use(model.routeID, sendNamesAndText: enabled))
             await launch.scan?.value
@@ -83,7 +83,7 @@ struct TaskTextConsentTests {
         try await fixture { launch, defaults in
             #expect(ModelTextChoice(model: model, company: "Google", sendNamesAndText: true) == nil)
             let before = defaults.dictionaryRepresentation()
-            launch.checkReply = { selected, id, _ in (selected, id) }
+            launch.checkReply = { selected, id, _ in ModelReplyProof(model: selected, sessionID: id) }
             launch.send(.use(model.routeID, sendNamesAndText: true))
             await launch.scan?.value
             #expect(launch.session.activeTextChoice?.sendNamesAndText == true)
@@ -116,11 +116,11 @@ struct TaskTextConsentTests {
                     case "provider":
                         launch?.session.persistPlannerModel(other)
                         launch?.session.persistPlannerModel(model)
-                    case "wrongID": return (selected, UUID())
-                    case "wrongModel": return (other, id)
+                    case "wrongID": return ModelReplyProof(model: selected, sessionID: UUID())
+                    case "wrongModel": return ModelReplyProof(model: other, sessionID: id)
                     default: Issue.record("Unexpected reply check")
                     }
-                    return (selected, id)
+                    return ModelReplyProof(model: selected, sessionID: id)
                 }
             }
             if reason == "localOnly" { defaults.set(true, forKey: "canopy.localOnly") }

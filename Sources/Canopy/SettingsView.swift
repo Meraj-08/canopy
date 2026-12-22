@@ -165,7 +165,10 @@ public struct CanopySettingsView: View {
                     Text(String(format: "$%.2f", maxSpendUSD)).monospacedDigit()
                 }
                 Slider(value: $maxSpendUSD, in: 0.25...50.0, step: 0.25)
-                    .onChange(of: maxSpendUSD) { _, _ in savedRouteDigest = "" }
+                    .onChange(of: maxSpendUSD) { _, _ in
+                        liveSession.pendingReply?.cancel()
+                        savedRouteDigest = ""
+                    }
             }
         }
         .formStyle(.grouped)

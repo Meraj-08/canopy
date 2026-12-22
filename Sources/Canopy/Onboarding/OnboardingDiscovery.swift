@@ -62,7 +62,7 @@ extension OnboardingLaunch {
                               revision == self.session.sharingRevision, self.session.canShareText(with: textChoice.model) {
                         let proof = try await checkReply(textChoice.model, id, approval.charge != nil)
                         guard self.scanID == id, !Task.isCancelled else { return }
-                        verified = proof.id == id && proof.model == textChoice.model &&
+                        verified = proof.sessionID == id && proof.model == textChoice.model &&
                             self.session.saveTextChoice(textChoice, revision: revision)
                     } else {
                         verified = false

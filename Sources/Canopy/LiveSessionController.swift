@@ -90,7 +90,9 @@ final class LiveSessionController: ObservableObject {
     @Published var statusLine: String = "Ready"
     @Published var costBasis: BudgetReport.CostBasis?
     @Published var spentUSD: Double = 0.0
-    @Published var maxUSD: Double = 2.0
+    @Published var maxUSD: Double = 2.0 {
+        didSet { if maxUSD != oldValue { pendingReply?.cancel() } }
+    }
     @Published var redactionCount: Int = 0
     @Published var connectionState: BrainConnectionState = .disconnected
 
@@ -99,7 +101,10 @@ final class LiveSessionController: ObservableObject {
     @Published var lastGoalText: String = ""
     @Published var verifiedActions: [ClaudeHandoffActionRecord] = []
     @Published var unresolvedActions: [ClaudeHandoffActionRecord] = []
-    @Published var sharingRevision = UUID()
+    var pendingReply: Task<ModelReplyProof, Error>?
+    @Published var sharingRevision = UUID() {
+        didSet { pendingReply?.cancel() }
+    }
     @Published var preferredPlannerModel: PlannerModelSelection? {
         didSet { if preferredPlannerModel != oldValue { revokeTextChoice() } }
     }

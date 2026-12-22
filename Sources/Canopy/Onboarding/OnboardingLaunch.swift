@@ -20,7 +20,7 @@ final class OnboardingLaunch: ObservableObject {
     var lookup: ((ModelAccountCheck?, ModelAccountCheck?) async throws -> ModelConnectionReport)?
     // Only an independently authenticated fixed-sentence check can provide this result.
     // Keep task preferences out of the provider request.
-    var checkReply: ((PlannerModelSelection, UUID, Bool) async throws -> (model: PlannerModelSelection, id: UUID))?
+    var checkReply: ((PlannerModelSelection, UUID, Bool) async throws -> ModelReplyProof)?
     var agreement: OnboardingChoice?
     var agreementRevision: UUID?
     var scan: Task<Void, Never>?
