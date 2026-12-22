@@ -222,12 +222,14 @@ public struct WindowCaptureScope: Sendable, Equatable {
         return Self(pid: pid, bundle: bundle, bounds: bounds, display: display)
     }
 
-    static func allowsText(_ text: String) -> Bool {
+    /// `words` is false for a control that may carry a word such as
+    /// "password". Secrets and injected instructions still never pass.
+    static func allowsText(_ text: String, words: Bool = true) -> Bool {
         if text.isEmpty { return true }
         guard text.utf8.count <= 8192 else { return false }
         let filter = PromptInjectionFilter()
         let normalized = filter.normalize(text)
-        return !AXTreeCrawler.sensitiveRoleHints.contains(where: normalized.contains) &&
+        return !(words && AXTreeCrawler.sensitiveRoleHints.contains(where: normalized.contains)) &&
             filter.redactSecrets(text).redactionCount == 0 && !filter.scanAndQuarantine(text).detected
     }
 

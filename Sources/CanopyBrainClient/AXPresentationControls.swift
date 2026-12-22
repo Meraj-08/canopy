@@ -3,8 +3,10 @@ import Foundation
 
 extension AXElementSnapshot {
     var asTab: Self {
-        Self(ref: ref, role: "AXTab", label: label, frame: frame, enabled: enabled,
-             focused: focused, secure: secure, ambiguous: ambiguous)
+        var tab = Self(ref: ref, role: "AXTab", label: label, frame: frame, enabled: enabled,
+                       focused: focused, secure: secure, ambiguous: ambiguous)
+        tab.sameLabel = sameLabel
+        return tab
     }
 }
 

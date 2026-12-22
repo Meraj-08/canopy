@@ -59,7 +59,11 @@ Many presses have no known end state. When the app accepted the input and the wi
 
 Shortcuts, pop-up choices and pixel clicks need Drive. A pixel click also needs a current shared window image, a point that is not a listed control, and unchanged pixels. The question shows the image with the point marked.
 
-Current limits: scrolling needs one writable vertical scrollbar, controls that share a label can be refused as ambiguous, menu items that open submenus are refused, and a window showing a secure field is blocked. These paths are tested with fixtures, not in real third-party apps.
+When several controls in an app share a label, Canopy tells them apart by role or by the row or section that holds each one. Position alone is never enough. If they cannot be told apart, or they are in a web page, Canopy always asks. The question says which one is meant, such as number 2 of 5, and outlines it on screen. It looks at the whole group again right before the press and refuses if the number, order, place or surroundings changed. The row or section name is page text and never lowers a risk.
+
+A word such as "password" on a link or button makes that control ask, and the window stays usable. This applies only if the control cannot take the keyboard focus or a value. Otherwise the window is blocked, which may include links in some browsers. No image of that window is shared. If Share Window is on, the session stops, as before. A secure field, a field with a credential hint, or such a word on a heading, group or window title still blocks the whole window. So does "private" or "incognito" on a browser control.
+
+Current limits: scrolling needs one writable vertical scrollbar, controls that share a label can be pressed but not typed into, menu items that open submenus are refused, and a window showing a secure field is blocked. These paths are tested with fixtures, not in real third-party apps.
 
 Sessions without general actions keep the older policy: each text change pauses for one review, approval expires after 30 seconds, and payments, sends and deletions are left to you.
 

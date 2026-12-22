@@ -39,6 +39,8 @@ struct RiskControl: Equatable, Sendable {
     var web = false
     var isDefault = false
     var secure = false
+    /// A credential or privacy word on a control that takes no text.
+    var sensitiveWord = false
     var url: String?
     /// The address of the page that holds this control.
     var page: String?
@@ -189,7 +191,7 @@ extension ActionRisk {
                exact: ["allow", "grant", "revoke", "trust", "agree", "consent", "login", "logout", "signin",
                        "signout", "signup", "password", "passcode", "passkey", "pin", "otp", "cvv", "cvc", "secret",
                        "token", "key", "keys", "credential", "credentials", "block", "unblock", "ban", "deny",
-                       "enable", "disable", "unlock", "admin", "permission", "permissions", "ओटीपी", "पिन"],
+                       "enable", "disable", "unlock", "admin", "private", "protected", "secure", "incognito", "permission", "permissions", "ओटीपी", "पिन"],
                stems: ["authori", "authenti", "approv", "accept", "verif", "anumati", "manzoor", "manjoor", "sweekar",
                        "swikar", "sahmat", "पासवर्ड", "अनुमति", "स्वीकार", "सहमत", "मंजूर", "लॉग", "साइन"]),
         Danger(reason: "This may change software or stop something.",
@@ -311,6 +313,11 @@ extension ActionRisk {
     // MARK: - Press
 
     static func press(_ control: RiskControl) -> Self {
+        let decision = known(control)
+        return control.sensitiveWord ? decision.raised(to: .ask("This mentions a password or private content.")) : decision
+    }
+
+    private static func known(_ control: RiskControl) -> Self {
         guard !control.secure else { return .refuse("Canopy does not operate secure fields.") }
         guard !protected(control.bundle) else { return .refuse("Canopy does not operate this app.") }
         let names = [control.label] + control.hints
@@ -392,6 +399,14 @@ extension ActionRisk {
         return .ask("Canopy cannot be sure what this control does.")
     }
 
+    /// Being one of several can only add a question. The context that tells
+    /// them apart is page text and is not consulted here.
+    static func press(_ control: RiskControl, among twins: AXSameLabel?) -> Self {
+        // A page chooses its own rows and roles, so nothing there tells twins apart.
+        guard let twins, !twins.distinct || control.web else { return press(control) }
+        return press(control).raised(to: .ask("Canopy cannot tell this control from another with the same name."))
+    }
+
     private static let downloads: Set<String> = [
         "dmg", "pkg", "zip", "exe", "msi", "app", "sh", "command", "jar", "iso", "gz", "tgz", "xip", "deb", "rpm", "mobileconfig"
     ]
@@ -441,6 +456,7 @@ extension ActionRisk {
     /// A point has no trustworthy name, so it never runs without a question.
     /// The planner's description is only searched for danger.
     static func pixel(_ target: RiskControl, described: String) -> Self {
+        guard !target.sensitiveWord else { return .refuse("Canopy does not click images of private content.") }
         var known = target
         known.hints.append(described)
         return Self.ask(danger(in: described) ?? "Canopy cannot read what is at this point.").raised(to: press(known))
@@ -547,6 +563,13 @@ extension ActionRisk {
         "com.apple.safari", "com.google.chrome", "com.microsoft.edgemac", "com.brave.browser", "org.mozilla.firefox",
         "company.thebrowser.browser", "com.vivaldi.vivaldi", "com.operasoftware.opera"
     ]
+
+    static func isBrowser(_ bundle: String) -> Bool {
+        let id = bundle.lowercased()
+        return browsers.contains { id == $0 || id.hasPrefix($0 + ".") } ||
+            ["com.apple.safari", "org.mozilla.", "org.chromium.", "com.duckduckgo.", "org.torproject.", "com.kagi.",
+             "app.zen-browser."].contains(where: id.hasPrefix)
+    }
 
     /// `field` is the focused editor, when one is known. `inMenu` is an open
     /// menu or popover, which Escape only closes.

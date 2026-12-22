@@ -87,6 +87,31 @@ final class EditReviewPanel {
         return answer == true && current() && !Task.isCancelled
     }
 
+    /// Outlines the control in question. It takes no clicks or focus and is
+    /// left out of screen capture, so it cannot change what the planner sees.
+    static func outline(_ mark: CGRect) -> NSPanel? {
+        guard let primary = NSScreen.screens.first?.frame, !mark.isEmpty, !mark.isInfinite, !mark.isNull else { return nil }
+        // Accessibility counts from the top left, AppKit from the bottom left.
+        let frame = CGRect(x: mark.minX, y: primary.maxY - mark.maxY, width: mark.width, height: mark.height)
+            .insetBy(dx: -6, dy: -6)
+        let ring = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        ring.isOpaque = false
+        ring.backgroundColor = .clear
+        ring.hasShadow = false
+        ring.ignoresMouseEvents = true
+        ring.hidesOnDeactivate = false
+        ring.isReleasedWhenClosed = false
+        ring.sharingType = .none
+        ring.level = .floating
+        ring.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        ring.contentView = NSHostingView(rootView: RoundedRectangle(cornerRadius: 6).strokeBorder(.yellow, lineWidth: 3)
+            .overlay(RoundedRectangle(cornerRadius: 6).inset(by: 3).strokeBorder(.black, lineWidth: 1.5))
+            .accessibilityHidden(true))
+        ring.setFrame(frame, display: false)
+        ring.orderFrontRegardless()
+        return ring
+    }
+
     /// One risky input, described only with facts read on this Mac.
     func confirmAction(_ request: ActionConfirmation, detector: HumanTakeoverDetector?,
                        current: @MainActor () -> Bool) async -> Bool {
@@ -100,6 +125,7 @@ final class EditReviewPanel {
                         Text(verbatim: request.title).font(.title3.bold())
                         Text(verbatim: request.app + (request.detail.isEmpty ? "" : " · " + request.detail))
                             .font(.headline).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                        if let place = request.place { Text(verbatim: place + (request.mark == nil ? "" : ". It is outlined on screen.")) }
                         Text(verbatim: request.reason)
                         if let picture = request.picture, let image = NSImage(data: picture.jpeg) {
                             Image(nsImage: image).resizable().aspectRatio(contentMode: .fit)
@@ -131,8 +157,10 @@ final class EditReviewPanel {
             }.padding(20).frame(width: size.width, height: size.height)
         }
         let original = panel
+        let outline = request.mark.flatMap(Self.outline)
         detector?.setReviewWindow(windowNumber)
         defer {
+            outline?.orderOut(nil)
             if panel === original { dismiss() }
             if panel == nil { detector?.setReviewWindow(nil) }
         }

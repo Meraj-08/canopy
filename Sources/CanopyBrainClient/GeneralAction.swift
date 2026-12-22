@@ -9,6 +9,10 @@ package struct ActionConfirmation: Equatable, Sendable {
     package let title: String
     package let detail: String
     package let reason: String
+    /// Which one is meant when several controls share the name.
+    package var place: String?
+    /// Its frame on screen, from the top left, to outline while the question is open.
+    package var mark: CGRect?
     /// The exact text to be typed, shown in full.
     package var text: String?
     /// For a pixel click: the shared image and the exact point in it.
@@ -217,7 +221,9 @@ extension RiskControl {
         self.init(role: role, bundle: bundle)
         subrole = element.string(kAXSubroleAttribute)
         label = element.rawLabel
-        secure = element.sensitive
+        let sensitivity = element.sensitivity(in: bundle)
+        secure = sensitivity == .blocking
+        sensitiveWord = sensitivity == .word
         focusOnly = element.editable
         identifier = String(element.string(kAXIdentifierAttribute).prefix(512))
         var names = [element.string(kAXDescriptionAttribute), element.string(kAXHelpAttribute),
@@ -308,6 +314,25 @@ extension RiskControl {
 }
 
 extension AXUIElement {
+    func sensitivity(in bundle: String) -> AXSensitivity {
+        .of(role: string(kAXRoleAttribute), subrole: string(kAXSubroleAttribute), title: string(kAXTitleAttribute),
+            description: string(kAXDescriptionAttribute), bundle: bundle, acceptsText: { acceptsText })
+    }
+
+    /// Roles are chosen by the page, so ask what the element can do. Anything
+    /// that can take the keyboard focus or a value might hold protected text.
+    var acceptsText: Bool {
+        for key in [kAXFocusedAttribute, kAXValueAttribute, kAXSelectedTextAttribute, kAXSelectedTextRangeAttribute] {
+            var settable = DarwinBoolean(false)
+            switch AXUIElementIsAttributeSettable(self, key as CFString, &settable) {
+            case .success: if settable.boolValue { return true }
+            case .attributeUnsupported, .noValue: continue
+            default: return true
+            }
+        }
+        return element("AXEditableAncestor") != nil
+    }
+
     func supports(_ operation: String) -> Bool {
         var names: CFArray?
         guard AXUIElementCopyActionNames(self, &names) == .success else { return false }

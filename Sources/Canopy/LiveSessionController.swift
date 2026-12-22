@@ -940,7 +940,7 @@ final class LiveSessionController: ObservableObject {
                 guard hudVisible != false, boundTarget == target, target == nil || foreground() == target else {
                     throw BrainProtocolError.invalidEnvelope("Target changed before submission")
                 }
-                if localReview && (!voiceDraftPrivacyAllowed || executor?.hasSecureControl != false) {
+                if localReview && (!voiceDraftPrivacyAllowed || executor?.hasSensitiveContent != false) {
                     throw BrainProtocolError.invalidEnvelope("Voice suggestion context changed")
                 }
                 if lessonResume != nil {
@@ -953,7 +953,7 @@ final class LiveSessionController: ObservableObject {
                 }
                 let request: String
                 if let (review, selected) = notes {
-                    guard activeMode == .dryRun, !liveEnabled, let executor, !executor.hasSecureControl,
+                    guard activeMode == .dryRun, !liveEnabled, let executor, !executor.hasSensitiveContent,
                           executor.diagnosticObservation(background: false) == target,
                           let reviewedRequest = appNotes.request(for: review, selected: selected, target: foreground(),
                                                                  goal: review.goal, isPrivate: conversations.isPrivate) else {
@@ -1362,7 +1362,7 @@ final class LiveSessionController: ObservableObject {
             // In particular, do not submit the typed command after a failed pair.
             stream?.pause()
             let held = executor.holdCapture()
-            let reason: CaptureInvalidationReason = executor.hasSecureControl
+            let reason: CaptureInvalidationReason = executor.hasSensitiveContent
                 ? .secureControlDetected : .windowAmbiguousOrMissing
             if let voiceQuery {
                 try? await conn.replyToVoiceQuery(voiceQuery, observation: nil)
@@ -2112,7 +2112,7 @@ final class LiveSessionController: ObservableObject {
 
     private func lessonTargetCurrent(_ sample: LessonSample) -> Bool {
         guard let executor, targetIsCurrent, boundTarget?.bundle == sample.bundle, authority?.isActive == true,
-              executor.lessonDocumentID == sample.document, !executor.hasSecureControl,
+              executor.lessonDocumentID == sample.document, !executor.hasSensitiveContent,
               executor.currentCaptureBinding.windowID == sample.window,
               executor.captureGeneration == sample.generation,
               sample.liveControlsMatch({ executor.lessonGuidanceFrame(ref: $0) }),
