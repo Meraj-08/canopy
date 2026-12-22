@@ -309,6 +309,39 @@ def _make_fake_acp_script(tmp: Path, *, behavior: str = "normal") -> tuple[Path,
     return _write_executable(tmp / "bin" / "claude-agent-acp", script), record_file
 
 
+class ExternalDiscoveryTests(unittest.TestCase):
+    def test_ambient_paths_and_overrides_cannot_select_either_helper(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "account"
+            other = root / "ambient"
+            env = {"HOME": str(other), "PATH": str(other / ".local/bin")}
+            for key, name in ((mod.CLAUDE_EXECUTABLE_ENV_VAR, "claude"),
+                              ("CLAUDE_CODE_EXECUTABLE", "claude"),
+                              (mod.ACP_COMMAND_ENV_VAR, "claude-agent-acp")):
+                env[key] = str(_write_executable(other / ".local/bin" / name, "fixture"))
+            with patch.object(mod, "_account_home", return_value=home), \
+                    patch.object(mod, "_SYSTEM_BIN_DIRS", ()), patch.dict(os.environ, env, clear=True):
+                for source in (None, env):
+                    self.assertIsNone(mod.resolve_claude_binary(env=source))
+                    self.assertIsNone(mod.resolve_acp_adapter(env=source))
+                cli = _write_executable(home / ".local/bin/claude", "fixture")
+                acp = _write_executable(home / ".ao/tools/bin/claude-agent-acp", "fixture")
+                self.assertEqual(mod.resolve_claude_binary(), str(cli))
+                self.assertEqual(mod.resolve_acp_adapter(), (str(acp),))
+
+    def test_system_install_and_explicit_selection_fail_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            system = _write_executable(root / "system/claude", "fixture")
+            explicit = _write_executable(root / "custom/cli", "fixture")
+            with patch.object(mod, "_SYSTEM_BIN_DIRS", (str(system.parent),)):
+                self.assertEqual(mod.resolve_claude_binary(home=root), str(system))
+                self.assertEqual(mod.resolve_claude_binary(explicit=str(explicit)), str(explicit))
+                for value in ("", "claude", "./claude", "~/bin/claude", str(root / "missing")):
+                    self.assertIsNone(mod.resolve_claude_binary(explicit=value))
+
+
 class ExternalClaudeTests(unittest.IsolatedAsyncioTestCase):
     async def test_opt_in_disabled_by_default_blocks_login_and_acp_without_spawning(self):
         with (
@@ -416,6 +449,7 @@ class ExternalClaudeTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(result.managed_policy, exp_policy)
                     self.assertEqual(result.external_agent_mcp, exp_ext)
 
+    @patch.object(mod, "_SYSTEM_BIN_DIRS", ())
     async def test_status_verifies_mcp_independently_of_missing_cli_and_sign_in(self):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -795,13 +829,18 @@ class ExternalClaudeTests(unittest.IsolatedAsyncioTestCase):
     async def test_cli_closes_on_idle_adapter_disconnect_with_open_stdin(self):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
-            fake_claude = _make_fake_claude_script(tmp)
-            fake_acp, _ = _make_fake_acp_script(tmp, behavior="exit_after_ready")
+            _make_fake_claude_script(tmp / ".local")
+            _make_fake_acp_script(tmp / ".local", behavior="exit_after_ready")
+            # Inject the synthetic account only inside this fixture process.
+            bootstrap = (
+                "from pathlib import Path; from canopy_brain import external_claude as mod; "
+                "mod._account_home = Path.cwd; mod._SYSTEM_BIN_DIRS = (); "
+                "from canopy_brain.cli import main; raise SystemExit(main())"
+            )
             proc = await asyncio.create_subprocess_exec(
-                sys.executable, "-m", "canopy_brain.cli", "external-agent", "run",
+                sys.executable, "-c", bootstrap, "external-agent", "run",
                 "--enable-external-agent", "--cwd", td, "--managed-settings", str(tmp / "none"),
-                env={"HOME": td, "PYTHONPATH": str(Path(mod.__file__).resolve().parents[1]),
-                     mod.CLAUDE_EXECUTABLE_ENV_VAR: str(fake_claude), mod.ACP_COMMAND_ENV_VAR: str(fake_acp)},
+                env={"HOME": td, "PYTHONPATH": str(Path(mod.__file__).resolve().parents[1])},
                 cwd=td, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
@@ -852,25 +891,20 @@ class ExternalClaudeCLITests(unittest.TestCase):
     def test_cli_external_agent_status_and_login(self):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
-            fake_claude = _make_fake_claude_script(tmp)
-            fake_acp, _ = _make_fake_acp_script(tmp, behavior="normal")
+            _make_fake_claude_script(tmp / ".local")
+            _make_fake_acp_script(tmp / ".local", behavior="normal")
             managed = tmp / "managed-settings.json"
             managed.write_text(json.dumps({}), encoding="utf-8")
 
-            env = {
-                "PATH": f"{fake_claude.parent}:{os.environ.get('PATH', '')}",
-                "HOME": str(tmp),
-                "CANOPY_CLAUDE_EXECUTABLE": str(fake_claude),
-                "CANOPY_CLAUDE_ACP_COMMAND": str(fake_acp),
-            }
-            with patch.dict(os.environ, env, clear=False):
+            with patch.object(mod, "_account_home", return_value=tmp), \
+                    patch.object(mod, "_SYSTEM_BIN_DIRS", ()), patch.dict(os.environ, {"HOME": td}, clear=True):
                 buf = io.StringIO()
                 with patch("sys.stdout", buf):
                     rc = cli_main(["external-agent", "status", "--managed-settings", str(managed)])
                 self.assertEqual(rc, 1)
                 data = json.loads(buf.getvalue())
                 self.assertEqual(data["code"], "opt_in_required")
-                self.assertFalse((tmp / "claude_invocations.jsonl").exists())
+                self.assertFalse((tmp / ".local/claude_invocations.jsonl").exists())
 
                 buf = io.StringIO()
                 with patch("sys.stdout", buf):

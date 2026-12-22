@@ -44,7 +44,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import stat
 import sys
 from typing import Any
@@ -145,64 +144,39 @@ def is_opt_in_enabled(*, opt_in: bool = False, env: Mapping[str, str] | None = N
     return raw in {"1", "true", "yes", "on"}
 
 
+def _account_home() -> Path | None:
+    """Use the OS account directory, independent of the launcher's HOME."""
+    try:
+        import pwd
+
+        return Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except (ImportError, KeyError, OSError):
+        return None
+
+
 def _search_executable(
     name: str,
     *,
     explicit: str | None = None,
-    env_override_keys: Sequence[str] = (),
     known_home_dirs: Sequence[str] = (),
-    env: Mapping[str, str] | None = None,
     home: Path | None = None,
 ) -> str | None:
-    """Locate an executable on disk without executing it or reading credentials."""
-    effective_env = os.environ if env is None else env
-    home_dir = Path.home() if home is None else Path(home)
+    """Only explicit absolute paths or known installs can select a helper."""
+    if explicit is not None:
+        # A bad explicit selection must never fall back to a different helper.
+        candidates = [Path(explicit)]
+    else:
+        root = _account_home() if home is None else Path(home)
+        candidates = []
+        if root is not None and root.is_absolute():
+            candidates.extend(root / rel / name for rel in known_home_dirs)
+        candidates.extend(Path(directory) / name for directory in _SYSTEM_BIN_DIRS)
 
-    direct_candidates: list[str] = []
-    if explicit and explicit.strip():
-        direct_candidates.append(explicit.strip())
-    for key in env_override_keys:
-        val = str(effective_env.get(key, "")).strip()
-        if val:
-            direct_candidates.append(val)
-
-    for raw in direct_candidates:
-        expanded = Path(raw).expanduser()
+    for candidate in candidates:
         try:
-            if expanded.is_file() and os.access(expanded, os.X_OK):
-                return str(expanded)
-        except OSError:
-            pass
-        found = shutil.which(raw, path=effective_env.get("PATH", ""))
-        if found:
-            return found
-        # Explicit override was provided and could not be resolved; fail closed
-        # rather than silently falling back to another binary.
-        return None
-
-    search_dirs: list[Path] = []
-    seen: set[str] = set()
-
-    def _add_dir(raw_dir: str | Path) -> None:
-        text = str(raw_dir).strip()
-        if not text or text in seen:
-            return
-        seen.add(text)
-        search_dirs.append(Path(text))
-
-    for part in str(effective_env.get("PATH", "")).split(os.pathsep):
-        _add_dir(part)
-    for rel in known_home_dirs:
-        _add_dir(home_dir / rel)
-    for sys_dir in _SYSTEM_BIN_DIRS:
-        _add_dir(sys_dir)
-
-    for directory in search_dirs:
-        candidate = directory / name
-        try:
-            if candidate.is_file() and os.access(candidate, os.X_OK):
+            if candidate.is_absolute() and candidate.is_file() and os.access(candidate, os.X_OK):
                 return str(candidate)
-        except OSError:
+        except (OSError, ValueError):
             continue
     return None
 
@@ -217,9 +191,7 @@ def resolve_claude_binary(
     return _search_executable(
         "claude",
         explicit=explicit,
-        env_override_keys=(CLAUDE_EXECUTABLE_ENV_VAR, "CLAUDE_CODE_EXECUTABLE"),
         known_home_dirs=_KNOWN_CLAUDE_BIN_DIRS,
-        env=env,
         home=home,
     )
 
@@ -234,9 +206,7 @@ def resolve_acp_adapter(
     path = _search_executable(
         "claude-agent-acp",
         explicit=explicit,
-        env_override_keys=(ACP_COMMAND_ENV_VAR,),
         known_home_dirs=_KNOWN_ACP_BIN_DIRS,
-        env=env,
         home=home,
     )
     return (path,) if path else None
@@ -727,7 +697,7 @@ async def inspect_status(
         detail = "Install Claude Code (`claude`) on this machine to launch the external agent."
     elif not resolved_acp:
         code = "acp_adapter_missing"
-        detail = "Install `claude-agent-acp` locally (or configure CANOPY_CLAUDE_ACP_COMMAND) to run ACP sessions."
+        detail = "Install `claude-agent-acp` in ~/.local/bin or a supported system directory to run ACP sessions."
     elif auth.authenticated is None:
         code, detail = auth.code, auth.detail
     elif auth.authenticated is False:
@@ -1104,7 +1074,7 @@ class ClaudeExternalACPSession:
         if not self.acp_command:
             raise ExternalClaudeError(
                 "acp_adapter_missing",
-                "Install `claude-agent-acp` locally (or configure CANOPY_CLAUDE_ACP_COMMAND).",
+                "Install `claude-agent-acp` in ~/.local/bin or a supported system directory.",
             )
 
         # Verify Canopy MCP availability independently of sign-in and ACP init.
