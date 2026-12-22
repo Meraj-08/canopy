@@ -173,7 +173,14 @@ class TestConsentAndPolicyGates(unittest.TestCase):
         self.assertFalse(parsed["playback_allowed"])
 
 
-class TestRealtimeHintsLoopbackProductionPath(unittest.IsolatedAsyncioTestCase):
+class _PricedLoopback(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        # Exercise the billing guard with a synthetic price for the loopback server.
+        self.enterContext(patch.dict("canopy_brain.providers.MODEL_PRICING_PER_1M",
+                                     {DEFAULT_HINTS_PROVIDER: (0.30, 2.50)}))
+
+
+class TestRealtimeHintsLoopbackProductionPath(_PricedLoopback):
     async def test_streaming_hints_suppress_audio_and_tool_calls_and_sanitize(self) -> None:
         audio_b64 = base64.b64encode(b"\x01\x02\x03\x04\x05\x06").decode("ascii")
         script = [
@@ -505,7 +512,7 @@ class TestRealtimeHintsLoopbackProductionPath(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(any("secret-internal" in m for _, m in err_codes))
 
 
-class TestServerRealtimeHintsIntegration(unittest.IsolatedAsyncioTestCase):
+class TestServerRealtimeHintsIntegration(_PricedLoopback):
     async def asyncSetUp(self) -> None:
         self.token = secrets.token_hex(24)
         self.fx = _LoopbackGeminiFixture(

@@ -23,8 +23,8 @@ MODEL_CATALOG: tuple[ModelEntry, ...] = (
     # or preview price is inferred from the underlying model family.
     # https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash-lite#pricing
     ModelEntry("gemini:gemini-3.5-flash-lite", "gemini", False, False, False, False, 0.30, 2.50, "Written hints"),
-    # https://cloud.google.com/model-garden/pricing (Gemini 2.5 Flash)
-    ModelEntry("gemini:gemini-2.5-flash", "gemini", True, False, False, False, 0.30, 2.50, "Vision planner"),
+    # No matching Developer API rate at https://ai.google.dev/gemini-api/docs/pricing.
+    ModelEntry("gemini:gemini-2.5-flash", "gemini", True, False, False, False, None, None, "Vision planner"),
     ModelEntry("gemini-live:gemini-2.5-flash", "gemini", True, True, False, False, None, None, "Native bidirectional audio+video Live mode"),
     ModelEntry("gemini-computer-use:gemini-2.5-computer-use", "gemini", True, False, True, False, None, None, "Dedicated computer-use grounding"),
     # https://platform.claude.com/docs/en/about-claude/pricing (Sonnet 4)
