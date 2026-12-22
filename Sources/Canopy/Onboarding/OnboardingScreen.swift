@@ -1,0 +1,143 @@
+import CanopyBrainClient
+import Foundation
+
+/// Everything the introduction shows. The live session fills it in.
+struct OnboardingScreen: Equatable {
+    var step: OnboardingStep = .welcome
+    var models = OnboardingModels()
+    var permissions = OnboardingPermissions()
+    var task = OnboardingTask()
+    /// The shortcut actually registered by the session, including any fallback.
+    var registeredShortcut: AssistantShortcut?
+}
+
+/// One way to connect a model: the shared row, plus the facts the connection
+/// service gives with it.
+struct OnboardingChoice: Identifiable, Equatable {
+    enum Kind: Equatable { case plan, local, key }
+
+    var row: ModelRow
+    var kind: Kind
+    /// The model's friendly name, once it is known.
+    var model: String?
+    /// The service's line about possible extra charges, when the user must agree to it.
+    var charge: String?
+    /// Replaces the usual second line, for example why it can't be used.
+    var note: String?
+
+    var id: String { row.id }
+    var modelName: String { model ?? row.name }
+    var displayName: String {
+        guard let model, model != row.name else { return row.name }
+        return "\(row.name) · \(model)"
+    }
+    var company: String { row.company ?? "this Mac" }
+
+    var detail: String {
+        if let note { return note }
+        switch (kind, row.company) {
+        case (.plan, _): return "Uses the plan you already pay for"
+        case (.local, _): return "Stays on this Mac. Free."
+        case (.key, let company?): return "Needs an API key from \(company)"
+        case (.key, nil): return "OpenAI, Anthropic, Google or OpenRouter. You pay them per use."
+        }
+    }
+}
+
+struct OnboardingModels: Equatable {
+    enum Search: Equatable {
+        case looking, nothingFound, couldNotLook
+        /// In the order the service gave.
+        case found([OnboardingChoice])
+    }
+
+    var search: Search = .looking
+    /// The online model waiting for the user's agreement.
+    var asking: String?
+    /// The model whose check just failed. Its row holds the reason.
+    var failed: String?
+
+    var choices: [OnboardingChoice] { if case .found(let all) = search { all } else { [] } }
+    var askingChoice: OnboardingChoice? { choices.first { $0.id == asking } }
+    var checking: OnboardingChoice? { choices.first { $0.row.state == .checking } }
+    var working: OnboardingChoice? { choices.first { $0.row.state == .working } }
+
+    var problem: OnboardingProblem? {
+        guard let choice = choices.first(where: { $0.id == failed }), case .blocked(let blocker) = choice.row.state else { return nil }
+        return OnboardingProblem(blocker, with: choice)
+    }
+
+    /// The companies that **Check sign-in** would ask.
+    var companiesToAsk: [String] {
+        choices.filter { $0.kind == .plan && $0.row.state == .found }.compactMap(\.row.company)
+    }
+}
+
+enum OnboardingPermission: Equatable {
+    case missing
+    /// macOS was asked. The user finishes it in System Settings.
+    case waiting
+    case allowed
+    /// Accessibility since macOS 27.3: allowed, but not for every app.
+    case chosenAppsOnly
+    /// macOS keeps saying no until Canopy is opened again.
+    case needsReopen
+    /// macOS still lists the copy from before an update.
+    case olderCopy
+
+    var isAllowed: Bool { self == .allowed || self == .chosenAppsOnly }
+}
+
+struct OnboardingPermissions: Equatable {
+    var accessibility: OnboardingPermission = .missing
+    var screenRecording: OnboardingPermission = .missing
+
+    var all: [(CanopyPermission, OnboardingPermission)] {
+        [(.accessibility, accessibility), (.screenRecording, screenRecording)]
+    }
+}
+
+struct OnboardingTask: Equatable {
+    enum Phase: Equatable {
+        case choosing
+        /// Before the first Act task ever: may Pip use the pointer and keyboard?
+        case askingPointer
+        /// macOS refused to tell Canopy about the user's own input.
+        case inputMonitoring(OnboardingPermission)
+        /// Running in the command panel, or ended there.
+        case task(TaskView)
+    }
+
+    var phase: Phase = .choosing
+    var hasAccessibility = true
+    var hasModel = true
+}
+
+struct OnboardingRequest: Equatable {
+    var text: String
+    var mode: PipMode
+
+    /// Needs no internet, no model, and touches nothing the user already has.
+    static let act = Self(text: "Open a new TextEdit document and type \"Hello from Pip\"", mode: .act)
+    static let guide = Self(text: "Show me how to make a new folder in Finder", mode: .guide)
+}
+
+/// Everything the user can do here. Nothing is decided by the screen itself.
+enum OnboardingAction: Equatable {
+    case next, back, skipSetup, finish
+    // Model
+    case lookAgain, getOllama
+    case checkSignIn(String), signIn(String), howToGet(String), howToStart(String)
+    /// Nil adds a key without picking a company first.
+    case addKey(String?)
+    /// Opens the agreement for an online model. A local model starts its check.
+    case choose(String)
+    /// The only action that counts as agreeing to an online model.
+    case use(String, sendNamesAndText: Bool)
+    case cancelUse
+    case showProblem(String), tryAgain(String), keepWaiting(String), stopCheck(String), chooseAnother
+    // Permissions
+    case allow(CanopyPermission), openSystemSettings(CanopyPermission), reopenCanopy
+    // First task
+    case start(OnboardingRequest), allowPointer, declinePointer, stopTask, tryAnotherTask, fixAccessibility
+}
