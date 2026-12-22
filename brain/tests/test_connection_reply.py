@@ -137,3 +137,16 @@ class Reply(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["code"], "answered")
             self.adapter.complete.assert_awaited_once()
         self.assertFalse(self.calls)
+
+    async def test_sharing_toggle_never_adds_task_or_screen_data(self):
+        with patch.object(r.p.BaseAdapter, "api_key", return_value="fixture"):
+            for choice in (False, True):
+                req = dict(request(OPENAI_PLANNER), sendNamesAndText=choice,
+                           task="private task", frame="private screen", names=["private file"])
+                self.reply = httpx.Response(200, json=response(OPENAI_PLANNER.split(":")[1]))
+                self.assertEqual((await self.check(req))["code"], "answered")
+        first, second = self.calls
+        self.assertEqual(first.content, second.content)
+        self.assertNotIn(b"private", first.content)
+        self.assertEqual(json.loads(first.content)["messages"], [
+            {"role": "system", "content": r._SYSTEM}, {"role": "user", "content": r._PROMPT}])

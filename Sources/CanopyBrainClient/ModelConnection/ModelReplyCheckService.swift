@@ -1,5 +1,38 @@
 import Foundation
 
+/// Only reviewed text APIs have a stored account for this check.
+public enum ModelReplyAccount: String, Sendable {
+    case openai = "OPENAI_API_KEY"
+    case anthropic = "ANTHROPIC_API_KEY"
+    case gemini = "GEMINI_API_KEY"
+
+    public init?(provider: String) {
+        switch provider {
+        case "openai": self = .openai
+        case "anthropic": self = .anthropic
+        case "gemini": self = .gemini
+        default: return nil
+        }
+    }
+
+    var recipient: String {
+        switch self {
+        case .openai: "OpenAI"
+        case .anthropic: "Anthropic"
+        case .gemini: "Google"
+        }
+    }
+}
+
+/// The launcher returns this exact request after authorizing only its account.
+public struct ModelReplyAuthorization: Sendable, Equatable {
+    public let model: PlannerModelSelection
+    public let account: ModelReplyAccount
+    public let sessionID, requestID: UUID
+}
+
+/// Sharing approval covers only the fixed test sentence. The app retains
+/// sendNamesAndText separately. Neither setting adds task or screen input.
 public struct ModelReplyConsent: Sendable {
     public let model: PlannerModelSelection
     public let recipient: String
@@ -47,7 +80,7 @@ private struct ReplyResult: Decodable {
 /// One instance per settings/onboarding context. Cancel on selection, privacy or
 /// session changes. Compare both proof fields again before updating the UI.
 public actor ModelReplyCheckService {
-    public typealias ConfigureAPI = @Sendable (PlannerModelSelection, Process) throws -> Void
+    public typealias ConfigureAPI = @Sendable (ModelReplyAuthorization, Process) throws -> ModelReplyAuthorization
     private let root: URL
     private let configureAPI: ConfigureAPI?
     private var active: Task<Data, Error>?
@@ -70,12 +103,12 @@ public actor ModelReplyCheckService {
                       consent: ModelReplyConsent? = nil, verifiedLocal: Bool = false) async throws -> ModelReplyProof {
         cancel()
         try Task.checkCancellation()
-        let recipients = ["openai": "OpenAI", "anthropic": "Anthropic", "gemini": "Google",
-                          "codex-app-server": "OpenAI", "grok-acp": "xAI", "antigravity-acp": "Google"]
+        let account = ModelReplyAccount(provider: model.routeID)
+        let plans = ["codex-app-server": "OpenAI", "grok-acp": "xAI", "antigravity-acp": "Google"]
+        let recipient = account?.recipient ?? plans[model.routeID]
         let local = ["ollama", "lmstudio", "vllm"].contains(model.routeID)
-        let api = ["openai", "anthropic", "gemini"].contains(model.routeID)
         guard PlannerModelSelection(providerSpec: model.providerSpec) == model,
-              local || recipients[model.routeID] != nil else { throw ModelReplyCheckError.rejected("unsupported") }
+              local || recipient != nil else { throw ModelReplyCheckError.rejected("unsupported") }
         let approval: ReplyRequest.Consent?
         if local {
             guard verifiedLocal, !model.modelID.lowercased().contains("cloud") else {
@@ -83,7 +116,7 @@ public actor ModelReplyCheckService {
             }
             approval = nil
         } else {
-            guard !localOnly, let consent, consent.model == model, consent.recipient == recipients[model.routeID],
+            guard !localOnly, let consent, consent.model == model, consent.recipient == recipient,
                   consent.useApproved, consent.sharingApproved, consent.billingApproved else {
                 throw ModelReplyCheckError.rejected("consent_required")
             }
@@ -99,9 +132,15 @@ public actor ModelReplyCheckService {
         current = id
         let task = Task.detached(priority: .userInitiated) { [root, configureAPI] in
             try await ModelConnectionService.run(request, root: root, module: "canopy_brain.connection_reply") { process in
-                if api {
-                    guard let configureAPI else { throw ModelReplyCheckError.rejected("auth_required") }
-                    try configureAPI(model, process)
+                guard let account else { return }
+                let authorization = ModelReplyAuthorization(model: model, account: account,
+                                                          sessionID: sessionID, requestID: id)
+                // Validate names only. The launcher owns the store and all secret handling.
+                guard let configureAPI, let baseline = process.environment?.keys,
+                      let receipt = try? configureAPI(authorization, process), receipt == authorization,
+                      let configured = process.environment?.keys,
+                      Set(configured) == Set(baseline).union([account.rawValue]) else {
+                    throw ModelReplyCheckError.rejected("auth_required")
                 }
             }
         }

@@ -13,8 +13,15 @@ struct ModelReplyCheckTests {
         let script = #"""
         #!/bin/sh
         [ "$*" = "-m canopy_brain.connection_reply" ] || exit 1
-        [ -z "$CANOPY_OWNER_TOKEN$OPENAI_API_KEY$ANTHROPIC_API_KEY$GEMINI_API_KEY" ] || exit 2
         /bin/cat > input
+        [ -z "$CANOPY_OWNER_TOKEN$OPENROUTER_API_KEY" ] || exit 2
+        case "$(/bin/cat input)" in
+          *openai:*) expected="one::" ;;
+          *anthropic:*) expected=":two:" ;;
+          *gemini:*) expected="::three" ;;
+          *) expected="::" ;;
+        esac
+        [ "$OPENAI_API_KEY:$ANTHROPIC_API_KEY:$GEMINI_API_KEY" = "$expected" ] || exit 3
         [ ! -f delay ] || exec /bin/sleep 5
         /usr/bin/sed -e 's/^{/{"schema_version":1,"code":"answered",/' -f edits input
         """#
@@ -78,5 +85,72 @@ struct ModelReplyCheckTests {
         }
         await service.cancel()
         await #expect(throws: CancellationError.self) { _ = try await pending.value }
+    }
+}
+
+extension ModelReplyCheckTests {
+    private func approval(_ model: PlannerModelSelection, _ recipient: String) -> ModelReplyConsent {
+        ModelReplyConsent(model: model, recipient: recipient, useApproved: true,
+                          sharingApproved: true, billingApproved: true, maxSpendUSD: 1)
+    }
+
+    @Test func authorizationMustMatchRequestAndOnlyOneAccount() async throws {
+        let root = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = PlannerModelSelection(routeID: "openai", modelID: "gpt-6.2-sol")
+        let consent = approval(model, "OpenAI")
+        let cases: [ModelReplyCheckService.ConfigureAPI?] = [
+            nil,
+            { _, _ in throw CocoaError(.fileReadNoPermission) },
+            { request, _ in request },
+            { request, process in
+                process.environment?["GEMINI_API_KEY"] = "three"
+                return request
+            },
+            { request, process in
+                process.environment?["OPENAI_API_KEY"] = "one"
+                process.environment?["ANTHROPIC_API_KEY"] = "two"
+                return request
+            },
+            { request, process in
+                process.environment?["OPENAI_API_KEY"] = "one"
+                return ModelReplyAuthorization(model: request.model, account: request.account,
+                                               sessionID: request.sessionID, requestID: UUID())
+            },
+            { request, process in
+                process.environment?["OPENAI_API_KEY"] = "one"
+                return ModelReplyAuthorization(model: request.model, account: .gemini,
+                                               sessionID: request.sessionID, requestID: request.requestID)
+            }
+        ]
+        for configure in cases {
+            let service = ModelReplyCheckService(repoRoot: root, configureAPI: configure)
+            await #expect(throws: ModelReplyCheckError.rejected("auth_required")) {
+                _ = try await service.check(model, sessionID: UUID(), localOnly: false, consent: consent)
+            }
+        }
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("input").path))
+    }
+
+    @Test func onlySelectedAccountReachesEachHelper() async throws {
+        let root = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store: [ModelReplyAccount: String] = [.openai: "one", .anthropic: "two", .gemini: "three"]
+        let session = UUID()
+        let service = ModelReplyCheckService(repoRoot: root) { request, process in
+            guard request.sessionID == session else { throw CocoaError(.fileReadNoPermission) }
+            process.environment?[request.account.rawValue] = store[request.account]
+            return request
+        }
+        for (provider, name, recipient) in [("openai", "gpt-6.2-sol", "OpenAI"),
+                                            ("anthropic", "claude-sonnet-5-6", "Anthropic"),
+                                            ("gemini", "gemini-3.5-flash-lite", "Google")] {
+            let model = PlannerModelSelection(routeID: provider, modelID: name)
+            let proof = try await service.check(model, sessionID: session, localOnly: false,
+                                                consent: approval(model, recipient))
+            #expect(proof.model == model)
+        }
+        _ = try await service.check(local, sessionID: session, localOnly: true, verifiedLocal: true)
+        _ = try await service.check(online, sessionID: session, localOnly: false, consent: approval(online, "OpenAI"))
     }
 }
