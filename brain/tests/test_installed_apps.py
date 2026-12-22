@@ -86,7 +86,8 @@ class InstalledApps(GeneralActFixture):
 
     async def test_question_is_not_a_local_launch(self):
         from canopy_brain.instant import match_instant_command
-        for goal in ("open Notes?", "Notes kholo?", "नोट्स खोलो?", "open Zéd?"):
+        for goal in ("open Notes?", "Notes kholo?", "नोट्स खोलो?", "open Zéd?",
+                     "open Notes?!", "Notes kholo?!", "नोट्स खोलो?।"):
             self.assertIsNone(match_instant_command(goal))
 
     async def test_miss_plans_whole_goal_once_and_restricts_open(self):
