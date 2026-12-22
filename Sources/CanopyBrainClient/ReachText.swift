@@ -18,17 +18,20 @@ extension ReachWindow {
     /// The field ID must come from native user intent, never from the model.
     /// Reading a containing area does not confer access to any editor inside it.
     func readArea(named name: String, for recipient: ReachRecipient, approvedOnlineRecipient: String? = nil,
-                  requestedField: ID? = nil, visibleValue: (ID) -> String? = { _ in nil }) -> ReachText<ID>? {
+                  requestedField: ID? = nil, confirmedOnlineField: Bool = false, visibleValue: (ID) -> String? = { _ in nil }) -> ReachText<ID>? {
         guard fresh, recipient.allowed(approvedOnlineRecipient: approvedOnlineRecipient),
               !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               WindowCaptureScope.allowsText(name), worded.isEmpty else { return nil }
         let matches = order.filter { nodes[$0]?.name == name }
         guard matches.count == 1, let area = matches.first, visible.contains(area),
               let target = nodes[area], layers.allSatisfy({ path(area).contains($0) }) else { return nil }
+        let online = recipient != .local
+        if online && (area == root || (target.role == "AXWebArea" &&
+            !path(area).dropFirst().contains(where: { nodes[$0]?.role == "AXWebArea" }))) { return nil }
         var page = path(area).contains { nodes[$0]?.role == "AXWebArea" }
         var lines = [String]()
         if target.editor {
-            guard requestedField == area, ["AXTextField", "AXTextArea", "AXComboBox"].contains(target.role),
+            guard !online || confirmedOnlineField, requestedField == area, ["AXTextField", "AXTextArea", "AXComboBox"].contains(target.role),
                   let value = visibleValue(area), value.utf8.count <= 65536 else { return nil }
             lines.append(value)
         } else {
@@ -45,15 +48,8 @@ extension ReachWindow {
             }
         }
         // Redact before clipping, including credentials spanning adjacent labels.
-        let filter = PromptInjectionFilter()
         let raw = lines.joined(separator: "\n")
-        guard !raw.isEmpty else { return nil }
-        let redacted = filter.redactSecrets(raw).redactedText
-        let cleaned = redacted.replacingOccurrences(
-            of: #"(?i)\b(?:password|passphrase|secret|bearer|token|api[ _-]?key|authorization)\b[\s:=]+[^\n]+"#,
-            with: "[REDACTED]", options: .regularExpression)
-        let joined = cleaned.components(separatedBy: .newlines).joined()
-        let safe = filter.redactSecrets(joined).redactionCount == 0 ? cleaned : "[REDACTED]"
+        guard !raw.isEmpty, let safe = ScreenSecrets.area(raw, online: online) else { return nil }
         var text = ""
         for character in safe {
             guard text.utf8.count + character.utf8.count <= 2048 else { break }

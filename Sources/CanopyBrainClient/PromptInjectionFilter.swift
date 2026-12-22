@@ -853,3 +853,99 @@ public struct PromptInjectionFilter: Sendable {
         return tokens.joined(separator: #"\s+"#)
     }
 }
+
+/// Shared screen-text policy. Normalize for matching only. Never send the
+/// normalized copy in place of what the user saw.
+enum ScreenSecrets {
+    private static let word = #"(?<![\p{L}\p{M}\p{N}])(?:passwords?|passcodes?|passphrases?|secrets?|pin|cvv|cvc|otp|one time(?: password)?|token|api key|private key|bearer|authorization|(?:security|verification|recovery|backup|login|access|authentication) codes?|ओटीपी|पिन|पासवर्ड|सत्यापन कोड)(?![\p{L}\p{M}\p{N}])"#
+    private static let digits = #"(?<!\d)\d(?: ?\d){3,7}(?!\d)"#
+    private static let marker = try! NSRegularExpression(pattern: word)
+    private static let paired = try! NSRegularExpression(pattern:
+        word + #"(?:\s*(?:[:=#]|\bis\b)\s*\S+|\s*\(current\)\s+\S+|\s+\d|\s+<[^>]+>)"# +
+        "|" + digits + #"(?: is)?(?: your)? "# + word +
+        #"|\b(?:code|कोड)\b(?: is| hai)?[ :=#]*"# + digits +
+        "|" + digits + #"(?: is)?(?: your| आपका| aapka)? (?:code|कोड)\b|\bg \d{6}\b"#)
+    private static let blockHeader = try! NSRegularExpression(pattern: word + #"\s*\n\s*\S"#)
+    private static let exceptions = try! NSRegularExpression(
+        pattern: #"\b(?:(?:pin code|पिन कोड) [1-9]\d{5}|zip code \d{5,6}|pin tab|pin to top|code \d{4} review)\b"#)
+
+    private static func contains(_ pattern: NSRegularExpression, _ text: String) -> Bool {
+        pattern.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
+    }
+
+    private static func normalized(_ text: String) -> String {
+        let value = PromptInjectionFilter().normalize(text)
+            .replacingOccurrences(of: #"[_-]+"#, with: " ", options: .regularExpression)
+        return exceptions.stringByReplacingMatches(in: value, range: NSRange(value.startIndex..., in: value),
+                                                    withTemplate: "ordinary")
+    }
+
+    /// The existing word-only capture policy still applies to protected labels.
+    /// Additional ambiguous words such as Pin need a nearby value.
+    static func blocksLabel(_ text: String, words: Bool) -> Bool {
+        let ordinary = normalized(text)
+        if contains(paired, ordinary) { return true }
+        if text.contains(where: \.isNewline) {
+            let lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+                .map { self.normalized(String($0)) }.joined(separator: "\n")
+            if contains(blockHeader, lines) { return true }
+        }
+        guard words else { return false }
+        // Don't classify Secretary, Tokenizer or a usage counter as credentials.
+        let labels = ordinary.replacingOccurrences(of: #"\btokens used: ?\d+\b"#, with: "", options: .regularExpression)
+        return AXTreeCrawler.sensitiveRoleHints.contains { hint in
+            if hint == "secret" || hint == "token" {
+                return labels.range(of: "\\b" + hint + "s?\\b", options: .regularExpression) != nil
+            }
+            return labels.contains(hint.replacingOccurrences(of: "-", with: " "))
+        }
+    }
+
+    static func area(_ raw: String, online: Bool) -> String? {
+        let filter = PromptInjectionFilter()
+        guard !filter.scanAndQuarantine(raw).detected else { return nil }
+        let lines = raw.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
+        let joined = lines.joined()
+        let structured = filter.redactSecrets(raw)
+        let merged = filter.redactSecrets(joined)
+        let normalizedText = normalized(raw)
+        let collapsed = lines.count == 1 ? normalizedText : lines.map(normalized).joined()
+        let splitSecret = contains(marker, collapsed) || blocksLabel(collapsed, words: true)
+        if online {
+            guard !contains(marker, normalizedText), !blocksLabel(raw, words: true),
+                  !splitSecret,
+                  structured.redactionCount == 0, merged.redactionCount == 0 else { return nil }
+            return raw
+        }
+        // A credential split across AX labels may have no safe line boundary.
+        if merged.redactionCount > structured.redactionCount && !contains(marker, normalizedText) {
+            return "[REDACTED]"
+        }
+        if !contains(marker, normalizedText) && !blocksLabel(raw, words: true) {
+            if splitSecret { return "[REDACTED]" }
+            return structured.redactedText
+        }
+        var output = [String](), remaining = 0
+        for (index, line) in lines.enumerated() {
+            if line.trimmingCharacters(in: .whitespaces).isEmpty {
+                output.append(line)
+                remaining = 0
+                continue
+            }
+            let next = index + 1 < lines.count ? lines[index + 1] : ""
+            let normalizedLine = normalized(line)
+            let spansLines = (normalizedLine.hasSuffix("code") || normalizedLine.hasSuffix("कोड") ||
+                normalizedLine.last?.isNumber == true) && contains(paired, normalized(line + " " + next))
+            let sensitive = contains(marker, normalizedLine) || blocksLabel(line, words: true) || spansLines
+            if sensitive || remaining > 0 {
+                if remaining == 0 { output.append("[REDACTED]") }
+                remaining = sensitive ? 5 : remaining - 1
+            } else {
+                output.append(line)
+            }
+        }
+        let result = output.joined(separator: "\n")
+        guard result != raw else { return "[REDACTED]" }
+        return filter.redactSecrets(result).redactedText
+    }
+}

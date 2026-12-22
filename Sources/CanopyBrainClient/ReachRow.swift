@@ -82,7 +82,7 @@ extension ReachWindow {
                   !path(id).contains(where: { nodes[$0]?.role == "AXWebArea" }) else { continue }
             let raw = parts[id]?.joined(separator: " ") ?? nodes[id]?.name ?? ""
             let name = raw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-            if !name.isEmpty, WindowCaptureScope.allowsText(name) { names[id] = String(name.prefix(80)) }
+            if !name.isEmpty, WindowCaptureScope.allowsText(raw), (raw == name || WindowCaptureScope.allowsText(name)) { names[id] = String(name.prefix(80)) }
         }
         return names
     }
@@ -108,7 +108,7 @@ extension ReachRow where ID == AXUIElement {
         guard decision == .select || (decision == .ask && approved),
               selection() == expectedSelection else { return .refused }
         let container = writable(list, kAXSelectedRowsAttribute)
-        guard container || writable(row, kAXSelectedAttribute) else { return .refused }
+        guard container || ((expectedSelection.isEmpty || expectedSelection == [row]) && writable(row, kAXSelectedAttribute)) else { return .refused }
         return await select(approvedTwin: approved, current: current, refresh: refresh, write: {
             guard selection() == expectedSelection, current(), !Task.isCancelled, authority.commitWrite() else { return false }
             if container {

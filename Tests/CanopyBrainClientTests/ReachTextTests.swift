@@ -5,7 +5,7 @@ import Testing
 extension ReachTests {
     @Test func visibleArea() throws {
         let field = NSTextField(string: "draft")
-        let label = NSTextField(labelWithString: "2 matches\nOTP: 123456\n" + String(repeating: "🌲", count: 600))
+        let label = NSTextField(labelWithString: "2 matches\nOTP: 123456\n\n" + String(repeating: "🌲", count: 600))
         let items = [
             Node(role: "AXWindow", children: [1], frame: frame),
             Node(role: "AXWebArea", children: [2, 3, 5, 6], title: "Results", frame: frame),
@@ -19,7 +19,8 @@ extension ReachTests {
             Issue.record("Unexpected refusal"); return
         }
         #expect(window.readArea(named: "Results", for: .online("A"), approvedOnlineRecipient: "B") == nil)
-        let read = try #require(window.readArea(named: "Results", for: .online("A"), approvedOnlineRecipient: "A"))
+        #expect(window.readArea(named: "Results", for: .online("A"), approvedOnlineRecipient: "A") == nil)
+        let read = try #require(window.readArea(named: "Results", for: .local))
         #expect(read.pageTextWasRead && read.requiresWebConfirmation)
         #expect(read.source == .untrustedPage && read.area == 1)
         #expect(read.text.hasPrefix("2 matches") && !read.text.contains("123456"))

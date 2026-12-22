@@ -1,9 +1,14 @@
+import AppKit
 import ApplicationServices
 import Foundation
 
 extension ReachWindow where ID == AXUIElement {
-    static func inspect(_ window: ID, bundle: String, cancelled: () -> Bool) -> ReachScan<ID> {
-        scan(root: window, bundle: bundle, cancelled: cancelled, acceptsText: { $0.acceptsText }, read: ReachAX.read)
+    static func inspect(_ window: ID, cancelled: () -> Bool) -> ReachScan<ID> {
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(window, &pid) == .success, pid > 0,
+              let process = NSRunningApplication(processIdentifier: pid), !process.isTerminated,
+              let bundle = process.bundleIdentifier else { return .blocked }
+        return scan(root: window, bundle: bundle, cancelled: cancelled, acceptsText: { $0.acceptsText }, read: ReachAX.read)
     }
 }
 

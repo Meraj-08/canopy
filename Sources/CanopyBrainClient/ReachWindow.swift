@@ -41,6 +41,7 @@ struct ReachWindow<ID: Hashable> {
     let root: ID
     let bundle: String
     let started: ContinuousClock.Instant
+    private let now: () -> ContinuousClock.Instant
     private(set) var order: [ID] = []
     private(set) var nodes: [ID: Node] = [:]
     private(set) var parent: [ID: ID] = [:]
@@ -52,22 +53,25 @@ struct ReachWindow<ID: Hashable> {
     private var focusedAreas: Set<ID> = []
     private var focused: Set<ID> = []
 
-    var fresh: Bool { !Task.isCancelled && ContinuousClock.now < started + .seconds(2) }
+    var fresh: Bool { !Task.isCancelled && now() < started + .seconds(2) }
 
     func path(_ id: ID) -> [ID] {
         Array(sequence(first: id) { parent[$0] })
     }
 
-    static func scan(root: ID, bundle: String, cancelled: () -> Bool = { false },
+    static func scan(root: ID, bundle: String, now: @escaping () -> ContinuousClock.Instant = { .now },
+                     cancelled: () -> Bool = { false },
                      acceptsText: (ID) -> Bool = { _ in true }, read: (ID) -> Node?) -> ReachScan<ID> {
-        var result = Self(root: root, bundle: bundle, started: .now)
+        guard !ActionRisk.protected(bundle) else { return .blocked }
+        var result = Self(root: root, bundle: bundle, started: now(), now: now)
         let deadline = result.started + .milliseconds(1500)
-        func running() -> Bool { !Task.isCancelled && !cancelled() && ContinuousClock.now < deadline }
+        func running() -> Bool { !Task.isCancelled && !cancelled() && now() < deadline }
         var stack = [root], seen: Set<ID> = [root]
         var checked = Set<String>()
         while let id = stack.popLast() {
             guard running(), let node = read(id), running(), !node.role.isEmpty,
                   id != root || node.role == "AXWindow",
+                  !node.children.isEmpty || !["AXWindow", "AXWebArea"].contains(node.role),
                   node.children.count <= 5000 - seen.count, result.path(id).count <= 128,
                   node.staticText.utf8.count <= 65536 else { return .unfinished }
             for child in node.children.reversed() {
