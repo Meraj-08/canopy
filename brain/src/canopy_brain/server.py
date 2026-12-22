@@ -1838,6 +1838,11 @@ class CanopyBrainServer:
             else:
                 worker = asyncio.create_task(run_speech(text, context))
 
+        def release_legacy_preparation(task: asyncio.Task) -> None:
+            nonlocal preparation
+            if preparation is task:
+                preparation = None
+
         async def begin_voice(data: dict) -> None:
             nonlocal voice, preparation
             selected = None
@@ -2307,6 +2312,9 @@ class CanopyBrainServer:
                     else:
                         session.mic_authorized = False
                         preparation = asyncio.create_task(begin_voice(env.data))
+                        if not route_required and "voice_route" not in env.data:
+                            # Also runs if Stop cancels the task before its first instruction.
+                            preparation.add_done_callback(release_legacy_preparation)
                 elif env.type == "realtime.hints.start":
                     if env.session != session.session_id:
                         await emit_hints_error("unauthorized", "Session mismatch for realtime hints.")

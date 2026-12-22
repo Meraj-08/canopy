@@ -38,7 +38,22 @@ class VoicePrivacy(VoiceSessionFixture):
         with patch.object(route, "prepare", return_value=None):
             await self.assert_refused()
 
+    async def test_retry_after_missing_model(self):
+        with patch.object(route, "prepare", side_effect=FileNotFoundError):
+            await self.assert_refused()
+        await self.assert_local_start()
+
+    async def test_stop_before_legacy_load_starts_allows_retry(self):
+        with patch.object(route, "prepare", return_value=self.stt):
+            self.submit("live.start")
+            self.submit("live.stop")
+            self.assertEqual((await self.read("live.state")).data["state"], "stopped")
+        await self.assert_local_start()
+
     async def test_legacy_client_uses_verified_default_only(self):
+        await self.assert_local_start()
+
+    async def assert_local_start(self):
         recognizer = object.__new__(route.VerifiedWhisper)
         with patch.object(route, "prepare", return_value=recognizer) as load:
             self.submit("live.start", language_hint="hi")
@@ -68,6 +83,8 @@ class VoicePrivacy(VoiceSessionFixture):
             self.configured.assert_not_called()
             self.stt.transcribe.assert_not_awaited()
 
+        await self.assert_local_start()
+
     async def test_production_media_hints_remain_disabled(self):
         self.assertIsNone(self.server.realtime_hints_connector)
         self.assertNotIn(HINTS_CAPABILITY, self.created.data["capabilities"])
@@ -76,3 +93,14 @@ class VoicePrivacy(VoiceSessionFixture):
                         allow_audio_input=True, allow_screen_input=True)
             self.assertEqual((await self.read("realtime.error")).data["code"], "hints_unavailable")
             controller.assert_not_called()
+
+
+class PinnedVoicePrivacy(VoiceSessionFixture):
+    options = {"mode": "guide", "capabilities": ["task.started", "voice.observe", "voice.route.v1"]}
+
+    async def test_failed_v1_preparation_stays_pinned(self):
+        self.submit("live.start")
+        self.assertEqual((await self.read("error")).data["code"], "voice_unavailable")
+        self.submit("live.start")
+        self.assertEqual((await self.read("error")).data["code"], "inactive")
+        self.assertFalse(self.session.mic_authorized)
