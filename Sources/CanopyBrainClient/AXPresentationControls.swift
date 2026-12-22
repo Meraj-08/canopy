@@ -53,15 +53,23 @@ enum AXActiveLayer {
 
     /// The dialog, menu or popover in front of `window` right now.
     static func recheck<Node: Equatable>(_ window: Node, focusPath: [Node], attached: [Node],
-                                         children: (Node) -> (nodes: [Node], status: AXScanStatus),
+                                         observed: AXTraversal<Node>? = nil, limit: Int = 160, withinBudget: () -> Bool = { true },
+                                         children: (Node, Int) -> (nodes: [Node], status: AXScanStatus),
                                          isTransient: (Node) -> Bool, visible: (Node) -> Bool,
                                          contains: (Node, Node) -> Bool) -> (Node?, AXScanStatus) {
-        let direct = children(window)
-        let candidates = ([window] + focusPath).filter(isTransient)
-            + direct.nodes.filter { isTransient($0) && visible($0) } + attached
+        let scan = observed ?? AXTraversal.scan([window], limit: limit, withinBudget: withinBudget) { node, remaining in
+            let branch = children(node, remaining)
+            guard branch.nodes.count <= remaining else { return ([], .truncated) }
+            return branch
+        }
+        guard scan.status == .complete else { return (nil, scan.status) }
+        var candidates = ([window] + focusPath).filter(isTransient) + attached
+        for node in scan.nodes {
+            guard withinBudget() else { return (nil, .truncated) }
+            if isTransient(node), visible(node) { candidates.append(node) }
+        }
         let layer = select(candidates, contains: contains)
-        if layer.1 == .complete && direct.status == .unavailable { return (layer.0, .unavailable) }
-        return layer
+        return withinBudget() ? layer : (nil, .truncated)
     }
 }
 
