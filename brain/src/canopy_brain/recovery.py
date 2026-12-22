@@ -342,10 +342,32 @@ class _LiveTurn:
 
 _SCROLL_PROOF = "AX scrollbar moved in requested direction"
 _MAIL_WRITE = re.compile(
-    r"\b(?:draft|compose|write)\s+(?:(?:a|an|the|my|new)\s+)*(?:reply|response|email|message|mail|to)\b"
-    r"|\breply\s+(?:to|likho|karo)\b|\b(?:jawab|email|mail|message)\s+likho\b"
-    r"|(?:जवाब|उत्तर|ईमेल|रिप्लाई)\s+(?:लिखो|दो|करो)", re.I)
+    r"\b(?:draft|reply|compose|respond|likho|jawab)\b|\bwrite\s+(?:(?:an?|the|my|new)\s+)*(?:email|message|mail|to)\b"
+    r"|लिखो|जवाब|उत्तर|रिप्लाई", re.I)
+_MAIL_DRAFT = re.compile(
+    r'(?:open Mail and )?(?:draft|compose|write) (?:an email|a message) to '
+    r'([^\s"@,;<>]+@[^\s"@,;<>]+\.[a-z]+) saying "([^"\r\n]+)"(?:, don[\x27’]t send it)?[.!]?', re.I)
 
+
+def _mail_fields(session: BrainSession) -> tuple | None:
+    """Only a unique pair in one complete, stable compose window can support a draft."""
+    if (session.active_app != "com.apple.mail" or session.observed_window_id is None
+            or session.scan_status != "complete" or session.transient_layer or session.has_secure_control()):
+        return None
+    fields = {}
+    for e in session.elements.values():
+        name = e.label.casefold().rstrip(":")
+        if name in ("cc", "bcc"):
+            return None
+        if name not in ("to", "message body"):
+            continue
+        role = "AXTextArea" if name == "message body" else "AXTextField"
+        if name in fields or e.role != role or not e.enabled or e.ambiguous or e.secure:
+            return None
+        fields[name] = e.ref
+    if len(fields) == 2:
+        return session.observed_window_id, session.scope_id, fields["to"], fields["message body"]
+    return None
 
 
 def planned_destination(cmd: Command) -> str | None:
@@ -537,7 +559,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     rejected = waits = turns = 0
     completed = set()
     verified_edits = set()
-    mail_text_area_edited = False
+    # This is a completion veto only. Never derive an action from these captures.
+    draft = _MAIL_DRAFT.fullmatch(goal.strip())
+    recipient_revision = draft_revision = None
     replay_blocked = False
     unproven = set()
     ambiguous_changes = set()
@@ -815,9 +839,11 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 if cmd.kind == K.DONE or (repeated_open and not activation):
                     if not receipts or history[-1]["status"] != "verified":
                         return finish("unverified", "No verified actions")
-                    if (not mail_text_area_edited and any(r["after"] == "com.apple.mail" for r in receipts)
-                            and _MAIL_WRITE.search(goal)):
-                        return finish("unverified", "I couldn't verify a message edit in Mail. Check the draft.")
+                    # Native receipts have no reply-thread identity. A reviewer
+                    # cannot supply missing destination, content or thread proof.
+                    if (any(r["after"] == "com.apple.mail" for r in receipts)
+                            and _MAIL_WRITE.search(goal) and draft_revision != session.observation_id):
+                        return finish("unverified", "I couldn't verify the message and its destination. Check Mail.")
                     # A foreground receipt alone cannot prove a draft, even if
                     # the planner and its reviewer both claim success.
                     if (any(r["action"] == "open" and r["after"] == "com.apple.mail" for r in receipts)
@@ -938,15 +964,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 # AX refs churn on refresh. An unchanged dispatch cannot become new
                 # intent by changing refs, syntax or the intervening step revision.
                 control = session.elements.get(cmd.element_ref)
-                # Bind the edit to the pre-action editor. A search field or
-                # unrelated button can also produce a verified native receipt.
-                mail_editor = None
-                if app == "com.apple.mail" and cmd.kind in (K.TYPE, K.AX_SET):
-                    if cmd.kind == K.TYPE:
-                        focused = [e for e in session.elements.values() if e.focused]
-                        mail_editor = focused[0] if len(focused) == 1 else None
-                    else:
-                        mail_editor = control
+                mail_fields = _mail_fields(session) if draft and cmd.kind == K.AX_SET else None
                 effect = input_identity(app, binding.window_id, cmd, control, session.elements)
                 if repeats(effect, prior_inputs):
                     return finish("blocked", "That step was already verified before the pause. Check the remaining steps.")
@@ -1129,10 +1147,16 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     task.commands_verified += 1
                     if text_step:
                         verified_edits.add(effect)
-                        if (mail_editor and mail_editor.role == "AXTextArea" and mail_editor.enabled
-                                and not mail_editor.secure and not mail_editor.ambiguous
+                        # AX_SET verifies the entire field. Insertion alone
+                        # cannot establish the final contents. Keep no values.
+                        if (mail_fields and mail_fields == _mail_fields(session)
                                 and document_readback_matches(cmd.kind.value, result["evidence"])):
-                            mail_text_area_edited = True
+                            value = cmd.args["value"]
+                            if cmd.element_ref == mail_fields[2] and value == draft[1]:
+                                recipient_revision = session.observation_id
+                            elif (cmd.element_ref == mail_fields[3] and value == draft[2]
+                                  and recipient_revision == revision):
+                                draft_revision = session.observation_id
                     else:
                         completed.add(key)
                     if (cmd.kind == K.SCROLL and verified and result.get("evidence") == _SCROLL_PROOF

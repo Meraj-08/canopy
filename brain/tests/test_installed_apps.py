@@ -303,16 +303,61 @@ class PlannedMail(GeneralActFixture):
                     self.assertEqual(task["status"], "unverified")
                     self.assertEqual(len(self.prompts), 3)
 
-    async def test_verified_mail_edit_still_needs_review(self):
+    async def test_mail_draft_needs_matching_content_destination_and_context(self):
+        goal = 'draft an email to sam@example.com saying "Thanks"'
+        for request, recipient, body, label, proof, verdict, expected in (
+            (goal, "sam@example.com", "Thanks", "Message Body", "AX field value matched", "complete", "completed"),
+            (goal, "sam@example.com", "Thanks", "Message Body", "AX field value matched", "incomplete", "unverified"),
+            (goal, "pat@example.com", "Thanks", "Message Body", "AX field value matched", "complete", "unverified"),
+            (goal, "sam@example.com", "Other", "Message Body", "AX field value matched", "complete", "unverified"),
+            (goal, "sam@example.com", "Thanks", "Notes", "AX field value matched", "complete", "unverified"),
+            (goal, "sam@example.com", "Thanks", "Message Body", "Field changed", "complete", "unverified"),
+            (goal.replace("an email", "a reply"), "sam@example.com", "Thanks", "Message Body",
+             "AX field value matched", "complete", "unverified"),
+        ):
+            with self.subTest(request=request, recipient=recipient, body=body, label=label, proof=proof, verdict=verdict):
+                self.setUp()
+                self.s.scan_status = "complete"
+                fields = [button(6, "To", "AXTextField"), button(7, label, "AXTextArea")]
+                task = await self.run_goal(
+                    ['open "Mail"', f'ax_set #6 "{recipient}"', f'ax_set #7 "{body}"', 'done "Draft ready"', verdict],
+                    [(result, fields, "com.apple.mail", 2) for result in (
+                        launch("Mail", bundle="com.apple.mail"), verified("AX field value matched"), verified(proof))],
+                    request)
+                self.assertEqual(task["status"], expected, task["summary"])
+                self.assertEqual([c["kind"] for c in self.commands], ["open", "ax_set", "ax_set"])
+                self.assertEqual(len(self.prompts), 5 if expected == "completed" or verdict == "incomplete" else 4)
+
+    async def test_mail_proof_expires_after_another_change(self):
+        self.s.scan_status = "complete"
+        fields = [button(6, "To", "AXTextField"), button(7, "Message Body", "AXTextArea"),
+                  button(8, "Show Sidebar")]
+        task = await self.run_goal(
+            ['open "Mail"', 'ax_set #6 "sam@example.com"', 'ax_set #7 "Thanks"',
+             "ax_press #8", 'done "Draft ready"', "complete"],
+            [(result, fields, "com.apple.mail", 2) for result in (
+                launch("Mail", bundle="com.apple.mail"), verified("AX field value matched"),
+                verified("AX field value matched"), verified("Sidebar shown"))],
+            'draft an email to sam@example.com saying "Thanks"')
+        self.assertEqual(task["status"], "unverified")
+        self.assertEqual(len(self.commands), 4)
+        self.assertEqual(len(self.prompts), 5)
+
+    async def test_reply_cannot_be_proven_by_an_unrelated_body_edit(self):
         editor = button(7, "Message Body", "AXTextArea", focused=True)
-        for verdict, status in (("complete", "completed"), ("incomplete", "unverified")):
-            self.setUp()
-            task = await self.run_goal(['open "Mail"', 'type "Thanks"', 'done "Draft ready"', verdict],
-                                       [(launch("Mail", bundle="com.apple.mail"), [editor], "com.apple.mail", 2),
-                                        (verified("AX selection replacement matched"), [editor], "com.apple.mail", 2)],
-                                       "reply to Sam but do not send it")
-            self.assertEqual(task["status"], status, task["summary"])
-            self.assertEqual(len(self.prompts), 4)
+        task = await self.run_goal(['open "Mail"', 'type "Other"', 'done "Draft ready"', "complete"],
+                                   [(launch("Mail", bundle="com.apple.mail"), [editor], "com.apple.mail", 2),
+                                    (verified("AX selection replacement matched"), [editor], "com.apple.mail", 2)],
+                                   "reply to Sam but do not send it")
+        self.assertEqual(task["status"], "unverified")
+        self.assertEqual(len(self.commands), 2)
+        self.assertEqual(len(self.prompts), 3)
+
+    async def test_open_only_mail_still_completes(self):
+        self.outcomes = [(launch("Mail", bundle="com.apple.mail"), [], "com.apple.mail", 2)]
+        result = await self.s.run_task("open Mail")
+        self.assertEqual(result["task"]["status"], "completed")
+        self.assertEqual([c["kind"] for c in self.commands], ["open"])
 
     async def test_mail_launch_does_not_authorize_send(self):
         refusal = dict(ok=False, verified=False, dispatch_certainty="not_sent", retryable=False)
