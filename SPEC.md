@@ -675,7 +675,7 @@ public enum Blocker: Equatable, Sendable {            // 3.9
     case noModel, modelRetired(String), signedOut, planUsedUp(resets: Date?), badKey, chargesUnclear(canAccept: Bool)
     case offline, slow, localServerOff, spendingLimit(Decimal), priceUnknown, noAccessibility, permissionLost
     case noScreenRecording, needsNamesAndText, noWindow, unreadableWindow, windowTooBig
-    case passwordOnScreen, secretOnScreen, secretInRequest, humanCheck,   // secretInRequest: still to be added
+    case passwordOnScreen, secretOnScreen, secretInRequest, humanCheck   // secretInRequest: still to be added
     case helperRestarted(changed: Bool?), busy
 }
 public struct TaskView: Equatable, Sendable {
