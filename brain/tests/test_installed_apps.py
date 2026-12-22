@@ -90,14 +90,21 @@ class InstalledApps(GeneralActFixture):
             self.assertIsNone(match_instant_command(goal))
 
     async def test_miss_plans_whole_goal_once_and_restricts_open(self):
-        goal = "open Zéd if I say yes"
+        for goal, name in (("open Zéd if I say yes", "Zéd if I say yes"),
+                           ("मेरे हाँ कहने पर Zéd खोलो", "मेरे हाँ कहने पर Zéd"),
+                           ("meri haan ke baad Zéd kholo", "meri haan ke baad Zéd")):
+            with self.subTest(goal=goal):
+                await self.check_miss(goal, name)
+
+    async def check_miss(self, goal, name):
         missing = dict(ok=False, verified=False, dispatch_certainty="not_sent",
-                       open=dict(requested="Zéd if I say yes", state="not_found"))
+                       open=dict(requested=name, state="not_found"))
         for proposal in ('open "Notes"', 'open "Zé"', 'open "Zéd"'):
             self.setUp()
             second = dict(missing, open=dict(requested="Zéd", state="not_found"))
             task = await self.run_goal([proposal], [(missing, []), (second, [])], goal)
             self.assertEqual([p["goal"] for p in self.prompts], [goal])
+            self.assertEqual(self.commands[0]["args"]["target"], name)
             allowed = proposal == 'open "Zéd"'
             self.assertEqual(len(self.commands), 2 if allowed else 1, task)
             self.assertEqual(task["status"], "response" if allowed else "blocked", task)
