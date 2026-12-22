@@ -1,6 +1,6 @@
 # Canopy product spec
 
-Status: complete, 22 December 2026. The user's four decisions are recorded at the end, with one open question (live voice Guide). Nothing here has been built or tested live.
+Status: complete, 22 December 2026. The user's four decisions are recorded at the end, with one open question (voice in Guide). Nothing here has been built or tested live.
 
 Code facts were read at `33eb69b` (long tasks and Act safety), `57cef8c` (installed build), `24eb293` (background Watch) and the combined base `c6195c6`, now `7e32afe`. Nothing in this document was run unless it says so. Research by other sessions is named where it is used. Supporting files in `docs/spec/`: `design.md`, `design-notes.md` (wins over the mockup pictures), `strings.md`, `fewer-questions.md` (binding for B4, C1 and C3), `connections-api.md`, `open-app-contract.md` (binding for A5, A6 and B4), `safety-review-5.md` (counted presses) and `safety-review-8.md` (reading windows; its points 1 to 3 must be fixed before B4 connects anything). Where they disagree with this spec, this spec wins, except that the stricter safety rule always wins.
 
@@ -498,7 +498,7 @@ F Finder, T TextEdit, N Notes, R Reminders, C Calendar, S Safari, P Preview, M M
 - **Three separate facts:** found, signed in, working. "Working" needs a real answer from that exact model in this session or a successful task. Listing a model or saving a key proves neither.
 - **ChatGPT, Gemini and Grok plans** go through the company's own tool (Codex, Antigravity, Grok Build). Canopy never reads their sign-in files. A signed-in Gemini app or Gemini CLI alone is not enough; the row must say Antigravity is needed.
 - **Extra charges:** Canopy cannot confirm for any of the three plans that extra charges are off. So the sheet says it, and **Use {Model}** is the agreement. Without that click nothing is sent. When a plan runs out, Pip stops and says so. It never falls back to a paid key.
-- **An agreed plan works for the whole task.** After **Use {Model}**, tasks run until the plan's own limit is reached, however many steps they take. Possible extra charges are not an "unknown price": they never stop a task, not after one message and not later. The screen says "Your plan, extra charges possible", and shows no amount. The spending limit in Settings does not apply to plans, and says so.
+- **An agreed plan works for the whole task.** After **Use {Model}**, tasks run until the plan's own limit is reached, however many steps they take. Possible extra charges are not an "unknown price": they never stop a task, not after one message and not later. The screen says "Your plan, extra charges possible", and shows no amount. In the brain's budget report this is `cost_basis` with exactly the value `plan, extra charges possible`; `spent_usd` stays a number and holds known charges only, so the screen must not show it as the plan's cost. The spending limit in Settings does not apply to plans, and says so.
 - **An unknown price blocks API key calls only.** With a key, no known price means no call: "Canopy doesn't know what {Model} costs, so it can't keep to your limit." **Choose another**
 - **Company rules**, as read by canopy-102 (links in `docs/spec/connections-api.md`; I have not re-read them). A row is hidden only if the company forbids this use.
   - OpenAI describes other products using ChatGPT sign-in through the Codex app server.
@@ -610,7 +610,7 @@ These cannot be traded for speed, looks or a benchmark. "Exists" names a test at
 - **One owner per file per wave.** If you need a change in a file you do not own, ask canopy-1. Put new code in new files in your own folder.
 - **Keep the name and initialiser** of any type that a file you do not own still uses. Delete old files last.
 - **Builds:** one Swift build on this Mac at a time, through the shared lock in the brief. Focused tests while working, the full suite once at the end. Delete your `.build` when your package is merged. Stop and report if free disk falls below 8 GB.
-- **Merge order** is given per wave. Each package is rebased and retested on the merged base before the next one merges.
+- **Merge order** is given per wave. A7 merges before A5 (canopy-104), because both change `WindowCaptureScopeTests.swift`. Each package is rebased and retested on the merged base before the next one merges.
 - **Reviewer:** never the author, and from a different agent family. Packages marked ⚠ also need a Claude safety review.
 - **Screenshots** are rendered off screen in light and dark with the A1 helper, at 2x. Include one Hindi example where text comes from the user.
 - **Sizes:** S up to 300 changed lines, M up to 1,000, L above.
@@ -883,17 +883,21 @@ The +14.78 ms measured offline leaves out the calls to macOS Accessibility. It m
 | 3 | **Up to $10 in total for paid model use in the comparison runs, and Freefall and DeskDive may be installed for them.** | D2 keeps a running total and stops before $10. It covers the comparison runs only, not development or tests. Skydive only if the user already has a plan with it. |
 | 4 | **Apple Developer ID, just before a public release.** | Part of D1. Not needed for waves 1 to 3. |
 
-### Still open: decision 5, live voice Guide
+### Still open: decision 5, voice in Guide
 
-Should Pip guide by live voice, listening and watching the window while you talk? It is switched off now. Nothing in waves 1 to 3 waits for this. canopy-100 is writing the full options; until they arrive, the figures marked "not known yet" stay that way.
+How should you talk to Pip in Guide? Live voice is switched off now. Nothing in waves 1 to 3 waits for this. Full options by canopy-100: `docs/spec/live-guide-options.md`.
 
-| Option | What leaves the Mac | Cost |
+| Option | What leaves the Mac | Estimated cost of one spoken question |
 |---|---|---|
-| **A. Written Guide only** (today) | What the chosen model already gets under 3.1. For a hint, only the question | The chosen model's normal cost. A hint is limited to $0.25, at $0.30 per million tokens in and $2.50 out |
-| **B. Rebuild it with an online live model** | Your voice, and pictures of the window if you allow them, for as long as it is on | Listed for OpenAI's `gpt-realtime-2.1`: audio $32 per million tokens in and $64 out, pictures $5 in. Cost per minute: **not known yet**. Google's current live models reply in sound, not only text |
-| **C. Voice on this Mac, answers in writing** | Your words as text, to the chosen model. No sound | The chosen model's normal cost. Not live: you speak, then Pip answers |
+| **A. Hold to talk, answer in writing** (recommended) | Your words as text, to the model you connected. No sound, no picture | About $0.0004 with Gemini 3.5 Flash-Lite and a key. On a plan: "Your plan, extra charges possible". Turning speech into text is free and happens on this Mac |
+| **B. Continuous live voice**, later and only if you switch it on | Your voice while it is on. Pictures of the window only if you allow them separately | About $0.004 (OpenAI small live model) to $0.014 (full one). One picture adds about $0.001 to $0.005 |
+| **C. Typing only** | Your question as text | Same as A |
 
-**Recommendation for now: A for 1.0, with C through voice typing.** B adds the most cost and sends the most, and spoken replies are outside the plan (section 1). To be reviewed when canopy-100's options are in. Prices are from `454c935`; I have not re-checked them.
+These are canopy-100's estimates, **not measurements**: one question in a minute, 30 seconds of speech, a short answer, no history. More talking, silence that is sent, and longer tasks cost more. I checked the sums, not the price pages.
+
+**Recommendation: A for 1.0** (canopy-100 and canopy-1 agree). The words are shown before they are sent, like all voice typing. B can come later as a separate choice, off by default, with answers still in writing. Google's live models and OpenAI's always-on ones answer in sound and cost more, so they stay off. What the plans officially allow for this is still being checked.
+
+**If the user says yes to A:** C5 connects voice typing to Guide's written question, with no path to clicking or typing. B6 lets that question use the connected plan or key; today it works only with a Google key. Test English, Hindi and Hinglish separately before promising quality.
 
 **API key:** the user has one and will add it when asked. D2 asks just before the first paid run and says which company it needs. The user types it into Canopy's own key field, or the other product's. It never goes into chat, a file, a log, a command or a commit.
 
