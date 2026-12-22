@@ -1,5 +1,7 @@
+import AppKit
 import CanopyEngine
 import Foundation
+import SwiftUI
 import Testing
 @testable import Canopy
 
@@ -77,5 +79,37 @@ struct TelemetryDashboardTests {
         #expect(item.costText == "Not recorded")
         #expect(item.modelText == "Not recorded")
         #expect(item.outcomeText == "Task could not start")
+    }
+
+    @Test func rendersEmptyAndFilledScreensInLightAndDark() throws {
+        let directory = directory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let emptyDirectory = self.directory()
+        defer { try? FileManager.default.removeItem(at: emptyDirectory) }
+        let empty = TelemetryDashboardModel(archive: ReceiptArchive(directory: emptyDirectory))
+        empty.refresh()
+        _ = try receipt(in: directory)
+        let filled = TelemetryDashboardModel(archive: ReceiptArchive(directory: directory))
+        filled.refresh()
+
+        for (name, model) in [("empty", empty), ("filled", filled)] {
+            for (label, scheme) in [("light", ColorScheme.light), ("dark", ColorScheme.dark)] {
+                let host = NSHostingView(rootView: TelemetryDashboardView(model: model)
+                    .frame(width: 600, height: 460)
+                    .background(Color(nsColor: .windowBackgroundColor))
+                    .environment(\.colorScheme, scheme))
+                host.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+                host.frame = CGRect(x: 0, y: 0, width: 600, height: 460)
+                host.layoutSubtreeIfNeeded()
+                let rep = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+                host.cacheDisplay(in: host.bounds, to: rep)
+                let image = try #require(rep.cgImage)
+                #expect(image.width >= 600)
+                if let output = ProcessInfo.processInfo.environment["CANOPY_ACTIVITY_RENDER_DIR"] {
+                    let png = try #require(rep.representation(using: .png, properties: [:]))
+                    try png.write(to: URL(fileURLWithPath: output).appending(path: "activity-\(name)-\(label).png"))
+                }
+            }
+        }
     }
 }

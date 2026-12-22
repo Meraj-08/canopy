@@ -82,10 +82,16 @@ public struct TelemetryDashboardView: View {
     }
 
     private var emptyState: some View {
-        ContentUnavailableView {
-            Label("Nothing here yet", systemImage: "clock")
-        } description: {
+        VStack(spacing: 10) {
+            Image(systemName: "clock")
+                .font(.system(size: 34))
+                .foregroundStyle(.secondary)
+            Text("Nothing here yet")
+                .font(.title3.weight(.semibold))
             Text("When Canopy runs a task, you’ll see what it did, how long it took, what it cost, and which model helped.")
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 360)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
