@@ -8,6 +8,7 @@ public enum OpenGoalReview: Sendable, Equatable {
 
     // Legacy draft spellings and reserved identities only. Never a source of launch URLs.
     static let applications = [
+        "mail": "com.apple.mail",
         "calculator": "com.apple.calculator", "textedit": "com.apple.TextEdit",
         "safari": "com.apple.Safari", "google chrome": "com.google.Chrome",
         "finder": "com.apple.finder", "notes": "com.apple.Notes",
@@ -17,6 +18,8 @@ public enum OpenGoalReview: Sendable, Equatable {
         "photo booth": "com.apple.PhotoBooth", "adobe photoshop": "com.adobe.Photoshop",
         "chatgpt": "com.openai.chat", "codex": "com.openai.codex"
     ]
+
+    private static let reviewedPreviewNames: Set<String> = ["aperçu", "vista previa"]
 
     // Preserve existing instant aliases even if a bundle claims the same translation.
     private static let instantAliases: Set<String> = [
@@ -35,7 +38,7 @@ public enum OpenGoalReview: Sendable, Equatable {
         let key = name.lowercased()
         // The native permit covers applications only. There is no reviewed web
         // or mail destination, including in preview. Do not fall back to a planner.
-        guard !isPrivate, name.first?.isLetter == true,
+        guard !isPrivate, name.first?.isLetter == true || name.first?.isNumber == true,
               key != "localhost", key != "terminal",
               name.rangeOfCharacter(from: .controlCharacters) == nil else { return .refused }
         if let bundle = applications.values.first(where: { $0.lowercased() == key }) {
@@ -62,7 +65,11 @@ public enum OpenGoalReview: Sendable, Equatable {
                 return safeName(clauses) ? .unchanged : .refused
             }
         }
-        return name.utf8.count <= 512 && safeName(name) ? .lookup(name) : .refused
+        guard Catalog.valid(name), !Catalog.excluded(name) else { return .refused }
+        // Legacy translated drafts require another submission. New names must
+        // reach the signed lookup unchanged, even when no model is connected.
+        if reviewedPreviewNames.contains(key) { return .lookup(name) }
+        return .unchanged
     }
 
     private static func safeName(_ name: String) -> Bool {
@@ -157,6 +164,11 @@ extension OpenGoalReview {
     }
 
     enum Match: Equatable, Sendable {
+        var bundle: String? {
+            guard case .unique(let app) = self else { return nil }
+            return app.bundle
+        }
+
         case unique(Installed)
         case ambiguous([String])
         case notFound
@@ -184,7 +196,7 @@ extension OpenGoalReview {
             name.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "en_US_POSIX"))
         }
 
-        private static func valid(_ name: String) -> Bool {
+        fileprivate static func valid(_ name: String) -> Bool {
             guard (1...512).contains(name.utf8.count), name.first?.isLetter == true || name.first?.isNumber == true,
                   !name.contains(" -"), !name.hasSuffix(" "), key(name) != "localhost",
                   !["installer", "install macos", "terminal"].contains(key(name)) else { return false }
@@ -199,7 +211,16 @@ extension OpenGoalReview {
             "mat", "nahi", "nahin", "na", "baad", "agar", "jab", "मत", "नहीं", "ना", "बाद", "अगर", "जब"
         ]
 
+        // Same password-manager exclusions as the brain, checked independently
+        // on the request, every identity of the matched app and the source.
+        static func excluded(_ name: String) -> Bool {
+            let value = key(name)
+            return ["1password", "bitwarden", "keepassxc", "keychain access", "keychainaccess",
+                    "passwords", "lastpass", "dashlane"].contains(where: value.contains)
+        }
+
         mutating func lookup(_ requested: String, refresh: Bool = false) -> Match {
+            guard !Self.excluded(requested) else { return .unavailable }
             let words = requested.lowercased().replacingOccurrences(of: "’", with: "'")
                 .split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "'" })
             guard Self.valid(requested), !words.contains(where: Self.qualifiers.contains) else { return .notFound }
@@ -223,7 +244,7 @@ extension OpenGoalReview {
                 return .ambiguous(Array(options.map(\.display).sorted().prefix(5)))
             }
             // Never let a different app appropriate an absent instant alias.
-            if let reserved = alias ?? applications[wanted], first.bundle != reserved { return .notFound }
+            if let reserved = alias ?? applications[wanted], first.bundle != reserved { return .unavailable }
             return .unique(first)
         }
 
@@ -269,11 +290,11 @@ extension OpenGoalReview {
                   let bundle = info["CFBundleIdentifier"] as? String,
                   bundle.utf8.count <= 255,
                   bundle.range(of: #"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$"#, options: .regularExpression) != nil,
-                  !ActionRisk.protectedBundles.contains(bundle.lowercased()),
+                  !ActionRisk.protected(bundle),
                   !ActionRisk.terminalBundles.contains(bundle.lowercased()),
                   !["com.apple.installer", "com.apple.scripteditor2", "com.apple.diskimagemounter",
                     "dev.canopy.canopy"].contains(bundle.lowercased()),
-                  CapturePrivacyFilter().allowsWindow(bundleID: bundle) else { return nil }
+                  !excluded(bundle) else { return nil }
             let executable = info["CFBundleExecutable"] as? String ?? ""
             guard !["applet", "droplet", "installer"].contains(executable.lowercased()),
                   !executable.contains("/"), !executable.contains("..") else { return nil }
@@ -282,7 +303,7 @@ extension OpenGoalReview {
             let display = finder.lowercased().hasSuffix(".app") ? String(finder.dropLast(4)) : finder
             let names = [display, filename, info["CFBundleDisplayName"] as? String,
                          info["CFBundleName"] as? String].compactMap { $0 }
-            guard valid(display), !names.contains(where: {
+            guard valid(display), !names.contains(where: excluded), !names.contains(where: {
                 key($0).range(of: #"\binstaller\b|^install macos\b"#, options: .regularExpression) != nil
             }) else { return nil }
             let result = Installed(url: url, bundle: bundle, display: display, names: Set(names.filter(valid).map(key)))

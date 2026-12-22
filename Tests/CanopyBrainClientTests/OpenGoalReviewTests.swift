@@ -193,3 +193,18 @@ extension OpenGoalReviewTests {
         for name in names { #expect(catalog.lookup(name) == .notFound) }
     }
 }
+
+extension OpenGoalReviewTests {
+    @Test func installedNamesReachSignedLookupVerbatim() {
+        for goal in ["Open Mail", "open Zéd Studio", "Open 3D Viewer", "open Mail, then inspect Notes"] {
+            #expect(OpenGoalReview.check(goal, isPrivate: false) == .unchanged)
+            #expect(OpenGoalReview.check(goal, isPrivate: true) == .refused)
+        }
+        for name in ["1Password", "Bitwarden", "KeePassXC", "Keychain Access", "KeychainAccess",
+                     "Passwords", "LastPass", "Dashlane"] {
+            #expect(OpenGoalReview.Catalog.excluded(name))
+            #expect(OpenGoalReview.Catalog.excluded("com.example." + name.lowercased()))
+            #expect(OpenGoalReview.check("open " + name, isPrivate: false) == .refused)
+        }
+    }
+}
