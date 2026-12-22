@@ -45,24 +45,7 @@ from urllib.parse import urlparse
 
 from .provider_routes import Billing, Capability, Identity, ModelOffer, RouteEvidence
 
-try:
-    from .subscription import SubscriptionError, image_mime_type
-except ImportError:  # Standalone before runtime lead's subscription.py is merged
-
-    class SubscriptionError(RuntimeError):  # type: ignore[no-redef]
-        """A provider-independent failure. Details must exclude provider payloads and secrets."""
-
-        def __init__(self, code: str, detail: str) -> None:
-            super().__init__(detail)
-            self.code = code
-            self.detail = detail
-
-    def image_mime_type(image: bytes) -> str | None:
-        if image.startswith(b"\x89PNG\r\n\x1a\n"):
-            return "image/png"
-        if image.startswith(b"\xff\xd8\xff"):
-            return "image/jpeg"
-        return None
+from .subscription import SubscriptionError, image_mime_type
 
 
 ROUTE_ID = "codex-acp"
@@ -1291,7 +1274,8 @@ class CodexSubscriptionAdapter:
             )
         if evidence.quota_available is not True:
             code = "quota_exhausted" if evidence.quota_available is False else "quota_unknown"
-            raise SubscriptionError(code, "Codex included subscription quota is not available.")
+            raise SubscriptionError(code, "Included subscription quota is not available.",
+                                    reset_at=evidence.reset_at)
 
         matching_offers = [offer for offer in evidence.models if offer.model == model]
         if len(matching_offers) != 1 or not matching_offers[0].exact_model:
