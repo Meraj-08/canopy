@@ -19,6 +19,8 @@ package struct ActionConfirmation: Equatable, Sendable {
         package let point, size: CGPoint
     }
 
+    static func detail(window: String, control: RiskControl? = nil) -> String { window }
+
     /// Labels are untrusted. Show them on one line, bounded and without
     /// characters that could hide or reorder part of the text.
     static func quoted(_ text: String, limit: Int = 160) -> String {
@@ -50,6 +52,11 @@ enum GeneralAction {
         case none
         case changed
         case verified(String)
+    }
+
+    /// The control an answer was given for is still the same one.
+    static func same(_ before: RiskControl, _ after: RiskControl) -> Bool {
+        ActionRisk.press(before) == ActionRisk.press(after)
     }
 
     struct Timing {

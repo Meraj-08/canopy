@@ -1515,9 +1515,13 @@ public final class DesktopActionExecutor {
     /// A general action binds to one exact handle and layer, so a long tree
     /// does not weaken it. Text matching across the window still needs all of it.
     private func scanAllows(_ action: DesktopAction) -> Bool {
-        if scanStatus == .complete { return true }
-        return generalActions && scanStatus == .truncated && layerStatus == .complete &&
-            ["ax_press", "click", "select", "focus", "type", "ax_set", "press"].contains(action.kind)
+        Self.scanAllows(action.kind, scan: scanStatus, layer: layerStatus, general: generalActions)
+    }
+
+    nonisolated static func scanAllows(_ kind: String, scan: AXScanStatus, layer: AXScanStatus, general: Bool) -> Bool {
+        if scan == .complete { return true }
+        return general && scan == .truncated && layer == .complete &&
+            ["ax_press", "click", "select", "focus", "type", "ax_set", "press"].contains(kind)
     }
 
     private struct GeneralContext {
