@@ -38,9 +38,14 @@ extension LiveSessionController {
     @discardableResult
     func chooseApp(id: UUID, index: Int) -> Bool {
         guard let choice = ambiguousAppChoice, choice.id == id, canRecord,
-              !taskStarted, currentTurn == nil, grant == nil, draft.text.isEmpty,
+              !taskStarted, currentTurn == nil, grant == nil,
               connectionState == .connected, authority?.hasUnresolvedWrite == false,
               let goal = choice.goal(at: index) else { return false }
+        guard draft.text.isEmpty else {
+            draft.notice = "Send or clear your draft before choosing an app."
+            statusLine = draft.notice ?? statusLine
+            return false
+        }
         pendingAppChoice = nil
         // Only the explicitly selected name becomes a new user request. Never
         // reuse the old action, permit or broker grant.

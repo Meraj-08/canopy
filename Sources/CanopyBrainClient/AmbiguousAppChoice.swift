@@ -6,6 +6,11 @@ public struct AmbiguousAppChoice: Identifiable, Equatable, Sendable {
     public let requested: String
     public let candidates: [String]
 
+    /// Keep original indices for callbacks without offering invalid literals.
+    package var displayCandidates: [String] {
+        candidates.indices.map { goal(at: $0) == nil ? "" : candidates[$0] }
+    }
+
     /// Submit exactly one quoted literal. Do not let a bundle's display name
     /// turn into another instruction or fall through to a planner.
     package func goal(at index: Int) -> String? {

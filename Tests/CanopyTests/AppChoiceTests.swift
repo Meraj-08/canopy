@@ -48,7 +48,15 @@ struct AppChoiceTests {
         }
         let store = ConversationStore(fileURL: url)
         _ = store.newConversation()
+        defaults.set("fake:demo", forKey: "canopy.preferredPlannerModel")
+        defaults.set("openai:dormant", forKey: "canopy.providerChain")
+        defaults.set(false, forKey: "canopy.localOnly")
+        let prefs = Preferences(defaults: defaults)
+        try #require(prefs.update { $0.maxSpendUSD = 1.25 })
+        try #require(Preferences(defaults: defaults).value.providerChain.isEmpty)
         let session = LiveSessionController(defaults: defaults, foreground: { nil }, conversations: store)
+        #expect(session.configuredProviderChain.isEmpty && session.preferredPlannerModel == nil)
+        #expect(session.connection == nil && !session.plannerLocalOnly)
         session.setHUDVisible(true)
         session.activeMode = .drive
         let gate = LiveExecutionAuthority(mode: .drive)
@@ -81,9 +89,16 @@ struct AppChoiceTests {
         #expect(ConversationStore(fileURL: url).conversations.flatMap(\.entries).count == 1)
         let history = try Data(contentsOf: url)
         #expect(!RequestGuard.allows("Open \"PIN 4821\""))
+        #expect(session.ambiguousAppChoice?.displayCandidates == Array(names.prefix(4)) + [""])
         #expect(!session.chooseApp(id: current, index: 4))
         #expect(session.draft.text.isEmpty && session.currentTurn == nil && !session.isRunning)
         #expect(try Data(contentsOf: url) == history)
+        session.draft.text = "Keep this draft"
+        #expect(!session.chooseApp(id: current, index: 1))
+        #expect(session.draft.text == "Keep this draft" && session.statusLine.contains("draft"))
+        #expect(session.ambiguousAppChoice?.id == current)
+        #expect(try Data(contentsOf: url) == history)
+        session.draft.text = ""
         // No Drive consent: a fresh submission must hit normal admission checks.
         #expect(!session.chooseApp(id: current, index: 1))
         #expect(session.statusLine.contains("Drive consent"))
