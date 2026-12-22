@@ -2068,13 +2068,17 @@ public final class DesktopActionExecutor {
                         try? await Task.sleep(for: .milliseconds(30))
                     }
                     guard let menu else { return nil }
+                    guard let item = readOption(menu) else { return (menu, nil, .run) }
+                    return (menu, item.option, item.risk)
+                }
+                @MainActor func readOption(_ menu: AXUIElement) -> (option: AXUIElement, risk: ActionRisk)? {
                     guard let option = AXPresentationControls.child(menu, role: kAXMenuItemRole, title: choice),
                           option.bool(kAXEnabledAttribute) == true, !option.sensitive, option.supports(kAXPressAction),
-                          AXPresentationControls.child(option, role: kAXMenuRole) == nil else { return (menu, nil, .run) }
+                          AXPresentationControls.child(option, role: kAXMenuRole) == nil else { return nil }
                     var facts = RiskControl(option, chain: [option, menu, control], window: window, bundle: context.bundle)
                     facts.surface = .menu
                     facts.isChoice = true
-                    return (menu, option, .press(facts))
+                    return (option, .press(facts))
                 }
                 guard var found = await open() else { return .unknown }
                 var askedAgain = false
@@ -2086,7 +2090,9 @@ public final class DesktopActionExecutor {
                     let closed = close(found.menu, "Opened and closed the menu. You did not approve the choice.")
                     guard case .abandoned = closed, await ask(reason) else { return closed }
                     guard !Task.isCancelled, context.target.isActive, observationCurrent(identity),
-                          GeneralAction.same(seen, facts()), context.stillCurrent(), let permit = action.permit,
+                          context.stillCurrent(), GeneralAction.same(seen, facts()),
+                          unchanged(control, snapshot, label: label, chain: chain, identity: identity, in: context),
+                          let permit = action.permit,
                           permit.expiresAt > Date().timeIntervalSince1970, context.authority.commitWrite() else {
                         return .abandoned("Opened and closed the menu. The window changed before the choice.")
                     }
@@ -2098,12 +2104,12 @@ public final class DesktopActionExecutor {
                 guard let option = found.option else {
                     return close(found.menu, "Opened and closed the menu. That choice is not in it.")
                 }
-                guard context.target.isActive, control.element(kAXWindowAttribute) == window, control.rawLabel == label,
+                guard controlsMenuCurrent(context, menu: found.menu),
+                      AXPresentationControls.child(control, role: kAXMenuRole) == found.menu,
+                      let fresh = readOption(found.menu), fresh.option == option, fresh.risk == found.risk,
+                      context.target.isActive, control.element(kAXWindowAttribute) == window, control.rawLabel == label,
                       observationCurrent(identity), !Task.isCancelled,
                       (context.root.element(kAXFocusedWindowAttribute) ?? context.root.element(kAXMainWindowAttribute)) == window,
-                      AXPresentationControls.child(found.menu, role: kAXMenuItemRole, title: choice) == option,
-                      option.bool(kAXEnabledAttribute) == true, !option.sensitive,
-                      controlsMenuCurrent(context, menu: found.menu),
                       let permit = action.permit, permit.expiresAt > Date().timeIntervalSince1970,
                       context.authority.commitWrite() else {
                     return close(found.menu, "Opened and closed the menu. The choice needs another look.")

@@ -124,7 +124,10 @@ enum GeneralAction {
         if action.kind == "press" && !current() {
             return .refused("The window changed before the shortcut. Nothing was sent.")
         }
-        guard ready(), let permit = action.permit, permit.cmdID == action.id,
+        // The layer scan can take hundreds of milliseconds. Re-read the risk
+        // and check focus, label and hit target after it, immediately before commit.
+        guard ready(), recheck() == risk, current(),
+              let permit = action.permit, permit.cmdID == action.id,
               permit.expiresAt > Date().timeIntervalSince1970, authority.activeRevision == turn,
               authority.commitWrite() else { return .refused("Action expired or stopped") }
         let delivery = await write()
