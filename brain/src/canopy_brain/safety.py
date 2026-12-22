@@ -23,7 +23,7 @@ from typing import Any
 from .commands import (Command, CommandKind, REVIEWED_GESTURES, SLIDER_PERCENT,
                        is_selection_shortcut, valid_gesture)
 from .goal_check import APP_NAMES
-from .secret_text import label_has_value, mask_values, sensitive_lines
+from .secret_text import bare_prompt, label_has_value, mask_values, sensitive_lines, split_marker
 from .protocol import AXElement, ExecutionMode
 
 
@@ -423,7 +423,7 @@ class PrivacyShield:
             joined = "".join(text.splitlines())
             _, merged = self._scrub_identifiers(joined)
             if (any(n > counts.get(key, 0) for key, n in merged.items())
-                    or (not marked and sensitive_lines([joined]))):
+                    or (not marked and split_marker(text.splitlines()))):
                 return "", {"split_secret": 1}
         if not marked:
             return text, {}
@@ -432,7 +432,8 @@ class PrivacyShield:
             return "", counts
         hidden = set()
         for i in marked:
-            for j in range(i, min(i + 6, len(lines))):
+            limit = i + 1 if bare_prompt(lines, i) else i + 6
+            for j in range(i, min(limit, len(lines))):
                 if not lines[j].strip():
                     break
                 hidden.add(j)

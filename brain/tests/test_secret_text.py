@@ -78,6 +78,21 @@ class SecretTextTests(unittest.TestCase):
                       "123456 आपका कोड", "access_token=sample"):
             self.assertEqual(self.shield.scrub_label(label)[0], "")
 
+    def test_pin_commands_depend_on_source(self):
+        for text in ("PIN board", "pin this note"):
+            self.assertEqual(self.shield.scrub_area(text)[0], "")
+            self.assertEqual(self.shield.scrub_request(text), (text, {}))
+            self.assertEqual(self.shield.scrub_label(text), (text, {}))
+
+    def test_local_prompts_do_not_swallow_ordinary_page(self):
+        for prompt in ("Password", "Forgot password?"):
+            text = f"Account settings\n{prompt}\nManage your account\nSign out"
+            self.assertEqual(self.shield.scrub_area(text)[0], "")
+            self.assertEqual(self.shield.scrub_area(text, recipient="local")[0],
+                             "Account settings\nManage your account\nSign out")
+        for value in ("sample", "blue horse 42"):
+            self.assertEqual(self.shield.scrub_area(f"Password\n{value}\n\nHelp", recipient="local")[0], "\nHelp")
+
     def test_area_recipient_and_boundaries(self):
         for value in ("Passwords\nexample", "Secret\nexample\nexample", "PIN: 4821", "client_secret: example",
                       "OTP\n12-34", "आपका कोड\n१२३४", "1234\naapka code", "CVV 123",

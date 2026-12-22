@@ -11,7 +11,11 @@ _SECRET = re.compile(
     r"पासवर्ड|पासकोड|ओटीपी|सीवीवी|सुरक्षा कोड|सत्यापन कोड|रिकवरी कोड)"
     rf"(?!{_WORD})", re.I)
 _CONTEXT = re.compile(r"(?<![^\W_])(?:codes?|pin|otp|कोड|पिन|ओटीपी)(?![^\W_])", re.I)
-_ORDINARY = re.compile(r"\b(?:zip|postal|area)\s+code\b|\bcode\s+review\b|\bpin\s+(?:board|this)\b|\bpin code [1-9]\d{5}\b|\bcode \d{4} review\b", re.I)
+_ORDINARY = re.compile(
+    r"\b(?:pin\s*code|पिन\s+कोड|zip(?:\s+code)?)\s+\d{6}\b|"
+    r"\b(?:zip|postal|area)\s+code\b|\bcode\s+(?:review|of\s+conduct)\b|"
+    r"\bpin\s+(?:tab|to\s+top)\b|\bcode \d{4} review\b", re.I)
+_PIN_COMMAND = re.compile(r"\bpin\s+(?:board|this)\b", re.I)
 _NUMBER = re.compile(r"(?<!\d)\d(?:[\s\-‐‑–—]*\d){3,7}(?!\d)")
 _PIN = re.compile(r"(?<![^\W_])(?:pin|पिन)(?![^\W_])", re.I)
 _PROVIDER_CODE = re.compile(r"(?<!\w)G[- ]\d{6}(?!\d)", re.I)
@@ -26,6 +30,22 @@ def _fold(line: str) -> str:
 def _ordinary_removed(line: str) -> str:
     return _ORDINARY.sub(lambda m: " " * len(m[0]), line)
 
+
+def split_marker(lines: list[str]) -> bool:
+    # Recognize ordinary phrases before joining AX fragments. Otherwise a
+    # postal code followed by a new line of prose loses its word boundary.
+    return bool(sensitive_lines(["".join(_ordinary_removed(_fold(line)) for line in lines)]))
+
+
+def bare_prompt(lines: list[str], index: int) -> bool:
+    line = _fold(lines[index]).strip().casefold()
+    if line == "forgot password?":
+        return True
+    if line != "password":
+        return False
+    # Unrecognized text may be a passphrase, even when it contains spaces.
+    following = lines[index + 1].strip().casefold() if index + 1 < len(lines) else ""
+    return following in ("", "sign in", "sign out", "log in", "forgot password?", "manage your account")
 
 
 def sensitive_lines(lines: list[str]) -> set[int]:
@@ -57,7 +77,7 @@ def mask_values(text: str) -> tuple[str, int]:
     """Best-effort display masking only. A hit always forbids storage and dispatch."""
     lines = text.splitlines(keepends=True)
     folded_lines = [_fold(line) for line in lines]
-    sources = [_ordinary_removed(line) for line in folded_lines]
+    sources = [_PIN_COMMAND.sub(lambda m: " " * len(m[0]), _ordinary_removed(line)) for line in folded_lines]
     contexts = [bool(_CONTEXT.search(line)) for line in sources]
     hits = 0
     out = []
