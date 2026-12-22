@@ -10,6 +10,23 @@ struct LiveSessionRuntimeTests {
     private let domain = "CanopyRuntimeTests." + UUID().uuidString
     private var settings: UserDefaults { UserDefaults(suiteName: domain)! }
 
+    @Test func privacyBeforePreferencesInitialization() {
+        let defaults = settings
+        defer { defaults.removePersistentDomain(forName: domain) }
+        defaults.set(1.0, forKey: "canopy.maxSpendUSD")
+        for choice in [nil, false, true, nil] as [Bool?] {
+            defaults.set(choice, forKey: "canopy.localOnly")
+            let session = LiveSessionController(defaults: defaults, foreground: { nil })
+            let view = CanopySettingsView(liveSession: session)
+            let expected = choice ?? true
+            #expect(Preferences.localOnly(defaults) == expected)
+            #expect(view.localOnly == expected)
+            #expect(session.plannerLocalOnly == expected)
+            if expected { #expect(!session.writtenHintsAllowed) }
+            #expect(defaults.object(forKey: Preferences.key) == nil)
+        }
+    }
+
     @Test func malformedBudgetStopsActiveWork() async {
         let defaults = settings
         defer { defaults.removePersistentDomain(forName: domain) }

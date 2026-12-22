@@ -57,7 +57,7 @@ extension LiveSessionController {
         (plannerSwitch.pending?.model ?? preferredPlannerModel) == model
     }
 
-    var plannerLocalOnly: Bool { defaults.bool(forKey: "canopy.localOnly") }
+    var plannerLocalOnly: Bool { Preferences.localOnly(defaults) }
     var plannerCloudConsent: Bool { defaults.bool(forKey: "canopy.subscriptionAllowCloud") }
 
     func refreshPlannerModels() async {

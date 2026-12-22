@@ -67,7 +67,7 @@ extension LiveSessionController {
         let legacyChain = defaults.string(forKey: "canopy.providerChain") ?? "fake:demo"
         let savedCap = defaults.double(forKey: "canopy.maxSpendUSD")
         let maxSpendUSD = savedCap > 0 ? savedCap : self.maxUSD
-        let localOnly = defaults.bool(forKey: "canopy.localOnly")
+        let localOnly = Preferences.localOnly(defaults)
         let integrationRaw = defaults.string(forKey: "canopy.integrationMode") ?? ""
         let integrationMode = BrainIntegrationMode(rawValue: integrationRaw) ?? .canopyUsesPlanner
         let savedRouteDigest = defaults.string(forKey: "canopy.savedRouteDigest")
