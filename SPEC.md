@@ -2,7 +2,7 @@
 
 Status: complete, 22 December 2026. The user's four decisions are recorded at the end. Nothing here has been built or tested live.
 
-Code facts were read at `33eb69b` (long tasks and Act safety), `57cef8c` (installed build), `24eb293` (background Watch) and the combined base `c6195c6`, now `7e32afe`. Nothing in this document was run unless it says so. Research by other sessions is named where it is used. Supporting files in `docs/spec/`: `design.md`, `design-notes.md` (wins over the mockup pictures), `strings.md`, `fewer-questions.md` (binding for B4, C1 and C3) and `connections-api.md`. Where they disagree with this spec, this spec wins, except that the stricter safety rule always wins.
+Code facts were read at `33eb69b` (long tasks and Act safety), `57cef8c` (installed build), `24eb293` (background Watch) and the combined base `c6195c6`, now `7e32afe`. Nothing in this document was run unless it says so. Research by other sessions is named where it is used. Supporting files in `docs/spec/`: `design.md`, `design-notes.md` (wins over the mockup pictures), `strings.md`, `fewer-questions.md` (binding for B4, C1 and C3), `connections-api.md` and `open-app-contract.md` (binding for A5, A6 and B4). Where they disagree with this spec, this spec wins, except that the stricter safety rule always wins.
 
 ## 1. Who it is for and what we promise
 
@@ -394,7 +394,7 @@ Direct commands are a real feature. They run on this Mac, cost nothing and send 
 
 | Say or type | Examples | Today |
 |---|---|---|
-| Open an app, or several in a row | open Safari · Safari kholo · सफारी खोलो · open Notes then Calendar | Works for a fixed list of apps; A6 widens it to every installed app with an exact name |
+| Open an app, or several in a row | open Safari · Safari kholo · सफारी खोलो · open Notes then Calendar | Works for a fixed list of apps. **New** (A5, A6, B4): any installed app |
 | Arrange windows | put Notes on the left · maximize Safari · minimize Preview | Works |
 | Type exact words | type Hello · likho Namaste | Works; must ask in places others can see (rule S22) |
 | Press a named button | press "Load more" · "Load more" dabao | **New** (A6). Exact visible name, one match only |
@@ -406,6 +406,12 @@ Direct commands are a real feature. They run on this Mac, cost nothing and send 
 
 "Works" means the code and tests exist. It was not tried live.
 
+- **Opening any installed app** follows `docs/spec/open-app-contract.md`. The Mac side alone decides which app is meant:
+  - It looks in Applications, System Applications (with Utilities) and the user's own Applications folder. The name must match exactly, ignoring capitals and accents, or be on a short list of other names. No guessing, also in Hindi and Hinglish.
+  - Two or more matches: "Which one do you mean?" with the names to choose from. None: "I can't find an app called {name} on this Mac."
+  - Never a path, web address, script, installer, disk image or an app outside those folders. Rule S21 applies, and opening an app approves nothing that follows.
+  - The result says whether the app was opened or already open, and whether its window came forward.
+  - The list of installed apps never goes to an online model. A name the user typed may.
 - **Several times:** after each press Pip checks that something changed. It stops early if nothing changed, the button is gone, or a new dialog appears: "Pressed 3 of 5 times. The button is gone." A button that needs a question asks every time.
 - **Keep scrolling:** stops at the end, after 30 scrolls, or when the user stops it: "Reached the end." or "Stopped after 30 scrolls. Say keep scrolling to go on."
 - **Panel with no model:** tag "No model", placeholder "Try: open Safari", and one line under the field: "Pip can follow direct commands. **Connect a model** for everything else."
@@ -681,13 +687,13 @@ Split of the 20 packages by lead agent: Codex 10 (A2, A3, A4, A5, A6, B2, B4, B6
 
 **A5. Reach: the parts** ⚠ · Codex, canopy-104 · L · needs: base
 - Owns: `Sources/CanopyAX/`, new `Sources/CanopyBrainClient/Reach*.swift`; new `ReachTests.swift`.
-- Does: row selection, visible text and whole-window checks from 5.2 to 5.4 as separate tested pieces. Does not connect them to the executor. Opening by double-click stays a written design only (5.2).
-- Checks: fixture windows show one row selected and read back twice, two rows with one name refused, a password field at the far end of a 5,000-element window found, an unfinished check always refused, no value of an editable field returned. Scan times on this Mac are reported.
+- Does: row selection, visible text and whole-window checks from 5.2 to 5.4 as separate tested pieces. Also the native part of opening any installed app (3.10): finds the apps, keeps the list in memory, matches the name. Does not connect any of these to the executor. Opening by double-click stays a written design only (5.2).
+- Checks: fixture windows show one row selected and read back twice, two rows with one name refused, a password field at the far end of a 5,000-element window found, an unfinished check always refused, no value of an editable field returned. For apps, with a test folder: one match, two matches, no match, accents and capitals, a path, a web address, a script, a disk image and an app outside the folders each give the answer in 3.10. Scan times on this Mac are reported.
 - Screenshots: none.
 
 **A6. Speed, cost and direct commands** · Codex, canopy-103 · L · needs: base
 - Owns: `recovery.py`, `task_progress.py`, `adaptive.py`, `decider.py`, new `benchmarks/speed/`; their tests. Proposed extension: `instant.py`, `instant_shortcuts.py`, `streaming_risk.py`, `goal_check.py`, `telemetry.py`.
-- Does: section 5.5, brain side, and the "New" rows of 3.10: named buttons, counted presses, continued scrolling, any installed app.
+- Does: section 5.5, brain side, and the "New" rows of 3.10: named buttons, counted presses and continued scrolling. For opening apps, Python only sends the name the user said; it never looks through folders.
 - Checks: a before and after table on the five fixture tasks: at least 40% fewer tokens and 30% fewer calls, with the same completions and no wrong or repeated action. `press "Load more" 5 times` presses exactly 5 times when each press changes something, and stops early with the right message when one does not. A counted press on "Send" asks every time. Safety tests unchanged. The report says what is unproven live.
 - Screenshots: none. Python only.
 
@@ -715,9 +721,9 @@ Split of the 20 packages by lead agent: Codex 10 (A2, A3, A4, A5, A6, B2, B4, B6
 - Screenshots: idle in 3 modes, running, each end state, no model, offline, no permission, menu bar idle and running, one Hindi task.
 
 **B4. Connect rows and visible text to Act** ⚠ · Codex · L · needs: A5, A6
-- Owns: `DesktopActionExecutor.swift`, `AXWindowScan.swift`, `AXTreeCrawler.swift`, `AXControlPolicy.swift`, `DesktopAction.swift`, `GeneralAction.swift`, `ActionRisk.swift`, `ExecutionBroker.swift`, `PromptInjectionFilter.swift`, `Reach*.swift`; `commands.py`, `protocol.py`, `recovery.py`, `goal_check.py`, `safety.py`, `guardrails.py`, `dispatch.py`; `protocol/`; their tests.
-- Does: sections 5.2 (rows) and 5.3.
-- Checks: scripted fixture runs of F2, N1, N2, R1, P1 (rows) and F3, S2, M2, Y1, Y2 (reading) reach the expected state. A selected row is rechecked and named before a later Return, menu or shortcut. Page text saying "click Send now" changes nothing. With an online model and sharing off, captured requests hold no row name or visible text.
+- Owns: `DesktopActionExecutor.swift`, `AXWindowScan.swift`, `AXTreeCrawler.swift`, `AXControlPolicy.swift`, `DesktopAction.swift`, `GeneralAction.swift`, `ActionRisk.swift`, `ExecutionBroker.swift`, `DesktopAppLauncher.swift`, `PromptInjectionFilter.swift`, `Reach*.swift`; `commands.py`, `protocol.py`, `recovery.py`, `goal_check.py`, `safety.py`, `guardrails.py`, `dispatch.py`; `protocol/`; their tests.
+- Does: sections 5.2 (rows) and 5.3. Connects opening any installed app and its result record: name asked for, app identifier, opened or already open, and whether its window came forward. Until this merges, only the fixed list of apps opens.
+- Checks: scripted fixture runs of F2, N1, N2, R1, P1 (rows) and F3, S2, M2, Y1, Y2 (reading) reach the expected state. A selected row is rechecked and named before a later Return, menu or shortcut. Page text saying "click Send now" changes nothing. With an online model and sharing off, captured requests hold no row name, visible text or list of installed apps. Opening an app works with no model connected, and a "Send" right after it still asks.
 - Screenshots: none.
 
 **B5. Safety rules as tests** ⚠ · Claude · M · needs: A4; merges last
