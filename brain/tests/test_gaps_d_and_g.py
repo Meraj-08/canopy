@@ -36,6 +36,12 @@ def _sse_response(lines: list[dict], status: int = 200) -> httpx.Response:
 
 
 class TestGapDEgressAndBudget(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(patch.dict("canopy_brain.providers.MODEL_PRICING_PER_1M", {
+            "openai:gpt-4o-mini": (2.50, 10.00),
+            "openai:gpt-4o-mini-transcribe": (2.50, 10.00),
+        }))
+
     async def test_local_only_blocks_cloud_fallback_when_local_unavailable(self) -> None:
         attempted_urls: list[str] = []
 
