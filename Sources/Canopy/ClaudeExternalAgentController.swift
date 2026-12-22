@@ -217,7 +217,16 @@ final class ClaudeExternalAgentController: ObservableObject {
         }
     }
 
+    func acceptsPrompt(_ text: String) -> Bool {
+        guard RequestGuard.allows(text) else {
+            errorMessage = RequestGuard.refusal
+            return false
+        }
+        return true
+    }
+
     func sendPrompt(_ text: String) async {
+        guard acceptsPrompt(text) else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         guard optInEnabled, let session, isSessionActive else {

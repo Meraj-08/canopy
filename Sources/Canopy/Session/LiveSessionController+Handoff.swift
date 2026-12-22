@@ -75,7 +75,7 @@ extension LiveSessionController {
     ) -> ClaudeHandoffPackage? {
         let draftTrimmed = draftGoal.trimmingCharacters(in: .whitespacesAndNewlines)
         let goal = !draftTrimmed.isEmpty ? draftTrimmed : lastGoalText
-        guard !goal.isEmpty, !isRunning, !nativeActionPending, !liveEnabled else { return nil }
+        guard !goal.isEmpty, RequestGuard.allows(goal), !isRunning, !nativeActionPending, !liveEnabled else { return nil }
         let sameRun = goal == lastGoalText
         // Stable across sheet redraws, distinct for a new task or different draft.
         let id = SHA256.hash(data: Data((handoffRunID.uuidString + goal).utf8))

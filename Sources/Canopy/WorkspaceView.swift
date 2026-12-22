@@ -32,6 +32,10 @@ final class GoalDraft: ObservableObject {
     func readyToSubmit(isPrivate: Bool, resolve: @escaping @Sendable (String) async -> String? = OpenGoalReview.resolve) -> Bool {
         openLookup?.cancel()
         openLookup = nil
+        guard RequestGuard.allows(text) else {
+            notice = RequestGuard.refusal
+            return false
+        }
         let refusal = "Canopy needs one supported app. Web links and mail drafts are unavailable. Nothing was sent."
         switch OpenGoalReview.check(text, isPrivate: isPrivate) {
         case .unchanged:
