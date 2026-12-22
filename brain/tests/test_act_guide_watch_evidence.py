@@ -73,6 +73,8 @@ def criterion(index, case, scenario, half="mac", effects=None):
                           "result": "matched"} for change in changes]
         or [{"target": TARGET, "effect_id": None, "observed_ms": 200, "result": "matched"}],
     }
+    if case == "W13" and scenario == "global_stop":
+        row["evidence"]["measures"]["active_leases"] = 0
     return row
 
 
@@ -211,13 +213,13 @@ class AcceptanceEvidenceTests(unittest.TestCase):
         self.assertEqual(len(matrix), 33)
         self.assertEqual(set(matrix), set().union(*groups))
         self.assertEqual(sum(map(len, groups)), 33)
-        self.assertEqual(set(checker["NOT_ATTEMPTED"]), {"B01", "W08", "W11", "W13"})
+        self.assertEqual(set(checker["NOT_ATTEMPTED"]), {"B01"})
         for name, spec in checker["CRITERIA"].items():
             self.assertTrue(spec["checks"] and (spec["offline"] or spec["mac"]), name)
             self.assertEqual(bool(spec["mac"]), bool(spec["proofs"]), name)
 
     def test_blocked_cases_refuse_attempts_and_keep_their_reason(self):
-        for case in ("B01", "W08", "W11", "W13"):
+        for case in ("B01",):
             row = criterion(1, "W02", "second_job")
             row["case"] = case
             with self.assertRaises(ValueError):
@@ -269,6 +271,11 @@ class AcceptanceEvidenceTests(unittest.TestCase):
                          set())
         self.assertEqual(issues(lambda e: e["measures"].update(stop_ack_ms=None), "A03", "physical_movement"),
                          {"unmeasured_result"})
+        self.assertEqual(issues(lambda e: e["counts"].update(late_reads=None), "W08", "revoke"), {"unmeasured_count"})
+        self.assertEqual(issues(lambda e: e["measures"].update(notices=2), "W11", "decline_after_finish"),
+                         {"wrong_notice_count"})
+        self.assertEqual(issues(lambda e: e["measures"].update(active_leases=1), "W13", "global_stop"),
+                         {"wrong_active_leases"})
         self.assertEqual(issues(lambda e: e["measures"].update(energy_mj=None), "B02", "static_recording_on"), set())
         # A refusal must have no effect.
         self.assertIn("unexpected_effect", issues(
@@ -323,10 +330,17 @@ class AcceptanceEvidenceTests(unittest.TestCase):
         self.assertEqual([group["kind"] for group in report["cohorts"]], ["textedit"])
         self.assertFalse(report["numerical_gate_met"])
 
+    def test_background_requires_live_proof(self):
+        report = replay(criterion(1, "W11", "decline_after_finish", "offline"), cases=("W08", "W11", "W13"))
+        self.assertFalse(report["coverage"]["complete"])
+        self.assertEqual([case["status"] for case in report["coverage"]["cases"]], ["not_attempted"] * 3)
+        for name in ("W08", "W13"):
+            self.assertFalse(checker["CRITERIA"][name]["offline"])
+
     def test_recorded_flag_requires_every_case(self):
         with TemporaryDirectory() as temp:
             matrix, manifest = Path(temp) / "matrix.csv", Path(temp) / "manifest.json"
-            matrix.write_text("ID\nG02\nW13\n", encoding="utf-8")
+            matrix.write_text("ID\nG02\nB01\n", encoding="utf-8")
             cli = [sys.executable, str(SCRIPT), str(matrix)]
             self.assertEqual(subprocess.run([*cli, "--recorded"], capture_output=True, check=False).returncode, 1)
             manifest.write_text(json.dumps({"schema": checker["SCHEMA"],
