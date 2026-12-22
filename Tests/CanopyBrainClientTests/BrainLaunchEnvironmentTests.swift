@@ -81,7 +81,7 @@ struct BrainLaunchEnvironmentTests {
         let manager = BrainProcessManager()
         defer { _ = manager.stopForQuit() }
         let chains = ["openai:chat", "openai:chat", "gemini:test", "",
-                      "codex-app-server:chat,openai:chat", "openai:chat,codex-app-server:chat"]
+                      "codex-app-server:chat,antigravity-acp:chat", "ollama:chat"]
         for (index, chain) in chains.enumerated() {
             if index == 4 { try store.setSecret("fixture", for: "OPENAI_API_KEY") }
             if index == 1 { try store.deleteSecret(for: "OPENAI_API_KEY") }
@@ -98,6 +98,19 @@ struct BrainLaunchEnvironmentTests {
             }
         }
         await manager.stop()
+        let before = try Data(contentsOf: capture)
+        let previous = store.lookups
+        for vendor in ["codex-app-server", "antigravity-acp", "grok-acp", "claude-code"] {
+            for chain in ["\(vendor):chat,openai:chat", "openai:chat,\(vendor):chat", "ollama:chat,\(vendor):chat"] {
+                let plan = try BrainProcessManager.makeLaunchPlan(repoRoot: root, providerChain: chain)
+                await #expect(throws: BrainProcessError.mixedSubscriptionRoutes) {
+                    try await manager.start(plan: plan, secrets: store)
+                }
+                #expect(store.lookups == previous)
+                #expect(try Data(contentsOf: capture) == before)
+                #expect(await manager.activePlan == nil)
+            }
+        }
         let lines = try String(contentsOf: capture, encoding: .utf8).split(separator: "\n").map(String.init)
         #expect(lines == ["probe", "probe", "serve owner source openai", "probe", "serve owner source",
                           "probe", "serve owner source gemini", "probe", "serve owner source",
