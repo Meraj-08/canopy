@@ -15,10 +15,11 @@ from typing import Any
 import httpx
 
 from .egress import EgressPolicy
+from .egress.catalog import OPENAI_DECIDER as OPENAI
 from .providers import BudgetGuard
 from .safety import PrivacyShield
 
-OPENAI = "openai:gpt-6-luna"
+
 VLLM = re.compile(r"structured:vllm:([A-Za-z0-9][A-Za-z0-9_.-]{0,63}(?:/[A-Za-z0-9][A-Za-z0-9_.-]{0,63})?)")
 
 
@@ -164,7 +165,7 @@ async def ask(config: DecisionConfig, q: Question, data: str, *, budget: BudgetG
     if not config.allow_text or (cloud and not config.allow_paid):
         raise PermissionError("Decision consent missing")
     if cloud:
-        vendor, model = "openai", "gpt-6-luna"
+        vendor, model = OPENAI.split(":", 1)
         url = "https://api.openai.com/v1/decisions"
         request = _decisions_request(model, q, data)
     else:
@@ -218,7 +219,9 @@ async def ask(config: DecisionConfig, q: Question, data: str, *, budget: BudgetG
                 or type(outputs) is not int or not 0 <= outputs <= max_output
                 or type(total) is not int or total != inputs + outputs):
             raise ValueError("Invalid usage")
-        budget.settle(reservation, inputs, outputs)
+        details = usage.get("input_tokens_details", {}) if cloud else {}
+        budget.settle(reservation, inputs, outputs, details.get("cached_tokens", 0),
+                      details.get("cache_write_tokens", 0))
         return answer
     finally:
         if reservation.status == "pending":

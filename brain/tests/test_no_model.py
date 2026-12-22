@@ -65,7 +65,7 @@ class DisconnectedTests(unittest.IsolatedAsyncioTestCase):
         session = BrainSession(providers=[parse_provider_spec("openai:unknown-model")])
         router = session.router
         out = await session.run_task("Describe the window")
-        self.assertEqual(out["provider_error"], "cost_unknown")
+        self.assertEqual(out["provider_error"], "price_unknown")
         self.assertEqual(out["budget"]["cost_basis"], "unknown")
         with patch.object(router.adapters[0], "stream_lines") as send:
             with self.assertRaisesRegex(BudgetExceededError, "cost unknown"):

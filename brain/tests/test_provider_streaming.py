@@ -58,6 +58,9 @@ class PlannerStreaming(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.dict("canopy_brain.providers.MODEL_PRICING_PER_1M", {
             vendor + ":test": (2.5, 10) for vendor in ("openai", "anthropic", "gemini", "openrouter")
         }))
+        self.enterContext(patch.dict("canopy_brain.providers.CACHE_RATES", {
+            "anthropic:test": (0.3, 3.75), "gemini:test": (0.03, None), "openai:test": (0.125, None),
+        }))
         self.requests = []
 
     def router(self, body, vendor="openai", **kwargs):
@@ -179,20 +182,20 @@ class PlannerStreaming(unittest.IsolatedAsyncioTestCase):
                 delta('answer "ok"\n'),
                 event({"choices": [{"finish_reason": "stop"}], "usage": None}),
                 event({"choices": [], "usage": {"prompt_tokens": 7, "completion_tokens": 4,
-                                               "total_tokens": 11}}), DONE,
+                                               "prompt_tokens_details": {"cached_tokens": 2}, "total_tokens": 11}}), DONE,
             ], (7, 4)),
             ("anthropic", [
                 event({"type": "message_start", "message": {"usage": {"input_tokens": 7,
-                       "cache_read_input_tokens": 2, "output_tokens": 1}}}),
+                       "cache_read_input_tokens": 2, "cache_creation_input_tokens": 3, "output_tokens": 1}}}),
                 delta('answer "ok"\n', "anthropic"),
                 event({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
                        "usage": {"output_tokens": 4}}),
                 event({"type": "message_stop"}),
-            ], (9, 4)),
+            ], (12, 4)),
             ("gemini", [
                 delta('answer "ok"\n', "gemini"),
                 event({"candidates": [{"finishReason": "STOP"}],
-                       "usageMetadata": {"promptTokenCount": 7, "totalTokenCount": 11}}),
+                       "usageMetadata": {"promptTokenCount": 7, "cachedContentTokenCount": 2, "totalTokenCount": 11}}),
             ], (7, 4)),
         ):
             with self.subTest(vendor=vendor):
@@ -200,11 +203,40 @@ class PlannerStreaming(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await router.stream_plan(prompt="x", system=""))[1], ['answer "ok"'])
                 budget = router.budget
                 self.assertEqual((budget.input_tokens, budget.output_tokens), tokens)
+                report = budget.report()
+                writes = 3 if vendor == "anthropic" else 0
+                self.assertEqual(report["cache_read_input_tokens"], 2)
+                self.assertEqual(report["cache_creation_input_tokens"], writes)
+                ordinary = tokens[0] - 2 - writes
+                self.assertEqual(report["ordinary_input_tokens"], ordinary)
+                read_rate = {"openai": 0.125, "anthropic": 0.3, "gemini": 0.03}[vendor]
+                self.assertAlmostEqual(budget.spent_usd * 1e6, ordinary * 2.5 + 2 * read_rate + writes * 3.75 + 40)
                 self.assertEqual(budget.reserved_tokens, 0)
                 self.assertEqual(budget.reservations[0].status, "settled")
                 payload = json.loads(self.requests[-1].content)
                 self.assertEqual(payload.get("stream_options"),
                                  {"include_usage": True} if vendor == "openai" else None)
+
+    def test_only_static_anthropic_block_is_cached_and_write_cost_reserved(self):
+        spec = parse_provider_spec("anthropic:claude-sonnet-5-6")
+        adapter = ModelRouter([spec]).adapters[0]
+        _, payload = adapter._request("private", "static", b"frame")
+        self.assertEqual(payload["system"], [{"type": "text", "text": "static",
+                                             "cache_control": {"type": "ephemeral", "ttl": "5m"}}])
+        self.assertNotIn("cache_control", json.dumps(payload["messages"]))
+        self.assertEqual(payload["messages"][0]["content"][0]["text"], "private")
+        with self.assertRaises(BudgetExceededError):
+            BudgetGuard(max_usd=2.49, max_tokens=1_000_000).reserve(spec.vendor, 1_000_000, 0, model=spec.model)
+
+    async def test_invalid_or_unpriced_cache_usage_holds_reservation(self):
+        for details in ({"cached_tokens": 8}, {"cache_write_tokens": 1}):
+            router = self.router(Body(
+                delta('answer "ok"\n'), event({"choices": [{"finish_reason": "stop"}]}),
+                event({"usage": {"prompt_tokens": 7, "completion_tokens": 4,
+                                 "prompt_tokens_details": details}}), DONE))
+            await router.stream_plan(prompt="test")
+            self.assertEqual(router.budget.reservations[0].status, "usage_pending")
+            self.assertGreater(router.budget.reserved_usd, 0)
 
     async def test_openai_stop_without_trailer_retains_the_reservation(self):
         stop = event({"choices": [{"finish_reason": "stop"}], "usage": None})
