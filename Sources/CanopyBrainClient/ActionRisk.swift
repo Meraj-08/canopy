@@ -332,7 +332,7 @@ extension ActionRisk {
         return nil
     }
 
-    private static func protected(_ bundle: String) -> Bool {
+    static func protected(_ bundle: String) -> Bool {
         bundle.isEmpty || protectedBundles.contains(bundle.lowercased()) ||
             !CapturePrivacyFilter().allowsWindow(bundleID: bundle)
     }
