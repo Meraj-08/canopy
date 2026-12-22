@@ -18,7 +18,7 @@
 Per `SPEC.md` (§3.1 Step 3) and `docs/act-guide-watch/RUN-GUIDE.md`:
 - **Accessibility** (`System & App Protection Override` on macOS 27.3+): **Required — grant before Round 1.**
 - **Screen Recording**: **Required for visual tasks (`SPEC.md` §3.1, `RUN-GUIDE.md`) — grant before Round 1.**
-- **Input Monitoring**: **Required if macOS refuses the stop/takeover listener without it (`SPEC.md` §3.1, `RUN-GUIDE.md`) — grant before Round 1.**
+- **Input Monitoring**: **Required for stop and takeover (`SPEC.md` §3.1, `RUN-GUIDE.md`) — grant before Round 1.**
 - **Microphone**: **Not granted** (written `tasks.csv` requests only).
 - Record exact granted permissions in the Section 8 report.
 
