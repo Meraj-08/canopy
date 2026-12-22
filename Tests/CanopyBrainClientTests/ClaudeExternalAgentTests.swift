@@ -118,6 +118,34 @@ struct ClaudeExternalAgentTests {
         #expect(login.method == "sso")
     }
 
+    @Test func closedBridgeInputReturnsAnErrorInsteadOfSignallingTheApp() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let launcher = root.appendingPathComponent("bridge")
+        let fixture = #"""
+        #!/bin/sh
+        exec 0<&-
+        echo '{"type":"session.ready","session_id":"closed-input","mcp_attached":false}'
+        exec /bin/sleep 2
+        """#
+        try Data(fixture.utf8).write(to: launcher)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: launcher.path)
+        let session = ClaudeExternalAgentSession()
+        let stream = try await session.start(repoRoot: root, cwd: root, optInEnabled: true,
+                                             pythonExecutable: launcher.path)
+        var events = stream.makeAsyncIterator()
+        guard case .sessionReady = await events.next() else {
+            Issue.record("The fake bridge did not announce readiness")
+            await session.stop()
+            return
+        }
+        await #expect(throws: BrainProtocolError.invalidEnvelope("Could not send to Claude Code. Reconnect and try again.")) {
+            try await session.sendPrompt("test")
+        }
+        await session.stop()
+    }
+
     @Test func streamingSessionEnforcesOptInPermissionHandoffNoReplayAndCancel() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
