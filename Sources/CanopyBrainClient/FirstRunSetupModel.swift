@@ -590,6 +590,13 @@ public final class FirstRunSetupModel: ObservableObject {
         reevaluateAllRoutes()
     }
 
+    public func updatePermissionsIfChanged() {
+        let current = deps.permissionProvider()
+        guard current != permissions else { return }
+        permissions = current
+        reevaluateAllRoutes()
+    }
+
     /// Runs a local simulation Dry Run without requesting OS permissions or granting live authority.
     @discardableResult
     public func runLocalDryRun() -> LocalDryRunResult {
