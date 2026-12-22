@@ -286,6 +286,34 @@ class PlannedMail(GeneralActFixture):
         self.assertEqual([c["kind"] for c in self.commands], ["open"])
         self.assertEqual(task["status"], "unverified")
 
+    async def test_unrelated_mail_activity_cannot_prove_a_reply(self):
+        for goal in ("open Mail and draft a reply to Sam, don't send it",
+                     "reply to Sam but do not send it", "Mail kholo aur reply likho, bhejna mat"):
+            for cmd, control, proof, after in (
+                ("ax_press #7", button(7, "Show Sidebar"), "Sidebar shown", [button(8, "Hide Sidebar")]),
+                ('type "Sam"', button(7, "Search", "AXTextField", focused=True),
+                 "AX selection replacement matched", []),
+            ):
+                with self.subTest(goal=goal, cmd=cmd):
+                    self.setUp()
+                    task = await self.run_goal(['open "Mail"', cmd, 'done "Draft ready"', "complete"],
+                                               [(launch("Mail", bundle="com.apple.mail"), [control],
+                                                 "com.apple.mail", 2), (verified(proof), after, "com.apple.mail", 2)], goal)
+                    self.assertEqual(task["commands_verified"], 2, task["summary"])
+                    self.assertEqual(task["status"], "unverified")
+                    self.assertEqual(len(self.prompts), 3)
+
+    async def test_verified_mail_edit_still_needs_review(self):
+        editor = button(7, "Message Body", "AXTextArea", focused=True)
+        for verdict, status in (("complete", "completed"), ("incomplete", "unverified")):
+            self.setUp()
+            task = await self.run_goal(['open "Mail"', 'type "Thanks"', 'done "Draft ready"', verdict],
+                                       [(launch("Mail", bundle="com.apple.mail"), [editor], "com.apple.mail", 2),
+                                        (verified("AX selection replacement matched"), [editor], "com.apple.mail", 2)],
+                                       "reply to Sam but do not send it")
+            self.assertEqual(task["status"], status, task["summary"])
+            self.assertEqual(len(self.prompts), 4)
+
     async def test_mail_launch_does_not_authorize_send(self):
         refusal = dict(ok=False, verified=False, dispatch_certainty="not_sent", retryable=False)
         task = await self.run_goal(['open "Mail"', "ax_press #1"],

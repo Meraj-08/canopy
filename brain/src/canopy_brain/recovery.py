@@ -341,6 +341,11 @@ class _LiveTurn:
 
 
 _SCROLL_PROOF = "AX scrollbar moved in requested direction"
+_MAIL_WRITE = re.compile(
+    r"\b(?:draft|compose|write)\s+(?:(?:a|an|the|my|new)\s+)*(?:reply|response|email|message|mail|to)\b"
+    r"|\breply\s+(?:to|likho|karo)\b|\b(?:jawab|email|mail|message)\s+likho\b"
+    r"|(?:जवाब|उत्तर|ईमेल|रिप्लाई)\s+(?:लिखो|दो|करो)", re.I)
+
 
 
 def planned_destination(cmd: Command) -> str | None:
@@ -532,6 +537,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     rejected = waits = turns = 0
     completed = set()
     verified_edits = set()
+    mail_text_area_edited = False
     replay_blocked = False
     unproven = set()
     ambiguous_changes = set()
@@ -809,6 +815,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 if cmd.kind == K.DONE or (repeated_open and not activation):
                     if not receipts or history[-1]["status"] != "verified":
                         return finish("unverified", "No verified actions")
+                    if (not mail_text_area_edited and any(r["after"] == "com.apple.mail" for r in receipts)
+                            and _MAIL_WRITE.search(goal)):
+                        return finish("unverified", "I couldn't verify a message edit in Mail. Check the draft.")
                     # A foreground receipt alone cannot prove a draft, even if
                     # the planner and its reviewer both claim success.
                     if (any(r["action"] == "open" and r["after"] == "com.apple.mail" for r in receipts)
@@ -929,6 +938,15 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 # AX refs churn on refresh. An unchanged dispatch cannot become new
                 # intent by changing refs, syntax or the intervening step revision.
                 control = session.elements.get(cmd.element_ref)
+                # Bind the edit to the pre-action editor. A search field or
+                # unrelated button can also produce a verified native receipt.
+                mail_editor = None
+                if app == "com.apple.mail" and cmd.kind in (K.TYPE, K.AX_SET):
+                    if cmd.kind == K.TYPE:
+                        focused = [e for e in session.elements.values() if e.focused]
+                        mail_editor = focused[0] if len(focused) == 1 else None
+                    else:
+                        mail_editor = control
                 effect = input_identity(app, binding.window_id, cmd, control, session.elements)
                 if repeats(effect, prior_inputs):
                     return finish("blocked", "That step was already verified before the pause. Check the remaining steps.")
@@ -1111,6 +1129,10 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     task.commands_verified += 1
                     if text_step:
                         verified_edits.add(effect)
+                        if (mail_editor and mail_editor.role == "AXTextArea" and mail_editor.enabled
+                                and not mail_editor.secure and not mail_editor.ambiguous
+                                and document_readback_matches(cmd.kind.value, result["evidence"])):
+                            mail_text_area_edited = True
                     else:
                         completed.add(key)
                     if (cmd.kind == K.SCROLL and verified and result.get("evidence") == _SCROLL_PROOF
