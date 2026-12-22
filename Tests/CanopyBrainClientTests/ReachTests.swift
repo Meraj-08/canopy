@@ -44,3 +44,18 @@ struct ReachTests {
         guard case .blocked = scan else { Issue.record("Late blocker missed"); return }
     }
 }
+
+extension ReachTests {
+    @Test func layerAndFocusFirst() {
+        let items = [
+            Node(role: "AXWindow", children: [1, 2, 3], frame: frame),
+            Node(role: "AXButton", title: "Match", frame: frame),
+            Node(role: "AXButton", title: "Focused", frame: frame, focused: true),
+            Node(role: "AXSheet", children: [4], frame: frame),
+            Node(role: "AXButton", title: "Sheet", frame: frame)
+        ]
+        guard case .complete(let window) = Window.scan(root: 0, bundle: "test", read: { items[$0] })
+        else { Issue.record("Expected complete pass"); return }
+        #expect(window.planner(for: .local, goal: "Match")?.controls == [4, 2, 1])
+    }
+}

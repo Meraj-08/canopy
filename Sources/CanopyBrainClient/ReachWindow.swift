@@ -50,6 +50,7 @@ struct ReachWindow<ID: Hashable> {
     private(set) var labels: [ID: String] = [:]
     private(set) var groups: [String: [ID]] = [:]
     private var focusedAreas: Set<ID> = []
+    private var focused: Set<ID> = []
 
     var fresh: Bool { !Task.isCancelled && ContinuousClock.now < started + .seconds(2) }
 
@@ -78,7 +79,10 @@ struct ReachWindow<ID: Hashable> {
             result.order.append(id)
             result.nodes[id] = node
             if node.layer { result.layers.append(id) }
-            if node.focused { result.focusedAreas.insert(result.parent[id] ?? id) }
+            if node.focused {
+                result.focused.insert(id)
+                if let area = result.parent[id], area != root { result.focusedAreas.insert(area) }
+            }
             if !node.hidden, let frame = node.frame, !frame.isEmpty,
                result.path(id).allSatisfy({ ancestor in
                    guard let item = result.nodes[ancestor], !item.hidden else { return false }
@@ -128,11 +132,12 @@ struct ReachWindow<ID: Hashable> {
                  goal: String = "", find: String = "") -> (controls: [ID], omitted: Int)? {
         guard fresh, recipient.allowed(approvedOnlineRecipient: approvedOnlineRecipient) else { return nil }
         let words = goal.lowercased().split(whereSeparator: \.isWhitespace).prefix(32)
-        var buckets = Array(repeating: [ID](), count: 16)
+        var buckets = Array(repeating: [ID](), count: 32)
         for id in order {
             guard let label = labels[id], find.isEmpty || label.localizedCaseInsensitiveContains(find) else { continue }
             let chain = path(id)
-            var score = chain.contains(where: { nodes[$0]?.layer == true }) ? 8 : 0
+            var score = chain.contains(where: { nodes[$0]?.layer == true }) ? 16 : 0
+            if focused.contains(id) { score += 8 }
             if chain.contains(where: focusedAreas.contains) { score += 4 }
             if visible.contains(id) { score += 2 }
             if words.contains(where: { label.localizedCaseInsensitiveContains(String($0)) }) { score += 1 }
