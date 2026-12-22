@@ -35,6 +35,7 @@ final class LiveSessionController: ObservableObject {
     var workspaceRecording = false
     let inputMonitor = VoiceInputDeviceMonitor()
     var currentTurn: ConversationTurn?
+    var onTaskFinished: ((ConversationTurn, ConversationEntry.Status) -> Void)?
     var editReviews = EditReviewAdmission()
     @Published var textEditFirstFailure: String?
     var tracingTextEdit = false

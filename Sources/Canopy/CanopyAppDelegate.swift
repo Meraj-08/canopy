@@ -8,6 +8,7 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     // The same session backs the assistant, Workspace, Settings and menu extra.
     private(set) lazy var liveSession = LiveSessionController()
     private let telemetry = TelemetryDashboardModel()
+    private lazy var activity = SessionActivity(session: liveSession, model: telemetry)
     private var workspaceWindow: NSWindow?
     private var setupWindow: NSWindow?
     private var settingsWindow: NSWindow?
@@ -28,6 +29,7 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             defaults: .standard,
             hasPriorData: FileManager.default.fileExists(atPath: URL.applicationSupportDirectory.appending(path: "Canopy").path)
         )
+        _ = activity
         assistant.start()
         if let setup { present(setup) }
         shortcut.start()
@@ -173,12 +175,10 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     func openTelemetry() {
         if telemetryWindow == nil {
-            telemetryWindow = makeWindow("Canopy Telemetry & Safety", content: TelemetryDashboardView(model: telemetry) {
-                [weak self] in self?.liveSession.emergencyStop()
-            })
+            telemetryWindow = makeWindow(SessionActivity.title, content: TelemetryDashboardView(
+                model: telemetry, onEmergencyStop: activity.stop))
         }
-        telemetry.syncFromLiveSession(spentUSD: liveSession.spentUSD, maxUSD: liveSession.maxUSD,
-                                      redactionCount: liveSession.redactionCount)
+        telemetry.refresh()
         present(telemetryWindow)
     }
 
