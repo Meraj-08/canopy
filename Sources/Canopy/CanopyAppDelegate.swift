@@ -1,4 +1,5 @@
 import AppKit
+import CanopyEngine
 import CanopyBrainClient
 import SwiftUI
 
@@ -24,7 +25,10 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         super.init()
     }
 
-    private let telemetry = TelemetryDashboardModel()
+    private let activityArchive = ReceiptArchive()
+    private lazy var telemetry = TelemetryDashboardModel(archive: activityArchive)
+    private lazy var activity = SessionActivity(session: liveSession, model: telemetry,
+                                                recorder: ActivityRecorder(archive: activityArchive))
     private var workspaceWindow: NSWindow?
     private var setupWindow: NSWindow?
     private var settingsWindow: NSWindow?
@@ -41,6 +45,7 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     )
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        _ = activity
         assistant.start()
         shortcut.start()
         if let initialIntroduction { showIntroduction(initialIntroduction) }
@@ -222,12 +227,10 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     func openTelemetry() {
         if telemetryWindow == nil {
-            telemetryWindow = makeWindow("Canopy Telemetry & Safety", content: TelemetryDashboardView(model: telemetry) {
-                [weak self] in self?.liveSession.emergencyStop()
-            })
+            telemetryWindow = makeWindow(SessionActivity.title, content: TelemetryDashboardView(
+                model: telemetry, onEmergencyStop: activity.stop))
         }
-        telemetry.syncFromLiveSession(spentUSD: liveSession.spentUSD, maxUSD: liveSession.maxUSD,
-                                      redactionCount: liveSession.redactionCount)
+        telemetry.refresh()
         present(telemetryWindow)
     }
 

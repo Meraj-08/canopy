@@ -195,7 +195,7 @@ extension LiveSessionController {
     func finishTurn(_ status: ConversationEntry.Status, summary: String, unresolved: Bool = false) {
         editReviews.invalidate()
         pendingApproval = nil
-        currentTurn?.finish(status, summary: summary, unresolved: unresolved)
+        currentTurn?.finish(status, summary: summary, unresolved: unresolved, onFinish: onTaskFinished)
         tracingTextEdit = false
         currentTurn = nil
     }

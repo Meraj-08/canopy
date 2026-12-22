@@ -131,6 +131,7 @@ extension LiveSessionController {
                           self.lessonTargetCurrent(updated) else {
                         return self.emergencyStop(reason: "The control is no longer visible. Check the current window.")
                     }
+                    self.currentTurn?.recordObservation()
                     if self.lesson?.recheck(updated) == true {
                         self.stopWaitingForClick()
                         self.overlayController.clearGuidance()

@@ -72,6 +72,7 @@ extension LiveSessionController {
             return
         }
         guard gate.activeRevision == turn else { throw CancellationError() }
+        currentTurn?.recordObservation()
         boundTarget = observed
         let revision: UUID?
         if isRunning || voiceQuery != nil {

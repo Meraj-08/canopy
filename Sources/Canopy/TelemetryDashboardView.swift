@@ -1,109 +1,68 @@
+import AppKit
+import CanopyEngine
 import SwiftUI
-import CanopyBrainClient
 
-/// Live telemetry & safety state backing the native macOS Telemetry Dashboard.
-///
-/// Live instances start completely empty with zero invented providers or latency values.
-/// Any sample/fixture data is gated behind `TelemetryDashboardModel.demoFixture()` and
-/// explicitly marked with `isDemoFixture = true`.
+/// The local records shown in Canopy's activity window.
 @MainActor
 public final class TelemetryDashboardModel: ObservableObject {
-    public typealias ClockSample = TelemetryClockSample
-    public typealias ProviderHealth = TelemetryProviderHealth
+    @Published public private(set) var receipts = [RunReceipt]()
+    @Published public private(set) var notice = ""
+    /// True while a task is running. Only then does the window offer Stop.
+    @Published public var isTaskActive = false
+    @Published public var localOnlyMode = false
+    @Published public var selectedTab = 0
 
-    public struct RedactionEvent: Identifiable, Sendable, Equatable {
-        public let id = UUID()
-        public let timestamp: Date
-        public let category: String
-        public let source: String
-        public let count: Int
+    private let archive: ReceiptArchive
 
-        public init(timestamp: Date = Date(), category: String, source: String, count: Int) {
-            self.timestamp = timestamp
-            self.category = category
-            self.source = source
-            self.count = count
+    public init(archive: ReceiptArchive = ReceiptArchive()) {
+        self.archive = archive
+    }
+
+    public func refresh() {
+        do {
+            receipts = try archive.list()
+            notice = ""
+        } catch {
+            receipts = []
+            notice = error.localizedDescription
         }
     }
 
-    @Published public var clocks: [ClockSample] = []
-    @Published public var providers: [ProviderHealth] = []
-    @Published public var redactionLog: [RedactionEvent] = []
-    @Published public var spentUSD: Double = 0.0
-    @Published public var maxUSD: Double = 2.0
-    @Published public var localOnlyMode: Bool = false
-    @Published public var takeoverCount: Int = 0
-    @Published public var selectedTab: Int = 0
-    @Published public private(set) var isDemoFixture: Bool = false
-    @Published public private(set) var aggregator = TelemetryAggregator()
-
-    public init(isDemoFixture: Bool = false) {
-        self.isDemoFixture = isDemoFixture
-    }
-
-    /// Explicit demo/fixture dashboard strictly separated from live telemetry state.
-    public static func demoFixture() -> TelemetryDashboardModel {
-        let model = TelemetryDashboardModel(isDemoFixture: true)
-        model.clocks = [
-            ClockSample(label: "Admission → Snapshot Ready", route: "demo:fixture", p50Ms: 8.4, p95Ms: 14.2, budgetMs: 30.0, sampleCount: 12, missingCount: 0, coldCount: 1, warmCount: 11, coldP50Ms: 14.2, warmP50Ms: 8.1),
-            ClockSample(label: "Snapshot → First Model Output", route: "demo:fixture", p50Ms: 245.0, p95Ms: 410.0, budgetMs: 650.0, sampleCount: 12, missingCount: 0, coldCount: 1, warmCount: 11, coldP50Ms: 410.0, warmP50Ms: 235.0),
-            ClockSample(label: "Native Commit → Observed Effect", route: "demo:fixture", p50Ms: 3.1, p95Ms: 6.4, budgetMs: 20.0, sampleCount: 12, missingCount: 0, coldCount: 1, warmCount: 11, coldP50Ms: 6.4, warmP50Ms: 3.0)
-        ]
-        model.providers = [
-            ProviderHealth(id: "demo:fixture", name: "Demo Fixture Planner", tier: "DEMO ONLY (not live)", route: "demo:fixture", circuitOpen: false, latencyMs: 245.0, sampleCount: 12, missingCount: 0)
-        ]
-        return model
-    }
-
-    public func ingestAttempt(_ attempt: TelemetryAttemptRecord) {
-        aggregator.ingestAttempt(attempt)
-        refreshFromAggregator()
-    }
-
-    public func ingestEvents(_ events: [TelemetryTimingEvent], clockOrigin: String = "brain.monotonic") {
-        aggregator.ingestEvents(events, clockOrigin: clockOrigin)
-        refreshFromAggregator()
-    }
-
-    public func applySnapshot(clocks: [ClockSample], providers: [ProviderHealth]) {
-        self.clocks = clocks
-        self.providers = providers
-    }
-
-    private func refreshFromAggregator() {
-        self.clocks = aggregator.clockSamples()
-        self.providers = aggregator.providerHealth()
-    }
-
-    public func recordRedaction(category: String, source: String, count: Int = 1) {
-        let event = RedactionEvent(category: category, source: source, count: count)
-        redactionLog.insert(event, at: 0)
-        if redactionLog.count > 100 {
-            redactionLog.removeLast(redactionLog.count - 100)
+    /// Refreshes when a receipt that had to wait is saved, and shows a plain note if one could not be.
+    func bind(to recorder: ActivityRecorder) {
+        recorder.onChange = { [weak self, weak recorder] in
+            self?.refresh()
+            if let problem = recorder?.saveProblem { self?.notice = problem }
         }
     }
 
     public func syncFromLiveSession(spentUSD: Double, maxUSD: Double, redactionCount: Int) {
-        self.spentUSD = spentUSD
-        self.maxUSD = max(0.01, maxUSD)
-        let recorded = redactionLog.reduce(0, { $0 + $1.count })
-        if redactionCount > recorded {
-            recordRedaction(category: "privacy_shield", source: "live_frame", count: redactionCount - recorded)
-        }
-    }
-
-    public var budgetRatio: Double {
-        guard maxUSD > 0 else { return 0 }
-        return min(1.0, max(0.0, spentUSD / maxUSD))
-    }
-
-    public var hasTimingMeasurements: Bool {
-        clocks.contains(where: \.hasMeasurements)
+        refresh()
     }
 }
 
-/// Native macOS SwiftUI dashboard showing Canopy's boundary latency telemetry,
-/// BudgetGuard cap, Privacy Shield redaction log, and observed provider health.
+private enum Look {
+    static func dynamic(_ light: UInt32, _ dark: UInt32, lightAlpha: Double = 1, darkAlpha: Double = 1) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let hex = isDark ? dark : light
+            return NSColor(red: CGFloat((hex >> 16) & 255) / 255, green: CGFloat((hex >> 8) & 255) / 255,
+                           blue: CGFloat(hex & 255) / 255, alpha: isDark ? darkAlpha : lightAlpha)
+        })
+    }
+
+    static let canvas = dynamic(0xF4F5F8, 0x15171C)
+    static let surface = dynamic(0xFFFFFF, 0x1E2128)
+    static let border = dynamic(0x0F172A, 0xFFFFFF, lightAlpha: 0.09, darkAlpha: 0.09)
+    static let primary = dynamic(0x11141A, 0xF2F4F8)
+    static let secondary = dynamic(0x4F5868, 0xA1AAB9)
+    static let danger = dynamic(0xC82333, 0xF87171)
+    static let dangerFill = dynamic(0xC82333, 0xF87171, lightAlpha: 0.10, darkAlpha: 0.15)
+    static let local = dynamic(0x14804A, 0x34D38B)
+    static let caution = dynamic(0xB45309, 0xFBBF24)
+}
+
+/// A plain-language view of the records Canopy saved locally.
 public struct TelemetryDashboardView: View {
     @ObservedObject var model: TelemetryDashboardModel
     let onEmergencyStop: () -> Void
@@ -114,223 +73,142 @@ public struct TelemetryDashboardView: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            if model.isDemoFixture {
-                demoBanner
-            }
-            headerBar
-            budgetCard
-            Picker("Section", selection: $model.selectedTab) {
-                Text("Boundary Latency").tag(0)
-                Text("Providers (\(model.providers.count))").tag(1)
-                Text("Privacy Shield (\(model.redactionLog.count))").tag(2)
-            }
-            .pickerStyle(.segmented)
+        VStack(alignment: .leading, spacing: 20) {
+            header
 
-            Group {
-                if model.selectedTab == 0 {
-                    clocksSection
-                } else if model.selectedTab == 1 {
-                    providersSection
-                } else {
-                    redactionsSection
+            if !model.notice.isEmpty {
+                Text(model.notice)
+                    .foregroundStyle(Look.secondary)
+                    .textSelection(.enabled)
+            } else if model.receipts.isEmpty {
+                emptyState
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 12) {
+                        ForEach(model.receipts, id: \.id) { receipt in
+                            receiptCard(receipt)
+                        }
+                    }
+                    .padding(.bottom, 4)
                 }
             }
-            .frame(minHeight: 240)
         }
-        .padding(20)
-        .frame(minWidth: 560, minHeight: 460)
+        .padding(24)
+        .frame(minWidth: 560, minHeight: 420)
+        .background(Look.canvas)
+        .onAppear { model.refresh() }
     }
 
-    private var demoBanner: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "flask.fill")
-                .foregroundStyle(.orange)
-            Text("DEMO FIXTURE — Synthetic sample data only. Not live measurements.")
-                .font(.caption.weight(.semibold))
-            Spacer()
-        }
-        .padding(8)
-        .background(Color.orange.opacity(0.15), in: RoundedRectangle(cornerRadius: 8))
-    }
-
-    private var headerBar: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                Label("Canopy Telemetry & Safety", systemImage: "waveform.path.ecg")
+    private var header: some View {
+        HStack(alignment: .top, spacing: 16) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("What Canopy did")
                     .font(.title2.bold())
-                Text("Monotonic boundary timing · HMAC Policy Gate · Local Privacy Shield")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Look.primary)
+                Text(model.isTaskActive ? "Working on a task now." : "A record of tasks run on this Mac.")
+                    .foregroundStyle(Look.secondary)
             }
             Spacer()
-            Toggle("100% Local Only", isOn: $model.localOnlyMode)
-                .toggleStyle(.switch)
-                .controlSize(.small)
-            Button("Kill Switch", role: .destructive, action: onEmergencyStop)
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+            if model.isTaskActive {
+                Button(action: onEmergencyStop) {
+                    Label("Stop", systemImage: "stop.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Look.danger)
+                        .padding(.horizontal, 14)
+                        .frame(height: 32)
+                        .background(Look.dangerFill, in: Capsule())
+                        .overlay(Capsule().stroke(Look.danger, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .padding(1)
+            }
         }
     }
 
-    private var budgetCard: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("Session BudgetGuard")
-                    .font(.subheadline.weight(.semibold))
+    private var emptyState: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "clock")
+                .font(.system(size: 34))
+                .foregroundStyle(Look.secondary)
+            Text("Nothing here yet")
+                .font(.title3.weight(.semibold))
+                .foregroundStyle(Look.primary)
+            Text("When Canopy runs a task, you’ll see what it did, how long it took, what it cost, and which model helped.")
+                .foregroundStyle(Look.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 360)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func receiptCard(_ receipt: RunReceipt) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(receipt.outcomeText)
+                    .font(.headline)
+                    .foregroundStyle(headlineTint(receipt.phase))
                 Spacer()
-                Text(String(format: "$%.4f / $%.2f USD", model.spentUSD, model.maxUSD))
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(model.budgetRatio > 0.85 ? .red : .secondary)
+                Text(receipt.durationText)
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(Look.secondary)
             }
-            ProgressView(value: model.budgetRatio)
-                .tint(model.budgetRatio > 0.85 ? .red : .green)
-            HStack {
-                Label("Human Takeovers: \(model.takeoverCount)", systemImage: "hand.raised.fill")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Label("Esc×2 Armed", systemImage: "shield.checkerboard")
-                    .font(.caption2)
-                    .foregroundStyle(.green)
-            }
-        }
-        .padding(12)
-        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
-    }
 
-    private var clocksSection: some View {
-        Group {
-            if model.clocks.isEmpty || !model.hasTimingMeasurements {
-                VStack(spacing: 8) {
-                    Image(systemName: "clock.badge.questionmark")
-                        .font(.largeTitle)
-                        .foregroundStyle(.secondary)
-                    Text("No measurements")
-                        .font(.headline)
-                    Text("Boundary timings appear here after real actions or planner calls are recorded on a monotonic clock.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach(model.clocks) { sample in
-                            HStack(alignment: .top) {
-                                Circle()
-                                    .fill(statusColor(for: sample))
-                                    .frame(width: 8, height: 8)
-                                    .padding(.top, 5)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(sample.label)
-                                        .font(.callout)
-                                    Text(sample.provenanceSummary)
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(.tertiary)
-                                }
-                                Spacer()
-                                VStack(alignment: .trailing, spacing: 2) {
-                                    Text(sample.displaySummary)
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                    if let budgetMs = sample.budgetMs {
-                                        Text(String(format: "≤ %.0fms budget", budgetMs))
-                                            .font(.caption2.monospacedDigit())
-                                            .foregroundStyle(.tertiary)
-                                    }
-                                }
-                            }
-                            .padding(.vertical, 4)
-                        }
+            Text(receipt.summaryText)
+                .font(.subheadline)
+                .foregroundStyle(Look.primary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(alignment: .top, spacing: 20) {
+                summaryItem("Cost", value: receipt.costText, tint: receipt.provenOnThisMac ? Look.local : Look.primary)
+                summaryItem("Model", value: receipt.modelText, tint: Look.primary)
+            }
+
+            DisclosureGroup("Technical details") {
+                VStack(alignment: .leading, spacing: 5) {
+                    detail("Record", receipt.id.uuidString)
+                    detail("State", receipt.phase.rawValue)
+                    detail("Model name", receipt.route?.model ?? "Not recorded")
+                    detail("Actions", "\(receipt.actions)")
+                    detail("Observations", "\(receipt.observations)")
+                    if let issue = receipt.issue {
+                        detail("Reason", issue.rawValue)
                     }
                 }
+                .font(.caption.monospaced())
+                .foregroundStyle(Look.secondary)
+                .padding(.top, 6)
             }
+            .font(.subheadline)
+            .foregroundStyle(Look.secondary)
+        }
+        .padding(14)
+        .background(Look.surface, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Look.border, lineWidth: 1))
+    }
+
+    private func headlineTint(_ phase: Phase) -> Color {
+        switch phase {
+        case .blocked: Look.danger
+        case .uncertain: Look.caution
+        default: Look.primary
         }
     }
 
-    private func statusColor(for sample: TelemetryClockSample) -> Color {
-        guard let withinBudget = sample.withinBudget else { return .secondary }
-        return withinBudget ? .green : .orange
+    private func summaryItem(_ label: String, value: String, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(Look.secondary)
+            Text(value)
+                .font(.body.weight(.medium))
+                .foregroundStyle(tint)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var providersSection: some View {
-        Group {
-            if model.providers.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: "server.rack")
-                        .font(.largeTitle)
-                        .foregroundStyle(.secondary)
-                    Text("No measurements")
-                        .font(.headline)
-                    Text("No providers have been observed yet in this session.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 10) {
-                        ForEach(model.providers) { provider in
-                            HStack {
-                                Image(systemName: provider.circuitOpen ? "bolt.slash.fill" : "checkmark.circle.fill")
-                                    .foregroundStyle(provider.circuitOpen ? .red : .green)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(provider.name).font(.callout.weight(.medium))
-                                    Text("\(provider.tier) · route: \(provider.route) · n=\(provider.sampleCount)\(provider.missingCount > 0 ? " · missing=\(provider.missingCount)" : "")")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Text(provider.displayLatency)
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                            }
-                            .padding(8)
-                            .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private var redactionsSection: some View {
-        Group {
-            if model.redactionLog.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: "lock.shield")
-                        .font(.largeTitle)
-                        .foregroundStyle(.green)
-                    Text("No secrets leaked. Privacy Shield is actively scanning frames and AX fields.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(model.redactionLog) { entry in
-                            HStack {
-                                Text(entry.category.uppercased())
-                                    .font(.caption2.bold())
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Color.orange.opacity(0.18), in: Capsule())
-                                Text("Redacted \(entry.count) item(s) in \(entry.source)")
-                                    .font(.caption)
-                                Spacer()
-                                Text(entry.timestamp, style: .time)
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    private func detail(_ label: String, _ value: String) -> some View {
+        Text("\(label): \(value)")
+            .textSelection(.enabled)
     }
 }
