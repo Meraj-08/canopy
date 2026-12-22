@@ -276,10 +276,10 @@ struct PipWatchTests {
                 watch.prepare(window)
                 let task = try #require(watch.start(.build, hints: false) { window })
                 await task.value
-                #expect(reads == (sleep ? 2 : 3))
+                #expect(reads == (sleep ? 2 : 4))
                 print("Transition fixture", terminal, sleep, reads, start.duration(to: .now))
-                let expected = terminal == .failed ? "The window reports that the build failed."
-                    : "The window reports that the build finished."
+                let expected = terminal == .failed ? "The window reports build failure."
+                    : "The window reports build completion."
                 if !sleep {
                     #expect(notices.map { $0.0 } == [expected])
                     #expect(notices.first.map { $0.1 >= samples.last! } == true)
@@ -457,8 +457,8 @@ struct PipWatchTests {
             watch.prepare(window)
             let next = try #require(watch.start(.build, hints: false) { current })
             await next.value
-            #expect(reads == 4 && observers == 0)
-            #expect(messages == ["The window reports that the build failed."])
+            #expect(reads == 5 && observers == 0)
+            #expect(messages == ["The window reports build failure."])
             print("W03", change, elapsed(start), reads, observers)
             #expect(watch.phase == .notice(PipWatchKind.build.result(.failed, hints: false)))
         }
@@ -664,13 +664,20 @@ extension PipWatchTests {
         ])
         for input in Input.allCases {
             let start = ContinuousClock.now
+            // A valid terminal signal needs a second read of the same job.
+            let expectedReads = switch input {
+            case .old: 1
+            case .log: 4
+            case .local: 3
+            default: 2
+            }
             var reads = 0
             var messages = [String]()
             let watch = PipWatchController(wait: {}, observeFocus: { _, _ in {} }, bind: { _ in { true } },
                                            read: { _, kind in
                 reads += 1
                 if reads == 1 && input != .old { return .init(handle: original, signal: .running) }
-                guard reads <= 3 else { return nil }
+                guard reads <= expectedReads else { return nil }
                 switch input {
                 case .log where reads == 2:
                     #expect(kind.signal("Log: Build succeeded") == nil)
@@ -709,9 +716,9 @@ extension PipWatchTests {
             let task = try #require(watch.start(.build, hints: false) { window })
             await task.value
             #expect(messages.count == 1)
-            #expect(reads == (input == .old ? 1 : input == .log ? 3 : 2))
+            #expect(reads == expectedReads)
             if input == .local || input == .log {
-                #expect(messages == ["The window reports that the build finished."])
+                #expect(messages == ["The window reports build completion."])
             } else if input == .old {
                 #expect(messages.first?.hasPrefix("Pip found no running") == true)
             } else {
@@ -763,7 +770,7 @@ extension PipWatchTests {
                 #expect(session.statusLine == "Review the job and choose Start watching.")
             } else {
                 #expect(session.pipWatch.phase == .closed)
-                #expect(session.statusLine == "Which visible export, build or download should I watch?")
+                #expect(session.statusLine == "Which visible export, build, upload, render or download should I watch?")
             }
             #expect(starts == 0)
             print("W05", name, elapsed(start), starts, session.statusLine)
