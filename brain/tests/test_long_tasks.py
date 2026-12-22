@@ -197,6 +197,8 @@ class LongTasks(GeneralActFixture):
         task = next(iter(self.s.tasks.values()))
         self.s.budget.spent_usd = 0.01
         self.s.budget.input_tokens = 4
+        self.s.budget.cache_read_tokens = 2
+        self.s.budget.cache_creation_tokens = 1
         self.s.budget.output_tokens = 3
         self.s.budget.reserved_tokens = 2
         self.s.stop_all()
@@ -223,6 +225,8 @@ class LongTasks(GeneralActFixture):
         self.assertEqual(task["text"], 'open Notes then type "Friday"')
         self.assertEqual([step["done"] for step in task["steps"]], [True, False])
         self.assertEqual(self.s.budget.spent_usd, 0.01)
+        self.assertEqual(self.s.budget.cache_read_tokens, 2)
+        self.assertEqual(self.s.budget.cache_creation_tokens, 1)
 
     async def test_different_window_cannot_resume(self):
         saved = await self.pause_after_open()

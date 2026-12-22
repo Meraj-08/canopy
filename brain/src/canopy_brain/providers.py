@@ -71,6 +71,15 @@ MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
 }
 
 
+# USD per million input tokens (read, five-minute write), 2026-12-22.
+# Sources are the matching model pricing pages in egress/catalog.py.
+CACHE_RATES: dict[str, tuple[float, float | None]] = {
+    "openai:gpt-5": (0.125, None),
+    "gemini:gemini-3.5-flash-lite": (0.03, None),
+    "anthropic:claude-sonnet-4-20250514": (0.30, 3.75),
+}
+
+
 def _price_key(vendor: str, model: str) -> str:
     if vendor in LOCAL_VENDORS or vendor in subscription.SUBSCRIPTION_ROUTES:
         return vendor
@@ -254,6 +263,8 @@ class BudgetGuard:
     max_tokens: int = 500_000
     strict_cap: bool = True
     input_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_creation_tokens: int = 0
     output_tokens: int = 0
     spent_usd: float = 0.0
     reserved_usd: float = 0.0
@@ -311,6 +322,9 @@ class BudgetGuard:
     ) -> BudgetReservation:
         pricing = _price_key(vendor, model)
         est_usd = self.estimate_usd(pricing, max_in_tok, max_out_tok)
+        # Never count on a hit. Reserve up to the full input at the write rate.
+        if pricing in CACHE_RATES and (write := CACHE_RATES[pricing][1]) is not None:
+            est_usd += max(0, max_in_tok) * (write - MODEL_PRICING_PER_1M[pricing][0]) / 1_000_000
         est_tok = max(0, max_in_tok) + max(0, max_out_tok)
         committed_usd = self.spent_usd + self.reserved_usd
         if est_usd > 0 and (committed_usd + est_usd > self.max_usd + 1e-12):
@@ -343,13 +357,27 @@ class BudgetGuard:
         self.reservations.append(res)
         return res
 
-    def settle(self, res: BudgetReservation, in_tok: int, out_tok: int) -> None:
+    def settle(self, res: BudgetReservation, in_tok: int, out_tok: int,
+               cache_read: int = 0, cache_creation: int = 0) -> None:
         if res.status != "pending":
             return
+        if (type(cache_read) is not int or type(cache_creation) is not int
+                or min(cache_read, cache_creation) < 0 or cache_read + cache_creation > in_tok):
+            self.mark_usage_unknown(res)
+            return
+        pricing = _price_key(res.vendor, res.model)
+        read_rate, write_rate = CACHE_RATES.get(pricing, (None, None))
+        if (cache_read and read_rate is None) or (cache_creation and write_rate is None):
+            self.price_unknown = True
+            self.mark_usage_unknown(res)
+            return
+        ordinary = in_tok - cache_read - cache_creation
+        actual = self.estimate_usd(pricing, ordinary, out_tok)
+        actual += (cache_read * (read_rate or 0) + cache_creation * (write_rate or 0)) / 1_000_000
+        self.cache_read_tokens += cache_read
+        self.cache_creation_tokens += cache_creation
         self.reserved_usd = max(0.0, self.reserved_usd - res.reserved_usd)
         self.reserved_tokens = max(0, self.reserved_tokens - res.reserved_tokens)
-        pricing = _price_key(res.vendor, res.model)
-        actual = self.estimate_usd(pricing, in_tok, out_tok, strict_cap=False)
         self.calls += 1
         self.input_tokens += max(0, in_tok)
         self.output_tokens += max(0, out_tok)
@@ -400,6 +428,9 @@ class BudgetGuard:
             "failed_attempts": self.failed_attempts,
             "provider_managed_attempts": self.provider_managed_attempts,
             "input_tokens": self.input_tokens,
+            "ordinary_input_tokens": self.input_tokens - self.cache_read_tokens - self.cache_creation_tokens,
+            "cache_read_input_tokens": self.cache_read_tokens,
+            "cache_creation_input_tokens": self.cache_creation_tokens,
             "output_tokens": self.output_tokens,
             "spent_usd": None if plan_only or (self.price_unknown and not self.spent_usd) else round(self.spent_usd, 6),
             "reserved_usd": round(self.reserved_usd, 6),
@@ -562,7 +593,7 @@ class _SSEAdapter(BaseAdapter):
         system: str = CANOPY_PLANNER_SYSTEM_PROMPT,
         frame_jpeg: bytes | None = None,
         on_fragment: Callable[[str], None] | None = None,
-        on_usage: Callable[[int, int], None] | None = None,
+        on_usage: Callable[[int, int, int, int], None] | None = None,
         before_send: Callable[[], None] | None = None,
     ) -> AsyncGenerator[str, None]:
         url = self.endpoint_url()
@@ -620,9 +651,12 @@ class _SSEAdapter(BaseAdapter):
                 else:
                     raise ValueError("Planner disconnected before completion")
         inputs, outputs = usage.get("input"), usage.get("output")
+        read, creation = usage.get("read", 0), usage.get("creation", 0)
         if (on_usage and type(inputs) is int and inputs > 0
-                and type(outputs) is int and outputs > 0):
-            on_usage(inputs, outputs)
+                and type(outputs) is int and outputs > 0
+                and type(read) is int and type(creation) is int
+                and min(read, creation) >= 0 and read + creation <= inputs):
+            on_usage(inputs, outputs, read, creation)
         if tail.strip():
             _check_no_nested_tool_line(tail)
             yield tail.strip()
@@ -687,7 +721,10 @@ class OpenAICompatibleAdapter(_SSEAdapter):
             ):
                 usage.clear()
             else:
-                usage.update(input=inputs, output=outputs)
+                details = reported.get("prompt_tokens_details") or {}
+                if isinstance(details, dict):
+                    usage.update(input=inputs, output=outputs, read=details.get("cached_tokens", 0),
+                                 creation=details.get("cache_write_tokens", 0))
 
 
 class AnthropicAdapter(_SSEAdapter):
@@ -705,7 +742,7 @@ class AnthropicAdapter(_SSEAdapter):
             "anthropic-version": "2023-06-01",
             "content-type": "application/json",
         }
-        content: list[dict[str, Any]] = []
+        content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
         if frame_jpeg:
             content.append(
                 {
@@ -717,13 +754,17 @@ class AnthropicAdapter(_SSEAdapter):
                     },
                 }
             )
-        content.append({"type": "text", "text": prompt})
+        # Only static system instructions, never the observation or request.
+        # https://platform.claude.com/docs/en/build-with-claude/prompt-caching
+        cacheable = (system and self.spec.full_name in CACHE_RATES
+                     and self.endpoint_url() == "https://api.anthropic.com/v1/messages")
         payload = {
             "model": self.spec.model,
             "max_tokens": _MAX_OUTPUT_TOKENS,
             "temperature": 0.0,
             "stream": True,
-            "system": system,
+            "system": [{"type": "text", "text": system,
+                        "cache_control": {"type": "ephemeral", "ttl": "5m"}}] if cacheable else system,
             "messages": [{"role": "user", "content": content}],
         }
         return headers, payload
@@ -746,7 +787,10 @@ class AnthropicAdapter(_SSEAdapter):
                 counts = [reported.get("input_tokens"), reported.get("cache_creation_input_tokens", 0),
                           reported.get("cache_read_input_tokens", 0)]
                 if all(type(count) is int and count >= 0 for count in counts):
-                    usage["input"] = sum(counts)
+                    creation = reported.get("cache_creation") or {}
+                    if (isinstance(creation, dict) and not creation.get("ephemeral_1h_input_tokens")
+                            and creation.get("ephemeral_5m_input_tokens", counts[1]) == counts[1]):
+                        usage.update(input=sum(counts), creation=counts[1], read=counts[2])
         elif chunk.get("type") == "message_delta" and isinstance(reported := chunk.get("usage"), dict):
             usage["output"] = reported.get("output_tokens")
 
@@ -796,7 +840,8 @@ class GeminiAdapter(_SSEAdapter):
         reported = chunk.get("usageMetadata")
         if isinstance(reported, dict):
             inputs, total = reported.get("promptTokenCount"), reported.get("totalTokenCount")
-            usage.update(input=inputs, output=total - inputs if type(inputs) is int and type(total) is int else None)
+            usage.update(input=inputs, read=reported.get("cachedContentTokenCount", 0),
+                         output=total - inputs if type(inputs) is int and type(total) is int else None)
 
 
 class SubscriptionPlannerAdapter(BaseAdapter):
@@ -1118,7 +1163,7 @@ class ModelRouter:
             submitted = False
             output_chars = 0
             count = 0
-            usage: tuple[int, int] | None = None
+            usage: tuple[int, int, int, int] | None = None
             managed_billing = index == 0 and self.subscription_provider_billing == adapter.spec.vendor
 
             def before_prompt() -> None:
@@ -1153,9 +1198,9 @@ class ModelRouter:
                 if output_chars > _MAX_OUTPUT_CHARS:
                     raise ValueError("Planner output too large")
 
-            def record_usage(inputs: int, outputs: int) -> None:
+            def record_usage(inputs: int, outputs: int, read: int, creation: int) -> None:
                 nonlocal usage
-                usage = inputs, outputs
+                usage = inputs, outputs, read, creation
 
             def account() -> None:
                 if usage is not None:
