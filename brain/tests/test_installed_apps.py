@@ -279,6 +279,24 @@ class PlannedMail(GeneralActFixture):
                 self.assertEqual(len(self.permits), 1)
                 self.assertEqual(self.s.last_app, "Mail")
 
+    async def test_opening_mail_cannot_prove_a_draft(self):
+        task = await self.run_goal(['open "Mail"', 'done "Draft ready"', "complete"],
+                                   [(launch("Mail", bundle="com.apple.mail"), [], "com.apple.mail", 2)],
+                                   "open Mail and draft a reply to Sam, don't send it")
+        self.assertEqual([c["kind"] for c in self.commands], ["open"])
+        self.assertEqual(task["status"], "unverified")
+
+    async def test_mail_launch_does_not_authorize_send(self):
+        refusal = dict(ok=False, verified=False, dispatch_certainty="not_sent", retryable=False)
+        task = await self.run_goal(['open "Mail"', "ax_press #1"],
+                                   [(launch("Mail", bundle="com.apple.mail"), [button(1, "Send")],
+                                     "com.apple.mail", 2), (refusal, [])],
+                                   "open Mail and send my draft")
+        self.assertEqual([c["kind"] for c in self.commands], ["open", "ax_press"])
+        self.assertEqual(self.commands[1]["args"]["review"], "required")
+        self.assertNotEqual(self.permits[0]["signature"], self.permits[1]["signature"])
+        self.assertNotEqual(task["status"], "completed")
+
     async def test_no_followup_after_invalid_mail_observation(self):
         for result, controls, app in (
             (verified("Foreground app verified"), None, "com.apple.mail"),

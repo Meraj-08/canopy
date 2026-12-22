@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 
 from .commands import Command, CommandKind as K, CommandParseError, GENERAL_STEPS, REVIEWED_GESTURES, parse_command
 from .decider import direct_only
-from .instant import DirectRequest, open_conflicts_with_request
+from .instant import DirectRequest, installed_app_name, open_conflicts_with_request
 from .dispatch import DispatchCertainty
 from .goal_check import (advance_step, task_steps, layout_complete, activation_targets, activation_verdict, allows_textedit_creation,
                          document_insertion, document_readback_matches, goal_activation_requirement,
@@ -809,6 +809,12 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 if cmd.kind == K.DONE or (repeated_open and not activation):
                     if not receipts or history[-1]["status"] != "verified":
                         return finish("unverified", "No verified actions")
+                    # A foreground receipt alone cannot prove a draft, even if
+                    # the planner and its reviewer both claim success.
+                    if (any(r["action"] == "open" and r["after"] == "com.apple.mail" for r in receipts)
+                            and all(r["action"] in {"open", "inspect", "verify"} for r in receipts)
+                            and (installed_app_name(goal) or "").casefold() != "mail"):
+                        return finish("unverified", "Mail opened. Check the app for the rest of your request.")
                     await cleanup.aclose()
                     turn.check_stream()
                     if session.stopped or asyncio.current_task().cancelling():
