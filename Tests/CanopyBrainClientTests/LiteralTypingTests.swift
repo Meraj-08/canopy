@@ -11,7 +11,7 @@ struct LiteralTypingTests {
     private enum Peer: CaseIterable {
         case planner, external, paired, lesson, missing, denied
 
-        var general: Bool {
+        @MainActor var general: Bool {
             DesktopActionExecutor.allowsGeneralActions(requested: self != .missing && self != .paired && self != .lesson,
                 granted: self != .missing && self != .denied, paired: self == .paired,
                 integration: self == .external ? .externalAgentUsesCanopy : .canopyUsesPlanner)

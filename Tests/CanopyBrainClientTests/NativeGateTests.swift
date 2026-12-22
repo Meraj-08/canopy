@@ -39,7 +39,8 @@ struct NativeGateTests {
             throw ExecutionBroker.Failure.unavailable
         }
         let authority = LiveExecutionAuthority(mode: .background)
-        try #require(authority.admit(startMonitor: { nil }))
+        let admitted = authority.admit(startMonitor: { nil })
+        try #require(admitted)
         let executor = DesktopActionExecutor(ownerToken: "token", authority: authority)
         executor.isolatedBroker = broker
         executor.generalActions = general
