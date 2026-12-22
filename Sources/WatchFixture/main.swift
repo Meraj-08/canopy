@@ -260,6 +260,8 @@ private final class Fixture: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     /// each scene has the shape it claims. It does not test Pip.
     func selfTest() {
         NSApp.finishLaunching()
+        // Accessibility lists only windows on the Space in front, even behind a full-screen app.
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         window.orderBack(nil)
         func read(_ node: AXUIElement, _ key: String) -> CFTypeRef? {
             var value: CFTypeRef?

@@ -39,7 +39,8 @@ struct PipWatchWindowTreeTests {
                                 backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.title = "Watch tree \(UUID().uuidString)"
-        if fullScreen { window.collectionBehavior = .fullScreenPrimary }
+        // Accessibility lists only windows on the Space in front.
+        window.collectionBehavior = [.canJoinAllSpaces, fullScreen ? .fullScreenPrimary : .fullScreenAuxiliary]
         window.orderBack(nil)
         // The window server lists a new window a little later, longest for the first one.
         let app = AXUIElementCreateApplication(getpid())
