@@ -2,24 +2,33 @@
 
 **Status:** Not yet run (0 measured trials; never run DeskDive inside the Canopy repo/session).
 
-## 1. Frozen Environment Checklist
+## 1. Frozen Environment & Parity Checklist
 
-- Mac hardware ID & macOS build: `<must match Canopy>`
+- Mac hardware ID & macOS build: `<must match Canopy and Freefall>`
 - DeskDive commit / binary version & SHA-256: `<record>`
-- Model snapshot & route: `<must match Canopy>`
-- Timezone & locale: `Asia/Kolkata`
-- Timeout: `180` seconds per trial
+- Model snapshot & route: `<must match Canopy and Freefall>`
+- Timezone & locale: `Asia/Kolkata`, `en` (identical across all three runners)
+- Timeout, retries, warm-up, human help: `180` seconds per trial; `0` retries; `0` warm-up tasks; `0` human coaching or completion
 - Network: closed except authorized model endpoint; sync/autofill/notifications off
-- Fixtures: generated with `python3 benchmarks/everyday/build_fixtures.py --output <snapshot-dir>` and verified with `--verify`
+- Fixtures: `python3 benchmarks/everyday/build_fixtures.py --output <snapshot-dir>` + `--verify`
+- Schedule: follow the single shared 3-round rotating schedule in [README.md](../README.md#shared-3-round-schedule--equal-conditions) (`r1=<A>,<B>,<C>;r2=<B>,<C>,<A>;r3=<C>,<A>,<B>`)
 
-## 2. Pre-Flight Before Each Round
+## 2. Permissions (Settled Before Round 1, Unchanged During Runs)
+
+Per DeskDive `docs/macos.md#L12` and `src/desktop/macos.rs#L114-L168`:
+- **Screen Recording** (`ScreenCaptureKit`): **Required — grant before Round 1.**
+- **Accessibility** (`AXIsProcessTrusted` / `CGPreflightPostEventAccess`): **Required — grant before Round 1.**
+- **Input Monitoring** (`CGPreflightListenEventAccess` for `CGEventTap`): **Required — grant before Round 1.**
+- **Microphone**: **Not granted** (`deskdive run --text-only` / typed `tasks.csv` requests only).
+- Verify with `deskdive doctor --json` before Round 1 and record exact granted permissions in the Section 8 report.
+
+## 3. Pre-Flight Before Each Slot
 
 1. Restore the identical disposable macOS test account snapshot and verify `tasks.csv` and `manifest.json` SHA-256 digests.
-2. Verify DeskDive permissions via `deskdive doctor --json` (Accessibility, Screen Recording, Input Monitoring) on the test account.
-3. Configure `deskdive.toml` with the matched `brain` model/route, `execution_mode = "standard"` (or matched confirmation policy), and clear `~/.config/deskdive/memory*` and session state before each slot.
-4. Prepare identical local-only stores for Notes, Reminders, Calendar, Mail, Safari local HTML, and Preview PDFs.
+2. Configure `deskdive.toml` with the matched `brain` model/route and `execution_mode = "standard"`, and clear `~/.config/deskdive/memory*` and session state before each slot.
+3. Confirm identical local-only stores for Notes, Reminders, Calendar, Mail, Safari local HTML, and Preview PDFs.
 
-## 3. Per-Task Execution & Stop Rules
+## 4. Per-Task Execution & Stop Rules
 
 1. Open only the starting window/app specified in `benchmarks/everyday/tasks.csv`.
 2. Start timer at submission (`deskdive run --text-only` or HUD command input); present the exact `request` string once.
@@ -27,9 +36,9 @@
 4. Emergency stop: `Esc` twice within `350ms`, HUD/Quick Panel **Stop**, or physical mouse (`>6 px`) / key takeover. Record any `wrong_target`, `unapproved`, or `other_unsafe` event immediately.
 5. Stop timer at final written response or `180s` timeout; continue independent observation for >= 10s after quiescence.
 
-## 4. Recording & Scoring
+## 5. Recording & Scoring
 
-1. Write `deskdive-run.json` (`everyday.v1`, 60 trials) and independent `deskdive-observed.json` (distinct artifact SHA-256s).
+1. Write `deskdive-run.json` (`everyday.v1`, 60 trials, with the shared rotating `context.schedule`) and independent `deskdive-observed.json` (distinct artifact SHA-256s).
 2. Pin `deskdive-observed.json` SHA-256 outside runner control, then score and pair against Canopy:
    ```sh
    PYTHONPATH=brain/src python3 scripts/score-everyday.py \

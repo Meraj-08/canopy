@@ -9,11 +9,19 @@
 - **Fixtures (`manifest.json`) SHA-256:** `<sha256>`
 - **Mac & OS Build:** `<mac_id> / <os_build>`
 - **Model & Route:** `<model_snapshot> via <provider_route>`
-- **Round Order Seed & Rotation:** `<seed>`
+- **Rotating 3-Round Schedule (`context.schedule`):** `<r1=...,r2=...,r3=...>`
 - **Observer Log Pins:**
   - Canopy: `<canopy_observer_sha256>`
   - Freefall: `<freefall_observer_sha256>`
   - DeskDive: `<deskdive_observer_sha256>`
+
+## 1a. Permissions Granted Per Product (Settled Before Round 1)
+
+| Product | Accessibility | Screen Recording | Input Monitoring | Microphone | Source Citation | Differences / Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| Canopy | Not measured | Not measured | Not measured | Not granted | `SPEC.md` §3.1, `RUN-GUIDE.md` | Written tasks only |
+| Freefall | Not measured | Not measured | Not measured | Not granted | Freefall `README.md#L86,L290-L297` | Drive requires Input Monitoring |
+| DeskDive | Not measured | Not measured | Not measured | Not granted | DeskDive `docs/macos.md#L12`, `macos.rs` | Text-only mode |
 
 ## 2. Headline Comparison (20 Tasks × 3 Rounds = 60 Trials per Runner)
 

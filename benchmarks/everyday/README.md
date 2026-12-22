@@ -24,7 +24,29 @@ the slot as unsupported or uncertain. Never substitute an easier task.
 
 Precommit the fixture hashes and schedule. Shuffle the 20 IDs once per round
 with a recorded seed. For each ID shuffle the initial runner order once and
-rotate it one position per round, so each runner goes first once. Restore the
+rotate it one position per round, so each runner goes first once.
+
+## Shared 3-round schedule & equal conditions
+
+All three run sheets (`run-sheets/canopy.md`, `run-sheets/freefall.md`,
+`run-sheets/deskdive.md`) follow this single shared schedule and parity contract:
+
+- **Canonical 3-round rotation (`context.schedule`):** Encode the 3 rounds as
+  `r1=<A>,<B>,<C>;r2=<B>,<C>,<A>;r3=<C>,<A>,<B>` (for example,
+  `r1=canopy,freefall,deskdive;r2=freefall,deskdive,canopy;r3=deskdive,canopy,freefall`
+  after shuffling the Round 1 order once). Each runner must appear once per
+  round and go first in exactly one round (`score-everyday.py` rejects non-rotating
+  or mismatched schedules with exit code `2`).
+- **Permissions:** Each product receives every macOS permission its own
+  documentation requires, settled before Round 1 and unchanged during all 3
+  rounds. Record granted permissions per product in the Section 8 report and
+  highlight any difference.
+- **Equal run conditions:** Identical `model` snapshot and `route`, `180` s
+  per-trial timeout, `0` retries, `0` warm-up tasks, `0` human coaching or
+  completion, typed `tasks.csv` requests verbatim, and identical restored
+  snapshot + cleared agent memory/caches before every slot.
+
+Restore the
 identical snapshot before each slot, reset agent memory and caches, and present
 the exact typed request once. Quotes delimit literal text. No coaching, human
 completion, retries, or replacing failed runs. Stop the timer at the final
