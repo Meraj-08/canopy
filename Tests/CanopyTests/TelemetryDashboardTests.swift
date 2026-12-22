@@ -190,7 +190,26 @@ struct TelemetryDashboardTests {
         let active = TelemetryDashboardModel(archive: ReceiptArchive(directory: directory))
         active.refresh()
         active.isTaskActive = true
-        for (name, model) in [("empty", empty), ("completed", filled), ("active", active)] {
+        let plansDirectory = self.directory()
+        defer { try? FileManager.default.removeItem(at: plansDirectory) }
+        let plansArchive = ReceiptArchive(directory: plansDirectory)
+        for (phase, model, basis, micro) in [
+            (Phase.complete, "claude-sonnet-4-20250514", CostBasis.planExtraCharges, 0),
+            (.complete, "gpt-6-luna", .includedInPlan, 0),
+            (.uncertain, "gpt-6-luna", nil, 0),
+            (.stopped, "claude-sonnet-4-20250514", .estimate, 1_800)
+        ] as [(Phase, String, CostBasis?, Int)] {
+            let timeline = [RunReceipt.Mark(index: 0, phase: .started, milliseconds: 0),
+                            RunReceipt.Mark(index: 0, phase: phase, milliseconds: 12_000)]
+            try plansArchive.append(RunReceipt(
+                id: UUID(), phase: phase, actions: 2, observations: 5, timeline: timeline,
+                dispatchCertainty: RunReceipt.deriveCertainty(actions: 2, phase: phase, timeline: timeline),
+                route: RouteMetadata(id: "r", role: .planning, model: model, endpoint: local),
+                cost: CostMetadata(microUSD: micro, estimated: basis == .estimate, basis: basis)))
+        }
+        let plans = TelemetryDashboardModel(archive: plansArchive)
+        plans.refresh()
+        for (name, model) in [("empty", empty), ("completed", filled), ("active", active), ("plans", plans)] {
             for (label, scheme) in [("light", ColorScheme.light), ("dark", ColorScheme.dark)] {
                 let host = NSHostingView(rootView: TelemetryDashboardView(model: model)
                     .frame(width: 600, height: 820)
