@@ -4,14 +4,16 @@ import CanopyBrainClient
 import SwiftUI
 
 /// Concise permission rows. Allowed ones fold to a line. The first missing
-/// row carries the button. Nothing is requested until that button is pressed,
-/// and returning from System Settings only rereads status.
+/// row carries the button. Nothing is requested until that button is pressed.
+/// While the page is open it only rereads status.
 @MainActor
 public struct SetupPermissionsPage: View {
     @ObservedObject public var model: FirstRunSetupModel
+    @SetupState private var asked: Set<CanopyPermission> = []
     private let openSettings: (URL) -> Void
     private let microphoneAccessOverride: SetupMicrophoneAccess?
-    private let requestMicrophone: () async -> Bool
+    private let ask: (CanopyPermission) async -> Void
+    private let history: PermissionGrantHistory
 
     public init(model: FirstRunSetupModel) {
         self.init(
@@ -20,9 +22,8 @@ public struct SetupPermissionsPage: View {
                 _ = NSWorkspace.shared.open(url)
             },
             microphoneAccess: nil,
-            requestMicrophone: {
-                await AVCaptureDevice.requestAccess(for: .audio)
-            }
+            ask: { await PermissionManager.ask(for: $0) },
+            history: PermissionGrantHistory()
         )
     }
 
@@ -30,34 +31,38 @@ public struct SetupPermissionsPage: View {
         model: FirstRunSetupModel,
         openSettings: @escaping (URL) -> Void,
         microphoneAccess: SetupMicrophoneAccess?,
-        requestMicrophone: @escaping () async -> Bool
+        ask: @escaping (CanopyPermission) async -> Void,
+        history: PermissionGrantHistory
     ) {
         self.model = model
         self.openSettings = openSettings
         self.microphoneAccessOverride = microphoneAccess
-        self.requestMicrophone = requestMicrophone
+        self.ask = ask
+        self.history = history
     }
 
     public var body: some View {
-        let grants = SetupPermissionActions.primaryOrder.map { model.permissions.isGranted($0) }
+        let needed = SetupPermissionActions.needed(model.inputPreferences)
+        let grants = needed.map { model.permissions.isGranted($0) }
         let focus = SetupPermissionFocus.rows(grants)
         let access = microphoneAccess
+        let count = "\(SetupPermissionActions.allowedCount(needed, model.permissions)) of \(needed.count)"
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("\(SetupPermissionActions.allowedCount(model.permissions)) of 3 allowed")
+                Text("\(count) allowed")
                     .font(.callout.weight(.medium))
                     .foregroundStyle(.secondary)
-                    .accessibilityLabel("\(SetupPermissionActions.allowedCount(model.permissions)) of 3 system permissions allowed")
+                    .accessibilityLabel("\(count) needed permissions allowed")
                 Spacer()
                 Button("Recheck") { model.refreshPermissions() }
                     .accessibilityHint("Refreshes permission status without requesting access.")
             }
 
-            ForEach(Array(SetupPermissionActions.primaryOrder.enumerated()), id: \.element.id) { index, permission in
+            ForEach(Array(needed.enumerated()), id: \.element.id) { index, permission in
                 if focus[index] == .done {
                     foldedRow(permission)
                 } else {
-                    openRow(permission, access: access)
+                    openRow(permission, access: access, isCurrent: focus[index] == .current)
                 }
             }
 
@@ -69,14 +74,22 @@ public struct SetupPermissionsPage: View {
             DisclosureGroup {
                 advancedSettings
             } label: {
-                Text("Advanced permission settings")
+                Text("Optional features and their permissions")
                     .font(.callout.weight(.semibold))
             }
-            .accessibilityHint("Shows camera, Drive, and the separate opt-ins. Opening it changes nothing.")
+            .accessibilityHint("Shows Drive, screen images, microphone and camera. Opening it changes nothing.")
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             model.refreshPermissions()
+        }
+        .onChange(of: model.permissions, initial: true) { _, now in history.record(now) }
+        .task {
+            // The switch is flipped in System Settings, while Canopy is in the background.
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                model.updatePermissionsIfChanged()
+            }
         }
     }
 
@@ -92,9 +105,9 @@ public struct SetupPermissionsPage: View {
 
     private func limitNote(granted: Bool) -> String {
         if granted {
-            return "Microphone use still requires a separate choice on the Voice page."
+            return "Everything your chosen features need is allowed."
         }
-        return "If macOS asks you to restart Canopy, setup resumes here."
+        return "Canopy asks for one permission at a time, and only when you press Allow. Canopy is the only app that needs them."
     }
 
     private func foldedRow(_ permission: CanopyPermission) -> some View {
@@ -103,26 +116,31 @@ public struct SetupPermissionsPage: View {
                 Image(systemName: icon(permission))
                     .frame(width: 22)
                     .accessibilityHidden(true)
-                Text(permission.rawValue)
+                Text(permission.settingsName)
                     .font(.body.weight(.semibold))
                 Spacer()
-                Text("Allowed")
+                Text(limitedToChosenApps(permission) ? "Only apps you chose" : "Allowed")
                     .font(.callout.weight(.semibold))
                     .foregroundStyle(.green)
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(permission.rawValue): allowed")
+        .accessibilityLabel("\(permission.settingsName): \(limitedToChosenApps(permission) ? "allowed only for apps you chose" : "allowed")")
     }
 
-    private func openRow(_ permission: CanopyPermission, access: SetupMicrophoneAccess) -> some View {
+    private func limitedToChosenApps(_ permission: CanopyPermission) -> Bool {
+        permission == .accessibility && model.permissions.accessibilityChosenAppsOnly
+    }
+
+    private func openRow(_ permission: CanopyPermission, access: SetupMicrophoneAccess, isCurrent: Bool) -> some View {
         let action = SetupPermissionActions.button(
             permission: permission,
             granted: false,
+            asked: asked.contains(permission),
             microphone: access,
             canPromptMicrophone: Bundle.main.object(forInfoDictionaryKey: "NSMicrophoneUsageDescription") != nil
         )
-        return SetupRowCard() {
+        return SetupRowCard(emphasized: isCurrent) {
             HStack(alignment: .center, spacing: 9) {
                 Image(systemName: icon(permission))
                     .font(.body.weight(.semibold))
@@ -130,8 +148,9 @@ public struct SetupPermissionsPage: View {
                     .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.06)))
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(permission.rawValue)
+                    Text(permission.settingsName)
                         .font(.body.weight(.semibold))
+                        .fixedSize(horizontal: false, vertical: true)
                     Text(why(permission))
                         .font(.callout)
                         .foregroundStyle(.secondary)
@@ -141,13 +160,27 @@ public struct SetupPermissionsPage: View {
                             .font(.callout.weight(.semibold))
                             .fixedSize(horizontal: false, vertical: true)
                     }
+                    if history.belongsToOlderBuild(permission, in: model.permissions) {
+                        Text(SetupPermissionActions.olderBuildNote(permission))
+                            .font(.callout.weight(.semibold))
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else if asked.contains(permission) {
+                        Text(SetupPermissionActions.nextStep(permission))
+                            .font(.callout.weight(.semibold))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if asked.contains(permission) {
+                        Button("Ask again") { perform(.ask, permission: permission) }
+                            .buttonStyle(.link)
+                            .accessibilityHint(SetupPermissionActions.hint(for: .ask, permission: permission))
+                    }
                 }
                 Spacer(minLength: 0)
-                Text("Not allowed")
+                Text(isCurrent ? "Not allowed" : "Next")
                     .font(.callout.weight(.semibold))
                     .foregroundStyle(.secondary)
-                    .accessibilityLabel("\(permission.rawValue): not allowed yet")
-                if let action {
+                    .accessibilityLabel("\(permission.settingsName): not allowed yet")
+                if isCurrent, let action {
                     Button(SetupPermissionActions.title(for: action)) {
                         perform(action, permission: permission)
                     }
@@ -161,16 +194,14 @@ public struct SetupPermissionsPage: View {
     @ViewBuilder
     private var advancedSettings: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Opt-ins stay off until you turn them on. A toggle does not prompt macOS or move the pointer.")
+            Text("Turning one on adds the permission it needs to the list above. A toggle does not prompt macOS or move the pointer.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            optInToggle("AX read access", detail: "Reads controls only. Separate from Drive.", key: \.axReadOptIn)
             optInToggle("Screen images", detail: "Approved windows only. Password managers stay excluded.", key: \.screenImagesOptIn)
             optInToggle("Camera", detail: "Participant-consented tasks only.", key: \.cameraOptIn)
             optInToggle("Drive input authority", detail: "Saved preference for real pointer and keyboard control. Practice does not change this switch.", key: \.inputAuthorityOptIn)
-            extraRow(.camera)
-            extraRow(.inputMonitoring)
+            if !model.inputPreferences.microphoneOptIn { microphoneRow }
         }
         .padding(.top, 6)
     }
@@ -196,29 +227,34 @@ public struct SetupPermissionsPage: View {
         .accessibilityHint("Saves this opt-in on the setup model. Does not request a system permission.")
     }
 
-    private func extraRow(_ permission: CanopyPermission) -> some View {
-        let granted = model.permissions.isGranted(permission)
+    /// Voice is chosen on the next page, so this row never blocks setup.
+    private var microphoneRow: some View {
+        let granted = model.permissions.microphone
+        let action = SetupPermissionActions.button(
+            permission: .microphone, granted: granted, microphone: microphoneAccess,
+            canPromptMicrophone: Bundle.main.object(forInfoDictionaryKey: "NSMicrophoneUsageDescription") != nil
+        )
         return HStack(spacing: 8) {
-            Text(permission.rawValue)
-                .font(.callout.weight(.semibold))
-            Text(granted ? "Allowed" : "Not yet")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(granted ? .green : .secondary)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Microphone").font(.callout.weight(.semibold))
+                Text("Only for voice, which you choose on the next page.").font(.caption).foregroundStyle(.secondary)
+            }
             Spacer()
-            if !granted {
-                Button("Open Settings") {
-                    openSettings(permission.systemSettingsURL)
-                }
-                .accessibilityHint(SetupPermissionActions.hint(for: .openSettings, permission: permission))
+            if granted {
+                Text("Allowed").font(.caption.weight(.semibold)).foregroundStyle(.green)
+            } else if let action {
+                Button(SetupPermissionActions.title(for: action)) { perform(action, permission: .microphone) }
+                    .accessibilityHint(SetupPermissionActions.hint(for: action, permission: .microphone))
             }
         }
     }
 
     private func perform(_ action: SetupPermissionButton, permission: CanopyPermission) {
         switch action {
-        case .allowMicrophone:
+        case .ask, .allowMicrophone:
             Task { @MainActor in
-                _ = await requestMicrophone()
+                await ask(permission)
+                asked.insert(permission)
                 model.refreshPermissions()
             }
         case .recheck:
@@ -241,15 +277,15 @@ public struct SetupPermissionsPage: View {
     private func why(_ permission: CanopyPermission) -> String {
         switch permission {
         case .accessibility:
-            "Reads buttons and window structure. It does not move the pointer."
+            "Lets Pip read and use controls in the app in front. Guide, Background, Drive and Watch need it. macOS will warn that this is broad access. You can limit it to chosen apps there."
         case .screenRecording:
-            "Sees an approved window after screen images are opted in."
+            "Lets Pip see a window you share. Only for screen images."
         case .microphone:
             "Hears you only after the Voice page opts in. Replies stay written."
         case .camera:
             "Optional camera for a task you consent to."
         case .inputMonitoring:
-            "Watches for the Stop keys when Drive is on."
+            "Lets Drive stop when you take over the mouse or press Esc twice. Only for Drive."
         }
     }
 }

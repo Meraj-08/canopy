@@ -951,6 +951,8 @@ def build_canopy_mcp_server_entry(
     executable = python_executable or sys.executable
     env_entries: list[dict[str, str]] = [
         {"name": "CANOPY_MCP_TOKEN", "value": cleaned},
+        # A bytecode cache inside a bundled runtime would break the app's signature.
+        {"name": "PYTHONDONTWRITEBYTECODE", "value": "1"},
     ]
     src_path = brain_source_path or str(Path(__file__).resolve().parents[1])
     if src_path:

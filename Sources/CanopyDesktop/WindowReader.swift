@@ -10,7 +10,7 @@ public enum WindowReader {
         public var errorDescription: String? {
             switch self {
             case .unsupported: "Reading is available for TextEdit and Preview only."
-            case .permission: "Reading requires Accessibility access for Canopy."
+            case .permission: "Reading requires Accessibility access. Allow it in Canopy Setup."
             case .inactive: "Add Open TextEdit or Open Preview on the line before Read to bring the document forward."
             case .unsafe: "Close dialogs and leave protected fields before reading."
             case .changed: "The document or its visible text changed. Inspect it before retrying."

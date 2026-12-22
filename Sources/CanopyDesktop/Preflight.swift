@@ -50,7 +50,7 @@ public enum Preflight {
             }
             func requireAccessibility() {
                 if !environment.accessibility {
-                    report("Enable Accessibility for Canopy in System Settings before running.", blocked: true)
+                    report("Allow Accessibility for Canopy in Canopy Setup before running.", blocked: true)
                 }
             }
             func activate(_ app: MacApp) {

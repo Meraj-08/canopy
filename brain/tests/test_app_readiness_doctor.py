@@ -146,7 +146,7 @@ class TestAppReadinessDoctor(unittest.TestCase):
             rendered = doctor_readiness.format_combined_doctor_report(report)
             serialized = json.dumps(report)
             self.assertIn("Terminal", rendered)
-            self.assertIn("System Settings > Privacy & Security > Accessibility", rendered)
+            self.assertIn("System Settings > Privacy & Security > System & App Protection Override", rendered)
             self.assertIn("System Settings > Keyboard > Keyboard Shortcuts > Input Sources", rendered)
             self.assertNotIn(secret, rendered)
             self.assertNotIn(secret, serialized)

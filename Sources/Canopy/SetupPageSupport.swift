@@ -22,26 +22,48 @@ enum SetupMicrophoneAccess: Equatable, Sendable {
 }
 
 enum SetupPermissionButton: Equatable, Sendable {
+    /// macOS shows its own dialog and offers Canopy by name, so nobody has to find the app file.
+    case ask
     case allowMicrophone
     case recheck
     case openSettings
 }
 
 enum SetupPermissionActions {
-    static let primaryOrder: [CanopyPermission] = [.accessibility, .screenRecording, .microphone]
+    /// Only what the chosen features use. Guide, Background, Drive and Watch all need Accessibility.
+    static func needed(_ inputs: InputModalityPreferences) -> [CanopyPermission] {
+        var needed: [CanopyPermission] = [.accessibility]
+        if inputs.inputAuthorityOptIn { needed.append(.inputMonitoring) }
+        if inputs.screenImagesOptIn { needed.append(.screenRecording) }
+        if inputs.microphoneOptIn { needed.append(.microphone) }
+        if inputs.cameraOptIn { needed.append(.camera) }
+        return needed
+    }
 
-    static func allowedCount(_ permissions: PermissionSnapshot) -> Int {
-        primaryOrder.filter { permissions.isGranted($0) }.count
+    static func allowedCount(_ needed: [CanopyPermission], _ permissions: PermissionSnapshot) -> Int {
+        needed.filter { permissions.isGranted($0) }.count
+    }
+
+    /// What to do in System Settings once macOS has been asked.
+    static func nextStep(_ permission: CanopyPermission) -> String {
+        let step = permission.allowStep + " This page updates by itself."
+        return permission.mayNeedReopen
+            ? step + " If it still says Not allowed, quit and reopen Canopy." : step
+    }
+
+    static func olderBuildNote(_ permission: CanopyPermission) -> String {
+        "macOS still lists an older Canopy build. In \(permission.settingsName), remove that Canopy entry, then press Ask again."
     }
 
     static func button(
         permission: CanopyPermission,
         granted: Bool,
+        asked: Bool = false,
         microphone: SetupMicrophoneAccess,
         canPromptMicrophone: Bool
     ) -> SetupPermissionButton? {
         guard !granted else { return nil }
-        guard permission == .microphone else { return .openSettings }
+        guard permission == .microphone else { return asked ? .openSettings : .ask }
         switch microphone {
         case .notDetermined: return canPromptMicrophone ? .allowMicrophone : .openSettings
         case .authorized: return .recheck
@@ -65,7 +87,7 @@ enum SetupPermissionActions {
 
     static func title(for button: SetupPermissionButton) -> String {
         switch button {
-        case .allowMicrophone: "Allow"
+        case .ask, .allowMicrophone: "Allow"
         case .recheck: "Recheck"
         case .openSettings: "Open Settings"
         }
@@ -73,12 +95,14 @@ enum SetupPermissionActions {
 
     static func hint(for button: SetupPermissionButton, permission: CanopyPermission) -> String {
         switch button {
+        case .ask:
+            "macOS asks first. Then you allow Canopy under \(permission.settingsName)."
         case .allowMicrophone:
             "macOS asks once. Canopy does not turn microphone input on from this button."
         case .recheck:
             "Reads the current permission again. Does not prompt or send anything."
         case .openSettings:
-            "Opens Privacy & Security for \(permission.rawValue). Turn on Canopy there, then return."
+            "Opens Privacy & Security for \(permission.settingsName). Allow Canopy there, then return."
         }
     }
 }

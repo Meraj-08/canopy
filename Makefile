@@ -1,4 +1,4 @@
-.PHONY: app brain test test-brain test-swift test-clients test-dmg dmg dmg-verify demo serve mcp doctor bench local-dev-sign local-dev-app
+.PHONY: app brain test test-brain test-swift test-clients test-dmg dmg dmg-verify demo serve mcp doctor bench local-dev-sign local-dev-app local-signing local-app
 
 brain:
 	python3 -m venv .venv
@@ -36,6 +36,13 @@ local-dev-sign:
 
 local-dev-app:
 	@python3 "$(CURDIR)/scripts/local-dev-identity.py" --build
+
+# One self-signed identity in its own keychain, for this Mac only.
+local-signing:
+	@python3 "$(CURDIR)/scripts/local-signing.py" create
+
+local-app:
+	@python3 "$(CURDIR)/scripts/local-signing.py" build
 
 demo:
 	PYTHONPATH=brain/src python3 -m canopy_brain.cli demo
