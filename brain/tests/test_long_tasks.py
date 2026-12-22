@@ -91,6 +91,16 @@ class LongTasks(GeneralActFixture):
         self.assertIn("No task progress", task["summary"])
         self.assertEqual(len(self.commands), 10)
 
+    async def test_stationary_press_sequence_stops_before_ten(self):
+        controls = [button(i, f"Section {i}") for i in range(1, 16)]
+        self.s.update_elements(controls)
+        goal = " then ".join(f'press "Section {i}"' for i in range(1, 16))
+        task = await self.run_goal([f"ax_press #{i}" for i in range(1, 16)],
+                                   [(sent(changed=False), controls)] * 15, goal)
+        self.assertIn("Repeated screen", task["summary"])
+        self.assertEqual(len(self.commands), 5)
+        self.assertFalse(any(step["done"] for step in task["steps"]))
+
     async def test_same_control_change_keeps_press_sequence_alive_without_checking_it_off(self):
         controls = [button(i, f"Section {i}") for i in range(1, 16)]
         self.s.update_elements(controls)
