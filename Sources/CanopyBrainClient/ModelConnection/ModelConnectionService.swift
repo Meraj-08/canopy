@@ -42,7 +42,7 @@ public actor ModelConnectionService {
                 verified_local: verifiedLocal,
                 saved_api_model: savedAPIModel?.providerSpec
             )
-            let data = try await Self.run(request, root: root)
+            let data = try await Self.run(request, root: root, module: "canopy_brain.connections")
             try Task.checkCancellation()
             do {
                 return try ModelConnectionReport(data: data, request: request, answered: answered)
@@ -74,20 +74,25 @@ public actor ModelConnectionService {
         }
     }
 
-    private static func run(_ request: ConnectionRequest, root: URL) async throws -> Data {
+    static func run<Request: Encodable & Sendable>(
+        _ request: Request, root: URL, module: String,
+        configure: @Sendable (Process) throws -> Void = { _ in }
+    ) async throws -> Data {
         let input = try JSONEncoder().encode(request)
         guard input.count <= 65536 else { throw ModelConnectionError.requestTooLarge }
         let plan = try BrainProcessManager.makeLaunchPlan(repoRoot: root)
         let process = Process()
         process.executableURL = URL(fileURLWithPath: plan.executablePath)
         process.arguments = (plan.executablePath == "/usr/bin/env" ? ["python3"] : []) +
-            ["-m", "canopy_brain.connections"]
+            ["-m", module]
         process.currentDirectoryURL = root
         process.environment = PlannerProviderUtility.helperEnvironment(for: plan)
         let stdin = Pipe(), stdout = Pipe()
         process.standardInput = stdin
         process.standardOutput = stdout
         process.standardError = FileHandle.nullDevice
+        try Task.checkCancellation()
+        try configure(process)
         try Task.checkCancellation()
         try process.run()
         let stop: @Sendable () -> Void = {
