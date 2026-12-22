@@ -23,7 +23,8 @@ class T(GeneralActFixture):
         self.s.update_elements(c)
         task = await self.run_goal(["ax_press #1", "ax_press #2", 'done "x"', "complete"],
             [(sent(), c), (verified(), c)], goal="Follow this account")
-        print("REVIEWER PROMPT", self.prompts[-1]); print("TASK", task["status"], task["summary"])
+        self.assertEqual([s["action"] for s in self.prompts[-1]["unproven_steps"]], ["ax_press"])
+        self.assertIn("could not prove", task["summary"])
         self.assertNotEqual(task["status"], "completed")
     async def test_brain_gate_for_leaky_labels(self):
         for l in ["Make public", "Close account", "Deactivate account", "Unmute", "Opt out", "Follow"]:
@@ -32,4 +33,5 @@ class T(GeneralActFixture):
             self.s.stream_guard.release(parse_command("ax_press #1"))
             self.outcomes = [(sent(), None)]
             await self.s.process_command(parse_command("ax_press #1"), provider_name="local:fixture")
-            print("BRAIN", l, self.commands[-1]["args"])
+            # The Mac decides these. The Brain may add a question and can send nothing else about risk.
+            self.assertIn(self.commands[-1]["args"], ({}, {"review": "required"}), l)

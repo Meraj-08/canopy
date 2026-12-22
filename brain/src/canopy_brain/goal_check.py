@@ -186,7 +186,9 @@ clause indices whose full dictated text matched exactly.
 A verified text mutation with literal_in_goal=true used a substring of the request.
 Only matching_literal_ids identify exact quoted values, numbered from zero in order.
 Require the correct app, direction, value and sequence for each effect. Filling a
-search field does not prove that a search ran. Do not infer success from intent."""
+search field does not prove that a search ran. Do not infer success from intent.
+unproven_steps, when present, lists inputs that were sent without proof of their
+result. They are never evidence. If the goal depends on one, answer incomplete."""
 
 
 def receipt(
@@ -280,15 +282,17 @@ def receipt(
 
 
 async def verify_goal(session: BrainSession, goal: str, receipts: list[dict],
-                      redactions: dict) -> tuple[bool, float]:
+                      redactions: dict, unproven: list[dict] | None = None) -> tuple[bool, float]:
     """Require a fresh, separate assessment. Its output is never parsed as an action."""
     if not _evidence_covers_goal(goal, receipts, session.active_app):
         return False, 0
     activation = activation_verdict(goal, receipts, session.active_app)
     if activation is not None:
         return activation, 0
-    prompt = json.dumps(dict(goal=goal, receipts=receipts, final_app=session.active_app),
-                        ensure_ascii=False)
+    facts = dict(goal=goal, receipts=receipts, final_app=session.active_app)
+    if unproven:
+        facts["unproven_steps"] = unproven
+    prompt = json.dumps(facts, ensure_ascii=False)
     # Only the current, explicitly shared observation can support visual verification.
     frame = (
         session.latest_frame_jpeg

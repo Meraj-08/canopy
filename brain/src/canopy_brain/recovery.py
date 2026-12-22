@@ -502,7 +502,10 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         return finish("stopped", "Stopped")
                     if (session._subscription_snapshot() != snapshot or session.current_capture_binding() != binding):
                         return finish("stale", "Observation changed before goal verification")
-                    passed, latency = await verify_goal(session, goal, receipts, redactions)
+                    passed, latency = await verify_goal(
+                        session, goal, receipts, redactions,
+                        [dict(action=h["action"], evidence=h["evidence"]) for h in history
+                         if h.get("status") == "dispatched"])
                     inference += latency
                     active_turn_ctx.setdefault("external_intervals", {})["goal_verification_ms"] = {
                         "clock_origin": "provider.reported",
@@ -515,7 +518,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                             revision != session.observation_id or session.observation_invalidated.is_set()
                             or session.current_capture_binding() != binding):
                         return finish("stale", "Observation changed during goal verification")
-                    if not passed and sent:
+                    if sent:
+                        # No verdict on the proven steps can prove the others.
                         return finish("dispatched", sent_summary(sent))
                     if not passed:
                         return finish("unverified", "Verified steps do not establish the full goal")
@@ -753,7 +757,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                                                 readback_matched=True))
                     else:
                         receipts.append(receipt(cmd, app, session.active_app, safe, goal))
-                    if (activation and activation_verdict(goal, receipts, session.active_app)
+                    if (activation and not sent and activation_verdict(goal, receipts, session.active_app)
                             and not challenge_visible(session.elements)):
                         return finish("completed", f"Verified requested order of {len(activation[0])} applications")
                 history.append(dict(action=cmd.kind.value, ref=cmd.element_ref, status=result["status"],
