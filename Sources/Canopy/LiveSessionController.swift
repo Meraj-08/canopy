@@ -1280,10 +1280,9 @@ final class LiveSessionController: ObservableObject {
 
     func shutdownOnQuit() {
         emergencyStop(reason: "Shutting down", interrupted: true)
-        Task {
-            await claudeExternalAgent.stopSession(liveSession: self)
-            await processManager.stop()
-        }
+        Task { await claudeExternalAgent.stopSession(liveSession: self) }
+        // The app exits as soon as this returns, so a Task would never get to stop the brain.
+        processManager.stopForQuit()
     }
 
     // MARK: - Private
@@ -1560,8 +1559,9 @@ final class LiveSessionController: ObservableObject {
                     ? preferred?.routeID : nil
             )
             let brainAlreadyRunning = await processManager.isRunning
-            let activePlan = await processManager.activePlan
-            if needsManagedLaunch(running: brainAlreadyRunning, active: activePlan, requested: plan) {
+            // Compare what was asked for: the brain may be on another port because this one was busy.
+            let runningPlan = await processManager.requestedPlan
+            if needsManagedLaunch(running: brainAlreadyRunning, active: runningPlan, requested: plan) {
                 try Task.checkCancellation()
                 try await processManager.start(plan: plan, secrets: keychain)
                 try Task.checkCancellation()

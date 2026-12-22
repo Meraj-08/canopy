@@ -26,6 +26,7 @@ let package = Package(
         .target(name: "CanopyOverlay"),
         .testTarget(name: "CanopyOverlayTests", dependencies: ["CanopyOverlay"]),
         .executableTarget(name: "FieldNotes"),
+        .executableTarget(name: "WatchFixture"),
         .executableTarget(
             name: "Canopy",
             dependencies: [

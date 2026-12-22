@@ -107,7 +107,7 @@ public enum PlannerProviderUtility {
             let permitted = ["HOME", "PATH", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "XDG_CONFIG_HOME"]
             var environment = ProcessInfo.processInfo.environment.filter { permitted.contains($0.key) }
             environment["PYTHONPATH"] = plan.brainSourcePath
-            process.environment = environment
+            process.environment = BrainProcessManager.pythonEnvironment(environment, executablePath: plan.executablePath)
             let output = Pipe()
             process.standardOutput = output
             process.standardError = FileHandle.nullDevice
