@@ -71,7 +71,7 @@ def _provider_environment() -> dict[str, str]:
         "DBUS_SESSION_BUS_ADDRESS", "SYSTEMROOT", "WINDIR", "APPDATA",
         "LOCALAPPDATA", "USERPROFILE",
     }
-    return {key: value for key, value in os.environ.items() if key.upper() in permitted}
+    return {key: value for key in permitted if (value := os.environ.get(key)) is not None}
 
 
 def make_adapter(route_id: str) -> SubscriptionAdapter:
