@@ -224,13 +224,14 @@ async def _subscription(route: Route, check: str | None, managed: bool, env: dic
             "unsupported", "Canopy can’t use Claude subscriptions. Use an Anthropic API key instead.")
     if route.id == "codex-app-server":
         binary = codex.resolve_codex_binary(env=env)
+    elif route.id == "grok-acp":
+        binary = grok.resolve_grok_binary(search_path=env["PATH"])
     else:
-        command = "agy" if route.id == "antigravity-acp" else "grok"
-        binary = shutil.which(command, path=env["PATH"])
+        binary = shutil.which("agy", path=env["PATH"])
         if not binary:
-            binary = shutil.which(command, path=os.pathsep.join([
+            binary = shutil.which("agy", path=os.pathsep.join([
                 str(Path.home() / ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin",
-                str(Path.home() / (".cargo/bin" if command == "agy" else ".grok/bin")),
+                str(Path.home() / ".cargo/bin"),
             ]))
     row = replace(row, installed=bool(binary))
     if not binary:
@@ -247,6 +248,8 @@ async def _subscription(route: Route, check: str | None, managed: bool, env: dic
             if route.id == "grok-acp":
                 return await _plan(row, grok.make_adapter(binary=binary, env=env), managed)
 
+            if agy._read_cli_settings().api_key_mode:
+                return row.status("model_unverified", "Switch Antigravity to your Google plan.")
             # Check the limit before starting ACP. Reuse these results only
             # inside this discovery so the CLI is not queried twice.
             await _command(binary, ("login", "--status"), env)

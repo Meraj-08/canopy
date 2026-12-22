@@ -248,16 +248,16 @@ class UsageSnapshot:
     overage_enabled: bool | None
 
 
-def resolve_grok_binary(explicit: str | None = None) -> str | None:
+def resolve_grok_binary(explicit: str | None = None, *, search_path: str | None = None) -> str | None:
     """Resolve the installed ``grok`` executable from explicit path, PATH, or standard locations."""
     if explicit:
         candidate = Path(explicit).expanduser()
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate.resolve())
-        found = shutil.which(explicit)
+        found = shutil.which(explicit, path=search_path)
         return str(Path(found).resolve()) if found else None
 
-    found = shutil.which("grok")
+    found = shutil.which("grok", path=search_path)
     if found:
         return str(Path(found).resolve())
 
