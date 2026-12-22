@@ -24,3 +24,11 @@ IDs ollama-local, lmstudio-local, vllm-local, codex-app-server (also covers code
 - For a local_unverified row, “This Mac” is the intended destination, not a guarantee. Do not show the row as safe to use until verified. OpenRouter requires a separate concrete upstream disclosure before use.
 
 Use a clean child environment with trusted absolute executable search paths and no credentials. Never put keys in stdin, command arguments or logs. Read stdout asynchronously until EOF. Limit input to 64 KiB. Ignore unknown fields, treat unknown statuses and nonzero exits as unavailable. No settings or grants are written.
+
+## Codex integration evidence
+OpenAI describes third-party product integrations and ChatGPT sign-in managed by the local App Server at https://openai.com/index/unlocking-the-codex-harness/ and https://developers.openai.com/codex/app-server/ (Authentication). Use only that managed flow, never transfer account tokens to Canopy. These pages do not guarantee that a particular account has quota or that extra usage will be free.
+
+## Swift
+Share one ModelConnectionService(repoRoot: root) per session. Use try await service.discover() to look offline. After explicit approval only, pass checkOnline: .codex, .antigravity or .grok. Pass codexCreditsApproved: true only after the sheet's credit notice is accepted for Codex. Pass verifiedLocal: [routeID: [modelID]] only from independent local chat evidence. Pass answered: PlannerModelSelection only for an exact successful reply in this session. Call await service.cancel() on dismissal or changed permissions.
+
+ModelConnectionReport.connections preserves wire order. recommended and recommendationReason indicate the next setup choice, including a saved key or a plan needing credit agreement. They never authorize a request. hasUsableModel is separate. Only working denotes a matching reply. Per row use id, name, recipient, local, installed, signedIn, keyStored, code, detail, models, needsCreditAgreement, usable and selection. No keys or settings are written.

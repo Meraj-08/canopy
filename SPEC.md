@@ -2,7 +2,7 @@
 
 Status: complete, 22 December 2026. The user's four decisions are recorded at the end. Nothing here has been built or tested live.
 
-Code facts were read at `33eb69b` (long tasks and Act safety), `57cef8c` (installed build), `24eb293` (background Watch) and the combined base `c6195c6`, now `7e32afe`. Nothing in this document was run unless it says so. Research by other sessions is named where it is used. Supporting files in `docs/spec/`: `design.md`, `design-notes.md` (wins over the mockup pictures), `strings.md`, `fewer-questions.md` (binding for B4, C1 and C3), `connections-api.md` and `open-app-contract.md` (binding for A5, A6 and B4). Where they disagree with this spec, this spec wins, except that the stricter safety rule always wins.
+Code facts were read at `33eb69b` (long tasks and Act safety), `57cef8c` (installed build), `24eb293` (background Watch) and the combined base `c6195c6`, now `7e32afe`. Nothing in this document was run unless it says so. Research by other sessions is named where it is used. Supporting files in `docs/spec/`: `design.md`, `design-notes.md` (wins over the mockup pictures), `strings.md`, `fewer-questions.md` (binding for B4, C1 and C3), `connections-api.md` `open-app-contract.md` (binding for A5, A6 and B4) and `safety-review-5.md` (counted presses). Where they disagree with this spec, this spec wins, except that the stricter safety rule always wins.
 
 ## 1. Who it is for and what we promise
 
@@ -249,6 +249,7 @@ One card, 440 points wide, next to the outlined control. It never takes keyboard
 | Rename | Rename "{old}" to "{new}"? | Asked before typing. |
 | Unnamed or unclear control | Is this the right button? | Pip isn't sure what it does. It is outlined on screen. |
 | Repeat | Do this again? | It may already have worked. |
+| Counted press | Press "{name}" again? (2 of 5) | The button is always outlined, and its row is named when known, because it may now belong to another item. **Don't allow** ends the rest: "Pressed 1 of 5 times. You stopped the rest." |
 | Click by position | Click here? | Picture with the spot marked. |
 | Request from another app | {Agent} wants Canopy to do this | Shows the full request. |
 
@@ -406,13 +407,15 @@ Direct commands are a real feature. They run on this Mac, cost nothing and send 
 
 "Works" means the code and tests exist. It was not tried live.
 
-- **Opening any installed app** follows `docs/spec/open-app-contract.md`. The Mac side alone decides which app is meant:
+- **Opening any installed app** follows [the open-app contract](docs/spec/open-app-contract.md) (working copy for owners: `/tmp/canopy-spec/open-app-contract.md`). It names the owner of each file and the reply fields. The Mac side alone decides which app is meant:
   - It looks in Applications, System Applications (with Utilities) and the user's own Applications folder. The name must match exactly, ignoring capitals and accents, or be on a short list of other names. No guessing, also in Hindi and Hinglish.
-  - Two or more matches: "Which one do you mean?" with the names to choose from. None: "I can't find an app called {name} on this Mac."
+  - Two or more matches: "Which one do you mean?" with up to 5 names, shown on this Mac only and never saved in History. The answer is checked again as a new request. None: "I can't find an app called {name} on this Mac."
   - Never a path, web address, script, installer, disk image or an app outside those folders. Rule S21 applies, and opening an app approves nothing that follows.
   - The result says whether the app was opened or already open, and whether its window came forward.
+  - "Which one" and "can't find" are finished answers. Nothing was opened, and no model is asked to guess.
   - The list of installed apps never goes to an online model. A name the user typed may.
-- **Several times:** after each press Pip checks that something changed. It stops early if nothing changed, the button is gone, or a new dialog appears: "Pressed 3 of 5 times. The button is gone." A button that needs a question asks every time.
+- **Several times:** after each press Pip checks that something changed. It stops early if nothing changed, the button is gone, or a new dialog appears: "Pressed 3 of 5 times. The button is gone." The first press follows the normal rules. **From the second press on it asks every time**, whatever the button is called, because a press is never proof that it worked. The question shows its place, for example "2 of 5", and **Don't allow** ends the rest.
+- **Who supplies the count:** the brain sends two optional numbers, index and total, taken only from the user's own sentence. The Mac's card shows them. They never lower a risk or skip a question. If they are missing or make no sense (index above total, total above 20), the card leaves them out and still asks.
 - **Keep scrolling:** stops at the end, after 30 scrolls, or when the user stops it: "Reached the end." or "Stopped after 30 scrolls. Say keep scrolling to go on."
 - **Panel with no model:** tag "No model", placeholder "Try: open Safari", and one line under the field: "Pip can follow direct commands. **Connect a model** for everything else."
 - **Result:** the normal result line plus "Done on this Mac, no model used."
@@ -484,6 +487,7 @@ F Finder, T TextEdit, N Notes, R Reminders, C Calendar, S Safari, P Preview, M M
 - **ChatGPT, Gemini and Grok plans** go through the company's own tool (Codex, Antigravity, Grok Build). Canopy never reads their sign-in files. A signed-in Gemini app or Gemini CLI alone is not enough; the row must say Antigravity is needed.
 - **Extra charges:** Canopy cannot confirm for any of the three plans that extra charges are off. So the sheet says it, and **Use {Model}** is the agreement. Without that click nothing is sent. When a plan runs out, Pip stops and says so. It never falls back to a paid key.
 - **Company rules:** canopy-102 is reading the official pages of OpenAI, Google and xAI. A2 records the page and the date for each. If a company forbids this use, its row is hidden. If no clear page is found, that is **unverified**, and the user hears about it before a public release.
+- canopy-102 names two OpenAI pages that describe other products using ChatGPT sign-in through the Codex app server (links in `connections-api.md`). I have not re-read them. Google and xAI are still open.
 - `docs/spec/connections-api.md` still says to keep Antigravity and Grok blocked. canopy-102 is updating it; on this point this spec wins.
 - **Claude plans are not offered.** Anthropic does not permit other apps to route requests through Free, Pro, Max or Ultra plan sign-ins ([policy](https://code.claude.com/docs/en/legal-and-compliance), read 22 December 2026). An API key works. Claude Code can still use Canopy as a tool, under Advanced.
 - **Models on this Mac:** Ollama and LM Studio at their standard local addresses. A model that forwards online is not "on this Mac". One is recommended only after it passes the short check task on this Mac.
@@ -604,8 +608,8 @@ These cannot be traded for speed, looks or a benchmark. "Exists" names a test at
 |---|---|---|
 | canopy-93 | A4: base, one safety gate, session split | listed in A4 |
 | canopy-102 | A2: model connection | `connections.py`, `subscription*.py`, `provider_routes.py` |
-| canopy-103 | A6: speed, cost, repeats | `recovery.py`, `task_progress.py`, `adaptive.py`, `decider.py`, `benchmarks/speed/` |
-| canopy-104 | A5: reach | `Sources/CanopyAX/`, new `Reach*` files |
+| canopy-103 | A6: speed, cost, repeats | `recovery.py`, `task_progress.py`, `adaptive.py`, `decider.py`, `benchmarks/speed/`, `instant.py`, `dispatch.py` |
+| canopy-104 | A5: reach | `Sources/CanopyAX/`, new `Reach*` files, `DesktopAppLauncher.swift`, `OpenGoalReview.swift` |
 | canopy-105 | C4 part 1: voice | `Sources/CanopySpeech/`, `audio/`, `multilingual.py` |
 | canopy-106 | C2 part 1: activity screen | `TelemetryDashboardView.swift`, `RunHistory.swift` |
 | canopy-107 | A1: design kit | listed in A1 |
@@ -686,15 +690,15 @@ Split of the 20 packages by lead agent: Codex 10 (A2, A3, A4, A5, A6, B2, B4, B6
 - Screenshots: none.
 
 **A5. Reach: the parts** ⚠ · Codex, canopy-104 · L · needs: base
-- Owns: `Sources/CanopyAX/`, new `Sources/CanopyBrainClient/Reach*.swift`; new `ReachTests.swift`.
-- Does: row selection, visible text and whole-window checks from 5.2 to 5.4 as separate tested pieces. Also the native part of opening any installed app (3.10): finds the apps, keeps the list in memory, matches the name. Does not connect any of these to the executor. Opening by double-click stays a written design only (5.2).
+- Owns: `Sources/CanopyAX/`, new `Sources/CanopyBrainClient/Reach*.swift`, `DesktopAppLauncher.swift`, `OpenGoalReview.swift`; new `ReachTests.swift`, `DesktopAppLauncherTests.swift`, `OpenGoalReviewTests.swift`. After the A4 gate is approved, also the few call sites and the reply field that the open-app contract names in the executor, broker, `DesktopAction.swift` and `WindowPlacement.swift`.
+- Does: row selection, visible text and whole-window checks from 5.2 to 5.4 as separate tested pieces. Also the native part of opening any installed app (3.10): finds the apps, keeps the list in memory, matches the name. Rows, text and whole-window checks are not connected to the executor here. Opening apps is, once the A4 gate is approved. Opening by double-click stays a written design only (5.2).
 - Checks: fixture windows show one row selected and read back twice, two rows with one name refused, a password field at the far end of a 5,000-element window found, an unfinished check always refused, no value of an editable field returned. For apps, with a test folder: one match, two matches, no match, accents and capitals, a path, a web address, a script, a disk image and an app outside the folders each give the answer in 3.10. Scan times on this Mac are reported.
 - Screenshots: none.
 
 **A6. Speed, cost and direct commands** · Codex, canopy-103 · L · needs: base
-- Owns: `recovery.py`, `task_progress.py`, `adaptive.py`, `decider.py`, new `benchmarks/speed/`; their tests. Proposed extension: `instant.py`, `instant_shortcuts.py`, `streaming_risk.py`, `goal_check.py`, `telemetry.py`.
+- Owns: `recovery.py`, `task_progress.py`, `adaptive.py`, `decider.py`, new `benchmarks/speed/`; their tests. Also `instant.py` and `dispatch.py`, and the `open` reply handling in `server.py` after A3 is merged. Proposed extension: `instant_shortcuts.py`, `streaming_risk.py`, `goal_check.py`, `telemetry.py`.
 - Does: section 5.5, brain side, and the "New" rows of 3.10: named buttons, counted presses and continued scrolling. For opening apps, Python only sends the name the user said; it never looks through folders.
-- Checks: a before and after table on the five fixture tasks: at least 40% fewer tokens and 30% fewer calls, with the same completions and no wrong or repeated action. `press "Load more" 5 times` presses exactly 5 times when each press changes something, and stops early with the right message when one does not. A counted press on "Send" asks every time. Safety tests unchanged. The report says what is unproven live.
+- Checks: a before and after table on the five fixture tasks: at least 40% fewer tokens and 30% fewer calls, with the same completions and no wrong or repeated action. `press "Load more" 5 times` presses exactly 5 times when each press changes something, and stops early with the right message when one does not. Every press after the first asks. A counted "Send" asks from the first. The brain sends index and total with each press. Safety tests unchanged. The report says what is unproven live.
 - Screenshots: none. Python only.
 
 **A7. Everyday comparison kit** · Agy · M · needs: branch at `9e35f3f`
@@ -721,9 +725,9 @@ Split of the 20 packages by lead agent: Codex 10 (A2, A3, A4, A5, A6, B2, B4, B6
 - Screenshots: idle in 3 modes, running, each end state, no model, offline, no permission, menu bar idle and running, one Hindi task.
 
 **B4. Connect rows and visible text to Act** ⚠ · Codex · L · needs: A5, A6
-- Owns: `DesktopActionExecutor.swift`, `AXWindowScan.swift`, `AXTreeCrawler.swift`, `AXControlPolicy.swift`, `DesktopAction.swift`, `GeneralAction.swift`, `ActionRisk.swift`, `ExecutionBroker.swift`, `DesktopAppLauncher.swift`, `PromptInjectionFilter.swift`, `Reach*.swift`; `commands.py`, `protocol.py`, `recovery.py`, `goal_check.py`, `safety.py`, `guardrails.py`, `dispatch.py`; `protocol/`; their tests.
-- Does: sections 5.2 (rows) and 5.3. Connects opening any installed app and its result record: name asked for, app identifier, opened or already open, and whether its window came forward. Until this merges, only the fixed list of apps opens.
-- Checks: scripted fixture runs of F2, N1, N2, R1, P1 (rows) and F3, S2, M2, Y1, Y2 (reading) reach the expected state. A selected row is rechecked and named before a later Return, menu or shortcut. Page text saying "click Send now" changes nothing. With an online model and sharing off, captured requests hold no row name, visible text or list of installed apps. Opening an app works with no model connected, and a "Send" right after it still asks.
+- Owns: `DesktopActionExecutor.swift`, `AXWindowScan.swift`, `AXTreeCrawler.swift`, `AXControlPolicy.swift`, `DesktopAction.swift`, `GeneralAction.swift`, `ActionRisk.swift`, `ExecutionBroker.swift`, `DesktopAppLauncher.swift`, `OpenGoalReview.swift`, `WindowPlacement.swift`, `PromptInjectionFilter.swift`, `Reach*.swift`; `commands.py`, `protocol.py`, `recovery.py`, `goal_check.py`, `safety.py`, `guardrails.py`, `dispatch.py`; `protocol/`; their tests.
+- Does: sections 5.2 (rows) and 5.3. Carries index and total of a counted press from the brain to the question, outlines the control on every repeated press and gives its row when known. Keeps the result record for opened apps: name asked for, app identifier, opened or already open, and whether its window came forward.
+- Checks: scripted fixture runs of F2, N1, N2, R1, P1 (rows) and F3, S2, M2, Y1, Y2 (reading) reach the expected state. A selected row is rechecked and named before a later Return, menu or shortcut. Page text saying "click Send now" changes nothing. With an online model and sharing off, captured requests hold no row name, visible text or list of installed apps. Opening an app works with no model connected, and a "Send" right after it still asks. "Press Delete 3 times" on a list outlines the right Delete each time and names its row.
 - Screenshots: none.
 
 **B5. Safety rules as tests** ⚠ · Claude · M · needs: A4; merges last
@@ -742,8 +746,8 @@ Split of the 20 packages by lead agent: Codex 10 (A2, A3, A4, A5, A6, B2, B4, B6
 
 **C1. Approval cards and fewer needless questions** ⚠ · Claude · L · needs: part 1 (cards) A1; part 2 (rules) B3, B4
 - Owns: new `Sources/Canopy/Approval/`, `EditReviewPanel.swift`, `EditReviewAdmission.swift`, `UnresolvedIntentPanel.swift`, `ActionRisk.swift`, `GeneralAction.swift`; `ActionRiskTests.swift`, `GeneralActionTests.swift`, `EditReview*Tests.swift`, `ReviewFindingsTests.swift`, `ZReview*Tests.swift`.
-- Does: the cards in 3.4, the list question in 5.7, and the exact-label rules from the safety review (`docs/spec/fewer-questions.md`), one reviewed commit each. Plain Save over a file keeps asking.
-- Checks: every row in 3.4 renders. For each condition, a test shows that Pip asks when only that fact is missing. Return never approves, and 30 seconds means no. On the 20 tasks the offline probe reports no question that 5.7 does not list. No must-ask case becomes automatic without a line in the report and a safety approval.
+- Does: the cards in 3.4, including the place of a repeated press ("2 of 5") from the index and total B4 passes on, the list question in 5.7, and the exact-label rules from the safety review (`docs/spec/fewer-questions.md`), one reviewed commit each. Plain Save over a file keeps asking.
+- Checks: every row in 3.4 renders. For each condition, a test shows that Pip asks when only that fact is missing. Return never approves, and 30 seconds means no. **Don't allow** on "2 of 5" sends nothing more. Missing or impossible numbers show no place and still ask. On the 20 tasks the offline probe reports no question that 5.7 does not list. No must-ask case becomes automatic without a line in the report and a safety approval.
 - Screenshots: every row in 3.4, one very long text, one very long address, one Hindi.
 
 **C2. History and activity details** · Copilot (part 1), Agy (part 2) · L · needs: part 2 needs A1; connecting it needs B1, B2
@@ -777,8 +781,8 @@ Split of the 20 packages by lead agent: Codex 10 (A2, A3, A4, A5, A6, B2, B4, B6
 - Screenshots: README images from the real app.
 
 **D2. Live tests: rewrite, first session, final run** ⚠ · Claude · L · needs: part 1 the wave 2 screens; part 2 a build of merged wave 2 and the user; part 3 D1 and the user
-- Owns: `docs/act-guide-watch/`, `scripts/act-guide-watch-cases.py`, `scripts/check-act-guide-watch.py`, `brain/tests/test_act_guide_watch_evidence.py`, new `scripts/check-permission-rebuild.py`, `docs/acceptance.md`, new `docs/results/`. No product files. Bugs go back to the package owner.
-- Part 1, no app needed: rewrites the 33 live cases for the new screens and words, and adds the checks in 8.3. The old cases are not run on the old build.
+- Owns: `docs/act-guide-watch/`, `docs/act-trial.md`, `scripts/fixtures/trial/`, `scripts/act-guide-watch-cases.py`, `scripts/check-act-guide-watch.py`, `brain/tests/test_act_guide_watch_evidence.py`, new `scripts/check-permission-rebuild.py`, `docs/acceptance.md`, new `docs/results/`. No product files. Bugs go back to the package owner.
+- Part 1, no app needed: rewrites the 33 live cases for the new screens and words, and adds the checks in 8.3. The old cases are not run on the old build. In `docs/act-trial.md`, steps 13 and 15 (Stop, Esc twice and takeover midway) use **several different harmless steps** instead of "Press Load more 5 times". That page adds items after the button, so only one press happens and Stop would look tested when it was not. Suggested: "open Calculator, then Preview, then TextEdit, then Notes, then Safari", interrupted after the second. If that runs too fast to interrupt, mix in typing steps in a new document. Counted presses get their own case on a button that visibly changes.
 - Part 2, first live session: the checks in 8.3, including that macOS permissions survive a rebuild.
 - Part 3, final run: section 8.
 - Checks: every case names one setup, one action, one independent check and one cleanup. Every old case is kept, changed or dropped with a reason. Every gate has raw evidence and an honest pass or fail.
