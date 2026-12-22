@@ -21,6 +21,55 @@ from canopy_brain.mcp_server import CanopyMCPServer
 from canopy_brain.provider_routes import Billing, RouteRequest, select_route
 
 
+_AMBIENT = dict.fromkeys((
+    "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+    "OPENAI_API_KEY", "XAI_API_KEY", "AWS_SESSION_TOKEN", "GH_TOKEN", "SSH_AUTH_SOCK",
+    "CANOPY_OWNER_TOKEN", "HOST_SESSION_TOKEN", "HTTPS_PROXY", "NODE_OPTIONS",
+    "DYLD_INSERT_LIBRARIES", "PYTHONPATH", "CLAUDE_CONFIG_DIR", "UNKNOWN_FUTURE_KEY",
+    "LD_PRELOAD", "SHELL", "BASH_ENV", "XDG_CONFIG_HOME", "CLAUDE_MODEL_CONFIG",
+), "fixture")
+
+
+class ExternalEnvironmentTests(unittest.TestCase):
+    def setUp(self):
+        self.lookup = self.enterContext(patch.object(mod, "_account_home", return_value=None))
+
+    def test_failed_account_lookup_never_reuses_launcher_home(self):
+        source = {"HOME": "/fixture/untrusted"}
+        with patch.object(mod.os, "environ", source):
+            for result in (None, Path("relative")):
+                self.lookup.return_value = result
+                for base in (None, source):
+                    self.assertNotIn("HOME", mod.build_external_agent_env(base_env=base))
+
+    def test_only_explicit_helper_and_local_directories_survive(self):
+        account = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.lookup.return_value = account
+        source = {**_AMBIENT, "HOME": "/fixture/home", "TMPDIR": "/fixture/tmp",
+                  "PATH": "/ambient:.:", "CLAUDE_CODE_EXECUTABLE": "/ambient/claude"}
+        with patch.object(mod.os, "environ", source):
+            for base in (None, source):
+                child = mod.build_external_agent_env(
+                    base_env=base, claude_binary="/cli/bin/claude",
+                    extra_path_dirs=("/acp/bin", "/acp/bin", ".", "/one:/two"))
+                self.assertEqual(child, {
+                    "HOME": str(account), "TMPDIR": "/fixture/tmp",
+                    "PATH": os.pathsep.join(("/acp/bin", "/cli/bin", *mod._SYSTEM_BIN_DIRS)),
+                    "CLAUDE_CODE_EXECUTABLE": "/cli/bin/claude",
+                })
+
+    def test_no_ambient_executable_or_relative_directories(self):
+        child = mod.build_external_agent_env(base_env={
+            "HOME": ".", "TMPDIR": "tmp", "PATH": "/ambient", "CLAUDE_CODE_EXECUTABLE": "/ambient/cli"})
+        self.assertEqual(child, {"PATH": os.pathsep.join(mod._SYSTEM_BIN_DIRS)})
+
+    def test_relative_binary_cannot_select_workspace_executable(self):
+        for binary in ("claude", "./claude", "bin/claude", "../bin/claude"):
+            with self.subTest(binary=binary):
+                child = mod.build_external_agent_env(base_env={}, claude_binary=binary)
+                self.assertEqual(child, {"PATH": os.pathsep.join(mod._SYSTEM_BIN_DIRS)})
+
+
 def _write_executable(path: Path, content: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
@@ -38,6 +87,8 @@ def _make_fake_claude_script(tmp: Path, *, logged_in: bool = True, login_exit: i
         with open({str(log_file)!r}, "a", encoding="utf-8") as f:
             f.write(json.dumps({{
                 "argv": sys.argv[1:],
+                "home": os.environ.get("HOME"),
+                "has_ambient": any(key in os.environ for key in {tuple(_AMBIENT)!r}),
                 "has_owner_token": "CANOPY_OWNER_TOKEN" in os.environ,
                 "has_mcp_pairs": "CANOPY_MCP_PAIRS" in os.environ,
                 "has_mcp_token": "CANOPY_MCP_TOKEN" in os.environ,
@@ -82,7 +133,9 @@ def _make_fake_acp_script(tmp: Path, *, behavior: str = "normal") -> tuple[Path,
 
         log({{
             "event": "startup",
+            "home": os.environ.get("HOME"),
             "claude_exec": os.environ.get("CLAUDE_CODE_EXECUTABLE"),
+            "has_ambient": any(key in os.environ for key in {tuple(_AMBIENT)!r}),
             "has_owner_token": "CANOPY_OWNER_TOKEN" in os.environ,
             "has_mcp_token_top_level": "CANOPY_MCP_TOKEN" in os.environ,
             "cwd": os.getcwd(),
@@ -271,7 +324,44 @@ def _make_fake_acp_script(tmp: Path, *, behavior: str = "normal") -> tuple[Path,
     return _write_executable(tmp / "bin" / "claude-agent-acp", script), record_file
 
 
+class ExternalDiscoveryTests(unittest.TestCase):
+    def test_ambient_paths_and_overrides_cannot_select_either_helper(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "account"
+            other = root / "ambient"
+            env = {"HOME": str(other), "PATH": str(other / ".local/bin")}
+            for key, name in ((mod.CLAUDE_EXECUTABLE_ENV_VAR, "claude"),
+                              ("CLAUDE_CODE_EXECUTABLE", "claude"),
+                              (mod.ACP_COMMAND_ENV_VAR, "claude-agent-acp")):
+                env[key] = str(_write_executable(other / ".local/bin" / name, "fixture"))
+            with patch.object(mod, "_account_home", return_value=home), \
+                    patch.object(mod, "_SYSTEM_BIN_DIRS", ()), patch.dict(os.environ, env, clear=True):
+                for source in (None, env):
+                    self.assertIsNone(mod.resolve_claude_binary(env=source))
+                    self.assertIsNone(mod.resolve_acp_adapter(env=source))
+                cli = _write_executable(home / ".local/bin/claude", "fixture")
+                acp = _write_executable(home / ".ao/tools/bin/claude-agent-acp", "fixture")
+                self.assertEqual(mod.resolve_claude_binary(), str(cli))
+                self.assertEqual(mod.resolve_acp_adapter(), (str(acp),))
+
+    def test_system_install_and_explicit_selection_fail_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            system = _write_executable(root / "system/claude", "fixture")
+            explicit = _write_executable(root / "custom/cli", "fixture")
+            with patch.object(mod, "_SYSTEM_BIN_DIRS", (str(system.parent),)):
+                self.assertEqual(mod.resolve_claude_binary(home=root), str(system))
+                self.assertEqual(mod.resolve_claude_binary(explicit=str(explicit)), str(explicit))
+                for value in ("", "claude", "./claude", "~/bin/claude", str(root / "missing")):
+                    self.assertIsNone(mod.resolve_claude_binary(explicit=value))
+
+
 class ExternalClaudeTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.account = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(mod, "_account_home", return_value=self.account))
+
     async def test_opt_in_disabled_by_default_blocks_login_and_acp_without_spawning(self):
         with (
             patch("asyncio.create_subprocess_exec") as mock_exec,
@@ -378,6 +468,22 @@ class ExternalClaudeTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(result.managed_policy, exp_policy)
                     self.assertEqual(result.external_agent_mcp, exp_ext)
 
+    @patch.object(mod, "_SYSTEM_BIN_DIRS", ())
+    async def test_missing_helpers_explain_supported_install_location(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            mcp = AsyncMock(spec=CanopyMCPServer)
+            mcp.availability.return_value = {"native": "unavailable"}
+            for name, code in (("claude", "binary_missing"), ("claude-agent-acp", "acp_adapter_missing")):
+                report = await mod.inspect_status(
+                    opt_in=True, home=home, env={}, check_auth=False, attach_mcp_requested=False,
+                    managed_settings_path=home / "none", mcp_server=mcp)
+                self.assertEqual(report["code"], code)
+                for phrase in (name, "~/.local/bin", "PATH", "Node"):
+                    self.assertIn(phrase, report["detail"])
+                _write_executable(home / ".local/bin" / name, "fixture")
+
+    @patch.object(mod, "_SYSTEM_BIN_DIRS", ())
     async def test_status_verifies_mcp_independently_of_missing_cli_and_sign_in(self):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -408,6 +514,7 @@ class ExternalClaudeTests(unittest.IsolatedAsyncioTestCase):
             tmp = Path(td)
             fake_claude = _make_fake_claude_script(tmp, logged_in=True, login_exit=0)
             env = {
+                **_AMBIENT,
                 "PATH": str(fake_claude.parent),
                 "HOME": str(tmp),
                 "CANOPY_OWNER_TOKEN": "owner-secret-token-should-not-pass",
@@ -443,6 +550,8 @@ class ExternalClaudeTests(unittest.IsolatedAsyncioTestCase):
                         json.loads(line)
                         for line in (tmp / "claude_invocations.jsonl").read_text(encoding="utf-8").splitlines()
                     ]
+                    self.assertEqual({record["home"] for record in records}, {str(self.account)})
+                    self.assertFalse(any(record["has_ambient"] for record in records))
                     last = records[-1]
                     self.assertEqual(last["argv"], expected_argv)
                     self.assertFalse(last["has_owner_token"])
@@ -487,7 +596,7 @@ class ExternalClaudeTests(unittest.IsolatedAsyncioTestCase):
                 opt_in=True,
                 claude_binary=str(fake_claude),
                 acp_adapter=str(fake_acp),
-                env={"PATH": os.environ.get("PATH", ""), "HOME": str(tmp), "CANOPY_OWNER_TOKEN": "top-secret"},
+                env={**_AMBIENT, "PATH": "/ambient", "HOME": str(tmp)},
                 home=tmp,
                 attach_mcp=True,
                 mcp_token=scoped_token,
@@ -518,7 +627,9 @@ class ExternalClaudeTests(unittest.IsolatedAsyncioTestCase):
 
             records = [json.loads(line) for line in record_file.read_text(encoding="utf-8").splitlines()]
             startup = records[0]
+            self.assertEqual(startup["home"], str(self.account))
             self.assertEqual(startup["claude_exec"], str(fake_claude))
+            self.assertFalse(startup["has_ambient"])
             self.assertFalse(startup["has_owner_token"])
             self.assertFalse(startup["has_mcp_token_top_level"])
 
@@ -754,13 +865,18 @@ class ExternalClaudeTests(unittest.IsolatedAsyncioTestCase):
     async def test_cli_closes_on_idle_adapter_disconnect_with_open_stdin(self):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
-            fake_claude = _make_fake_claude_script(tmp)
-            fake_acp, _ = _make_fake_acp_script(tmp, behavior="exit_after_ready")
+            _make_fake_claude_script(tmp / ".local")
+            _make_fake_acp_script(tmp / ".local", behavior="exit_after_ready")
+            # Inject the synthetic account only inside this fixture process.
+            bootstrap = (
+                "from pathlib import Path; from canopy_brain import external_claude as mod; "
+                "mod._account_home = Path.cwd; mod._SYSTEM_BIN_DIRS = (); "
+                "from canopy_brain.cli import main; raise SystemExit(main())"
+            )
             proc = await asyncio.create_subprocess_exec(
-                sys.executable, "-m", "canopy_brain.cli", "external-agent", "run",
+                sys.executable, "-c", bootstrap, "external-agent", "run",
                 "--enable-external-agent", "--cwd", td, "--managed-settings", str(tmp / "none"),
-                env={"HOME": td, "PYTHONPATH": str(Path(mod.__file__).resolve().parents[1]),
-                     mod.CLAUDE_EXECUTABLE_ENV_VAR: str(fake_claude), mod.ACP_COMMAND_ENV_VAR: str(fake_acp)},
+                env={"HOME": td, "PYTHONPATH": str(Path(mod.__file__).resolve().parents[1])},
                 cwd=td, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
@@ -811,25 +927,20 @@ class ExternalClaudeCLITests(unittest.TestCase):
     def test_cli_external_agent_status_and_login(self):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
-            fake_claude = _make_fake_claude_script(tmp)
-            fake_acp, _ = _make_fake_acp_script(tmp, behavior="normal")
+            _make_fake_claude_script(tmp / ".local")
+            _make_fake_acp_script(tmp / ".local", behavior="normal")
             managed = tmp / "managed-settings.json"
             managed.write_text(json.dumps({}), encoding="utf-8")
 
-            env = {
-                "PATH": f"{fake_claude.parent}:{os.environ.get('PATH', '')}",
-                "HOME": str(tmp),
-                "CANOPY_CLAUDE_EXECUTABLE": str(fake_claude),
-                "CANOPY_CLAUDE_ACP_COMMAND": str(fake_acp),
-            }
-            with patch.dict(os.environ, env, clear=False):
+            with patch.object(mod, "_account_home", return_value=tmp), \
+                    patch.object(mod, "_SYSTEM_BIN_DIRS", ()), patch.dict(os.environ, {"HOME": td}, clear=True):
                 buf = io.StringIO()
                 with patch("sys.stdout", buf):
                     rc = cli_main(["external-agent", "status", "--managed-settings", str(managed)])
                 self.assertEqual(rc, 1)
                 data = json.loads(buf.getvalue())
                 self.assertEqual(data["code"], "opt_in_required")
-                self.assertFalse((tmp / "claude_invocations.jsonl").exists())
+                self.assertFalse((tmp / ".local/claude_invocations.jsonl").exists())
 
                 buf = io.StringIO()
                 with patch("sys.stdout", buf):

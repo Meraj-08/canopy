@@ -93,6 +93,7 @@ class ClaudeSubscriptionComplianceTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(outcome.ready)
         self.assertEqual(outcome.code, "unsupported")
 
+    @patch("canopy_brain.external_claude._SYSTEM_BIN_DIRS", ())
     def test_resolve_claude_binary_locates_executable_without_running(self):
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = Path(tmp) / ".local" / "bin"
@@ -103,6 +104,9 @@ class ClaudeSubscriptionComplianceTests(unittest.IsolatedAsyncioTestCase):
 
             resolved = mod.resolve_claude_binary(env={"PATH": ""}, home=Path(tmp))
             self.assertEqual(resolved, str(fake_claude))
+
+            self.assertEqual(mod.resolve_claude_binary(home=bin_dir, extra_dirs=[bin_dir]), str(fake_claude))
+            self.assertIsNone(mod.resolve_claude_binary(home=bin_dir, extra_dirs=["."]))
 
             # Non-executable file is ignored.
             os.chmod(fake_claude, stat.S_IRUSR | stat.S_IWUSR)

@@ -7,8 +7,8 @@ ACP integration:
   hosts Claude Code or its ACP runtime.
 - Disabled by default; every interactive sign-in or ACP launch requires explicit
   local opt-in.
-- Preserves all native Claude Code authentication methods (Claude subscription,
-  Anthropic Console, SSO, Bedrock/Vertex/Foundry, or native CLI default). Never
+- Leaves authentication to the native CLI without forwarding ambient credentials.
+  Login methods that depend on inherited provider variables are unavailable. Never
   reads ``~/.claude.json``, ``.credentials.json``, or OS Keychain secrets, and
   never captures or echoes credentials.
 - Never routes Canopy's built-in planner through Claude consumer subscriptions
@@ -44,7 +44,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import stat
 import sys
 from typing import Any
@@ -145,64 +144,46 @@ def is_opt_in_enabled(*, opt_in: bool = False, env: Mapping[str, str] | None = N
     return raw in {"1", "true", "yes", "on"}
 
 
+def _missing_helper(name: str) -> str:
+    return (
+        f"Canopy couldn't find `{name}`. Install it in ~/.local/bin or a supported system directory. "
+        "Canopy doesn't search your shell's PATH or custom Node version directories."
+    )
+
+
+def _account_home() -> Path | None:
+    """Use the OS account directory, independent of the launcher's HOME."""
+    try:
+        import pwd
+
+        return Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except (ImportError, KeyError, OSError):
+        return None
+
+
 def _search_executable(
     name: str,
     *,
     explicit: str | None = None,
-    env_override_keys: Sequence[str] = (),
     known_home_dirs: Sequence[str] = (),
-    env: Mapping[str, str] | None = None,
     home: Path | None = None,
 ) -> str | None:
-    """Locate an executable on disk without executing it or reading credentials."""
-    effective_env = os.environ if env is None else env
-    home_dir = Path.home() if home is None else Path(home)
+    """Only explicit absolute paths or known installs can select a helper."""
+    if explicit is not None:
+        # A bad explicit selection must never fall back to a different helper.
+        candidates = [Path(explicit)]
+    else:
+        root = _account_home() if home is None else Path(home)
+        candidates = []
+        if root is not None and root.is_absolute():
+            candidates.extend(root / rel / name for rel in known_home_dirs)
+        candidates.extend(Path(directory) / name for directory in _SYSTEM_BIN_DIRS)
 
-    direct_candidates: list[str] = []
-    if explicit and explicit.strip():
-        direct_candidates.append(explicit.strip())
-    for key in env_override_keys:
-        val = str(effective_env.get(key, "")).strip()
-        if val:
-            direct_candidates.append(val)
-
-    for raw in direct_candidates:
-        expanded = Path(raw).expanduser()
+    for candidate in candidates:
         try:
-            if expanded.is_file() and os.access(expanded, os.X_OK):
-                return str(expanded)
-        except OSError:
-            pass
-        found = shutil.which(raw, path=effective_env.get("PATH", ""))
-        if found:
-            return found
-        # Explicit override was provided and could not be resolved; fail closed
-        # rather than silently falling back to another binary.
-        return None
-
-    search_dirs: list[Path] = []
-    seen: set[str] = set()
-
-    def _add_dir(raw_dir: str | Path) -> None:
-        text = str(raw_dir).strip()
-        if not text or text in seen:
-            return
-        seen.add(text)
-        search_dirs.append(Path(text))
-
-    for part in str(effective_env.get("PATH", "")).split(os.pathsep):
-        _add_dir(part)
-    for rel in known_home_dirs:
-        _add_dir(home_dir / rel)
-    for sys_dir in _SYSTEM_BIN_DIRS:
-        _add_dir(sys_dir)
-
-    for directory in search_dirs:
-        candidate = directory / name
-        try:
-            if candidate.is_file() and os.access(candidate, os.X_OK):
+            if candidate.is_absolute() and candidate.is_file() and os.access(candidate, os.X_OK):
                 return str(candidate)
-        except OSError:
+        except (OSError, ValueError):
             continue
     return None
 
@@ -217,9 +198,7 @@ def resolve_claude_binary(
     return _search_executable(
         "claude",
         explicit=explicit,
-        env_override_keys=(CLAUDE_EXECUTABLE_ENV_VAR, "CLAUDE_CODE_EXECUTABLE"),
         known_home_dirs=_KNOWN_CLAUDE_BIN_DIRS,
-        env=env,
         home=home,
     )
 
@@ -234,9 +213,7 @@ def resolve_acp_adapter(
     path = _search_executable(
         "claude-agent-acp",
         explicit=explicit,
-        env_override_keys=(ACP_COMMAND_ENV_VAR,),
         known_home_dirs=_KNOWN_ACP_BIN_DIRS,
-        env=env,
         home=home,
     )
     return (path,) if path else None
@@ -248,28 +225,30 @@ def build_external_agent_env(
     base_env: Mapping[str, str] | None = None,
     extra_path_dirs: Sequence[str] = (),
 ) -> dict[str, str]:
-    """Build a child env preserving native Claude auth while excluding Canopy secrets."""
+    """Allow local CLI state and scratch space without inheriting host credentials."""
     source = os.environ if base_env is None else base_env
-    env = {
-        key: value
-        for key, value in source.items()
-        if not key.startswith("CANOPY_")
-        and key not in {"PYTHONPATH", "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY"}
-    }
+    env = {}
+    # The launcher must not redirect the helper's settings or login state.
+    home = _account_home()
+    if home is not None and home.is_absolute():
+        env["HOME"] = str(home)
+    scratch = source.get("TMPDIR")
+    if scratch and os.path.isabs(scratch):
+        env["TMPDIR"] = scratch
+
+    # Support env-based shebangs without searching the host PATH or the workspace.
     path_parts: list[str] = []
     seen: set[str] = set()
     for part in (
         *extra_path_dirs,
         *([str(Path(claude_binary).parent)] if claude_binary else []),
-        *str(env.get("PATH", "")).split(os.pathsep),
         *_SYSTEM_BIN_DIRS,
     ):
-        cleaned = str(part).strip()
-        if cleaned and cleaned not in seen:
-            seen.add(cleaned)
-            path_parts.append(cleaned)
+        if os.path.isabs(part) and os.pathsep not in part and part not in seen:
+            seen.add(part)
+            path_parts.append(part)
     env["PATH"] = os.pathsep.join(path_parts)
-    if claude_binary:
+    if claude_binary and os.path.isabs(claude_binary):
         # Mirror agent-orchestrator: point claude-agent-acp at the user's
         # unmodified Claude binary so login, subscription, settings, and hooks
         # remain the user's own.
@@ -548,7 +527,7 @@ async def inspect_auth_status(
             auth_method=None,
             subscription_type=None,
             code="binary_missing",
-            detail="Claude Code CLI (`claude`) was not found on this machine.",
+            detail=_missing_helper("claude"),
         )
 
     runner = command_runner or _default_command_runner
@@ -638,7 +617,7 @@ async def login_official(
     if not resolved:
         raise ExternalClaudeError(
             "binary_missing",
-            "Install Claude Code locally (`claude`) before starting sign-in.",
+            _missing_helper("claude"),
         )
     argv = build_login_command(resolved, method=method)
     child_env = build_external_agent_env(claude_binary=resolved, base_env=env)
@@ -709,7 +688,7 @@ async def inspect_status(
             auth_method=None,
             subscription_type=None,
             code="binary_missing",
-            detail="Claude Code CLI (`claude`) was not found on this machine.",
+            detail=_missing_helper("claude"),
         )
     else:
         auth = ClaudeAuthStatus(
@@ -725,10 +704,10 @@ async def inspect_status(
         detail = "Local opt-in is disabled by default. Enable it explicitly to use Claude Code as an external agent."
     elif not resolved_claude:
         code = "binary_missing"
-        detail = "Install Claude Code (`claude`) on this machine to launch the external agent."
+        detail = _missing_helper("claude")
     elif not resolved_acp:
         code = "acp_adapter_missing"
-        detail = "Install `claude-agent-acp` locally (or configure CANOPY_CLAUDE_ACP_COMMAND) to run ACP sessions."
+        detail = _missing_helper("claude-agent-acp")
     elif auth.authenticated is None:
         code, detail = auth.code, auth.detail
     elif auth.authenticated is False:
@@ -1094,7 +1073,7 @@ class ClaudeExternalACPSession:
         if not self.claude_binary:
             raise ExternalClaudeError(
                 "binary_missing",
-                "Install Claude Code (`claude`) locally before starting an ACP session.",
+                _missing_helper("claude"),
             )
 
         self.acp_command = resolve_acp_adapter(
@@ -1105,7 +1084,7 @@ class ClaudeExternalACPSession:
         if not self.acp_command:
             raise ExternalClaudeError(
                 "acp_adapter_missing",
-                "Install `claude-agent-acp` locally (or configure CANOPY_CLAUDE_ACP_COMMAND).",
+                _missing_helper("claude-agent-acp"),
             )
 
         # Verify Canopy MCP availability independently of sign-in and ACP init.
