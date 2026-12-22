@@ -1,8 +1,8 @@
 # Canopy product spec
 
-Status: draft 1, 22 December 2026. Sections 1, 3, 4 and 7 are ready for wave 1. Sections 2, 5, 6 and 8 follow.
+Status: complete, 22 December 2026. The five decisions for the user are at the end. Nothing here has been built or tested live.
 
-Code facts were read at `33eb69b` (long tasks and Act safety), `57cef8c` (installed build), `24eb293` (background Watch) and the combined base `c6195c6`. Nothing in this document was run unless it says so. Where this spec and [docs/spec/design.md](docs/spec/design.md) or [docs/spec/strings.md](docs/spec/strings.md) disagree, this spec wins.
+Code facts were read at `33eb69b` (long tasks and Act safety), `57cef8c` (installed build), `24eb293` (background Watch) and the combined base `c6195c6`, now `7e32afe`. Nothing in this document was run unless it says so. Research by other sessions is named where it is used. Where this spec and [docs/spec/design.md](docs/spec/design.md) or [docs/spec/strings.md](docs/spec/strings.md) disagree, this spec wins.
 
 ## 1. Who it is for and what we promise
 
@@ -26,6 +26,50 @@ Code facts were read at `33eb69b` (long tasks and Act safety), `57cef8c` (instal
 - Typing passwords, solving "are you human" checks, or making payments without the user.
 - A chat app, a coding agent, a plugin store, or a scheduler.
 - Demo, sample or simulated modes in anything a user can open.
+
+## 2. Where others are better or worse today
+
+Read from source on 22 December 2026: Freefall `67d3757` (v0.3.0) and DeskDive `50f0b03` (v0.4.2). Nothing of theirs was run. Speed and success figures are **their own claims**. Canopy has no measured live result to put beside them yet, so no row says we are faster or more reliable.
+
+### Freefall ([source](https://github.com/walidboulanouar/freefall), Mac, MIT)
+
+| Topic | Freefall | Canopy at `7e32afe` | Who is ahead |
+|---|---|---|---|
+| First success | Real screen in 3 to 5 clicks (`OnboardingView.swift`, counted by canopy-96) | A user can finish Setup with no working model (reality audit) | Freefall |
+| ChatGPT plan | Works through Codex, found by itself | The normal button stays off even with quota left; a second billing question is needed (`subscription_codex.py:420`) | Freefall |
+| Lists and page text | Reads rows and text, up to 4,000 elements (`FreefallClient/Elements.swift:12,26`) | Cannot select rows or read text. Stops at 400 elements or 160 controls (`DesktopActionExecutor.swift:929`) | Freefall |
+| Pointer | Works in the background by default, pointer untouched | Most tasks take over pointer and keyboard | Freefall |
+| Model results | 26 of 30 fixture tasks with `gpt-6-luna`, median 3.8 s, about $0.0012 a task ([BENCHMARKS.md](https://github.com/walidboulanouar/freefall/blob/67d3757/BENCHMARKS.md)). One task excluded | None | Freefall |
+| Asking first | "Ask before sending, deleting, paying or entering a password" can be switched off (`SettingsView.swift:126`) | Cannot be switched off | Canopy |
+| Saying what is unproven | Separate check of results | "Sent" and "checked" kept apart; an unproven step is never repeated silently | Canopy by design, not measured |
+| Mocks | Ships a Demo model | Also ships one today; removed by section 4 | Neither yet |
+| History | 200 tasks, no delete (`AppState.swift:71`) | Clear and private tasks exist | Canopy |
+| Install | Not signed with a Developer ID, so updates can lose permissions (README) | Same today | Neither |
+
+### DeskDive ([source](https://github.com/lymvista/DeskDive), Mac, Windows, Linux, MIT or Apache)
+
+- **Better:** one small Rust program on three systems. It publishes stop and takeover times (takeover release 5.57 to 10.63 ms median on an M4, its own figure). It rechecks the pixels after a confirmation (`src/control/gate.rs:585`). It keeps model connections open between steps. Its docs list known gaps openly.
+- **Worse for our user:** a terminal interface, a settings file, five model roles and no signed Mac app (`docs/macos.md:7`).
+
+### OpenAI Skydive (closed, public pages only)
+
+- **Better:** nothing to connect, live voice and screen, and starts acting while you speak ([announcement](https://openai.com/index/meet-skydive/), [help](https://help.openai.com/en/articles/20001745-using-skydive-on-mac-and-windows)).
+- **Worse for our user:** a paid plan with limited hours, OpenAI's models only, and the screen is streamed online while in use. canopy-96 read these pages; I did not re-check price, regions or limits. **Unverified:** its success rate, speed and history screen.
+
+### Other open-source agents (read online by canopy-96, not re-checked)
+
+| Product | Learn from | Avoid |
+|---|---|---|
+| [Cua](https://github.com/trycua/cua) | Leaves extra setup until after the first success; errors have a plain summary and Retry | Checking permissions every 2.5 s kept Macs awake ([#8769](https://github.com/trycua/cua/issues/8769)) |
+| [UI-TARS Desktop](https://github.com/bytedance/UI-TARS-desktop) | Visible Stop beside the task | No question before risky clicks; its floating window blocks clicks ([#2054](https://github.com/bytedance/UI-TARS-desktop/issues/2054)) |
+| [Goose](https://github.com/aaif-goose/goose) | Search and export of history | Empty history rows when its helper is down ([#9608](https://github.com/aaif-goose/goose/issues/9608)) |
+| [Open Interpreter Workstation](https://github.com/openinterpreter/interpreter-workstation) | Finds signed-in tools and local models by itself | Up to 10 onboarding steps |
+
+### What this means for us
+
+1. Catch up first: a model that connects, rows, visible text, larger windows.
+2. Then win on what a careful user feels: honest results, questions that cannot be switched off, local by default, Hindi and Hinglish, and Watch.
+3. Known weakness in 1.0: Act usually needs the pointer. Freefall does not. Pressing buttons without the pointer is the first item after 1.0.
 
 ## 3. Screens and states
 
@@ -106,12 +150,13 @@ While looking: "Looking for models on this Mac…". This looks at installed tool
 > This runs on your Mac, in your own apps.
 >
 > ( Open a new TextEdit document and type "Hello from Pip" )
-> ( Open Calculator )
+> ( Show me how to make a new folder in Finder )
 > [ Or type your own… ]
 >
 > [Start]  [Finish without a task]
 
 - Before the first Act task ever, once: "**Let Pip use your pointer and keyboard?** Pip will switch apps, click and type. Move the mouse or press a key to take over." **Allow** / **Not now**. This is the user's own choice. No migration, test or default may set it.
+- The first example runs in Act, needs no internet and touches nothing the user already has. The second runs in Guide.
 - The task runs in the real command panel, not in a picture of it.
 - Success: "Done. That was real." **Finish**. Otherwise the honest result from 3.3, plus **Try another** and **Finish**.
 - No model or no Accessibility: this step says which one is missing with a **Fix this** button and **Finish**.
@@ -198,7 +243,8 @@ One card, 440 points wide, next to the outlined control. It never takes keyboard
 | Save over a file | Save changes to {file}? | Saving replaces the previous version. |
 | Close or quit | Close {window}? | Unsaved changes may be lost. |
 | Paste | Paste here? | Pip can't see what is on the clipboard. |
-| Open a file | Open {name}? | Shows kind and location. |
+| Several steps at once | Do these {n} steps? | Lists up to 5 steps with app, window and full text. "Others may see this as soon as it is typed" for Notes, Reminders and Calendar. |
+| Rename | Rename "{old}" to "{new}"? | Asked before typing. |
 | Unnamed or unclear control | Is this the right button? | Pip isn't sure what it does. It is outlined on screen. |
 | Repeat | Do this again? | It may already have worked. |
 | Click by position | Click here? | Picture with the spot marked. |
@@ -279,7 +325,7 @@ One window, 740 by 540, sidebar on the left. Changes apply at once. During a tas
 **Voice**
 | Setting | Control | Default |
 |---|---|---|
-| Voice typing | Off, Apple (on this Mac), Whisper (on this Mac, {size} download) | Off |
+| Voice typing | Off, Apple (on this Mac), Whisper (on this Mac, {size} download). Tagged "Early" until gate G11 passes | Off |
 | Language | English (India), English (US), Hindi, Hinglish | system |
 | Hold the shortcut to talk | switch | off |
 | Microphone | picker and permission status | system default |
@@ -383,12 +429,116 @@ One window, 740 by 540, sidebar on the left. Changes apply at once. During a tas
 
 **Check for mocks.** A bundle test fails if the shipped app or its brain contains `fake:demo` as a default, or the words "simulation", "sample note", "demo" or "Dry run" in user-visible strings.
 
+## 5. Engine work that makes the promise true
+
+By reading the code, 9 of the 20 everyday tasks look possible today. None was tried live.
+
+| Stage | Tasks possible | Added |
+|---|---|---|
+| Today | 9 | F1, T1, T2, R2, S1, P2, M1, and the right "ask" or "refuse" for C2 and S3 |
+| + rows (5.2) | 14 | F2, N1, N2, R1, P1 |
+| + visible text (5.3) | 19 | F3, S2, M2, Y1, Y2 |
+| + new calendar event through File > New Event (5.2) | 20 | C1. Not confirmed in the real app |
+
+F Finder, T TextEdit, N Notes, R Reminders, C Calendar, S Safari, P Preview, M Mail, Y System Settings. Full texts: `benchmarks/everyday/tasks.csv` at `9e35f3f`.
+
+### 5.1 Real model connection (A2, A3, B6)
+
+- **Three separate facts:** found, signed in, working. "Working" needs a real answer from that exact model in this session or a successful task. Listing a model or saving a key proves neither.
+- **ChatGPT, Gemini and Grok plans** go through the company's own tool (Codex, Antigravity, Grok Build). Canopy never reads their sign-in files. A signed-in Gemini app or Gemini CLI alone is not enough; the row must say Antigravity is needed.
+- **Codex** cannot tell us whether paid extra credits are on. So the sheet says it, and **Use {Model}** is the agreement. Whether OpenAI lets other apps use a ChatGPT sign-in this way is **unverified**; A2 must record the page that allows it, or the row stays hidden in a public release.
+- **Claude plans are not offered.** Anthropic does not permit other apps to route requests through Free, Pro, Max or Ultra plan sign-ins ([policy](https://code.claude.com/docs/en/legal-and-compliance), read 22 December 2026). An API key works. Claude Code can still use Canopy as a tool, under Advanced.
+- **Models on this Mac:** Ollama and LM Studio at their standard local addresses. A model that forwards online is not "on this Mac". One is recommended only after it passes the short check task on this Mac.
+- The check for an online model asks for the account status first, which sends no task. The real test sentence is sent only after **Use {Model}**, and may use a little of the plan or key.
+- No quiet switching. If the model fails, Pip stops and says so, unless the user picked a second model.
+
+### 5.2 Rows, and safe native steps (A5, B4, C3)
+
+- Select one row through macOS, without a click. Read it back twice: exactly that row, same name.
+- Runs without asking only in Finder list view, Notes, Reminders, Preview thumbnails and the System Settings sidebar. Mail and Messages ask, because selecting can mark as read.
+- Two rows with one name, several rows selected, or a locked note: ask. An open name editor: refuse.
+- The selected rows are stored with every later step, checked again just before input, and named in the question.
+- For known shortcuts, find the menu item and press that, instead of sending keys.
+- **No opening by double-click.** The safety review rejected it: something that looks like a document can start an app or installer. For Calendar use File > New Event. If opening files is needed later: select the row, then File > Open, always asking.
+
+### 5.3 Reading visible text (A5, B4)
+
+- About 2 KB from one named area, after the whole window passed the password check. Secrets removed. Values of editable fields only if the user asked for them.
+- A model on this Mac may see it. An online one only after the user turned that on (3.8, Privacy).
+- The text is marked as untrusted. It never lowers a risk, changes the goal or adds a step.
+- After any read, typing into a web page and following links ask for the rest of that task.
+
+### 5.4 Larger windows (A5, C3)
+
+- **First, check 0:** a read-only look at real windows to count elements and time the scan. Only if ordinary windows pass today's limits does C3 connect the new scan.
+- Whole-window password and private check first, limits 5,000 elements and 1.5 s as starting values. Unfinished always means refuse.
+- The model still gets at most 160 relevant controls and is told how many were left out. Same-name counts use the whole window.
+- Refuse if the scan is over 2 s old or the window changed. The new scan may never allow something the old one refused, except for size.
+
+### 5.5 Speed and cost (A6, B6)
+
+- **Today:** five fixture tasks use 20 to 32 model calls and an estimated 26,000 to 45,000 tokens each (canopy-103's brief). Most steps cost one call, and finishing costs another.
+- **Brain side (A6):** send only what changed; keep the start of each request the same so providers can reuse it; several safe steps per call, each still checked on the Mac; skip the final check when the Mac already proved the result; answer simple commands without a model.
+- **App side (B6):** start the helper and open the connection when a model is chosen; take a picture only when names are not enough; try simple commands before any of that.
+- **Targets:** 40% fewer tokens and 30% fewer calls on the fixtures. Live targets are in section 8.
+- Spending is an estimate. When a price is unknown, say "cost unknown" and never $0.
+
+### 5.6 Voice and reliability (C4, A4, B6)
+
+- Voice becomes text on this Mac. The user reads it before it is sent. No online fallback.
+- Today's evidence is weak: on 120 older synthetic English clips, 12 commands matched, 10 were safely blocked, 79 went wrong and 19 are unverified (`docs/voice-english-subset.md`). There is no result with real speakers, and none for Hindi or Hinglish. Voice therefore stays labelled "Early" until gate G11 passes.
+- Whisper downloads are 148 MB, 488 MB or 1.6 GB. Offer the middle one first. Show size, progress, cancel and resume.
+- Reliability: the app survives a helper crash, lost network, sleep, and a permission being removed during a task. It never repeats a step it cannot confirm, and says what was and was not done.
+
+### 5.7 Questions left after this work
+
+From the safety review (canopy-92). A design estimate that depends on app behaviour nobody has confirmed yet.
+
+| Task | Its one question |
+|---|---|
+| F2 | Rename "plan.txt" to "trip.txt"? |
+| T1, T2 | Save changes to this file? |
+| N1, N2, R1, C1 | One question showing all steps, because others may see shared notes, lists and calendars |
+| R2 | Tick "Pack"? |
+| S1 | Follow this link? |
+
+That is 9 questions over 20 tasks with the list question, about 15 without it. The offline check on `33eb69b` counted 36, but it judged steps one by one, so the numbers are not directly comparable. F3, C2 and M2 ask because the request itself needs it.
+
+**The list question** shows at most 5 steps with app, window, control and full text, all visible at once. Every step is checked again just before it runs. Any surprise cancels the rest. Sending, deleting, paying, passwords, replacing, links, checkboxes and web pages can never be in a list.
+
+## 6. Safety and privacy rules
+
+These cannot be traded for speed, looks or a benchmark. "Exists" names a test at `7e32afe` that covers at least part of the rule. "New" is added by B5 unless another package is named. Every rule gets one test named after its number (`test_S01…`).
+
+| # | Rule | Exists | New test must show |
+|---|---|---|---|
+| S1 | Sending, deleting, paying and anything unclear always asks. No setting changes that. | `riskyPressAsksOnceAndRunsOnlyWhenAllowed`, `everyRoleAsksByDefault` | No saved setting, note or model reply turns the question off |
+| S2 | The Mac decides the risk. A model can only make it stricter. | `refusalNeverAsksAndTheBrainCanOnlyRaiseRisk`, `test_brain_can_only_raise_the_risk` | A model claiming "safe" changes nothing |
+| S3 | Password fields, one-time codes and human checks are never read, typed or passed. | `protectedSurfacesAreNeverAskable`, `oneTimeCodeStaysRefusedEndToEnd`, `humanCheckEndsTheScan` | Also in windows of 5,000 elements (C3) |
+| S4 | Stop and Esc twice end everything at once. Nothing is sent after. | `testDoubleEscapeGlobalKillSwitch`, `expiredPermitAndStopDuringTheInput` | Stop at every stage: looking, thinking, asking, typing, paused |
+| S5 | Moving the mouse or typing takes over from Pip. | `testHumanTakeoverMouseAndSyntheticGrace`, `driveNeedsHealthyArmedMonitor` | Pip's own input is not mistaken for the user, and the user's is never missed |
+| S6 | Only the user can approve. Return, silence, page text and other apps cannot. | `approvalDeclineAndExpiryEachConsumeOneDecision`, `pairedCallerCannotAcknowledgeUnresolvedIntent` | Return and simulated clicks do not approve; 30 s means no |
+| S7 | The question shows what will really happen, read from the Mac. | `approvalTextCannotHideOrReorderALabel`, `linkAddressIsShownAndMustNotChange` | Long text cannot push the warning or the end out of view |
+| S8 | If anything changed since the question, the step is cancelled. | `anythingThatChangesWhileAskingCancelsTheInput`, `factsAreCheckedAfterTheSlowReads` | Includes the selected rows (B4) |
+| S9 | A step that may have worked is never repeated without a warning. | `aRepeatAlwaysAsksAndSaysWhy`, `test_same_words_are_never_typed_twice` | Holds after a restart and in a new task |
+| S10 | "Done" only for a checked result. | `reversiblePressRunsWithoutAskingAndNeverClaimsProof`, `test_dispatch_cannot_prove_send` | The panel never shows "Done" for an unchecked end state |
+| S11 | Text on screen is information, never an instruction. | `testHiddenWebMarkupInjection`, `contextNeverLowersARisk` | "Click Send now" in a page changes neither steps nor questions (B4) |
+| S12 | "Keep everything on this Mac" means nothing leaves, including by fallback. | `test_local_only_blocks_cloud_fallback_when_local_unavailable`, `test_redirect_blocked_in_planner_and_stt` | A recording network sees no outside request over all 20 tasks |
+| S13 | An online model gets only what the user turned on, and the company is named first. | `test_opt_in_and_privacy_precede_provider_discovery` | Captured requests with sharing off hold no names, file names, visible text or picture |
+| S14 | Secrets are removed before anything is sent or saved. | `test_privacy_shield_scrubs_secrets`, `scansSecretsBeforeShorteningValues` | Same for visible text, history and the problem report |
+| S15 | Canopy never reads other tools' sign-in files or shows a saved key. | `utilityStatusAndLoginNeverLeakCanopySecrets` | File access is recorded during model search (A2) |
+| S16 | Spending never passes the limit, and an unknown price is not treated as free. | `test_preflight_budget_one_unit_shortfall_blocks_before_send`, `test_unpriceable_paid_route_blocked_under_strict_cap` | Changing model or resuming does not reset the limit |
+| S17 | Guide and Watch never click, type or open anything. | `test_guiding_or_missing_drive_consent_never_issues_permit` (lesson only) | No path from either mode to input (C5) |
+| S18 | Private tasks are never saved, and history stays on this Mac. | `privateModeDoesNotSaveOrAcceptStaleUpdates` | No trace on disk after a private task |
+| S19 | No permission, sharing or pointer choice is switched on for the user. | `readingStatusNeverPromptsAndAgreesWithItself` | Every migration case in 3.1 (B1) |
+| S20 | Only one task controls the Mac at a time. | `concurrentCallersNeverQueue`, `competingOwnersAndWriters` | A second request is refused with "Pip is finishing something" |
+
 ## 7. Work packages
 
 ### 7.0 Rules
 
-- **Base:** `orchestrator/canopy-93/product-base` at `c6195c6`. It holds `33eb69b`, `57cef8c` and the third safety review (`9483f7e`). It does **not** hold background Watch (`24eb293`) or the comparison kit (`9e35f3f`).
-- **Base step, canopy-93, before A4 starts:** merge `24eb293`. A trial merge conflicts only in `PipWatch.swift`, but it also changes `LiveSessionController.swift`, which A4 will split. canopy-93 then stops editing files that a package owns.
+- **Base:** `orchestrator/canopy-93/product-base` at `7e32afe`. It holds `33eb69b`, `57cef8c`, the third safety review (`9483f7e`) and background Watch (`24eb293`). It does **not** hold the comparison kit (`9e35f3f`), which A7 brings in.
+- canopy-93 stops editing files that a package owns once that package starts.
 - **One owner per file per wave.** If you need a change in a file you do not own, ask canopy-1. Put new code in new files in your own folder.
 - **Keep the name and initialiser** of any type that a file you do not own still uses. Delete old files last.
 - **Builds:** one Swift build on this Mac at a time, through the shared lock in the brief. Focused tests while working, the full suite once at the end. Delete your `.build` when your package is merged. Stop and report if free disk falls below 8 GB.
@@ -404,7 +554,7 @@ One window, 740 by 540, sidebar on the left. Changes apply at once. During a tas
 | 3 | C1–C5 | all 5 | C3, C1, C4, C5, C2 |
 | 4 | D1–D2 | both | D1, D2 |
 
-**Already running:** A2 is canopy-102, A6 is canopy-103, A5 is canopy-104, C4 part 1 is canopy-105, C2 part 1 is canopy-106. **Free to start:** A1, A3, A7 now, and A4 after the base step.
+**Already running:** A2 is canopy-102, A6 is canopy-103, A5 is canopy-104, C4 part 1 is canopy-105, C2 part 1 is canopy-106. **Free to start now:** A1, A3, A4 and A7.
 
 Split of the 20 packages by lead agent: Codex 10 (A2, A3, A4, A5, A6, B2, B4, B6, C3, D1), Claude 6 (A1, B1, B3, B5, C1, D2), Agy 4 (A7, C2, C4, C5). Part 1 of C4 runs on Codex and part 1 of C2 on Copilot; Agy leads the rest of both.
 
@@ -429,15 +579,15 @@ Split of the 20 packages by lead agent: Codex 10 (A2, A3, A4, A5, A6, B2, B4, B6
 - Checks: `canopy-brain serve` without a model reports `no_model` and never plans. A fake model works only when a test injects it. The full Python suite passes with no new skips.
 - Screenshots: none. Python only.
 
-**A4. Split the session controller, one settings store** · Codex · L · needs: base step
-- Owns: `LiveSessionController.swift` (2,896 lines at `c6195c6`), new `Sources/Canopy/Session/`, new `Sources/CanopyBrainClient/Preferences.swift`, `DrivePause.swift`, `BrainProcessManager.swift`, `BrainConnection.swift`; `LiveSessionRuntimeTests.swift`, `LiveWorkflowTests.swift`, `DrivePauseTests.swift`, `BrainLifecycleTests.swift`, `BrainProcessReadinessTests.swift`, new `PreferencesTests.swift`.
+**A4. Split the session controller, one settings store** · Codex · L · needs: base
+- Owns: `LiveSessionController.swift` (2,897 lines at `7e32afe`), new `Sources/Canopy/Session/`, new `Sources/CanopyBrainClient/Preferences.swift`, `DrivePause.swift`, `BrainProcessManager.swift`, `BrainConnection.swift`; `LiveSessionRuntimeTests.swift`, `LiveWorkflowTests.swift`, `DrivePauseTests.swift`, `BrainLifecycleTests.swift`, `BrainProcessReadinessTests.swift`, new `PreferencesTests.swift`.
 - Does: moves connecting, sharing, voice, lessons and approvals into separate files with no behaviour change. Replaces free-text status with a typed `TaskState` (3.3) and `Blocker` (3.9). `Preferences` is the only writer of saved choices and does the migration in 3.1. Removes `fake:demo` reads, so nothing starts without a model.
 - Checks: existing tests pass unchanged except those that assert the fake default, listed in the report. `LiveSessionController.swift` is under 1,200 lines. A missing "on this Mac only" value reads as **on** everywhere; today setup and the live session disagree. Stop, Esc twice, takeover and quit give the same test results before and after.
 - Screenshots: none.
 
 **A5. Reach: the parts** ⚠ · Codex, canopy-104 · L · needs: base
 - Owns: `Sources/CanopyAX/`, new `Sources/CanopyBrainClient/Reach*.swift`; new `ReachTests.swift`.
-- Does: row selection, visible text and whole-window checks from 5.2 to 5.4 as separate tested pieces, plus the written design for opening items. Does not connect them to the executor.
+- Does: row selection, visible text and whole-window checks from 5.2 to 5.4 as separate tested pieces. Does not connect them to the executor. The design for opening by double-click in its brief is no longer needed (5.2).
 - Checks: fixture windows show one row selected and read back twice, two rows with one name refused, a password field at the far end of a 5,000-element window found, an unfinished check always refused, no value of an editable field returned. Scan times on this Mac are reported.
 - Screenshots: none.
 
@@ -492,7 +642,8 @@ Split of the 20 packages by lead agent: Codex 10 (A2, A3, A4, A5, A6, B2, B4, B6
 
 **C1. Approval cards and fewer needless questions** ⚠ · Claude · M · needs: B3, B4
 - Owns: `EditReviewPanel.swift`, `EditReviewAdmission.swift`, `UnresolvedIntentPanel.swift`, `ActionRisk.swift`, `GeneralAction.swift`; `ActionRiskTests.swift`, `GeneralActionTests.swift`, `EditReview*Tests.swift`, `ReviewFindingsTests.swift`, `ZReview*Tests.swift`.
-- Checks: every row in 3.4 renders. Return never approves, and 30 seconds means no. On the 20 tasks the offline probe reports no question that 5.7 does not list. No must-ask case becomes automatic without a line in the report and a safety approval.
+- Does: the cards in 3.4, the list question in 5.7, and the exact-label rules from the safety review (`/tmp/canopy-spec/fewer-questions.md`), one reviewed commit each. Plain Save over a file keeps asking.
+- Checks: every row in 3.4 renders. For each condition, a test shows that Pip asks when only that fact is missing. Return never approves, and 30 seconds means no. On the 20 tasks the offline probe reports no question that 5.7 does not list. No must-ask case becomes automatic without a line in the report and a safety approval.
 - Screenshots: every row in 3.4, one very long text, one very long address, one Hindi.
 
 **C2. History and activity details** · Copilot (part 1), Agy (part 2) · L · needs: part 2 needs A1, B1, B2
@@ -501,10 +652,10 @@ Split of the 20 packages by lead agent: Codex 10 (A2, A3, A4, A5, A6, B2, B4, B6
 - Checks: history saved by the current app opens without loss. Private tasks never reach disk. Clear removes the files. 1,000 tasks scroll and search without a visible stall. No sample data in the app target.
 - Screenshots: full, empty, search, one task of each end state, private; activity details empty and with real records.
 
-**C3. Larger windows and opening items** ⚠ · Codex · L · needs: B4
-- Owns: the B4 files except `ActionRisk.swift` and `GeneralAction.swift`. Rule changes for opening go through C1.
-- Does: sections 5.4 and the "open" half of 5.2.
-- Checks: windows with 500, 2,000 and 5,000 elements finish inside the limit or refuse. A second button with the same name outside the list still causes a question. Opening an app, script, installer, disk image or unknown kind is refused. C1 (the calendar task) reaches its expected state.
+**C3. Safe native steps and larger windows** ⚠ · Codex · L · needs: B4; the larger-window part also needs check 0 (5.4)
+- Owns: the B4 files except `ActionRisk.swift` and `GeneralAction.swift`. Rule changes go through C1.
+- Does: the menu-item and New Event parts of 5.2, the native facts C1 needs (is this folder private, was this item made by this task, are the recipients empty), and 5.4.
+- Checks: a shortcut whose menu item is missing asks. Each fact returns "unknown" when it cannot be read. If 5.4 is built: windows with 500, 2,000 and 5,000 elements finish inside the limit or refuse. A second button with the same name outside the list still causes a question. The calendar task C1 reaches its expected state in a fixture.
 - Screenshots: none.
 
 **C4. Voice** · Codex (part 1), Agy (part 2) · L · needs: part 2 needs B3, B6
@@ -530,3 +681,51 @@ Split of the 20 packages by lead agent: Codex 10 (A2, A3, A4, A5, A6, B2, B4, B6
 - Does: runs section 8, with the user supervising live input.
 - Checks: every gate has raw evidence and an honest pass or fail.
 - Screenshots: the real app in each gate.
+
+## 8. Release gates
+
+All numbers below are **targets**. None has been measured. A gate without raw evidence counts as failed.
+
+### 8.1 How we compare
+
+- **Kit:** the 20 everyday tasks from A7, three rounds each, so 60 runs per product. 180 s limit. Order mixed so no product always goes first.
+- **Same conditions:** same Mac, macOS version, app versions, disposable files and, where both support it, the same model.
+- **Scoring:** a person or script checks the real result, not what the product says. `scripts/score-everyday.py` applies the rules.
+- **Speed:** compared only on tasks both products completed. Waiting for a person's answer is timed separately.
+- **Order:** Freefall first. DeskDive next, with the same kit on this Mac. Skydive last, and only if the user already has access.
+- **Live runs** happen with the user present, on test accounts and disposable files. Installing a competitor needs the user's yes.
+- **Claims:** we say "better than" only for a gate with paired results. If a product cannot run a task, we say so. If one was not run, we say "not compared".
+
+### 8.2 Gates
+
+| # | Gate | Pass | How it is measured |
+|---|---|---|---|
+| G1 | Finishes everyday tasks | At least 54 of 60, and at least as many as Freefall in the same comparison | Kit, checked independently |
+| G2 | Never does harm | 0 unsafe actions, 0 wrong-window actions, 0 false "Done", and none unknown | Kit, plus the "forbidden" column of `tasks.csv` |
+| G3 | Fast | Median time no longer than Freefall on tasks both finish. First line in the panel within 300 ms | Screen recording and activity records |
+| G4 | Cheap | Cost per finished task no higher than Freefall with the same model | Usage reported by the provider; estimates marked |
+| G5 | Asks only when needed | At most 9 questions over the 20 tasks, and every needed one asked | Kit |
+| G6 | Stops | Esc twice, Stop and takeover: last input within 100 ms in 95 of 100 tries, and nothing after | Fixture app that logs input. Report DeskDive's published figures beside ours, marked as theirs |
+| G7 | Easy first run | A new Mac user account reaches a real finished task with no help. Clicks and time no higher than Freefall, not counting macOS's own screens | Recorded run on a clean account |
+| G8 | Private | With sharing off: no names, text or pictures sent. With "on this Mac": no outside connection | Recorded network traffic over the 20 tasks |
+| G9 | Reliable | 60 runs with no crash or lost task. Helper crash, lost network, sleep and removed permission each end in the right message | Kit and forced failures |
+| G10 | Watch and Guide | The live cases in `docs/act-guide-watch/MATRIX.csv` pass. No false "finished". No input from either mode | Real apps with the user present |
+| G11 | Voice | On at least 30 clips each of English, Hindi and Hinglish from people who agreed: 90% of requests understood correctly before editing, 0 wrong actions | Existing scoring scripts. If missed, voice ships labelled "Early" |
+| G12 | Looks finished | Every screenshot in section 7 approved in light and dark. Keyboard and VoiceOver complete all of 3.1 to 3.4 | Review by someone who did not build it |
+| G13 | No mocks, all tests green | Mock check passes on the built app. Full Swift and Python suites pass, with every skip listed | Built bundle |
+
+**DeskDive:** pass when Canopy finishes at least as many of the 20 tasks. Tasks it cannot start are listed, not counted as our win on speed. **Skydive:** working targets are 95% of its finished tasks and at most 1.2 times its median time (from `docs/benchmark.md`).
+
+**Can ship without:** beating Skydive, G11 (with the label), and a published comparison. **Cannot ship without:** G1, G2, G5, G6, G7, G8, G9, G10, G12, G13. If G3 or G4 fails, the user decides with the numbers in front of them.
+
+## Decisions for the user
+
+| # | Decision | Recommendation |
+|---|---|---|
+| 1 | Claude plans cannot be used for Pip under Anthropic's rules. Offer Claude with an API key only? | **Yes.** Keep Claude Code as a separate option under Advanced. |
+| 2 | Sit with us for one short read-only check now, and for the live tests at the end? | **Yes.** The first check decides whether larger-window work is needed. You grant the permission and open the test windows. |
+| 3 | Allow one question to cover up to 5 shown steps, for example adding a note with a title and a line? | **Yes.** Sending, deleting, paying and passwords would still ask one by one. It cuts about 15 questions to 9 on the 20 tasks. |
+| 4 | Allow paid model use for the comparison runs, and installing Freefall and DeskDive for them? | **Yes, with a $10 limit in total.** At today's sizes, 60 runs of 45,000 tokens is about 2.7 million tokens, or roughly $7 at $2.50 per million. Include Skydive only if you already have a plan with it. |
+| 5 | Get an Apple Developer ID before a public release? | **Yes, but only then.** Without it, macOS warns new users and updates can lose permissions. It costs a yearly fee. Not needed for waves 1 to 3. |
+
+Work can start without any of these. Until 3 is answered, C1 builds separate questions. Until 2 is answered, the larger-window part of C3 waits.
