@@ -271,7 +271,7 @@ struct AXPresentationControls {
         return matches.count == 1 ? matches.first : nil
     }
 
-    private static func hasTitle(_ menu: AXUIElement, _ title: String) -> Bool {
+    static func hasTitle(_ menu: AXUIElement, _ title: String) -> Bool {
         guard let entries = menu.read(kAXChildrenAttribute) as? [AXUIElement], entries.count <= 128 else { return true }
         return entries.contains { $0.string(kAXTitleAttribute) == title }
     }
