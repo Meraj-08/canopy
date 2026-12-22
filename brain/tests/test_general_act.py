@@ -317,10 +317,17 @@ class GeneralSigningTests(GeneralActFixture):
 class OldClientTests(GeneralActFixture):
     general = False
 
-    async def test_without_the_capability_the_old_policy_holds(self):
+    async def test_missing_capability_denies_unreviewed_menus_and_requires_verification(self):
         task = await self.run_goal(['menu "File" "New Folder"'], [])
         self.assertEqual((task["status"], self.commands), ("denied", []))
         self.assertEqual(self.systems, [SYSTEM])
+        for label in ("Send", "Delete"):
+            self.setUp()
+            self.s.update_elements([button(label=label)])
+            result = await self.s.process_command(parse_command("ax_press #1"), provider_name="local:fixture")
+            self.assertFalse(result["ok"])
+            self.assertEqual(self.commands, [])
+        self.setUp()
         self.s.update_elements([button()])
         self.outcomes = [(sent(), [button()])]
         result = await self.s.process_command(parse_command("ax_press #1"), provider_name="local:fixture")

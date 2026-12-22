@@ -130,7 +130,7 @@ struct LiveWorkflowTests {
         for file in ["CanopyApp.swift", "WorkspaceView.swift", "CanopyHUD.swift"] {
             #expect(sources[file]?.components(separatedBy: ".submitDraft(").count == 2)
         }
-        let controller = try #require(sources["LiveSessionController.swift"])
+        let controller = try #require(sources["Session/LiveSessionController+Submission.swift"])
         #expect(controller.contains("sendCommand(draft.text, mode: activeMode)"))
         #expect(all.components(separatedBy: "sendCommand(").count == 3)
         let appNotesReview = try #require(sources["AppNotesReviewView.swift"])
