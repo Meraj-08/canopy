@@ -188,6 +188,12 @@ extension PanelMessage {
                       line: "Your request seems to contain a password, code or card number, so Canopy stopped. "
                           + "Please type it into the app yourself.",
                       tone: .caution, symbol: lock, choices: [.init("Edit request", .editRequest)])
+        case .liveVoiceUnavailable:
+            // Section 3.9: Live voice guiding is off; Guide continues in writing.
+            self.init(title: "Live voice guiding isn't available right now",
+                      line: "Pip can still guide you in writing. You can also speak your request with voice typing.",
+                      tone: .caution, symbol: "mic.slash.fill",
+                      choices: [.init("Guide me in writing", .guideInWriting)])
         case .humanCheck:
             self.init(title: "This page wants to know you're human", line: "That part is yours.",
                       tone: .accent, symbol: "person.fill.checkmark", choices: [.init("Continue", .continueTask)])

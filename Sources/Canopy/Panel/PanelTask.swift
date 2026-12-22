@@ -168,12 +168,19 @@ struct ChoiceButtons: View {
 }
 
 /// Asks which installed app the user meant. Local only, never persisted, never
-/// launches by default: the user picks one explicitly or cancels.
+/// launches by default: the user picks one explicitly (by id + zero-based index)
+/// once the original task ends, or cancels.
 struct AmbiguousAppChooser: View {
-    let choice: AmbiguousAppChoice
-    let choose: (String) -> Void
-    let cancel: () -> Void
+    let choice: PanelAppChoice
+    let isChoosingEnabled: Bool
+    let choose: (UUID, Int) -> Void
+    let dismiss: (UUID) -> Void
     @FocusState private var focused: AmbiguousAppFocus?
+
+    private var subtitle: String {
+        let base = "More than one app matches \u{201C}\(choice.requested)\u{201D}. Nothing was opened."
+        return isChoosingEnabled ? base : "\(base) Wait for the current task to finish, or cancel."
+    }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
@@ -188,7 +195,7 @@ struct AmbiguousAppChooser: View {
                         .font(.canopyHeadline)
                         .foregroundStyle(.canopyText)
                         .accessibilityAddTraits(.isHeader)
-                    Text("More than one app matches \u{201C}\(choice.requested)\u{201D}. Nothing was opened.")
+                    Text(subtitle)
                         .font(.canopyCallout)
                         .foregroundStyle(.canopyTextSecondary)
                 }
@@ -197,14 +204,16 @@ struct AmbiguousAppChooser: View {
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                ForEach(Array(choice.candidates.enumerated()), id: \.offset) { index, name in
-                    Button { choose(name) } label: {
+                ForEach(Array(choice.options.enumerated()), id: \.element.index) { position, option in
+                    let choiceID = choice.id
+                    let candidateIndex = option.index
+                    Button { choose(choiceID, candidateIndex) } label: {
                         HStack(spacing: Theme.Space.s) {
                             Image(systemName: "macwindow")
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(.canopyTextSecondary)
                                 .accessibilityHidden(true)
-                            Text(name)
+                            Text(option.name)
                                 .font(.canopyBodyMedium)
                                 .foregroundStyle(.canopyText)
                                 .lineLimit(1)
@@ -214,15 +223,18 @@ struct AmbiguousAppChooser: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .buttonStyle(.canopySecondary)
-                    .focused($focused, equals: .candidate(index))
-                    .accessibilityLabel(name)
-                    .accessibilityHint("Sends a new request to open \(name)")
+                    .disabled(!isChoosingEnabled)
+                    .focused($focused, equals: .candidate(position))
+                    .accessibilityLabel(option.name)
+                    .accessibilityHint(isChoosingEnabled ? "Sends a new request to open \(option.name)"
+                                       : "Wait for the current task to finish")
                 }
             }
             .padding(.top, 2)
 
             HStack(spacing: Theme.Space.s) {
-                Button("Cancel", action: cancel)
+                let choiceID = choice.id
+                Button("Cancel") { dismiss(choiceID) }
                     .buttonStyle(.canopySecondary)
                     .keyboardShortcut(.cancelAction)
                     .focused($focused, equals: .cancel)
@@ -238,9 +250,11 @@ struct AmbiguousAppChooser: View {
         .background { shape.fill(.canopySurface).overlay { shape.fill(Tone.accent.tint) } }
         .overlay { shape.strokeBorder(Tone.accent.ink.opacity(0.28)) }
         .onMoveCommand { direction in
-            focused = AmbiguousAppFocus.move(from: focused, direction: direction, candidateCount: choice.candidates.count)
+            focused = AmbiguousAppFocus.move(from: focused, direction: direction,
+                                             candidateCount: choice.options.count,
+                                             canChoose: isChoosingEnabled)
         }
-        .onExitCommand(perform: cancel)
+        .onExitCommand { dismiss(choice.id) }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Which one do you mean?")
     }

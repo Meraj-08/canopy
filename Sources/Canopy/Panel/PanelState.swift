@@ -4,28 +4,39 @@ import SwiftUI
 
 /// Local-only choices when more than one installed app matches the name the user gave.
 ///
-/// Forwarded ephemerally from `DesktopAppLauncher.OpenReply` before `wire(id:)`.
-/// Transient only: never stored in `TaskView`, History, logs, or sent to any model.
-struct AmbiguousAppChoice: Equatable {
+/// Mirrors `CanopyBrainClient.AmbiguousAppChoice` (`id`, `requested`, `candidates`)
+/// as transient panel-only state: never stored in `TaskView`, History, logs, or sent
+/// to any model. Preserves exact zero-based indices for `session.chooseApp(id:index:)`.
+struct PanelAppChoice: Identifiable, Equatable, Sendable {
     static let limit = 5
 
-    let requested: String
-    /// At most five display names, shown on this Mac only.
-    let candidates: [String]
+    struct Option: Equatable, Sendable {
+        let index: Int
+        let name: String
+    }
 
-    init?(requested: String, candidates: [String]) {
+    let id: UUID
+    let requested: String
+    /// Raw candidate list (at most five), preserving zero-based positions from the session.
+    let candidates: [String]
+    /// Non-empty display options paired with their original zero-based index.
+    let options: [Option]
+
+    init?(id: UUID = UUID(), requested: String, candidates: [String]) {
         let trimmedRequest = requested.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bounded = Array(candidates.prefix(Self.limit))
         var seen = Set<String>()
-        var clean: [String] = []
-        for raw in candidates {
+        var options: [Option] = []
+        for (index, raw) in bounded.enumerated() {
             let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !name.isEmpty, seen.insert(name).inserted else { continue }
-            clean.append(name)
-            if clean.count == Self.limit { break }
+            guard !name.isEmpty, seen.insert(name.lowercased()).inserted else { continue }
+            options.append(Option(index: index, name: name))
         }
-        guard !trimmedRequest.isEmpty, clean.count >= 2 else { return nil }
+        guard !trimmedRequest.isEmpty, options.count >= 2 else { return nil }
+        self.id = id
         self.requested = trimmedRequest
-        self.candidates = clean
+        self.candidates = bounded
+        self.options = options
     }
 }
 
@@ -37,8 +48,8 @@ struct PanelState: Equatable {
     var model: ModelRow?
     /// A working model on this Mac that the user could change to. Nil hides the offer.
     var localModel: ModelRow?
-    /// Transient local-only app choices from an ambiguous open reply. Never persisted.
-    var ambiguousApp: AmbiguousAppChoice?
+    /// Transient local-only app choices from the session. Never persisted.
+    var ambiguousApp: PanelAppChoice?
     /// False hides the microphone.
     var canSpeak = false
     var isListening = false
@@ -48,9 +59,10 @@ struct PanelState: Equatable {
 /// do nothing. A request, a correction and an answer are all `submit`.
 enum PanelAction: Equatable {
     case submit(String), speak, stopSpeaking
-    case stop, continueTask, endTask, undo, tryAgain, keepWaiting, editRequest
-    /// Sends a fresh signed request for the chosen installed app display name.
-    case chooseApp(String), cancelAppChoice
+    case stop, continueTask, endTask, undo, tryAgain, keepWaiting, editRequest, guideInWriting
+    /// Transient local app chooser callbacks matching `LiveSessionController.chooseApp(id:index:)`
+    /// and `dismissAppChoice(id:)`. Never carries raw app labels.
+    case chooseApp(id: UUID, index: Int), dismissAppChoice(id: UUID)
     case connectModel, chooseModel, openModelSettings, signIn, replaceKey, acceptCharges, useLocalModel, changeLimit
     case allowAccessibility, allowScreenRecording, continueWithoutPicture, usePicture
     case shareNamesOnce, shareNamesAlways, declineSharing
@@ -102,7 +114,8 @@ extension PanelState {
                  .offline, .localServerOff, .spendingLimit, .priceUnknown,
                  .noAccessibility, .permissionLost, .noScreenRecording,
                  .unreadableWindow, .windowTooBig, .passwordOnScreen,
-                 .secretOnScreen, .secretInRequest, .humanCheck, .helperRestarted:
+                 .secretOnScreen, .secretInRequest, .liveVoiceUnavailable,
+                 .humanCheck, .helperRestarted:
                 return .blocked
             }
         }
@@ -141,8 +154,11 @@ enum AmbiguousAppFocus: Hashable {
     case candidate(Int)
     case cancel
 
-    static func move(from current: Self?, direction: MoveCommandDirection, candidateCount: Int) -> Self? {
-        guard candidateCount > 0 else { return nil }
+    static func move(from current: Self?, direction: MoveCommandDirection, candidateCount: Int,
+                     canChoose: Bool = true) -> Self? {
+        guard canChoose, candidateCount > 0 else {
+            return direction == .up || direction == .down ? .cancel : current
+        }
         switch direction {
         case .down:
             switch current {
@@ -181,7 +197,10 @@ struct PanelPresentation: Equatable {
 
     var showsStop: Bool { task.isRunning }
 
-    var activeAmbiguousApp: AmbiguousAppChoice? { task.isRunning ? nil : state.ambiguousApp }
+    var activeAmbiguousApp: PanelAppChoice? { state.ambiguousApp }
+
+    /// Choosing stays disabled until the original task finishes (matching session `chooseApp(id:index:)`).
+    var canChooseAmbiguousApp: Bool { !task.isRunning && activeAmbiguousApp != nil }
 
     var blocker: PanelMessage? {
         guard let blocker = task.blocker else { return nil }
@@ -255,7 +274,7 @@ struct PanelPresentation: Equatable {
         }
         if let ambiguous = activeAmbiguousApp {
             names.append("Which one do you mean?")
-            names.append(contentsOf: ambiguous.candidates)
+            names.append(contentsOf: ambiguous.options.map(\.name))
             names.append("Cancel")
         }
         if let blocker {

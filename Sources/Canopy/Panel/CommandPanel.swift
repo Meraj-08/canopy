@@ -28,10 +28,10 @@ struct CommandPanel<Approval: View>: View {
             .canopyPanelSurface(shadow: true)
             .accessibilityElement(children: .contain)
             .accessibilityLabel("Pip's panel")
-            // While Pip works, Escape belongs to Stop alone. While choosing an app, Escape cancels.
+            // While Pip works, Escape belongs to Stop alone. While choosing an app, Escape dismisses.
             .onExitCommand {
-                if state.ambiguousApp != nil {
-                    perform(.cancelAppChoice)
+                if let ambiguous = state.ambiguousApp {
+                    perform(.dismissAppChoice(id: ambiguous.id))
                 } else if !state.task.isRunning {
                     perform(.closePanel)
                 }
@@ -61,7 +61,7 @@ struct PanelContent<Approval: View>: View {
     private var task: TaskView { state.task }
     private var side: CGFloat { isCompact ? 14 : Theme.Space.l }
     private var holdsPanel: Bool { presentation.holdsPanel }
-    private var activeAmbiguousApp: AmbiguousAppChoice? { presentation.activeAmbiguousApp }
+    private var activeAmbiguousApp: PanelAppChoice? { presentation.activeAmbiguousApp }
     private var blocker: PanelMessage? { presentation.blocker }
     private var outcome: PanelMessage? { presentation.outcome }
 
@@ -154,8 +154,9 @@ struct PanelContent<Approval: View>: View {
         }
         if let ambiguous = activeAmbiguousApp {
             AmbiguousAppChooser(choice: ambiguous,
-                                choose: { handle(.chooseApp($0)) },
-                                cancel: { handle(.cancelAppChoice) })
+                                isChoosingEnabled: presentation.canChooseAmbiguousApp,
+                                choose: { handle(.chooseApp(id: $0, index: $1)) },
+                                dismiss: { handle(.dismissAppChoice(id: $0)) })
         }
         if let blocker {
             MessageCard(blocker.title, message: blocker.line ?? "", tone: blocker.tone, symbol: blocker.symbol) {

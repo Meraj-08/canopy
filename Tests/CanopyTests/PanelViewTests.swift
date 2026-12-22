@@ -58,12 +58,13 @@ private enum Sample {
         ("no-screen-recording", .noScreenRecording), ("names-and-text", .needsNamesAndText), ("no-window", .noWindow),
         ("unreadable-window", .unreadableWindow), ("window-too-big", .windowTooBig), ("password", .passwordOnScreen),
         ("secret", .secretOnScreen), ("secret-in-request", .secretInRequest),
+        ("live-voice-unavailable", .liveVoiceUnavailable),
         ("human-check", .humanCheck), ("restarted", .helperRestarted(changed: nil)), ("busy", .busy)
     ]
 
-    static let ambiguousApps = AmbiguousAppChoice(
+    static let ambiguousApps = PanelAppChoice(
         requested: "Code",
-        candidates: ["Visual Studio Code", "Visual Studio Code - Insiders", "CodeRunner", "Xcode", "CodeEdit"]
+        candidates: ["Visual Studio Code", "CodeRunner", "Xcode", "CodeEdit", "Nova"]
     )!
 
     /// The state each blocker is most likely seen in.
@@ -73,7 +74,7 @@ private enum Sample {
         case .slow, .busy: return task(.working, [done[0]], blocker: blocker)
         case .spendingLimit, .passwordOnScreen, .secretOnScreen, .humanCheck:
             return task(.ended(.paused(until: Date(timeIntervalSinceNow: 1700))), [done[0]], blocker: blocker)
-        case .secretInRequest: return idle(blocker)
+        case .secretInRequest, .liveVoiceUnavailable: return idle(blocker)
         case .noWindow: return idle(blocker, app: nil)
         case .localServerOff: return idle(blocker, model: local)
         default: return idle(blocker)
@@ -140,7 +141,8 @@ struct PanelViewTests {
     @Test func blockers() throws {
         for (name, blocker) in Sample.blockers {
             let kept = blocker == .secretInRequest ? "Type my code 482193 into Notes" : "Rename these notes by date"
-            try shoot("blocked-\(name)", Sample.blocked(blocker), text: kept)
+            let mode: PipMode = blocker == .liveVoiceUnavailable ? .guide : .act
+            try shoot("blocked-\(name)", Sample.blocked(blocker), mode, text: kept)
         }
     }
 
@@ -149,7 +151,7 @@ struct PanelViewTests {
         state.ambiguousApp = Sample.ambiguousApps
         try shoot("ambiguous-app", state, text: "open Code")
         var hindi = Sample.idle(model: nil)
-        hindi.ambiguousApp = AmbiguousAppChoice(
+        hindi.ambiguousApp = PanelAppChoice(
             requested: "नोट्स",
             candidates: ["Notes", "FieldNotes", "Stickies"]
         )
@@ -221,12 +223,22 @@ struct PanelViewTests {
             case .passwordOnScreen: 19
             case .secretOnScreen: 20
             case .secretInRequest: 21
-            case .humanCheck: 22
-            case .helperRestarted: 23
-            case .busy: 24
+            case .liveVoiceUnavailable: 22
+            case .humanCheck: 23
+            case .helperRestarted: 24
+            case .busy: 25
             }
         }
-        #expect(Set(Sample.blockers.map { number($0.1) }) == Set(0...24))
+        #expect(Set(Sample.blockers.map { number($0.1) }) == Set(0...25))
+    }
+
+    @Test func liveVoiceUnavailableUsesWrittenGuideFallback() {
+        let state = Sample.idle(.liveVoiceUnavailable)
+        let message = PanelMessage(blocker: .liveVoiceUnavailable, state: state)
+        #expect(message.title == "Live voice guiding isn't available right now")
+        #expect(message.line == "Pip can still guide you in writing. You can also speak your request with voice typing.")
+        #expect(message.choices == [.init("Guide me in writing", .guideInWriting)])
+        #expect(state.look(in: .guide) == .blocked)
     }
 
     @Test func secretInRequestAndSecretOnScreenAreDistinct() {
@@ -246,23 +258,84 @@ struct PanelViewTests {
         #expect(onScreen.choices.map(\.action) == [.continueTask, .useLocalModel])
     }
 
-    @Test func ambiguousAppChoiceClampsToFiveAndRejectsInvalid() {
-        #expect(AmbiguousAppChoice(requested: "Code", candidates: []) == nil)
-        #expect(AmbiguousAppChoice(requested: "Code", candidates: ["Xcode"]) == nil)
-        #expect(AmbiguousAppChoice(requested: "   ", candidates: ["Xcode", "CodeEdit"]) == nil)
-        #expect(AmbiguousAppChoice(requested: "Code", candidates: ["Xcode", "Xcode", "  "]) == nil)
+    @Test func ambiguousAppChoiceClampsToFivePreservesIndicesAndGuardsLifecycle() {
+        #expect(PanelAppChoice(requested: "Code", candidates: []) == nil)
+        #expect(PanelAppChoice(requested: "Code", candidates: ["Xcode"]) == nil)
+        #expect(PanelAppChoice(requested: "   ", candidates: ["Xcode", "CodeEdit"]) == nil)
+        #expect(PanelAppChoice(requested: "Code", candidates: ["Xcode", "xcode", "  "]) == nil)
 
-        let clamped = AmbiguousAppChoice(
+        // Preserves original zero-based indices even if a blank slot appears before a valid name.
+        let clamped = PanelAppChoice(
             requested: "  Code  ",
-            candidates: ["App 1", "", "App 2", "App 2", "App 3", "App 4", "App 5", "App 6", "App 7"]
+            candidates: ["App 1", "", "App 2", "App 3", "App 4", "App 5", "App 6"]
         )
         #expect(clamped?.requested == "Code")
-        #expect(clamped?.candidates == ["App 1", "App 2", "App 3", "App 4", "App 5"])
-        #expect(clamped?.candidates.count == AmbiguousAppChoice.limit)
+        #expect(clamped?.candidates.count == PanelAppChoice.limit)
+        #expect(clamped?.options == [
+            .init(index: 0, name: "App 1"),
+            .init(index: 2, name: "App 2"),
+            .init(index: 3, name: "App 3"),
+            .init(index: 4, name: "App 4")
+        ])
 
-        var state = Sample.idle(model: nil)
-        state.ambiguousApp = clamped
-        #expect(state.look(in: .act) == .waitingApproval)
+        // Choosing stays disabled while the original task is still running.
+        var running = Sample.task(.working, Sample.steps)
+        running.ambiguousApp = clamped
+        let runningPresentation = PanelPresentation(state: running, mode: .act)
+        #expect(runningPresentation.activeAmbiguousApp == clamped)
+        #expect(!runningPresentation.canChooseAmbiguousApp)
+        #expect(runningPresentation.showsStop)
+        #expect(AmbiguousAppFocus.move(from: nil, direction: .down, candidateCount: 4, canChoose: false) == .cancel)
+
+        // Once the task ends, choosing is enabled and Pip waits for an explicit pick.
+        var ended = Sample.idle(model: nil)
+        ended.ambiguousApp = clamped
+        let endedPresentation = PanelPresentation(state: ended, mode: .act)
+        #expect(endedPresentation.canChooseAmbiguousApp)
+        #expect(ended.look(in: .act) == .waitingApproval)
+
+        // Offline session handoff: dismissal, stale/replaced choice rejection, and exact selection.
+        var active: PanelAppChoice? = PanelAppChoice(requested: "Code", candidates: ["Xcode", "CodeEdit"])!
+        let firstID = active!.id
+        var submitted: [(UUID, Int)] = []
+        func dispatch(_ action: PanelAction) -> Bool {
+            switch action {
+            case .dismissAppChoice(let id):
+                guard active?.id == id else { return false }
+                active = nil
+                return true
+            case .chooseApp(let id, let index):
+                guard let current = active, current.id == id, current.options.contains(where: { $0.index == index }) else {
+                    return false
+                }
+                active = nil
+                submitted.append((id, index))
+                return true
+            default:
+                return false
+            }
+        }
+
+        // Replacing the choice invalidates the stale ID for both dismissal and selection.
+        let replacement = PanelAppChoice(requested: "Notes", candidates: ["Notes", "FieldNotes"])!
+        active = replacement
+        #expect(!dispatch(.dismissAppChoice(id: firstID)))
+        #expect(!dispatch(.chooseApp(id: firstID, index: 0)))
+        #expect(active?.id == replacement.id)
+        #expect(submitted.isEmpty)
+
+        // Exact selection on the current ID consumes the choice once; a second tap is rejected.
+        #expect(dispatch(.chooseApp(id: replacement.id, index: 1)))
+        #expect(active == nil)
+        #expect(submitted.count == 1 && submitted[0] == (replacement.id, 1))
+        #expect(!dispatch(.chooseApp(id: replacement.id, index: 1)))
+
+        // Explicit dismissal clears the current choice without submitting anything.
+        let third = PanelAppChoice(requested: "Mail", candidates: ["Mail", "Mimestream"])!
+        active = third
+        #expect(dispatch(.dismissAppChoice(id: third.id)))
+        #expect(active == nil)
+        #expect(submitted.count == 1)
     }
 
     @Test func onlyACheckedEndSaysDoneOrLooksFinished() {
@@ -410,8 +483,8 @@ struct PanelAccessibilityTests {
         let names = try controls(state, text: "open Code")
         #expect(names.contains("Which one do you mean?"))
         #expect(names.contains("Cancel"))
-        for candidate in Sample.ambiguousApps.candidates {
-            #expect(names.contains(candidate), "\(candidate) missing from \(names)")
+        for option in Sample.ambiguousApps.options {
+            #expect(names.contains(option.name), "\(option.name) missing from \(names)")
         }
 
         // Keyboard navigation starts unfocused (no default selection) and cycles candidates -> cancel.
