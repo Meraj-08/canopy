@@ -337,6 +337,12 @@ async def _direct(session, task, request):
     def surface():
         return (session.active_app, session.mode, session.scope_id, session.observed_window_id, session.target_app)
 
+    def safe_scan():
+        return not (not session.active_app or surface() != initial or session.observation_id != expected
+                or session.observation_invalidated.is_set() or session.capture_held or session.scope_revoked
+                or session.transient_layer or session.has_secure_control() or session.is_visual_turn_blocked()
+                or challenge_visible(session.elements) or session.scan_status != "complete")
+
     initial = surface()
     if not scrolling and (not 1 <= count <= 20 or not request.label.strip()):
         return finish("blocked", "Use a button name and a count from 1 to 20.")
@@ -347,10 +353,7 @@ async def _direct(session, task, request):
         await asyncio.sleep(0)
         if session.stopped:
             return finish("stopped", "Stopped.")
-        if (not session.active_app or surface() != initial or session.observation_id != expected
-                or session.observation_invalidated.is_set() or session.capture_held or session.scope_revoked
-                or session.transient_layer or session.has_secure_control() or session.is_visual_turn_blocked()
-                or challenge_visible(session.elements) or session.scan_status != "complete"):
+        if not safe_scan():
             return finish("stale", "The window changed or could not be checked.")
         if scrolling:
             cmd = parse_command("scroll 640 400 0 -420")
@@ -373,12 +376,12 @@ async def _direct(session, task, request):
             return finish("stopped", "Stopped.")
         if not result["ok"]:
             if (scrolling and certainty == DispatchCertainty.NOT_SENT
-                    and result.get("reason") == "Already at the scroll boundary" and surface() == initial):
+                    and result.get("reason") == "Already at the scroll boundary"):
+                if not safe_scan():
+                    return finish("stale", "Stopped scrolling. I could not verify the end in a fresh, safe window.")
                 return finish("completed", "Reached the end.")
             return finish(result["status"], result.get("reason") or "The action failed.")
-        if (surface() != initial or session.observation_id != expected or session.observation_invalidated.is_set()
-                or session.scope_revoked or session.capture_held or session.transient_layer
-                or session.has_secure_control() or challenge_visible(session.elements)):
+        if not safe_scan():
             return finish("stale", "The window changed or could not be checked.")
         verified = result["status"] == "verified" and certainty == DispatchCertainty.OBSERVED_EFFECT
         if scrolling:
@@ -403,7 +406,9 @@ async def _direct(session, task, request):
         current = _content(session.elements)
         marker = ("AXButton", request.label)
         old_index, new_index = before.index(marker), current.index(marker)
-        grew = new_index > old_index and current[:old_index] == before[:old_index]
+        added = current[old_index:new_index]
+        grew = (bool(added) and current[:old_index] == before[:old_index]
+                and all(role == "AXStaticText" for role, _ in added))
         if not verified and (not result.get("change_observed") or not (
                 grew or target_changed(button, session.elements))):
             return finish("dispatched", "No change to the button or its content.")
