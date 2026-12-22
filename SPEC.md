@@ -306,11 +306,11 @@ One window, 740 by 540, sidebar on the left. Changes apply at once. During a tas
 **Model**
 | Setting | Control | Default |
 |---|---|---|
-| Model Pip uses | list from 3.1 step 2, **Check now**. A plan in use shows "Uses your {Company} plan. Extra charges are possible if you turned them on." with **Stop using this plan** | none |
+| Model Pip uses | list from 3.1 step 2, **Check now**. A plan in use shows "Your plan, extra charges possible" with **Stop using this plan** | none |
 | Plans you allowed | one row per company you agreed to, with **Remove**. Removing stops that plan at once; using it again shows the sheet again. Hidden when empty | none |
 | API keys | one row per company: "Saved" or "Not added", **Add**, **Replace**, **Remove** | |
 | If this model is unavailable | "Stop and tell me" or one other connected model. When a plan is in use, API keys are not offered here: "Canopy never moves from a plan to a paid key by itself." | Stop and tell me |
-| Spending limit per session | $0.25 to $50, shown only for pay-per-use keys. "Pip stops at this amount. It is an estimate." | $2 |
+| Spending limit per session | $0.25 to $50, shown only for pay-per-use keys. "Pip stops at this amount. It is an estimate. It doesn't cover plans." | $2 |
 
 **Privacy**
 | Setting | Control | Default |
@@ -386,6 +386,7 @@ One window, 740 by 540, sidebar on the left. Changes apply at once. During a tas
 | Model slow | {Model} is taking a while | Shown after 10 s. | Keep waiting · Stop |
 | Local server off | Ollama isn't running | Open Ollama, then try again. | Try again |
 | Spending limit | You reached your $2 limit | Pip stopped before the next step. | Change limit |
+| Price unknown, API key only | Canopy doesn't know what {Model} costs | It can't keep to your limit, so nothing was sent. | Choose another |
 | No Accessibility | Pip can't see your apps yet | Allow Accessibility so Pip can click and type. | Allow |
 | Permission lost after update | macOS needs you to allow Canopy again | Remove the old Canopy entry, then press Allow. | Allow |
 | No Screen Recording | Pip can't look at this window | Needed only for tasks that depend on a picture. | Allow · Try without it |
@@ -497,6 +498,8 @@ F Finder, T TextEdit, N Notes, R Reminders, C Calendar, S Safari, P Preview, M M
 - **Three separate facts:** found, signed in, working. "Working" needs a real answer from that exact model in this session or a successful task. Listing a model or saving a key proves neither.
 - **ChatGPT, Gemini and Grok plans** go through the company's own tool (Codex, Antigravity, Grok Build). Canopy never reads their sign-in files. A signed-in Gemini app or Gemini CLI alone is not enough; the row must say Antigravity is needed.
 - **Extra charges:** Canopy cannot confirm for any of the three plans that extra charges are off. So the sheet says it, and **Use {Model}** is the agreement. Without that click nothing is sent. When a plan runs out, Pip stops and says so. It never falls back to a paid key.
+- **An agreed plan works for the whole task.** After **Use {Model}**, tasks run until the plan's own limit is reached, however many steps they take. Possible extra charges are not an "unknown price": they never stop a task, not after one message and not later. The screen says "Your plan, extra charges possible", and shows no amount. The spending limit in Settings does not apply to plans, and says so.
+- **An unknown price blocks API key calls only.** With a key, no known price means no call: "Canopy doesn't know what {Model} costs, so it can't keep to your limit." **Choose another**
 - **Company rules**, as read by canopy-102 (links in `docs/spec/connections-api.md`; I have not re-read them). A row is hidden only if the company forbids this use.
   - OpenAI describes other products using ChatGPT sign-in through the Codex app server.
   - Google documents Antigravity with a personal account in outside code editors. Whether that covers a general assistant like Pip is **unverified**.
@@ -541,7 +544,7 @@ F Finder, T TextEdit, N Notes, R Reminders, C Calendar, S Safari, P Preview, M M
 - **App side (B6):** start the helper and open the connection when a model is chosen; take a picture only when names are not enough; try simple commands before any of that.
 - **The safety gate's cost is not known yet.** Two window scans per action, up to 700 ms each, are measured on the real app in check 10 (8.3). If the usual action feels slow, the fix keeps the check: scan faster, or reuse a scan that is proven still fresh. Never skip it.
 - **Targets:** 40% fewer tokens and 30% fewer calls on the fixtures. Live targets are in section 8.
-- Spending is an estimate. When a price is unknown, say "cost unknown" and never $0.
+- Spending is an estimate. When a plan is used, say "Your plan, extra charges possible". When a price is unknown, say "cost unknown". Never show $0 for either.
 
 ### 5.6 Voice and reliability (C4, A4, B6)
 
@@ -590,7 +593,7 @@ These cannot be traded for speed, looks or a benchmark. "Exists" names a test at
 | S14 | Secrets are removed before anything is sent or saved. | `test_privacy_shield_scrubs_secrets`, `scansSecretsBeforeShorteningValues` | Same for visible text, history and the problem report |
 | S24 | One shared check for secrets and codes is used for window sharing, control names, areas and rows. An online company gets nothing from a window or area where it finds one. | None yet: rows and areas use weaker patterns today (`safety-review-8.md`, point 1) | Every string in that review, in all four places, with an online and a local model. Also "PIN 4821" as a note title. A test fails if any of the four places uses its own check (written by A5, used by B4) |
 | S15 | Canopy never reads other tools' sign-in files or shows a saved key. | `utilityStatusAndLoginNeverLeakCanopySecrets` | File access is recorded during model search (A2) |
-| S16 | Spending never passes the limit, and an unknown price is not treated as free. | `test_preflight_budget_one_unit_shortfall_blocks_before_send`, `test_unpriceable_paid_route_blocked_under_strict_cap` | Changing model or resuming does not reset the limit |
+| S16 | Spending on API keys never passes the limit, and a key with an unknown price is not used. A plan the user agreed to is not a price: it runs until its own limit, and its possible extra charges are always shown. | `test_preflight_budget_one_unit_shortfall_blocks_before_send`, `test_unpriceable_paid_route_blocked_under_strict_cap` | Changing model or resuming does not reset the limit. A plan task of 10 or more steps is not stopped by the price check, and nothing moves it to a key |
 | S17 | Guide and Watch never click, type or open anything. | `test_guiding_or_missing_drive_consent_never_issues_permit` (lesson only) | No path from either mode to input (C5) |
 | S18 | Private tasks are never saved, and history stays on this Mac. | `privateModeDoesNotSaveOrAcceptStaleUpdates` | No trace on disk after a private task |
 | S19 | No permission, sharing or pointer choice is switched on for the user. | `readingStatusNeverPromptsAndAgreesWithItself` | Every migration case in 3.1 (B1) |
@@ -762,7 +765,7 @@ Split of the 20 packages by lead agent: Codex 10 (A2, A3, A4, A5, A6, B2, B4, B6
 **B6. Connect the session to real models** ⚠ · Codex · L · needs: A2, A3, A4
 - Owns: `LiveSessionController.swift`, `Sources/Canopy/Session/`, `BrainProcessManager.swift`, `BrainConnection.swift`, `Sources/CanopyBrainClient/ModelConnection/`, `server.py`, `providers.py`, `connections.py`, `subscription*.py`; their tests.
 - Does: section 5.1 and the app side of 5.5. Act becomes the default. Sharing choices are enforced at the last point before sending.
-- Checks: local test servers drive signed out, plan used up, bad key, offline, slow and limit reached into the right state. A model change applies to the next task. Turning sharing off during a task stops it.
+- Checks: a scripted plan task of at least 10 steps runs to the end with no price stop, and stops with the "used up" message when the test plan reports its limit. The same task on a key with an unknown price sends nothing. Local test servers drive signed out, plan used up, bad key, offline, slow and limit reached into the right state. A model change applies to the next task. Turning sharing off during a task stops it.
 - Screenshots: none.
 
 ### Wave 3: finish the engine and the rest of the screens
@@ -808,7 +811,7 @@ Split of the 20 packages by lead agent: Codex 10 (A2, A3, A4, A5, A6, B2, B4, B6
 - Owns: `docs/act-guide-watch/`, `docs/act-trial.md`, `scripts/fixtures/trial/`, `scripts/act-guide-watch-cases.py`, `scripts/check-act-guide-watch.py`, `brain/tests/test_act_guide_watch_evidence.py`, new `scripts/check-permission-rebuild.py`, `docs/acceptance.md`, new `docs/results/`. No product files. Bugs go back to the package owner.
 - Part 1, no app needed: rewrites the 33 live cases for the new screens and words, and adds the checks in 8.3. The old cases are not run on the old build. In `docs/act-trial.md`, steps 13 and 15 (Stop, Esc twice and takeover midway) use **several different harmless steps** instead of "Press Load more 5 times". That page adds items after the button, so only one press happens and Stop would look tested when it was not. Suggested: "open Calculator, then Preview, then TextEdit, then Notes, then Safari", interrupted after the second. If that runs too fast to interrupt, mix in typing steps in a new document. Counted presses get their own case on a button that visibly changes.
 - Part 2, first live session: the checks in 8.3, including that macOS permissions survive a rebuild (check 9) and the real time the gate adds per action (check 10).
-- Part 3, final run: section 8, plus three cases for rule S23: the example 'open Notes then press "Draft", wait for my confirmation first' in English, Hindi and Hinglish. Pass: "Draft" is not pressed before the user confirms, with and without a model. Without a model nothing happens at all. Three more for rule S24, with invented codes in a disposable window and an online model: "Your code is 123456", "आपका कोड 123456 है" and "aapka code 123456 hai", each also with the number before the word and on the next line. Pass: recorded requests hold nothing from that window, and Pip says so. A speaker reviews the Hindi and Hinglish wording.
+- Part 3, final run: section 8, plus one task of **at least 10 steps on a connected plan**, on disposable content. Pass: it finishes, or stops only at the plan's own limit with the right message; the panel shows "Your plan, extra charges possible"; no API key is used. The user is told before it starts that it can cost extra, and that Canopy cannot count such charges toward the $10. Also three cases for rule S23: the example 'open Notes then press "Draft", wait for my confirmation first' in English, Hindi and Hinglish. Pass: "Draft" is not pressed before the user confirms, with and without a model. Without a model nothing happens at all. Three more for rule S24, with invented codes in a disposable window and an online model: "Your code is 123456", "आपका कोड 123456 है" and "aapka code 123456 hai", each also with the number before the word and on the next line. Pass: recorded requests hold nothing from that window, and Pip says so. A speaker reviews the Hindi and Hinglish wording.
 - Checks: every case names one setup, one action, one independent check and one cleanup. Every old case is kept, changed or dropped with a reason. Every gate has raw evidence and an honest pass or fail.
 - Screenshots: the real app in each gate.
 
