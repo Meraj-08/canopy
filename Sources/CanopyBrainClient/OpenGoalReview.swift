@@ -194,8 +194,15 @@ extension OpenGoalReview {
             }
         }
 
+        private static let qualifiers: Set<Substring> = [
+            "not", "never", "don't", "dont", "if", "unless", "when", "after", "later", "wait",
+            "mat", "nahi", "nahin", "na", "baad", "agar", "jab", "मत", "नहीं", "ना", "बाद", "अगर", "जब"
+        ]
+
         mutating func lookup(_ requested: String, refresh: Bool = false) -> Match {
-            guard Self.valid(requested) else { return .notFound }
+            let words = requested.lowercased().replacingOccurrences(of: "’", with: "'")
+                .split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "'" })
+            guard Self.valid(requested), !words.contains(where: Self.qualifiers.contains) else { return .notFound }
             if !refresh, let entries {
                 let hit = Self.match(requested, in: entries)
                 if hit != .notFound { return hit }

@@ -180,3 +180,16 @@ extension OpenGoalReviewTests {
         #expect(choices.count == 2)
     }
 }
+
+extension OpenGoalReviewTests {
+    @Test func conditionalNamesNeverBecomeLocalLaunches() throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let names = ["Zed if I say yes", "Zed later", "Zed please wait", "Don't open Zed", "Zed nahi",
+                     "Zed baad", "Zed agar", "Zed जब", "Zed मत", "Zed नहीं", "Zed बाद", "Zed अगर"]
+        for (index, name) in names.enumerated() {
+            _ = try fixture("App \(index)", id: "test.name\(index)", name: name, french: name, spanish: name)
+        }
+        var catalog = OpenGoalReview.Catalog(roots: [root.resolvingSymlinksInPath()])
+        for name in names { #expect(catalog.lookup(name) == .notFound) }
+    }
+}
