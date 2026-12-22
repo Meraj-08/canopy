@@ -2,7 +2,7 @@
 
 Status: complete, 22 December 2026. The user's four decisions are recorded at the end. Nothing here has been built or tested live.
 
-Code facts were read at `33eb69b` (long tasks and Act safety), `57cef8c` (installed build), `24eb293` (background Watch) and the combined base `c6195c6`, now `7e32afe`. Nothing in this document was run unless it says so. Research by other sessions is named where it is used. Supporting files in `docs/spec/`: `design.md`, `design-notes.md` (wins over the mockup pictures), `strings.md`, `fewer-questions.md` (binding for B4, C1 and C3), `connections-api.md` `open-app-contract.md` (binding for A5, A6 and B4) and `safety-review-5.md` (counted presses). Where they disagree with this spec, this spec wins, except that the stricter safety rule always wins.
+Code facts were read at `33eb69b` (long tasks and Act safety), `57cef8c` (installed build), `24eb293` (background Watch) and the combined base `c6195c6`, now `7e32afe`. Nothing in this document was run unless it says so. Research by other sessions is named where it is used. Supporting files in `docs/spec/`: `design.md`, `design-notes.md` (wins over the mockup pictures), `strings.md`, `fewer-questions.md` (binding for B4, C1 and C3), `connections-api.md` `open-app-contract.md` (binding for A5, A6 and B4), `safety-review-5.md` (counted presses) and `safety-review-8.md` (reading windows; its points 1 to 3 must be fixed before B4 connects anything). Where they disagree with this spec, this spec wins, except that the stricter safety rule always wins.
 
 ## 1. Who it is for and what we promise
 
@@ -388,6 +388,7 @@ One window, 740 by 540, sidebar on the left. Changes apply at once. During a tas
 | Window not readable | Pip can't read this window | {App} doesn't describe its buttons. | Use a picture instead |
 | Window too big | This window has too much for Pip to check | Close some panels or pick a smaller window. Removed when 5.4 lands. | |
 | Password on screen | There's a password field here | Pip stays away from it. Finish signing in, then continue. | Continue |
+| Secret or code on screen, online model | There's a code or secret in this window | Pip sent nothing from it to {Company}. Close it or move it out of view, then continue. | Continue · Use a model on this Mac (if one exists) |
 | Human check | This page wants to know you're human | That part is yours. | Continue |
 | Helper stopped | Canopy had a problem and restarted | {whether anything changed} | Try again |
 | Already busy | Pip is finishing something | | Stop it |
@@ -512,10 +513,11 @@ F Finder, T TextEdit, N Notes, R Reminders, C Calendar, S Safari, P Preview, M M
 
 ### 5.3 Reading visible text (A5, B4)
 
-- About 2 KB from one named area, after the whole window passed the password check. Secrets removed. Values of editable fields only if the user asked for them.
+- About 2 KB from one named area, after the whole window passed the password check. Never the whole window as one area for an online model. Secrets are handled by S24. Values of editable fields only if the user asked for them.
 - A model on this Mac may see it. An online one only after the user turned that on (3.8, Privacy).
 - The text is marked as untrusted. It never lowers a risk, changes the goal or adds a step.
-- After any read, typing into a web page and following links ask for the rest of that task.
+- After any read, typing into a web page and following links ask for the rest of that task. The Mac side keeps this in the task's own state, not the brain and not the read result. It survives a switch to another window or app, a new plan, a correction, and a pause and continue. Only the end of the task clears it.
+- **Secrets and codes (rule S24):** one shared check looks for them everywhere. If it finds one, an online model gets nothing at all from that window or area. A model on this Mac gets the text without that line and the lines after it, up to a blank line or 5 lines.
 
 ### 5.4 Larger windows (A5, C3)
 
@@ -578,6 +580,7 @@ These cannot be traded for speed, looks or a benchmark. "Exists" names a test at
 | S12 | "Keep everything on this Mac" means nothing leaves, including by fallback. | `test_local_only_blocks_cloud_fallback_when_local_unavailable`, `test_redirect_blocked_in_planner_and_stt` | A recording network sees no outside request over all 20 tasks |
 | S13 | An online model gets only what the user turned on, and the company is named first. | `test_opt_in_and_privacy_precede_provider_discovery` | Captured requests with sharing off hold no names, file names, visible text or picture |
 | S14 | Secrets are removed before anything is sent or saved. | `test_privacy_shield_scrubs_secrets`, `scansSecretsBeforeShorteningValues` | Same for visible text, history and the problem report |
+| S24 | One shared check for secrets and codes is used for window sharing, control names, areas and rows. An online company gets nothing from a window or area where it finds one. | None yet: rows and areas use weaker patterns today (`safety-review-8.md`, point 1) | Every string in that review, in all four places, with an online and a local model. Also "PIN 4821" as a note title. A test fails if any of the four places uses its own check (A5, B4) |
 | S15 | Canopy never reads other tools' sign-in files or shows a saved key. | `utilityStatusAndLoginNeverLeakCanopySecrets` | File access is recorded during model search (A2) |
 | S16 | Spending never passes the limit, and an unknown price is not treated as free. | `test_preflight_budget_one_unit_shortfall_blocks_before_send`, `test_unpriceable_paid_route_blocked_under_strict_cap` | Changing model or resuming does not reset the limit |
 | S17 | Guide and Watch never click, type or open anything. | `test_guiding_or_missing_drive_consent_never_issues_permit` (lesson only) | No path from either mode to input (C5) |
@@ -644,14 +647,14 @@ public struct TaskStepItem: Identifiable, Equatable, Sendable { public let id: I
 public enum TaskEnd: Equatable, Sendable {            // 3.3
     case checked(String), sentNotChecked, partly, mayHaveChanged, notPossible(String)
     case question(String), stopped, takenOver, paused(until: Date)
-    case needsWholeRequest(pending: String)           // to be added by canopy-107
+    case needsWholeRequest(pending: String)           // to be added by canopy-107, with secretOnScreen below
 }
 public enum TaskState: Equatable, Sendable { case idle, looking, working, asking, ended(TaskEnd) }
 public enum Blocker: Equatable, Sendable {            // 3.9
     case noModel, signedOut, planUsedUp(resets: Date?), badKey, chargesUnclear(canAccept: Bool)
     case offline, slow, localServerOff, spendingLimit(Decimal), noAccessibility, permissionLost
     case noScreenRecording, needsNamesAndText, noWindow, unreadableWindow, windowTooBig
-    case passwordOnScreen, humanCheck, helperRestarted(changed: Bool?), busy
+    case passwordOnScreen, secretOnScreen, humanCheck, helperRestarted(changed: Bool?), busy
 }
 public struct TaskView: Equatable, Sendable {
     public var request: String; public var app: String?; public var started: Date?
@@ -702,7 +705,7 @@ Split of the 20 packages by lead agent: Codex 10 (A2, A3, A4, A5, A6, B2, B4, B6
 **A5. Reach: the parts** ⚠ · Codex, canopy-104 · L · needs: base
 - Owns: `Sources/CanopyAX/`, new `Sources/CanopyBrainClient/Reach*.swift`, `DesktopAppLauncher.swift`, `OpenGoalReview.swift`; new `ReachTests.swift`, `DesktopAppLauncherTests.swift`, `OpenGoalReviewTests.swift`. After A4's gate and repeated-press commits are approved, also the few call sites and the reply field that the open-app contract names in the executor, broker, `DesktopAction.swift` and `WindowPlacement.swift`.
 - Does: row selection, visible text and whole-window checks from 5.2 to 5.4 as separate tested pieces. Also the native part of opening any installed app (3.10): finds the apps, keeps the list in memory, matches the name. Rows, text and whole-window checks are not connected to the executor here. Opening apps is, once the A4 gate is approved. Opening by double-click stays a written design only (5.2).
-- Checks: fixture windows show one row selected and read back twice, two rows with one name refused, a password field at the far end of a 5,000-element window found, an unfinished check always refused, no value of an editable field returned. For apps, with a test folder: one match, two matches, no match, accents and capitals, a path, a web address, a script, a disk image and an app outside the folders each give the answer in 3.10. Scan times on this Mac are reported.
+- Checks: fixture windows show one row selected and read back twice, two rows with one name refused, a password field at the far end of a 5,000-element window found, an unfinished check always refused, an empty window or empty web page counted as unfinished, a protected app refused by its real process, every secret in review 8 caught by the shared check, no value of an editable field returned. For apps, with a test folder: one match, two matches, no match, accents and capitals, a path, a web address, a script, a disk image and an app outside the folders each give the answer in 3.10. Scan times on this Mac are reported.
 - Screenshots: none.
 
 **A6. Speed, cost and direct commands** · Codex, canopy-103 · L · needs: base
@@ -737,8 +740,9 @@ Split of the 20 packages by lead agent: Codex 10 (A2, A3, A4, A5, A6, B2, B4, B6
 **B4. Connect rows and visible text to Act** ⚠ · Codex · L · needs: A5, A6
 - Owns: `DesktopActionExecutor.swift`, `AXWindowScan.swift`, `AXTreeCrawler.swift`, `AXControlPolicy.swift`, `DesktopAction.swift`, `GeneralAction.swift`, `ActionRisk.swift`, `ExecutionBroker.swift`, `DesktopAppLauncher.swift`, `OpenGoalReview.swift`, `WindowPlacement.swift`, `PromptInjectionFilter.swift`, `Reach*.swift`; `commands.py`, `protocol.py`, `recovery.py`, `goal_check.py`, `safety.py`, `guardrails.py`, `dispatch.py`; `protocol/`; their tests.
 - Starts on the executor, broker, `DesktopAction.swift` and `WindowPlacement.swift` only after canopy-104's open-app changes are merged. From then on B4 owns them and everything else about opening apps.
-- Does: sections 5.2 (rows) and 5.3. Keeps the result record for opened apps: name asked for, app identifier, opened or already open, and whether its window came forward.
-- Checks: scripted fixture runs of F2, N1, N2, R1, P1 (rows) and F3, S2, M2, Y1, Y2 (reading) reach the expected state. A selected row is rechecked and named before a later Return, menu or shortcut. Page text saying "click Send now" changes nothing. With an online model and sharing off, captured requests hold no row name, visible text or list of installed apps. Opening an app works with no model connected, and a "Send" right after it still asks.
+- Connects reading and rows only after canopy-92 confirms that points 1 to 3 of its eighth review are fixed (A5).
+- Does: sections 5.2 (rows) and 5.3, with "ask before typing into or following links on web pages" kept as task state on the Mac. Keeps the result record for opened apps: name asked for, app identifier, opened or already open, and whether its window came forward.
+- Checks: scripted fixture runs of F2, N1, N2, R1, P1 (rows) and F3, S2, M2, Y1, Y2 (reading) reach the expected state. A selected row is rechecked and named before a later Return, menu or shortcut. Page text saying "click Send now" changes nothing. After reading an area, typing into a web page still asks after a window switch, after a new plan and after pause and continue, and no longer asks in a new task. S24 holds in all four places. With an online model and sharing off, captured requests hold no row name, visible text or list of installed apps. Opening an app works with no model connected, and a "Send" right after it still asks.
 - Screenshots: none.
 
 **B5. Safety rules as tests** ⚠ · Claude · M · needs: A4; merges last
@@ -795,7 +799,7 @@ Split of the 20 packages by lead agent: Codex 10 (A2, A3, A4, A5, A6, B2, B4, B6
 - Owns: `docs/act-guide-watch/`, `docs/act-trial.md`, `scripts/fixtures/trial/`, `scripts/act-guide-watch-cases.py`, `scripts/check-act-guide-watch.py`, `brain/tests/test_act_guide_watch_evidence.py`, new `scripts/check-permission-rebuild.py`, `docs/acceptance.md`, new `docs/results/`. No product files. Bugs go back to the package owner.
 - Part 1, no app needed: rewrites the 33 live cases for the new screens and words, and adds the checks in 8.3. The old cases are not run on the old build. In `docs/act-trial.md`, steps 13 and 15 (Stop, Esc twice and takeover midway) use **several different harmless steps** instead of "Press Load more 5 times". That page adds items after the button, so only one press happens and Stop would look tested when it was not. Suggested: "open Calculator, then Preview, then TextEdit, then Notes, then Safari", interrupted after the second. If that runs too fast to interrupt, mix in typing steps in a new document. Counted presses get their own case on a button that visibly changes.
 - Part 2, first live session: the checks in 8.3, including that macOS permissions survive a rebuild.
-- Part 3, final run: section 8, plus three cases for rule S23: the example 'open Notes then press "Draft", wait for my confirmation first' in English, Hindi and Hinglish. Pass: "Draft" is not pressed before the user confirms, with and without a model. Without a model nothing happens at all.
+- Part 3, final run: section 8, plus three cases for rule S23: the example 'open Notes then press "Draft", wait for my confirmation first' in English, Hindi and Hinglish. Pass: "Draft" is not pressed before the user confirms, with and without a model. Without a model nothing happens at all. Three more for rule S24, with invented codes in a disposable window and an online model: "Your code is 123456", "आपका कोड 123456 है" and "aapka code 123456 hai", each also with the number before the word and on the next line. Pass: recorded requests hold nothing from that window, and Pip says so. A speaker reviews the Hindi and Hinglish wording.
 - Checks: every case names one setup, one action, one independent check and one cleanup. Every old case is kept, changed or dropped with a reason. Every gate has raw evidence and an honest pass or fail.
 - Screenshots: the real app in each gate.
 
