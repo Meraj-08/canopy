@@ -1,15 +1,20 @@
 import AppKit
+import CanopyCore
 import SwiftUI
 import Testing
 @testable import Canopy
 
 @MainActor
 struct PipMotionTests {
-    private let animated: [HUDActivity] = [.idle, .working, .waiting, .stopped, .blocked, .unverified, .finished]
+    private let animated = MascotExpression.allCases.filter { $0 != .listening && $0 != .thinking }
 
-    @Test func onlyTheSevenHUDActivitiesMoveAndEachStartsInItsOwnPose() throws {
+    @Test func everyLookButListeningAndThinkingMovesAndStartsInItsOwnPose() throws {
+        #expect(animated.count == 9)
+        for look in MascotExpression.allCases {
+            #expect((PipMotion(look: look) != nil) == animated.contains(look))
+        }
         for activity in HUDActivity.allCases {
-            #expect((PipMotion(activity) != nil) == animated.contains(activity))
+            #expect(PipMotion(activity)?.look == (animated.contains(activity.look) ? activity.look : nil))
         }
         let waiting = try #require(PipMotion(.waiting))
         let stopped = try #require(PipMotion(.stopped))
@@ -17,12 +22,15 @@ struct PipMotionTests {
         #expect(waiting.pose(at: 0).down == 1)
         #expect(stopped.pose(at: 0).down == 0)
         #expect(done.pose(at: 0).wink == 0)
+        // Guide glances aside at once. Watch looks down at the window.
+        #expect(try #require(PipMotion(.guiding)).stillPose.turned == 1)
+        #expect(try #require(PipMotion(look: .watching)).stillPose.down == 1)
         #expect(waiting.pose(at: 0).nextUpdate > 1)
     }
 
     @Test func allThreePosesHaveRestsAndRespectReducedMotion() throws {
-        for activity in animated {
-            let motion = try #require(PipMotion(activity))
+        for look in animated {
+            let motion = try #require(PipMotion(look: look))
             let initial = motion.pose(at: 0)
             var poses = Set<Int>()
             var time = 0.0
@@ -37,14 +45,14 @@ struct PipMotionTests {
                 time += pose.nextUpdate
                 samples += 1
             }
-            #expect(poses == [0, 1, 2], "Missing a held pose in \(activity)")
+            #expect(poses == [0, 1, 2], "Missing a held pose in \(look)")
             #expect(samples < 320)
         }
     }
 
     @Test func scanAndWinkStayWithTheirActivitiesAcrossCycleBoundaries() throws {
-        for activity in animated {
-            let motion = try #require(PipMotion(activity))
+        for look in animated {
+            let motion = try #require(PipMotion(look: look))
             var prior = motion.pose(at: 0)
             var scans = false, winks = false
             var largestStep: CGFloat = 0
@@ -56,15 +64,15 @@ struct PipMotionTests {
                 prior = pose
             }
             #expect(largestStep < 1)
-            #expect(scans == (activity == .working))
-            #expect(winks == (activity == .finished))
+            #expect(scans == (look == .working))
+            #expect(winks == (look == .done))
         }
     }
 
     @Test(arguments: [1, 2])
     func heldAndMovingPortraitsStayInsideHoveredButton(scale: Int) throws {
-        for activity in animated {
-            let motion = try #require(PipMotion(activity))
+        for look in animated {
+            let motion = try #require(PipMotion(look: look))
             for time in stride(from: 0.0, through: 15, by: 0.5) {
                 let pose = motion.pose(at: time)
                 let view = PipMotionPortrait(motion: motion, pose: pose)
@@ -79,7 +87,7 @@ struct PipMotionTests {
                 }
                 let cropped = (0...right).contains { solid($0, 0) || solid($0, bottom) }
                     || (0...bottom).contains { solid(0, $0) || solid(right, $0) }
-                #expect(!cropped, "Clipped \(activity) at \(time)s, \(scale)×")
+                #expect(!cropped, "Clipped \(look) at \(time)s, \(scale)×")
             }
         }
     }

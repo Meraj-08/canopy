@@ -7,21 +7,21 @@ struct HUDTransitionTests {
     @Test func revealRisesQuicklyAndSettlesAfterASmallOvershoot() {
         let motion = HUDTransition(direction: .reveal, start: .lowered)
         #expect(motion.pose(at: 0) == .lowered)
-        #expect(motion.pose(at: 0.045).offset < 24)
-        #expect(motion.pose(at: 0.10).offset < 4)
-        #expect(motion.pose(at: 0.16).offset < 0)
-        #expect(motion.pose(at: 0.16).offset >= -2)
-        #expect(motion.pose(at: 0.22) == .rest)
+        #expect(motion.pose(at: 0.045).offset < 7)
+        #expect(motion.pose(at: 0.11).offset < 1.5)
+        #expect(motion.pose(at: 0.175).offset < 0)
+        #expect(motion.pose(at: 0.175).offset >= -0.8)
+        #expect(motion.pose(at: 0.24) == .rest)
     }
 
     @Test func dismissalMovesDownAndRemainsVisibleInTransit() {
         let motion = HUDTransition(direction: .dismiss, start: .rest)
-        let halfway = motion.pose(at: 0.055)
-        let late = motion.pose(at: 0.095)
+        let halfway = motion.pose(at: 0.06)
+        let late = motion.pose(at: 0.105)
         #expect(halfway.offset > 0 && late.offset > halfway.offset)
         #expect(halfway.opacity == 1 && late.opacity > 0 && late.opacity < 1)
         #expect(halfway.scale < 1 && late.scale < halfway.scale)
-        #expect(motion.direction.duration == 0.11)
+        #expect(motion.direction.duration == 0.12)
     }
 
     @Test func reversingContinuesFromTheCurrentPose() {
