@@ -189,6 +189,7 @@ extension DesktopAppLauncher {
         let state: State
         let bundleID: String?
         let cameForward: Bool?
+        // Only the native chooser may consume these. Never serialize installed names.
         let candidates: [String]
 
         init?(requested: String, match: OpenGoalReview.Match, alreadyOpen: Bool? = nil, verified: Bool = false) {
@@ -217,7 +218,7 @@ extension DesktopAppLauncher {
         }
 
         enum CodingKeys: String, CodingKey {
-            case requested, state, candidates, bundleID = "bundle_id", cameForward = "came_forward"
+            case requested, state, bundleID = "bundle_id", cameForward = "came_forward"
         }
 
         func encode(to encoder: Encoder) throws {
@@ -226,7 +227,6 @@ extension DesktopAppLauncher {
             try fields.encode(state, forKey: .state)
             try fields.encode(bundleID, forKey: .bundleID)
             try fields.encode(cameForward, forKey: .cameForward)
-            if state == .ambiguous { try fields.encode(candidates, forKey: .candidates) }
         }
     }
 }

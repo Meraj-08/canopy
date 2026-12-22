@@ -142,6 +142,17 @@ extension DesktopAppLauncherTests {
         let ambiguous = try await launch("Mail", in: root)
         #expect(!ambiguous.verified && ambiguous.open?.state == .ambiguous && ambiguous.dispatchCertainty == .notSent)
         #expect(ambiguous.open?.candidates.count == 2)
+        for answer in [missing, ambiguous] {
+            let wire = answer.wire(id: "open-fixture")
+            #expect(wire["retryable"] as? Bool == false)
+            #expect(wire["dispatch_certainty"] as? String == "not_sent")
+            #expect(wire["verified"] as? Bool == false)
+            let receipt = try #require(wire["open"] as? [String: Any])
+            #expect(receipt["state"] as? String == answer.open?.state.rawValue)
+            #expect(receipt["candidates"] == nil && receipt["bundle_id"] is NSNull && receipt["came_forward"] is NSNull)
+            let data = try JSONSerialization.data(withJSONObject: wire)
+            #expect(!String(decoding: data, as: UTF8.self).contains("Another"))
+        }
     }
 
     @Test func newlyInstalledAppRechecksSourceBeforeWriting() async throws {
