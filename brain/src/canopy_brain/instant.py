@@ -145,6 +145,9 @@ def match_instant_command(
     if m := re.fullmatch(r"(?:type|लिखो|likho)\s+(.+)", raw, re.IGNORECASE):
         return InstantMatch("type", lang, parse_commands("type " + shlex.quote(m[1])), "Text entered.")
 
+    if raw.endswith(("?", "？")):
+        return None
+
     if low in {"select all", "select all text", "सब चुनो", "सभी चुनें", "sab chuno"}:
         return InstantMatch("press", lang, parse_commands("press cmd+a"), "Text selected.")
     if m := re.fullmatch(r"(?:press\s+(.+)|(.+?)\s+(?:दबाओ|dabao))", low):

@@ -83,3 +83,30 @@ class InstalledApps(GeneralActFixture):
         task = await self.run_goal(['open "Zéd"'], [], "Prepare my workspace")
         self.assertEqual(task["status"], "blocked")
         self.assertFalse(self.commands)
+
+    async def test_question_is_not_a_local_launch(self):
+        from canopy_brain.instant import match_instant_command
+        for goal in ("open Notes?", "Notes kholo?", "नोट्स खोलो?", "open Zéd?"):
+            self.assertIsNone(match_instant_command(goal))
+
+    async def test_miss_plans_whole_goal_once_and_restricts_open(self):
+        goal = "open Zéd if I say yes"
+        missing = dict(ok=False, verified=False, dispatch_certainty="not_sent",
+                       open=dict(requested="Zéd if I say yes", state="not_found"))
+        for proposal in ('open "Notes"', 'open "Zé"', 'open "Zéd"'):
+            self.setUp()
+            second = dict(missing, open=dict(requested="Zéd", state="not_found"))
+            task = await self.run_goal([proposal], [(missing, []), (second, [])], goal)
+            self.assertEqual([p["goal"] for p in self.prompts], [goal])
+            allowed = proposal == 'open "Zéd"'
+            self.assertEqual(len(self.commands), 2 if allowed else 1, task)
+            self.assertEqual(task["status"], "response" if allowed else "blocked", task)
+
+    async def test_disconnected_miss_has_no_fallback(self):
+        from canopy_brain.providers import ModelRouter
+        self.s.router = ModelRouter([])
+        reply = dict(ok=False, verified=False, dispatch_certainty="not_sent",
+                     open=dict(requested="Zéd", state="not_found"))
+        out = await self.request(reply, self.s.active_app)
+        self.assertEqual(out["task"]["status"], "response")
+        self.assertIn("can't find an app called Zéd", out["task"]["summary"])

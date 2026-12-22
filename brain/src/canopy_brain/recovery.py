@@ -413,7 +413,7 @@ async def _direct(session, task, request):
 async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, redactions: dict,
                         *, max_turns: int = 128, deadline: float = 1200,
                         admission_ns: int | None = None, resuming: bool = False,
-                        request: DirectRequest | None = None) -> dict:
+                        request: DirectRequest | None = None, lookup_miss: bool = False) -> dict:
     # Cleanup may settle a completed stream or leave an interrupted call reserved.
     # Require command-tagged observations throughout the task, including batch
     # planners and inspections that outlive the producer.
@@ -428,7 +428,7 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
             finally:
                 direct_only.reset(token)
         else:
-            outcome = await _run_live_plan(session, task, goal, redactions, max_turns, deadline, admission_ns, resuming)
+            outcome = await _run_live_plan(session, task, goal, redactions, max_turns, deadline, admission_ns, resuming, lookup_miss)
     finally:
         task.active_seconds += asyncio.get_running_loop().time() - started
         session.tracked_observations = tracked
@@ -437,11 +437,11 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
 
 
 async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, redactions: dict,
-                         max_turns: int, deadline: float, admission_ns: int | None, resuming: bool) -> dict:
+                         max_turns: int, deadline: float, admission_ns: int | None, resuming: bool, lookup_miss: bool) -> dict:
     history, results, receipts = [], [], []
     task.steps = task_steps(goal)
     cursor = stalled = 0
-    allow_advance = not resuming and unconditional_sequence(goal, task.steps)
+    allow_advance = not lookup_miss and not resuming and unconditional_sequence(goal, task.steps)
     continuation = None
     visits = {}
 
@@ -723,6 +723,10 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     return finish("stale", "Capture binding changed during planning")
                 if cmd is None:
                     return finish("blocked", "Empty plan")
+                named_lookup = lookup_miss and cmd.kind == K.OPEN
+                if named_lookup and not re.search(r"(?<![\w.-])" + re.escape(cmd.args["target"]) + r"(?![\w.-])",
+                                                  goal, re.I):
+                    return finish("blocked", "The requested application must be named in your request.")
                 destination = normalize_app(cmd)
                 # Mixed tasks may return to another app. A once-only activation
                 # request must verify its existing receipts before any repeat.
@@ -794,7 +798,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     return finish("blocked", "Unsupported planner action")
                 if cmd.kind in (K.CLICK, K.AX_PRESS, K.DRAG, K.SELECT) and cmd.element_ref is None:
                     return finish("blocked", "Use an observed control")
-                if cmd.kind == K.OPEN and not destination:
+                if cmd.kind == K.OPEN and not destination and not named_lookup:
                     return finish("blocked", "Unsupported application")
                 if cmd.kind == K.NEW_DOCUMENT and (not needs_document or not allows_textedit_creation(goal)):
                     return finish("blocked", "Creating a blank document requires an explicit request")
@@ -932,7 +936,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     defer_document_receipt=document_action,
                     gesture_deadline=task_timeout.when(),
                     gesture_frame=(frame_seq, frame) if cmd.kind in REVIEWED_GESTURES else None,
-                    repeated=repeated,
+                    repeated=repeated, named_lookup=named_lookup,
                 )
                 if general and result["ok"] and (repeated or result.get("approved") is True):
                     asked_inputs.add(key)
@@ -1009,6 +1013,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         return finish("unverified", "Missing action evidence")
                     if not fresh:
                         return finish("unverified", "Missing post-action observation")
+                    if named_lookup and not destination:
+                        destination = result.get("open", {}).get("bundle_id")
                     if (destination if cmd.kind == K.OPEN else app) != session.active_app or session.mode != mode:
                         return finish("stale", "Application or mode changed unexpectedly")
                     if document_action and not document_readback_matches(

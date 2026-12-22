@@ -647,7 +647,7 @@ class BrainSession:
                               trace_context: dict[str, Any] | None = None,
                               live_turn: _LiveTurn | None = None,
                               defer_document_receipt: bool = False,
-                              repeated: bool = False) -> dict[str, Any]:
+                              repeated: bool = False, named_lookup: bool = False) -> dict[str, Any]:
         """Run a single Command through StreamGuard -> SafetyGate -> PermitIssuer -> Telemetry."""
         admission_ns = now_monotonic_ns()
         entry_revision = self.observation_id
@@ -889,7 +889,7 @@ class BrainSession:
             return {"ok": False, "status": "blocked", "reason": blocker}
         destination = normalize_app(cmd) if cmd.kind == CommandKind.OPEN else None
         native_lookup = (cmd.kind == CommandKind.OPEN and destination is None
-                         and provider_name == "instant:local" and self.mode == ExecutionMode.DRIVE
+                         and (provider_name == "instant:local" or named_lookup) and self.mode == ExecutionMode.DRIVE
                          and is_app_display_name(cmd.args.get("target")))
         if cmd.kind == CommandKind.OPEN and destination is None and not native_lookup:
             record_outcome(cmd_id, False, failed_reason="blocked")
@@ -1208,6 +1208,17 @@ class BrainSession:
                                                    instant.spoken_reply, trace_context=ctx)
             finally:
                 direct_only.reset(token)
+            # A literal lookup may have included a condition. Only an explicit
+            # no-write miss may hand the entire goal to an admitted planner.
+            if (instant.intent == "open_app" and len(results) == 1 and self.router.specs
+                    and self.mode == ExecutionMode.DRIVE and not self.stopped
+                    and results[0].get("open", {}).get("state") == "not_found"
+                    and results[0].get("dispatch_certainty") == "not_sent"):
+                if blocked_plan := self._planner_blocker(task):
+                    return blocked_plan
+                task.status, task.summary = "running", ""
+                return await run_live_plan(self, task, scrubbed_text, redactions,
+                                           admission_ns=admission_ns, lookup_miss=True)
             return {
                 "task": task.to_dict(),
                 "route": "instant",
