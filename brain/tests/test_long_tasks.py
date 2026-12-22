@@ -179,7 +179,7 @@ class LongTasks(GeneralActFixture):
         self.s.router.stream_plan.assert_not_awaited()
         self.assertFalse(self.commands)
 
-    async def pause_after_open(self):
+    async def pause_after_open(self, spent=0.01):
         self.s.scope_id = "old"
         self.s.update_elements([], window_id=10)
         self.outcomes = [(verified("Foreground app verified"), [], "com.apple.Notes", 42)]
@@ -195,7 +195,7 @@ class LongTasks(GeneralActFixture):
         job = asyncio.create_task(self.s.run_task('open Notes then type "Thursday"'))
         await asyncio.wait_for(ready.wait(), 1)
         task = next(iter(self.s.tasks.values()))
-        self.s.budget.spent_usd = 0.01
+        self.s.budget.spent_usd = spent
         self.s.budget.input_tokens = 4
         self.s.budget.cache_read_tokens = 2
         self.s.budget.cache_creation_tokens = 1
@@ -212,6 +212,36 @@ class LongTasks(GeneralActFixture):
         self.s.scan_status = "complete"
         self.s.update_elements([], window_id=42)
         return saved
+
+    async def test_resume_never_relabels_unknown_cost_as_included(self):
+        self.s.budget.provider_managed_attempts = 1
+        saved = await self.pause_after_open(spent=0)
+        self.s.budget.subscription_plan = True
+        self.outcomes = [(verified("Inspected"), [button(8)], "com.apple.Notes", 42)]
+        self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", ['say "Check editor"'], 1))
+        await self.s.resume_task(saved, "resume")
+        report = self.s.budget.report()
+        self.assertEqual(report["spent_usd"], 0)
+        self.assertEqual(report["cost_basis"], "unknown")
+
+    async def test_resume_preserves_unknown_cost_and_pending_dollars(self):
+        self.s.budget.price_unknown = True
+        self.s.budget.provider_managed_attempts = 2
+        self.s.budget.reserved_usd = 0.02
+        saved = await self.pause_after_open()
+        self.s.budget.subscription_plan = True
+        self.s.budget.provider_managed_attempts = 1
+        self.outcomes = [(verified("Inspected"), [button(8)], "com.apple.Notes", 42)]
+        self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", ['say "Check editor"'], 1))
+        await self.s.resume_task(saved, "resume")
+        budget = self.s.budget
+        self.assertTrue(budget.price_unknown)
+        self.assertEqual(budget.provider_managed_attempts, 3)
+        self.assertEqual(budget.report()["cost_basis"], "unknown")
+        self.assertEqual(budget.report()["spent_usd"], 0.01)
+        self.assertEqual(budget.report()["reserved_usd"], 0.02)
+        with self.assertRaises(BudgetExceededError):
+            budget.reserve("openai", 10, 10, model="gpt-6-luna")
 
     async def test_resume_inspects_before_correcting_remaining_literal(self):
         saved = await self.pause_after_open()

@@ -13,7 +13,7 @@ from canopy_brain import subscription_antigravity, subscription_codex, subscript
 from canopy_brain.egress.policy import EgressViolation
 from canopy_brain.protocol import AXElement, Envelope, ExecutionMode, make_owner_proof
 from canopy_brain.provider_routes import AcpSession, Billing, Capability, Identity, ModelOffer, RouteEvidence
-from canopy_brain.providers import ImageRouteError, ModelRouter, parse_provider_spec
+from canopy_brain.providers import ImageRouteError, ModelRouter, PriceUnknownError, parse_provider_spec
 from canopy_brain.server import BrainSession, CanopyBrainServer
 from canopy_brain.subscription import SubscriptionError, bridge
 
@@ -72,8 +72,18 @@ class SubscriptionRuntime(unittest.IsolatedAsyncioTestCase):
                     second.complete.assert_awaited_once()
                 first.complete.assert_not_awaited()
                 first.aclose.assert_awaited_once()
-                self.assertIsNone(router.budget.report()["spent_usd"])
+                self.assertEqual(router.budget.report()["spent_usd"], 0.0)
                 self.assertEqual(router.budget.report()["cost_basis"], "included in your plan")
+
+    async def test_managed_charge_blocks_another_paid_prompt(self):
+        primary = adapter(PRIMARY, no_paid_fallback=False, provider_managed_eligible=True)
+        router = ModelRouter(SPECS[:1], subscription_allow_cloud=True, subscription_provider_billing=PRIMARY)
+        with patch("canopy_brain.subscription.make_adapter", return_value=primary):
+            await router.stream_plan(prompt="first")
+            self.assertEqual(router.budget.report()["cost_basis"], "unknown")
+            with self.assertRaises(PriceUnknownError):
+                await router.stream_plan(prompt="second")
+        primary.complete.assert_awaited_once()
 
     async def test_managed_consent_applies_only_to_the_manual_primary(self):
         for quota in (True, False):

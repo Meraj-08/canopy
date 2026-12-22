@@ -323,6 +323,10 @@ class BudgetGuard:
         in_rate, out_rate = MODEL_PRICING_PER_1M[vendor]
         return (max(0, in_tok) * in_rate + max(0, out_tok) * out_rate) / 1_000_000.0
 
+    def check_paid_call(self) -> None:
+        if self.price_unknown or self.provider_managed_attempts:
+            raise PriceUnknownError()
+
     def check_before_call(self) -> None:
         committed = self.spent_usd + self.reserved_usd
         if committed >= self.max_usd:
@@ -342,6 +346,8 @@ class BudgetGuard:
         model: str = "",
         role: str = "planner",
     ) -> BudgetReservation:
+        if vendor not in LOCAL_VENDORS and vendor not in subscription.SUBSCRIPTION_ROUTES:
+            self.check_paid_call()
         pricing = _price_key(vendor, model, role, max_in_tok)
         est_usd = self.estimate_usd(pricing, max_in_tok, max_out_tok)
         # Never count on a hit. Reserve up to the full input at the write rate.
@@ -454,7 +460,8 @@ class BudgetGuard:
             "cache_read_input_tokens": self.cache_read_tokens,
             "cache_creation_input_tokens": self.cache_creation_tokens,
             "output_tokens": self.output_tokens,
-            "spent_usd": None if plan_only or (self.price_unknown and not self.spent_usd) else round(self.spent_usd, 6),
+            # ProtocolV2.BudgetReport requires a number. cost_basis describes its scope.
+            "spent_usd": round(self.spent_usd, 6),
             "reserved_usd": round(self.reserved_usd, 6),
             "pending_reservations": len(unknown) + sum(r.status == "pending" for r in self.reservations),
             "unknown_usage_reservations": len(unknown),
@@ -1200,6 +1207,8 @@ class ModelRouter:
                 self._validate_adapter(adapter)
                 if self.subscription_snapshot and self.subscription_snapshot() != snapshot:
                     raise EgressViolation("The authorized observation changed during provider discovery.")
+                if managed_billing or (not is_subscription and adapter.spec.vendor not in LOCAL_VENDORS):
+                    self.budget.check_paid_call()
                 if is_subscription and self.subscription_audit:
                     self.subscription_audit(name, prompt, frame_jpeg is not None)
                 if not is_subscription and on_submit is not None:
