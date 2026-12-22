@@ -104,13 +104,38 @@ public struct TimingMetadata: Codable, Equatable, Sendable {
     }
 }
 
+/// How a saved cost should be read. Absent on older receipts, which stay unknown unless `estimated` says otherwise.
+public enum CostBasis: String, Codable, Equatable, Sendable {
+    case estimate
+    case unknown
+    case includedInPlan = "included in your plan"
+    case planExtraCharges = "plan, extra charges possible"
+    /// Only for a route the writer has verified runs on this Mac. A loopback address alone is not proof.
+    case onThisMac = "on this Mac, no charge"
+
+    /// Plan and unknown rows never carry an amount.
+    public var carriesAmount: Bool { self == .estimate }
+}
+
 public struct CostMetadata: Codable, Equatable, Sendable {
     public let microUSD: Int
     public let estimated: Bool
+    public let basis: CostBasis?
 
-    public init(microUSD: Int, estimated: Bool) {
+    public init(microUSD: Int, estimated: Bool, basis: CostBasis? = nil) {
         self.microUSD = microUSD
         self.estimated = estimated
+        self.basis = basis
+    }
+
+    private enum CodingKeys: String, CodingKey { case microUSD, estimated, basis }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        microUSD = try container.decode(Int.self, forKey: .microUSD)
+        estimated = try container.decode(Bool.self, forKey: .estimated)
+        // A basis this build does not know reads as missing rather than discarding the receipt.
+        basis = try? container.decodeIfPresent(CostBasis.self, forKey: .basis)
     }
 
     public var isValid: Bool { (0...1_000_000_000).contains(microUSD) }
@@ -509,7 +534,7 @@ public enum LedgerExport {
                 if let endpoint = route.endpoint { lines.append("- Endpoint: \(endpoint)") }
             }
             if let cost = receipt.cost {
-                lines.append("- Cost: \(cost.microUSD) microUSD\(cost.estimated ? " estimated" : "")")
+                lines.append("- Cost: \(cost.microUSD) microUSD\(cost.estimated ? " estimated" : "")\(cost.basis.map { " (\($0.rawValue))" } ?? "")")
             }
             lines.append("- Dispatch certainty: \(receipt.dispatchCertainty?.rawValue ?? "unspecified")")
             if let comparison = receipt.comparison, comparison.isValid {
@@ -591,6 +616,7 @@ public enum LedgerExport {
         if let cost = receipt.cost {
             row["costMicroUSD"] = cost.microUSD
             row["costEstimated"] = cost.estimated
+            if let basis = cost.basis { row["costBasis"] = basis.rawValue }
         }
         if let timing = receipt.timing {
             if let value = timing.decisionMS { row["decisionMS"] = value }

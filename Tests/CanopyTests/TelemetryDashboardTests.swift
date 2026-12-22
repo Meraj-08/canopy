@@ -1,0 +1,268 @@
+import AppKit
+import CanopyEngine
+import Foundation
+import SwiftUI
+import Testing
+@testable import Canopy
+
+@MainActor
+struct TelemetryDashboardTests {
+    private func directory() -> URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("Canopy-Dashboard-" + UUID().uuidString)
+    }
+
+    private func receipt(in directory: URL) throws -> RunReceipt {
+        let id = UUID()
+        let timeline = [
+            RunReceipt.Mark(index: 0, phase: .started, milliseconds: 0),
+            RunReceipt.Mark(index: 1, phase: .observing, milliseconds: 10),
+            RunReceipt.Mark(index: 1, phase: .dispatching, milliseconds: 100),
+            RunReceipt.Mark(index: 1, phase: .verified, milliseconds: 1_250),
+            RunReceipt.Mark(index: 1, phase: .complete, milliseconds: 2_500)
+        ]
+        let item = RunReceipt(
+            id: id,
+            phase: .complete,
+            actions: 1,
+            observations: 3,
+            timeline: timeline,
+            dispatchCertainty: .observedEffect,
+            route: RouteMetadata(id: "local", role: .planning, model: "local-model", endpoint: "http://127.0.0.1:11434"),
+            cost: CostMetadata(microUSD: 0, estimated: false, basis: .onThisMac)
+        )
+        try ReceiptArchive(directory: directory).append(item)
+        return item
+    }
+
+    @Test func emptyArchiveStaysHonest() {
+        let directory = directory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let model = TelemetryDashboardModel(archive: ReceiptArchive(directory: directory))
+        model.refresh()
+
+        #expect(model.receipts.isEmpty)
+        #expect(model.notice.isEmpty)
+    }
+
+    @Test func dashboardUsesOnlyPersistedReceiptFacts() throws {
+        let directory = directory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let saved = try receipt(in: directory)
+        let model = TelemetryDashboardModel(archive: ReceiptArchive(directory: directory))
+        model.refresh()
+
+        let loaded = try #require(model.receipts.first)
+        #expect(loaded == saved)
+        #expect(loaded.outcomeText == "Task completed")
+        #expect(loaded.durationText == "2.5 s")
+        #expect(loaded.costText == "No charge, ran on this Mac")
+        #expect(loaded.modelText == "A model on this Mac")
+        #expect(loaded.summaryText == "Made 1 change and checked the result.")
+        #expect(loaded.activityText == "1 action, 3 looks at the screen")
+    }
+
+    @Test func missingCostAndModelAreShownAsUnknown() {
+        let id = UUID()
+        let item = RunReceipt(
+            id: id,
+            phase: .blocked,
+            actions: 0,
+            observations: 0,
+            timeline: [
+                RunReceipt.Mark(index: 0, phase: .started, milliseconds: 0),
+                RunReceipt.Mark(index: 0, phase: .blocked, milliseconds: 4)
+            ]
+        )
+
+        #expect(item.costText == "Cost unknown")
+        #expect(item.modelText == "Not recorded")
+        #expect(item.outcomeText == "Task could not start")
+    }
+
+    @Test func onlineModelNamesAndCostsStayHonest() {
+        #expect(RunReceipt.friendlyModelName("claude-sonnet-4-20250514") == "Claude Sonnet 4")
+        #expect(RunReceipt.friendlyModelName("gpt-6-luna") == "GPT 6 Luna")
+        let timeline = [RunReceipt.Mark(index: 0, phase: .started, milliseconds: 0),
+                        RunReceipt.Mark(index: 0, phase: .stopped, milliseconds: 90_000)]
+        let item = RunReceipt(id: UUID(), phase: .stopped, actions: 0, observations: 2, timeline: timeline,
+                              issue: .cancelled,
+                              route: RouteMetadata(id: "r", role: .planning, model: "claude-sonnet-4"),
+                              cost: CostMetadata(microUSD: 1_500, estimated: true))
+        #expect(item.costText == "About $0.0015")
+        #expect(item.modelText == "Claude Sonnet 4")
+        #expect(item.durationText == "1 min 30 s")
+        #expect(item.summaryText == "Looked at your screen and changed nothing. You stopped it.")
+    }
+
+    @Test func planCostsShowNoAmountAndOldReceiptsStayReadable() throws {
+        func item(_ cost: CostMetadata) -> RunReceipt {
+            RunReceipt(id: UUID(), phase: .complete, actions: 0, observations: 0,
+                       timeline: [RunReceipt.Mark(index: 0, phase: .started, milliseconds: 0),
+                                  RunReceipt.Mark(index: 0, phase: .complete, milliseconds: 5)],
+                       cost: cost)
+        }
+        #expect(item(CostMetadata(microUSD: 900, estimated: false, basis: .planExtraCharges)).costText
+                == "Your plan, extra charges possible")
+        #expect(item(CostMetadata(microUSD: 900, estimated: false, basis: .includedInPlan)).costText
+                == "Included in your plan")
+        #expect(item(CostMetadata(microUSD: 900, estimated: true, basis: .unknown)).costText == "Cost unknown")
+        #expect(item(CostMetadata(microUSD: 1_500, estimated: false, basis: .estimate)).costText == "About $0.0015")
+        #expect(item(CostMetadata(microUSD: 1_500, estimated: false)).costText == "$0.0015")
+
+        let old = Data(#"{"microUSD":1500,"estimated":true}"#.utf8)
+        let decoded = try JSONDecoder().decode(CostMetadata.self, from: old)
+        #expect(decoded.basis == nil)
+        let future = Data(#"{"microUSD":1,"estimated":false,"basis":"something new"}"#.utf8)
+        #expect(try JSONDecoder().decode(CostMetadata.self, from: future).basis == nil)
+        let round = try JSONDecoder().decode(CostMetadata.self, from: JSONEncoder().encode(
+            CostMetadata(microUSD: 0, estimated: false, basis: .planExtraCharges)))
+        #expect(round.basis == .planExtraCharges)
+    }
+
+    @Test func loopbackProxyIsNotProofOfLocalOrFree() {
+        func item(micro: Int, basis: CostBasis?) -> RunReceipt {
+            RunReceipt(id: UUID(), phase: .complete, actions: 1, observations: 1,
+                       timeline: [RunReceipt.Mark(index: 0, phase: .started, milliseconds: 0),
+                                  RunReceipt.Mark(index: 0, phase: .complete, milliseconds: 5)],
+                       route: RouteMetadata(id: "r", role: .planning, model: "claude-sonnet-4",
+                                            endpoint: "http://127.0.0.1:8080"),
+                       cost: CostMetadata(microUSD: micro, estimated: false, basis: basis))
+        }
+        let zero = item(micro: 0, basis: nil)
+        #expect(zero.costText == "Cost unknown")
+        #expect(zero.modelText == "Claude Sonnet 4")
+        #expect(!zero.provenOnThisMac)
+        #expect(item(micro: 2_000, basis: nil).costText == "$0.0020")
+        #expect(!item(micro: 2_000, basis: nil).provenOnThisMac)
+        #expect(item(micro: 0, basis: .planExtraCharges).costText == "Your plan, extra charges possible")
+        #expect(item(micro: 2_000, basis: .estimate).costText == "About $0.0020")
+        let proven = item(micro: 0, basis: .onThisMac)
+        #expect(proven.costText == "No charge, ran on this Mac")
+        #expect(proven.modelText == "A model on this Mac")
+    }
+
+    @Test func zeroObservationsNeverClaimScreenAccess() {
+        let item = RunReceipt(id: UUID(), phase: .blocked, actions: 0, observations: 0,
+                              timeline: [RunReceipt.Mark(index: 0, phase: .started, milliseconds: 0),
+                                         RunReceipt.Mark(index: 0, phase: .blocked, milliseconds: 3)])
+        #expect(item.summaryText == "No changes were made.")
+    }
+
+    @Test func zeroCostIsNeverShownAsFree() {
+        let item = RunReceipt(id: UUID(), phase: .complete, actions: 2, observations: 1,
+                              timeline: [RunReceipt.Mark(index: 0, phase: .started, milliseconds: 0),
+                                         RunReceipt.Mark(index: 0, phase: .complete, milliseconds: 90)],
+                              cost: CostMetadata(microUSD: 0, estimated: false))
+        #expect(item.costText == "Cost unknown")
+    }
+
+    @Test func rendersEmptyAndFilledScreensInLightAndDark() throws {
+        let directory = directory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let emptyDirectory = self.directory()
+        defer { try? FileManager.default.removeItem(at: emptyDirectory) }
+        let empty = TelemetryDashboardModel(archive: ReceiptArchive(directory: emptyDirectory))
+        empty.refresh()
+        _ = try receipt(in: directory)
+        let archive = ReceiptArchive(directory: directory)
+        let local = "http://127.0.0.1:11434"
+        for (phase, actions, ms, model, endpoint, micro) in [
+            (Phase.stopped, 2, 61_000, "claude-sonnet-4-20250514", "https://api.example.com/v1", 3_400),
+            (.blocked, 0, 4, nil, nil, nil),
+            (.uncertain, 4, 125_000, "local-model", local, 0),
+            (.complete, 1, 8_000, "gpt-6-luna", local, 0)
+        ] as [(Phase, Int, Int, String?, String?, Int?)] {
+            let timeline = [RunReceipt.Mark(index: 0, phase: .started, milliseconds: 0),
+                            RunReceipt.Mark(index: 0, phase: phase, milliseconds: ms)]
+            try archive.append(RunReceipt(
+                id: UUID(), phase: phase, actions: actions, observations: 9, timeline: timeline,
+                dispatchCertainty: RunReceipt.deriveCertainty(actions: actions, phase: phase, timeline: timeline),
+                route: model.map { RouteMetadata(id: "r", role: .planning, model: $0, endpoint: endpoint) },
+                cost: micro.map { CostMetadata(microUSD: $0, estimated: false, basis: model == "local-model" ? .onThisMac : nil) }))
+        }
+        let filled = TelemetryDashboardModel(archive: ReceiptArchive(directory: directory))
+        filled.refresh()
+
+        filled.isTaskActive = false
+        let active = TelemetryDashboardModel(archive: ReceiptArchive(directory: directory))
+        active.refresh()
+        active.isTaskActive = true
+        let plansDirectory = self.directory()
+        defer { try? FileManager.default.removeItem(at: plansDirectory) }
+        let plansArchive = ReceiptArchive(directory: plansDirectory)
+        for (phase, model, basis, micro) in [
+            (Phase.complete, "claude-sonnet-4-20250514", CostBasis.planExtraCharges, 0),
+            (.complete, "gpt-6-luna", .includedInPlan, 0),
+            (.uncertain, "gpt-6-luna", nil, 0),
+            (.stopped, "claude-sonnet-4-20250514", .estimate, 1_800)
+        ] as [(Phase, String, CostBasis?, Int)] {
+            let timeline = [RunReceipt.Mark(index: 0, phase: .started, milliseconds: 0),
+                            RunReceipt.Mark(index: 0, phase: phase, milliseconds: 12_000)]
+            try plansArchive.append(RunReceipt(
+                id: UUID(), phase: phase, actions: 2, observations: 5, timeline: timeline,
+                dispatchCertainty: RunReceipt.deriveCertainty(actions: 2, phase: phase, timeline: timeline),
+                route: RouteMetadata(id: "r", role: .planning, model: model, endpoint: local),
+                cost: CostMetadata(microUSD: micro, estimated: basis == .estimate, basis: basis)))
+        }
+        let plans = TelemetryDashboardModel(archive: plansArchive)
+        plans.refresh()
+        for (name, model) in [("empty", empty), ("completed", filled), ("active", active), ("plans", plans)] {
+            for (label, scheme) in [("light", ColorScheme.light), ("dark", ColorScheme.dark)] {
+                let host = NSHostingView(rootView: TelemetryDashboardView(model: model)
+                    .frame(width: 600, height: 820)
+                    .background(Color(nsColor: .windowBackgroundColor))
+                    .environment(\.colorScheme, scheme))
+                host.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+                host.frame = CGRect(x: 0, y: 0, width: 600, height: 820)
+                host.layoutSubtreeIfNeeded()
+                let rep = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+                host.cacheDisplay(in: host.bounds, to: rep)
+                let image = try #require(rep.cgImage)
+                #expect(image.width >= 600)
+                if let output = ProcessInfo.processInfo.environment["CANOPY_ACTIVITY_RENDER_DIR"] {
+                    let png = try #require(rep.representation(using: .png, properties: [:]))
+                    try png.write(to: URL(fileURLWithPath: output).appending(path: "activity-\(name)-\(label).png"))
+                }
+            }
+        }
+    }
+
+    private func finished(_ phase: Phase = .complete) -> RunReceipt {
+        let timeline = [RunReceipt.Mark(index: 0, phase: .started, milliseconds: 0),
+                        RunReceipt.Mark(index: 1, phase: .dispatching, milliseconds: 100),
+                        RunReceipt.Mark(index: 1, phase: phase, milliseconds: 900)]
+        return RunReceipt(id: UUID(), phase: phase, actions: 1, observations: 2, timeline: timeline,
+                          dispatchCertainty: RunReceipt.deriveCertainty(actions: 1, phase: phase, timeline: timeline))
+    }
+
+    @Test func twoTasksWithDelayedCostsStayApartAndSurviveReopen() throws {
+        let directory = directory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let recorder = ActivityRecorder(archive: ReceiptArchive(directory: directory))
+        let first = finished()
+        let second = finished()
+        #expect(recorder.record(first))
+        #expect(recorder.record(second))
+        #expect(!recorder.record(first))
+
+        // Cost for the first task arrives after the second finished; the second stays unknown.
+        #expect(recorder.attach(TaskCostEvidence(runID: first.id, microUSD: 2_000, basis: .estimate)))
+        #expect(!recorder.attach(TaskCostEvidence(runID: first.id, microUSD: 9_000, basis: .estimate)))
+        #expect(!recorder.attach(TaskCostEvidence(runID: UUID(), microUSD: 5, basis: .estimate)))
+        #expect(!recorder.attach(TaskCostEvidence(runID: second.id, microUSD: 7, basis: .planExtraCharges)))
+
+        let reopened = ReceiptArchive(directory: directory)
+        let stored = try reopened.list()
+        #expect(stored.map(\.id) == [second.id, first.id])
+        #expect(stored[1].costText == "About $0.0020")
+        #expect(stored[0].costText == "Cost unknown")
+        #expect(stored.allSatisfy { $0.reason == nil && $0.route == nil })
+
+        // A repeated finish event after a restart changes nothing.
+        #expect(!ActivityRecorder(archive: reopened).record(first))
+        #expect(try reopened.list() == stored)
+    }
+}
