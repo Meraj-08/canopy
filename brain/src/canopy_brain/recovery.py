@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 
 from .commands import Command, CommandKind as K, CommandParseError, GENERAL_STEPS, REVIEWED_GESTURES, parse_command
 from .decider import direct_only
-from .instant import DirectRequest
+from .instant import DirectRequest, open_conflicts_with_request
 from .dispatch import DispatchCertainty
 from .goal_check import (advance_step, task_steps, layout_complete, activation_targets, activation_verdict, allows_textedit_creation,
                          document_insertion, document_readback_matches, goal_activation_requirement,
@@ -740,6 +740,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     return finish("stale", "Capture binding changed during planning")
                 if cmd is None:
                     return finish("blocked", "Empty plan")
+                if cmd.kind == K.OPEN and open_conflicts_with_request(goal, cmd.args["target"]):
+                    return finish("blocked", "Which app should I open? Please name only that app.")
                 named_lookup = lookup_miss and cmd.kind == K.OPEN
                 if named_lookup and not _named_in_goal(goal, cmd.args["target"]):
                     return finish("blocked", "The requested application must be named in your request.")

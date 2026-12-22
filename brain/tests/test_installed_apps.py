@@ -7,7 +7,7 @@ if __package__:
 else:
     from test_general_act import GeneralActFixture, verified
 
-from canopy_brain.protocol import Envelope
+from canopy_brain.protocol import Envelope, ExecutionMode
 
 BUNDLE = "org.example.Zed"
 
@@ -91,9 +91,9 @@ class InstalledApps(GeneralActFixture):
             self.assertIsNone(match_instant_command(goal))
 
     async def test_miss_plans_whole_goal_once_and_restricts_open(self):
-        for goal, name in (("open Zéd if I say yes", "Zéd if I say yes"),
-                           ("मेरे हाँ कहने पर Zéd खोलो", "मेरे हाँ कहने पर Zéd"),
-                           ("meri haan ke baad Zéd kholo", "meri haan ke baad Zéd")):
+        for goal, name in (("open Zéd Studio", "Zéd Studio"),
+                           ("Zéd Studio खोलो", "Zéd Studio"),
+                           ("Zéd Studio kholo", "Zéd Studio")):
             with self.subTest(goal=goal):
                 await self.check_miss(goal, name)
 
@@ -109,6 +109,46 @@ class InstalledApps(GeneralActFixture):
             allowed = proposal == 'open "Zéd"'
             self.assertEqual(len(self.commands), 2 if allowed else 1, task)
             self.assertEqual(task["status"], "response" if allowed else "blocked", task)
+
+    async def test_unquoted_qualifiers_go_to_planner_without_lookup(self):
+        from canopy_brain.instant import match_instant_command
+        words = "mat मत nahi नहीं na not never don't baad बाद later if unless when after agar अगर jab जब"
+        for goal in ["open Zéd if I say yes", *(f"Zéd {w} kholo" for w in words.split())]:
+            with self.subTest(goal=goal):
+                self.setUp()
+                self.assertIsNone(match_instant_command(goal))
+                await self.run_goal(['say "Please clarify"'], [], goal)
+                self.assertEqual([p["goal"] for p in self.prompts], [goal])
+                self.assertFalse(self.commands)
+        for goal in ('open "Never Sleep"', '"Zéd बाद" खोलो', '"Zéd mat" kholo'):
+            self.assertEqual(match_instant_command(goal).intent, "open_app")
+
+    async def test_negative_open_is_refused_even_when_planner_proposes_it(self):
+        for mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND):
+            for goal, name in (("Zed mat kholo", "Zed"), ("Zed मत खोलो", "Zed"),
+                               ("never open Notes", "Notes"), ("नोट्स मत खोलो", "Notes"),
+                               ("don't open Notes, open Safari", "Notes"), ("don't open it", "Notes"),
+                               ("do not open Notes, open Notes", "Notes"),
+                               ('do not open "Notes", open Notes', "Notes"),
+                               ('the message says "open Notes", do not open it', "Notes")):
+                with self.subTest(goal=goal, mode=mode):
+                    self.setUp()
+                    self.s.mode = mode
+                    task = await self.run_goal([f'open "{name}"'], [], goal)
+                    self.assertEqual([p["goal"] for p in self.prompts], [goal])
+                    self.assertFalse(self.commands)
+                    self.assertEqual(task["status"], "blocked")
+                    self.assertIn("Which app", task["summary"])
+
+    async def test_separate_positive_clause_remains_available(self):
+        for goal in ("don't open Zed, open Notes", "Zed mat kholo, Notes kholo",
+                     "Zed मत खोलो, नोट्स खोलो", "open Notes, not Safari",
+                     "do not send, open Notes", 'never open "Zed", open "Notes"'):
+            with self.subTest(goal=goal):
+                self.setUp()
+                await self.run_goal(['open "Notes"', 'say "Check Notes"'],
+                                    [(verified("Foreground app verified"), [], "com.apple.Notes")], goal)
+                self.assertEqual([c["args"]["target"] for c in self.commands], ["Notes"])
 
     async def test_combining_marks_are_part_of_the_app_name(self):
         for name, proposal in (("नोट्स Plus", "नोट"), ("Cafe\u0301 Plus", "Cafe")):

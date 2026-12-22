@@ -88,6 +88,50 @@ def is_app_display_name(name: str) -> bool:
             and len(name.encode()) <= 512)
 
 
+_NEGATIONS = frozenset("mat मत nahi नहीं na not never don't".split())
+_QUALIFIERS = _NEGATIONS | set("baad बाद later if unless when after agar अगर jab जब".split())
+
+
+def open_conflicts_with_request(goal: str, target: str) -> bool:
+    """With a negation, accept only a separate, unopposed explicit launch."""
+    def canonical(name):
+        name = name.strip().strip('"')
+        return (_resolve_app(name) or name).casefold()
+
+    # Never read quoted payloads as instructions or clause separators.
+    text = goal.casefold().replace("’", "'")
+    masked = re.sub(r'"[^"]*"', lambda m: " " * len(m[0]), text)
+    if not _NEGATIONS.intersection(re.split(r"[\s,;।.!?]+", masked)):
+        return False
+    wanted = canonical(target)
+    positive = False
+    start = 0
+    for boundary in re.finditer(r"[,;।.!?]| (?:then|फिर|phir|but) |$", masked):
+        clause = text[start:boundary.start()].strip()
+        words = masked[start:boundary.start()].split()
+        start = boundary.end()
+        if _NEGATIONS.intersection(words):
+            if re.fullmatch(r"(?:do not|don't|never) (?:send|post|share|delete|submit|pay)", clause):
+                continue
+            # Only a clearly named exclusion can coexist with another launch.
+            excluded = re.fullmatch(
+                r"(?:(?:do not|don't|never|not) open (.+)|not (.+)|(.+) (?:mat|मत|nahi|नहीं|na) (?:kholo|खोलो))",
+                clause)
+            if not excluded:
+                return True
+            name = next(group for group in excluded.groups() if group)
+            if re.fullmatch(r'"[^"]+"', name):
+                name = name[1:-1]
+            if (not is_app_display_name(name) or name in {"it", "that", "this", "इसे", "isko"}
+                    or canonical(name) == wanted or wanted in name.split()):
+                return True
+        else:
+            launch = re.fullmatch(r"(?:open (.+)|(.+?) (?:खोलो|kholo))", clause)
+            if launch and canonical(launch[1] or launch[2]) == wanted:
+                positive = True
+    return not positive
+
+
 def installed_app_name(text: str) -> str | None:
     """Extract a literal name without interpreting paths, clauses or arguments."""
     match = re.fullmatch(r"(?:open (.+)|(.+?) (?:खोलो|kholo))", text, re.I)
@@ -96,7 +140,8 @@ def installed_app_name(text: str) -> str | None:
     name = match[1] or match[2]
     if name.startswith('"') and name.endswith('"'):
         name = name[1:-1]
-    elif (re.search(r"(?:^| )(?:and|then|phir|aur|फिर|और|with|on|into|to)(?: |$)", name, re.I)
+    elif (_QUALIFIERS.intersection(name.casefold().split())
+          or re.search(r"(?:^| )(?:and|then|phir|aur|फिर|और|with|on|into|to)(?: |$)", name, re.I)
           or re.match(r"(?:a |an |the |my |new |blank |me )", name, re.I)
           or any(name.casefold().startswith(alias + " ") for alias in APP_ALIASES)):
         return None
