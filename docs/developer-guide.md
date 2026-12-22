@@ -1,6 +1,6 @@
 # Where to change Canopy
 
-Start at [LiveSessionController](../Sources/Canopy/LiveSessionController.swift) for Mac session state and [server.py](../brain/src/canopy_brain/server.py) for Brain events. Check the [wire schema](../protocol/canopy-protocol.v2.json) and both consumers when changing a payload. For watch-only hints, start with [PipWatchController.poll](../Sources/Canopy/PipWatch.swift) and `PipWatchTests`.
+Start at [LiveSessionController](../Sources/Canopy/LiveSessionController.swift) for Mac session state and [server.py](../brain/src/canopy_brain/server.py) for Brain events. Check the [wire schema](../protocol/canopy-protocol.v2.json) and both consumers when changing a payload. For watch-only hints, start with [PipWatchController.startBackground](../Sources/Canopy/PipWatch.swift) and `PipWatchTests`.
 
 ## Six paths to reuse
 
@@ -56,3 +56,28 @@ These are source checks. Before shipping, pin the release, verify the actual art
 | [Steelman Labs Dexter](https://github.com/Steelman-Labs/dexter) and [Dexter-1 0.8B](https://huggingface.co/SteelmanLabs/Dexter-1-0.8B) Apache-2.0 | Likely match by name. The configured server identity and compatibility with Canopy's JSON WebSocket messages remain unverified. Test recorded responses offline. Upstream warns of MLX gesture latency. Keep visual predictions Guide-only. |
 | [Freefall](https://github.com/walidboulanouar/freefall) MIT | Use the [pinned routine analysis](freefall-python.md) to design changed-label and missing-acknowledgement fixtures. Preserve the [existing onboarding notice](../Resources/Freefall-LICENSE.txt). Provider and pointer services need independent checks. |
 | [OrchestratorInc agent-orchestrator](https://github.com/OrchestratorInc/agent-orchestrator) Apache-2.0 | Use isolated worktrees and one combined test owner. Record base and head SHAs to catch integration drift. This identification covers the public repository only. Desktop distribution and third-party agent terms remain outside this check. |
+
+## Background Watch
+
+Focus the intended window, choose **Watch progress** or type a request, then confirm
+**Start watching**. Try “tell me when the upload finishes”, “जब अपलोड पूरा हो जाए तो बताना”
+or “jab upload complete ho jaye toh bata dena”. The local grammar supports export,
+download, build, upload and render. It requires a running native English status label
+before a result. Logs, a percentage alone, cancellation and arbitrary conditions do
+not establish completion.
+
+Watch pins the launch, AX window, on-screen window number, document when present
+and status control lineage. It ends on loss of scope, a conflicting Canopy mutation
+or after ten minutes. An app that silently reuses every identifier and control without
+an observable transition cannot be distinguished. Qualify each app separately.
+
+The optional Apple Natural Language check is local to one watch. Only a changed
+whole label like “Upload has finished” can spend the single check after a safe scan.
+The tagger receives a fixed sentence containing the recognized verb. There is no
+pixel capture or network route. Stop watching leaves the draft alone. Hiding Canopy,
+global Stop and double Escape revoke Watch.
+
+To measure idle scheduling alone on a free Mac, run
+`CANOPY_WATCH_COST=1 swift test -Xswiftc -plugin-path -Xswiftc "$(xcode-select -p)/usr/lib/swift/host/plugins/testing" --filter idleWatchCost`.
+The injected reader excludes AX and WindowServer costs. Process wakeups include test
+runner activity. This fixture does not qualify any live application.
