@@ -8,6 +8,7 @@ import json
 import os
 from typing import Any
 
+from ..egress.catalog import UNAVAILABLE
 from ..egress.policy import EgressPolicy
 from .base import (
     LIVE_TOOL_DECLARATIONS,
@@ -28,7 +29,7 @@ class OpenAIRealtimeClient(RealtimeTransport):
 
     def __init__(
         self,
-        model: str = "gpt-4o-realtime-preview",
+        model: str = "",
         key_env: str = "OPENAI_API_KEY",
         *,
         egress_policy: EgressPolicy | None = None,
@@ -44,6 +45,8 @@ class OpenAIRealtimeClient(RealtimeTransport):
     def websocket_url(self) -> str:
         url = f"{OPENAI_REALTIME_WS_BASE}?model={self.model}"
         self.validate_egress(url, self.egress_policy)
+        if not self.model or f"{self.vendor}:{self.model.removeprefix('models/')}" in UNAVAILABLE:
+            raise ValueError("No compatible live model selected. Choose a new model or ask a written question.")
         return url
 
     def headers(self) -> dict[str, str]:
