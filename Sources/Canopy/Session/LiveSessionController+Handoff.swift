@@ -94,6 +94,7 @@ extension LiveSessionController {
     }
 
     private func confirmExternal(_ pending: ExecutionBroker.Grant, text: String) {
+        pendingAppChoice = nil
         discardPausedTask()
         grant = pending
         isRunning = true

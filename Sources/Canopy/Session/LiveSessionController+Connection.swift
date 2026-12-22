@@ -11,6 +11,7 @@ import SwiftUI
 extension LiveSessionController {
     // Do not share conversation state, reviews or undo history between clients.
     func detachSession() {
+        pendingAppChoice = nil
         editReviews = EditReviewAdmission()
         revokeVoiceDraftRecovery()
         clearLesson()

@@ -32,6 +32,7 @@ extension LiveSessionController {
     }
 
     func release(stopped: Bool) {
+        if stopped { pendingAppChoice = nil }
         if let grant { ExecutionBroker.shared?.finish(grant, stopped: stopped) }
         grant = nil
         if external { external = false; detachSession() }
