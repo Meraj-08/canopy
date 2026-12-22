@@ -174,6 +174,8 @@ public actor BrainProcessManager {
     /// The plan as asked for. `activePlan` differs only in its port, when the requested one was busy.
     public private(set) var requestedPlan: BrainLaunchPlan?
     public private(set) var activePlan: BrainLaunchPlan?
+    /// Availability only. Never substitutes for per-question consent.
+    public private(set) var hasGeminiCredential = false
 
     public init() {}
 
@@ -705,6 +707,7 @@ public actor BrainProcessManager {
 
         try Task.checkCancellation()
         try child.launch(proc)
+        hasGeminiCredential = proc.environment?["GEMINI_API_KEY"] != nil
         self.ownerToken = token
         activePlan = plan
         requestedPlan = requested
@@ -725,6 +728,7 @@ public actor BrainProcessManager {
     }
 
     private func stopChild() async {
+        hasGeminiCredential = false
         ownerToken = nil
         activePlan = nil
         requestedPlan = nil

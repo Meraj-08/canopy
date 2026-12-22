@@ -17,7 +17,8 @@ extension LiveSessionController {
     }
 
     func requestWrittenHint(_ question: String, request: UUID) async throws -> String {
-        guard allowRequest(question), writtenHintsAllowed, await processManager.isRunning,
+        guard writtenHints.request == request, allowRequest(question), writtenHintsAllowed,
+              await processManager.isRunning, await processManager.hasGeminiCredential,
               let plan = await processManager.activePlan, !plan.localOnly, plan.isLoopbackHost,
               let token = await processManager.ownerToken, plan.maxSpendUSD.isFinite, plan.maxSpendUSD > 0
         else { throw CancellationError() }

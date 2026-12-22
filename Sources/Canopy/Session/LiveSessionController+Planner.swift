@@ -166,6 +166,7 @@ extension LiveSessionController {
     func plannerPrivacyChanged() {
         if pausedTask != nil || isRunning || liveEnabled { emergencyStop(reason: "Planner privacy settings changed") }
         else if connection != nil || connectionAttempt != nil { detachSession() }
+        writtenHints.cancel()
         revokeTextChoice()
         // A disconnected process still holds its old credentials. Serialize
         // retirement before allowing a reconnect, even for the same model.

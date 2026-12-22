@@ -1,0 +1,119 @@
+import Foundation
+import Testing
+@testable import Canopy
+@testable import CanopyBrainClient
+
+@MainActor
+struct CredentialLifecycleTests {
+    @Test func settingsRetireChildAndHintConsentBeforeReconnect() async throws {
+        let name = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: name))
+        let root = URL.temporaryDirectory.appending(path: name)
+        let fm = FileManager.default
+        let manager = BrainProcessManager()
+        defer {
+            _ = manager.stopForQuit()
+            defaults.removePersistentDomain(forName: name)
+            try? fm.removeItem(at: root)
+        }
+        defaults.set(false, forKey: "canopy.localOnly")
+        defaults.set(1.0, forKey: "canopy.maxSpendUSD")
+        let session = LiveSessionController(defaults: defaults, foreground: { nil }, processManager: manager,
+                                            conversations: ConversationStore(inMemory: true))
+        let store = try #require(session.keychain as? InMemorySecretStore)
+        let python = root.appending(path: ".venv/bin/python3")
+        let package = root.appending(path: "brain/src/canopy_brain")
+        try fm.createDirectory(at: package, withIntermediateDirectories: true)
+        try fm.createDirectory(at: python.deletingLastPathComponent(), withIntermediateDirectories: true)
+        for file in ["__init__.py", "cli.py"] { try Data().write(to: package.appending(path: file)) }
+        try Data("[project]\n".utf8).write(to: root.appending(path: "brain/pyproject.toml"))
+        let script = #"""
+        #!/bin/sh
+        if [ "$1" = -c ]; then echo 3.12.0; exit; fi
+        case "$GEMINI_API_KEY:$ANTHROPIC_API_KEY" in
+          first:) echo original ;;
+          second:) echo replaced ;;
+          :other) echo anthropic ;;
+          :) echo absent ;;
+          *) echo unexpected ;;
+        esac >> starts
+        read -r line
+        """#
+        try Data(script.utf8).write(to: python)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: python.path)
+        func plan(_ chain: String) throws -> BrainLaunchPlan {
+            let p = try BrainProcessManager.makeLaunchPlan(repoRoot: root, providerChain: chain)
+            return BrainLaunchPlan(executablePath: p.executablePath, arguments: p.arguments,
+                workingDirectory: p.workingDirectory, host: p.host, port: p.port, providerChain: p.providerChain,
+                maxSpendUSD: p.maxSpendUSD, localOnly: false, logFilePath: root.appending(path: "log").path)
+        }
+        let gemini = try plan("gemini:fixture")
+        let starts = root.appending(path: "starts")
+        func start(_ plan: BrainLaunchPlan, expected: [String]) async throws {
+            try await manager.start(plan: plan, secrets: store)
+            session.requiresFreshSetupPlan = false
+            for _ in 0..<100 {
+                let lines = (try? String(contentsOf: starts, encoding: .utf8)) ?? ""
+                if lines.split(separator: "\n").count >= expected.count { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let lines = try String(contentsOf: starts, encoding: .utf8)
+            #expect(lines.split(separator: "\n").map(String.init) == expected)
+        }
+        func retire() async {
+            session.plannerPrivacyChanged()
+            await session.credentialShutdown?.value
+            #expect(await !manager.isRunning)
+            #expect(await !manager.hasGeminiCredential)
+            #expect(await manager.ownerToken == nil)
+            #expect(session.activeTextChoice == nil)
+        }
+        let hints = session.writtenHints
+        func expectUnavailable() async throws {
+            hints.presented = true
+            hints.question = "Where is Export?"
+            hints.send(toGoogleWithConsent: session)
+            for _ in 0..<100 where hints.request != nil { try await Task.sleep(for: .milliseconds(10)) }
+            #expect(hints.result?.contains("Hint unavailable") == true)
+            hints.cancel()
+        }
+        try store.setSecret("first", for: "GEMINI_API_KEY")
+        try store.setSecret("other", for: "ANTHROPIC_API_KEY")
+        try await start(gemini, expected: ["original"])
+        #expect(await manager.hasGeminiCredential)
+        hints.presented = true
+        hints.question = "Where is Export?"
+        await Task.yield()
+        #expect(hints.request == nil && hints.result == nil)
+        let model = PlannerModelSelection(routeID: "gemini", modelID: "fixture")
+        session.persistPlannerModel(model)
+        let choice = try #require(ModelTextChoice(model: model, company: "Google", sendNamesAndText: true))
+        #expect(session.saveTextChoice(choice, revision: session.sharingRevision))
+        try store.setSecret("second", for: "GEMINI_API_KEY")
+        let reuse = !session.needsManagedLaunch(running: await manager.isRunning,
+                                               active: await manager.requestedPlan, requested: gemini)
+        print("Same-plan reconnect would reuse child after external replacement: \(reuse)")
+        hints.send(toGoogleWithConsent: session)
+        #expect(hints.request != nil)
+        await retire()
+        #expect(!hints.presented && hints.request == nil)
+        try await start(gemini, expected: ["original", "replaced"])
+        try store.deleteSecret(for: "GEMINI_API_KEY")
+        let reuseDeleted = !session.needsManagedLaunch(running: await manager.isRunning,
+                                                      active: await manager.requestedPlan, requested: gemini)
+        print("Same-plan reconnect would reuse child after external deletion: \(reuseDeleted)")
+        await retire()
+        try await start(gemini, expected: ["original", "replaced", "absent"])
+        #expect(await !manager.hasGeminiCredential)
+        try await expectUnavailable()
+        await retire()
+        try await start(plan("anthropic:fixture"), expected: ["original", "replaced", "absent", "anthropic"])
+        try await expectUnavailable()
+        defaults.set(true, forKey: "canopy.localOnly")
+        hints.presented = true
+        hints.question = "Where is Export?"
+        hints.send(toGoogleWithConsent: session)
+        #expect(hints.request == nil && hints.result == nil)
+        await retire()
+    }
+}

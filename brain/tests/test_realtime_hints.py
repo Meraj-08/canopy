@@ -879,6 +879,31 @@ class TestWrittenQuestion(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(event.data["stats"]["allow_audio_input"])
         return ws, created.session
 
+    async def test_planner_key_alone_does_not_start_hints_and_missing_key_never_sends(self):
+        from canopy_brain.providers import parse_provider_spec
+
+        self.brain.providers = [parse_provider_spec("gemini:gemini-3.5-flash-lite")]
+        ws, created = await self.connect(capabilities=[])
+        self.assertEqual(created.type, "session.created")
+        self.assertNotIn(HINTS_CAPABILITY, created.data["capabilities"])
+        await ws.send(Envelope("realtime.hints.start", self.start, session=created.session).to_json())
+        self.assertEqual(Envelope.from_json(await asyncio.wait_for(ws.recv(), 2)).type, "realtime.error")
+        self.assertFalse(self.requests)
+        self.assertFalse(self.fx.received)
+
+        for vendor in ("anthropic", "gemini"):
+            self.brain.providers = [parse_provider_spec(vendor + ":fixture")]
+            with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "synthetic"}):
+                if vendor == "anthropic":
+                    os.environ.pop("GEMINI_API_KEY", None)
+                ws, sid = await self.ready()
+                os.environ.pop("GEMINI_API_KEY", None)
+                await ws.send(Envelope("realtime.hints.text", {"text": "Where is Export?"}, session=sid).to_json())
+                event = Envelope.from_json(await asyncio.wait_for(ws.recv(), 2))
+                self.assertEqual(event.type, "realtime.error")
+                self.assertFalse(self.requests)
+                self.assertFalse(self.fx.received)
+
     async def test_rejects_missing_authority_or_consent_before_provider(self):
         for invalid in ({"local_only": True}, {"max_spend_usd": None}, {"owner_proof": "bad"},
                         {"mic_authorized": True}, {"screen_authorized": True}, {"mode": "drive"}):

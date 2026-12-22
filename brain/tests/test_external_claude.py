@@ -362,6 +362,33 @@ class ExternalClaudeTests(unittest.IsolatedAsyncioTestCase):
         self.account = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(mod, "_account_home", return_value=self.account))
 
+    async def test_anthropic_planner_credential_never_reaches_external_acp(self):
+        from canopy_brain.providers import build_adapter, parse_provider_spec
+        from canopy_brain.server import CanopyBrainServer
+
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"ANTHROPIC_API_KEY": "synthetic-planner"}):
+            tmp = Path(td)
+            brain = CanopyBrainServer(providers=[parse_provider_spec("anthropic:fixture")])
+            planner = build_adapter(brain.providers[0])
+            self.assertEqual(planner.api_key(), "synthetic-planner")
+            fake_claude = _make_fake_claude_script(tmp)
+            fake_acp, log = _make_fake_acp_script(tmp)
+            mcp = AsyncMock(spec=CanopyMCPServer)
+            mcp.availability.return_value = {"native": "available", "external_agent_mcp": "unknown"}
+            # The CLI bridge and planner normally run separately. Exercise the
+            # stricter case of the same process with its planner key present.
+            async with mod.ClaudeExternalACPSession(
+                cwd=tmp, opt_in=True, claude_binary=str(fake_claude), acp_adapter=str(fake_acp),
+                env=dict(os.environ), home=tmp, attach_mcp=False,
+                managed_settings_path=tmp / "no-managed-settings.json", mcp_server=mcp,
+            ) as session:
+                self.assertEqual(session.session_id, "sess-fixture-001")
+                self.assertEqual(planner.api_key(), "synthetic-planner")
+            startup = json.loads(log.read_text().splitlines()[0])
+            self.assertFalse(startup["has_ambient"])
+            self.assertFalse(startup["has_owner_token"])
+            self.assertEqual(startup["home"], str(self.account))
+
     async def test_opt_in_disabled_by_default_blocks_login_and_acp_without_spawning(self):
         with (
             patch("asyncio.create_subprocess_exec") as mock_exec,
