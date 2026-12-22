@@ -53,7 +53,8 @@ private final class Studio: ObservableObject {
         guard !busy else { return }
         var source: URL?
         if capture {
-            guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
+            // Only Canopy.app asks for permissions, from its Setup window.
+            guard CGPreflightScreenCaptureAccess() else {
                 message = SubjectError.untrusted.localizedDescription
                 return
             }

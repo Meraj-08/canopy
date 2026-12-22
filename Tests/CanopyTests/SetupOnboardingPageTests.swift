@@ -17,12 +17,20 @@ struct SetupOnboardingPageTests {
             inputMonitoring: true,
             camera: true
         )
-        #expect(SetupPermissionActions.allowedCount(permissions) == 1)
+        let everything = InputModalityPreferences(microphoneOptIn: true, screenImagesOptIn: true, cameraOptIn: true, inputAuthorityOptIn: true)
+        #expect(SetupPermissionActions.needed(InputModalityPreferences()) == [.accessibility])
+        #expect(SetupPermissionActions.needed(InputModalityPreferences(inputAuthorityOptIn: true)) == [.accessibility, .inputMonitoring])
+        #expect(Set(SetupPermissionActions.needed(everything)) == Set(CanopyPermission.allCases))
+        #expect(SetupPermissionActions.allowedCount(SetupPermissionActions.needed(everything), permissions) == 3)
     }
 
     @Test func permissionButtonsDoNotPromptWhenAlreadyDecided() {
         #expect(SetupPermissionActions.button(permission: .accessibility, granted: true, microphone: .notDetermined, canPromptMicrophone: true) == nil)
-        #expect(SetupPermissionActions.button(permission: .accessibility, granted: false, microphone: .notDetermined, canPromptMicrophone: true) == .openSettings)
+        for permission in [CanopyPermission.accessibility, .inputMonitoring, .screenRecording, .camera] {
+            #expect(SetupPermissionActions.button(permission: permission, granted: false, microphone: .notDetermined, canPromptMicrophone: true) == .ask)
+            #expect(SetupPermissionActions.button(permission: permission, granted: false, asked: true, microphone: .notDetermined, canPromptMicrophone: true) == .openSettings)
+            #expect(SetupPermissionActions.nextStep(permission).contains(permission.settingsName))
+        }
         #expect(SetupPermissionActions.button(permission: .microphone, granted: false, microphone: .notDetermined, canPromptMicrophone: true) == .allowMicrophone)
         #expect(SetupPermissionActions.button(permission: .microphone, granted: false, microphone: .notDetermined, canPromptMicrophone: false) == .openSettings)
         #expect(SetupPermissionActions.button(permission: .microphone, granted: false, microphone: .denied, canPromptMicrophone: true) == .openSettings)
@@ -169,12 +177,13 @@ struct SetupOnboardingPageTests {
             #expect(!page.contains("onAppear"))
             #expect(!page.contains("CGRequest"))
             #expect(!page.contains("AXIsProcessTrustedWithOptions"))
+            #expect(!page.contains("requestAccess"))
             #expect(page.contains("set: {"))
         }
         #expect(permissions.contains("didBecomeActiveNotification"))
         #expect(permissions.contains("refreshPermissions()"))
-        #expect(permissions.contains("requestAccess"))
-        #expect(!voice.contains("requestAccess"))
+        #expect(permissions.components(separatedBy: "PermissionManager.ask").count == 2)
+        #expect(permissions.contains("await ask(permission)"))
         #expect(!voice.contains("VoiceControls("))
         #expect(voice.contains("useTextOnly"))
         #expect(voice.contains("hi-IN"))
