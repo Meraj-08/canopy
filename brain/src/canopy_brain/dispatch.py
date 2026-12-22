@@ -32,6 +32,34 @@ class DispatchCertainty(StrEnum):
     DISPATCHED = "dispatched"
 
 
+def _open_reply(data: dict, requested: str) -> dict | None:
+    """Validate the native resolution independently of the foreground snapshot."""
+    reply = data["open"]
+    if not isinstance(reply, dict) or reply.get("requested") != requested:
+        return None
+    state = reply.get("state")
+    bundle = reply.get("bundle_id")
+    front = reply.get("came_forward")
+    choices = reply.get("candidates", [])
+    if not isinstance(choices, list) or len(choices) > 5 or any(
+            not isinstance(name, str) or not name.strip() or len(name) > 512 or not name.isprintable()
+            for name in choices):
+        return None
+    if state in ("ambiguous", "not_found"):
+        if (bundle is not None or (front is not None and front is not False)
+                or data.get("dispatch_certainty") != DispatchCertainty.NOT_SENT
+                or data.get("verified") is not False or (state == "not_found" and choices)):
+            return None
+        # The Mac already has the choices. Never echo them into task data.
+        return dict(requested=requested, state=state)
+    if (state not in ("opened", "already_open") or choices or front is not True
+            or not isinstance(bundle, str) or not bundle or len(bundle) > 255
+            or not all(c.isascii() and (c.isalnum() or c in ".-") for c in bundle)
+            or data.get("dispatch_certainty") != DispatchCertainty.OBSERVED_EFFECT):
+        return None
+    return dict(requested=requested, state=state, bundle_id=bundle, came_forward=True)
+
+
 class DesktopDispatch:
     def __init__(self, session_id: str, send: Callable[[str], Awaitable[None]], timeout: float):
         self.session_id = session_id
@@ -90,6 +118,18 @@ class DesktopDispatch:
                         "retryable": False, "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT}
             return {"ok": False, "status": "unverified", "reason": "Inconsistent partial change result",
                     "retryable": False, "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT}
+        launch = {}
+        if command["kind"] == "open" and "open" in data:
+            reply = _open_reply(data, command["args"]["target"])
+            if reply is None:
+                return {"ok": False, "status": "unverified", "reason": "Invalid application receipt",
+                        "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT}
+            if reply["state"] in ("not_found", "ambiguous"):
+                reason = (f"I can't find an app called {reply['requested']} on this Mac."
+                          if reply["state"] == "not_found" else "Which app did you mean? Use its full name.")
+                return {"ok": False, "status": "response", "reason": reason, "open": reply,
+                        "dispatch_certainty": DispatchCertainty.NOT_SENT}
+            launch = {"open": reply}
         if data.get("ok") is False:
             certainty = (DispatchCertainty.NOT_SENT if certainty == DispatchCertainty.NOT_SENT
                          else DispatchCertainty.POSSIBLY_SENT)
@@ -126,6 +166,6 @@ class DesktopDispatch:
                     and not verified_without_write)):
             return {"ok": False, "status": "unverified", "reason": "Missing desktop evidence",
                     "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT}
-        return {**approval, "ok": True, "status": "verified", "evidence": evidence[:500],
+        return {**approval, **launch, "ok": True, "status": "verified", "evidence": evidence[:500],
                 "dispatch_certainty": (DispatchCertainty.NOT_SENT if certainty == DispatchCertainty.NOT_SENT
                                        else DispatchCertainty.OBSERVED_EFFECT)}

@@ -125,3 +125,79 @@ class DirectTests(GeneralActFixture):
                       "some.dmg", "App; exit", "Sample\nopen Notes", "a new blank document",
                       "Mail then type Hello", "Safari and send", "localhost", "com.example.App"):
             self.assertIsNone(installed_app_name("open " + value), value)
+
+
+class DirectAdmission(GeneralActFixture):
+    def configure(self, providers):
+        from canopy_brain.dispatch import DesktopDispatch
+        from canopy_brain.protocol import ExecutionMode
+        from canopy_brain.server import BrainSession
+        self.setUp()
+        self.s = BrainSession(providers=providers, mode=ExecutionMode.DRIVE, drive_consent=True)
+        self.s.active_app = "com.apple.finder"
+        self.s.scan_status = "complete"
+        self.s.update_elements(page(0))
+        self.s.desktop = DesktopDispatch(self.s.session_id, self.native, 5)
+        self.s.enable_general_act()
+        self.s.router.stream_plan = AsyncMock(side_effect=AssertionError("unexpected planner"))
+
+    async def test_direct_and_unrecognized_requests_without_admissible_planner(self):
+        from canopy_brain.providers import parse_provider_spec
+        from canopy_brain.protocol import ExecutionMode
+        for providers, code in [([], "no_model"), ([parse_provider_spec("openai:unknown-model")], "cost_unknown")]:
+            for goal, outcomes in [
+                    ('press "Load more" 2 times', [(sent(), page(1)), (sent(), page(2))]),
+                    ("keep scrolling", [(MOVED, []), (END, [])]),
+                    ("open Notes", [(verified("Foreground app verified"), [], "com.apple.Notes")]),
+                    ("open Zéd", [(verified("Frontmost application verified") | {
+                        "open": dict(requested="Zéd", bundle_id="org.example.Zed",
+                                     state="opened", came_forward=True)}, [], "org.example.Zed")])]:
+                self.configure(providers)
+                self.outcomes = outcomes.copy()
+                with patch("canopy_brain.server.direct_request", wraps=direct_request) as parse:
+                    out = await self.s.run_task(goal)
+                if not goal.startswith("open"):
+                    parse.assert_called_once_with(goal)
+                self.assertEqual(out["route"], "instant", out)
+                self.assertEqual(len(self.commands), len(outcomes))
+                self.assertEqual(self.s.budget.calls, 0)
+                self.assertEqual(self.s.budget.spent_usd, 0)
+                self.s.router.stream_plan.assert_not_awaited()
+            self.configure(providers)
+            for goal in ('Please explain how to press "Load more" 2 times', "keep scrolling if online",
+                         'press "Load more" 2 times then wait', 'press "Load more" 2 times?'):
+                self.assertEqual((await self.s.run_task(goal))["provider_error"], code)
+            self.s.mode = ExecutionMode.BACKGROUND
+            self.assertEqual((await self.s.run_task("keep scrolling"))["provider_error"], code)
+            self.assertFalse(self.commands)
+
+    async def test_no_desktop_stop_secure_scope_and_pending(self):
+        for case in ("desktop", "stop", "secure", "consent", "scope", "pending", "takeover"):
+            self.configure([])
+            if case == "desktop":
+                self.s.desktop = None
+            elif case == "stop":
+                self.s.stop_all()
+            elif case == "secure":
+                self.s.update_elements([button(1, "Load more"), button(2, secure=True)])
+            elif case == "consent":
+                self.s.safety.drive_consent = False
+            elif case == "scope":
+                self.s.scope_revoked = True
+            elif case == "pending":
+                self.s.pending_effect = object()
+            else:
+                self.s.invalidate_observation()
+            out = await self.s.run_task('press "Load more" 2 times')
+            self.assertNotIn("provider_error", out, case)
+            self.assertFalse(self.commands, case)
+            self.assertEqual(self.s.budget.calls, 0)
+
+    async def test_disconnected_send_asks_and_never_falls_through(self):
+        self.configure([])
+        self.s.update_elements(page(0, "Send"))
+        self.outcomes = [(sent(), page(1, "Send")), (refused(), [])]
+        out = await self.s.run_task('press "Send" 4 times')
+        self.assertEqual(out["task"]["status"], "failed")
+        self.assertEqual([c["args"]["review"] for c in self.commands], ["required", "required"])
+        self.s.router.stream_plan.assert_not_awaited()

@@ -27,10 +27,10 @@ from .audio.utterance import VoiceContext, VoiceIntentKind, classify_utterance
 from .dispatch import DesktopDispatch
 from .commands import (Command, CommandKind, CommandStreamGuard, CommandParseError,
                        GENERAL_STEPS, REVIEWED_GESTURES, parse_command)
-from .decider import DecisionConfig, DecisionEngine, DecisionKind
+from .decider import DecisionConfig, DecisionEngine, DecisionKind, direct_only
 from .egress.policy import EgressPolicy, LOOPBACK_HOSTS
 from .goal_check import APP_NAMES, normalize_app
-from .instant import match_instant_command
+from .instant import direct_request, is_app_display_name, match_instant_command
 from .instant_shortcuts import ScrollFollowupContext, ScrollFollowupMemory
 from .multilingual import is_urgent_stop
 from .live import LiveConfig, LiveSession, LiveState
@@ -888,8 +888,10 @@ class BrainSession:
             record_outcome(cmd_id, False, failed_reason="blocked")
             return {"ok": False, "status": "blocked", "reason": blocker}
         destination = normalize_app(cmd) if cmd.kind == CommandKind.OPEN else None
-        if cmd.kind == CommandKind.OPEN and destination is None:
-            record_outcome(cmd_id, False, failed_reason="blocked")
+        native_lookup = (cmd.kind == CommandKind.OPEN and destination is None
+                         and provider_name == "instant:local" and self.mode == ExecutionMode.DRIVE
+                         and is_app_display_name(cmd.args.get("target")))
+        if cmd.kind == CommandKind.OPEN and destination is None and not native_lookup:
             record_outcome(cmd_id, False, failed_reason="blocked")
             return {"ok": False, "status": "blocked", "reason": "Unsupported application"}
         # A provider may catch CancelledError and still return a proposal.
@@ -978,6 +980,15 @@ class BrainSession:
                         or (binding.window_id is not None and self.observed_window_id != binding.window_id)):
             result = dict(ok=False, status="stale", reason="Cannot verify the partially changed window")
             partial = False
+        if cmd.kind == CommandKind.OPEN and result["ok"]:
+            reply = result.get("open")
+            if native_lookup and reply:
+                destination = reply["bundle_id"]
+            if ((native_lookup and not reply) or (reply and (
+                    destination != reply["bundle_id"] or self.observation_id != revision + 1
+                    or self.observation_invalidated.is_set() or self.scope_revoked
+                    or self.mode != proposed_mode or self.capture_held))):
+                result = dict(ok=False, status="unverified", reason="Could not verify the requested application")
         # A delivery acknowledgement cannot establish which app now owns focus.
         # Check even the last launch, before updating follow-up context or undo.
         if result["ok"] and self.stopped:
@@ -1018,7 +1029,7 @@ class BrainSession:
                                     target=scroll_target, status="verified", now_s=time.monotonic(),
                                     scope_id=scroll_scope)
         if destination and result["ok"] and result["status"] == "verified":
-            self.last_app = APP_NAMES[destination]
+            self.last_app = APP_NAMES.get(destination, cmd.args["target"])
         return {**result, "dispatch_certainty": certainty, "cmd_id": cmd_id, "dispatched": True}
 
     def settle_document_effect(self, cmd_id: str | None) -> bool:
@@ -1054,6 +1065,9 @@ class BrainSession:
             results.append(result)
             task.commands_dispatched += int(result.get("dispatched", False))
             task.commands_verified += int(result["status"] == "verified")
+            if result["status"] == "response" and "open" in result:
+                task.status, task.summary = "response", result["reason"]
+                return results
             if not result["ok"]:
                 task.commands_blocked += 1
                 task.status = result["status"]
@@ -1188,7 +1202,12 @@ class BrainSession:
                 "admission_ns": admission_ns,
                 "snapshot_ready_ns": now_monotonic_ns() if (self.active_app or self.elements) else None,
             }
-            results = await self._execute_plan(task, instant.commands, "instant:local", instant.spoken_reply, trace_context=ctx)
+            token = direct_only.set(instant.intent in ("open_app", "open_sequence"))
+            try:
+                results = await self._execute_plan(task, instant.commands, "instant:local",
+                                                   instant.spoken_reply, trace_context=ctx)
+            finally:
+                direct_only.reset(token)
             return {
                 "task": task.to_dict(),
                 "route": "instant",
@@ -1221,7 +1240,8 @@ class BrainSession:
                     "budget": self.budget.report(),
                 }
 
-        if blocked_plan := self._planner_blocker(task):
+        request = direct_request(text) if self.mode == ExecutionMode.DRIVE and text == scrubbed_text else None
+        if request is None and (blocked_plan := self._planner_blocker(task)):
             return blocked_plan
 
         # Only the preview path may use a complete batch from the model.
@@ -1248,7 +1268,8 @@ class BrainSession:
                     failed_reason="unavailable",
                 )
                 return {"task": task.to_dict(), "results": [], "route": "planner"}
-            return await run_live_plan(self, task, scrubbed_text, redactions, admission_ns=admission_ns)
+            return await run_live_plan(self, task, scrubbed_text, redactions, admission_ns=admission_ns,
+                                       request=request)
 
         # 4. General multi-model streaming planner with PrivacyShield audit
         full_prompt = describe(self, [], scrubbed_text)

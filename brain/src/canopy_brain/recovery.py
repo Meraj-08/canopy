@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 from .commands import Command, CommandKind as K, CommandParseError, GENERAL_STEPS, REVIEWED_GESTURES, parse_command
 from .decider import direct_only
-from .instant import direct_request
+from .instant import DirectRequest
 from .dispatch import DispatchCertainty
 from .goal_check import (advance_step, task_steps, layout_complete, activation_targets, activation_verdict, allows_textedit_creation,
                          document_insertion, document_readback_matches, goal_activation_requirement,
@@ -412,7 +412,8 @@ async def _direct(session, task, request):
 
 async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, redactions: dict,
                         *, max_turns: int = 128, deadline: float = 1200,
-                        admission_ns: int | None = None, resuming: bool = False) -> dict:
+                        admission_ns: int | None = None, resuming: bool = False,
+                        request: DirectRequest | None = None) -> dict:
     # Cleanup may settle a completed stream or leave an interrupted call reserved.
     # Require command-tagged observations throughout the task, including batch
     # planners and inspections that outlive the producer.
@@ -420,7 +421,6 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
     tracked = session.tracked_observations
     session.tracked_observations = True
     try:
-        request = direct_request(goal) if not resuming and session.mode.value == "drive" else None
         if request:
             token = direct_only.set(True)
             try:
