@@ -8,7 +8,7 @@ final class SessionActivity {
     private weak var session: LiveSessionController?
 
     init(session: LiveSessionController, model: TelemetryDashboardModel,
-         recorder: ActivityRecorder = ActivityRecorder()) {
+         recorder: ActivityRecorder) {
         self.session = session
         session.$isRunning.assign(to: &model.$isTaskActive)
         // Budget updates are cumulative, have no task ID and may arrive late.

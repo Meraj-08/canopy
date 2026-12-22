@@ -19,7 +19,8 @@ struct ActivitySessionTests {
         let store = ConversationStore(fileURL: root.appending(path: "history.json"))
         _ = store.newConversation()
         let session = LiveSessionController(defaults: defaults, foreground: { nil }, conversations: store)
-        let model = TelemetryDashboardModel(archive: ReceiptArchive(directory: directory))
+        let archive = ReceiptArchive(directory: directory)
+        let model = TelemetryDashboardModel(archive: archive)
         func start() throws -> UUID {
             try #require(session.beginTurn(goal: "Sensitive fixture text", target: nil, mode: .drive))
             session.isRunning = true
@@ -34,7 +35,7 @@ struct ActivitySessionTests {
         }
         let first = try start()
         let activity = SessionActivity(session: session, model: model,
-                                       recorder: ActivityRecorder(archive: ReceiptArchive(directory: directory)))
+                                       recorder: ActivityRecorder(archive: archive))
         #expect(SessionActivity.title == "Activity" && model.isTaskActive)
         session.currentTurn?.recordObservation()
         session.currentTurn?.record(id: "a", kind: "open", verified: true, certainty: .observedEffect)

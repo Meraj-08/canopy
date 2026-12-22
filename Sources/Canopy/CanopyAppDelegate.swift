@@ -1,4 +1,5 @@
 import AppKit
+import CanopyEngine
 import CanopyBrainClient
 import SwiftUI
 
@@ -7,8 +8,10 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var setupModel: FirstRunSetupModel?
     // The same session backs the assistant, Workspace, Settings and menu extra.
     private(set) lazy var liveSession = LiveSessionController()
-    private let telemetry = TelemetryDashboardModel()
-    private lazy var activity = SessionActivity(session: liveSession, model: telemetry)
+    private let activityArchive = ReceiptArchive()
+    private lazy var telemetry = TelemetryDashboardModel(archive: activityArchive)
+    private lazy var activity = SessionActivity(session: liveSession, model: telemetry,
+                                                recorder: ActivityRecorder(archive: activityArchive))
     private var workspaceWindow: NSWindow?
     private var setupWindow: NSWindow?
     private var settingsWindow: NSWindow?
