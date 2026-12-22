@@ -57,6 +57,7 @@ public enum Blocker: Equatable, Sendable {
     /// The user's own request seems to hold a password, code or card number, so
     /// Canopy stopped. Keep the text in the field and out of History.
     case secretInRequest
+    case liveVoiceUnavailable
     case humanCheck, helperRestarted(changed: Bool?), busy
 }
 
