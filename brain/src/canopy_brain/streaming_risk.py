@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from .commands import Command, CommandKind, CommandParseError, parse_command
 from .decider import HIGH_RISK_TEXT_RE, Decision, DecisionEngine, DecisionKind
 from .goal_check import normalize_app
-from .protocol import AXElement, ExecutionMode
+from .protocol import AXElement, ExecutionMode, SameLabel
 from .safety import RiskAssessment, SafetyDecision, SafetyGate
 from .telemetry import now_monotonic_ns
 
@@ -43,6 +43,7 @@ class _Control:
     focused: bool
     secure: bool
     ambiguous: bool
+    same_label: SameLabel | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,7 +62,7 @@ class _Snapshot:
         gate = session.safety
         controls = tuple(
             _Control(ref, el.role, "" if el.secure else el.label, el.enabled,
-                     el.focused, el.secure, el.ambiguous)
+                     el.focused, el.secure, el.ambiguous, el.same_label)
             for ref, el in session.elements.items()
         )
         return cls(session.mode, session.active_app, gate.target_app, gate.drive_consent,
@@ -77,7 +78,7 @@ async def _assess(snapshot: _Snapshot, cmd: Command, decider: DecisionEngine) ->
                       general=snapshot.general)
     elements = {
         c.ref: AXElement(c.ref, c.role, c.label, (0, 0, 0, 0), c.enabled, c.focused,
-                         c.secure, ambiguous=c.ambiguous)
+                         c.secure, ambiguous=c.ambiguous, same_label=c.same_label)
         for c in snapshot.controls
     }
     result = gate.evaluate(cmd, mode=snapshot.mode, elements=elements, active_app=snapshot.app)

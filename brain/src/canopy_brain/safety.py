@@ -258,7 +258,8 @@ class SafetyGate:
         if cmd.element_ref is not None and elements:
             el = elements.get(cmd.element_ref)
             if el is not None:
-                if el.ambiguous:
+                pressing = cmd.kind in (CommandKind.AX_PRESS, CommandKind.CLICK)
+                if el.ambiguous and not (self.general and pressing and el.same_label):
                     return RiskAssessment(SafetyDecision.DENY, "ambiguous_element")
                 if el.secure:
                     return RiskAssessment(
@@ -329,6 +330,12 @@ class SafetyGate:
                     )
                 if live:
                     return RiskAssessment(SafetyDecision.DENY, "unsupported_high_impact_action")
+
+            if el.same_label and not el.same_label.distinct and mode != ExecutionMode.DRY_RUN:
+                if not self.confirmations_enabled:
+                    return RiskAssessment(SafetyDecision.DENY, "ambiguous_element")
+                return RiskAssessment(SafetyDecision.CONFIRM, "confirm_indistinct_control", risk_score=0.85,
+                                      countdown_s=30)
 
         if live and not active_app and cmd.kind != CommandKind.OPEN:
             return RiskAssessment(SafetyDecision.DENY, "missing_observation_target")
