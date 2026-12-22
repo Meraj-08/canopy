@@ -41,6 +41,7 @@ public enum BrainConnectionState: String, Sendable, Equatable {
 public struct TaskStep: Decodable, Equatable, Sendable {
     public let request: String
     public let condition: String
+    public let state: String?
     public let done: Bool
 }
 

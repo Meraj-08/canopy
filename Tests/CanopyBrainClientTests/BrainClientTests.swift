@@ -5,12 +5,13 @@ import Testing
 
 struct BrainClientTests {
     @Test func progressIsScopedAndNonterminal() throws {
-        let wire = #"{"type":"task.progress","session":"a","data":{"id":"AABBCCDD-0000-1111-2222-123456789012","steps":[{"request":"Open Notes","condition":"Notes frontmost","done":false}]}}"#
+        let wire = #"{"type":"task.progress","session":"a","data":{"id":"AABBCCDD-0000-1111-2222-123456789012","steps":[{"request":"Open Notes","condition":"Notes frontmost","state":"sent","done":false}]}}"#
         #expect(BrainServerEvent.parse(jsonString: wire, expectedSession: "b") == nil)
         #expect(BrainServerEvent.parse(jsonString: wire.replacingOccurrences(of: "AABBCCDD", with: "invalid")) == nil)
         guard case .taskProgress(_, let steps) = BrainServerEvent.parse(jsonString: wire, expectedSession: "a")
         else { Issue.record("Expected progress"); return }
         #expect(steps.first?.done == false)
+        #expect(steps.first?.state == "sent")
         #expect(steps.first?.condition == "Notes frontmost")
     }
 

@@ -13,6 +13,7 @@ from .dispatch import DispatchCertainty
 from .goal_check import (advance_step, task_steps, layout_complete, activation_targets, activation_verdict, allows_textedit_creation,
                          document_insertion, document_readback_matches, goal_activation_requirement,
                          normalize_app, receipt, requests_document, verify_goal)
+from .task_progress import account, matching_inputs, target_changed
 from .guardrails import PromptInjectionGuard
 from .protocol import AXElement
 from .providers import BudgetExceededError, ImageRouteError, ModelRouter
@@ -86,8 +87,7 @@ Reversible steps run at once. The Mac asks the user before anything that may sen
 delete, pay, sign in or confirm, so propose such a step only when the goal asks for it.
 Never describe a step as safe or approved. Nothing you write changes what is asked.
 Feedback status "dispatched" means the app accepted the step but its result is not
-proven. Look at the current controls to decide what happened. Do not repeat it unless
-the controls show it is needed again, for example to go one more page forward.
+proven. Look at the current controls to decide what happened. Do not replay prior_steps marked sent or verified. Skipped steps lack proof.
 When the current controls show the goal is reached, issue done "summary"."""
 
 
@@ -145,7 +145,7 @@ def _document_editor(session: BrainSession) -> tuple[int, int | None, str | None
     return None
 
 
-def describe(session: BrainSession, feedback: list[dict], goal: str) -> str:
+def describe(session: BrainSession, feedback: list[dict], goal: str, steps=()) -> str:
     def clean(text):
         return GUARD.quarantine(session.privacy.scrub_text(text)[0])[0][:160]
 
@@ -153,13 +153,16 @@ def describe(session: BrainSession, feedback: list[dict], goal: str) -> str:
     return json.dumps({
         "goal": goal, "mode": session.mode.value, "app": session.active_app, "preferences": clean(session.memory_text),
         "feedback": feedback,
+        "verified_goal_steps_1_based": [i + 1 for i, step in enumerate(steps) if step["done"]],
+        "prior_steps": [[i + 1, step["state"], step["request"]] for i, step in enumerate(steps)
+                        if step["state"] in ("sent", "skipped")],
         "ax_scan": session.scan_status, "transient_layer": clean(session.transient_layer or ""),
         "controls": [
             dict(ref=e.ref, role=clean(e.role), label=clean(e.label), focused=e.focused,
                  enabled=e.enabled, ambiguous=e.ambiguous, frame=e.frame)
             for e in _visible_controls(session)
         ]
-    }, ensure_ascii=False)
+    }, ensure_ascii=False, separators=(",", ":"))
 
 
 class _LiveTurn:
@@ -361,9 +364,16 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     def finish(status, message):
         if status not in {"completed", "response"}:
             record_turn_failure(status, message)
+        if status == "completed" and sent:
+            status, message = "dispatched", sent_summary(sent)
+        if status == "completed" and any(s["state"] == "skipped" for s in task.steps):
+            status, message = "unverified", "Some requested steps were skipped without proof."
+        if sent and status != "dispatched":
+            message += " " + sent_summary(sent)
         if status == "completed":
-            for step in task.steps:
-                step["done"] = True
+            pending = sum(s["state"] == "pending" for s in task.steps)
+            if pending:
+                message += f". {pending} steps lack individual readback."
         task.status, task.summary = status, message
         if status not in {"completed", "response", "stopped"}:
             task.commands_blocked += 1
@@ -438,14 +448,14 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     (e.role, e.label, e.enabled, e.focused, e.ambiguous) for e in _visible_controls(session)))
                 visits[state] = visits.get(state, 0) + 1
                 if visits[state] > 5:
-                    return finish("blocked", "Repeated screen without verified step progress")
+                    return finish("blocked", "Repeated screen without task progress")
                 if stalled >= 10:
-                    return finish("blocked", "No verified step progress in ten attempts")
+                    return finish("blocked", "No task progress in ten attempts")
                 stalled += 1
-                feedback = history[-4:]
-                if len(history) > 4:
-                    feedback = [dict(verified_prefix=cursor, dispatched_unproven=sent)] + feedback
-                prompt = describe(session, feedback, goal)
+                feedback = history[-2:]
+                if len(history) > 2:
+                    feedback = [dict(verified_steps=task.commands_verified, dispatched_unproven=sent)] + feedback
+                prompt = describe(session, feedback, goal, task.steps)
                 # A pre-action image is stale after desktop input, even when AX is fresh.
                 frame = (
                     session.latest_frame_jpeg
@@ -796,6 +806,12 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         step_revision += 1
                     evidence = result["evidence"]
                 safe = GUARD.quarantine(session.privacy.scrub_text(evidence)[0])[0][:200]
+                matched = matching_inputs(task.steps, cmd, control)
+                prior_cursor = cursor
+                if accepted:
+                    cursor = account(task.steps, cursor, dict(after=app, matched_steps=matched), sent=True)
+                    if moved and not window_changed and not scope_changed and target_changed(control, session.elements):
+                        stalled = waits = rejected = 0
                 if result["ok"] and not accepted:
                     if document_action:
                         receipts.append(receipt(cmd, app, session.active_app, safe, goal,
@@ -805,19 +821,26 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         receipts.append(receipt(cmd, app, session.active_app, safe, goal))
                     already_placed = (cmd.kind == K.MOVE_WINDOW and result.get("dispatch_certainty")
                                       == DispatchCertainty.NOT_SENT and safe == "AX placement already matched")
-                    if (verified or already_placed) and advance_step(task.steps, receipts[-1], cursor):
-                        task.verified_prefix.append(receipts[-1])
-                        # Editor identity and approval cannot survive a new Drive session.
-                        task.resumable = previously_safe and not document_action
-                        cursor += 1
-                        stalled = waits = rejected = 0
+                    if matched:
+                        receipts[-1]["matched_steps"] = matched
+                    if verified or already_placed:
+                        cursor = account(task.steps, cursor, receipts[-1])
+                        if not cmd.is_read_only:
+                            stalled = waits = rejected = 0
+                        if cursor == prior_cursor + 1:
+                            task.verified_prefix.append(receipts[-1])
+                            # An editor binding cannot survive a new Drive connection.
+                            task.resumable = previously_safe and not document_action
+                if cursor != prior_cursor:
+                    if not accepted:
                         visits.clear()
-                        observation = session._subscription_snapshot()
-                        await publish()
-                        if session.stopped:
-                            return finish("stopped", "Stopped")
-                        if session._subscription_snapshot() != observation:
-                            return finish("stale", "Target changed while reporting progress")
+                    observation = session._subscription_snapshot()
+                    await publish()
+                    if session.stopped:
+                        return finish("stopped", "Stopped")
+                    if session._subscription_snapshot() != observation:
+                        return finish("stale", "Target changed while reporting progress")
+                if result["ok"] and not accepted:
                     if (not sent and cursor == len(task.steps) and not challenge_visible(session.elements)
                             and layout_complete(goal, receipts, session.active_app)):
                         return finish("completed", f"Verified all {cursor} app and window steps")

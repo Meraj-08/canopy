@@ -499,6 +499,11 @@ private struct WorkspaceComposer: View {
                                 Image(systemName: step.done ? "checkmark.circle.fill" : "circle")
                                 VStack(alignment: .leading) {
                                     Text(verbatim: step.request)
+                                    if step.state == "sent" {
+                                        Text("Sent, unverified").foregroundStyle(.orange)
+                                    } else if step.state == "skipped" {
+                                        Text("Skipped, no proof").foregroundStyle(.orange)
+                                    }
                                     Text(verbatim: step.condition).foregroundStyle(.secondary)
                                 }
                             }

@@ -8,9 +8,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from canopy_brain.goal_check import APP_NAMES, task_steps
 from canopy_brain.providers import BudgetExceededError
 if __package__:
-    from .test_general_act import GeneralActFixture, ReviewFixture, button, sent, verified
+    from .test_general_act import GeneralActFixture, ReviewFixture, button, refused, sent, verified
 else:
-    from test_general_act import GeneralActFixture, ReviewFixture, button, sent, verified
+    from test_general_act import GeneralActFixture, ReviewFixture, button, refused, sent, verified
 
 
 class LongTasks(GeneralActFixture):
@@ -73,6 +73,50 @@ class LongTasks(GeneralActFixture):
                                    [(sent(), [button(i)]) for i in range(2, 8)])
         self.assertIn("Repeated screen", task["summary"])
         self.assertFalse(task["steps"][0]["done"])
+
+    async def test_refusal_and_unrelated_change_never_unlock_an_earlier_press(self):
+        task = await self.run_goal(["ax_press #1", "ax_press #2", "ax_press #3", "ax_press #4", 'done "ok"'],
+                                   [(sent(False), [button(2, "Other")]),
+                                    (refused(retryable=True), [button(3, "Other")]),
+                                    (sent(), [button(4)])])
+        self.assertEqual([c["element"] for c in self.commands], [1, 2, 3])
+        self.assertEqual(task["status"], "dispatched")
+
+    async def test_changed_banner_does_not_count_as_progress(self):
+        controls = [button(i, f"Section {i}") for i in range(1, 13)]
+        self.s.update_elements(controls)
+        plans = [f"ax_press #{i}" for i in range(1, 13)]
+        outcomes = [(sent(), [*controls, button(50, f"Banner {i}")]) for i in range(12)]
+        task = await self.run_goal(plans, outcomes)
+        self.assertIn("No task progress", task["summary"])
+        self.assertEqual(len(self.commands), 10)
+
+    async def test_same_control_change_keeps_press_sequence_alive_without_checking_it_off(self):
+        controls = [button(i, f"Section {i}") for i in range(1, 16)]
+        self.s.update_elements(controls)
+        outcomes = []
+        for i in range(1, 16):
+            controls[i - 1] = button(i, f"Section {i}", enabled=False)
+            outcomes.append((sent(), list(controls)))
+        goal = " then ".join(f'press "Section {i}"' for i in range(1, 16))
+        task = await self.run_goal([f"ax_press #{i}" for i in range(1, 16)] + ['done "ok"'], outcomes, goal)
+        self.assertEqual(task["status"], "dispatched")
+        self.assertEqual(len(self.commands), 15)
+        self.assertTrue(all(s["state"] == "sent" and not s["done"] for s in task["steps"]))
+
+    async def test_skipped_clause_stays_unproven_despite_lying_reviewer(self):
+        task = await self.run_goal(["open Notes", 'done "everything done"', "complete"],
+                                   [(verified("Foreground app verified"), [], "com.apple.Notes")],
+                                   "Organize the report then open Notes")
+        self.assertEqual([s["state"] for s in task["steps"]], ["skipped", "verified"])
+        self.assertEqual(task["status"], "unverified")
+
+    def test_hindi_predicates(self):
+        from canopy_brain.goal_check import requested_app, requested_input
+        steps = task_steps('नोट्स खोलो फिर "शुक्रवार और शनिवार" लिखो और "अगला" दबाओ')
+        self.assertEqual(requested_app(steps[0]["request"]), "Notes")
+        self.assertEqual(requested_input(steps[1]["request"]), ("edit", "शुक्रवार और शनिवार"))
+        self.assertEqual(requested_input(steps[2]["request"]), ("press", "अगला"))
 
     async def test_spend_cap(self):
         self.s.router.stream_plan = AsyncMock(side_effect=BudgetExceededError("cap"))
