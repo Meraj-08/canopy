@@ -686,6 +686,17 @@ class CodexSubscriptionAdapterTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(caught.exception.code, expected_code)
                     self.assertNotIn(secret, caught.exception.detail)
 
+    def test_spend_control_suppresses_window_reset_across_buckets(self):
+        window = {"primary": {"usedPercent": 100, "resetsAt": 2_000_000_000}}
+        block = {"spendControlReached": True}
+        for primary, codex in ((window | block, {}), (window, block), (block, window)):
+            with self.subTest(primary=primary, codex=codex):
+                quota = mod.evaluate_rate_limits({
+                    "rateLimits": primary, "rateLimitsByLimitId": {"codex": codex},
+                })
+                self.assertIs(quota.quota_available, False)
+                self.assertIsNone(quota.reset_at)
+
     async def test_exhausted_window_reset_reaches_completion_error_without_starting_turn(self):
         handler, state = make_standard_handler(rate_limits={"rateLimits": {
             "primary": {"usedPercent": 100, "resetsAt": 2_000_000_000},

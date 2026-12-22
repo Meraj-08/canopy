@@ -363,6 +363,7 @@ def evaluate_rate_limits(payload: Any) -> CodexQuotaAssessment:
     primary_pct: float | None = None
     secondary_pct: float | None = None
     reached = False
+    spend_blocked = False
     saw_valid_window = False
     resets: list[int] = []
 
@@ -377,6 +378,7 @@ def evaluate_rate_limits(payload: Any) -> CodexQuotaAssessment:
             reached = True
         if bucket.get("spendControlReached") is True:
             reached = True
+            spend_blocked = True
 
         p_pct = _parse_used_percent(bucket.get("primary"))
         s_pct = _parse_used_percent(bucket.get("secondary"))
@@ -415,7 +417,8 @@ def evaluate_rate_limits(payload: Any) -> CodexQuotaAssessment:
         primary_used_percent=primary_pct,
         secondary_used_percent=secondary_pct,
         rate_limit_reached=reached,
-        reset_at=max(resets, default=None),
+        # A window reset cannot establish when a separate spend block clears.
+        reset_at=None if spend_blocked else max(resets, default=None),
     )
 
 
