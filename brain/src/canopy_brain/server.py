@@ -27,14 +27,14 @@ from .audio.utterance import VoiceContext, VoiceIntentKind, classify_utterance
 from .dispatch import DesktopDispatch
 from .commands import (Command, CommandKind, CommandStreamGuard, CommandParseError,
                        GENERAL_STEPS, REVIEWED_GESTURES, parse_command)
-from .decider import DecisionConfig, DecisionEngine, DecisionKind
+from .decider import DecisionConfig, DecisionEngine, DecisionKind, direct_only
 from .egress.policy import EgressPolicy, LOOPBACK_HOSTS
 from .goal_check import APP_NAMES, normalize_app
-from .instant import match_instant_command
+from .instant import direct_request, is_app_display_name, match_instant_command, only_refuses_open
 from .instant_shortcuts import ScrollFollowupContext, ScrollFollowupMemory
 from .multilingual import is_urgent_stop
 from .live import LiveConfig, LiveSession, LiveState
-from .realtime.hints import WRITTEN_PROVIDER, TEXT_HINT_CAPABILITY
+from .realtime.hints import MEDIA_HINTS_UNAVAILABLE, WRITTEN_PROVIDER, TEXT_HINT_CAPABILITY
 from .realtime import (
     HINTS_CAPABILITY,
     HintsConsentError,
@@ -55,10 +55,12 @@ from .protocol import (
     verify_owner_proof,
 )
 from .providers import (BudgetExceededError, BudgetGuard, ImageRouteError, ModelRouter, ProviderSpec, compute_route_digest,
-                        parse_provider_spec, SubscriptionPlannerAdapter, validate_subscription_chain)
-from .recovery import _LiveTurn, run_live_plan, challenge_visible, describe, sent_summary
+                        ModelUnavailableError, PriceUnknownError, parse_provider_spec, SubscriptionPlannerAdapter,
+                        validate_subscription_chain)
+from .recovery import (PRIVATE_WINDOW, _LiveTurn, challenge_visible, describe, planned_destination,
+                       private_window, provider_stop, run_live_plan, sent_summary, subscription_stop)
 from .streaming_risk import escalate
-from .routines import RoutineEngine
+from .routines import PLACEHOLDER, RoutineEngine
 from .review import PendingReview, editor_for, review_edit, reviewable_editor
 from .safety import PermitIssuer, PrivacyShield, SafetyDecision, SafetyGate
 from .subscription import SUBSCRIPTION_ROUTES, SubscriptionError
@@ -105,6 +107,7 @@ class TaskRecord:
         }
 
 GENERAL_CAPABILITY = "act.general.v1"
+REPEAT_CAPABILITY = "act.repeat.v1"
 PAUSE_SECONDS = 30 * 60
 REVIEW_AFTER_SECONDS = 5 * 60
 
@@ -268,6 +271,7 @@ class BrainSession:
         self.lesson_status_verified = False
         self.visual_review = False
         self.general_act = False
+        self.repeat_display = False
         self.visual_binding_complete = False
         self.review_enabled = confirmations
         self.safety = SafetyGate(
@@ -647,10 +651,16 @@ class BrainSession:
                               trace_context: dict[str, Any] | None = None,
                               live_turn: _LiveTurn | None = None,
                               defer_document_receipt: bool = False,
-                              repeated: bool = False) -> dict[str, Any]:
+                              repeated: bool = False, named_lookup: bool = False,
+                              repeat_position: tuple[int, int] | None = None) -> dict[str, Any]:
         """Run a single Command through StreamGuard -> SafetyGate -> PermitIssuer -> Telemetry."""
         admission_ns = now_monotonic_ns()
         entry_revision = self.observation_id
+        if (task and not literal_input and cmd.kind in (CommandKind.TYPE, CommandKind.AX_SET,
+                                                       CommandKind.SAY, CommandKind.ANSWER)):
+            value = cmd.args.get("value") or cmd.args.get("text") or ""
+            if self.privacy.scrub_area(value)[1]:
+                return dict(ok=False, status="blocked", reason="Pip withheld private text.")
         scroll_target, scroll_scope = self._scroll_target(), self.scope_id
         if not cmd.is_read_only:
             self.scroll_memory = ScrollFollowupMemory()
@@ -699,7 +709,7 @@ class BrainSession:
                     and gesture_frame is not None and gesture_frame[0] == self.latest_frame_seq
                     and gesture_frame[1] is self.latest_frame_jpeg
                     and isinstance(cmd.args.get("expect"), str)
-                    and not self.privacy.scrub_text(cmd.args["expect"])[1])
+                    and not self.privacy.scrub_label(cmd.args["expect"])[1])
 
         if gesture and not gesture_ready():
             record_outcome(pending_id, False, failed_reason="blocked")
@@ -801,10 +811,12 @@ class BrainSession:
         # Tier-2 fast decision check for mutating actions
         if live_turn is None and not cmd.is_read_only and assessment.decision == SafetyDecision.ALLOW:
             el_label = self.elements[cmd.element_ref].label if cmd.element_ref in self.elements else ""
-            tier2 = await self.decider.decide(
-                DecisionKind.IS_RISKY,
-                {"line": cmd.raw, "element_label": el_label},
-            )
+            token = direct_only.set(direct_only.get() or private_window(self))
+            try:
+                tier2 = await self.decider.decide(
+                    DecisionKind.IS_RISKY, {"line": cmd.raw, "element_label": el_label})
+            finally:
+                direct_only.reset(token)
             if tier2.answer and self.safety.confirmations_enabled and self.mode != ExecutionMode.DRY_RUN:
                 assessment = type(assessment)(
                     decision=SafetyDecision.CONFIRM,
@@ -887,9 +899,14 @@ class BrainSession:
         if not cmd.is_read_only and (blocker := self.is_visual_turn_blocked()):
             record_outcome(cmd_id, False, failed_reason="blocked")
             return {"ok": False, "status": "blocked", "reason": blocker}
-        destination = normalize_app(cmd) if cmd.kind == CommandKind.OPEN else None
-        if cmd.kind == CommandKind.OPEN and destination is None:
-            record_outcome(cmd_id, False, failed_reason="blocked")
+        destination = None
+        if cmd.kind == CommandKind.OPEN:
+            planned = task is not None and provider_name not in {"direct", "instant:local", "routine:local"}
+            destination = planned_destination(cmd) if planned else normalize_app(cmd)
+        native_lookup = (cmd.kind == CommandKind.OPEN and destination is None
+                         and (provider_name == "instant:local" or named_lookup) and self.mode == ExecutionMode.DRIVE
+                         and is_app_display_name(cmd.args.get("target")))
+        if cmd.kind == CommandKind.OPEN and destination is None and not native_lookup:
             record_outcome(cmd_id, False, failed_reason="blocked")
             return {"ok": False, "status": "blocked", "reason": "Unsupported application"}
         # A provider may catch CancelledError and still return a proposal.
@@ -916,6 +933,10 @@ class BrainSession:
             record_outcome(cmd_id, False, failed_reason="blocked")
             return {"ok": False, "status": "blocked", "reason": "Insufficient time for visual review"}
         command = cmd.to_wire(cmd_id)
+        # Display only. Keep position out of repeat detection and safety decisions.
+        if general and self.repeat_display and cmd.kind == CommandKind.AX_PRESS and repeat_position is not None:
+            index, total = repeat_position
+            command["args"] = {**command["args"], "repeat_index": index, "repeat_total": total}
         bind_capture = (
             self.capture_generation > 0
             or self.bound_window_id is not None
@@ -978,6 +999,15 @@ class BrainSession:
                         or (binding.window_id is not None and self.observed_window_id != binding.window_id)):
             result = dict(ok=False, status="stale", reason="Cannot verify the partially changed window")
             partial = False
+        if cmd.kind == CommandKind.OPEN and result["ok"]:
+            reply = result.get("open")
+            if native_lookup and reply:
+                destination = reply["bundle_id"]
+            if ((native_lookup and not reply) or (reply and (
+                    destination != reply["bundle_id"] or self.observation_id != revision + 1
+                    or self.observation_invalidated.is_set() or self.scope_revoked
+                    or self.mode != proposed_mode or self.capture_held))):
+                result = dict(ok=False, status="unverified", reason="Could not verify the requested application")
         # A delivery acknowledgement cannot establish which app now owns focus.
         # Check even the last launch, before updating follow-up context or undo.
         if result["ok"] and self.stopped:
@@ -1018,7 +1048,7 @@ class BrainSession:
                                     target=scroll_target, status="verified", now_s=time.monotonic(),
                                     scope_id=scroll_scope)
         if destination and result["ok"] and result["status"] == "verified":
-            self.last_app = APP_NAMES[destination]
+            self.last_app = APP_NAMES.get(destination, cmd.args["target"])
         return {**result, "dispatch_certainty": certainty, "cmd_id": cmd_id, "dispatched": True}
 
     def settle_document_effect(self, cmd_id: str | None) -> bool:
@@ -1032,13 +1062,35 @@ class BrainSession:
         return True
 
     async def _execute_plan(self, task: TaskRecord, commands: list[Command], provider: str,
-                            summary: str = "", *, trace_context: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+                            summary: str = "", *, routine_target: str | None = None,
+                            trace_context: dict[str, Any] | None = None) -> list[dict[str, Any]]:
         results = []
         if not commands or len(commands) > 24:
             task.status = "blocked"
             task.summary = "Plan is empty or exceeds the 24 action limit"
             return results
+        scope = self.scope_id, self.mode, self.target_app
+        routine_window = self.observed_window_id
+        original = dict(self.elements) if routine_target else {}
         for index, cmd in enumerate(commands):
+            if routine_target is not None and self.active_app != routine_target:
+                task.status, task.summary = "blocked", "The routine's app is no longer in front."
+                return results
+            if routine_target and index:
+                if (not routine_window or self.observed_window_id != routine_window
+                        or self.scan_status != "complete"):
+                    task.status, task.summary = "stale", "Stopped. I could not verify the original routine window."
+                    return results
+                if cmd.element_ref is not None:
+                    # A ref is local to one scan. Preserve the initial binding,
+                    # never fuzzy-match a different label after the first input.
+                    old = original[cmd.element_ref]
+                    matches = [e for e in self.elements.values() if (e.role, e.label) == (old.role, old.label)]
+                    if (not old.label or len(matches) != 1 or not matches[0].enabled or matches[0].secure
+                            or matches[0].ambiguous or matches[0].same_label):
+                        task.status, task.summary = "stale", f"Stopped before step {index + 1}. The control changed."
+                        return results
+                    cmd = parse_command(cmd.raw.replace(f"#{old.ref}", f"#{matches[0].ref}", 1))
             revision = self.observation_id
             before = self.active_app
             step_ctx = None
@@ -1054,6 +1106,9 @@ class BrainSession:
             results.append(result)
             task.commands_dispatched += int(result.get("dispatched", False))
             task.commands_verified += int(result["status"] == "verified")
+            if result["status"] == "response" and "open" in result:
+                task.status, task.summary = "response", result["reason"]
+                return results
             if not result["ok"]:
                 task.commands_blocked += 1
                 task.status = result["status"]
@@ -1064,10 +1119,16 @@ class BrainSession:
             if result["status"] in ("verified", "dispatched") and any(
                 not c.is_read_only for c in commands[index + 1:]
             ):
-                if (self.observation_id <= revision or not self.active_app or
+                if (self.observation_id != revision + 1 or not self.active_app
+                        or self.observation_invalidated.is_set() or self.stopped or self.capture_held
+                        or self.scope_revoked or scope != (self.scope_id, self.mode, self.target_app)
+                        or self.scan_status not in (None, "complete") or self.transient_layer
+                        or self.has_secure_control() or challenge_visible(self.elements) or
                         (cmd.kind != CommandKind.OPEN and before != self.active_app)):
                     task.status = "stale"
-                    task.summary = "Cannot continue without a fresh observation of the expected application"
+                    task.summary = (f"Stopped after step {index + 1} ({result['status']}). "
+                                    f"Step {index + 2} was not sent. I need a fresh observation "
+                                    "of the expected app without a dialog or security check.")
                     return results
         if sent := sum(r["status"] == "dispatched" for r in results):
             task.status = "dispatched"
@@ -1097,19 +1158,32 @@ class BrainSession:
     def _planner_blocker(self, task: TaskRecord) -> dict | None:
         if not self.router.specs:
             code = "no_model"
-            task.summary = "Pip needs a model. Connect a model to continue."
+            task.summary = 'Pip needs a model for this. Connect a model or use a direct command like "open Safari".'
+        elif self.router.primary_unavailable:
+            code, task.summary = provider_stop(ModelUnavailableError())
         elif self.router.primary_price_unknown:
-            code = "price_unknown"
             self.budget.price_unknown = True
-            task.summary = "Canopy doesn't know this model's price, so it can't keep to your limit."
+            code, task.summary = provider_stop(PriceUnknownError())
         else:
             return None
         task.status = "blocked"
         return {"task": task.to_dict(), "results": [], "route": "planner",
                 "provider_error": code, "budget": self.budget.report()}
 
+    @staticmethod
+    def private_request_stop() -> dict:
+        # Ephemeral response only. Do not create a task, progress record or resume ID.
+        return dict(task=dict(status="blocked", resumable=False, summary=PrivacyShield.REQUEST_BLOCKED),
+                    results=[])
+
     async def resume_task(self, saved: tuple | None, request: str) -> dict:
+        if self.privacy.scrub_request(request)[1]:
+            return self.private_request_stop()
+
         def blocked():
+            if not saved:
+                return dict(task=dict(status="blocked", resumable=False,
+                                      summary="There is nothing to resume here. Check that the task is still available and confirmed."))
             return dict(task=dict(status="blocked", summary="Cannot safely resume. Check the target and remaining work."))
 
         if not saved or self.stopped or self.mode != ExecutionMode.DRIVE or not self.safety.drive_consent:
@@ -1122,15 +1196,33 @@ class BrainSession:
                 or self.has_secure_control() or self.observation_invalidated.is_set()
                 or self.scan_status != "complete" or self.transient_layer):
             return blocked()
-        if blocked_plan := self._planner_blocker(task):
-            return blocked_plan
         goal = task.text
+        if self.privacy.scrub_request(goal)[1]:
+            return self.private_request_stop()
         if request.strip().casefold() != "resume":
             correction = re.fullmatch(r"actually,? +(.+)", request.strip(), re.I)
             if not correction:
                 return blocked()
             done = [s["request"] for s in task.steps if s["done"]]
             remaining = " then ".join(s["request"] for s in task.steps if not s["done"])
+            # The checklist can strip punctuation and clause prefixes. Match
+            # the original text too, before either replacement or weekday edits.
+            from .goal_check import requested_app
+            parts = re.split(r" (?:then|फिर|phir) ", goal, flags=re.I)
+            literal = r'"[^"]+"'
+            plain = rf'(?:(?:press|type|likho|लिखो) {literal}|{literal} (?:दबाओ|dabao))'
+            if (len(parts) != len(task.steps) or not remaining or any(
+                    not step["done"] and (part != step["request"] or not (
+                        requested_app(part) or re.fullmatch(plain, part, re.I)))
+                    for part, step in zip(parts, task.steps))):
+                pending = remaining if parts == [s["request"] for s in task.steps] else goal
+                # The checkpoint is single use. Return no task body or resume token.
+                if self.privacy.scrub_request(pending)[1]:
+                    return self.private_request_stop()
+                pending = " ".join(pending.split())
+                excerpt = pending[:159] + "…" if len(pending) > 160 else pending
+                return dict(task=dict(status="blocked", resumable=False,
+                                      summary=f'Pending step “{excerpt}”. Tell me the whole request again.'))
             change = correction[1]
             day = r"(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)"
             if match := re.fullmatch(rf"use ({day})", change, re.I):
@@ -1138,7 +1230,12 @@ class BrainSession:
                 if n != 1:
                     return blocked()
             goal = " then ".join([*done, change])
-        task.text, redactions = self.privacy.scrub_text(goal)
+        checked, redactions = self.privacy.scrub_request(goal)
+        if redactions:
+            return self.private_request_stop()
+        if blocked_plan := self._planner_blocker(task):
+            return blocked_plan
+        task.text = checked
         task.resume_id = str(uuid.uuid4())
         task.status = "running"
         self.tasks[task.task_id] = task
@@ -1154,9 +1251,10 @@ class BrainSession:
         self.budget.output_tokens += usage.output_tokens
         try:
             self.budget.check_before_call()
-        except BudgetExceededError:
-            task.status, task.summary = "blocked", "User spend or token limit reached"
-            return dict(task=task.to_dict())
+        except BudgetExceededError as exc:
+            task.status = "blocked"
+            code, task.summary = provider_stop(exc)
+            return dict(task=task.to_dict(), provider_error=code)
         with self.router.task_scope():
             return await run_live_plan(self, task, task.text, redactions,
                                        max_turns=128 - task.attempts, deadline=1200 - task.active_seconds, resuming=True)
@@ -1169,14 +1267,9 @@ class BrainSession:
     async def _run_task(self, text: str, *, routine_param: str) -> dict[str, Any]:
         admission_ns = now_monotonic_ns()
         entry_revision = self.observation_id
-        self.stream_guard.begin_turn()
-        task_id = f"task_{uuid.uuid4().hex[:8]}"
-        scrubbed_text, redactions = self.privacy.scrub_text(text)
-        task = TaskRecord(task_id=task_id, text=scrubbed_text, mode=self.mode.value)
-        if len(self.tasks) >= 128:
-            self.tasks.pop(next(iter(self.tasks)))
-        self.tasks[task_id] = task
-
+        scrubbed_text, redactions = self.privacy.scrub_request(text)
+        if redactions or self.privacy.scrub_request(routine_param)[1]:
+            return self.private_request_stop()
 
         # 2. Try 0ms multilingual instant fast-path
         instant = match_instant_command(
@@ -1186,7 +1279,21 @@ class BrainSession:
             followup_context=ScrollFollowupContext(self.session_id, self.mode.value,
                                                    self._scroll_target(), time.monotonic(), self.scope_id),
         )
+        routine = None if instant else self.routines.get(scrubbed_text)
+        if routine:
+            for template in (routine.request_template, *(step.text for step in routine.steps)):
+                if self.privacy.scrub_request(template.replace(PLACEHOLDER, routine_param))[1]:
+                    return self.private_request_stop()
+        self.stream_guard.begin_turn()
+        task_id = f"task_{uuid.uuid4().hex[:8]}"
+        task = TaskRecord(task_id=task_id, text=scrubbed_text, mode=self.mode.value)
+        if len(self.tasks) >= 128:
+            self.tasks.pop(next(iter(self.tasks)))
+        self.tasks[task_id] = task
         self.scroll_memory = ScrollFollowupMemory()
+        if only_refuses_open(scrubbed_text):
+            task.status, task.summary = "blocked", "I did not open an app. Please name only the app you want opened."
+            return dict(task=task.to_dict(), route="instant", results=[], budget=self.budget.report())
         if instant is not None:
             ctx = {
                 "goal_id": task_id,
@@ -1195,7 +1302,23 @@ class BrainSession:
                 "admission_ns": admission_ns,
                 "snapshot_ready_ns": now_monotonic_ns() if (self.active_app or self.elements) else None,
             }
-            results = await self._execute_plan(task, instant.commands, "instant:local", instant.spoken_reply, trace_context=ctx)
+            token = direct_only.set(instant.intent in ("open_app", "open_sequence"))
+            try:
+                results = await self._execute_plan(task, instant.commands, "instant:local",
+                                                   instant.spoken_reply, trace_context=ctx)
+            finally:
+                direct_only.reset(token)
+            # A literal lookup may have included a condition. Only an explicit
+            # no-write miss may hand the entire goal to an admitted planner.
+            if (instant.intent == "open_app" and len(results) == 1 and self.router.specs
+                    and self.mode == ExecutionMode.DRIVE and not self.stopped
+                    and results[0].get("open", {}).get("state") == "not_found"
+                    and results[0].get("dispatch_certainty") == "not_sent"):
+                if blocked_plan := self._planner_blocker(task):
+                    return blocked_plan
+                task.status, task.summary = "running", ""
+                return await run_live_plan(self, task, scrubbed_text, redactions,
+                                           admission_ns=admission_ns, lookup_miss=True)
             return {
                 "task": task.to_dict(),
                 "route": "instant",
@@ -1205,7 +1328,10 @@ class BrainSession:
             }
 
         # 3. Try self-healing saved routine
-        if routine := self.routines.get(scrubbed_text):
+        if routine:
+            if not routine.target_app or self.active_app != routine.target_app:
+                task.status, task.summary = "blocked", "Bring the routine's app to the front first."
+                return dict(task=task.to_dict(), route="routine", results=[], budget=self.budget.report())
             resolution = self.routines.resolve(
                 routine,
                 elements=list(self.elements.values()),
@@ -1219,7 +1345,8 @@ class BrainSession:
                     "admission_ns": admission_ns,
                     "snapshot_ready_ns": now_monotonic_ns() if (self.active_app or self.elements) else None,
                 }
-                results = await self._execute_plan(task, resolution.commands, "routine:local", trace_context=ctx)
+                results = await self._execute_plan(task, resolution.commands, "routine:local",
+                                                   routine_target=routine.target_app, trace_context=ctx)
                 return {
                     "task": task.to_dict(),
                     "route": "routine",
@@ -1228,7 +1355,8 @@ class BrainSession:
                     "budget": self.budget.report(),
                 }
 
-        if blocked_plan := self._planner_blocker(task):
+        request = direct_request(text) if self.mode == ExecutionMode.DRIVE and text == scrubbed_text else None
+        if request is None and (blocked_plan := self._planner_blocker(task)):
             return blocked_plan
 
         # Only the preview path may use a complete batch from the model.
@@ -1255,10 +1383,14 @@ class BrainSession:
                     failed_reason="unavailable",
                 )
                 return {"task": task.to_dict(), "results": [], "route": "planner"}
-            return await run_live_plan(self, task, scrubbed_text, redactions, admission_ns=admission_ns)
+            return await run_live_plan(self, task, scrubbed_text, redactions, admission_ns=admission_ns,
+                                       request=request)
 
         # 4. General multi-model streaming planner with PrivacyShield audit
         full_prompt = describe(self, [], scrubbed_text)
+        if full_prompt is None:
+            task.status, task.summary = "blocked", PRIVATE_WINDOW
+            return dict(task=task.to_dict(), route="planner", results=[], budget=self.budget.report())
         frame = self.latest_frame_jpeg if self.frame_observation == self.observation_id else None
         snapshot_ready_ns = now_monotonic_ns()
         if hasattr(self.router, "last_timing"):
@@ -1296,9 +1428,14 @@ class BrainSession:
                 ok=False,
                 failed_reason="planner_error",
             )
+            if isinstance(exc, BudgetExceededError):
+                task.status = "blocked"
+                code, task.summary = provider_stop(exc)
+                return {"task": task.to_dict(), "results": [], "route": "planner",
+                        "provider_error": code, "budget": self.budget.report()}
             if isinstance(exc, SubscriptionError):
                 task.status = "blocked"
-                task.summary = f"Subscription planner unavailable ({exc.code})."
+                task.summary = subscription_stop(exc, self.router, check_app=False)
                 return {"task": task.to_dict(), "results": [], "route": "planner",
                         "provider_error": exc.code, "budget": self.budget.report()}
             if isinstance(exc, ImageRouteError):
@@ -1591,6 +1728,9 @@ class CanopyBrainServer:
                         reply["capabilities"].append("task.progress")
                     session.enable_general_act()
                     reply["capabilities"].append(GENERAL_CAPABILITY)
+                    if REPEAT_CAPABILITY in requested:
+                        session.repeat_display = True
+                        reply["capabilities"].append(REPEAT_CAPABILITY)
                 reply["capabilities"].extend(["permits.hmac", "action.execute", "live"])
             reply["server_proof"] = hmac.digest(
                 key, f"canopy brain\n{nonce}\n{session.session_id}".encode(), "sha256"
@@ -1670,21 +1810,28 @@ class CanopyBrainServer:
             except Exception:
                 if hints is controller:
                     hints = None
-                    await emit_hints_error("hints_start_failed", "Could not start opt-in hints.")
+                    message = ("Could not start opt-in hints." if text_only_hints or self.realtime_hints_connector is not None
+                               else MEDIA_HINTS_UNAVAILABLE)
+                    await emit_hints_error("hints_start_failed", message)
                     await controller.stop("setup_failed")
 
         async def answer_hint(controller: RealtimeHintsController, question: str) -> None:
             try:
                 await asyncio.wait_for(controller.send_question(question), 25)
-            except Exception:
+            except Exception as exc:
                 if hints is controller:
-                    await emit_hints_error("question_rejected", "Written hint unavailable.")
+                    secret = isinstance(exc, HintsConsentError) and str(exc) == PrivacyShield.REQUEST_BLOCKED
+                    await emit_hints_error("question_rejected", PrivacyShield.REQUEST_BLOCKED if secret
+                                           else "Written hint unavailable.")
                     await controller.stop("question_rejected")
 
         async def start_hints(data: dict[str, Any]) -> None:
             nonlocal hints, hint_job
             if not hints_enabled or session.local_only or session.stopped:
-                await emit_hints_error("hints_unavailable", "Opt-in realtime hints are unavailable in this session.")
+                message = "Opt-in realtime hints are unavailable in this session."
+                if not session.local_only and not session.stopped and self.realtime_hints_connector is None:
+                    message = MEDIA_HINTS_UNAVAILABLE
+                await emit_hints_error("hints_unavailable", message)
                 return
             if hints is not None and (hints.is_active or (hint_job and not hint_job.done())):
                 await emit_hints_error("busy", "Realtime hints are already running.")
@@ -1834,6 +1981,13 @@ class CanopyBrainServer:
                     if task and task.checkpoint_target and task.steps and task.resumable and task.status in ("running", "stopped"):
                         self._pause(session, task)
                 raise
+            except BudgetExceededError as exc:
+                code, message = provider_stop(exc)
+                if not task_events:
+                    await apply_model_switch()
+                    await emit("error", {"code": code, "message": message})
+                    return
+                outcome = {"task": {"status": "blocked", "summary": message}, "provider_error": code}
             except Exception:
                 # Avoid leaking provider error bodies, credentials or raw desktop text.
                 if not task_events:
@@ -1973,6 +2127,9 @@ class CanopyBrainServer:
             nonlocal worker
             if speech and not session.mic_authorized:
                 return
+            if session.privacy.scrub_request(text)[1]:
+                await emit("task.updated", session.private_request_stop())
+                return
             if current_lesson and lesson.request(text) == "pause":
                 if pending := cancel_worker():
                     await asyncio.gather(pending, return_exceptions=True)
@@ -2018,6 +2175,9 @@ class CanopyBrainServer:
         async def voice_dictation(text: str, context: VoiceContext) -> None:
             nonlocal worker
             if not session.mic_authorized or current_lesson:
+                return
+            if session.privacy.scrub_request(text)[1]:
+                await voice_feedback(PrivacyShield.REQUEST_BLOCKED)
                 return
             if not refresh_voice or session.mode not in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND):
                 await voice_feedback(classify_utterance(text, context).written_reply)
@@ -2298,6 +2458,13 @@ class CanopyBrainServer:
                     else:
                         await emit("error", {"code": "unexpected_readback", "message": "No matching interrupted edit"})
                 elif env.type == "action.result":
+                    # Inspect the full native message before dispatch clips it.
+                    for key in ("evidence", "message"):
+                        raw = env.data.get(key)
+                        if isinstance(raw, str) and session.privacy.scrub_area(raw)[1]:
+                            env.data.update(ok=False, verified=False, retryable=False,
+                                            evidence="", message=PRIVATE_WINDOW)
+                            break
                     if env.data.get("partial_change") is True and (
                         not task_events or env.data.get("cmd_id") != last_observed_command
                     ):
@@ -2491,7 +2658,7 @@ class CanopyBrainServer:
                             accept_screen = True
                             accept_screen_gen = session.capture_generation
                 elif env.type == "memory.set":
-                    session.memory_text = str(env.data.get("text", ""))[:2000]
+                    session.memory_text = session.privacy.scrub_area(str(env.data.get("text", "")))[0][:2000]
                 elif env.type in ("input.text.append", "task.resume"):
                     text = str(env.data.get("text", ""))
                     if env.type == "task.resume":
@@ -2502,8 +2669,13 @@ class CanopyBrainServer:
                                 or current_lesson or (worker and not worker.done())):
                             await emit("error", {"code": "invalid_resume", "message": "Cannot resume here"})
                         else:
+                            private = session.privacy.scrub_request(correction)[1]
+                            # A rejected correction still consumes its one-use grant.
                             saved = (self._resume_checkpoint(token, env.data.get("confirmed") is True)
                                      if revocations_processed else None)
+                            if private:
+                                await emit("task.updated", session.private_request_stop())
+                                continue
                             worker = asyncio.create_task(run(correction or text, resuming=True, saved=saved))
                     elif current_lesson and is_urgent_stop(text):
                         await shutdown("task.dismiss")

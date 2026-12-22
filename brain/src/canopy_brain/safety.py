@@ -23,6 +23,7 @@ from typing import Any
 from .commands import (Command, CommandKind, REVIEWED_GESTURES, SLIDER_PERCENT,
                        is_selection_shortcut, valid_gesture)
 from .goal_check import APP_NAMES
+from .secret_text import bare_prompt, label_has_value, mask_values, sensitive_lines, split_marker
 from .protocol import AXElement, ExecutionMode
 
 
@@ -398,7 +399,65 @@ class PrivacyShield:
         self._audit: list[PrivacyAuditEntry] = []
         self._max_audit = max_audit_entries
 
+    REQUEST_BLOCKED = ("Your request seems to contain a password, code or card number, so Canopy stopped. "
+                       "Please type it into the app yourself.")
+
     def scrub_text(self, text: str) -> tuple[str, dict[str, int]]:
+        """Compatibility for unmigrated callers only. Use the source-specific APIs below."""
+        return self._scrub_identifiers(text)
+
+    def scrub_area(self, text: str, *, recipient: str = "online") -> tuple[str, dict[str, int]]:
+        """Withhold an entire area unless the caller has established a local recipient."""
+        lines = text.splitlines(keepends=True)
+        marked = sensitive_lines(lines)
+        counts = {}
+        for i, line in enumerate(lines):
+            _, found = self._scrub_identifiers(line)
+            if found:
+                marked.add(i)
+                for key, n in found.items():
+                    counts[key] = counts.get(key, 0) + n
+        if len(lines) > 1:
+            # AX may split a key across fragments. Without a trustworthy
+            # boundary for the credential, withhold even on a local route.
+            joined = "".join(text.splitlines())
+            _, merged = self._scrub_identifiers(joined)
+            if (any(n > counts.get(key, 0) for key, n in merged.items())
+                    or (not marked and split_marker(text.splitlines()))):
+                return "", {"split_secret": 1}
+        if not marked:
+            return text, {}
+        counts["secret_lines"] = len(marked)
+        if recipient != "local":
+            return "", counts
+        hidden = set()
+        for i in marked:
+            limit = i + 1 if bare_prompt(lines, i) else i + 6
+            for j in range(i, min(limit, len(lines))):
+                if not lines[j].strip():
+                    break
+                hidden.add(j)
+        return "".join(line for i, line in enumerate(lines) if i not in hidden), counts
+
+    def scrub_label(self, text: str) -> tuple[str, dict[str, int]]:
+        """One control name, never an entire window or arbitrary screen text."""
+        if len(text.splitlines()) > 1:
+            return self.scrub_area(text)
+        _, counts = self.scrub_request(text)
+        if not counts and label_has_value(text):
+            counts = {"secret_label": 1}
+        return ("" if counts else text), counts
+
+    def scrub_request(self, text: str) -> tuple[str, dict[str, int]]:
+        """Preserve unrelated request text. Callers must stop on any redaction."""
+        masked, hits = mask_values(text)
+        masked, counts = self._scrub_identifiers(masked)
+        if hits:
+            counts["secret_values"] = hits
+        return masked, counts
+
+    @staticmethod
+    def _scrub_identifiers(text: str) -> tuple[str, dict[str, int]]:
         counts: dict[str, int] = {}
         out = text
         for label, pat, repl in PII_PATTERNS:
@@ -577,6 +636,13 @@ class PermitIssuer:
         # Appended only when present, so older commands keep the same proof.
         if "review" in command["args"]:
             values.append(command["args"]["review"])
+        args = command["args"]
+        if "repeat_index" in args or "repeat_total" in args:
+            index, total = args.get("repeat_index"), args.get("repeat_total")
+            if (command["kind"] != "ax_press" or type(index) is not int or type(total) is not int
+                    or not 1 <= index <= total or not 2 <= total <= 20):
+                raise ValueError("Invalid press position")
+            values.extend(("repeat", index, total))
         payload = bytearray(b"canopy action\n")
         for value in values:
             if value is None:

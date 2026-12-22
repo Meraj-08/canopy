@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
@@ -19,6 +20,10 @@ from .guardrails import PrivacyShieldScrubber, normalize_obfuscated_text
 from .multilingual import correction_date, is_urgent_stop
 from .providers import BudgetExceededError, BudgetGuard
 from .safety import PrivacyShield
+
+
+# Task-local so a direct request cannot change concurrent sessions' checks.
+direct_only = ContextVar("direct_only", default=False)
 
 
 class DecisionKind(str, Enum):
@@ -117,11 +122,13 @@ def _projection(kind: DecisionKind, context: dict, privacy: PrivacyShield) -> st
     else:
         fields = {"evidence": _text(context, "evidence")}
 
+    if privacy.scrub_area("\n".join(fields.values()))[1]:
+        raise ValueError("Private decision input")
     for text in fields.values():
         if len(text) > 1024 or not text.isprintable():
             raise ValueError("Unbounded or non-text input")
         normalized = normalize_obfuscated_text(text)
-        if (_PRIVATE.search(normalized) or privacy.scrub_text(text)[1]
+        if (_PRIVATE.search(normalized) or privacy.scrub_area(normalized)[1]
                 or PrivacyShieldScrubber().scrub(text).hits or PrivacyShieldScrubber().scrub(normalized).hits):
             raise ValueError("Private decision input")
     return json.dumps(fields, ensure_ascii=False)
@@ -162,6 +169,9 @@ class DecisionEngine:
         if (self.backend == "local" or local == caution
                 or reason in {"urgent_stop", "date_correction"}):
             return result(local, confidence, reason)
+
+        if direct_only.get():
+            return result(caution, 1.0, "direct_command_requires_local_review")
 
         if kind == DecisionKind.IS_PLAN_STALE and "plan_age_ms" in context and not self.config.allow_plan_age:
             return result(True, 1.0, "plan_age_not_authorized")
