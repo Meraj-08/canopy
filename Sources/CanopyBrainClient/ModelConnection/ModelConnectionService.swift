@@ -33,6 +33,7 @@ public actor ModelConnectionService {
         let generation = revision
         let task = Task.detached(priority: .userInitiated) { [root, presence] in
             try Task.checkCancellation()
+            _ = try Self.runtimePlan(root: root)
             let accounts = ["openai-api": "OPENAI_API_KEY", "anthropic-api": "ANTHROPIC_API_KEY",
                             "gemini-api": "GEMINI_API_KEY", "openrouter-api": "OPENROUTER_API_KEY"]
             let request = ConnectionRequest(
@@ -42,7 +43,7 @@ public actor ModelConnectionService {
                 verified_local: verifiedLocal,
                 saved_api_model: savedAPIModel?.providerSpec
             )
-            let data = try await Self.run(request, root: root)
+            let data = try await Self.run(request, root: root, module: "canopy_brain.connections")
             try Task.checkCancellation()
             do {
                 return try ModelConnectionReport(data: data, request: request, answered: answered)
@@ -74,20 +75,68 @@ public actor ModelConnectionService {
         }
     }
 
-    private static func run(_ request: ConnectionRequest, root: URL) async throws -> Data {
+    /// Only the supplied installation's bundled runtime or checkout venv may
+    /// receive a request. Resolve links for validation but launch via the venv.
+    private static func runtimePlan(root: URL) throws -> BrainLaunchPlan {
+        guard root.isFileURL, let path = BrainProcessManager.resolveRuntimePython(in: root) else {
+            throw ModelConnectionError.helperUnavailable
+        }
+        let target = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+        guard target.lastPathComponent.lowercased().wholeMatch(of: /python(3(\.[0-9]+)?t?)?/) != nil,
+              (try? target.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+              let plan = try? BrainProcessManager.makeLaunchPlan(repoRoot: root, pythonExecutable: path),
+              plan.executablePath == path else {
+            throw ModelConnectionError.helperUnavailable
+        }
+        return plan
+    }
+
+    static func run<Request: Encodable & Sendable>(
+        _ request: Request, root: URL, module: String,
+        authorization: ModelReplyAuthorization? = nil,
+        configureAPI: ModelReplyCheckService.ConfigureAPI? = nil
+    ) async throws -> Data {
         let input = try JSONEncoder().encode(request)
         guard input.count <= 65536 else { throw ModelConnectionError.requestTooLarge }
-        let plan = try BrainProcessManager.makeLaunchPlan(repoRoot: root)
+        let plan = try runtimePlan(root: root)
         let process = Process()
         process.executableURL = URL(fileURLWithPath: plan.executablePath)
-        process.arguments = (plan.executablePath == "/usr/bin/env" ? ["python3"] : []) +
-            ["-m", "canopy_brain.connections"]
+        process.arguments = ["-m", module]
         process.currentDirectoryURL = root
-        process.environment = PlannerProviderUtility.helperEnvironment(for: plan)
+        var environment = PlannerProviderUtility.helperEnvironment(for: plan)
         let stdin = Pipe(), stdout = Pipe()
         process.standardInput = stdin
         process.standardOutput = stdout
         process.standardError = FileHandle.nullDevice
+        try Task.checkCancellation()
+        if let authorization {
+            let denied = ModelReplyCheckError.rejected("auth_required")
+            guard module == "canopy_brain.connection_reply", let configureAPI,
+                  ModelReplyAccount(provider: authorization.model.routeID) == authorization.account else {
+                throw denied
+            }
+            var attempted = false
+            var accepted = false
+            do {
+                try configureAPI(authorization) { receipt, value in
+                    accepted = false
+                    defer { attempted = true }
+                    guard !attempted, receipt == authorization, !value.isEmpty,
+                          !value.utf8.contains(0) else { throw denied }
+                    environment[authorization.account.rawValue] = value
+                    accepted = true
+                }
+            } catch {
+                try Task.checkCancellation()
+                throw denied
+            }
+            guard accepted else { throw denied }
+            // The synchronous store lookup may have outlived the runtime.
+            guard try runtimePlan(root: root).executablePath == plan.executablePath else {
+                throw ModelConnectionError.helperUnavailable
+            }
+        }
+        process.environment = environment
         try Task.checkCancellation()
         try process.run()
         let stop: @Sendable () -> Void = {
