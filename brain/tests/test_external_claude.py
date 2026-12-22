@@ -21,6 +21,35 @@ from canopy_brain.mcp_server import CanopyMCPServer
 from canopy_brain.provider_routes import Billing, RouteRequest, select_route
 
 
+_AMBIENT = dict.fromkeys((
+    "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+    "OPENAI_API_KEY", "XAI_API_KEY", "AWS_SESSION_TOKEN", "GH_TOKEN", "SSH_AUTH_SOCK",
+    "CANOPY_OWNER_TOKEN", "HOST_SESSION_TOKEN", "HTTPS_PROXY", "NODE_OPTIONS",
+    "DYLD_INSERT_LIBRARIES", "PYTHONPATH", "CLAUDE_CONFIG_DIR", "UNKNOWN_FUTURE_KEY",
+), "fixture")
+
+
+class ExternalEnvironmentTests(unittest.TestCase):
+    def test_only_explicit_helper_and_local_directories_survive(self):
+        source = {**_AMBIENT, "HOME": "/fixture/home", "TMPDIR": "/fixture/tmp",
+                  "PATH": "/ambient:.:", "CLAUDE_CODE_EXECUTABLE": "/ambient/claude"}
+        with patch.object(mod.os, "environ", source):
+            for base in (None, source):
+                child = mod.build_external_agent_env(
+                    base_env=base, claude_binary="/cli/bin/claude",
+                    extra_path_dirs=("/acp/bin", "/acp/bin", ".", "/one:/two"))
+                self.assertEqual(child, {
+                    "HOME": "/fixture/home", "TMPDIR": "/fixture/tmp",
+                    "PATH": os.pathsep.join(("/acp/bin", "/cli/bin", *mod._SYSTEM_BIN_DIRS)),
+                    "CLAUDE_CODE_EXECUTABLE": "/cli/bin/claude",
+                })
+
+    def test_no_ambient_executable_or_relative_directories(self):
+        child = mod.build_external_agent_env(base_env={
+            "HOME": ".", "TMPDIR": "tmp", "PATH": "/ambient", "CLAUDE_CODE_EXECUTABLE": "/ambient/cli"})
+        self.assertEqual(child, {"PATH": os.pathsep.join(mod._SYSTEM_BIN_DIRS)})
+
+
 def _write_executable(path: Path, content: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
@@ -38,6 +67,7 @@ def _make_fake_claude_script(tmp: Path, *, logged_in: bool = True, login_exit: i
         with open({str(log_file)!r}, "a", encoding="utf-8") as f:
             f.write(json.dumps({{
                 "argv": sys.argv[1:],
+                "has_ambient": any(key in os.environ for key in {tuple(_AMBIENT)!r}),
                 "has_owner_token": "CANOPY_OWNER_TOKEN" in os.environ,
                 "has_mcp_pairs": "CANOPY_MCP_PAIRS" in os.environ,
                 "has_mcp_token": "CANOPY_MCP_TOKEN" in os.environ,
@@ -83,6 +113,7 @@ def _make_fake_acp_script(tmp: Path, *, behavior: str = "normal") -> tuple[Path,
         log({{
             "event": "startup",
             "claude_exec": os.environ.get("CLAUDE_CODE_EXECUTABLE"),
+            "has_ambient": any(key in os.environ for key in {tuple(_AMBIENT)!r}),
             "has_owner_token": "CANOPY_OWNER_TOKEN" in os.environ,
             "has_mcp_token_top_level": "CANOPY_MCP_TOKEN" in os.environ,
             "cwd": os.getcwd(),
@@ -408,6 +439,7 @@ class ExternalClaudeTests(unittest.IsolatedAsyncioTestCase):
             tmp = Path(td)
             fake_claude = _make_fake_claude_script(tmp, logged_in=True, login_exit=0)
             env = {
+                **_AMBIENT,
                 "PATH": str(fake_claude.parent),
                 "HOME": str(tmp),
                 "CANOPY_OWNER_TOKEN": "owner-secret-token-should-not-pass",
@@ -443,6 +475,7 @@ class ExternalClaudeTests(unittest.IsolatedAsyncioTestCase):
                         json.loads(line)
                         for line in (tmp / "claude_invocations.jsonl").read_text(encoding="utf-8").splitlines()
                     ]
+                    self.assertFalse(any(record["has_ambient"] for record in records))
                     last = records[-1]
                     self.assertEqual(last["argv"], expected_argv)
                     self.assertFalse(last["has_owner_token"])
@@ -487,7 +520,7 @@ class ExternalClaudeTests(unittest.IsolatedAsyncioTestCase):
                 opt_in=True,
                 claude_binary=str(fake_claude),
                 acp_adapter=str(fake_acp),
-                env={"PATH": os.environ.get("PATH", ""), "HOME": str(tmp), "CANOPY_OWNER_TOKEN": "top-secret"},
+                env={**_AMBIENT, "PATH": "/ambient", "HOME": str(tmp)},
                 home=tmp,
                 attach_mcp=True,
                 mcp_token=scoped_token,
@@ -519,6 +552,7 @@ class ExternalClaudeTests(unittest.IsolatedAsyncioTestCase):
             records = [json.loads(line) for line in record_file.read_text(encoding="utf-8").splitlines()]
             startup = records[0]
             self.assertEqual(startup["claude_exec"], str(fake_claude))
+            self.assertFalse(startup["has_ambient"])
             self.assertFalse(startup["has_owner_token"])
             self.assertFalse(startup["has_mcp_token_top_level"])
 

@@ -7,8 +7,8 @@ ACP integration:
   hosts Claude Code or its ACP runtime.
 - Disabled by default; every interactive sign-in or ACP launch requires explicit
   local opt-in.
-- Preserves all native Claude Code authentication methods (Claude subscription,
-  Anthropic Console, SSO, Bedrock/Vertex/Foundry, or native CLI default). Never
+- Leaves authentication to the native CLI without forwarding ambient credentials.
+  Login methods that depend on inherited provider variables are unavailable. Never
   reads ``~/.claude.json``, ``.credentials.json``, or OS Keychain secrets, and
   never captures or echoes credentials.
 - Never routes Canopy's built-in planner through Claude consumer subscriptions
@@ -248,26 +248,25 @@ def build_external_agent_env(
     base_env: Mapping[str, str] | None = None,
     extra_path_dirs: Sequence[str] = (),
 ) -> dict[str, str]:
-    """Build a child env preserving native Claude auth while excluding Canopy secrets."""
+    """Allow local CLI state and scratch space without inheriting host credentials."""
     source = os.environ if base_env is None else base_env
-    env = {
-        key: value
-        for key, value in source.items()
-        if not key.startswith("CANOPY_")
-        and key not in {"PYTHONPATH", "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY"}
-    }
+    env = {}
+    for key in ("HOME", "TMPDIR"):
+        directory = source.get(key)
+        if directory and os.path.isabs(directory):
+            env[key] = directory
+
+    # Support env-based shebangs without searching the host PATH or the workspace.
     path_parts: list[str] = []
     seen: set[str] = set()
     for part in (
         *extra_path_dirs,
         *([str(Path(claude_binary).parent)] if claude_binary else []),
-        *str(env.get("PATH", "")).split(os.pathsep),
         *_SYSTEM_BIN_DIRS,
     ):
-        cleaned = str(part).strip()
-        if cleaned and cleaned not in seen:
-            seen.add(cleaned)
-            path_parts.append(cleaned)
+        if os.path.isabs(part) and os.pathsep not in part and part not in seen:
+            seen.add(part)
+            path_parts.append(part)
     env["PATH"] = os.pathsep.join(path_parts)
     if claude_binary:
         # Mirror agent-orchestrator: point claude-agent-acp at the user's
