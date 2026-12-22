@@ -265,4 +265,45 @@ struct TelemetryDashboardTests {
         #expect(!ActivityRecorder(archive: reopened).record(first))
         #expect(try reopened.list() == stored)
     }
+
+    @Test func failedLateCostWriteChangesNothingAndReportsFailure() throws {
+        let directory = directory()
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let archive = ReceiptArchive(directory: directory)
+        let recorder = ActivityRecorder(archive: archive)
+        let first = finished()
+        let second = finished()
+        #expect(recorder.record(first))
+        #expect(recorder.record(second))
+        let before = try archive.list()
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+        let ok = recorder.attach(TaskCostEvidence(runID: first.id, microUSD: 2_000, basis: .estimate))
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+
+        #expect(!ok)
+        #expect(try ReceiptArchive(directory: directory).list() == before)
+    }
+
+    @Test func safeIdentifiersSurviveRecording() throws {
+        let directory = directory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let base = finished()
+        let withIDs = RunReceipt(
+            id: base.id, phase: base.phase, actions: base.actions, observations: base.observations,
+            timeline: base.timeline, dispatchCertainty: base.dispatchCertainty,
+            effectID: "effect-1", attemptID: "attempt-1", observationID: "obs-1",
+            comparison: ComparisonDigest(keyID: "k1", algorithm: ComparisonDigest.algorithmName,
+                                         value: String(repeating: "ab", count: 32)))
+        let archive = ReceiptArchive(directory: directory)
+        #expect(ActivityRecorder(archive: archive).record(withIDs))
+        let stored = try #require(try archive.list().first)
+        #expect(stored.effectID == "effect-1" && stored.attemptID == "attempt-1" && stored.observationID == "obs-1")
+        #expect(stored.comparison == withIDs.comparison)
+        #expect(ActivityRecorder(archive: archive).attach(TaskCostEvidence(runID: base.id, microUSD: 0, basis: .includedInPlan)))
+        #expect(try archive.list().first?.effectID == "effect-1")
+    }
 }
