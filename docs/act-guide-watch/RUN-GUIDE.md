@@ -43,28 +43,22 @@ the desktop: the user must be present and able to press Esc Esc.
 
 ## Rebuilding with a stable identity
 
-The user first creates a self-signed code signing certificate named `Canopy Local Dev` and
-trusts it for code signing. `scripts/local-dev-identity.py` never does this and never falls
-back to ad-hoc signing. It needs exactly one match in this list, and no other identity whose
-name starts the same way:
+`scripts/local-signing.py create` makes one local certificate, `Canopy Local Dev`, in its own
+keychain. It is never trusted, and the login keychain is not used. See `docs/packaging.md`.
+
+The Python runtime and Whisper helper must come from the environment. Without them the build is a
+developer bundle that needs this repository. Build from an exported source folder: output goes to
+that folder's `dist`.
 
 ```sh
-security find-identity -p codesigning -v
-```
-
-It then runs `scripts/bundle.sh` with no options, so the Python runtime and Whisper helper
-must come from the environment. Without them it makes a developer bundle that needs this
-repository. Build from an exported source folder: output goes to that folder's `dist`.
-
-```sh
-CANOPY_LOCAL_DEV_IDENTITY="Canopy Local Dev" \
 CANOPY_PYTHON_RUNTIME_DIR=<python folder> \
 CANOPY_WHISPER_HELPER_DIR=<whisper folder> CANOPY_WHISPER_SHA256=<helper sha256> \
-python3 scripts/local-dev-identity.py --build
+python3 scripts/local-signing.py build
 ```
 
-macOS may ask the user to let `codesign` use the key, possibly many times: many files are
-signed. Nothing here promises that permissions survive a rebuild. Check after the first one.
+If macOS shows a password or trust prompt, do not approve it. Permissions should survive a rebuild
+because the signature requirement stays the same, but this has not been seen working yet. Check
+after the next rebuild.
 
 ## Recording results
 

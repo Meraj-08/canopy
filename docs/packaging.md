@@ -131,6 +131,43 @@ the listing program and the bundle script. An empty, indirect, or non-executable
 override aborts the build. They are how tests inject fakes. Unset, the build
 uses the read-only listing command and `scripts/bundle.sh`.
 
+### Automatic local identity (`make local-signing`, `make local-app`)
+
+An ad-hoc signature changes with every build, so macOS drops Canopy's permissions each
+time. This opt-in keeps one self-signed certificate, `Canopy Local Dev`, for local builds:
+
+```bash
+make local-signing   # once: creates it, or confirms the existing one
+make local-app       # builds with it. Never creates one. Fails instead of going ad-hoc
+```
+
+| What | Where |
+| --- | --- |
+| Certificate and key | `~/Library/Keychains/canopy-signing.keychain-db`, never the login keychain |
+| Keychain password | `~/Library/Application Support/Canopy/signing-keychain.password` (mode 600) |
+| Certificate SHA-1 | `~/Library/Application Support/Canopy/signing-identity.sha1` (mode 600) |
+
+- The certificate can only sign code, lasts 10 years, and is never trusted. No `sudo`.
+- `codesign` can use the key without asking. If macOS ever shows a password or trust prompt,
+  do not approve it. The script stops after 30 seconds.
+- Any program running as your user can read the password file, so it could sign as this
+  identity too. Do not use it for anything but local builds.
+- Signing names the keychain directly. The keychain search list does not change, and is put
+  back if macOS changes it.
+- An incomplete or changed identity is refused, never replaced: a new certificate means
+  granting every permission again.
+- `--check-notary` and `scripts/dmg.sh` refuse apps signed with it in every mode.
+- The signature requirement names the app identifier and this certificate, so it is the same
+  for every build. macOS decides whether a permission is kept.
+
+To remove it, then allow Canopy's permissions again after the next build:
+
+```bash
+security delete-keychain ~/Library/Keychains/canopy-signing.keychain-db
+rm ~/Library/Application\ Support/Canopy/signing-keychain.password \
+   ~/Library/Application\ Support/Canopy/signing-identity.sha1
+```
+
 ## 5. Manual Upgrade & Rollback Procedure
 
 Automatic updating is **not** shipped yet. Perform upgrades manually:
