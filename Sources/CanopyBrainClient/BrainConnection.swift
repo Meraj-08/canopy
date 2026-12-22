@@ -38,6 +38,13 @@ public enum BrainConnectionState: String, Sendable, Equatable {
     case stopped
 }
 
+public struct TaskStep: Decodable, Equatable, Sendable {
+    public let request: String
+    public let condition: String
+    public let state: String?
+    public let done: Bool
+}
+
 /// Decoded server-to-client events arriving over the Canopy Protocol v2 WebSocket.
 public enum BrainServerEvent: Sendable, Equatable {
     case sessionCreated(sessionID: String)
@@ -52,6 +59,7 @@ public enum BrainServerEvent: Sendable, Equatable {
     case editReadbackAcknowledged(Data)
     case execute(DesktopAction)
     case review(EditReview)
+    case taskProgress(UUID, [TaskStep])
     case taskStarted(mode: BrainExecutionMode, target: String?)
     case taskUpdated(status: String, summary: String)
     case budgetUpdate(BudgetReport)
@@ -153,6 +161,12 @@ public enum BrainServerEvent: Sendable, Equatable {
                 return .statusUpdate("Original window placement restored")
             }
             return .statusUpdate((data["reason"] as? String) ?? "Window undo unavailable")
+        case "task.progress":
+            guard let rawID = data["id"] as? String, let id = UUID(uuidString: rawID),
+                  let rows = data["steps"] as? [[String: Any]], (1...128).contains(rows.count),
+                  let bytes = try? JSONSerialization.data(withJSONObject: rows),
+                  let steps = try? JSONDecoder().decode([TaskStep].self, from: bytes) else { return nil }
+            return .taskProgress(id, steps)
         case "task.started":
             if data["lesson_id"] != nil { return LessonEvent.parse(type, data: data) }
             guard let raw = data["mode"] as? String, let mode = BrainExecutionMode(rawValue: raw)
@@ -249,6 +263,7 @@ public actor BrainConnection {
     public private(set) var sessionID: String?
     public private(set) var routeHandshake: BrainRouteHandshake?
     public private(set) var supportsPlannerSwitch = false
+    package private(set) var supportsGeneralActions = false
     private var receiveLoopTask: Task<Void, Never>?
     private var voiceRefreshUnavailable = true
     private var voiceGate = VoiceGate.idle
@@ -311,6 +326,7 @@ public actor BrainConnection {
         refreshVoice: Bool = false,
         lessons: Bool = false,
         visualReview: Bool = false,
+        generalActions: Bool = false,
         micAuthorized: Bool = false,
         screenAuthorized: Bool = false,
         maxSpendUSD: Double? = nil,
@@ -318,7 +334,8 @@ public actor BrainConnection {
         integrationMode: BrainIntegrationMode? = nil,
         expectedRouteDigest: String? = nil,
         expectedProviders: [String]? = nil,
-        writtenHintOnly: Bool = false
+        writtenHintOnly: Bool = false,
+        revokedTasks: Set<UUID> = []
     ) async throws {
         if mode == .drive {
             guard driveConsent, let authority, authority.mode == .drive, authority.isActive else {
@@ -357,6 +374,14 @@ public actor BrainConnection {
             features.append("visual.review.v1")
             payload["capabilities"] = features
         }
+        // Native code makes the final risk decision, so this only tells the Brain
+        // which commands this Mac can classify, ask about and report.
+        if generalActions, mode == .drive || mode == .background, ownerToken?.isEmpty == false,
+           var features = payload["capabilities"] as? [String] {
+            features.append("act.general.v1")
+            if mode == .drive && reportTaskStarts { features.append("task.progress") }
+            payload["capabilities"] = features
+        }
         let hintCapabilities = ["realtime.hints.v1", "realtime.hints.text.v1"]
         if writtenHintOnly { payload["capabilities"] = hintCapabilities }
         if let targetApp { payload["target_app"] = targetApp }
@@ -374,6 +399,7 @@ public actor BrainConnection {
         }
         if let ownerToken {
             let nonce = UUID().uuidString.replacingOccurrences(of: "-", with: "") + UUID().uuidString.replacingOccurrences(of: "-", with: "")
+            payload["revoked_tasks"] = revokedTasks.map { $0.uuidString.lowercased() }
             payload["owner_nonce"] = nonce
             payload["owner_proof"] = OwnerProof.sign(token: ownerToken, nonce: nonce)
         }
@@ -396,6 +422,10 @@ public actor BrainConnection {
                       Self.verifyServer(token: ownerToken, nonce: nonce, sessionID: id, proof: proof)
                 else { throw BrainProtocolError.invalidEnvelope("Brain authentication failed") }
             }
+            if (!revokedTasks.isEmpty || (generalActions && mode == .drive && reportTaskStarts)),
+               data["revocations_processed"] as? Bool != true {
+                throw BrainProtocolError.invalidEnvelope("Restart Canopy Brain to synchronize stopped tasks")
+            }
             let handshake = try Self.validateRouteEcho(
                 data: data,
                 sessionID: id,
@@ -414,6 +444,7 @@ public actor BrainConnection {
             self.routeHandshake = handshake
             supportsPlannerSwitch = (data["capabilities"] as? [String])?.contains("planner.model.switch") == true
             let capabilities = data["capabilities"] as? [String] ?? []
+            supportsGeneralActions = generalActions && ownerToken != nil && capabilities.contains("act.general.v1")
             voiceRefreshUnavailable = !refreshVoice || !capabilities.contains("voice.observe") ||
                 !capabilities.contains("voice.route.v1")
             if mode == .drive && authority?.isActive != true { throw CancellationError() }
@@ -509,6 +540,10 @@ public actor BrainConnection {
 
     public func replyToLessonReview(_ id: String, approved: Bool) async throws {
         try await sendEnvelope(type: "confirm.reply", data: ["review_id": id, "approved": approved])
+    }
+
+    public func resumeTask(_ id: UUID, correction: String?, confirmed: Bool) async throws {
+        try await sendEnvelope(type: "task.resume", data: ["resume_id": id.uuidString.lowercased(), "text": "resume", "confirmed": confirmed, "correction": correction ?? ""])
     }
 
     public func sendTextRequest(_ text: String) async throws {
@@ -677,12 +712,12 @@ public actor BrainConnection {
         try await sendEnvelope(type: "undo.request", data: [:])
     }
 
-    public func stopAndDisconnect() async {
+    public func stopAndDisconnect(preservingTask: Bool = false) async {
         voiceGate = .closed
         authority?.revoke()
         receiveLoopTask?.cancel()
         receiveLoopTask = nil
-        try? await sendEnvelope(type: "task.dismiss", data: [:])
+        if !preservingTask { try? await sendEnvelope(type: "task.dismiss", data: [:]) }
         task?.cancel(with: .normalClosure, reason: nil)
         task = nil
         state = .stopped

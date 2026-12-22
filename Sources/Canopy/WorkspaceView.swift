@@ -490,6 +490,41 @@ private struct WorkspaceComposer: View {
                 }
                 Divider()
             }
+            if session.showsTaskSteps {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 5) {
+                        ForEach(session.taskSteps.indices.filter { !session.drivePause.reviewing || !session.taskSteps[$0].done }, id: \.self) { index in
+                            let step = session.taskSteps[index]
+                            HStack(alignment: .top) {
+                                Image(systemName: step.done ? "checkmark.circle.fill" : "circle")
+                                VStack(alignment: .leading) {
+                                    Text(verbatim: step.request)
+                                    if step.state == "sent" {
+                                        Text("Sent, unverified").foregroundStyle(.orange)
+                                    } else if step.state == "skipped" {
+                                        Text("Skipped, no proof").foregroundStyle(.orange)
+                                    }
+                                    Text(verbatim: step.condition).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }.font(.caption).frame(maxHeight: 140)
+                if session.pausedTask != nil {
+                    if let correction = session.pendingCorrection {
+                        Text(verbatim: correction).font(.caption.bold())
+                    }
+                    if session.drivePause.reviewing {
+                        Text("You paused at least five minutes ago. Continue with the remaining steps above?")
+                            .font(.caption)
+                        Button("Continue") { session.confirmPausedTask() }
+                    } else {
+                        Text("Paused for up to 30 minutes. Type “Actually, …” to change remaining steps or Resume to continue.")
+                            .font(.caption)
+                    }
+                    Button("Stop task") { session.emergencyStop(reason: "Stopped") }
+                }
+            }
             if session.isRunning && session.activeEntryID == nil {
                 Label(session.pendingApproval ?? "Canopy is working", systemImage: "circle.dotted")
                     .font(.caption).foregroundStyle(.secondary)

@@ -4,6 +4,17 @@ import Testing
 @testable import CanopyBrainClient
 
 struct BrainClientTests {
+    @Test func progressIsScopedAndNonterminal() throws {
+        let wire = #"{"type":"task.progress","session":"a","data":{"id":"AABBCCDD-0000-1111-2222-123456789012","steps":[{"request":"Open Notes","condition":"Notes frontmost","state":"sent","done":false}]}}"#
+        #expect(BrainServerEvent.parse(jsonString: wire, expectedSession: "b") == nil)
+        #expect(BrainServerEvent.parse(jsonString: wire.replacingOccurrences(of: "AABBCCDD", with: "invalid")) == nil)
+        guard case .taskProgress(_, let steps) = BrainServerEvent.parse(jsonString: wire, expectedSession: "a")
+        else { Issue.record("Expected progress"); return }
+        #expect(steps.first?.done == false)
+        #expect(steps.first?.state == "sent")
+        #expect(steps.first?.condition == "Notes frontmost")
+    }
+
     @Test func binaryMediaFrameRoundtrip() throws {
         let payload = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x01, 0x02])
         let frame = BinaryMediaFrame(kind: .screenFrame, timestamp: 1700000000.25, seq: 99, payload: payload)
