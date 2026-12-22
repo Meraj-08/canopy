@@ -1,0 +1,180 @@
+"""Safety regressions for long-task checkpoints. All native and planner calls are fixtures."""
+import asyncio
+from unittest.mock import AsyncMock
+
+if __package__:
+    from .test_general_act import GeneralActFixture, ReviewFixture, button, sent, verified
+else:
+    from test_general_act import GeneralActFixture, ReviewFixture, button, sent, verified
+
+from canopy_brain.protocol import make_owner_proof
+from canopy_brain.providers import BudgetExceededError
+from canopy_brain.goal_check import advance_step, task_steps
+
+
+class LongTaskReview(GeneralActFixture):
+    def test_blank_document_does_not_prove_requested_contents(self):
+        steps = task_steps('Create a new TextEdit document containing "Friday"')
+        self.assertEqual(len(steps), 1)
+        row = dict(action="new_document", before="com.apple.TextEdit", after="com.apple.TextEdit",
+                   document_id="draft-1", evidence_source="ax_readback", readback_matched=True,
+                   evidence="AX verified a new focused blank unsaved TextEdit document")
+        advance_step(steps, row, 0)
+        self.assertFalse(steps[0]["done"], steps)
+
+    async def test_once_only_press_with_unrelated_change(self):
+        self.s.update_elements([button(1, "Next"), button(2, "Time 10:01", "AXStaticText")])
+        await self.run_goal(["ax_press #1", "ax_press #1", 'done "ok"'],
+                            [(sent(), [button(1, "Next"), button(2, "Time 10:02", "AXStaticText")]),
+                             (sent(changed=False), [button(1, "Next")])],
+                            "Press Next exactly once and check the page title")
+        self.assertEqual([c["kind"] for c in self.commands], ["ax_press"])
+
+    async def test_unrelated_verified_tabs_do_not_advance_the_goal(self):
+        def controls(i):
+            return [button(i, f"Unrelated {i}", "AXTab")]
+        self.s.update_elements(controls(1))
+        plans = [f"ax_press #{i}" for i in range(1, 13)] + ['say "Check the draft"']
+        outcomes = [(verified("AX tab selected"), controls(i + 1)) for i in range(1, 13)]
+        task = await self.run_goal(plans, outcomes, 'Press "Preview" then type "Thursday"')
+        self.assertFalse(any(step["done"] for step in task["steps"]))
+        self.assertEqual(len(self.commands), 10)
+
+    async def pause_after_first_step(self, *, exhausted=None, edit=False):
+        notes = "com.apple.Notes"
+        self.s.active_app = notes
+        self.s.scope_id = "old"
+        controls = [button(8, "Draft", "AXTextField", focused=True)] if edit else []
+        self.s.update_elements(controls, window_id=42)
+        evidence = "AX selection replacement matched" if edit else "AX window frame matched"
+        self.outcomes = [(verified(evidence), controls, notes, 42)]
+        waiting = asyncio.Event()
+
+        async def plan(**kw):
+            if self.commands:
+                waiting.set()
+                await asyncio.Future()
+            return "local:fixture", ['type "Prefix"' if edit else 'move_window "Notes" left'], 1
+
+        self.s.router.stream_plan = plan
+        first = 'first type "Prefix"' if edit else "move Notes left"
+        worker = asyncio.create_task(self.s.run_task(first + ' then type "Thursday"'))
+        try:
+            await asyncio.wait_for(waiting.wait(), 1)
+            task = next(iter(self.s.tasks.values()))
+            if not edit:
+                self.assertTrue(task.resumable)
+                self.assertEqual([s["done"] for s in task.steps], [True, False])
+        finally:
+            self.s.stop_all()
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+        if exhausted == "usd":
+            self.s.budget.spent_usd = self.s.budget.max_usd
+        if exhausted == "tokens":
+            self.s.budget.input_tokens = self.s.budget.max_tokens
+            with self.assertRaises(BudgetExceededError):
+                self.s.budget.check_before_call()
+        saved = self.s.checkpoint(task)
+        self.setUp()
+        self.s.active_app = notes
+        self.s.scope_id = "new"
+        self.s.scan_status = "complete"
+        self.s.update_elements(controls, window_id=42)
+        return task, saved
+
+    async def test_correction_does_not_retype_verified_prefix(self):
+        task, saved = await self.pause_after_first_step(edit=True)
+        if not task.resumable:
+            self.assertEqual((await self.s.resume_task(saved, "actually, use Friday"))["task"]["status"], "blocked")
+            return
+        self.assertEqual([s["done"] for s in task.steps], [True, False])
+        controls = list(self.s.elements.values())
+        self.outcomes = [(verified("Inspected"), controls, self.s.active_app, 42),
+                         (verified("AX selection replacement matched"), controls, self.s.active_app, 42)]
+        self.s.router.stream_plan = AsyncMock(side_effect=[
+            ("local:fixture", ['type "Prefix"'], 1),
+            ("local:fixture", ['say "Check the draft"'], 1)])
+        await self.s.resume_task(saved, "actually, use Friday")
+        self.assertNotIn("type", [c["kind"] for c in self.commands])
+
+    async def test_inspection_must_still_match_the_checkpoint(self):
+        _, saved = await self.pause_after_first_step()
+        self.outcomes = [(verified("Inspected"), [], self.s.active_app, 43)]
+        self.s.router.stream_plan = AsyncMock()
+        result = await self.s.resume_task(saved, "resume")
+        self.assertEqual(result["task"]["status"], "blocked")
+        self.s.router.stream_plan.assert_not_awaited()
+        self.assertEqual([c["kind"] for c in self.commands], ["inspect"])
+
+    async def test_resume_preserves_attempt_and_time_limits(self):
+        task, saved = await self.pause_after_first_step()
+        for attempts, seconds in [(128, 0), (1, 1200)]:
+            task.attempts, task.active_seconds = attempts, seconds
+            result = await self.s.resume_task(saved, "resume")
+            self.assertEqual(result["task"]["status"], "blocked")
+            self.assertFalse(self.commands)
+
+    async def test_resume_preserves_exhausted_dollar_budget(self):
+        _, saved = await self.pause_after_first_step(exhausted="usd")
+        self.outcomes = [(verified("Inspected"), [], self.s.active_app, 42)]
+        self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", ['say "Check the draft"'], 1))
+        await self.s.resume_task(saved, "resume")
+        with self.assertRaises(BudgetExceededError):
+            self.s.budget.check_before_call()
+
+    async def test_resume_preserves_exhausted_token_budget(self):
+        _, saved = await self.pause_after_first_step(exhausted="tokens")
+        self.outcomes = [(verified("Inspected"), [], self.s.active_app, 42)]
+        self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", ['say "Check the draft"'], 1))
+        await self.s.resume_task(saved, "resume")
+        with self.assertRaises(BudgetExceededError):
+            self.s.budget.check_before_call()
+
+    async def test_correcting_remaining_text_does_not_replay_verified_move(self):
+        task, saved = await self.pause_after_first_step()
+        notes = self.s.active_app
+        self.outcomes = [(verified("Inspected"), [], notes, 42),
+                         (verified("AX window frame matched"), [], notes, 42)]
+        self.s.router.stream_plan = AsyncMock(side_effect=[
+            ("local:fixture", ['move_window "Notes" left'], 1),
+            ("local:fixture", ['say "Check the draft"'], 1)])
+        await self.s.resume_task(saved, "actually, use Friday")
+        self.assertIn("Friday", task.text)
+        self.assertEqual([c["kind"] for c in self.commands], ["inspect"])
+
+
+class DismissalReview(ReviewFixture):
+    options = dict(mode="drive", drive_consent=True, confirmations=True,
+                   capabilities=["task.started", "capture.invalidation", "act.general.v1", "task.progress"])
+
+    async def test_explicit_dismissal_revokes_checkpoint(self):
+        target = dict(active_app="com.apple.TextEdit", elements=[self.field], window_id=41,
+                      scope_id="11111111-1111-1111-1111-111111111111", scan_status="complete")
+        self.post("ax.elements", **target)
+
+        async def pending(**kw):
+            await asyncio.Future()
+
+        self.session.router.stream_plan = pending
+        self.post("input.text.append", text="Prepare a draft and check the date")
+        await self.read("task.started")
+        token = (await self.read("task.progress")).data["id"]
+        self.post("task.dismiss")
+        await self.status("stopped")
+        await self.close()
+
+        self.sid = None
+        self.handle = asyncio.create_task(self.server.handle_connection(self))
+        self.post("session.create", owner_nonce="next", owner_proof=make_owner_proof(self.owner_token, "next"),
+                  **self.options)
+        self.sid = (await self.read("session.created")).session
+        self.session = self.server.sessions[self.sid]
+        self.session.router.stream_plan = AsyncMock(return_value=("local:fixture", ['say "Check the app"'], 1))
+        target["scope_id"] = "22222222-2222-2222-2222-222222222222"
+        self.post("ax.elements", **target)
+        self.post("task.resume", resume_id=token, text="resume")
+        await self.read("task.started")
+        reply = await asyncio.wait_for(self.outgoing.get(), 1)
+        self.assertEqual(reply.type, "task.updated", reply.data.get("kind"))
+        self.assertEqual(reply.data["task"]["status"], "blocked")
