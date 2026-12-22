@@ -1097,9 +1097,9 @@ class BrainSession:
             code = "no_model"
             task.summary = "Pip needs a model. Connect a model to continue."
         elif self.router.primary_price_unknown:
-            code = "cost_unknown"
+            code = "price_unknown"
             self.budget.price_unknown = True
-            task.summary = "Model cost unknown. Choose a model with a known price."
+            task.summary = "Canopy doesn't know this model's price, so it can't keep to your limit."
         else:
             return None
         task.status = "blocked"

@@ -60,12 +60,14 @@ DEFAULT_BASE_URLS: dict[str, str] = {
 
 # Paid rates must match an exact model. Never substitute a vendor average.
 MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
-    **{entry.spec: (entry.input_usd_per_1m, entry.output_usd_per_1m) for entry in MODEL_CATALOG},
+    **{entry.spec: (entry.input_usd_per_1m, entry.output_usd_per_1m) for entry in MODEL_CATALOG
+       if entry.input_usd_per_1m is not None and entry.output_usd_per_1m is not None},
+    # Realtime adapters use the openai vendor name. Text rates as of 2026-12-22.
+    # https://developers.openai.com/api/docs/models/gpt-4o-realtime-preview
     "openai:gpt-4o-realtime-preview": (5.00, 20.00),
     "ollama": (0.0, 0.0),
     "lmstudio": (0.0, 0.0),
     "vllm": (0.0, 0.0),
-    **dict.fromkeys(subscription.SUBSCRIPTION_ROUTES, (0.0, 0.0)),
 }
 
 
@@ -238,7 +240,7 @@ class BudgetReservation:
             "model": self.model,
             "role": self.role,
             "reserved_usd": round(self.reserved_usd, 6),
-            "actual_usd": round(self.actual_usd, 6),
+            "actual_usd": None if self.vendor in subscription.SUBSCRIPTION_ROUTES else round(self.actual_usd, 6),
             "status": self.status,
             "reason": self.reason,
         }
@@ -262,6 +264,7 @@ class BudgetGuard:
     reservations: list[BudgetReservation] = field(default_factory=list)
     _seq: int = 0
     price_unknown: bool = False
+    subscription_plan: bool = False
 
     @staticmethod
     def validate_max_usd(value: float) -> float:
@@ -278,6 +281,9 @@ class BudgetGuard:
             raise ValueError("Token budget must be a nonnegative integer")
 
     def estimate_usd(self, vendor: str, in_tok: int, out_tok: int, *, strict_cap: bool | None = None) -> float:
+        # Subscription quota is gated separately. No API dollars reserved.
+        if vendor in subscription.SUBSCRIPTION_ROUTES:
+            return 0.0
         if vendor not in MODEL_PRICING_PER_1M:
             self.price_unknown = True
             raise BudgetExceededError("Model cost unknown. Choose a model with a known price.")
@@ -381,6 +387,13 @@ class BudgetGuard:
         self.output_tokens += max(0, out_tok)
 
     def report(self) -> dict[str, Any]:
+        # Preserve known API charges if a session also used a subscription.
+        plan_only = self.subscription_plan and not (self.spent_usd or self.reserved_usd)
+        basis = "estimate"
+        if self.price_unknown or self.provider_managed_attempts:
+            basis = "unknown"
+        elif plan_only:
+            basis = "included in your plan"
         unknown = [r for r in self.reservations if r.status in {"failed_pending", "usage_pending"}]
         return {
             "calls": self.calls,
@@ -388,13 +401,13 @@ class BudgetGuard:
             "provider_managed_attempts": self.provider_managed_attempts,
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
-            "spent_usd": round(self.spent_usd, 6),
+            "spent_usd": None if plan_only or (self.price_unknown and not self.spent_usd) else round(self.spent_usd, 6),
             "reserved_usd": round(self.reserved_usd, 6),
             "pending_reservations": len(unknown) + sum(r.status == "pending" for r in self.reservations),
             "unknown_usage_reservations": len(unknown),
             "unknown_usage_reserved_usd": round(sum(r.reserved_usd for r in unknown), 6),
             "unknown_usage_reserved_tokens": sum(r.reserved_tokens for r in unknown),
-            "cost_basis": "unknown" if self.price_unknown or self.provider_managed_attempts else "estimate",
+            "cost_basis": basis,
             "cost_scope": "Settled usage and pending reservations use approximate token counts and rates.",
             "billing_verified": False,
             "quota_verified": False,
@@ -910,6 +923,7 @@ class ModelRouter:
         self.subscription_audit = subscription_audit
         self._task_route: ContextVar[int | None] = ContextVar("task_route", default=None)
         self.budget = budget or BudgetGuard()
+        self.budget.subscription_plan = self.has_subscription
         self.egress = egress if egress is not None else EgressPolicy(local_only_mode=local_only)
         if local_only:
             self.egress.local_only_mode = True
@@ -923,13 +937,14 @@ class ModelRouter:
 
     @property
     def primary_price_unknown(self) -> bool:
-        if not self.specs:
+        if not self.specs or self.has_subscription:
             return False
         primary = self.specs[0]
         return _price_key(primary.vendor, primary.model) not in MODEL_PRICING_PER_1M
 
     def select_subscription(self, specs: list[ProviderSpec], *, managed_billing: bool = False) -> None:
         self.has_subscription = validate_subscription_chain(specs)
+        self.budget.subscription_plan = self.has_subscription
         self.specs = specs
         self.adapters = [build_adapter(spec, egress=self.egress) for spec in specs]
         self._circuits = {spec.full_name: _CircuitState() for spec in specs}

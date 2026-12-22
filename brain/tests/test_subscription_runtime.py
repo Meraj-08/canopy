@@ -72,7 +72,8 @@ class SubscriptionRuntime(unittest.IsolatedAsyncioTestCase):
                     second.complete.assert_awaited_once()
                 first.complete.assert_not_awaited()
                 first.aclose.assert_awaited_once()
-                self.assertEqual(router.budget.report()["spent_usd"], 0)
+                self.assertIsNone(router.budget.report()["spent_usd"])
+                self.assertEqual(router.budget.report()["cost_basis"], "included in your plan")
 
     async def test_managed_consent_applies_only_to_the_manual_primary(self):
         for quota in (True, False):
