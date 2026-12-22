@@ -56,6 +56,11 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
                 budget.settle(res, tokens, 5, 20, 10)
                 self.assertAlmostEqual(res.actual_usd * 1e6, (tokens - 30) * base + 5 * output + 20 * read + 10 * write)
 
+    def test_realtime_cannot_reserve_media_at_text_rates(self):
+        for vendor in ("openai", "openai-realtime"):
+            with self.assertRaises(PriceUnknownError):
+                BudgetGuard().reserve(vendor, 10, 10, model="gpt-realtime-2.1", role="realtime")
+
     def test_decisions_output_is_free_only_for_decisions(self):
         for role, output in (("decider", 0), ("planner", 0.5)):
             budget = BudgetGuard()

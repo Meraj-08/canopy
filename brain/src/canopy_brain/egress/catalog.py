@@ -37,6 +37,9 @@ MODEL_CATALOG = (
     ModelEntry(GEMINI_WRITTEN, "gemini", True, False, False, False, 0.30, 2.50,
                "Written hints and vision planning",
                "https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash-lite#pricing", cache_read=0.03),
+    ModelEntry("gemini:gemini-4-carbon", "gemini", True, False, False, False, 4, 20,
+               "Vision and reasoning", "https://ai.google.dev/gemini-api/docs/models/gemini-4-carbon#pricing",
+               cache_read=0.20),
     ModelEntry(CLAUDE_PLANNER, "anthropic", True, False, True, False, 2, 10,
                "Vision planner", CLAUDE_PRICES, cache_read=0.10, cache_write=2.50),
     ModelEntry("anthropic:claude-opus-5-6", "anthropic", True, False, True, False, 4, 20,
@@ -56,6 +59,11 @@ MODEL_CATALOG = (
     ModelEntry(OPENAI_DECIDER, "openai", True, False, False, False, 0.10, 0.50,
                "Planner, standard text output", OPENAI_MODELS + "gpt-6-luna",
                cache_read=0.01, cache_write=0.125, long_context=(272_000, 0.20, 0.75, 0.02, 0.25)),
+    # Reference only. The beta transport cannot use the current GA protocol.
+    # https://developers.openai.com/api/docs/guides/realtime#beta-to-ga-migration
+    ModelEntry("openai-realtime:gpt-realtime-2.1", "openai", True, True, False, False, 4, 24,
+               "Unavailable in Guide. Text rates only. Audio input/cache/output $32/$0.40/$64, "
+               "image input/cache $5/$0.50 per million.", OPENAI_MODELS + "gpt-realtime-2.1", cache_read=0.40),
     ModelEntry(LOCAL_PLANNER, "ollama", True, False, False, True, 0, 0,
                "On device", "https://ollama.com/library/qwen3-vl"),
     ModelEntry("lmstudio:qwen/qwen3-vl-8b", "lmstudio", True, False, False, True, 0, 0,

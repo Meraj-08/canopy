@@ -59,7 +59,8 @@ DEFAULT_BASE_URLS: dict[str, str] = {
 }
 
 # Endpoint-specific keys keep Decisions output pricing out of planner requests.
-_RATES = {entry.spec: entry for entry in MODEL_CATALOG}
+# Never bill a mixed-media stream using a text-only rate.
+_RATES = {entry.spec: entry for entry in MODEL_CATALOG if not entry.realtime}
 _RATES["decisions:" + DECISIONS_RATE.spec] = DECISIONS_RATE
 MODEL_PRICING_PER_1M = {vendor: (0.0, 0.0) for vendor in LOCAL_VENDORS}
 CACHE_RATES: dict[str, tuple[float, float | None]] = {}
