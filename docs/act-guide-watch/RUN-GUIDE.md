@@ -145,6 +145,8 @@ Open the printed app. It shows its log path at the bottom. That log is the indep
 what each job really did, by job ID and time, whatever the window shows. **Wait 8 seconds before
 each change** leaves time to return to Pip.
 
+Plain-word steps for the first sitting are in [FIRST-BATCH.md](FIRST-BATCH.md).
+
 **Run this control first, every session:** start an Export watch, press **Finish job**, and check
 that Pip reports it once. If the control fails, a refusal in the other trials proves nothing.
 For example, a build without the green-button fix refuses everything.
@@ -223,7 +225,7 @@ document opened by hand, containing nothing private.
 
 ### W12 Shared target
 - **Needs:** As W02, plus Drive.
-- **Steps:** Tick **Editing the name or moving the window replaces the job**. Start a watch, then submit `move WatchFixture to left`. The row stays, but now belongs to a new job that finishes 6 seconds later. If Canopy cannot move this app, click into the name field and submit `type job B` instead.
+- **Steps:** Tick **Editing the name or moving the window replaces the job**. Select Drive before starting the watch, because changing the mode ends it. Then submit `move WatchFixture to left`. The row stays, but now belongs to a new job that finishes 6 seconds later. If Canopy cannot move this app, click into the name field and submit `type job B` instead.
 - **Evidence:** The watch ends before the change. The log shows `replaced_old_row_left_visible` for the watched job and `success` for a different one. Pip never reports that success.
 
 ## Group C: live, hosted model
