@@ -208,6 +208,7 @@ While looking: "Looking for models on this Mac…". This looks at installed tool
 - The first line appears within 300 ms of pressing Return: "Looking at {App}…". Steps appear as they happen, never ahead of time.
 - Step marks: ✓ checked, • sent but not checked, ? may have happened, – skipped, ✕ did not work.
 - Correcting: "Actually, …" typed or spoken pauses and updates the remaining steps. The panel offers **Continue** and **Stop**, so no magic word is needed.
+- **Correction refused:** if a paused task still has an open condition, such as "wait for my confirmation", and the correction does not settle it, the paused task **ends**. The panel shows "This task still has: {pending}. Tell me the whole request again." The user's typed text stays in the field, and there is no **Continue** button. Steps already done stay listed. Reason: a paused task can be continued only once, by design, so a button would promise something that cannot work. {pending} is the open part in the user's own words.
 
 | End state | Headline | Second line |
 |---|---|---|
@@ -220,6 +221,7 @@ While looking: "Looking for models on this Mac…". This looks at installed tool
 | Stopped by user | Stopped | {n} steps were done before you stopped. |
 | Taken over | You took over | Pip stopped. **Continue from here** / **End task** |
 | Paused | Paused | Pip keeps your place for 30 minutes. **Continue** / **End task** |
+| Correction refused while something is pending | This task still has: {pending}. | Tell me the whole request again. |
 
 "Done" is allowed only for a checked result. **Undo** appears only when Canopy can really undo it.
 
@@ -642,6 +644,7 @@ public struct TaskStepItem: Identifiable, Equatable, Sendable { public let id: I
 public enum TaskEnd: Equatable, Sendable {            // 3.3
     case checked(String), sentNotChecked, partly, mayHaveChanged, notPossible(String)
     case question(String), stopped, takenOver, paused(until: Date)
+    case needsWholeRequest(pending: String)           // to be added by canopy-107
 }
 public enum TaskState: Equatable, Sendable { case idle, looking, working, asking, ended(TaskEnd) }
 public enum Blocker: Equatable, Sendable {            // 3.9
@@ -728,7 +731,7 @@ Split of the 20 packages by lead agent: Codex 10 (A2, A3, A4, A5, A6, B2, B4, B6
 
 **B3. Command panel and menu bar** · Claude · L · needs: A1, A4
 - Owns: new `Sources/Canopy/Panel/`, `CanopyHUD.swift`, `LiveCommandPanel.swift`, `HUDActivity.swift`, `MenuBarPopoverView.swift`, `MenuBarRecipientDisclosure.swift`, `CanopyApp.swift`, `AssistantPanel.swift`, `AssistantPlacement.swift`, `AssistantDockFlight.swift`, `AssistantDockTarget.swift`, `AppNotesReviewView.swift`; their tests.
-- Checks: every end state in 3.3 and every state in 3.9 renders from typed state. Stop is visible in every running state. Keyboard-only and VoiceOver labels pass. Text typed before an error is kept. Without a model, the direct commands in 3.10 run and everything else shows the no-model message. The panel never blocks clicks outside its visible shape.
+- Checks: every end state in 3.3 and every state in 3.9 renders from typed state. Stop is visible in every running state. Keyboard-only and VoiceOver labels pass. After a refused correction the panel shows the pending part, keeps the typed text and offers no **Continue**. Text typed before an error is kept. Without a model, the direct commands in 3.10 run and everything else shows the no-model message. The panel never blocks clicks outside its visible shape.
 - Screenshots: idle in 3 modes, running, each end state, no model, offline, no permission, menu bar idle and running, one Hindi task.
 
 **B4. Connect rows and visible text to Act** ⚠ · Codex · L · needs: A5, A6
