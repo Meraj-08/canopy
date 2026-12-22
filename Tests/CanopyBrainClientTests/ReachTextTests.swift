@@ -42,3 +42,16 @@ extension ReachTests {
         #expect(window.readArea(named: "Copy", for: .local) == nil)
     }
 }
+
+extension ReachTests {
+    @Test func splitSecret() throws {
+        let items = [
+            Node(role: "AXWindow", children: [1, 2], title: "Main", frame: frame),
+            Node(role: "AXStaticText", frame: frame, staticText: "OTP: 12"),
+            Node(role: "AXStaticText", frame: frame, staticText: "3456")
+        ]
+        guard case .complete(let window) = Window.scan(root: 0, bundle: "test", read: { items[$0] })
+        else { Issue.record("Expected complete pass"); return }
+        #expect(window.readArea(named: "Main", for: .local)?.text == "[REDACTED]")
+    }
+}

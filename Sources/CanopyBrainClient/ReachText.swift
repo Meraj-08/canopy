@@ -46,9 +46,11 @@ extension ReachWindow {
         let raw = lines.joined(separator: "\n")
         guard !raw.isEmpty else { return nil }
         let redacted = filter.redactSecrets(raw).redactedText
-        let safe = redacted.replacingOccurrences(
+        let cleaned = redacted.replacingOccurrences(
             of: #"(?i)\b(?:password|passphrase|secret|bearer|token|api[ _-]?key|authorization)\b[\s:=]+[^\n]+"#,
             with: "[REDACTED]", options: .regularExpression)
+        let joined = cleaned.components(separatedBy: .newlines).joined()
+        let safe = filter.redactSecrets(joined).redactionCount == 0 ? cleaned : "[REDACTED]"
         var text = ""
         for character in safe {
             guard text.utf8.count + character.utf8.count <= 2048 else { break }
