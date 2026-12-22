@@ -151,7 +151,8 @@ struct LiteralTypingTests {
         }
         #expect(ActionRisk.focus(field) != .run)
         let gate = LiveExecutionAuthority(mode: mode)
-        try #require(gate.admit(startMonitor: { { true } }))
+        let admitted = gate.admit(startMonitor: { { true } })
+        try #require(admitted)
         let revision = try #require(gate.activeRevision)
         try #require(gate.beginCommand(revision: revision, expiresAt: now + 20))
         var questions = 0, writes = 0
