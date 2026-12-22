@@ -50,6 +50,19 @@ enum AXActiveLayer {
         if innermost.count > 1 { return (nil, .ambiguous) }
         return (innermost.first, .complete)
     }
+
+    /// The dialog, menu or popover in front of `window` right now.
+    static func recheck<Node: Equatable>(_ window: Node, focusPath: [Node], attached: [Node],
+                                         children: (Node) -> (nodes: [Node], status: AXScanStatus),
+                                         isTransient: (Node) -> Bool, visible: (Node) -> Bool,
+                                         contains: (Node, Node) -> Bool) -> (Node?, AXScanStatus) {
+        let direct = children(window)
+        let candidates = ([window] + focusPath).filter(isTransient)
+            + direct.nodes.filter { isTransient($0) && visible($0) } + attached
+        let layer = select(candidates, contains: contains)
+        if layer.1 == .complete && direct.status == .unavailable { return (layer.0, .unavailable) }
+        return layer
+    }
 }
 
 /// Per-dispatch handles for a single observed window. No global key events,

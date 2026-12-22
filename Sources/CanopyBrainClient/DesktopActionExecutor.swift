@@ -82,6 +82,8 @@ public final class DesktopActionExecutor {
     private var window: AXUIElement?
     private var focused: AXUIElement?
     private var approvedActionID: String?
+    /// Tests only. The shared broker owns the user's real writer lock and journal.
+    var isolatedBroker: ExecutionBroker?
     private var inputTargets: (grant: ExecutionBroker.Grant?, controls: [AXUIElement]) = (nil, [])
     private var createdDocument: (window: AXUIElement, field: AXUIElement)?
     private var handles: [Int: AXUIElement] = [:]
@@ -731,18 +733,14 @@ public final class DesktopActionExecutor {
 
     private func transientLayer(root: AXUIElement, window: AXUIElement) -> (AXUIElement?, AXScanStatus) {
         let focusPath = path(root.element(kAXFocusedUIElementAttribute)) ?? []
-        let direct = children(window, limit: 160)
         let shownMenus = ([root, window] + focusPath).compactMap { $0.element("AXShownMenuUIElement") }
         let sheets = window.read("AXSheets") as? [AXUIElement] ?? []
-        let directLayers = direct.nodes.filter { node in
-            guard isTransient(node), node.bool("AXHidden") != true else { return false }
-            let frame = AXTreeCrawler.frameAttribute(node)
-            return frame.map { !$0.isEmpty } ?? false
-        }
-        let candidates = ([window] + focusPath).filter(isTransient) + directLayers + sheets + shownMenus
-        let layer = AXActiveLayer.select(candidates) { self.path($1, through: $0) != nil }
-        if layer.1 == .complete && direct.status == .unavailable { return (layer.0, .unavailable) }
-        return layer
+        return AXActiveLayer.recheck(window, focusPath: focusPath, attached: sheets + shownMenus,
+                                     children: { self.children($0, limit: 160) }, isTransient: isTransient,
+                                     visible: { node in
+                                         node.bool("AXHidden") != true &&
+                                             AXTreeCrawler.frameAttribute(node).map { !$0.isEmpty } ?? false
+                                     }) { self.path($1, through: $0) != nil }
     }
 
     private func tabSelection(_ element: AXUIElement, role: String) -> Bool? {
@@ -1074,7 +1072,7 @@ public final class DesktopActionExecutor {
             clearReview()
             return .refused("Execution revoked")
         }
-        guard let grant, let broker = ExecutionBroker.shared else { return .refused("Execution disabled") }
+        guard let grant, let broker = isolatedBroker ?? ExecutionBroker.shared else { return .refused("Execution disabled") }
         guard let permit = action.permit,
               authority.beginCommand(revision: revision, expiresAt: permit.expiresAt) else {
             return .refused("Execution expired, busy or awaiting verification")
