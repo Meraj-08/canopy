@@ -10,6 +10,7 @@ import unittest
 from contextlib import redirect_stdout
 from dataclasses import asdict, replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -110,13 +111,35 @@ class Connections(unittest.IsolatedAsyncioTestCase):
                    replace(item, spec="openai:audio", realtime=True)]
         with patch.object(c.catalog, "MODEL_CATALOG", catalog), \
              patch.object(c.catalog, "UNAVAILABLE", {"openai:retired"}, create=True):
-            for saved in ("openai:retired", "openai:audio", "openai-realtime:audio", "openai:current"):
+            for saved, expected in (
+                ("openai:retired", "model_unavailable"),
+                ("openai:audio", "model_unverified"),
+                ("openai-realtime:audio", "model_unverified"),
+                ("openai:current", "key_unverified"),
+            ):
                 _, rows = await self.scan(saved_api_model=saved, stored_keys={"openai-api": True})
                 row = rows["openai-api"]
                 self.assertEqual(row.models, ("current",))
-                self.assertEqual(row.code, "key_unverified" if saved == "openai:current" else "model_unavailable")
+                self.assertEqual(row.code, expected)
                 self.assertIsNone(row.provider_spec)
                 self.assertFalse(row.usable)
+
+    async def test_unlisted_openrouter_model_is_unchecked_not_retired(self):
+        with patch.object(c.catalog, "UNAVAILABLE", set(), create=True):
+            _, rows = await self.scan(saved_api_model="openrouter:other/chat", stored_keys={"openrouter-api": True})
+        row = rows["openrouter-api"]
+        self.assertEqual(row.code, "model_unverified")
+        self.assertIn("hasn’t been checked", row.detail)
+        self.assertTrue(row.key_stored)
+        self.assertFalse(row.usable)
+
+    async def test_missing_retirement_metadata_preserves_key_status(self):
+        with patch.object(c, "catalog", SimpleNamespace(MODEL_CATALOG=c.catalog.MODEL_CATALOG)):
+            _, rows = await self.scan(saved_api_model="openai:example", stored_keys={"openai-api": True})
+        row = rows["openai-api"]
+        self.assertEqual(row.code, "key_unverified")
+        self.assertEqual(row.models, ())
+        self.assertFalse(row.usable)
 
     async def test_local_scope_and_ranking(self):
         self.responses[11434] = httpx.Response(200, json={"data": [

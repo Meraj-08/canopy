@@ -121,12 +121,13 @@ def _key(route: Route, stored: bool | None, saved: str | None) -> Connection:
                    if retired is not None and not entry.realtime and not entry.local
                    and entry.vendor == route.provider and entry.spec not in retired)
     row = Connection(route.id, f"{name} API", recipient, False, key_stored=stored, models=models)
-    if saved is not None:
+    if saved is not None and retired is not None:
         vendor, _, model = saved.partition(":")
-        if vendor.removesuffix("-realtime").removesuffix("-live") == route.provider and (
-            vendor != route.provider or model not in models
-        ):
-            return row.status("model_unavailable", "Your saved model is unavailable. Choose a new model.")
+        if vendor.removesuffix("-realtime").removesuffix("-live") == route.provider:
+            if saved in retired:
+                return row.status("model_unavailable", "Your saved model has been retired. Choose a new model.")
+            if vendor != route.provider or model not in models:
+                return row.status("model_unverified", "Your saved model isn’t on Canopy’s list. It hasn’t been checked.")
     if stored is None:
         return row.status("key_unknown", "Canopy hasn’t confirmed whether a key is saved.")
     if not stored:
