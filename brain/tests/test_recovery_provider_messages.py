@@ -107,10 +107,13 @@ class ProviderMessages(GeneralActFixture):
                     adapter = subscription_codex.make_adapter(
                         route_id=route, binary_path="/bin/codex", transport_factory=spawn)
                     session = BrainSession(
-                        providers=[parse_provider_spec(f"{route}:gpt-5.4")], mode=ExecutionMode.GUIDE,
+                        providers=[parse_provider_spec(f"{route}:gpt-5.4"),
+                                   parse_provider_spec("antigravity-acp:model")],
+                        mode=ExecutionMode.GUIDE,
                         subscription_allow_cloud=True, subscription_provider_billing=route)
-                    with patch("canopy_brain.subscription.make_adapter", return_value=adapter):
+                    with patch("canopy_brain.subscription.make_adapter", return_value=adapter) as create:
                         result = await session.run_task("Check my draft")
+                    create.assert_called_once_with(route)
                     self.assertEqual(result["provider_error"], "quota_exhausted")
                     message = result["task"]["summary"]
                     self.assertIn("ChatGPT", message)
