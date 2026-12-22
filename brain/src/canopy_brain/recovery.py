@@ -532,7 +532,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 turn = _LiveTurn(session, snapshot_ready_ns)
                 try:
                     # Only a complete, allowlisted Drive sequence can bypass inference.
-                    if (activation and mode.value == "drive"
+                    if (activation and len(activation[0]) > 1 and mode.value == "drive"
                             and activation[1] == activation[0][-1] and cursor < len(activation[0])):
                         used, latency = "local:activation", 0.0
                         cmd = parse_command(f'open "{activation[0][cursor]}"')
