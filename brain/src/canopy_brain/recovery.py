@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import unicodedata
 from contextlib import AsyncExitStack, aclosing
 from itertools import islice
 from typing import TYPE_CHECKING
@@ -297,6 +298,16 @@ class _LiveTurn:
 
 
 _SCROLL_PROOF = "AX scrollbar moved in requested direction"
+
+
+def _named_in_goal(goal: str, name: str) -> bool:
+    # Python's word boundaries split vowel signs and decomposed accents.
+    def continues(char):
+        return char.isalnum() or char in "_.-" or unicodedata.category(char).startswith("M")
+
+    return any((not m.start() or not continues(goal[m.start() - 1]))
+               and (m.end() == len(goal) or not continues(goal[m.end()]))
+               for m in re.finditer(re.escape(name), goal, re.I))
 
 
 def _button(elements, label):
@@ -730,8 +741,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 if cmd is None:
                     return finish("blocked", "Empty plan")
                 named_lookup = lookup_miss and cmd.kind == K.OPEN
-                if named_lookup and not re.search(r"(?<![\w.-])" + re.escape(cmd.args["target"]) + r"(?![\w.-])",
-                                                  goal, re.I):
+                if named_lookup and not _named_in_goal(goal, cmd.args["target"]):
                     return finish("blocked", "The requested application must be named in your request.")
                 destination = normalize_app(cmd)
                 # Mixed tasks may return to another app. A once-only activation

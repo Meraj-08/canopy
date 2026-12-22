@@ -110,6 +110,16 @@ class InstalledApps(GeneralActFixture):
             self.assertEqual(len(self.commands), 2 if allowed else 1, task)
             self.assertEqual(task["status"], "response" if allowed else "blocked", task)
 
+    async def test_combining_marks_are_part_of_the_app_name(self):
+        for name, proposal in (("नोट्स Plus", "नोट"), ("Cafe\u0301 Plus", "Cafe")):
+            self.setUp()
+            missing = dict(ok=False, verified=False, dispatch_certainty="not_sent",
+                           open=dict(requested=name, state="not_found"))
+            second = dict(missing, open=dict(requested=proposal, state="not_found"))
+            task = await self.run_goal([f'open "{proposal}"'], [(missing, []), (second, [])], f'open "{name}"')
+            self.assertEqual([cmd["args"]["target"] for cmd in self.commands], [name])
+            self.assertEqual(task["status"], "blocked")
+
     async def test_disconnected_miss_has_no_fallback(self):
         from canopy_brain.providers import ModelRouter
         self.s.router = ModelRouter([])
