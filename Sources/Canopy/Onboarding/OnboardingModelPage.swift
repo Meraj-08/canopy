@@ -24,7 +24,8 @@ struct OnboardingModelPage: View {
     }
 
     private var text: String {
-        switch models.search {
+        if let checking = models.checking { return "Checking \(checking.modelName)…" }
+        return switch models.search {
         case .found: "Pip needs an AI model. Here is what we found on this Mac."
         case .nothingFound: "No model found yet. Add an API key, or install Ollama for a free model that stays on this Mac."
         case .looking, .couldNotLook: "Pip needs an AI model."
@@ -59,7 +60,7 @@ struct OnboardingModelPage: View {
                 Button("Add a key") { send(.addKey(nil)) }.buttonStyle(.canopyQuiet)
             }
         case .found(let choices):
-            if models.problem == nil { above }
+            if models.problem == nil && models.checking == nil { above }
             CardSection {
                 ForEach(choices) { choice in
                     if choice.id != choices.first?.id { RowDivider(inset: 60) }
@@ -77,16 +78,9 @@ struct OnboardingModelPage: View {
         }
     }
 
-    /// The one line that matters now: the check, its result, or what a check asks.
+    /// The result of the check, or what a sign-in check asks.
     @ViewBuilder private var above: some View {
-        if let checking = models.checking {
-            HStack(spacing: Theme.Space.s) {
-                BusyRing()
-                Text("Checking \(checking.modelName)…").font(.canopyBodyMedium).foregroundStyle(.canopyText)
-            }
-            .padding(.horizontal, 2)
-            .accessibilityElement(children: .combine)
-        } else if let working = models.working {
+        if let working = models.working {
             MessageCard(message: "Working. \(working.modelName) answered.", tone: .success)
         } else if !models.companiesToAsk.isEmpty {
             Text("Check sign-in asks \(models.companiesToAsk.formatted(.list(type: .or))) about your account only. No task or screen content is sent.")
@@ -126,6 +120,7 @@ struct OnboardingModelRow: View {
         VStack(alignment: .leading, spacing: 0) {
             SettingRow(choice.displayName, detail: choice.detail, symbol: symbol) {
                 HStack(spacing: Theme.Space.s) {
+                    if choice.row.state == .checking { BusyRing() }
                     if let tag { tag }
                     if let button {
                         Button(button.title) { send(button.action) }
