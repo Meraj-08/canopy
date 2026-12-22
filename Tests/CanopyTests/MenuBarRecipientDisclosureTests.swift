@@ -184,7 +184,7 @@ struct MenuBarRecipientDisclosureTests {
             preferredPlannerModel: nil,
             providerChain: "fake:demo"
         )
-        #expect(idleConfigured == .demo)
+        #expect(idleConfigured == .unavailable)
     }
 
     @Test func liveSpeechRecipientNeverDefaultsToLocalAndHonorsBrainMismatch() {
@@ -345,6 +345,6 @@ struct MenuBarRecipientDisclosureTests {
         )
         disclosedView.onOpenDiagnostics?()
         #expect(diagnosticsOpened)
-        #expect(disclosedView.recipientDisclosure.headline == "Offline · no external recipient")
+        #expect(disclosedView.recipientDisclosure.headline == "No planner configured")
     }
 }

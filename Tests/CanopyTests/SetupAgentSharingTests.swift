@@ -49,7 +49,7 @@ struct SetupAgentSharingTests {
         SetupAgentProvider.select(RouteCatalog.openRouterGPT41Mini(for: .planning), in: setup)
         setup.selectRoute(RouteCatalog.geminiFlash(for: .vision), for: .vision)
         setup.selectRoute(RouteCatalog.openAIWhisper(), for: .transcription)
-        #expect(SetupSharingDestinations(model: setup).chain == ["fake:demo"])
+        #expect(SetupSharingDestinations(model: setup).chain.isEmpty)
         #expect(SetupSharingDestinations(model: setup).remoteRecipients.isEmpty)
 
         setup.noRemoteSharing = false
@@ -62,8 +62,8 @@ struct SetupAgentSharingTests {
         setup.selectRoute(RouteCatalog.ollamaQwenVL(for: .verification), for: .verification)
         #expect(SetupSharingDestinations(model: setup).chain.last == "ollama:qwen2.5-vl")
 
-        SetupAgentProvider.select(RouteCatalog.fakeDemo(for: .planning), in: setup)
+        SetupAgentProvider.select(RouteCatalog.unconfigured(for: .planning), in: setup)
         #expect(setup.noRemoteSharing)
-        #expect(SetupSharingDestinations(model: setup).chain == ["fake:demo"])
+        #expect(SetupSharingDestinations(model: setup).chain.isEmpty)
     }
 }

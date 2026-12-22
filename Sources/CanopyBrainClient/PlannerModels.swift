@@ -14,9 +14,22 @@ public struct PlannerModelSelection: Codable, Equatable, Hashable, Sendable {
         guard parts.count == 2 else { return nil }
         let route = parts[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let model = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !route.isEmpty, !model.isEmpty, !model.contains(","),
+        guard !route.isEmpty, route != "fake", !model.isEmpty, !model.contains(","),
               !model.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return nil }
         self.init(routeID: route, modelID: model)
+    }
+
+    /// Strip retired simulation entries in memory. Preserve custom model IDs and order.
+    public static func runtimeChain(_ saved: String?) -> String {
+        (saved ?? "").split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && !isRetired($0) }
+            .joined(separator: ",")
+    }
+
+    public static func isRetired(_ spec: String) -> Bool {
+        spec.split(separator: ":", maxSplits: 1).first?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "fake"
     }
 
     public var providerSpec: String { "\(routeID):\(modelID)" }

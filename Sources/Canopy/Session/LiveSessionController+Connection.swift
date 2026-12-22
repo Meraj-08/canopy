@@ -64,14 +64,12 @@ extension LiveSessionController {
     private func connect(mode: BrainExecutionMode) async throws {
         try Task.checkCancellation()
         let autoStart = defaults.object(forKey: "canopy.autoStartBrain") as? Bool ?? true
-        let legacyChain = defaults.string(forKey: "canopy.providerChain") ?? "fake:demo"
         let savedCap = defaults.double(forKey: "canopy.maxSpendUSD")
         let maxSpendUSD = savedCap > 0 ? savedCap : self.maxUSD
         let localOnly = defaults.bool(forKey: "canopy.localOnly")
         let integrationRaw = defaults.string(forKey: "canopy.integrationMode") ?? ""
         let integrationMode = BrainIntegrationMode(rawValue: integrationRaw) ?? .canopyUsesPlanner
         let savedRouteDigest = defaults.string(forKey: "canopy.savedRouteDigest")
-        let expectedDigest = (savedRouteDigest?.isEmpty == false) ? savedRouteDigest : nil
         let preferred = integrationMode == .canopyUsesPlanner && !external ? preferredPlannerModel : nil
         let subscription = preferred.map(isSubscriptionModel) ?? false
         if let preferred, subscription, !isSupportedSubscriptionModel(preferred) {
@@ -82,7 +80,16 @@ extension LiveSessionController {
         }
         let fallback = preferred.flatMap(effectiveFallback(for:))
         let selectedProviders = preferred.map { [$0.providerSpec, fallback?.providerSpec].compactMap { $0 } }
-        let providerChain = selectedProviders?.joined(separator: ",") ?? legacyChain
+        let providerChain = selectedProviders?.joined(separator: ",") ?? configuredProviderChain
+        // A digest pinned to a retired route cannot match the filtered chain.
+        // Pin the exact provider echo instead, without updating the saved configuration.
+        let migrated = preferred == nil && ["canopy.providerChain", "canopy.preferredPlannerModel"].contains { key in
+            (defaults.string(forKey: key) ?? "").split(separator: ",")
+                .contains { PlannerModelSelection.isRetired(String($0)) }
+        }
+        let expectedDigest = !migrated && savedRouteDigest?.isEmpty == false ? savedRouteDigest : nil
+        let expectedProviders = selectedProviders ?? (migrated || providerChain.isEmpty
+            ? providerChain.split(separator: ",").map(String.init) : nil)
         let driveConsent = defaults.bool(forKey: "canopy.driveConsent")
         let confirmations = defaults.object(forKey: "canopy.confirmations") as? Bool ?? true
 
@@ -167,7 +174,7 @@ extension LiveSessionController {
                     micAuthorized: micEnabled,
                     screenAuthorized: screenCaptureEnabled, maxSpendUSD: maxSpendUSD,
                     localOnly: localOnly, integrationMode: integrationMode,
-                    expectedRouteDigest: expectedDigest, expectedProviders: selectedProviders, revokedTasks: revoked
+                    expectedRouteDigest: expectedDigest, expectedProviders: expectedProviders, revokedTasks: revoked
                 )
                 drivePause.acknowledge(revoked)
                 guard drivePause.revoked.isEmpty else {
@@ -196,7 +203,7 @@ extension LiveSessionController {
             if let echoedCap = handshake.maxSpendUSD, echoedCap > 0 {
                 self.maxUSD = echoedCap
             }
-            if expectedDigest == nil, let digest = handshake.routeDigest, !digest.isEmpty {
+            if !migrated, expectedDigest == nil, let digest = handshake.routeDigest, !digest.isEmpty {
                 defaults.set(digest, forKey: "canopy.savedRouteDigest")
             }
         }

@@ -104,7 +104,7 @@ enum CanopyDiagnosticIssue: String, Equatable, Hashable, Sendable {
         case .driveConsent:
             "Choose a non-Drive mode, or deliberately enable Drive mode in Settings before retrying. This setting is separate from Accessibility."
         case .plannerKey:
-            "Open Settings > API Keys and configure the credential required by the selected planner, or choose an available local or demo route. Keep credentials out of support reports."
+            "Open Settings > API Keys and configure the credential required by the selected planner, or choose an available local route. Keep credentials out of support reports."
         case .speechKey:
             "Check Voice in Settings or keep typing. Local speech requires no API key."
         case .plannerRoute:
@@ -260,7 +260,7 @@ struct CanopyDiagnosticInput {
         microphone: false,
         inputMonitoring: false
     )
-    var plannerRecipient = CanopyDiagnosticRecipient.demo
+    var plannerRecipient = CanopyDiagnosticRecipient.unavailable
     var plannerFallbackRecipient: CanopyDiagnosticRecipient?
     var speechRecipient = CanopyDiagnosticRecipient.localWhisper
     var microphoneEnabled = false
@@ -293,9 +293,9 @@ enum CanopyDiagnosticsModel {
         } else if let selected = liveSession.preferredPlannerModel {
             planner = recipient(routeID: selected.routeID, role: .planning)
         } else {
-            let chain = defaults.string(forKey: "canopy.providerChain") ?? "fake:demo"
+            let chain = liveSession.configuredProviderChain
             let first = chain.split(separator: ",").first.map(String.init) ?? ""
-            planner = PlannerModelSelection(providerSpec: first)
+            planner = first.isEmpty ? .unavailable : PlannerModelSelection(providerSpec: first)
                 .map { recipient(routeID: $0.routeID, role: .planning) } ?? .unknown
         }
         let fallback = liveSession.plannerFallback.map {

@@ -285,31 +285,6 @@ public enum RouteCatalog {
         )
     }
 
-    public static func fakeDemo(for role: RouteRole) -> RoleRouteConfiguration {
-        RoleRouteConfiguration(
-            role: role,
-            displayName: "Built-in Offline Simulation (fake:demo)",
-            providerSpec: "fake:demo",
-            endpoint: "in-process://canopy-dry-run",
-            modelID: "fake:demo",
-            modelVersion: "builtin-v2",
-            ownership: .builtInOffline,
-            expectedData: ["Typed request (local simulation only; never authorizes live actions)"],
-            costBasis: RouteCostDetail(basis: .zeroSimulation, summary: "$0.00 (offline simulation only)"),
-            fallbackDestinations: [],
-            isRemoteDestination: false,
-            supportsText: role != .transcription,
-            supportsVision: false,
-            supportsTranscription: false,
-            supportsStructuredOutput: role != .transcription,
-            readiness: RouteReadinessCheck(
-                status: .degraded,
-                reason: "Offline simulation only (fake:demo) — cannot authorize live actions.",
-                disclosedVersion: "builtin-v2"
-            )
-        )
-    }
-
     public static func localWhisper() -> RoleRouteConfiguration {
         RoleRouteConfiguration(
             role: .transcription,
@@ -549,7 +524,6 @@ public enum RouteCatalog {
         case .planning, .vision, .verification:
             [
                 unconfigured(for: role),
-                fakeDemo(for: role),
                 ollamaQwenVL(for: role),
                 ollamaLlamaText(for: role),
                 lmStudioQwenVL(for: role),
@@ -565,9 +539,9 @@ public enum RouteCatalog {
     public static func defaultRoutes() -> [RouteRole: RoleRouteConfiguration] {
         [
             .transcription: localWhisper(),
-            .planning: fakeDemo(for: .planning),
+            .planning: unconfigured(for: .planning),
             .vision: unconfigured(for: .vision),
-            .verification: fakeDemo(for: .verification),
+            .verification: unconfigured(for: .verification),
         ]
     }
 }

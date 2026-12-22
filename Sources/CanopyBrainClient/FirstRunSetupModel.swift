@@ -413,6 +413,10 @@ public final class FirstRunSetupModel: ObservableObject {
         return Data(SHA256.hash(data: data ?? Data()))
     }
 
+    nonisolated private static func restoredRoute(_ route: RoleRouteConfiguration) -> RoleRouteConfiguration {
+        PlannerModelSelection.isRetired(route.providerSpec) ? RouteCatalog.unconfigured(for: route.role) : route
+    }
+
     public func beginSetup(autoResume: Bool = false) {
         guard baseline == nil else { return }
         self.autoResume = autoResume
@@ -423,7 +427,7 @@ public final class FirstRunSetupModel: ObservableObject {
               draft.baseline == baseline,
               RouteRole.allCases.allSatisfy({ draft.routes[$0]?.role == $0 }) else { return }
         self.autoResume = draft.autoResume
-        roleRoutes = draft.routes
+        roleRoutes = draft.routes.mapValues(Self.restoredRoute)
         integrationMode = BrainIntegrationMode(rawValue: draft.mode) ?? .canopyUsesPlanner
         noRemoteSharing = draft.localOnly
         maxSpendUSD = draft.cap
@@ -571,7 +575,7 @@ public final class FirstRunSetupModel: ObservableObject {
         if let rawRoutes = defaults.data(forKey: Self.roleRoutesDefaultsKey),
            let decodedRoutes = try? JSONDecoder().decode([RouteRole: RoleRouteConfiguration].self, from: rawRoutes),
            decodedRoutes.count == RouteRole.allCases.count {
-            self.roleRoutes = decodedRoutes
+            self.roleRoutes = decodedRoutes.mapValues(Self.restoredRoute)
         } else {
             self.roleRoutes = RouteCatalog.defaultRoutes()
         }
@@ -708,7 +712,7 @@ public final class FirstRunSetupModel: ObservableObject {
             }
             specs.append(spec)
         }
-        return specs.isEmpty ? "fake:demo" : specs.joined(separator: ",")
+        return PlannerModelSelection.runtimeChain(specs.joined(separator: ","))
     }
 
     /// Validates that the running brain echoed the exact configuration, spend cap, and digest.
@@ -928,6 +932,8 @@ public final class FirstRunSetupModel: ObservableObject {
 
         // Speech is optional and confirmed separately at capture. Legacy transcription
         // metadata must neither block typing nor identify an active audio destination.
+        // Direct commands need neither planning nor verification from a model.
+        let directOnly = legacyProviderChainString.isEmpty
         for role in RouteRole.allCases where role != .transcription {
             let route = roleRoutes[role] ?? RouteCatalog.unconfigured(for: role)
             let itemStatus: PreflightItemStatus
@@ -945,7 +951,8 @@ public final class FirstRunSetupModel: ObservableObject {
                 itemStatus = .warning
                 fix = "Simulation or fallback active; select a verified local or API model for live tasks."
             case .unconfigured:
-                itemStatus = role == .vision && !inputPreferences.screenImagesOptIn ? .warning : .blocked
+                let optional = role == .vision ? !inputPreferences.screenImagesOptIn : directOnly
+                itemStatus = optional ? .warning : .blocked
                 fix = "Choose a route for \(role.title.lowercased()) in Step 2."
             case .blocked:
                 itemStatus = .blocked
@@ -983,7 +990,7 @@ public final class FirstRunSetupModel: ObservableObject {
     private func currentPracticeConnectionKind() -> PracticeConnectionKind {
         if case .verified(let hs) = handshakeState,
            let planning = roleRoutes[.planning],
-           planning.ownership != .builtInOffline {
+           !planning.providerSpec.isEmpty, planning.ownership != .builtInOffline {
             return .liveAuthenticatedBrain(sessionID: hs.sessionID)
         }
         return .simulationDryRun

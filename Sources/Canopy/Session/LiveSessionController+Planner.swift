@@ -15,8 +15,8 @@ extension LiveSessionController {
         }
         if let chosen = preferredPlannerModel ?? plannerSwitch.active { return chosen.providerSpec }
         // Surface a catalog selection without displaying arbitrary custom endpoint text.
-        let first = defaults.string(forKey: "canopy.providerChain")?.split(separator: ",").first
-        return RouteCatalog.options(for: .planning).first { !$0.providerSpec.isEmpty && $0.providerSpec == first.map(String.init) }?.providerSpec
+        guard let first = configuredProviderChain.split(separator: ",").first else { return "No planner configured" }
+        return RouteCatalog.options(for: .planning).first { !$0.providerSpec.isEmpty && $0.providerSpec == String(first) }?.providerSpec
             ?? "Configured route"
     }
 

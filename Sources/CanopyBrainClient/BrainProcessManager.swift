@@ -288,7 +288,7 @@ public actor BrainProcessManager {
         repoRoot: URL,
         host: String = "127.0.0.1",
         port: Int = 8765,
-        providerChain: String = "fake:demo",
+        providerChain: String = "",
         maxSpendUSD: Double = 2.0,
         localOnly: Bool = false,
         pythonExecutable: String? = nil,
@@ -315,9 +315,11 @@ public actor BrainProcessManager {
         } else {
             executable = resolveRuntimePython(in: repoRoot) ?? "/usr/bin/env"
         }
-        var args: [String] = executable == "/usr/bin/env"
-            ? ["python3", "-m", "canopy_brain.cli", "serve", "--host", host, "--port", "\(port)", "--provider", providerChain, "--max-cost", String(format: "%.6f", effectiveCap)]
-            : ["-m", "canopy_brain.cli", "serve", "--host", host, "--port", "\(port)", "--provider", providerChain, "--max-cost", String(format: "%.6f", effectiveCap)]
+        let providerChain = PlannerModelSelection.runtimeChain(providerChain)
+        var args = executable == "/usr/bin/env" ? ["python3"] : []
+        args += ["-m", "canopy_brain.cli", "serve", "--host", host, "--port", "\(port)"]
+        if !providerChain.isEmpty { args += ["--provider", providerChain] }
+        args += ["--max-cost", String(format: "%.6f", effectiveCap)]
         if localOnly {
             args.append("--local-only")
         }

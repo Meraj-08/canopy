@@ -209,8 +209,7 @@ enum SetupModelRecommendationEngine {
         evidence: SetupLocalEvidence,
         options: [RoleRouteConfiguration] = RouteCatalog.options(for: .planning)
     ) -> SetupRecommendationResult {
-        let actionableOptions = options.filter { !$0.providerSpec.isEmpty }
-        let assessed = actionableOptions.map { route in
+        let assessed = options.map { route in
             assess(route: route, noRemoteSharing: noRemoteSharing, evidence: evidence)
         }
         let sorted = assessed.sorted { lhs, rhs in
@@ -219,13 +218,13 @@ enum SetupModelRecommendationEngine {
         }
 
         let fallback = assess(
-            route: RouteCatalog.fakeDemo(for: .planning),
+            route: RouteCatalog.unconfigured(for: .planning),
             noRemoteSharing: noRemoteSharing,
             evidence: evidence
         )
         let primary = sorted.first ?? fallback
         let alternatives = Array(sorted.dropFirst())
-        let hasExplicitSavedChoice = !currentRoute.providerSpec.isEmpty && currentRoute.providerSpec != "fake:demo"
+        let hasExplicitSavedChoice = !currentRoute.providerSpec.isEmpty
 
         return SetupRecommendationResult(
             primary: primary,
@@ -245,7 +244,7 @@ enum SetupModelRecommendationEngine {
         let memGB = evidence.physicalMemoryGB
 
         // 1. Offline scripted baseline (always works with zero keys or network).
-        if provider == .fake {
+        if route.providerSpec.isEmpty {
             var reasons = ["Runs scripted local responses immediately with no API key or network."]
             if noRemoteSharing {
                 reasons.append("Matches your local-only privacy setting.")
