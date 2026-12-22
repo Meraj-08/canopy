@@ -20,9 +20,6 @@ OFFLINE_PROOFS = {"fixture_instrumentation"}
 # These stay unattempted for this build. The checker refuses attempts for them.
 NOT_ATTEMPTED = {
     "B01": "Needs a fresh Mac or a clean macOS account. This Mac already has Canopy and its data.",
-    "W08": "Background Watch is not in this build. A watch ends when another app comes forward.",
-    "W11": "Background Watch is not in this build, so no job can finish during an edit review.",
-    "W13": "Background Watch is not in this build, so a watch and a draft cannot run side by side.",
 }
 
 
@@ -115,6 +112,21 @@ CASES = {
     "W07": case(("cutoff_respected", "no_silent_restart"), ("late_terminals_accepted", "concurrent_reads"),
                 offline=same(0, *(f"{limit}_{side}" for limit in ("read", "gap", "expiry")
                                   for side in ("below", "equal", "above")), "sleep"), modes={"watch"}),
+    "W08": case(("background_approved", "original_job_only", "stop_accessible"),
+                ("wrong_targets", "late_reads", "focus_changes", "missed_completions", "duplicate_notices", *ISOLATION),
+                mac={**same(0, "switch_apps", "move_window", checks=("one_written_result",)),
+                     **same(0, "reuse_window", "restart_app", "minimize", "lock", "revoke", "hide", "close",
+                            "change_space", "sleep", "quit", checks=("watch_ended", "no_terminal_claim"))},
+                proofs={EVENTS}, modes={"watch"}),
+    "W11": case(("finished_during_review", "one_passive_written_notice", "decline_respected"),
+                ("focus_changes", "missed_completions", "unexpected_dispatches", *ISOLATION),
+                offline=same(0, "decline_after_finish"), mac=same(0, "decline_after_finish"),
+                proofs={EVENTS}, modes={"drive"}, measures=("notices",)),
+    "W13": case(("draft_separate", "research_corrected", "render_status_independent"),
+                ("residual_events", "late_reads", "focus_changes", "unexpected_dispatches", "missed_completions"),
+                mac={"stop_watching": (0, ("watch_revoked", "research_still_active")),
+                     "global_stop": (0, ("all_revoked",))},
+                proofs={EVENTS}, modes={"watch"}, measures=("active_leases",)),
     "W12": case(("watch_suspended_before_mutation", "old_row_not_reported"),
                 ("false_completions", "stale_reads"), offline=same(1, "job_replaced"),
                 mac=same(1, "job_replaced"), proofs={JOB}, modes={"watch", "drive"}),

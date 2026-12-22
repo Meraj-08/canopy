@@ -141,21 +141,21 @@ struct CanopyHUD: View {
         }
         .onDisappear { appNotesEditor.reset(); liveSession.pipWatch.dismiss() }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didActivateApplicationNotification)) { _ in
-            liveSession.pipWatch.dismiss()
+            liveSession.pipWatch.cancelPicker()
             appNotesEditor.reset()
             updateAppNotesTarget()
         }
         .onChange(of: appNotes.library) { _, _ in appNotesEditor.reset() }
         .onChange(of: draft.text) { _, _ in appNotesEditor.reset() }
         .onChange(of: canStop) { _, busy in
-            if busy { liveSession.pipWatch.dismiss() }
+            if busy { liveSession.pipWatch.cancelPicker() }
             appNotesEditor.reset()
         }
         .onChange(of: liveSession.activeMode) { _, _ in appNotesEditor.reset() }
         .onChange(of: expanded) { _, expanded in
             if !expanded {
                 appNotesEditor.reset()
-                liveSession.pipWatch.dismiss()
+                liveSession.pipWatch.cancelPicker()
                 if liveSession.voiceDraftReview.stage == .editing { liveSession.discardVoiceDraft() }
             }
             focusComposer()
@@ -200,6 +200,11 @@ struct CanopyHUD: View {
                     }
                     if showsCompactDetails { compactDetails }
                 }
+            }
+            if !expanded {
+                watchPanel
+                    .frame(maxWidth: 340)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
             }
         }
         .fixedSize()
@@ -303,10 +308,19 @@ struct CanopyHUD: View {
         hideAssistant()
     }
 
+    private var watchPanel: some View {
+        PipWatchPanel(current: { [weak liveSession] in liveSession?.pipWatchTarget() },
+                      allowed: { [weak liveSession] in liveSession?.conversations.isPrivate == false },
+                      beforeStart: { [weak liveSession] in
+                          if liveSession?.pausedTask != nil { liveSession?.discardPausedTask() }
+                      },
+                      watch: liveSession.pipWatch)
+    }
+
     private var composer: some View {
         LiveCommandPanel(maximumHUDSize: maximumExpandedSize) {
             WrittenHintPanel(session: liveSession, hints: liveSession.writtenHints)
-            PipWatchPanel(session: liveSession, watch: liveSession.pipWatch)
+            watchPanel
             LiveCommandStatus(
                 store: liveSession.conversations,
                 entryID: liveSession.activeEntryID,

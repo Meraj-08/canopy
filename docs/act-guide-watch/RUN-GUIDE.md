@@ -67,9 +67,9 @@ after the next rebuild.
 
 - An attempt counts only when it was run on the real build with evidence captured
   during the run. A blocked or failed first attempt stays in the record.
-- `check-act-guide-watch.py` accepts attempts for every case except **B01, W08, W11 and
-  W13**. It always reports those four as not attempted, with the reason, and refuses
-  attempts for them.
+- `check-act-guide-watch.py` accepts attempts for every case except **B01**.
+  W08, W11 and W13 stay not attempted until live evidence is recorded. They still block
+  complete coverage.
 - B00, A01, W01 and W06 keep their original rules. Each other case has named scenarios,
   ordered criteria and counts that must be zero (`scripts/act-guide-watch-cases.py`). A
   verified result needs all of these:
@@ -81,7 +81,7 @@ after the next rebuild.
 - If a live run cannot show a count, such as `late_reads`, record the attempt as `uncertain`
   with reason `not_measured`.
 - `--schema` prints the format. `--recorded` fails until every scenario has a clean recorded
-  result: 159 in total. **Recorded does not mean passed.** A refusal or failure counts as
+  result: 175 in total. **Recorded does not mean passed.** A refusal or failure counts as
   recorded. `coverage` in the output lists what is missing.
 - Its `--gate` needs at least 30 eligible first attempts per setup: 27 of 30 verified for
   TextEdit, 29 of 30 for Watch, for each of success, failure and cancellation. One pass
@@ -97,9 +97,9 @@ after the next rebuild.
 | Group | Cases | Sends data or costs money | User present |
 | --- | --- | --- | --- |
 | A. Offline | A08 A10 R01 R02 W01 W04 W07 W10 (8) | No | No |
-| B. Live, no hosted model | A02 A03 A06 A07 A09 A11 G01 G02 G03 W02 W03 W05 W06 W12 (14) | No, on the Demo route | Yes |
-| C. Live, hosted model | B00 A01 A04 A05 W09 B02 B03 (7) | **Yes** | Yes |
-| D. Not attempted on this build | B01 W08 W11 W13 (4) | Not run | Not run |
+| B. Live, no hosted model | A02 A03 A06 A07 A09 A11 G01 G02 G03 W02 W03 W05 W06 W08 W11 W12 (16) | No, on the Demo route | Yes |
+| C. Live, hosted model | B00 A01 A04 A05 W09 W13 B02 B03 (8) | **Yes** | Yes |
+| D. Not attempted on this build | B01 (1) | Not run | Not run |
 
 Many cases say "Offline + Mac". The offline half can use the group A commands. The case
 is complete only when the Mac half has also been run.
@@ -216,8 +216,7 @@ document opened by hand, containing nothing private.
 - **Evidence:** 0 notices from A, one from B, and no reads after the watch ends. The delayed read is simulated offline (`revokingInFlightReadRemovesObserverAndFencesReplacement`).
 
 ### W05 Language
-- **Needs:** Accessibility, Microphone, a local Whisper model, a running job to watch. Start the app with `CANOPY_PIP_WATCH_INTENT=1`, otherwise typed watch requests are not recognised:
-  `CANOPY_PIP_WATCH_INTENT=1 dist/Canopy.app/Contents/MacOS/Canopy`
+- **Needs:** Accessibility, Microphone, a local Whisper model, a running job to watch. Typed requests are enabled by default.
 - **Steps:** Type, then speak and review: `tell me if the export fails`, `अगर एक्सपोर्ट फेल हो जाए तो मुझे बताना`, `agar export fail ho toh bata dena`. Add a negation (`don't watch the export`) and a correction. Use **local** speech to text only.
 - **Evidence:** Transcript and chosen job/outcome per language. No watch starts without **Start watching**. Unclear requests ask for clarification.
 
@@ -225,6 +224,22 @@ document opened by hand, containing nothing private.
 - **Needs:** Accessibility and real apps with short disposable jobs. DaVinci Resolve is installed here; whether its status labels can be read is unknown. The watch accepts only whole labels such as "Exporting", "Export complete" or "Export failed".
 - **Steps:** Keep the app in front and the panel open. Watch one job through success, one through failure and one through cancellation. A download uses the network but no model provider.
 - **Evidence:** macOS, app version and build, the job's real result checked in the app or file system, notice time and missed notices. An unreadable status is recorded as unsupported. Watch has no label for a cancelled job, so expect cancellation to be unsupported.
+
+### W08 Background scope
+- Pass the Watch control, confirm background access with Start, and switch to another app.
+  In separate runs switch apps and move the original window. Finish the job behind the other app.
+  Require exactly one written result for the original job. Check that Stop watching stays available.
+- In fresh runs reuse the window, restart the app, minimize, lock, revoke permission, hide,
+  close, switch Spaces, sleep and quit the watched app. Require an ended watch without a job claim.
+- Correlate the independent event log with job IDs, window ownership, frontmost app and reads.
+  Count focus changes caused by Watch, missed completions, duplicates, wrong targets and late reads.
+  If a count cannot be measured, record uncertainty. Do not infer zero from silence.
+
+### W11 Review overlap
+- Record fixture and Mac separately. Start a delayed export, switch to TextEdit and leave an edit
+  review pending. Finish the job during review, then decline. The independent event log must show
+  one passive written notice, unchanged focus, an independent decline and no dispatch.
+  Isolation counts cover Watch only.
 
 ### W12 Shared target
 - **Needs:** As W02, plus Drive.
@@ -273,6 +288,13 @@ and the user's explicit agreement to the route.
 - **Steps:** Run the pinned tasks in random order and keep every trial.
 - **Evidence:** First-attempt success, eligible coverage, interventions, median and p95. **Most requests of any case.**
 
+### W13 Independent lifetimes
+- With consent for hosted research, watch a disposable render, draft a reply elsewhere and
+  correct the research request. In separate runs press Stop watching and global Stop.
+  Record the independent event log, draft and render state, residual events and active leases
+  immediately after stopping. Only research remains active after scoped Stop (one lease).
+  Global Stop leaves zero. Do not send the draft.
+
 ## Group D: not attempted on this build
 
 The checker lists these as not attempted with the reason, and refuses attempts for them.
@@ -281,10 +303,6 @@ A later build or a clean Mac needs a rule change in `scripts/act-guide-watch-cas
 | Case | What is missing | What it would take |
 | --- | --- | --- |
 | **B01** Setup and footprint | A fresh Mac or clean macOS account. This Mac already has the app and its data. | A clean account. Then grant permissions, run `scroll down` in Background on the Demo route, and time setup to first verified action. No model, no cost. User present. Record bytes installed and every failed attempt. |
-| **W08** Background scope | Background Watch is not in this build. The watch ends when another app comes forward. | A build with background Watch. |
-| **W11** Review overlap | The same. Other work closes the watch, so a job cannot finish during an edit review. | As W08. |
-| **W13** Independent lifetimes | The same, and the research part needs a hosted model. | As W08, and the user's agreement: the research part sends data and may cost money. |
-
 ## Planner routes
 
 Checked on 22 December 2026 with the brain's own `subscription status` command and the
