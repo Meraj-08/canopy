@@ -450,6 +450,21 @@ class ExternalClaudeTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(result.external_agent_mcp, exp_ext)
 
     @patch.object(mod, "_SYSTEM_BIN_DIRS", ())
+    async def test_missing_helpers_explain_supported_install_location(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            mcp = AsyncMock(spec=CanopyMCPServer)
+            mcp.availability.return_value = {"native": "unavailable"}
+            for name, code in (("claude", "binary_missing"), ("claude-agent-acp", "acp_adapter_missing")):
+                report = await mod.inspect_status(
+                    opt_in=True, home=home, env={}, check_auth=False, attach_mcp_requested=False,
+                    managed_settings_path=home / "none", mcp_server=mcp)
+                self.assertEqual(report["code"], code)
+                for phrase in (name, "~/.local/bin", "PATH", "Node"):
+                    self.assertIn(phrase, report["detail"])
+                _write_executable(home / ".local/bin" / name, "fixture")
+
+    @patch.object(mod, "_SYSTEM_BIN_DIRS", ())
     async def test_status_verifies_mcp_independently_of_missing_cli_and_sign_in(self):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)

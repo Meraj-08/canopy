@@ -144,6 +144,13 @@ def is_opt_in_enabled(*, opt_in: bool = False, env: Mapping[str, str] | None = N
     return raw in {"1", "true", "yes", "on"}
 
 
+def _missing_helper(name: str) -> str:
+    return (
+        f"Canopy couldn't find `{name}`. Install it in ~/.local/bin or a supported system directory. "
+        "Canopy doesn't search your shell's PATH or custom Node version directories."
+    )
+
+
 def _account_home() -> Path | None:
     """Use the OS account directory, independent of the launcher's HOME."""
     try:
@@ -517,7 +524,7 @@ async def inspect_auth_status(
             auth_method=None,
             subscription_type=None,
             code="binary_missing",
-            detail="Claude Code CLI (`claude`) was not found on this machine.",
+            detail=_missing_helper("claude"),
         )
 
     runner = command_runner or _default_command_runner
@@ -607,7 +614,7 @@ async def login_official(
     if not resolved:
         raise ExternalClaudeError(
             "binary_missing",
-            "Install Claude Code locally (`claude`) before starting sign-in.",
+            _missing_helper("claude"),
         )
     argv = build_login_command(resolved, method=method)
     child_env = build_external_agent_env(claude_binary=resolved, base_env=env)
@@ -678,7 +685,7 @@ async def inspect_status(
             auth_method=None,
             subscription_type=None,
             code="binary_missing",
-            detail="Claude Code CLI (`claude`) was not found on this machine.",
+            detail=_missing_helper("claude"),
         )
     else:
         auth = ClaudeAuthStatus(
@@ -694,10 +701,10 @@ async def inspect_status(
         detail = "Local opt-in is disabled by default. Enable it explicitly to use Claude Code as an external agent."
     elif not resolved_claude:
         code = "binary_missing"
-        detail = "Install Claude Code (`claude`) on this machine to launch the external agent."
+        detail = _missing_helper("claude")
     elif not resolved_acp:
         code = "acp_adapter_missing"
-        detail = "Install `claude-agent-acp` in ~/.local/bin or a supported system directory to run ACP sessions."
+        detail = _missing_helper("claude-agent-acp")
     elif auth.authenticated is None:
         code, detail = auth.code, auth.detail
     elif auth.authenticated is False:
@@ -1063,7 +1070,7 @@ class ClaudeExternalACPSession:
         if not self.claude_binary:
             raise ExternalClaudeError(
                 "binary_missing",
-                "Install Claude Code (`claude`) locally before starting an ACP session.",
+                _missing_helper("claude"),
             )
 
         self.acp_command = resolve_acp_adapter(
@@ -1074,7 +1081,7 @@ class ClaudeExternalACPSession:
         if not self.acp_command:
             raise ExternalClaudeError(
                 "acp_adapter_missing",
-                "Install `claude-agent-acp` in ~/.local/bin or a supported system directory.",
+                _missing_helper("claude-agent-acp"),
             )
 
         # Verify Canopy MCP availability independently of sign-in and ACP init.
