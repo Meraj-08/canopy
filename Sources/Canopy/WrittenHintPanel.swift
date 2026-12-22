@@ -3,7 +3,8 @@ import SwiftUI
 
 @MainActor
 final class WrittenHintController: ObservableObject {
-    @Published var question = ""
+    @Published var question = "" { didSet { blocked = false } }
+    @Published private(set) var blocked = false
     @Published var presented = false
     @Published private(set) var request: UUID?
     @Published private(set) var result: String?
@@ -13,6 +14,10 @@ final class WrittenHintController: ObservableObject {
         let reviewed = question
         guard presented, request == nil, result == nil, session.writtenHintsAllowed,
               WrittenHint.validQuestion(reviewed) else { return }
+        guard RequestGuard.allows(reviewed) else {
+            blocked = true
+            return
+        }
         let id = UUID()
         request = id
         pending = Task { [weak self, weak session] in
@@ -60,7 +65,9 @@ struct WrittenHintPanel: View {
                                 .disabled(hints.request != nil)
                             if hints.request == nil {
                                 Text("\(hints.question.utf8.count) / 512 bytes").font(.caption)
-                                if !WrittenHint.validQuestion(hints.question) {
+                                if hints.blocked {
+                                    Text(RequestGuard.refusal).font(.caption)
+                                } else if !WrittenHint.validQuestion(hints.question) {
                                     Text("Enter one line of up to 512 bytes without control or invisible formatting characters.")
                                         .font(.caption)
                                 }
