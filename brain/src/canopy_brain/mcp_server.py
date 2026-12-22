@@ -9,8 +9,6 @@ from pathlib import Path
 import sys
 from typing import Any
 
-from .instant import match_instant_command
-
 
 def _tool(name: str, description: str, *fields: str) -> dict[str, Any]:
     return {
@@ -22,11 +20,6 @@ def _tool(name: str, description: str, *fields: str) -> dict[str, Any]:
     }
 
 
-PREVIEW = [
-    _tool("canopy_run_task", "Simulate locally without desktop access.", "text"),
-    _tool("canopy_observe", "Check simulation mode."),
-    _tool("canopy_budget", "Check simulation spend."),
-]
 PAIRED = [
     _tool("canopy_run_task", "Request local review. Reuse request_id only for identical retries.", "text", "request_id"),
     _tool("canopy_task_status", "Check your own task.", "task_id"),
@@ -38,7 +31,7 @@ class CanopyMCPServer:
     def __init__(self, session: object | None = None, *, token: str | None = None) -> None:
         # Legacy callers can still pass a session. Never expose it, even for reads.
         self._token = os.getenv("CANOPY_MCP_TOKEN", "") if token is None else token
-        self._tools = PAIRED if self._token else PREVIEW
+        self._tools = PAIRED if self._token else []
 
     async def _exchange(self, request: dict[str, str]) -> dict[str, str]:
         path = Path.home() / "Library/Application Support/Canopy/Writer/goals.sock"
@@ -134,12 +127,6 @@ class CanopyMCPServer:
             raise ValueError("Unsupported tool or arguments")
         if not all(isinstance(value, str) and value.strip() for value in args.values()):
             raise ValueError("Expected nonempty strings")
-        if not self._token:
-            if name == "canopy_run_task":
-                match = match_instant_command(args["text"])
-                return {"simulation": True, "route": "instant" if match else "preview",
-                        "language": match.language if match else None}
-            return {"simulation": True, "mode": "dry-run", "spent_usd": 0}
         if name == "canopy_run_task":
             return await self._exchange({"operation": "submit", "text": args["text"], "requestID": args["request_id"]})
         operation = "cancel" if name == "canopy_stop" else "status"

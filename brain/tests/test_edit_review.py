@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from canopy_brain.providers import ProviderSpec
 from canopy_brain.commands import parse_command
 from canopy_brain.protocol import AXElement, Envelope, ExecutionMode, make_owner_proof
 from canopy_brain.server import CanopyBrainServer
@@ -20,7 +21,7 @@ class ReviewFixture(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.incoming = asyncio.Queue()
         self.outgoing = asyncio.Queue()
-        self.server = CanopyBrainServer(owner_token=self.owner_token, **self.server_options)
+        self.server = CanopyBrainServer(providers=[ProviderSpec("ollama", "fixture")], owner_token=self.owner_token, **self.server_options)
         self.handle = asyncio.create_task(self.server.handle_connection(self))
         self.addAsyncCleanup(self.close)
         self.sid = None

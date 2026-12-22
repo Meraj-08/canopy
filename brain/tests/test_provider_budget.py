@@ -25,7 +25,7 @@ class ProviderBudgetTests(unittest.TestCase):
 
     def test_report_distinguishes_estimates_from_verified_billing(self) -> None:
         budget = BudgetGuard()
-        reservation = budget.reserve("openai", 100, 100)
+        reservation = budget.reserve("openai", 100, 100, model="gpt-5")
         budget.mark_pending(reservation)
 
         report = budget.report()
@@ -76,5 +76,5 @@ class ProviderBudgetTests(unittest.TestCase):
                 self.assertEqual(session.budget.max_usd, effective)
                 if effective == 0:
                     with self.assertRaises(BudgetExceededError):
-                        session.budget.reserve("openai", 100, 100)
+                        session.budget.reserve("openai", 100, 100, model="gpt-5")
                     self.assertEqual(session.budget.reserved_usd, 0)

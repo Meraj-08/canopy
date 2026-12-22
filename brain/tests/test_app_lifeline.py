@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parents[1] / "src"
-SERVE = [sys.executable, "-m", "canopy_brain.cli", "serve", "--provider", "fake:demo", "--port"]
+SERVE = [sys.executable, "-m", "canopy_brain.cli", "serve", "--port"]
 # Stands in for Canopy: launches the brain with a pipe, prints its PID, then hangs until it is killed.
 APP = """
 import subprocess, sys, time

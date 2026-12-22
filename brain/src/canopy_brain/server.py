@@ -239,7 +239,7 @@ class BrainSession:
         self.voice_v1 = False
         self.pending_effect: PendingEffect | None = None
 
-        specs = providers or [parse_provider_spec("fake:demo")]
+        specs = providers or []
         self.egress = egress if egress is not None else EgressPolicy(local_only_mode=local_only)
         if local_only:
             self.egress.local_only_mode = True
@@ -1092,6 +1092,12 @@ class BrainSession:
                             input_tokens=b.input_tokens + b.reserved_tokens, output_tokens=b.output_tokens)
         return task, self.route_digest(), usage, self.session_id, *task.checkpoint_target
 
+    def _no_model(self, task: TaskRecord) -> dict:
+        task.status = "blocked"
+        task.summary = "Pip needs a model. Connect a model to continue."
+        return {"task": task.to_dict(), "results": [], "route": "planner",
+                "provider_error": "no_model", "budget": self.budget.report()}
+
     async def resume_task(self, saved: tuple | None, request: str) -> dict:
         def blocked():
             return dict(task=dict(status="blocked", summary="Cannot safely resume. Check the target and remaining work."))
@@ -1106,6 +1112,8 @@ class BrainSession:
                 or self.has_secure_control() or self.observation_invalidated.is_set()
                 or self.scan_status != "complete" or self.transient_layer):
             return blocked()
+        if not self.router.specs:
+            return self._no_model(task)
         goal = task.text
         if request.strip().casefold() != "resume":
             correction = re.fullmatch(r"actually,? +(.+)", request.strip(), re.I)
@@ -1204,6 +1212,9 @@ class BrainSession:
                     "results": results,
                     "budget": self.budget.report(),
                 }
+
+        if not self.router.specs:
+            return self._no_model(task)
 
         # Only the preview path may use a complete batch from the model.
         if self.mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND):
@@ -1393,7 +1404,7 @@ class CanopyBrainServer:
     ) -> None:
         self.host = host
         self.port = port
-        self.providers = providers or [parse_provider_spec("fake:demo")]
+        self.providers = providers or []
         if validate_subscription_chain(self.providers):
             if host not in LOOPBACK_HOSTS:
                 raise ValueError("Subscription server routes require a loopback host.")
@@ -1511,6 +1522,7 @@ class CanopyBrainServer:
             "local_only": session.local_only,
             "integration_mode": session.integration_mode,
             "providers": [s.full_name for s in session.router.specs],
+            **({"provider_error": "no_model"} if not session.router.specs else {}),
             "route_digest": digest,
             "capabilities": ["ax.elements", "ax.verify", "routines", "privacy.shield", "budget.guard"],
         }
