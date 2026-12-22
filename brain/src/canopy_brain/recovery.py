@@ -304,9 +304,7 @@ class _LiveTurn:
 
         def audit(name: str) -> None:
             if name.partition(":")[0] not in SUBSCRIPTION_ROUTES:
-                self.session.privacy.record_egress(provider=name, redactions=redactions,
-                                                   frame_included=frame is not None,
-                                                   target_app=app, char_count=len(prompt))
+                self.session.audit_task(name, redactions, frame, app, prompt)
 
         system = GENERAL_SYSTEM if self.session.general_act else SYSTEM
         if frame and self.session.can_review_gesture():

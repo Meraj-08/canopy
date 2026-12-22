@@ -309,8 +309,7 @@ async def verify_goal(session: BrainSession, goal: str, receipts: list[dict],
     provider, verdict, latency = await session.router.stream_plan(
         system=REVIEW, prompt=prompt, frame_jpeg=frame, role="verification")
     if provider.partition(":")[0] not in SUBSCRIPTION_ROUTES:
-        session.privacy.record_egress(provider=provider, redactions=redactions, frame_included=frame is not None,
-                                      target_app=session.active_app, char_count=len(prompt))
+        session.audit_task(provider, redactions, frame, session.active_app, prompt)
     return (not provider.startswith("fake:") and len(verdict) == 1 and
             verdict[0].strip().lower() == "complete"), latency
 
