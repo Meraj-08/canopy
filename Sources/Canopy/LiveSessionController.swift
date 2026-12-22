@@ -91,7 +91,9 @@ final class LiveSessionController: ObservableObject {
     @Published var statusLine: String = "Ready"
     @Published var costBasis: BudgetReport.CostBasis?
     @Published var spentUSD: Double = 0.0
-    @Published var maxUSD: Double = 2.0
+    @Published var maxUSD: Double = 2.0 {
+        didSet { if maxUSD != oldValue { pendingReply?.cancel() } }
+    }
     @Published var redactionCount: Int = 0
     @Published var connectionState: BrainConnectionState = .disconnected
 
@@ -100,7 +102,13 @@ final class LiveSessionController: ObservableObject {
     @Published var lastGoalText: String = ""
     @Published var verifiedActions: [ClaudeHandoffActionRecord] = []
     @Published var unresolvedActions: [ClaudeHandoffActionRecord] = []
-    @Published var preferredPlannerModel: PlannerModelSelection?
+    var pendingReply: Task<ModelReplyProof, Error>?
+    @Published var sharingRevision = UUID() {
+        didSet { pendingReply?.cancel() }
+    }
+    @Published var preferredPlannerModel: PlannerModelSelection? {
+        didSet { if preferredPlannerModel != oldValue { revokeTextChoice() } }
+    }
     @Published var plannerFallback: PlannerModelSelection?
     @Published var connectedProviders: [String] = []
 
@@ -251,6 +259,7 @@ final class LiveSessionController: ObservableObject {
         let configuredPairs = defaults === UserDefaults.standard ? ProcessInfo.processInfo.environment["CANOPY_MCP_PAIRS"]
             .map { Set($0.split(separator: ",").map(String.init)) } ?? [] : []
         self.staticMCPPairs = configuredPairs
+        if activeTextChoice == nil { revokeTextChoice() }
         voiceChoice.beforeChange = { [weak self] in
             guard let self else { return }
             if self.micEnabled { self.emergencyStop(reason: "Voice selection changed") }

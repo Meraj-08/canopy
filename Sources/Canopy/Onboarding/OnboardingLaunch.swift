@@ -17,9 +17,24 @@ final class OnboardingLaunch: ObservableObject {
     var close: () -> Void = {}
     var settings: () -> Void = {}
     var reopen: () -> Void = {}
-    var service: ModelConnectionService?
+    var lookup: ((ModelAccountCheck?, ModelAccountCheck?) async throws -> ModelConnectionReport)?
+    // Only an independently authenticated fixed-sentence check can provide this result.
+    // Keep task preferences out of the provider request.
+    var checkReply: ((PlannerModelSelection, UUID, Bool) async throws -> ModelReplyProof)?
+    var agreement: OnboardingChoice?
+    var agreementRevision: UUID?
     var scan: Task<Void, Never>?
     var scanID = UUID()
+    var verifiedRevision: UUID?
+
+    private func validateModel() {
+        guard screen.task.hasModel else { return }
+        if verifiedRevision != session.sharingRevision ||
+            (session.preferredPlannerModel.flatMap(ModelTextChoice.company(for:)) != nil &&
+             session.activeTextChoice == nil) {
+            screen.task.hasModel = false
+        }
+    }
 
     // Called before constructing the session, which reads compatibility keys.
     static func prepare(defaults: UserDefaults, prior: Bool, manual: Bool = false) -> OnboardingState? {
@@ -60,6 +75,7 @@ final class OnboardingLaunch: ObservableObject {
     }
 
     func refresh() {
+        validateModel()
         let current = snapshot()
         let history = PermissionGrantHistory(defaults: store.defaults)
         func permission(_ kind: CanopyPermission) -> OnboardingPermission {
@@ -167,6 +183,7 @@ final class OnboardingLaunch: ObservableObject {
         pending = nil
         guard session.canRecord, session.draft.text.isEmpty, session.currentTurn == nil,
               !session.external, session.grant == nil else { block(.busy); return }
+        validateModel()
         guard screen.task.hasModel || (session.preferredPlannerModel == nil &&
               session.configuredProviderChain.isEmpty && session.connectedProviders.isEmpty &&
               session.plannerFallback == nil) else { block(.noModel); return }

@@ -154,7 +154,10 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         let launch = OnboardingLaunch(state: state, session: liveSession)
         launch.screen.registeredShortcut = shortcut.active
         if let root = Bundle.main.resourceURL {
-            launch.service = ModelConnectionService(repoRoot: root)
+            let service = ModelConnectionService(repoRoot: root)
+            launch.lookup = { account, credits in
+                try await service.discover(checkOnline: account, creditsApprovedFor: credits)
+            }
         }
         launch.close = { [weak self] in self?.setupWindow?.close() }
         launch.settings = { [weak self] in self?.openSettings() }

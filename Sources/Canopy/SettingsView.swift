@@ -94,6 +94,12 @@ public struct CanopySettingsView: View {
                             savedRouteDigest = ""
                             liveSession.plannerPrivacyChanged()
                         }
+                    if let choice = liveSession.activeTextChoice {
+                        let revision = liveSession.sharingRevision
+                        Toggle("Also send file and note names and on-screen text to \(choice.company) (\(choice.model.modelID))", isOn: Binding(
+                            get: { liveSession.activeTextChoice == choice && choice.sendNamesAndText },
+                            set: { liveSession.setTaskText($0, for: choice, revision: revision) }))
+                    }
                     Toggle("Start local Canopy Brain automatically", isOn: $autoStartBrain)
                     if !savedRouteDigest.isEmpty {
                         HStack {
@@ -159,7 +165,10 @@ public struct CanopySettingsView: View {
                     Text(String(format: "$%.2f", maxSpendUSD)).monospacedDigit()
                 }
                 Slider(value: $maxSpendUSD, in: 0.25...50.0, step: 0.25)
-                    .onChange(of: maxSpendUSD) { _, _ in savedRouteDigest = "" }
+                    .onChange(of: maxSpendUSD) { _, _ in
+                        liveSession.pendingReply?.cancel()
+                        savedRouteDigest = ""
+                    }
             }
         }
         .formStyle(.grouped)
