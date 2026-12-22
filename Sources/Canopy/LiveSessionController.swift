@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import CryptoKit
 import CanopyBrainClient
 import CanopyOverlay
@@ -206,10 +207,8 @@ final class LiveSessionController: ObservableObject {
     }
 
     private func resetConversationContext() {
-        taskSteps = []
         progressID = nil
-        pausedTask = nil
-        pendingCorrection = nil
+        discardPausedTask()
         progressConversation = nil
         writtenHints.cancel()
         pipWatch.dismiss()
@@ -261,7 +260,23 @@ final class LiveSessionController: ObservableObject {
     @Published private(set) var screenCaptureEnabled = false
     var liveEnabled: Bool { micEnabled || screenCaptureEnabled }
     @Published private(set) var taskSteps: [TaskStep] = []
-    @Published private(set) var pausedTask: UUID?
+    @Published private(set) var drivePause = DrivePause()
+    var pausedTask: UUID? { drivePause.id }
+    private var lockObserver: AnyCancellable?
+    private var pauseExpiry: Task<Void, Never>?
+
+    func discardPausedTask() {
+        pauseExpiry?.cancel()
+        drivePause.stop()
+        pendingCorrection = nil
+        taskSteps = []
+    }
+
+    func confirmPausedTask() {
+        guard drivePause.reviewing, activeMode == .drive else { return }
+        _ = submitCommand("Resume", mode: .drive, notes: nil, confirmedResume: true)
+    }
+
     @Published private(set) var pendingCorrection: String?
     private var progressID: UUID?
     private var progressConversation: UUID?
@@ -475,6 +490,12 @@ final class LiveSessionController: ObservableObject {
             guard let self else { return true }
             return !self.isRunning && !self.nativeActionPending && !self.liveEnabled && !self.reviewedVoice.isActive
         }
+        lockObserver = DistributedNotificationCenter.default()
+            .publisher(for: Notification.Name("com.apple.screenIsLocked"))
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.emergencyStop(reason: "Screen locked")
+            }
         self.conversations.onSelectionChange = { [weak self] in self?.resetConversationContext() }
         if !configuredPairs.isEmpty {
             do {
@@ -716,11 +737,12 @@ final class LiveSessionController: ObservableObject {
     }
 
     func plannerPrivacyChanged() {
-        if isRunning || liveEnabled { emergencyStop(reason: "Planner privacy settings changed") }
+        if pausedTask != nil || isRunning || liveEnabled { emergencyStop(reason: "Planner privacy settings changed") }
         else if connection != nil { detachSession() }
     }
 
     private func confirmExternal(_ pending: ExecutionBroker.Grant, text: String) {
+        discardPausedTask()
         grant = pending
         isRunning = true
         statusLine = "Review paired client request"
@@ -811,7 +833,7 @@ final class LiveSessionController: ObservableObject {
 
     private func submitCommand(_ text: String, mode: BrainExecutionMode,
                              notes: (AppNotes.Review, Set<UUID>)?, resuming: LessonSample? = nil,
-                             requiredReviewTarget: DesktopTarget? = nil) -> Bool {
+                             requiredReviewTarget: DesktopTarget? = nil, confirmedResume: Bool = false) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if notes == nil, resuming == nil, requiredReviewTarget == nil,
            let watch = WatchSubmission.classify(trimmed, mode: mode) {
@@ -865,6 +887,11 @@ final class LiveSessionController: ObservableObject {
                 statusLine = "Change staged. Type Resume to continue."
                 return true
             }
+            guard drivePause.allowsResume(confirmed: confirmedResume) else {
+                if pausedTask == nil { discardPausedTask() }
+                statusLine = pausedTask == nil ? "The paused task expired." : "Review the remaining steps before continuing."
+                return true
+            }
         }
         let textEditEntry = Self.isNewTextEditSubmission(trimmed)
         if textEditEntry {
@@ -913,13 +940,14 @@ final class LiveSessionController: ObservableObject {
         lessonResume = resuming
         let correction = continuation ? pendingCorrection : nil
         pendingCorrection = nil
-        pausedTask = nil
+        if continuation { drivePause.beginResume() } else { drivePause.stop() }
+        pauseExpiry?.cancel()
         progressID = nil
         taskSteps = []
         progressConversation = conversations.selectedID
         progressPrivate = conversations.isPrivate
         start(trimmed, mode: mode, target: target, notes: notes, localReview: requiredReviewTarget != nil,
-              resumeID: continuation ? resumeID : nil, correction: correction)
+              resumeID: continuation ? resumeID : nil, correction: correction, confirmedResume: confirmedResume)
         return true
     }
 
@@ -946,7 +974,7 @@ final class LiveSessionController: ObservableObject {
 
     private func start(_ trimmed: String, mode: BrainExecutionMode, target: DesktopTarget?,
                        notes: (AppNotes.Review, Set<UUID>)?, localReview: Bool = false, resumeID: UUID? = nil,
-                       correction: String? = nil) {
+                       correction: String? = nil, confirmedResume: Bool = false) {
         isRunning = true
         statusLine = "Connecting to Canopy Brain…"
         companion.transition(to: .thinking, text: statusLine)
@@ -1005,7 +1033,7 @@ final class LiveSessionController: ObservableObject {
                 statusLine = "Sent (\(mode.rawValue))"
                 predicate = "entry.send_request"
                 if let resumeID {
-                    try await conn.resumeTask(resumeID, correction: correction)
+                    try await conn.resumeTask(resumeID, correction: correction, confirmed: confirmedResume)
                 } else {
                     try await conn.sendTextRequest(request)
                 }
@@ -1042,6 +1070,7 @@ final class LiveSessionController: ObservableObject {
         }
         let target = foreground()
         guard canStart(activeMode, target: target) else { return }
+        discardPausedTask()
         requestedVoice = route
         micEnabled = true
         statusLine = "Confirming local \(route.modelTitle)…"
@@ -1116,6 +1145,7 @@ final class LiveSessionController: ObservableObject {
             return
         }
         revokeVoiceDraftRecovery()
+        discardPausedTask()
         windowStream = WindowFrameStream(target: target, authorized: { [weak self] in
             guard let self, self.screenCaptureEnabled, self.hudVisible != false,
                   self.authority?.isActive == true else { return false }
@@ -1183,7 +1213,18 @@ final class LiveSessionController: ObservableObject {
         pipWatch.dismiss()
         interruptedEdit = nil
         let unresolved = authority?.hasUnresolvedWrite == true || currentTurn?.uncertain == true
-        pausedTask = takeover && !unresolved && taskStarted ? progressID : nil
+        pauseExpiry?.cancel()
+        if takeover, !unresolved, taskStarted, let progressID {
+            drivePause.hold(progressID)
+            pauseExpiry = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(1800)) } catch { return }
+                guard let self, self.pausedTask == progressID else { return }
+                self.discardPausedTask()
+                self.statusLine = "The paused task expired."
+            }
+        } else {
+            drivePause.stop()
+        }
         progressID = nil
         if pausedTask == nil { taskSteps = []; pendingCorrection = nil }
         let reason = unresolved
@@ -1543,6 +1584,7 @@ final class LiveSessionController: ObservableObject {
                 throw BrainProtocolError.invalidEnvelope("Local brain stopped before it was ready")
             }
             do {
+                let revoked = drivePause.revoked
                 try await conn.connect(
                     mode: mode, driveConsent: driveConsent, confirmations: confirmations,
                     reportTaskStarts: true, refreshVoice: true, lessons: !external, visualReview: !external,
@@ -1550,8 +1592,13 @@ final class LiveSessionController: ObservableObject {
                     micAuthorized: micEnabled,
                     screenAuthorized: screenCaptureEnabled, maxSpendUSD: maxSpendUSD,
                     localOnly: localOnly, integrationMode: integrationMode,
-                    expectedRouteDigest: expectedDigest, expectedProviders: selectedProviders
+                    expectedRouteDigest: expectedDigest, expectedProviders: selectedProviders, revokedTasks: revoked
                 )
+                drivePause.acknowledge(revoked)
+                guard drivePause.revoked.isEmpty else {
+                    await conn.stopAndDisconnect()
+                    throw CancellationError()
+                }
                 break
             } catch {
                 let failure = error as NSError
@@ -1861,9 +1908,11 @@ final class LiveSessionController: ObservableObject {
 
         case .taskProgress(let id, let steps):
             guard taskStarted, isRunning, activeMode == .drive, !external else { return }
+            drivePause.resumed()
             progressID = id
             taskSteps = steps
         case .taskUpdated(let status, let summary):
+            drivePause.resumed()
             progressID = nil
             taskSteps = []
             guard isRunning else {

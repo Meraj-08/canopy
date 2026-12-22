@@ -302,6 +302,7 @@ struct PipWatchPanel: View {
                 Toggle("Include next-step hints for watches on this Mac", isOn: $hints)
                 HStack {
                     Button("Start watching") { [weak session] in
+                        if session?.pausedTask != nil { session?.discardPausedTask() }
                         watch.start(watch.selectedKind, hints: hints) { [weak session] in session?.pipWatchTarget() }
                     }
                     Button("Cancel") { watch.dismiss() }

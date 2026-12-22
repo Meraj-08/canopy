@@ -238,7 +238,7 @@ class LongTasks(GeneralActFixture):
 
 
 class ResumeConnection(ReviewFixture):
-    options = dict(mode="drive", drive_consent=True, confirmations=True,
+    options = dict(mode="drive", drive_consent=True, confirmations=True, revoked_tasks=[],
                    capabilities=["task.started", "capture.invalidation", "act.general.v1", "task.progress"])
 
     async def test_disconnect_then_explicit_one_use_resume(self):

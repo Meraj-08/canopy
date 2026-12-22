@@ -493,7 +493,7 @@ private struct WorkspaceComposer: View {
             if session.showsTaskSteps {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 5) {
-                        ForEach(session.taskSteps.indices, id: \.self) { index in
+                        ForEach(session.taskSteps.indices.filter { !session.drivePause.reviewing || !session.taskSteps[$0].done }, id: \.self) { index in
                             let step = session.taskSteps[index]
                             HStack(alignment: .top) {
                                 Image(systemName: step.done ? "checkmark.circle.fill" : "circle")
@@ -514,8 +514,15 @@ private struct WorkspaceComposer: View {
                     if let correction = session.pendingCorrection {
                         Text(verbatim: correction).font(.caption.bold())
                     }
-                    Text("Paused. To change remaining steps, type “Actually, …”. Type Resume in Drive to continue.")
-                        .font(.caption)
+                    if session.drivePause.reviewing {
+                        Text("You paused at least five minutes ago. Continue with the remaining steps above?")
+                            .font(.caption)
+                        Button("Continue") { session.confirmPausedTask() }
+                    } else {
+                        Text("Paused for up to 30 minutes. Type “Actually, …” to change remaining steps or Resume to continue.")
+                            .font(.caption)
+                    }
+                    Button("Stop task") { session.emergencyStop(reason: "Stopped") }
                 }
             }
             if session.isRunning && session.activeEntryID == nil {

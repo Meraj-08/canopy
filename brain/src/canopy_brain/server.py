@@ -104,6 +104,8 @@ class TaskRecord:
         }
 
 GENERAL_CAPABILITY = "act.general.v1"
+PAUSE_SECONDS = 30 * 60
+REVIEW_AFTER_SECONDS = 5 * 60
 
 
 @dataclass(slots=True)
@@ -1427,6 +1429,14 @@ class CanopyBrainServer:
         # The callback may still be queued when a suspended event loop wakes.
         return saved if asyncio.get_running_loop().time() < expiry.when() else None
 
+    def _resume_checkpoint(self, token: str, confirmed: bool) -> tuple | None:
+        entry = self.paused.get(token)
+        if entry and not confirmed:
+            remaining = entry[0].when() - asyncio.get_running_loop().time()
+            if 0 < remaining <= PAUSE_SECONDS - REVIEW_AFTER_SECONDS:
+                return None  # Keep the checkpoint for explicit confirmation.
+        return self._take_checkpoint(token)
+
     def _revoke_checkpoint(self, token: str) -> None:
         self._take_checkpoint(token)
         # A disconnect may still be cancelling its worker. Prevent it from
@@ -1443,7 +1453,7 @@ class CanopyBrainServer:
         # Stop after takeover may be entirely offline. Bound both the lifetime
         # of the capability and retention of the in-memory goal without traffic.
         token = task.resume_id
-        expiry = asyncio.get_running_loop().call_later(60, self.paused.pop, token, None)
+        expiry = asyncio.get_running_loop().call_later(PAUSE_SECONDS, self.paused.pop, token, None)
         self.paused[token] = expiry, session.checkpoint(task)
 
     async def serve_forever(self) -> None:
@@ -1563,6 +1573,7 @@ class CanopyBrainServer:
         session = None
         worker: asyncio.Task | None = None
         checkpoint_on_disconnect = False
+        revocations_processed = False
         voice: VoiceInput | None = None
         task_events = False
         teaching = False
@@ -2157,6 +2168,17 @@ class CanopyBrainServer:
                     except (PermissionError, ValueError) as exc:
                         await emit("error", {"code": "unauthorized", "message": str(exc)})
                         return
+                    # Only the authenticated first message may open the resume
+                    # gate. Apply offline stops before acknowledging this socket.
+                    revoked = env.data.get("revoked_tasks")
+                    if self.owner_token and revoked is not None:
+                        if not isinstance(revoked, list) or not all(isinstance(t, str) for t in revoked):
+                            await emit("error", {"code": "bad_revocations", "message": "Invalid task revocations"})
+                            return
+                        for token in revoked:
+                            self._revoke_checkpoint(token)
+                        revocations_processed = True
+                        reply["revocations_processed"] = True
                     self.sessions[session.session_id] = session
                     task_events = "task.started" in reply["capabilities"]
                     session.tracked_observations = task_events
@@ -2451,7 +2473,8 @@ class CanopyBrainServer:
                                 or current_lesson or (worker and not worker.done())):
                             await emit("error", {"code": "invalid_resume", "message": "Cannot resume here"})
                         else:
-                            saved = self._take_checkpoint(token)
+                            saved = (self._resume_checkpoint(token, env.data.get("confirmed") is True)
+                                     if revocations_processed else None)
                             worker = asyncio.create_task(run(correction or text, resuming=True, saved=saved))
                     elif current_lesson and is_urgent_stop(text):
                         await shutdown("task.dismiss")

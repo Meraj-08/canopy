@@ -334,7 +334,8 @@ public actor BrainConnection {
         integrationMode: BrainIntegrationMode? = nil,
         expectedRouteDigest: String? = nil,
         expectedProviders: [String]? = nil,
-        writtenHintOnly: Bool = false
+        writtenHintOnly: Bool = false,
+        revokedTasks: Set<UUID> = []
     ) async throws {
         if mode == .drive {
             guard driveConsent, let authority, authority.mode == .drive, authority.isActive else {
@@ -398,6 +399,7 @@ public actor BrainConnection {
         }
         if let ownerToken {
             let nonce = UUID().uuidString.replacingOccurrences(of: "-", with: "") + UUID().uuidString.replacingOccurrences(of: "-", with: "")
+            payload["revoked_tasks"] = revokedTasks.map { $0.uuidString.lowercased() }
             payload["owner_nonce"] = nonce
             payload["owner_proof"] = OwnerProof.sign(token: ownerToken, nonce: nonce)
         }
@@ -419,6 +421,10 @@ public actor BrainConnection {
                       let proof = data["server_proof"] as? String,
                       Self.verifyServer(token: ownerToken, nonce: nonce, sessionID: id, proof: proof)
                 else { throw BrainProtocolError.invalidEnvelope("Brain authentication failed") }
+            }
+            if (!revokedTasks.isEmpty || (generalActions && mode == .drive && reportTaskStarts)),
+               data["revocations_processed"] as? Bool != true {
+                throw BrainProtocolError.invalidEnvelope("Restart Canopy Brain to synchronize stopped tasks")
             }
             let handshake = try Self.validateRouteEcho(
                 data: data,
@@ -536,8 +542,8 @@ public actor BrainConnection {
         try await sendEnvelope(type: "confirm.reply", data: ["review_id": id, "approved": approved])
     }
 
-    public func resumeTask(_ id: UUID, correction: String?) async throws {
-        try await sendEnvelope(type: "task.resume", data: ["resume_id": id.uuidString.lowercased(), "text": "resume", "correction": correction ?? ""])
+    public func resumeTask(_ id: UUID, correction: String?, confirmed: Bool) async throws {
+        try await sendEnvelope(type: "task.resume", data: ["resume_id": id.uuidString.lowercased(), "text": "resume", "confirmed": confirmed, "correction": correction ?? ""])
     }
 
     public func sendTextRequest(_ text: String) async throws {

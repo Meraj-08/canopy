@@ -145,7 +145,7 @@ class LongTaskReview(GeneralActFixture):
 
 
 class DismissalReview(ReviewFixture):
-    options = dict(mode="drive", drive_consent=True, confirmations=True,
+    options = dict(mode="drive", drive_consent=True, confirmations=True, revoked_tasks=[],
                    capabilities=["task.started", "capture.invalidation", "act.general.v1", "task.progress"])
 
     async def test_explicit_dismissal_revokes_checkpoint(self):
@@ -191,10 +191,13 @@ class DismissalReview(ReviewFixture):
         self.sid = (await self.read("session.created")).session
         self.session = self.server.sessions[self.sid]
 
-    async def pause_and_reconnect(self):
+    def observe_target(self):
         self.target = dict(active_app="com.apple.TextEdit", elements=[self.field], window_id=41,
                            scope_id="11111111-1111-1111-1111-111111111111", scan_status="complete")
         self.post("ax.elements", **self.target)
+
+    async def pause_and_reconnect(self):
+        self.observe_target()
 
         async def pending(**kw):
             await asyncio.Future()
@@ -207,11 +210,11 @@ class DismissalReview(ReviewFixture):
         self.assertIn(token, self.server.paused)
         return token
 
-    async def assert_resume_blocked(self, token):
+    async def assert_resume_blocked(self, token, confirmed=False):
         self.session.router.stream_plan = AsyncMock()
         self.target["scope_id"] = "22222222-2222-2222-2222-222222222222"
         self.post("ax.elements", **self.target)
-        self.post("task.resume", resume_id=token, text="resume")
+        self.post("task.resume", resume_id=token, text="resume", confirmed=confirmed)
         await self.read("task.started")
         await self.status("blocked")  # No action.execute, even for inspection.
         self.session.router.stream_plan.assert_not_awaited()
@@ -235,12 +238,19 @@ class DismissalReview(ReviewFixture):
         token = await self.pause_and_reconnect()
         expiry, _ = self.server.paused[token]
         loop = asyncio.get_running_loop()
-        self.assertLessEqual(expiry.when() - loop.time(), 60)
+        self.assertLessEqual(expiry.when() - loop.time(), 1800)
         with patch.object(loop, "time", return_value=expiry.when()):
             self.assertIsNone(self.server._take_checkpoint(token))
         await self.assert_resume_blocked(token)
 
     async def test_dismiss_while_disconnect_is_cancelling(self):
+        await self.race_disconnect(offline_stop=False)
+
+    async def test_offline_stop_while_disconnect_is_cancelling(self):
+        await self.race_disconnect(offline_stop=True)
+
+    async def race_disconnect(self, offline_stop):
+        self.observe_target()
         cancelling, release = asyncio.Event(), asyncio.Event()
 
         async def pending(**kw):
@@ -260,13 +270,75 @@ class DismissalReview(ReviewFixture):
             await asyncio.wait_for(cancelling.wait(), 2)
             self.sid = None
             self.handle = asyncio.create_task(self.server.handle_connection(self))
+            options = dict(self.options, revoked_tasks=[token]) if offline_stop else self.options
             self.post("session.create", owner_nonce="second",
-                      owner_proof=make_owner_proof(self.owner_token, "second"), **self.options)
+                      owner_proof=make_owner_proof(self.owner_token, "second"), **options)
             self.sid = (await self.read("session.created")).session
             self.session = self.server.sessions[self.sid]
-            self.post("task.dismiss", resume_id=token)
-            await self.status("stopped")
+            if not offline_stop:
+                self.post("task.dismiss", resume_id=token)
+                await self.status("stopped")
         finally:
             release.set()
             await asyncio.wait_for(original, 2)
         self.assertNotIn(token, self.server.paused)
+        if offline_stop:
+            await self.assert_resume_blocked(token, confirmed=True)
+
+    def age_pause(self, token, seconds):
+        from unittest.mock import Mock
+        expiry, saved = self.server.paused[token]
+        expiry.cancel()
+        timer = Mock()
+        timer.when.return_value = expiry.when() - seconds
+        self.server.paused[token] = timer, saved
+
+    async def test_ten_minutes_requires_confirmation_then_fresh_inspection(self):
+        token = await self.pause_and_reconnect()
+        self.age_pause(token, 600)
+        await self.assert_resume_blocked(token)
+        self.assertIn(token, self.server.paused)
+        await self.read("budget.update")
+        self.session.router.stream_plan = AsyncMock(return_value=("local:fixture", ['say "Check the app"'], 1))
+        self.post("task.resume", resume_id=token, text="resume", confirmed=True)
+        await self.read("task.started")
+        action = (await self.read("action.execute")).data
+        self.assertEqual(action["kind"], "inspect")
+        self.session.router.stream_plan.assert_not_awaited()
+        self.post("ax.elements", cmd_id=action["cmd_id"], **self.target)
+        self.post("action.result", cmd_id=action["cmd_id"], **verified("Inspected"))
+        await self.read("task.progress")
+        await self.status("handoff")
+        self.session.router.stream_plan.assert_awaited_once()
+
+    async def test_31_minutes_blocks_even_confirmed_resume(self):
+        token = await self.pause_and_reconnect()
+        self.age_pause(token, 1860)
+        await self.assert_resume_blocked(token, confirmed=True)
+        self.assertNotIn(token, self.server.paused)
+
+    async def test_offline_stop_before_reconnect(self):
+        token = await self.pause_and_reconnect()
+        self.options = dict(self.options, revoked_tasks=[token])
+        await self.reconnect("third")
+        self.assertNotIn(token, self.server.paused)
+        await self.assert_resume_blocked(token, confirmed=True)
+
+    async def test_queued_resume_cannot_beat_stop_handshake(self):
+        token = await self.pause_and_reconnect()
+        await self.close()
+        self.sid = None
+        self.handle = asyncio.create_task(self.server.handle_connection(self))
+        self.post("session.create", owner_nonce="third", owner_proof=make_owner_proof(self.owner_token, "third"),
+                  **dict(self.options, revoked_tasks=[token]))
+        created = await self.read("session.created")
+        self.sid = created.session
+        self.session = self.server.sessions[self.sid]
+        self.assertIs(created.data["revocations_processed"], True)
+        await self.assert_resume_blocked(token)
+
+    async def test_missing_handshake_cannot_resume(self):
+        token = await self.pause_and_reconnect()
+        self.options = {k: v for k, v in self.options.items() if k != "revoked_tasks"}
+        await self.reconnect("third")
+        await self.assert_resume_blocked(token, confirmed=True)
