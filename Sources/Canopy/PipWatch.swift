@@ -425,7 +425,6 @@ final class PipWatchController: ObservableObject {
 struct PipWatchPanel: View {
     let current: @MainActor () -> DesktopTarget?
     let allowed: PipWatchSession.Eligible
-    let beforeStart: @MainActor () -> Void
     @ObservedObject var watch: PipWatchController
     @AppStorage("canopy.pip.watchHints") private var hints = false
 
@@ -446,7 +445,6 @@ struct PipWatchPanel: View {
                 Toggle("Include next-step hints for watches on this Mac", isOn: $hints)
                 HStack {
                     Button("Start watching") {
-                        beforeStart()
                         watch.startBackground(hints: hints, current: current, allowed: allowed)
                     }
                     Button("Cancel") { watch.dismiss() }

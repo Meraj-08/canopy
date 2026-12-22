@@ -1625,7 +1625,9 @@ final class LiveSessionController: ObservableObject {
                 defaults.set(digest, forKey: "canopy.savedRouteDigest")
             }
         }
-        let general = await conn.supportsGeneralActions
+        let granted = await conn.supportsGeneralActions
+        let general = DesktopActionExecutor.allowsGeneralActions(requested: !external && lesson == nil,
+            granted: granted, paired: external, integration: integrationMode)
         guard gate.isActive, !Task.isCancelled else {
             await conn.stopAndDisconnect()
             throw CancellationError()
@@ -2729,7 +2731,7 @@ final class LiveSessionController: ObservableObject {
                 }
             }
         }
-        if executor.generalActions, !external, defaults.object(forKey: "canopy.confirmations") as? Bool != false {
+        if defaults.object(forKey: "canopy.confirmations") as? Bool != false {
             let detector = takeoverDetector
             executor.confirmAction = { [weak self] request, stillValid in
                 guard let self, self.connection === conn else { return false }
