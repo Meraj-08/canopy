@@ -20,7 +20,7 @@ from typing import Any
 
 import websockets
 
-from . import adaptive, lesson
+from . import adaptive, lesson, task_text
 from .audio import route
 from .audio.stream import VoiceInput
 from .audio.utterance import VoiceContext, VoiceIntentKind, classify_utterance
@@ -28,7 +28,7 @@ from .dispatch import DesktopDispatch
 from .commands import (Command, CommandKind, CommandStreamGuard, CommandParseError,
                        GENERAL_STEPS, REVIEWED_GESTURES, parse_command)
 from .decider import DecisionConfig, DecisionEngine, DecisionKind, direct_only
-from .egress.policy import EgressPolicy, LOOPBACK_HOSTS
+from .egress.policy import EgressPolicy, LOCAL_VENDORS, LOOPBACK_HOSTS
 from .goal_check import APP_NAMES, normalize_app
 from .instant import direct_request, is_app_display_name, match_instant_command, only_refuses_open
 from .instant_shortcuts import ScrollFollowupContext, ScrollFollowupMemory
@@ -261,6 +261,8 @@ class BrainSession:
             subscription_snapshot=self._subscription_snapshot,
             subscription_audit=self._subscription_audit,
         )
+        self.task_text_recipient: ProviderSpec | None = None
+        self.router.project_task = self._project_task
         self.privacy = PrivacyShield()
         self.decider = DecisionEngine(backend=decider_backend, budget=self.budget, egress=self.egress,
                                       privacy=self.privacy)
@@ -292,10 +294,32 @@ class BrainSession:
         self.review_timeout = 30.0
         self._cmd_counter = 0
 
+    def _project_task(self, spec: ProviderSpec, prompt: str, frame: bytes | None) -> tuple[str, bytes | None]:
+        if spec.vendor in LOCAL_VENDORS:
+            return prompt, frame
+        if self.media_requirement == MediaRequirement.IMAGE_REQUIRED:
+            raise ImageRouteError("This step needs a screenshot. Choose a local model that can read images.")
+        if (spec != self.task_text_recipient or self.stopped or self.capture_held or self.scope_revoked
+                or self.observation_invalidated.is_set()):
+            prompt = task_text.basic_prompt(prompt)
+        return prompt, None
+
     def _subscription_snapshot(self) -> tuple:
         return (self.observation_id, self.capture_generation, self.capture_held,
                 self.scope_id, self.scope_revoked, self.observation_invalidated.is_set(),
                 self.stopped, self.active_app, self.mode)
+
+    def audit_task(self, provider: str, redactions: dict, frame: bytes | None, app: str | None, prompt: str) -> None:
+        # Custom planners may not publish timing. Production attempts record
+        # sizes after recipient projection, without retaining the prompt.
+        timing = getattr(self.router, "last_timing", None) or {}
+        if timing.get("provider") != provider:
+            timing = {}
+        self.privacy.record_egress(
+            provider=provider, redactions=redactions, target_app=app,
+            frame_included=timing.get("frame_included", frame is not None),
+            char_count=timing.get("prompt_chars", len(prompt)),
+        )
 
     def _subscription_audit(self, provider: str, prompt: str, has_frame: bool) -> None:
         self.privacy.record_egress(
@@ -331,6 +355,7 @@ class BrainSession:
     def stop_all(self) -> None:
         """Immediate Esc x2 kill-switch: revokes all outstanding permits and halts live session."""
         self.stopped = True
+        self.task_text_recipient = None
         for producer in self.planner_producers:
             producer.cancel()
         self.mic_authorized = False
@@ -1460,10 +1485,7 @@ class BrainSession:
                 "detail": "separate_clock_origin",
             }
         if provider_used.partition(":")[0] not in SUBSCRIPTION_ROUTES:
-            self.privacy.record_egress(
-                provider=provider_used, redactions=redactions, frame_included=frame is not None,
-                target_app=self.target_app, char_count=len(full_prompt),
-            )
+            self.audit_task(provider_used, redactions, frame, self.target_app, full_prompt)
 
         plan_ctx = {
             "goal_id": task_id,
@@ -1700,6 +1722,10 @@ class CanopyBrainServer:
             # Keep the lifecycle issuer for cleanup, but never authorize a desktop permit.
             session.permits.revoke_session(session.session_id)
             reply["capabilities"] = [HINTS_CAPABILITY, TEXT_HINT_CAPABILITY]
+        if (not text_only and self.owner_token and len(self.owner_token) >= 32 and self.host in LOOPBACK_HOSTS
+                and not local_only and integration_mode == "canopy_uses_planner" and self.providers
+                and task_text.approved(data.get("task_text"), self.providers[0])):
+            session.task_text_recipient = self.providers[0]
         if self.owner_token:
             key = self.owner_token.encode()
             if not text_only:
@@ -1893,6 +1919,7 @@ class CanopyBrainServer:
                 if session.stopped or session.egress.local_only_mode:
                     raise SubscriptionError("privacy_blocked", "Session disallows subscription access.")
                 session.router.select_subscription(specs, managed_billing=managed_billing)
+                session.task_text_recipient = None
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -2271,6 +2298,7 @@ class CanopyBrainServer:
                 idle_switch.cancel()
             # No yield until input, review, planning and transcription are revoked.
             session.mic_authorized = False
+            session.task_text_recipient = None
             session.scroll_memory = ScrollFollowupMemory()
             pending = cancel_worker()
             jobs = voice.cancel() if voice else set()

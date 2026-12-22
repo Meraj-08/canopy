@@ -134,8 +134,8 @@ class InterruptedPlannerReply(RuntimeError):
 class ImageRouteError(EgressViolation):
     """The selected planner could not handle the shared window image."""
 
-    def __init__(self) -> None:
-        super().__init__("Select an available image-capable planner and share the window again.")
+    def __init__(self, message: str = "Select an available image-capable planner and share the window again.") -> None:
+        super().__init__(message)
 
 
 class UnexpectedToolCallError(PermissionError):
@@ -1014,6 +1014,7 @@ class ModelRouter:
         self.cooldown_s = cooldown_s
         self._circuits: dict[str, _CircuitState] = {s.full_name: _CircuitState() for s in specs}
         self.last_timing: dict[str, Any] | None = None
+        self.project_task: Callable[[ProviderSpec, str, bytes | None], tuple[str, bytes | None]] | None = None
         self.before_planner_turn: Callable[[], Awaitable[None]] | None = None
         self.on_planner_success: Callable[[str], Awaitable[None]] | None = None
 
@@ -1139,11 +1140,6 @@ class ModelRouter:
         last_err: Exception | None = None
         egress_err: EgressViolation | None = None
 
-        image_allowance = 256 if frame_jpeg else 0
-        # Use a conservative text allowance for admission. Provider framing
-        # and image tokenization can still vary.
-        input_allowance = max(1, len(prompt.encode("utf-8")) + len(system.encode("utf-8"))) + image_allowance
-
         start = self._task_route.get() or 0
         end = len(adapters)
         if self.has_subscription and not self.subscription_allow_fallback:
@@ -1163,6 +1159,7 @@ class ModelRouter:
             if (task := asyncio.current_task()) and task.cancelling():
                 raise asyncio.CancelledError
 
+        original_prompt, original_frame = prompt, frame_jpeg
         for index in range(start, end):
             check_turn()
             adapter = adapters[index]
@@ -1183,6 +1180,15 @@ class ModelRouter:
             if isinstance(adapter, SubscriptionPlannerAdapter) and not self.subscription_allow_cloud:
                 raise EgressViolation("Explicit provider cloud consent is required for subscription inference.")
 
+            # Resolve the actual recipient after switches and again for every fallback.
+            if self.project_task:
+                prompt, frame_jpeg = self.project_task(adapter.spec, original_prompt, original_frame)
+
+            image_allowance = 256 if frame_jpeg else 0
+            # Use a conservative text allowance for admission. Provider framing
+            # and image tokenization can still vary.
+            input_allowance = max(1, len(prompt.encode("utf-8")) + len(system.encode("utf-8"))) + image_allowance
+
             # 2. Reserve upper-bound spend before any bytes leave.
             res = self.budget.reserve(
                 adapter.spec.vendor,
@@ -1196,6 +1202,8 @@ class ModelRouter:
             timing = self.last_timing = {
                 "clock_origin": "brain.monotonic",
                 "provider": name,
+                "prompt_chars": len(prompt),
+                "frame_included": frame_jpeg is not None,
                 "started_ns": started_ns,
                 "first_output_ns": None,
                 "first_line_ns": None,
