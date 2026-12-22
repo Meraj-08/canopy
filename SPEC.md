@@ -396,6 +396,7 @@ One window, 740 by 540, sidebar on the left. Changes apply at once. During a tas
 | Window too big | This window has too much for Pip to check | Close some panels or pick a smaller window. Removed when 5.4 lands. | |
 | Password on screen | There's a password field here | Pip stays away from it. Finish signing in, then continue. | Continue |
 | Secret or code on screen, online model | There's a code or secret in this window | Pip sent nothing from it to {Company}. Close it or move it out of view, then continue. | Continue · Use a model on this Mac (if one exists) |
+| Secret or code in the user's own request | Your request seems to contain a password or code. | Canopy did not send it. Type the secret into the app yourself. | Edit request. The text stays in the field and is not saved in History |
 | Human check | This page wants to know you're human | That part is yours. | Continue |
 | Helper stopped | Canopy had a problem and restarted | {whether anything changed} | Try again |
 | Already busy | Pip is finishing something | | Stop it |
@@ -530,7 +531,7 @@ F Finder, T TextEdit, N Notes, R Reminders, C Calendar, S Safari, P Preview, M M
 - A model on this Mac may see it. An online one only after the user turned that on (3.8, Privacy).
 - The text is marked as untrusted. It never lowers a risk, changes the goal or adds a step.
 - After any read, typing into a web page and following links ask for the rest of that task. The Mac side keeps this in the task's own state, not the brain and not the read result. It survives a switch to another window or app, a new plan, a correction, and a pause and continue. Only the end of the task clears it.
-- **Secrets and codes (rule S24):** one shared check looks for them everywhere on the Mac side, and the brain checks again before sending. If it finds one, an online model gets nothing at all from that window or area. A model on this Mac gets the text without that line and the lines after it, up to a blank line or 5 lines.
+- **Secrets and codes (rule S24):** one shared check looks for them everywhere on the Mac side, and the brain checks again before sending. If the user's own request seems to hold a password or code, the whole request is stopped before it goes to an online model, with the exact message in 3.9. If it finds one, an online model gets nothing at all from that window or area. A model on this Mac gets the text without that line and the lines after it, up to a blank line or 5 lines.
 
 ### 5.4 Larger windows (A5, C3)
 
@@ -667,14 +668,15 @@ public struct TaskStepItem: Identifiable, Equatable, Sendable { public let id: I
 public enum TaskEnd: Equatable, Sendable {            // 3.3
     case checked(String), sentNotChecked, partly, mayHaveChanged, notPossible(String)
     case question(String), stopped, takenOver, paused(until: Date)
-    case needsWholeRequest(pending: String)           // to be added by canopy-107, with modelRetired, priceUnknown and secretOnScreen below
+    case needsWholeRequest(pending: String)
 }
 public enum TaskState: Equatable, Sendable { case idle, looking, working, asking, ended(TaskEnd) }
 public enum Blocker: Equatable, Sendable {            // 3.9
     case noModel, modelRetired(String), signedOut, planUsedUp(resets: Date?), badKey, chargesUnclear(canAccept: Bool)
     case offline, slow, localServerOff, spendingLimit(Decimal), priceUnknown, noAccessibility, permissionLost
     case noScreenRecording, needsNamesAndText, noWindow, unreadableWindow, windowTooBig
-    case passwordOnScreen, secretOnScreen, humanCheck, helperRestarted(changed: Bool?), busy
+    case passwordOnScreen, secretOnScreen, secretInRequest, humanCheck,   // secretInRequest: still to be added
+    case helperRestarted(changed: Bool?), busy
 }
 public struct TaskView: Equatable, Sendable {
     public var request: String; public var app: String?; public var started: Date?
