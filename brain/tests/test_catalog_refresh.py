@@ -32,6 +32,30 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(router.budget.reservations, [])
             self.assertEqual(router.specs[0].full_name, spec)
 
+    async def test_privacy_and_cooldown_only_skip_available_primaries(self):
+        async def local_reply(**kwargs):
+            yield 'answer "local"'
+
+        for skip in ("local_only", "open_circuit"):
+            for primary in ("openai:gpt-5", "openai:gpt-6.2-sol"):
+                with self.subTest(skip=skip, primary=primary):
+                    router = ModelRouter([parse_provider_spec(primary), parse_provider_spec("ollama:local")],
+                                         local_only=skip == "local_only")
+                    if skip == "open_circuit":
+                        router._circuits[primary].open_until = float("inf")
+                    router.adapters[0].stream_lines = Mock()
+                    fallback = router.adapters[1].stream_lines = Mock(side_effect=local_reply)
+                    if primary == "openai:gpt-5":
+                        with self.assertRaisesRegex(ModelUnavailableError, "Choose a new model"):
+                            await router.stream_plan(prompt="test")
+                        fallback.assert_not_called()
+                        self.assertEqual(router.budget.reservations, [])
+                    else:
+                        provider, lines, _ = await router.stream_plan(prompt="test")
+                        self.assertEqual((provider, lines), ("ollama:local", ['answer "local"']))
+                        fallback.assert_called_once()
+                    router.adapters[0].stream_lines.assert_not_called()
+
     async def test_unpriced_fallback_is_not_a_spend_limit(self):
         router = ModelRouter([parse_provider_spec("ollama:qwen2.5-vl"), parse_provider_spec("openai:new")])
         self.assertFalse(router.primary_unavailable)

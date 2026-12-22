@@ -1120,6 +1120,9 @@ class ModelRouter:
                 await self.before_planner_turn()
         if not self.adapters:
             raise ValueError("no_model")
+        # A retired choice requires reselection even if privacy or cooldown would skip it.
+        if self.primary_unavailable:
+            raise ModelUnavailableError()
         if frame_jpeg and self.adapters is not adapters:
             raise ImageRouteError()
         return self._prepared_lines(prompt, system, frame_jpeg, role, on_submit, deadline, snapshot, self.adapters)
