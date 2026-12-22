@@ -111,3 +111,17 @@ class DirectTests(GeneralActFixture):
             remote.assert_not_called()
         self.assertFalse(direct_only.get())
         self.assertEqual(self.commands[0]["args"]["review"], "required")
+
+    def test_installed_app_names_preserve_spelling(self):
+        for goal, name in [('open "Visual Studio Code"', "Visual Studio Code"),
+                           ("Zéd kholo", "Zéd"), ("चित्र खोलो", "चित्र")]:
+            match = match_instant_command(goal)
+            self.assertEqual(match.intent, "open_app")
+            self.assertEqual(match.commands[0].args, {"target": name})
+
+    def test_display_name_is_not_a_path_or_compound_goal(self):
+        from canopy_brain.instant import installed_app_name
+        for value in ("/Applications/Mail.app", "file:///somewhere", "example.com", "Foo --help",
+                      "some.dmg", "App; exit", "Sample\nopen Notes", "a new blank document",
+                      "Mail then type Hello", "Safari and send", "localhost", "com.example.App"):
+            self.assertIsNone(installed_app_name("open " + value), value)

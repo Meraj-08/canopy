@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 import shlex
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -75,6 +76,31 @@ POSITIONS: dict[str, str] = {
 def _resolve_app(raw: str) -> str | None:
     cleaned = raw.strip().strip(".!?,।").lower()
     return APP_ALIASES.get(cleaned)
+
+
+def is_app_display_name(name: str) -> bool:
+    """Validate a display name only. The Mac must resolve it uniquely."""
+    return (isinstance(name, str) and bool(name) and name == name.strip()
+            and name[0].isalnum() and len(name) <= 200
+            and name.casefold() not in {"localhost", "terminal"}
+            and " -" not in name
+            and all(c.isalnum() or c in " -" or unicodedata.category(c).startswith("M") for c in name)
+            and len(name.encode()) <= 512)
+
+
+def installed_app_name(text: str) -> str | None:
+    """Extract a literal name without interpreting paths, clauses or arguments."""
+    match = re.fullmatch(r"(?:open (.+)|(.+?) (?:खोलो|kholo))", text, re.I)
+    if not match:
+        return None
+    name = match[1] or match[2]
+    if name.startswith('"') and name.endswith('"'):
+        name = name[1:-1]
+    elif (re.search(r"(?:^| )(?:and|then|phir|aur|फिर|और|with|on|into|to)(?: |$)", name, re.I)
+          or re.match(r"(?:a |an |the |my |new |blank |me )", name, re.I)
+          or any(name.casefold().startswith(alias + " ") for alias in APP_ALIASES)):
+        return None
+    return name if is_app_display_name(name) else None
 
 
 def _normalize_instant_position(raw: str) -> str | None:
@@ -302,6 +328,10 @@ def match_instant_command(
                 commands=parse_commands(f'open "{app}"\ndone "Opened {app}"'),
                 spoken_reply=f"{app} खोल रहा हूँ।" if lang == "hi" else f"Opening {app}.",
             )
+
+    # Unknown names stay local. Never infer a bundle ID from a display name.
+    if name := installed_app_name(raw):
+        return InstantMatch("open_app", lang, parse_commands("open " + shlex.quote(name)), f"Opened {name}.")
 
     # Minimize / Maximize
     m_min = re.match(r"^(?:minimize|hide)\s+(.+)$", low)
