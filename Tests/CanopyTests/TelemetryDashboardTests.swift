@@ -98,7 +98,7 @@ struct TelemetryDashboardTests {
         empty.refresh()
         _ = try receipt(in: directory)
         let archive = ReceiptArchive(directory: directory)
-        for (phase, ms, model, micro) in [(RunReceipt.Phase.stopped, 61_000, "a-very-long-model-name-that-keeps-going-claude-sonnet-4-20250514", 3_400_000),
+        for (phase, ms, model, micro) in [(Phase.stopped, 61_000, "a-very-long-model-name-that-keeps-going-claude-sonnet-4-20250514", 3_400_000),
                                           (.blocked, 4, nil, nil), (.uncertain, 125_000, "local-model", 0)] {
             let timeline = [RunReceipt.Mark(index: 0, phase: .started, milliseconds: 0),
                             RunReceipt.Mark(index: 0, phase: phase, milliseconds: ms)]
