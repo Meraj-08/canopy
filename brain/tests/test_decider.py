@@ -48,7 +48,6 @@ def structured(content, **extra):
 class Decisions(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.enterContext(patch.dict(os.environ, {"OPENAI_API_KEY": "dummy-fixture"}, clear=True))
-        self.enterContext(patch.dict("canopy_brain.providers.MODEL_PRICING_PER_1M", {CLOUD.backend: (2.5, 10)}))
         self.requests = []
         self.response = predicate()
         self.budget = BudgetGuard()
