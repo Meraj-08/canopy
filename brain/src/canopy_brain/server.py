@@ -1838,21 +1838,32 @@ class CanopyBrainServer:
             else:
                 worker = asyncio.create_task(run_speech(text, context))
 
-        async def begin_voice(data: dict, *, verified: bool) -> None:
-            nonlocal voice
-            selected = recognizer = None
-            if verified:
-                try:
-                    if not refresh_voice or not route_required or self.host not in LOOPBACK_HOSTS:
+        async def begin_voice(data: dict) -> None:
+            nonlocal voice, preparation
+            selected = None
+            try:
+                if self.host not in LOOPBACK_HOSTS:
+                    raise ValueError
+                if route_required or "voice_route" in data:
+                    if not refresh_voice or not route_required:
                         raise ValueError
                     selected = route.validate(data)
-                    recognizer = await route.prepare(selected["model_id"])
-                except Exception:
-                    await emit("error", {"code": "voice_unavailable",
-                                         "message": "Cannot verify the selected local Whisper model. Check speech overrides or type instead."})
-                    return
-                if session.stopped or asyncio.current_task().cancelling():
-                    return
+                # Legacy clients may use only the verified local default. A missing
+                # recognizer would let VoiceInput select an environment-backed STT.
+                recognizer = await route.prepare((selected or route.BASE)["model_id"])
+                if recognizer is None:
+                    raise ValueError
+            except Exception:
+                await emit("error", {"code": "voice_unavailable",
+                                     "message": "Cannot verify the selected local Whisper model. Check speech overrides or type instead."})
+                return
+            if session.stopped or asyncio.current_task().cancelling():
+                return
+
+            if selected is None:
+                # Only v1 pins the recording to this connection after preparation.
+                preparation = None
+
             async def draft_offer(command: str) -> bool:
                 # Offer disclosure is local, requires the authenticated recording
                 # and never enters the planner or the observation/action path.
@@ -1878,7 +1889,7 @@ class CanopyBrainServer:
                 on_draft_offer=draft_offer if can_offer_draft else None,
                 on_stop=spoken_stop,
                 on_dictation=voice_dictation,
-                **({"stt": recognizer} if recognizer else {}),
+                stt=recognizer,
                 local_only=session.local_only,
                 egress=session.egress,
                 budget=session.budget,
@@ -2293,10 +2304,9 @@ class CanopyBrainServer:
                         continue
                     if preparation is not None:
                         await emit("error", {"code": "inactive", "message": "Reconnect before recording again."})
-                    elif route_required or "voice_route" in env.data:
-                        preparation = asyncio.create_task(begin_voice(env.data, verified=True))
                     else:
-                        await begin_voice(env.data, verified=False)
+                        session.mic_authorized = False
+                        preparation = asyncio.create_task(begin_voice(env.data))
                 elif env.type == "realtime.hints.start":
                     if env.session != session.session_id:
                         await emit_hints_error("unauthorized", "Session mismatch for realtime hints.")
