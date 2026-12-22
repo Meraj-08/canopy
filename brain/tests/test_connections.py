@@ -26,7 +26,8 @@ class Connections(unittest.IsolatedAsyncioTestCase):
                                        return_value={"PATH": str(self.directory)}))
         self.enterContext(patch.object(c.codex, "resolve_codex_binary", return_value="/unused"))
         self.enterContext(patch.object(c.claude, "resolve_claude_binary", return_value="/unused"))
-        self.enterContext(patch.object(c.agy, "_read_cli_settings", side_effect=AssertionError))
+        self.settings = self.enterContext(patch.object(
+            c.agy, "_read_cli_settings", return_value=SimpleNamespace(api_key_mode=False)))
 
         self.responses = {}
         self.calls = []
@@ -79,6 +80,7 @@ class Connections(unittest.IsolatedAsyncioTestCase):
         opened.assert_not_called()
         path_opened.assert_not_called()
         launched.assert_not_called()
+        self.settings.assert_not_called()
         for route in ("antigravity-acp", "grok-acp", "codex-app-server"):
             self.assertEqual(rows[route].code, "consent_required")
             self.assertIsNone(rows[route].signed_in)
@@ -155,6 +157,18 @@ class Connections(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report.recommended, "ollama-local")
         self.assertEqual(rows["ollama-local"].provider_spec, "ollama:z:7b")
 
+    async def test_agy_api_key_mode_blocks_account_probes(self):
+        self.executable("agy", "exit 99")
+        self.settings.return_value.api_key_mode = True
+        with patch.object(c, "_command") as command, patch.object(c.agy, "make_adapter") as adapter:
+            _, rows = await self.scan(check_online="antigravity-acp", managed_billing=True)
+        command.assert_not_called()
+        adapter.assert_not_called()
+        row = rows["antigravity-acp"]
+        self.assertEqual(row.code, "model_unverified")
+        self.assertIsNone(row.signed_in)
+        self.assertFalse(row.usable)
+
     async def test_agy_status_and_usage(self):
         for rc, code in [(1, "signed_out"), (2, "wrong_version"), (9, "offline"), (0, "limit_reached")]:
             self.executable("agy", f"""
@@ -166,6 +180,19 @@ esac""")
             report, rows = await self.scan(check_online="antigravity-acp")
             self.assertEqual(rows["antigravity-acp"].code, code)
             self.assertNotIn("private-output", str(report))
+
+    async def test_grok_fallback_matches_runtime(self):
+        for folder in (".grok/bin", ".local/bin"):
+            (self.directory / folder).mkdir(parents=True)
+            self.executable(folder + "/grok", "exit 99")
+        with patch.object(Path, "home", return_value=self.directory), \
+             patch.dict(os.environ, {"PATH": str(self.directory)}), \
+             patch.object(c.grok, "make_adapter") as make, \
+             patch.object(c, "_plan", side_effect=lambda row, *_: row):
+            expected = c.grok.resolve_grok_binary()
+            await self.scan(check_online="grok-acp")
+        self.assertEqual(expected, str((self.directory / ".grok/bin/grok").resolve()))
+        self.assertEqual(make.call_args.kwargs["binary"], expected)
 
     async def test_grok_status_without_config(self):
         binary = self.directory / "grok"
