@@ -490,6 +490,29 @@ private struct WorkspaceComposer: View {
                 }
                 Divider()
             }
+            if session.showsTaskSteps {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 5) {
+                        ForEach(session.taskSteps.indices, id: \.self) { index in
+                            let step = session.taskSteps[index]
+                            HStack(alignment: .top) {
+                                Image(systemName: step.done ? "checkmark.circle.fill" : "circle")
+                                VStack(alignment: .leading) {
+                                    Text(verbatim: step.request)
+                                    Text(verbatim: step.condition).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }.font(.caption).frame(maxHeight: 140)
+                if session.pausedTask != nil {
+                    if let correction = session.pendingCorrection {
+                        Text(verbatim: correction).font(.caption.bold())
+                    }
+                    Text("Paused. To change remaining steps, type “Actually, …”. Type Resume in Drive to continue.")
+                        .font(.caption)
+                }
+            }
             if session.isRunning && session.activeEntryID == nil {
                 Label(session.pendingApproval ?? "Canopy is working", systemImage: "circle.dotted")
                     .font(.caption).foregroundStyle(.secondary)

@@ -206,6 +206,11 @@ final class LiveSessionController: ObservableObject {
     }
 
     private func resetConversationContext() {
+        taskSteps = []
+        progressID = nil
+        pausedTask = nil
+        pendingCorrection = nil
+        progressConversation = nil
         writtenHints.cancel()
         pipWatch.dismiss()
         // Drop the previous brain's last-app shortcut and geometry undo stack too.
@@ -255,6 +260,17 @@ final class LiveSessionController: ObservableObject {
     @Published private(set) var micEnabled = false
     @Published private(set) var screenCaptureEnabled = false
     var liveEnabled: Bool { micEnabled || screenCaptureEnabled }
+    @Published private(set) var taskSteps: [TaskStep] = []
+    @Published private(set) var pausedTask: UUID?
+    @Published private(set) var pendingCorrection: String?
+    private var progressID: UUID?
+    private var progressConversation: UUID?
+    private var progressPrivate = false
+    var showsTaskSteps: Bool {
+        !taskSteps.isEmpty && progressConversation == conversations.selectedID &&
+            progressPrivate == conversations.isPrivate && (isRunning || pausedTask != nil)
+    }
+
     @Published var statusLine: String = "Ready"
     @Published var spentUSD: Double = 0.0
     @Published var maxUSD: Double = 2.0
@@ -836,6 +852,20 @@ final class LiveSessionController: ObservableObject {
                 return false
             }
         }
+        let continuation = trimmed.lowercased() == "resume"
+        let correcting = trimmed.lowercased().hasPrefix("actually,") || trimmed.lowercased().hasPrefix("actually use ")
+        let resumeID = showsTaskSteps ? pausedTask : nil
+        if continuation || correcting {
+            guard resumeID != nil, mode == .drive, notes == nil, requiredReviewTarget == nil else {
+                statusLine = "No paused Drive task in this conversation."
+                return false
+            }
+            if correcting {
+                pendingCorrection = trimmed
+                statusLine = "Change staged. Type Resume to continue."
+                return true
+            }
+        }
         let textEditEntry = Self.isNewTextEditSubmission(trimmed)
         if textEditEntry {
             textEditFirstFailure = nil
@@ -881,7 +911,15 @@ final class LiveSessionController: ObservableObject {
         }
         beginHandoffProgress(goal: notes == nil ? trimmed : "", mode: mode)
         lessonResume = resuming
-        start(trimmed, mode: mode, target: target, notes: notes, localReview: requiredReviewTarget != nil)
+        let correction = continuation ? pendingCorrection : nil
+        pendingCorrection = nil
+        pausedTask = nil
+        progressID = nil
+        taskSteps = []
+        progressConversation = conversations.selectedID
+        progressPrivate = conversations.isPrivate
+        start(trimmed, mode: mode, target: target, notes: notes, localReview: requiredReviewTarget != nil,
+              resumeID: continuation ? resumeID : nil, correction: correction)
         return true
     }
 
@@ -907,7 +945,8 @@ final class LiveSessionController: ObservableObject {
     }
 
     private func start(_ trimmed: String, mode: BrainExecutionMode, target: DesktopTarget?,
-                       notes: (AppNotes.Review, Set<UUID>)?, localReview: Bool = false) {
+                       notes: (AppNotes.Review, Set<UUID>)?, localReview: Bool = false, resumeID: UUID? = nil,
+                       correction: String? = nil) {
         isRunning = true
         statusLine = "Connecting to Canopy Brain…"
         companion.transition(to: .thinking, text: statusLine)
@@ -965,7 +1004,11 @@ final class LiveSessionController: ObservableObject {
                 }
                 statusLine = "Sent (\(mode.rawValue))"
                 predicate = "entry.send_request"
-                try await conn.sendTextRequest(request)
+                if let resumeID {
+                    try await conn.resumeTask(resumeID, correction: correction)
+                } else {
+                    try await conn.sendTextRequest(request)
+                }
             } catch {
                 guard requestedGeneration == generation, currentTurn === requestedTurn else { return }
                 noteTextEditFailure(predicate)
@@ -1129,7 +1172,7 @@ final class LiveSessionController: ObservableObject {
         }
     }
 
-    func emergencyStop(reason: String = "Stopped (Esc×2)", interrupted: Bool = false) {
+    func emergencyStop(reason: String = "Stopped (Esc×2)", interrupted: Bool = false, takeover: Bool = false) {
         authority?.revoke()
         editReviews.invalidate()
         executor?.clearReview()
@@ -1140,6 +1183,9 @@ final class LiveSessionController: ObservableObject {
         pipWatch.dismiss()
         interruptedEdit = nil
         let unresolved = authority?.hasUnresolvedWrite == true || currentTurn?.uncertain == true
+        pausedTask = takeover && !unresolved && taskStarted ? progressID : nil
+        progressID = nil
+        if pausedTask == nil { taskSteps = []; pendingCorrection = nil }
         let reason = unresolved
             ? reason + ". A desktop change may have occurred. Check the target." : reason
         finishTurn(interrupted ? .interrupted : .stopped, summary: reason, unresolved: unresolved)
@@ -1436,7 +1482,8 @@ final class LiveSessionController: ObservableObject {
             Task { @MainActor in
                 guard let self, self.authority === gate else { return }
                 self.emergencyStop(reason: event.kind == .monitorUnavailable
-                    ? "Drive stopped because input monitoring failed" : "Drive stopped by human input")
+                    ? "Drive stopped because input monitoring failed" : "Drive stopped by human input",
+                    takeover: event.kind != .monitorUnavailable)
             }
         } : nil
         detector?.arm(initialCursor: CGEvent(source: nil)?.location)
@@ -1811,7 +1858,13 @@ final class LiveSessionController: ObservableObject {
             isRunning = true
             statusLine = "Working…"
 
+        case .taskProgress(let id, let steps):
+            guard taskStarted, isRunning, activeMode == .drive, !external else { return }
+            progressID = id
+            taskSteps = steps
         case .taskUpdated(let status, let summary):
+            progressID = nil
+            taskSteps = []
             guard isRunning else {
                 if status == "stopped" { authority?.finishInterruption() }
                 return

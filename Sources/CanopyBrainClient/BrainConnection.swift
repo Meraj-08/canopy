@@ -38,6 +38,12 @@ public enum BrainConnectionState: String, Sendable, Equatable {
     case stopped
 }
 
+public struct TaskStep: Decodable, Equatable, Sendable {
+    public let request: String
+    public let condition: String
+    public let done: Bool
+}
+
 /// Decoded server-to-client events arriving over the Canopy Protocol v2 WebSocket.
 public enum BrainServerEvent: Sendable, Equatable {
     case sessionCreated(sessionID: String)
@@ -52,6 +58,7 @@ public enum BrainServerEvent: Sendable, Equatable {
     case editReadbackAcknowledged(Data)
     case execute(DesktopAction)
     case review(EditReview)
+    case taskProgress(UUID, [TaskStep])
     case taskStarted(mode: BrainExecutionMode, target: String?)
     case taskUpdated(status: String, summary: String)
     case budgetUpdate(BudgetReport)
@@ -153,6 +160,12 @@ public enum BrainServerEvent: Sendable, Equatable {
                 return .statusUpdate("Original window placement restored")
             }
             return .statusUpdate((data["reason"] as? String) ?? "Window undo unavailable")
+        case "task.progress":
+            guard let rawID = data["id"] as? String, let id = UUID(uuidString: rawID),
+                  let rows = data["steps"] as? [[String: Any]], (1...128).contains(rows.count),
+                  let bytes = try? JSONSerialization.data(withJSONObject: rows),
+                  let steps = try? JSONDecoder().decode([TaskStep].self, from: bytes) else { return nil }
+            return .taskProgress(id, steps)
         case "task.started":
             if data["lesson_id"] != nil { return LessonEvent.parse(type, data: data) }
             guard let raw = data["mode"] as? String, let mode = BrainExecutionMode(rawValue: raw)
@@ -364,6 +377,7 @@ public actor BrainConnection {
         if generalActions, mode == .drive || mode == .background, ownerToken?.isEmpty == false,
            var features = payload["capabilities"] as? [String] {
             features.append("act.general.v1")
+            if mode == .drive && reportTaskStarts { features.append("task.progress") }
             payload["capabilities"] = features
         }
         let hintCapabilities = ["realtime.hints.v1", "realtime.hints.text.v1"]
@@ -519,6 +533,10 @@ public actor BrainConnection {
 
     public func replyToLessonReview(_ id: String, approved: Bool) async throws {
         try await sendEnvelope(type: "confirm.reply", data: ["review_id": id, "approved": approved])
+    }
+
+    public func resumeTask(_ id: UUID, correction: String?) async throws {
+        try await sendEnvelope(type: "task.resume", data: ["resume_id": id.uuidString.lowercased(), "text": "resume", "correction": correction ?? ""])
     }
 
     public func sendTextRequest(_ text: String) async throws {
