@@ -407,16 +407,31 @@ struct LiveSessionRuntimeTests {
         try await exerciseHUD(chain: "fake:demo,openai:x", preference: "ollama:hud-fixture", migrate: true)
     }
 
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["CANOPY_TEST_BRAIN_PYTHON"] != nil))
+    func missingLocalModelNeverStartsDormantCloud() async throws {
+        try await exerciseHUD(chain: "openai:dormant", preference: "ollama:hud-missing", localOnly: false)
+    }
+
     private func exerciseHUD(chain: String, preference: String? = nil, localOnly: Bool? = true,
                              migrate: Bool = false, reselect: Bool = false) async throws {
+        let missing = preference == "ollama:hud-missing"
         let withPlanner = reselect || (preference ?? chain) == "ollama:hud-fixture"
         let defaults = settings
         defer { defaults.removePersistentDomain(forName: domain) }
         defaults.set(chain, forKey: "canopy.providerChain")
         if let preference { defaults.set(preference, forKey: "canopy.preferredPlannerModel") }
-        if !withPlanner { defaults.set("old-digest", forKey: "canopy.savedRouteDigest") }
+        if !withPlanner && !missing { defaults.set("old-digest", forKey: "canopy.savedRouteDigest") }
         if let localOnly { defaults.set(localOnly, forKey: "canopy.localOnly") }
         defaults.set(true, forKey: "canopy.autoStartBrain")
+        if missing {
+            for _ in 0..<2 {
+                let delegate = CanopyAppDelegate(defaults: defaults, hasPriorData: true)
+                let early = delegate.liveSession
+                try #require(early.preferredPlannerModel?.providerSpec == preference)
+                try #require(early.configuredProviderChain.isEmpty && early.connection == nil)
+                #expect(defaults.string(forKey: "canopy.providerChain") == chain)
+            }
+        }
         if migrate {
             defaults.set("fixture", forKey: "canopy.unrelated")
             let store = Preferences(defaults: defaults)
@@ -453,6 +468,7 @@ struct LiveSessionRuntimeTests {
         python='\(python.replacingOccurrences(of: "'", with: "'\\''"))'
         if [ "$1" = -m ] && [ "$2" = canopy_brain.cli ]; then
             shift 2
+            export CANOPY_HUD_MARKER="$(dirname "$0")/missing"
             exec "$python" Tests/Fixtures/hud_planner.py "$@"
         fi
         exec "$python" "$@"
@@ -464,7 +480,7 @@ struct LiveSessionRuntimeTests {
             samples += 1
             return samples == 1 ? DesktopTarget(pid: 999999, bundle: "example.app", window: nil) : nil
         }, processManager: manager,
-            brainRoot: root, pythonExecutable: withPlanner ? wrapper.path : python,
+            brainRoot: root, pythonExecutable: (withPlanner || missing) ? wrapper.path : python,
             port: Int.random(in: 49152...65535))
         session.setHUDVisible(true)
         if migrate {
@@ -495,7 +511,15 @@ struct LiveSessionRuntimeTests {
             let expectedPreference = migrate ? (withPlanner ? "ollama:hud-fixture" : nil) : preference
             #expect(defaults.string(forKey: "canopy.preferredPlannerModel") == expectedPreference)
             #expect(!launch.arguments.contains { $0.contains("openai:") })
-            if withPlanner {
+            if missing {
+                try #require(launch.providerChain == "ollama:hud-missing" && !launch.localOnly)
+                try #require(session.connectedProviders == ["ollama:hud-missing"])
+                try await submit("Explain the structure of this example project")
+                #expect(FileManager.default.fileExists(atPath: scratch.appending(path: "missing").path))
+                #expect(session.connectedProviders == ["ollama:hud-missing"])
+                #expect(await manager.requestedPlan == launch)
+                #expect(session.preferredPlannerModel?.providerSpec == preference)
+            } else if withPlanner {
                 try #require(launch.providerChain == "ollama:hud-fixture")
                 try await submit("Explain the structure of this example project")
                 #expect(session.statusLine.contains("Preview only: 3 command"))
@@ -524,7 +548,11 @@ struct LiveSessionRuntimeTests {
             #expect(!session.statusLine.contains("Demo planner"))
             #expect(!session.liveEnabled)
             let entries = try #require(session.conversations.selectedConversation?.entries)
-            if withPlanner {
+            if missing {
+                try #require(entries.count == 3)
+                #expect([ConversationEntry.Status.blocked, .failed].contains(entries[1].status), "\(entries[1].status)")
+                #expect(entries.last?.status == .preview)
+            } else if withPlanner {
                 #expect(entries.map(\.status) == [.failed, .preview, .preview])
                 #expect(entries[1].reply?.contains("Preview only: 3 command") == true)
             } else {

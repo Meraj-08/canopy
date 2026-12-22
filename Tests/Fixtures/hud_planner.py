@@ -1,5 +1,7 @@
 """Run the real CLI with Ollama pointed at a private, ephemeral SSE fixture."""
 import json
+import os
+from pathlib import Path
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
@@ -10,6 +12,10 @@ from canopy_brain import cli, providers
 class Planner(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if body["model"] == "hud-missing" and "CANOPY_HUD_MARKER" in os.environ:
+            Path(os.environ["CANOPY_HUD_MARKER"]).touch()
+            self.send_error(404, "Model is not installed")
+            return
         if self.path != "/v1/chat/completions" or body["model"] != "hud-fixture":
             self.send_error(404)
             return
