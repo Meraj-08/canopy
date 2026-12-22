@@ -17,24 +17,76 @@ extension RunReceipt {
         if durationMS < 1_000 {
             return "\(durationMS) ms"
         }
+        if durationMS >= 60_000 {
+            let seconds = durationMS / 1_000
+            return "\(seconds / 60) min \(seconds % 60) s"
+        }
         return String(format: "%.1f s", Double(durationMS) / 1_000)
     }
 
+    /// True only when the saved route points at this Mac's own loopback address.
+    var ranOnThisMac: Bool {
+        guard let endpoint = route?.endpoint, let host = URL(string: endpoint)?.host?.lowercased() else { return false }
+        return ["localhost", "127.0.0.1", "::1"].contains(host)
+    }
+
     var costText: String {
-        // A saved zero cannot tell a free local run from a plan with extra charges, so it is never shown as $0.00.
-        guard let cost, cost.microUSD > 0 else { return "Cost unknown" }
-        let amount = String(format: "$%.4f", Double(cost.microUSD) / 1_000_000)
-        return cost.estimated ? "About \(amount)" : amount
+        if let cost, cost.microUSD > 0 {
+            let amount = String(format: "$%.4f", Double(cost.microUSD) / 1_000_000)
+            return cost.estimated ? "About \(amount)" : amount
+        }
+        // A saved zero cannot tell a free run from a plan with extra charges, so only a run on this Mac is called free.
+        return ranOnThisMac ? "No charge, ran on this Mac" : "Cost unknown"
     }
 
     var modelText: String {
-        route?.model ?? "Not recorded"
+        if ranOnThisMac { return "A model on this Mac" }
+        guard let model = route?.model else { return "Not recorded" }
+        return Self.friendlyModelName(model)
+    }
+
+    static func friendlyModelName(_ token: String) -> String {
+        var name = token
+        if let range = name.range(of: #"[-_]\d{8}$"#, options: .regularExpression) { name.removeSubrange(range) }
+        let words = name.split(whereSeparator: { $0 == "-" || $0 == "_" }).map { word -> String in
+            let text = String(word)
+            return text.lowercased() == "gpt" ? "GPT" : text.prefix(1).uppercased() + text.dropFirst()
+        }
+        return words.isEmpty ? token : words.joined(separator: " ")
+    }
+
+    /// One plain sentence built only from facts the record holds: counts, the saved result and the saved reason.
+    var summaryText: String {
+        let changes = actions == 1 ? "1 change" : "\(actions) changes"
+        var sentence: String
+        switch dispatchCertainty {
+        case .observedEffect: sentence = "Made \(changes) and checked the result."
+        case .possiblySent: sentence = "Tried \(changes) but could not confirm the result."
+        default: sentence = actions == 0 ? "Looked at your screen and changed nothing." : "Nothing was sent to your Mac."
+        }
+        if let reason = issue?.plainReason { sentence += " " + reason }
+        return sentence
     }
 
     var activityText: String {
         let actionWord = actions == 1 ? "action" : "actions"
-        let observationWord = observations == 1 ? "observation" : "observations"
+        let observationWord = observations == 1 ? "look at the screen" : "looks at the screen"
         return "\(actions) \(actionWord), \(observations) \(observationWord)"
+    }
+}
+
+extension RunIssue {
+    var plainReason: String? {
+        switch self {
+        case .cancelled: "You stopped it."
+        case .timeout: "It took too long."
+        case .declined: "You chose not to continue."
+        case .permission: "A Mac permission was missing."
+        case .missingApplication: "The app was not open."
+        case .focusChanged: "The window changed while it worked."
+        case .budget: "It reached its spending limit."
+        default: nil
+        }
     }
 }
 

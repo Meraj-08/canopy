@@ -1,3 +1,4 @@
+import AppKit
 import CanopyEngine
 import SwiftUI
 
@@ -6,6 +7,8 @@ import SwiftUI
 public final class TelemetryDashboardModel: ObservableObject {
     @Published public private(set) var receipts = [RunReceipt]()
     @Published public private(set) var notice = ""
+    /// True while a task is running. Only then does the window offer Stop.
+    @Published public var isTaskActive = false
     @Published public var localOnlyMode = false
     @Published public var selectedTab = 0
 
@@ -30,6 +33,26 @@ public final class TelemetryDashboardModel: ObservableObject {
     }
 }
 
+private enum Look {
+    static func dynamic(_ light: UInt32, _ dark: UInt32, lightAlpha: Double = 1, darkAlpha: Double = 1) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let hex = isDark ? dark : light
+            return NSColor(red: CGFloat((hex >> 16) & 255) / 255, green: CGFloat((hex >> 8) & 255) / 255,
+                           blue: CGFloat(hex & 255) / 255, alpha: isDark ? darkAlpha : lightAlpha)
+        })
+    }
+
+    static let canvas = dynamic(0xF4F5F8, 0x15171C)
+    static let surface = dynamic(0xFFFFFF, 0x1E2128)
+    static let border = dynamic(0x0F172A, 0xFFFFFF, lightAlpha: 0.09, darkAlpha: 0.09)
+    static let primary = dynamic(0x11141A, 0xF2F4F8)
+    static let secondary = dynamic(0x4F5868, 0xA1AAB9)
+    static let danger = dynamic(0xC82333, 0xF87171)
+    static let dangerFill = dynamic(0xC82333, 0xF87171, lightAlpha: 0.10, darkAlpha: 0.15)
+    static let local = dynamic(0x14804A, 0x34D38B)
+}
+
 /// A plain-language view of the records Canopy saved locally.
 public struct TelemetryDashboardView: View {
     @ObservedObject var model: TelemetryDashboardModel
@@ -46,7 +69,7 @@ public struct TelemetryDashboardView: View {
 
             if !model.notice.isEmpty {
                 Text(model.notice)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Look.secondary)
                     .textSelection(.enabled)
             } else if model.receipts.isEmpty {
                 emptyState
@@ -63,6 +86,7 @@ public struct TelemetryDashboardView: View {
         }
         .padding(24)
         .frame(minWidth: 560, minHeight: 420)
+        .background(Look.canvas)
         .onAppear { model.refresh() }
     }
 
@@ -71,13 +95,23 @@ public struct TelemetryDashboardView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("What Canopy did")
                     .font(.title2.bold())
-                Text("A record of tasks run on this Mac.")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Look.primary)
+                Text(model.isTaskActive ? "Working on a task now." : "A record of tasks run on this Mac.")
+                    .foregroundStyle(Look.secondary)
             }
             Spacer()
-            Button("Stop", role: .destructive, action: onEmergencyStop)
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+            if model.isTaskActive {
+                Button(action: onEmergencyStop) {
+                    Label("Stop", systemImage: "stop.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Look.danger)
+                        .padding(.horizontal, 14)
+                        .frame(height: 32)
+                        .background(Look.dangerFill, in: Capsule())
+                        .overlay(Capsule().stroke(Look.danger, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+            }
         }
     }
 
@@ -85,11 +119,12 @@ public struct TelemetryDashboardView: View {
         VStack(spacing: 10) {
             Image(systemName: "clock")
                 .font(.system(size: 34))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Look.secondary)
             Text("Nothing here yet")
                 .font(.title3.weight(.semibold))
+                .foregroundStyle(Look.primary)
             Text("When Canopy runs a task, you’ll see what it did, how long it took, what it cost, and which model helped.")
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Look.secondary)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 360)
         }
@@ -101,25 +136,28 @@ public struct TelemetryDashboardView: View {
             HStack(alignment: .firstTextBaseline) {
                 Text(receipt.outcomeText)
                     .font(.headline)
+                    .foregroundStyle(receipt.phase == .complete ? Look.primary : Look.danger)
                 Spacer()
                 Text(receipt.durationText)
                     .font(.subheadline.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Look.secondary)
             }
 
-            HStack(spacing: 20) {
-                summaryItem("Cost", value: receipt.costText)
-                summaryItem("Model", value: receipt.modelText)
-            }
-
-            Text(receipt.activityText)
+            Text(receipt.summaryText)
                 .font(.subheadline)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Look.primary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(alignment: .top, spacing: 20) {
+                summaryItem("Cost", value: receipt.costText, tint: receipt.ranOnThisMac ? Look.local : Look.primary)
+                summaryItem("Model", value: receipt.modelText, tint: Look.primary)
+            }
 
             DisclosureGroup("Technical details") {
                 VStack(alignment: .leading, spacing: 5) {
                     detail("Record", receipt.id.uuidString)
                     detail("State", receipt.phase.rawValue)
+                    detail("Model name", receipt.route?.model ?? "Not recorded")
                     detail("Actions", "\(receipt.actions)")
                     detail("Observations", "\(receipt.observations)")
                     if let issue = receipt.issue {
@@ -127,22 +165,26 @@ public struct TelemetryDashboardView: View {
                     }
                 }
                 .font(.caption.monospaced())
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Look.secondary)
                 .padding(.top, 6)
             }
             .font(.subheadline)
+            .foregroundStyle(Look.secondary)
         }
-        .padding(16)
-        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
+        .padding(14)
+        .background(Look.surface, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Look.border, lineWidth: 1))
     }
 
-    private func summaryItem(_ label: String, value: String) -> some View {
+    private func summaryItem(_ label: String, value: String, tint: Color) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(label)
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Look.secondary)
             Text(value)
                 .font(.body.weight(.medium))
+                .foregroundStyle(tint)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }

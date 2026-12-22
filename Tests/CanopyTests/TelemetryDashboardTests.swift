@@ -28,8 +28,8 @@ struct TelemetryDashboardTests {
             observations: 3,
             timeline: timeline,
             dispatchCertainty: .observedEffect,
-            route: RouteMetadata(id: "local", role: .planning, model: "local-model"),
-            cost: CostMetadata(microUSD: 125_000, estimated: true)
+            route: RouteMetadata(id: "local", role: .planning, model: "local-model", endpoint: "http://127.0.0.1:11434"),
+            cost: CostMetadata(microUSD: 0, estimated: false)
         )
         try ReceiptArchive(directory: directory).append(item)
         return item
@@ -58,9 +58,10 @@ struct TelemetryDashboardTests {
         #expect(loaded == saved)
         #expect(loaded.outcomeText == "Task completed")
         #expect(loaded.durationText == "2.5 s")
-        #expect(loaded.costText == "About $0.1250")
-        #expect(loaded.modelText == "local-model")
-        #expect(loaded.activityText == "1 action, 3 observations")
+        #expect(loaded.costText == "No charge, ran on this Mac")
+        #expect(loaded.modelText == "A model on this Mac")
+        #expect(loaded.summaryText == "Made 1 change and checked the result.")
+        #expect(loaded.activityText == "1 action, 3 looks at the screen")
     }
 
     @Test func missingCostAndModelAreShownAsUnknown() {
@@ -79,6 +80,21 @@ struct TelemetryDashboardTests {
         #expect(item.costText == "Cost unknown")
         #expect(item.modelText == "Not recorded")
         #expect(item.outcomeText == "Task could not start")
+    }
+
+    @Test func onlineModelNamesAndCostsStayHonest() {
+        #expect(RunReceipt.friendlyModelName("claude-sonnet-4-20250514") == "Claude Sonnet 4")
+        #expect(RunReceipt.friendlyModelName("gpt-6-luna") == "GPT 6 Luna")
+        let timeline = [RunReceipt.Mark(index: 0, phase: .started, milliseconds: 0),
+                        RunReceipt.Mark(index: 0, phase: .stopped, milliseconds: 90_000)]
+        let item = RunReceipt(id: UUID(), phase: .stopped, actions: 0, observations: 2, timeline: timeline,
+                              issue: .cancelled,
+                              route: RouteMetadata(id: "r", role: .planning, model: "claude-sonnet-4"),
+                              cost: CostMetadata(microUSD: 1_500, estimated: true))
+        #expect(item.costText == "About $0.0015")
+        #expect(item.modelText == "Claude Sonnet 4")
+        #expect(item.durationText == "1 min 30 s")
+        #expect(item.summaryText == "Looked at your screen and changed nothing. You stopped it.")
     }
 
     @Test func zeroCostIsNeverShownAsFree() {
@@ -111,7 +127,11 @@ struct TelemetryDashboardTests {
         let filled = TelemetryDashboardModel(archive: ReceiptArchive(directory: directory))
         filled.refresh()
 
-        for (name, model) in [("empty", empty), ("filled", filled)] {
+        filled.isTaskActive = false
+        let active = TelemetryDashboardModel(archive: ReceiptArchive(directory: directory))
+        active.refresh()
+        active.isTaskActive = true
+        for (name, model) in [("empty", empty), ("completed", filled), ("active", active)] {
             for (label, scheme) in [("light", ColorScheme.light), ("dark", ColorScheme.dark)] {
                 let host = NSHostingView(rootView: TelemetryDashboardView(model: model)
                     .frame(width: 600, height: 560)
