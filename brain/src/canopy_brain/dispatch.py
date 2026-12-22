@@ -8,7 +8,7 @@ from typing import Any
 
 from websockets.exceptions import ConnectionClosed
 
-from .commands import REVIEWED_GESTURES
+from .commands import GENERAL_STEPS, REVIEWED_GESTURES
 from .protocol import Envelope
 
 
@@ -28,6 +28,8 @@ class DispatchCertainty(StrEnum):
     NOT_SENT = "not_sent"
     POSSIBLY_SENT = "possibly_sent"
     OBSERVED_EFFECT = "observed_effect"
+    # Accepted by the app. Whether it did what was wanted is not proven.
+    DISPATCHED = "dispatched"
 
 
 class DesktopDispatch:
@@ -36,6 +38,7 @@ class DesktopDispatch:
         self.send = send
         self.timeout = timeout
         self.pending: tuple[str, asyncio.Future] | None = None
+        self.general = False
 
     @property
     def gesture_timeout(self) -> float:
@@ -59,8 +62,9 @@ class DesktopDispatch:
         event = Envelope("action.execute", {**command, "permit": permit}, session=self.session_id)
         try:
             gesture = command["kind"] in REVIEWED_GESTURES
+            general = self.general and command["kind"] in GENERAL_STEPS
             # The native executor prompts inline before it may send any input.
-            async with asyncio.timeout(self.gesture_timeout if gesture else self.timeout):
+            async with asyncio.timeout(self.gesture_timeout if gesture or general else self.timeout):
                 await self.send(event.to_json())
                 data = await result
         except TimeoutError:
@@ -93,6 +97,16 @@ class DesktopDispatch:
                     "reason": str(data.get("message", "Desktop rejected the action"))[:300],
                     "retryable": certainty == DispatchCertainty.NOT_SENT and data.get("retryable") is True,
                     "dispatch_certainty": certainty}
+        approval = {"approved": True} if general and (
+            data.get("approved") is True or command.get("args", {}).get("review") == "required") else {}
+        if certainty == DispatchCertainty.DISPATCHED:
+            changed = data.get("change_observed")
+            if (not general or data.get("ok") is not True or data.get("verified") is not False
+                    or type(changed) is not bool or not isinstance(evidence, str) or not evidence.strip()):
+                return {"ok": False, "status": "unverified", "reason": "Inconsistent desktop result",
+                        "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT}
+            return {**approval, "ok": True, "status": "dispatched", "evidence": evidence[:500],
+                    "change_observed": changed, "dispatch_certainty": DispatchCertainty.DISPATCHED}
         if gesture and (certainty != DispatchCertainty.OBSERVED_EFFECT
                         or evidence != _gesture_evidence(command, permit["target_app"])):
             return {"ok": False, "status": "unverified", "reason": "Missing reviewed gesture readback",
@@ -112,6 +126,6 @@ class DesktopDispatch:
                     and not verified_without_write)):
             return {"ok": False, "status": "unverified", "reason": "Missing desktop evidence",
                     "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT}
-        return {"ok": True, "status": "verified", "evidence": evidence[:500],
+        return {**approval, "ok": True, "status": "verified", "evidence": evidence[:500],
                 "dispatch_certainty": (DispatchCertainty.NOT_SENT if certainty == DispatchCertainty.NOT_SENT
                                        else DispatchCertainty.OBSERVED_EFFECT)}
