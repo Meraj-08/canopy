@@ -80,6 +80,7 @@ enum GeneralAction {
     static func perform(_ action: DesktopAction, authority: LiveExecutionAuthority, risk: ActionRisk, repeated: Bool = false,
                         confirm: ((String) async -> Bool)?,
                         current: () -> Bool, recheck: () -> ActionRisk, prepare: () -> Void = {},
+                        ready: () -> Bool = { true }, requireVerification: Bool = false,
                         write: () async -> Delivery, effect: () -> Effect,
                         evidence: String, timing: Timing = .init()) async -> DesktopResult {
         guard let turn = authority.activeRevision, !authority.hasUnresolvedWrite, current() else {
@@ -119,7 +120,14 @@ enum GeneralAction {
         prepare()
         guard current() else { return .refused("The window changed before the action. Nothing was sent.") }
         guard recheck() == risk else { return .refused("The control changed before the action. Nothing was sent.") }
-        guard let permit = action.permit, permit.cmdID == action.id,
+        // Reading the shortcut menu can take long enough for focus to move.
+        if action.kind == "press" && !current() {
+            return .refused("The window changed before the shortcut. Nothing was sent.")
+        }
+        // The layer scan can take hundreds of milliseconds. Re-read the risk
+        // and check focus, label and hit target after it, immediately before commit.
+        guard ready(), recheck() == risk, current(),
+              let permit = action.permit, permit.cmdID == action.id,
               permit.expiresAt > Date().timeIntervalSince1970, authority.activeRevision == turn,
               authority.commitWrite() else { return .refused("Action expired or stopped") }
         let delivery = await write()
@@ -147,6 +155,7 @@ enum GeneralAction {
         guard delivery == .delivered else {
             return .failure("The app did not confirm the input. Check the app before continuing.")
         }
+        if requireVerification { return .failure("Could not verify the edit. Check the app before continuing.") }
         if changed { return .dispatched(evidence + " The app changed. The result is not verified.", changed: true) }
         // Silence after a reversible input is harmless. Silence after a send,
         // or a deletion is not, so the task stops there.

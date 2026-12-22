@@ -311,9 +311,6 @@ struct CanopyHUD: View {
     private var watchPanel: some View {
         PipWatchPanel(current: { [weak liveSession] in liveSession?.pipWatchTarget() },
                       allowed: { [weak liveSession] in liveSession?.conversations.isPrivate == false },
-                      beforeStart: { [weak liveSession] in
-                          if liveSession?.pausedTask != nil { liveSession?.discardPausedTask() }
-                      },
                       watch: liveSession.pipWatch)
     }
 

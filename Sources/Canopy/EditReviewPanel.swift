@@ -122,10 +122,10 @@ final class EditReviewPanel {
             VStack(alignment: .leading, spacing: 12) {
                 let details = VStack(alignment: .leading, spacing: 10) {
                     Text(verbatim: request.title).font(.title3.bold())
+                    Text(verbatim: request.reason)
                     Text(verbatim: request.app + (request.detail.isEmpty ? "" : " · " + request.detail))
                         .font(.headline).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                     if let place = request.place { Text(verbatim: place + (request.mark == nil ? "" : ". It is outlined on screen.")) }
-                    Text(verbatim: request.reason)
                     if let picture = request.picture, let image = NSImage(data: picture.jpeg) {
                         Image(nsImage: image).resizable().aspectRatio(contentMode: .fit)
                             .overlay {

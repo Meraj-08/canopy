@@ -50,6 +50,27 @@ enum AXActiveLayer {
         if innermost.count > 1 { return (nil, .ambiguous) }
         return (innermost.first, .complete)
     }
+
+    /// The dialog, menu or popover in front of `window` right now.
+    static func recheck<Node: Equatable>(_ window: Node, focusPath: [Node], attached: [Node],
+                                         observed: AXTraversal<Node>? = nil, limit: Int = 160, withinBudget: () -> Bool = { true },
+                                         children: (Node, Int) -> (nodes: [Node], status: AXScanStatus),
+                                         isTransient: (Node) -> Bool, visible: (Node) -> Bool,
+                                         contains: (Node, Node) -> Bool) -> (Node?, AXScanStatus) {
+        let scan = observed ?? AXTraversal.scan([window], limit: limit, withinBudget: withinBudget) { node, remaining in
+            let branch = children(node, remaining)
+            guard branch.nodes.count <= remaining else { return ([], .truncated) }
+            return branch
+        }
+        guard scan.status == .complete else { return (nil, scan.status) }
+        var candidates = ([window] + focusPath).filter(isTransient) + attached
+        for node in scan.nodes {
+            guard withinBudget() else { return (nil, .truncated) }
+            if isTransient(node), visible(node) { candidates.append(node) }
+        }
+        let layer = select(candidates, contains: contains)
+        return withinBudget() ? layer : (nil, .truncated)
+    }
 }
 
 /// Per-dispatch handles for a single observed window. No global key events,
@@ -271,7 +292,7 @@ struct AXPresentationControls {
         return matches.count == 1 ? matches.first : nil
     }
 
-    private static func hasTitle(_ menu: AXUIElement, _ title: String) -> Bool {
+    static func hasTitle(_ menu: AXUIElement, _ title: String) -> Bool {
         guard let entries = menu.read(kAXChildrenAttribute) as? [AXUIElement], entries.count <= 128 else { return true }
         return entries.contains { $0.string(kAXTitleAttribute) == title }
     }
