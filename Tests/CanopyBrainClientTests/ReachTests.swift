@@ -81,3 +81,19 @@ extension ReachTests {
         }
     }
 }
+
+extension ReachTests {
+    @Test func lastOfFiveThousandBlocks() {
+        var reads = 0
+        let start = ContinuousClock.now
+        let scan = Window.scan(root: 0, bundle: "test") { id in
+            reads += 1
+            if id == 0 { return Node(role: "AXWindow", children: Array(1...4999)) }
+            if id == 4999 { return Node(role: "AXTextField", title: "Password") }
+            return Node(role: "AXStaticText", staticText: "Row")
+        }
+        print("Reach fixture: \(reads) reads in \(start.duration(to: .now))")
+        #expect(reads == 5000)
+        guard case .blocked = scan else { Issue.record("Last field must block"); return }
+    }
+}
