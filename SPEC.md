@@ -1,8 +1,8 @@
 # Canopy product spec
 
-Status: complete, 22 December 2026. The user's four decisions are recorded at the end. Nothing here has been built or tested live.
+Status: complete, 22 December 2026. The user's four decisions are recorded at the end, with one open question (live voice Guide). Nothing here has been built or tested live.
 
-Code facts were read at `33eb69b` (long tasks and Act safety), `57cef8c` (installed build), `24eb293` (background Watch) and the combined base `c6195c6`, now `7e32afe`. Nothing in this document was run unless it says so. Research by other sessions is named where it is used. Supporting files in `docs/spec/`: `design.md`, `design-notes.md` (wins over the mockup pictures), `strings.md`, `fewer-questions.md` (binding for B4, C1 and C3), `connections-api.md` `open-app-contract.md` (binding for A5, A6 and B4), `safety-review-5.md` (counted presses) and `safety-review-8.md` (reading windows; its points 1 to 3 must be fixed before B4 connects anything). Where they disagree with this spec, this spec wins, except that the stricter safety rule always wins.
+Code facts were read at `33eb69b` (long tasks and Act safety), `57cef8c` (installed build), `24eb293` (background Watch) and the combined base `c6195c6`, now `7e32afe`. Nothing in this document was run unless it says so. Research by other sessions is named where it is used. Supporting files in `docs/spec/`: `design.md`, `design-notes.md` (wins over the mockup pictures), `strings.md`, `fewer-questions.md` (binding for B4, C1 and C3), `connections-api.md`, `open-app-contract.md` (binding for A5, A6 and B4), `safety-review-5.md` (counted presses) and `safety-review-8.md` (reading windows; its points 1 to 3 must be fixed before B4 connects anything). Where they disagree with this spec, this spec wins, except that the stricter safety rule always wins.
 
 ## 1. Who it is for and what we promise
 
@@ -170,7 +170,8 @@ While looking: "Looking for models on this Mac…". This looks at installed tool
 | Setup never finished, and a draft that was open when the app quit | Onboarding opens at the matching step. The draft's choices are shown but not switched on. |
 | Any other earlier use | Counts as finished. |
 | A saved model that still exists | Kept. |
-| `fake:demo`, or a model that is gone | Removed. The no-model state appears. |
+| `fake:demo` | Removed. The no-model state appears. |
+| A model its company has retired | Not used and not replaced. Its name is kept so Pip can say "{Model} is no longer available" (3.9). |
 | "On this Mac only" missing | Treated as on. A kept online model then needs one confirmation (the sheet in step 2) before it is used. |
 | Unreadable or newer settings | Left untouched. Settings opens with "Pip couldn't read your saved settings. Your choices were not changed." **Start with fresh settings** / **Quit** |
 
@@ -266,6 +267,8 @@ After an interrupted task that may have changed something: "**Check {App} first.
 - Control not visible: "I can't see that button. Open {window} and I'll look again."
 - **Do it for me** appears when Act could do the step. It switches to Act and follows Act's rules.
 - Guide never clicks, types or opens anything.
+- **Live voice guiding is off for now.** The old live models were retired and Canopy's code speaks an older version of their protocol. Guide shows **no** live voice button, not even a greyed-out one. If the user asks for it, or had it on before, Pip shows the message in 3.9. Voice typing is separate and keeps working.
+- **Ask for a hint** (optional, online): "Ask {Company} for a hint". One line before sending: "Only this question goes to {Company}. No microphone, screen, files or history. This may cost up to $0.25." It works today with Gemini 3.5 Flash-Lite and a Google API key. Hidden when "Keep everything on this Mac" is on or there is no key.
 
 ### 3.6 Watch
 
@@ -372,11 +375,13 @@ One window, 740 by 540, sidebar on the left. Changes apply at once. During a tas
 | State | Title | Text | Buttons |
 |---|---|---|---|
 | No model, and the request needs one | Pip needs a model for this | Without one, Pip can only follow direct commands, like "open Safari". Nothing was changed. | Connect a model · What works without one |
+| Model retired | {Model} is no longer available | {Company} has retired it. Nothing was sent. | Choose a new model |
 | Signed out | You're signed out of {Company} | Sign in again to keep using {Model}. | Sign in · Choose another |
 | Plan used up | You've used up your {Company} plan for now | {when it resets, if the provider says} | Choose another · Try again |
 | Bad key | {Company} didn't accept your key | Check it, or add a new one. | Replace key |
 | Extra charges unclear (any plan, not agreed yet) | This plan could cost extra | {Company} doesn't tell us whether extra charges are on. Canopy can't check or limit them. | Use {Model} · Choose another |
 | Offline | You're offline | {Model} needs the internet. Nothing was sent. | Try again · Use a model on this Mac (if one exists) |
+| Live voice Guide asked for | Live voice guiding isn't available right now | Pip can still guide you in writing. You can also speak your request with voice typing. | Guide me in writing |
 | Model slow | {Model} is taking a while | Shown after 10 s. | Keep waiting · Stop |
 | Local server off | Ollama isn't running | Open Ollama, then try again. | Try again |
 | Spending limit | You reached your $2 limit | Pip stopped before the next step. | Change limit |
@@ -500,6 +505,7 @@ F Finder, T TextEdit, N Notes, R Reminders, C Calendar, S Safari, P Preview, M M
 - **Claude plans are not offered.** Anthropic does not permit other apps to route requests through Free, Pro, Max or Ultra plan sign-ins ([policy](https://code.claude.com/docs/en/legal-and-compliance), read 22 December 2026). An API key works. Claude Code can still use Canopy as a tool, under Advanced.
 - **Models on this Mac:** Ollama and LM Studio at their standard local addresses. A model that forwards online is not "on this Mac". One is recommended only after it passes the short check task on this Mac.
 - The check for an online model asks for the account status first, which sends no task. The real test sentence is sent only after **Use {Model}**, and may use a little of the plan or key.
+- **Retired models:** a saved choice whose model was retired always leads to "Choose a new model". Canopy never moves to another model by itself, not even to the second model the user picked or a newer version of the same one, and nothing is sent. The list of retired models and the prices come from canopy-100's refresh (`454c935`, local, in review), checked by that session on 22 December 2026.
 - No quiet switching. If the model fails, Pip stops and says so, unless the user picked a second model.
 
 ### 5.2 Rows, and safe native steps (A5, B4, C3)
@@ -647,11 +653,11 @@ public struct TaskStepItem: Identifiable, Equatable, Sendable { public let id: I
 public enum TaskEnd: Equatable, Sendable {            // 3.3
     case checked(String), sentNotChecked, partly, mayHaveChanged, notPossible(String)
     case question(String), stopped, takenOver, paused(until: Date)
-    case needsWholeRequest(pending: String)           // to be added by canopy-107, with secretOnScreen below
+    case needsWholeRequest(pending: String)           // to be added by canopy-107, with modelRetired and secretOnScreen below
 }
 public enum TaskState: Equatable, Sendable { case idle, looking, working, asking, ended(TaskEnd) }
 public enum Blocker: Equatable, Sendable {            // 3.9
-    case noModel, signedOut, planUsedUp(resets: Date?), badKey, chargesUnclear(canAccept: Bool)
+    case noModel, modelRetired(String), signedOut, planUsedUp(resets: Date?), badKey, chargesUnclear(canAccept: Bool)
     case offline, slow, localServerOff, spendingLimit(Decimal), noAccessibility, permissionLost
     case noScreenRecording, needsNamesAndText, noWindow, unreadableWindow, windowTooBig
     case passwordOnScreen, secretOnScreen, humanCheck, helperRestarted(changed: Bool?), busy
@@ -785,7 +791,8 @@ Split of the 20 packages by lead agent: Codex 10 (A2, A3, A4, A5, A6, B2, B4, B6
 
 **C5. Guide and Watch** · Agy · L · needs: part 1 (views) A1; part 2 B3, B6
 - Owns: new `Sources/Canopy/WatchGuide/`, `PipWatch*.swift`, `WrittenHintPanel.swift`, `PhotoshopLesson.swift`, `WrittenHint.swift`, `LessonEvent.swift`, `Sources/CanopyOverlay/`, `Sources/WatchFixture/`, `LiveSessionController.swift`, `Sources/Canopy/Session/`, `realtime/hints.py`, `lesson.py`; their tests.
-- Checks: a test proves Guide has no path to input. All Watch tests from `24eb293` still pass. The Watch fixture reports finished, failed, lost and timed out correctly while another app is in front.
+- Does: the views and behaviour in 3.5 and 3.6. Live voice guiding stays off and has no button until the user decides (decision 5).
+- Checks: no control in Guide starts live voice, and asking for it shows the 3.9 message. A hint request holds the question and nothing else. A test proves Guide has no path to input. All Watch tests from `24eb293` still pass. The Watch fixture reports finished, failed, lost and timed out correctly while another app is in front.
 - Screenshots: every state in 3.5 and 3.6, with the outline on light and dark windows.
 
 ### Wave 4: prove and ship
@@ -865,6 +872,18 @@ First live session, after wave 2, with the user present and disposable content o
 | 2 | **The user joins both live sessions.** | First session on the reworked build after wave 2 (8.3), then the final run (section 8). The user grants permissions and opens the test windows. Agree on a time first. |
 | 3 | **Up to $10 in total for paid model use in the comparison runs, and Freefall and DeskDive may be installed for them.** | D2 keeps a running total and stops before $10. It covers the comparison runs only, not development or tests. Skydive only if the user already has a plan with it. |
 | 4 | **Apple Developer ID, just before a public release.** | Part of D1. Not needed for waves 1 to 3. |
+
+### Still open: decision 5, live voice Guide
+
+Should Pip guide by live voice, listening and watching the window while you talk? It is switched off now. Nothing in waves 1 to 3 waits for this. canopy-100 is writing the full options; until they arrive, the figures marked "not known yet" stay that way.
+
+| Option | What leaves the Mac | Cost |
+|---|---|---|
+| **A. Written Guide only** (today) | What the chosen model already gets under 3.1. For a hint, only the question | The chosen model's normal cost. A hint is limited to $0.25, at $0.30 per million tokens in and $2.50 out |
+| **B. Rebuild it with an online live model** | Your voice, and pictures of the window if you allow them, for as long as it is on | Listed for OpenAI's `gpt-realtime-2.1`: audio $32 per million tokens in and $64 out, pictures $5 in. Cost per minute: **not known yet**. Google's current live models reply in sound, not only text |
+| **C. Voice on this Mac, answers in writing** | Your words as text, to the chosen model. No sound | The chosen model's normal cost. Not live: you speak, then Pip answers |
+
+**Recommendation for now: A for 1.0, with C through voice typing.** B adds the most cost and sends the most, and spoken replies are outside the plan (section 1). To be reviewed when canopy-100's options are in. Prices are from `454c935`; I have not re-checked them.
 
 **API key:** the user has one and will add it when asked. D2 asks just before the first paid run and says which company it needs. The user types it into Canopy's own key field, or the other product's. It never goes into chat, a file, a log, a command or a commit.
 
