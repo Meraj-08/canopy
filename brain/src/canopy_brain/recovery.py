@@ -13,7 +13,7 @@ from .dispatch import DispatchCertainty
 from .goal_check import (advance_step, task_steps, layout_complete, activation_targets, activation_verdict, allows_textedit_creation,
                          document_insertion, document_readback_matches, goal_activation_requirement,
                          normalize_app, receipt, requests_document, verify_goal)
-from .task_progress import account, matching_inputs, target_changed
+from .task_progress import account, input_identity, matching_inputs, repeats, target_changed
 from .guardrails import PromptInjectionGuard
 from .protocol import AXElement
 from .providers import BudgetExceededError, ImageRouteError, ModelRouter
@@ -305,7 +305,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     inference = 0.0
     rejected = waits = turns = 0
     completed = set()
+    replay_blocked = False
     unproven = set()
+    prior_inputs = tuple(task.verified_inputs) if resuming else ()
     activation_revision = 0
     # Mirrors the native broker. The same press is new intent only after an
     # observed change, or when the Mac refused it before sending anything.
@@ -374,6 +376,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
             pending = sum(s["state"] == "pending" for s in task.steps)
             if pending:
                 message += f". {pending} steps lack individual readback."
+        if replay_blocked:
+            message += " This input may already have been sent. Check before repeating."
         task.status, task.summary = status, message
         if status not in {"completed", "response", "stopped"}:
             task.commands_blocked += 1
@@ -660,20 +664,19 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 # AX refs churn on refresh. An unchanged dispatch cannot become new
                 # intent by changing refs, syntax or the intervening step revision.
                 control = session.elements.get(cmd.element_ref)
-                if cmd.kind in (K.TYPE, K.AX_SET):
-                    effect = (app, "edit", cmd.args.get("value") or cmd.args.get("text"))
-                elif cmd.kind in (K.CLICK, K.AX_PRESS) and control and not control.secure:
-                    effect = (app, "press", control.role, control.label)
-                else:
-                    effect = (app, cmd.kind, tuple(sorted(cmd.args.items()))) if cmd.kind in GENERAL_STEPS else None
-                repeated = key in completed or effect in unproven
+                effect = input_identity(app, binding.window_id, cmd, control, session.elements)
+                if repeats(effect, prior_inputs):
+                    return finish("blocked", "That step was already verified before the pause. Check the remaining steps.")
+                replay = repeats(effect, unproven)
+                replay_blocked |= replay
+                repeated = key in completed or replay
                 if repeated and session.general_act and cmd.kind in GENERAL_STEPS and rejected < 2:
                     rejected += 1
                     record_turn_failure("blocked", "Repeated step without an observed change")
                     history.append(dict(action=cmd.kind.value, ref=cmd.element_ref, status="blocked", app=app,
                                         evidence="No input sent. That step already ran. Choose another, or finish."))
                     continue
-                if effect in unproven:
+                if replay:
                     return finish("dispatched", sent_summary(sent))
                 if key in completed and not (activation and cmd.kind == K.OPEN):
                     return finish("blocked", "Repeated action after verification")
@@ -768,7 +771,6 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     # Even a relevant change proves progress only. A later
                     # refusal, ref change or revision cannot authorize replay.
                     unproven.add(effect)
-                    completed.add(key)
                     if moved:
                         step_revision += 1
                         session.stream_guard.release(cmd)
@@ -830,6 +832,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                             stalled = waits = rejected = 0
                         if cursor == prior_cursor + 1:
                             task.verified_prefix.append(receipts[-1])
+                            task.verified_inputs.append(effect)
                             # An editor binding cannot survive a new Drive connection.
                             task.resumable = previously_safe and not document_action
                 if cursor != prior_cursor:

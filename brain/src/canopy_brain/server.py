@@ -83,6 +83,7 @@ class TaskRecord:
     steps: list[dict] = field(default_factory=list)
     resume_id: str = field(default_factory=lambda: str(uuid.uuid4()))
     verified_prefix: list[dict] = field(default_factory=list)
+    verified_inputs: list[tuple] = field(default_factory=list)
     resumable: bool = True
     attempts: int = 0
     checkpoint_target: tuple = ()

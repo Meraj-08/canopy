@@ -54,6 +54,26 @@ class LongTasks(GeneralActFixture):
         self.assertEqual(task["status"], "dispatched")
         self.assertEqual(len(self.commands), 1)
 
+        self.assertIn("may already have been sent", task["summary"])
+
+    async def test_same_label_on_two_distinct_controls(self):
+        from dataclasses import replace
+        controls = [button(1, "Next"), replace(button(2, "Next"), frame=(100, 2, 3, 4))]
+        self.s.update_elements(controls)
+        await self.run_goal(["ax_press #1", "ax_press #2", 'done "ok"'],
+                            [(sent(False), controls)] * 2, "Press Next on each card")
+        self.assertEqual([c["element"] for c in self.commands], [1, 2])
+
+    async def test_same_text_in_two_distinct_fields(self):
+        from dataclasses import replace
+        first = button(1, "City", "AXTextField", focused=True)
+        second = replace(button(2, "Town", "AXTextField"), frame=(100, 2, 3, 4))
+        self.s.update_elements([first, second])
+        after = [replace(first, focused=False), replace(second, focused=True)]
+        await self.run_goal(['type "Oslo"', 'type "Oslo"', 'done "ok"'],
+                            [(sent(), after)] * 2, "Enter Oslo in both fields")
+        self.assertEqual([c["kind"] for c in self.commands], ["type", "type"])
+
     async def test_unverified_edit_cannot_repeat_via_different_syntax(self):
         editor = button(1, "Draft", "AXTextField", focused=True)
         self.s.update_elements([editor])
