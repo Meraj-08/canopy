@@ -7,6 +7,7 @@ import re
 import unicodedata
 from contextlib import AsyncExitStack, aclosing
 from datetime import datetime
+from time import time
 from itertools import islice
 from typing import TYPE_CHECKING
 
@@ -123,7 +124,7 @@ def subscription_stop(error: SubscriptionError, router: ModelRouter, *, check_ap
         plan = f"your {company} plan" if company else "your plan"
         message = f"You've used up {plan} for now."
         reset = getattr(error, "reset_at", None)
-        if type(reset) in (int, float) and reset > 0:
+        if type(reset) in (int, float) and reset > time():
             try:
                 local = datetime.fromtimestamp(reset).astimezone()
                 message += f" It resets on {local:%d %b %Y at %H:%M %Z}."

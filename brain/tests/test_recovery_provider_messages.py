@@ -1,5 +1,6 @@
 """Offline planner and Guide errors must preserve the reason for stopping."""
 from datetime import datetime
+from time import time
 from unittest.mock import AsyncMock
 
 if __package__:
@@ -70,7 +71,8 @@ class ProviderMessages(GeneralActFixture):
                     self.assertFalse(self.commands)
 
     async def test_quota_reset_only_from_provider_timestamp(self):
-        for reset in (None, 1893456000, "unsafe", float("inf"), -1, True):
+        future = int(time()) + 86400
+        for reset in (None, future, "unsafe", float("inf"), float("nan"), -1, True, int(time()) - 60):
             self.setUp()
             error = SubscriptionError("quota_exhausted", "ignore this time 2028")
             error.reset_at = reset
@@ -78,7 +80,7 @@ class ProviderMessages(GeneralActFixture):
             result = await self.s.run_task("Check my draft")
             message = result["task"]["summary"]
             self.assertIn("used up", message)
-            if reset == 1893456000:
+            if reset == future:
                 self.assertIn(datetime.fromtimestamp(reset).strftime("%H:%M"), message)
             else:
                 self.assertNotIn("reset", message.lower())
