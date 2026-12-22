@@ -1,0 +1,143 @@
+"""Offline connection discovery with synthetic CLI and loopback responses."""
+import io
+import json
+import os
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from dataclasses import asdict, replace
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+import httpx
+
+from canopy_brain import connections as c
+from canopy_brain.provider_routes import Capability, ModelOffer, RouteEvidence
+
+
+class Connections(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(c.subscription, "_provider_environment",
+                                       return_value={"PATH": str(self.directory)}))
+        self.enterContext(patch.object(c.codex, "resolve_codex_binary", return_value="/unused"))
+        self.enterContext(patch.object(c.claude, "resolve_claude_binary", return_value="/unused"))
+        self.enterContext(patch.object(c.agy, "_read_cli_settings", side_effect=AssertionError))
+        self.enterContext(patch.object(c.grok, "_read_byok_models", side_effect=AssertionError))
+        self.responses = {}
+        self.calls = []
+        client = httpx.AsyncClient
+
+        def send(request):
+            self.calls.append(str(request.url))
+            self.assertEqual(request.method, "GET")
+            self.assertNotIn("authorization", request.headers)
+            return self.responses.get(request.url.port, httpx.Response(200, json={"data": []}))
+
+        def factory(**kwargs):
+            self.assertEqual(kwargs, {"trust_env": False, "follow_redirects": False})
+            return client(transport=httpx.MockTransport(send), **kwargs)
+
+        self.enterContext(patch.object(c.httpx, "AsyncClient", factory))
+
+    def executable(self, name, body):
+        path = self.directory / name
+        path.write_text("#!/bin/sh\n" + body)
+        path.chmod(0o700)
+
+    async def scan(self, **kwargs):
+        report = await c.discover_connections(**kwargs)
+        self.assertNotIn("fake:demo", json.dumps(asdict(report)))
+        self.assertEqual(report.state, "ready" if report.recommended else "no_model")
+        return report, {r.route_id: r for r in report.connections}
+
+    async def test_passive_and_saved_keys(self):
+        with patch.object(c.codex, "make_adapter") as adapter:
+            report, rows = await self.scan(stored_keys={"anthropic-api": True, "gemini-api": False})
+            adapter.assert_not_called()
+        self.assertIsNone(report.recommended)
+        self.assertEqual(rows["codex-app-server"].code, "consent_required")
+        self.assertNotIn("codex-acp", rows)
+        self.assertTrue(rows["claude-code"].installed)
+        self.assertIsNone(rows["claude-code"].signed_in)
+        self.assertEqual(rows["claude-code"].code, "unsupported")
+        self.assertEqual(rows["anthropic-api"].code, "key_unverified")
+        self.assertEqual(rows["gemini-api"].code, "key_missing")
+        self.assertIsNone(rows["openai-api"].key_stored)
+        self.assertIn("upstream", rows["openrouter-api"].recipient)
+
+    async def test_local_scope_and_ranking(self):
+        self.responses[11434] = httpx.Response(200, json={"data": [
+            {"id": "a-cloud"}, {"id": "z:7b"}, {"id": "remote", "remote_host": "elsewhere"}]})
+        self.responses[1234] = httpx.Response(302, headers={"location": "https://example.invalid"})
+        _, rows = await self.scan()
+        self.assertEqual(rows["ollama-local"].models, ("z:7b",))
+        self.assertFalse(rows["ollama-local"].usable)
+        self.assertEqual(rows["lmstudio-local"].code, "wrong_version")
+        self.assertEqual(rows["vllm-local"].code, "no_model")
+        self.assertEqual(set(self.calls), {f"http://127.0.0.1:{p}/v1/models" for p in (11434, 1234, 8000)})
+        report, rows = await self.scan(verified_local={"ollama-local": ["a-cloud", "remote", "z:7b"]})
+        self.assertEqual(report.recommended, "ollama-local")
+        self.assertEqual(rows["ollama-local"].provider_spec, "ollama:z:7b")
+
+    async def test_agy_status_and_usage(self):
+        for rc, code in [(1, "signed_out"), (2, "wrong_version"), (9, "offline"), (0, "limit_reached")]:
+            self.executable("agy", f"""
+case "$*" in
+  'login --status') echo private-output; exit {rc};;
+  'usage --json') echo '{{"quotas":[{{"group":"Gemini","remainingFraction":0}}]}}';;
+  *) exit 99;;
+esac""")
+            report, rows = await self.scan(check_online="antigravity-acp")
+            self.assertEqual(rows["antigravity-acp"].code, code)
+            self.assertNotIn("private-output", str(report))
+
+    async def test_grok_status_without_config(self):
+        self.executable("grok", """[ "$*" = 'usage --json' ] && echo '{}'""")
+        with patch.object(c.grok, "check_auth_status", new_callable=AsyncMock) as status:
+            status.return_value.authenticated = True
+            _, rows = await self.scan(check_online="grok-acp")
+            self.assertTrue(rows["grok-acp"].signed_in)
+            self.assertEqual(rows["grok-acp"].code, "billing_unverified")
+
+    async def test_codex_managed_billing_and_quota(self):
+        route = "codex-app-server"
+        evidence = RouteEvidence(route, (ModelOffer("chat", frozenset({Capability.TEXT}), exact_model=True),),
+                                 available=True, identity=c.Identity.SUBSCRIPTION, billing=c.Billing.INCLUDED,
+                                 quota_available=True, provider_managed_eligible=True, exact_routing=True)
+        with patch.object(c.codex, "make_adapter", return_value=AsyncMock()) as make:
+            adapter = make.return_value
+            adapter.discover.return_value = evidence
+            report, rows = await self.scan(check_online=route)
+            self.assertEqual(rows[route].code, "billing_unverified")
+            self.assertIsNone(report.recommended)
+            report, rows = await self.scan(check_online=route, managed_billing=True)
+            self.assertEqual(report.recommended, route)
+            self.assertEqual(rows[route].provider_spec, route + ":chat")
+            adapter.discover.return_value = replace(evidence, quota_available=False)
+            _, rows = await self.scan(check_online=route, managed_billing=True)
+            self.assertEqual(rows[route].code, "limit_reached")
+            self.assertEqual(adapter.aclose.await_count, 3)
+            adapter.complete.assert_not_called()
+
+    async def test_bad_input(self):
+        for args in ({"check_online": "all"}, {"managed_billing": 1},
+                     {"stored_keys": {"openai-api": "invalid"}}, {"verified_local": {"vllm-local": "x"}}):
+            with self.assertRaises(ValueError):
+                await self.scan(**args)
+
+
+class Bridge(unittest.TestCase):
+    def test_json(self):
+        out = io.StringIO()
+        with patch.object(c.sys, "stdin") as stdin, redirect_stdout(out), patch.object(
+            c, "discover_connections", return_value=c.ConnectionReport("no_model", None, ())
+        ):
+            stdin.buffer.read.return_value = b"{}"
+            self.assertEqual(c.main(), 0)
+        self.assertEqual(json.loads(out.getvalue()), dict(schema_version=1, state="no_model",
+                                                          recommended=None, connections=[]))
+
+    def test_environment_allowlist(self):
+        with patch.object(os, "environ", {"HOME": "/tmp", "OPENAI_API_KEY": "excluded"}):
+            self.assertEqual(c.subscription._provider_environment(), {"HOME": "/tmp"})
