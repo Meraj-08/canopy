@@ -183,6 +183,7 @@ Columns: location, current text, problem, suggested plain replacement.
 | Sources/Canopy/WrittenHintPanel.swift:55 | Send only this question once for a written suggestion. No microphone, screen, files or chat history. Google API charges may apply. Budget up to US$0.25. | “Budget” and a byte-level follow-up. | Sends this question once. No microphone, screen, files, or chat. Google may charge up to US$0.25. |
 | Sources/Canopy/WrittenHintPanel.swift:62 | {n} / 512 bytes | Bytes, not characters. | {n} / 512 characters |
 | Sources/Canopy/WrittenHintPanel.swift:64 | Enter one line of up to 512 bytes without control or invisible formatting characters. | Byte and control-character wording. | One line, up to 512 characters. |
+| New: request stopped because it contains a secret (SPEC 3.9, S24) | None. Today the request goes on with redacted text. | It can type "[REDACTED_CARD]" into an app. | Your request seems to contain a password, code or card number, so Canopy stopped. Please type it into the app yourself. |
 
 ## Diagnostics, activity, and saved history
 
