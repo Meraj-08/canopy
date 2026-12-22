@@ -47,6 +47,7 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         to url: URL = CanopyReadinessStore.defaultURL,
         now: Date = Date()
     ) -> CanopyAppReadiness {
+        PermissionGrantHistory(defaults: defaults).record(permissions)
         let snapshot = CanopyDiagnosticsModel.snapshot(
             liveSession: liveSession,
             defaults: defaults,

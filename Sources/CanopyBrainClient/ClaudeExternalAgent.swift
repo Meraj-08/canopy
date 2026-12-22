@@ -361,6 +361,7 @@ public enum ClaudeExternalAgentEvent: Equatable, Sendable {
 /// Runs sanitized one-shot `canopy-brain external-agent` commands without injecting Canopy Keychain secrets.
 public enum ClaudeExternalAgentUtility {
     static func sanitizedEnvironment(
+        executablePath: String,
         brainSourcePath: String,
         mcpToken: String? = nil,
         extraEnv: [String: String] = [:]
@@ -385,7 +386,7 @@ public enum ClaudeExternalAgentUtility {
         // Never leak Canopy's own WebSocket owner token or Keychain keys.
         env.removeValue(forKey: "CANOPY_OWNER_TOKEN")
         env.removeValue(forKey: "CANOPY_MCP_PAIRS")
-        return env
+        return BrainProcessManager.pythonEnvironment(env, executablePath: executablePath)
     }
 
     public static func status(
@@ -416,6 +417,7 @@ public enum ClaudeExternalAgentUtility {
             process.arguments = args
             process.currentDirectoryURL = repoRoot
             process.environment = sanitizedEnvironment(
+                executablePath: plan.executablePath,
                 brainSourcePath: plan.brainSourcePath,
                 mcpToken: mcpToken,
                 extraEnv: extraEnv
@@ -458,6 +460,7 @@ public enum ClaudeExternalAgentUtility {
             process.arguments = args
             process.currentDirectoryURL = repoRoot
             process.environment = sanitizedEnvironment(
+                executablePath: plan.executablePath,
                 brainSourcePath: plan.brainSourcePath,
                 mcpToken: nil,
                 extraEnv: extraEnv
@@ -533,6 +536,7 @@ public actor ClaudeExternalAgentSession {
         proc.arguments = args
         proc.currentDirectoryURL = repoRoot
         proc.environment = ClaudeExternalAgentUtility.sanitizedEnvironment(
+            executablePath: plan.executablePath,
             brainSourcePath: plan.brainSourcePath,
             mcpToken: attachMCP ? mcpToken : nil,
             extraEnv: extraEnv

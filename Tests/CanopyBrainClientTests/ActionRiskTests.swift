@@ -269,6 +269,22 @@ struct ActionRiskTests {
         }
     }
 
+    @Test func rootFragmentsAndDevelopmentToolsAsk() {
+        for suffix in ["/#optout", "#upvote", "/?page=2#anything", "/#"] {
+            let link = RiskControl(role: "AXLink", label: "Read more", bundle: "com.apple.Safari", web: true,
+                                   url: "https://example.com" + suffix, page: "https://example.com/")
+            #expect(ActionRisk.press(link).asks)
+        }
+        for app in ["com.microsoft.VSCode", "com.microsoft.VSCodeInsiders", "com.jetbrains.intellij",
+                    "com.jetbrains.PyCharm", "com.apple.dt.Xcode", "dev.zed.Zed", "com.sublimetext.4",
+                    "com.google.android.studio", "org.alacritty", "com.googlecode.iterm2"] {
+            let field = RiskControl(role: "AXTextArea", label: "Draft", bundle: app)
+            #expect(ActionRisk.text("hello", into: field, replaces: false).asks, "App: \(app)")
+        }
+        let shell = RiskControl(role: "AXTextArea", label: "Terminal 1, zsh", bundle: "com.example.app")
+        #expect(ActionRisk.text("hello", into: shell, replaces: false).asks)
+    }
+
     @Test func syncingTextAndUnknownEndpointsAsk() {
         for app in ["com.apple.mail", "com.apple.AddressBook", "com.apple.reminders", "com.apple.iCal"] {
             let field = RiskControl(role: "AXTextArea", label: "Body", bundle: app)
@@ -286,11 +302,22 @@ struct ActionRiskTests {
         }
     }
 
+    @Test func commandShortcutsNeedNativeMenuEvidence() {
+        let app = "com.example.app"
+        let send = RiskControl(role: "AXMenuItem", label: "Send", bundle: app, surface: .menu, menuBar: "File")
+        for key in ["cmd+g", "shift+cmd+g", "cmd+a", "cmd+c", "cmd+=", "shift+cmd+=", "cmd+-", "cmd+0"] {
+            #expect(ActionRisk.shortcut(key, bundle: app, field: nil).asks)
+            #expect(ActionRisk.shortcut(key, bundle: app, field: nil, menuItem: send).asks)
+        }
+    }
+
     @Test func shortcutsSeparateSubmitFromEditing() {
         let note = RiskControl(role: "AXTextArea", label: "Body", bundle: "com.apple.TextEdit")
         func keys(_ keys: String, _ bundle: String = "com.example.app", _ field: RiskControl? = nil,
                   menu: Bool = false, dialog: Bool = false) -> Outcome {
-            let title = ["cmd+n": "New Document", "cmd+t": "New Tab", "cmd+f": "Find…"][keys]
+            let title = ["cmd+n": "New Document", "cmd+t": "New Tab", "cmd+f": "Find…",
+                         "cmd+a": "Select All", "command+C": "Copy", "cmd+=": "Zoom In",
+                         "cmd+b": "Bold", "cmd+i": "Italic", "cmd+u": "Underline"][keys]
             let item = title.map { RiskControl(role: "AXMenuItem", label: $0, bundle: bundle, surface: .menu, menuBar: "File") }
             return outcome(.shortcut(keys, bundle: bundle, field: field, inMenu: menu, inDialog: dialog, menuItem: item))
         }

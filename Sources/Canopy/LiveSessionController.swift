@@ -104,7 +104,7 @@ final class LiveSessionController: ObservableObject {
             case .propose(let kind, let notification, let language):
                 return .offer(kind, notification, language)
             case .clarify:
-                return .explain("Which visible export, build or download should I watch?")
+                return .explain("Which visible export, build, upload, render or download should I watch?")
             case nil: return nil
             }
         }
@@ -1280,10 +1280,9 @@ final class LiveSessionController: ObservableObject {
 
     func shutdownOnQuit() {
         emergencyStop(reason: "Shutting down", interrupted: true)
-        Task {
-            await claudeExternalAgent.stopSession(liveSession: self)
-            await processManager.stop()
-        }
+        Task { await claudeExternalAgent.stopSession(liveSession: self) }
+        // The app exits as soon as this returns, so a Task would never get to stop the brain.
+        processManager.stopForQuit()
     }
 
     // MARK: - Private
@@ -1560,8 +1559,9 @@ final class LiveSessionController: ObservableObject {
                     ? preferred?.routeID : nil
             )
             let brainAlreadyRunning = await processManager.isRunning
-            let activePlan = await processManager.activePlan
-            if needsManagedLaunch(running: brainAlreadyRunning, active: activePlan, requested: plan) {
+            // Compare what was asked for: the brain may be on another port because this one was busy.
+            let runningPlan = await processManager.requestedPlan
+            if needsManagedLaunch(running: brainAlreadyRunning, active: runningPlan, requested: plan) {
                 try Task.checkCancellation()
                 try await processManager.start(plan: plan, secrets: keychain)
                 try Task.checkCancellation()
@@ -2751,6 +2751,7 @@ final class LiveSessionController: ObservableObject {
             executor.gestureConsent = nil
         }
         let previousWrite = authority?.lastWriteTimestamp
+        pipWatch.beforeCommand(action.kind, destination: executor.observedTarget)
         let result = await executor.execute(action, sessionID: sid, mode: activeMode, grant: grant)
         let completed = Date().timeIntervalSince1970
         let lastWrite = gate?.lastWriteTimestamp

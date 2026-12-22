@@ -7,7 +7,7 @@ private enum ScopeError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .permission: "Enable Accessibility for Canopy in System Settings."
+        case .permission: "Allow Accessibility for Canopy in Canopy Setup."
         case .focus: "Keep the original Field Notes window in front and dismiss any dialogs."
         case .malformed: "Could not identify the Field Notes controls."
         case .changed: "The note or window changed. Select it again."

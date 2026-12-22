@@ -48,6 +48,21 @@ struct GeneralActionTests {
         return gate.endCommand(result)
     }
 
+    @Test func focusMovesDuringFinalMenuRead() async throws {
+        let app = App(), gate = try gate()
+        let revision = try #require(gate.activeRevision)
+        try #require(gate.beginCommand(revision: revision, expiresAt: Date().timeIntervalSince1970 + 60))
+        var reads = 0
+        let result = await GeneralAction.perform(try action(kind: "press"), authority: gate, risk: .run,
+            confirm: nil, current: { app.current }, recheck: {
+                reads += 1
+                if reads == 2 { app.current = false }
+                return .run
+            }, write: { app.writes += 1; return .delivered }, effect: { .none }, evidence: "Pressed.")
+        #expect(gate.endCommand(result).dispatchCertainty == .notSent)
+        #expect(app.writes == 0)
+    }
+
     @Test func reversiblePressRunsWithoutAskingAndNeverClaimsProof() async throws {
         let app = App(), gate = try gate()
         app.effect = .changed

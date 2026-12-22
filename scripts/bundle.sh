@@ -18,6 +18,9 @@ ALLOW_DEV_PATHS=0
 PYTHON_RUNTIME_DIR="${CANOPY_PYTHON_RUNTIME_DIR:-}"
 SITE_PACKAGES_DIR="${CANOPY_SITE_PACKAGES_DIR:-}"
 SIGN_IDENTITY="${CANOPY_SIGN_IDENTITY:--}"
+# Set only by scripts/local-signing.py build. Never for release or DMG builds.
+SIGN_KEYCHAIN="${CANOPY_SIGN_KEYCHAIN:-}"
+LOCAL_SIGN_NAME="Canopy Local Dev"
 BUNDLE_ID_PREFIX="${CANOPY_BUNDLE_ID_PREFIX:-dev.canopy}"
 WHISPER_HELPER_ONLY="${CANOPY_WHISPER_HELPER_ONLY:-0}"
 WHISPER_HELPER_DIR="${CANOPY_WHISPER_HELPER_DIR:-}"
@@ -230,7 +233,20 @@ classify_signing_identity() {
     local identity="$1" context_label="$2"
     local trimmed
     trimmed="$(printf '%s' "$identity" | awk '{$1=$1; print}')"
-    if [[ -z "$trimmed" || "$trimmed" == "-" || "$trimmed" == "adhoc" || "$trimmed" == "ad-hoc" ]]; then
+    if [[ "$trimmed" == "$LOCAL_SIGN_NAME" || ( -n "$SIGN_KEYCHAIN" && "$trimmed" == "$SIGN_IDENTITY" ) ]]; then
+        # Not "local-dev": the DMG script accepts that class in ad-hoc images.
+        SIGN_CLASS="canopy-local"
+        SIGN_DETAIL="$LOCAL_SIGN_NAME"
+        if [[ "$CHECK_NOTARY" -eq 1 ]]; then
+            record_check "signing_identity_${context_label}" "fail" \
+                "Signed with the local-only identity '$LOCAL_SIGN_NAME'. It must not be released or put in a DMG." \
+                "Rebuild with a 'Developer ID Application: <Team>' identity."
+        else
+            record_check "signing_identity_${context_label}" "warn" \
+                "Signed with the local-only identity '$LOCAL_SIGN_NAME'; for this Mac only, never for release." \
+                "Use a 'Developer ID Application: <Team>' certificate for distribution."
+        fi
+    elif [[ -z "$trimmed" || "$trimmed" == "-" || "$trimmed" == "adhoc" || "$trimmed" == "ad-hoc" ]]; then
         SIGN_CLASS="ad-hoc"
         SIGN_DETAIL="ad-hoc (-)"
         record_check "signing_identity_${context_label}" "warn" \
@@ -1091,6 +1107,10 @@ make_dock_icon() (
 
 sign_path() {
     local target="$1"
+    if [[ -n "$SIGN_KEYCHAIN" ]]; then
+        codesign --force --keychain "$SIGN_KEYCHAIN" --sign "$SIGN_IDENTITY" "$target"
+        return
+    fi
     if [[ "$SIGN_IDENTITY" == "Developer ID Application:"* ]]; then
         codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$target"
     else
@@ -1147,6 +1167,17 @@ if [[ "$MODE" == "verify-only" || "$MODE" == "dry-run" ]]; then
     emit_report
     [[ "$FAIL_COUNT" -eq 0 ]] || exit 1
     exit 0
+fi
+
+if [[ -n "$SIGN_KEYCHAIN" ]]; then
+    if [[ "$CHECK_NOTARY" -eq 1 ]]; then
+        echo "Refusing the local signing identity for a release check." >&2
+        exit 2
+    fi
+    [[ -f "$SIGN_KEYCHAIN" && "$SIGN_IDENTITY" =~ ^[0-9A-F]{40}$ ]] || {
+        echo "CANOPY_SIGN_KEYCHAIN needs an existing keychain and a certificate SHA-1 in CANOPY_SIGN_IDENTITY." >&2
+        exit 2
+    }
 fi
 
 cd "$REPO_ROOT"

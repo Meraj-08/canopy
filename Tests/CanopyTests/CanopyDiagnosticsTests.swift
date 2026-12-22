@@ -45,7 +45,7 @@ struct CanopyDiagnosticsTests {
         let snapshot = CanopyDiagnosticsModel.snapshot(input: input)
 
         #expect(snapshot.issues == [.accessibility])
-        #expect(snapshot.issues[0].remedy.contains("Accessibility"))
+        #expect(snapshot.issues[0].remedy.contains(CanopyPermission.accessibility.settingsName))
         #expect(!snapshot.issues.contains(.ambiguousTarget))
     }
 
@@ -55,7 +55,7 @@ struct CanopyDiagnosticsTests {
         screenInput.windowSharingEnabled = true
         let screen = CanopyDiagnosticsModel.snapshot(input: screenInput)
         #expect(screen.issues == [.screenRecording])
-        #expect(screen.issues[0].remedy.contains("Screen Recording"))
+        #expect(screen.issues[0].remedy.contains(CanopyPermission.screenRecording.settingsName))
 
         var microphoneInput = CanopyDiagnosticInput()
         microphoneInput.permissions = permissions(microphone: false)

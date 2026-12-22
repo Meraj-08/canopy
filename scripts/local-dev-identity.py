@@ -6,6 +6,10 @@ app build: it reads the existing identities with a fixed read-only listing,
 requires one unambiguous match, and then runs scripts/bundle.sh. It never
 substitutes an ad-hoc identity. Neither mode creates a certificate or changes
 trust settings, and neither promises that privacy prompts survive a rebuild.
+
+--keychain and --fingerprint are for scripts/local-signing.py. Its certificate is
+never trusted, so the usual listing hides it. This mode reads that one keychain and
+needs it to hold a single identity with the given name and SHA-1.
 """
 
 from __future__ import annotations
@@ -31,6 +35,9 @@ PRODUCTION_PREFIXES = (
 DEFAULT_ENUMERATOR = ["security", "find-identity", "-p", "codesigning", "-v"]
 ENUMERATOR_ARGS = ["find-identity", "-p", "codesigning", "-v"]
 IDENTITY_LINE = re.compile(r'\s*\d+\)\s+[0-9A-Fa-f]+\s+"([^"\r\n]*)"\s*')
+KEYCHAIN_LINE = re.compile(r'\s*\d+\)\s+([0-9A-F]{40})\s+"([^"\r\n]+)"(?:\s+\((\w+)\))?\s*')
+UNTRUSTED = "CSSMERR_TP_NOT_TRUSTED"
+FINGERPRINT = re.compile(r"[0-9A-F]{40}")
 SUMMARY_LINE = re.compile(r"\s*\d+ valid identities found\s*")
 
 
@@ -185,8 +192,7 @@ def parse_enumerated(text: str) -> list[str]:
     return identities
 
 
-def enumerate_identities() -> list[str]:
-    argv = enumerator_argv()
+def run_enumerator(argv: list[str]) -> str:
     try:
         result = subprocess.run(argv, capture_output=True, check=False)
     except OSError:
@@ -194,10 +200,49 @@ def enumerate_identities() -> list[str]:
     if result.returncode != 0:
         die(6, "local dev identity enumeration failed")
     try:
-        text = result.stdout.decode("utf-8")
+        return result.stdout.decode("utf-8")
     except UnicodeDecodeError:
         die(6, "local dev identity enumeration failed")
-    return parse_enumerated(text)
+
+
+def enumerate_identities() -> list[str]:
+    return parse_enumerated(run_enumerator(enumerator_argv()))
+
+
+def require_keychain_identity(identity: str, keychain_text: str, fingerprint: str) -> Path:
+    """The dedicated keychain must hold exactly the recorded identity and nothing else."""
+    keychain = Path(keychain_text)
+    if not keychain.is_absolute() or keychain.is_symlink() or not keychain.is_file():
+        die(6, "local dev keychain is invalid")
+    if not FINGERPRINT.fullmatch(fingerprint):
+        die(6, "local dev fingerprint is invalid")
+    program = enumerator_argv()[0]
+    lines = run_enumerator([program, "find-identity", "-p", "codesigning", str(keychain)]).splitlines()
+    found: list[tuple[str, str, str | None]] = []
+    section = ""
+    for line in lines:
+        text = line.strip()
+        if text in {"", "Policy: Code Signing"} or re.fullmatch(r"\d+ (valid )?identities found", text):
+            continue
+        if text in {"Matching identities", "Valid identities only"}:
+            section = text
+            continue
+        matched = KEYCHAIN_LINE.fullmatch(line)
+        if not matched or not section:
+            die(6, "local dev identity enumeration failed")
+        if section == "Matching identities":
+            found.append((matched.group(1), matched.group(2), matched.group(3)))
+    if not found:
+        die(4, "local dev identity is missing from its keychain")
+    if len(found) != 1:
+        die(3, "local dev identity is ambiguous")
+    sha, name, note = found[0]
+    if name != identity or sha != fingerprint:
+        die(4, "local dev identity is not the recorded one")
+    # Untrusted is expected. Expired, revoked and anything else is not.
+    if note not in {None, UNTRUSTED}:
+        die(5, "local dev identity is rejected")
+    return keychain
 
 
 def default_bundle_script() -> Path:
@@ -214,9 +259,12 @@ def bundle_script() -> Path:
     return executable_file(override, "bundle path")
 
 
-def run_verified_build(identity: str) -> None:
-    enumerated = enumerate_identities()
-    require_unique(identity, enumerated, "listed identities")
+def run_verified_build(identity: str, keychain_text: str | None = None, fingerprint: str | None = None) -> None:
+    keychain = None
+    if keychain_text is None:
+        require_unique(identity, enumerate_identities(), "listed identities")
+    else:
+        keychain = require_keychain_identity(identity, keychain_text, fingerprint or "")
     catalog_path = pick(None, "CANOPY_LOCAL_DEV_IDENTITIES_FILE", required=False)
     if catalog_path is not None:
         require_unique(identity, load_catalog(catalog_path), "catalog")
@@ -225,6 +273,9 @@ def run_verified_build(identity: str) -> None:
         die(5, "local dev identity is rejected")
     env = os.environ.copy()
     env["CANOPY_SIGN_IDENTITY"] = identity
+    env.pop("CANOPY_SIGN_KEYCHAIN", None)
+    if keychain is not None:
+        env.update(CANOPY_SIGN_IDENTITY=fingerprint or "", CANOPY_SIGN_KEYCHAIN=str(keychain))
     print("local dev identity verified", file=sys.stderr)
     try:
         result = subprocess.run([str(script)], env=env, check=False)
@@ -245,9 +296,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--build", action="store_true")
     parser.add_argument("--identity")
     parser.add_argument("--catalog")
+    parser.add_argument("--keychain")
+    parser.add_argument("--fingerprint")
     args = parser.parse_args(argv)
     if args.plan == args.build:
         die(2, "choose exactly one of --plan or --build")
+    if (args.keychain is None) != (args.fingerprint is None) or (args.plan and args.keychain is not None):
+        die(2, "--keychain and --fingerprint go together, with --build")
     return args
 
 
@@ -268,7 +323,7 @@ def main(argv: list[str] | None = None) -> int:
         if current is not None and current != args.catalog:
             die(2, "CANOPY_LOCAL_DEV_IDENTITIES_FILE and the matching flag disagree")
         os.environ["CANOPY_LOCAL_DEV_IDENTITIES_FILE"] = args.catalog
-    run_verified_build(identity)
+    run_verified_build(identity, args.keychain, args.fingerprint)
     return 0
 
 
