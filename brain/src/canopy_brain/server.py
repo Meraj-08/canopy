@@ -57,7 +57,7 @@ from .protocol import (
 from .providers import (BudgetExceededError, BudgetGuard, ImageRouteError, ModelRouter, ProviderSpec, compute_route_digest,
                         ModelUnavailableError, PriceUnknownError, parse_provider_spec, SubscriptionPlannerAdapter,
                         validate_subscription_chain)
-from .recovery import _LiveTurn, run_live_plan, challenge_visible, describe, provider_stop, sent_summary
+from .recovery import _LiveTurn, run_live_plan, challenge_visible, describe, provider_stop, sent_summary, subscription_stop
 from .streaming_risk import escalate
 from .routines import RoutineEngine
 from .review import PendingReview, editor_for, review_edit, reviewable_editor
@@ -1400,7 +1400,7 @@ class BrainSession:
                         "provider_error": code, "budget": self.budget.report()}
             if isinstance(exc, SubscriptionError):
                 task.status = "blocked"
-                task.summary = f"Subscription planner unavailable ({exc.code})."
+                task.summary = subscription_stop(exc, self.router, check_app=False)
                 return {"task": task.to_dict(), "results": [], "route": "planner",
                         "provider_error": exc.code, "budget": self.budget.report()}
             if isinstance(exc, ImageRouteError):

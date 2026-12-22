@@ -6,6 +6,7 @@ import json
 import re
 import unicodedata
 from contextlib import AsyncExitStack, aclosing
+from datetime import datetime
 from itertools import islice
 from typing import TYPE_CHECKING
 
@@ -107,6 +108,36 @@ def provider_stop(error: BudgetExceededError) -> tuple[str, str]:
         return error.code, "Canopy doesn't know this model's price, so it can't keep to your limit. Choose another model."
     limit = "token limit" if str(error).startswith("Session token cap") else "spend limit"
     return "limit_reached", f"Pip stopped before the next step to stay within your {limit}."
+
+
+def subscription_stop(error: SubscriptionError, router: ModelRouter, *, check_app: bool) -> str:
+    """Never echo provider details or infer a reset from the plan type."""
+    route = (router.last_timing or {}).get("provider", "")
+    if not route and len(router.specs) == 1:
+        route = router.specs[0].vendor
+    company = {"codex-acp": "ChatGPT", "codex-app-server": "ChatGPT",
+               "antigravity-acp": "Gemini", "grok-acp": "Grok"}.get(route.partition(":")[0])
+    if error.code in ("auth_required", "signed_out"):
+        return f"You're signed out of {company or 'your account'}. Sign in again to keep using your plan."
+    if error.code == "quota_exhausted":
+        plan = f"your {company} plan" if company else "your plan"
+        message = f"You've used up {plan} for now."
+        reset = getattr(error, "reset_at", None)
+        if type(reset) in (int, float) and reset > 0:
+            try:
+                local = datetime.fromtimestamp(reset).astimezone()
+                message += f" It resets on {local:%d %b %Y at %H:%M %Z}."
+            except (OverflowError, OSError, ValueError):
+                pass
+        return message
+    if error.code == "billing_unverified":
+        return ("This plan could cost extra. Canopy can't check or limit those charges. "
+                "Review the plan in Settings or choose another model.")
+    if error.code == "key_override_unknown":
+        return ("Pip can't use your Grok plan on this Mac. Grok has a custom settings file "
+                "that may contain a paid API key. Choose another model.")
+    return "Pip couldn't use your plan just now. " + (
+        "Check the app before trying again." if check_app else "Nothing more was sent.")
 
 
 def sent_summary(count: int) -> str:
@@ -1136,7 +1167,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
             results.append(dict(ok=False, status="timeout", dispatch_certainty=DispatchCertainty.POSSIBLY_SENT))
         return finish("timeout", "Task time limit reached")
     except SubscriptionError as exc:
-        return finish("blocked", f"Subscription planner unavailable ({exc.code}).")
+        message = subscription_stop(exc, session.router, check_app=bool(
+            pending_dispatch or results or task.commands_dispatched or task.commands_verified))
+        return {**finish("blocked", message), "provider_error": exc.code}
     except ImageRouteError as exc:
         return finish("blocked", str(exc))
     except BudgetExceededError as exc:
