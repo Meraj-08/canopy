@@ -90,9 +90,10 @@ final class EditReviewPanel {
     /// One risky input, described only with facts read on this Mac.
     func confirmAction(_ request: ActionConfirmation, detector: HumanTakeoverDetector?,
                        current: @MainActor () -> Bool) async -> Bool {
-        guard panel == nil, current() else { return false }
+        guard panel == nil, current(), request.picture.map({ NSImage(data: $0.jpeg) != nil }) != false else { return false }
         var answer: Bool?
-        present(title: "Canopy · Allow this step?", reply: { answer = $0 }) { finish in
+        let size = request.picture == nil ? CGSize(width: 460, height: 335) : CGSize(width: 560, height: 540)
+        present(title: "Canopy · Allow this step?", size: size, reply: { answer = $0 }) { finish in
             VStack(alignment: .leading, spacing: 12) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
@@ -100,6 +101,19 @@ final class EditReviewPanel {
                         Text(verbatim: request.app + (request.detail.isEmpty ? "" : " · " + request.detail))
                             .font(.headline).lineLimit(2)
                         Text(verbatim: request.reason)
+                        if let picture = request.picture, let image = NSImage(data: picture.jpeg) {
+                            Image(nsImage: image).resizable().aspectRatio(contentMode: .fit)
+                                .overlay {
+                                    Canvas { context, size in
+                                        let x = picture.point.x * size.width / picture.size.x
+                                        let y = picture.point.y * size.height / picture.size.y
+                                        let ring = Path(ellipseIn: CGRect(x: x - 8, y: y - 8, width: 16, height: 16))
+                                        context.stroke(ring, with: .color(.black), lineWidth: 5)
+                                        context.stroke(ring, with: .color(.yellow), lineWidth: 2.5)
+                                    }
+                                }
+                                .accessibilityLabel("Shared window. Target at pixel \(Int(picture.point.x)), \(Int(picture.point.y))")
+                        }
                         if let text = request.text {
                             Text(verbatim: text).font(.body.monospaced()).textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading).padding(8)
@@ -114,7 +128,7 @@ final class EditReviewPanel {
                     Button("Decline") { finish(false) }
                     Button("Allow once") { finish(true) }.buttonStyle(.borderedProminent)
                 }
-            }.padding(20).frame(width: 460, height: 335)
+            }.padding(20).frame(width: size.width, height: size.height)
         }
         let original = panel
         detector?.setReviewWindow(windowNumber)

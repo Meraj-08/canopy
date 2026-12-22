@@ -227,6 +227,11 @@ class SafetyGate:
                         or not _reviewable_gesture(cmd, active_app, elements or {})):
                     return RiskAssessment(SafetyDecision.DENY, "unsupported_visual_gesture")
                 return RiskAssessment(SafetyDecision.CONFIRM, "visual_review_required", countdown_s=30)
+            if cmd.kind == CommandKind.PIXEL_CLICK:
+                if (not self.general or mode != ExecutionMode.DRIVE or not self.confirmations_enabled
+                        or not active_app or any(e.secure for e in (elements or {}).values())):
+                    return RiskAssessment(SafetyDecision.DENY, "unsupported_pixel_click")
+                return RiskAssessment(SafetyDecision.CONFIRM, "pixel_target_unknown", risk_score=0.9, countdown_s=30)
             if cmd.kind == CommandKind.VISUAL_CLICK:
                 title = cmd.args.get("target")
                 matches = [e for e in (elements or {}).values() if e.label == title]

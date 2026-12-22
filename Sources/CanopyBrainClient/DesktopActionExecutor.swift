@@ -1245,6 +1245,7 @@ public final class DesktopActionExecutor {
                 }
                 return await pressGeneral(action, control: control, snapshot: snapshot, in: context)
             case "menu": return await menuGeneral(action, in: context)
+            case "pixel_click": return await pixelGeneral(action, in: context)
             case "press":
                 // Caret and selection keys keep their exact, silent AX route.
                 if action.args.review == nil, let keys = action.args.keys, let field = focused, isObservedEditor(field),
@@ -1534,13 +1535,14 @@ public final class DesktopActionExecutor {
     }
 
     private func confirmation(_ action: DesktopAction, title: String, detail: String, text: String? = nil,
+                              picture: ActionConfirmation.Picture? = nil,
                               in context: GeneralContext) -> ((String) async -> Bool)? {
         guard let confirmAction else { return nil }
         let identity = binding, revision = context.authority.activeRevision
         let name = context.target.localizedName ?? context.bundle
         return { reason in
             await confirmAction(ActionConfirmation(app: name, title: title, detail: detail, reason: reason,
-                                                   text: text)) { [weak self] in
+                                                   text: text, picture: picture)) { [weak self] in
                 guard let self, let permit = action.permit else { return false }
                 return revision != nil && context.authority.activeRevision == revision &&
                     self.observationCurrent(identity) && permit.expiresAt > Date().timeIntervalSince1970
@@ -1734,6 +1736,80 @@ public final class DesktopActionExecutor {
             }, effect: {
                 before.map { AXChangeProbe(root: context.root, target: field).differs(from: $0) } == true ? .changed : .none
             }, evidence: "Pressed the shortcut once.")
+    }
+
+    /// A fallback for apps that publish no control at a visible target. What is
+    /// under the point is unknown, so the user always sees it and decides.
+    private func pixelGeneral(_ action: DesktopAction, in context: GeneralContext) async -> DesktopResult {
+        let window = context.window, identity = binding, pid = context.target.processIdentifier
+        guard context.mode == .drive, activeLayer == nil, action.element == nil,
+              let (bound, generation) = visualFrame, generation == captureGeneration, let stream = visualStream,
+              mediaRequirement == .imageRequired, bound.scope == boundScope, bound.scope.windowID > 0,
+              let permit = action.permit, bound.seq > 0, permit.frameSeq == Int(bound.seq),
+              permit.windowID == bound.scope.windowID, permit.captureGeneration == generation,
+              let x = action.args.x, let y = action.args.y, let name = action.args.target,
+              let point = bound.scope.axPoint(fromImagePixel: CGPoint(x: x, y: y), imageSizePx: bound.imageSizePx),
+              bound.scope.bounds.contains(point), bound.scope.display?.bounds.contains(point) == true else {
+            return .refused("A pixel click needs Drive mode and the current shared window image")
+        }
+        func hitTarget() -> AXUIElement? {
+            var hit: AXUIElement?
+            var owner: pid_t = 0
+            guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y),
+                                                   &hit) == .success, let hit,
+                  AXUIElementGetPid(hit, &owner) == .success, owner == pid,
+                  hit == window || hit.element(kAXWindowAttribute) == window else { return nil }
+            return hit
+        }
+        guard let target = hitTarget() else { return .refused("Something else covers that point", refresh: true) }
+        guard !handles.contains(where: { $0.value == target && snapshots[$0.key]?.role != "AXScrollArea" }) else {
+            return .refused("That point is a listed control. Use ax_press with its number.", refresh: true)
+        }
+        guard let frame = stream.latest(since: bound.timestamp), frame.scope == bound.scope,
+              stream.matches(bound), CGPreflightPostEventAccess() else {
+            return .refused("The window image changed", refresh: true)
+        }
+        func risk() -> ActionRisk {
+            let facts = RiskControl(target, chain: path(target, through: window) ?? [target], window: window,
+                                    bundle: context.bundle)
+            return ActionRisk.pixel(facts, described: name)
+        }
+        let picture = ActionConfirmation.Picture(jpeg: frame.jpeg, point: CGPoint(x: x, y: y),
+            size: CGPoint(x: bound.imageSizePx.width, y: bound.imageSizePx.height))
+        let ask = confirmation(action, title: "Click the marked point?",
+                               detail: window.string(kAXTitleAttribute), picture: picture, in: context)
+        var before: AXChangeProbe?
+        return await GeneralAction.perform(action, authority: context.authority, risk: risk(),
+            confirm: ask.map { ask in { reason in
+                guard await ask(reason) else { return false }
+                // The question can outlast the sample. Look at the window once more.
+                _ = try? await stream.frame(since: Date().timeIntervalSince1970)
+                return true
+            } },
+            current: {
+                context.stillCurrent() && observationCurrent(identity) && context.target.isActive &&
+                    captureGeneration == generation && boundScope == bound.scope &&
+                    AXTreeCrawler.frameAttribute(window) == bound.scope.bounds && hitTarget() == target &&
+                    stream.matches(bound)
+            }, recheck: risk, prepare: { before = AXChangeProbe(root: context.root, target: nil) },
+            write: {
+                guard let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown,
+                                         mouseCursorPosition: point, mouseButton: .left),
+                      let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp,
+                                       mouseCursorPosition: point, mouseButton: .left) else { return .unknown }
+                visualFrame = nil
+                for event in [down, up] {
+                    event.flags = []
+                    event.setIntegerValueField(.eventSourceUserData, value: HumanTakeoverConfig().injectedEventMagicTag)
+                    event.setIntegerValueField(.mouseEventClickState, value: 1)
+                    event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(bound.scope.windowID))
+                    event.postToPid(pid)
+                }
+                return .delivered
+            }, effect: {
+                let accessible = before.map { AXChangeProbe(root: context.root, target: nil).differs(from: $0) } == true
+                return accessible || !stream.matches(bound) && stream.hasNewerPixels(than: bound) ? .changed : .none
+            }, evidence: "Clicked the approved point once.")
     }
 
     private func menuGeneral(_ action: DesktopAction, in context: GeneralContext) async -> DesktopResult {

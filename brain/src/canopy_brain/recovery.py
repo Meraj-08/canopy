@@ -80,6 +80,8 @@ field, both without an approval while the text is reversible. Replacing existing
 line breaks and anything like a password are asked. press KEYS sends one shortcut to
 this app in Drive, such as press cmd+f, press tab, press cmd+z or press return. Return
 can send or submit, so it is usually asked. Type text first, then press return. select #N "Choice" picks an item from any pop-up button (Drive only).
+With a current window image in Drive, pixel_click X Y "what is there" clicks one image
+pixel. The user is always asked, so use it only when no listed control fits.
 Reversible steps run at once. The Mac asks the user before anything that may send,
 delete, pay, sign in or confirm, so propose such a step only when the goal asks for it.
 Never describe a step as safe or approved. Nothing you write changes what is asked.
@@ -120,7 +122,7 @@ CHALLENGE = re.compile(r"\b((?:re|h)?captcha|(?:verify|confirm) (?:that )?you(?:
                        r"|आप इंसान हैं|मैं रोबोट नहीं", re.I)
 ALLOWED = {K.OPEN, K.NEW_DOCUMENT, K.MOVE_WINDOW, K.MAXIMIZE, K.MINIMIZE, K.FOCUS, K.AX_SET,
            K.TYPE, K.SCROLL, K.AX_PRESS, K.CLICK, K.VISUAL_CLICK, K.INSPECT, K.VERIFY,
-           K.MENU, K.SELECT, K.PRESS, K.DRAG, K.WAIT, *REVIEWED_GESTURES}
+           K.MENU, K.SELECT, K.PRESS, K.DRAG, K.WAIT, K.PIXEL_CLICK, *REVIEWED_GESTURES}
 GUARD = PromptInjectionGuard()
 # Longer than a native 30s question and its 35s permit.
 NATIVE_QUESTION_S = 40.0
@@ -539,7 +541,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     return finish("completed", f"Goal checked against {len(receipts)} verified actions")
                 if cmd.kind in (K.SAY, K.ANSWER):
                     return finish("handoff", session.privacy.scrub_text(cmd.args.get("text", ""))[0][:240])
-                if cmd.kind in {K.VISUAL_CLICK, *REVIEWED_GESTURES} and not frame:
+                if cmd.kind in {K.VISUAL_CLICK, K.PIXEL_CLICK, *REVIEWED_GESTURES} and not frame:
                     return finish("blocked", "Visual targeting needs the current window image")
                 if cmd.kind not in ALLOWED:
                     return finish("blocked", "Unsupported planner action")

@@ -23,6 +23,7 @@ class CommandKind(str, Enum):
     REVIEWED_CLICK = "reviewed_click"
     REVIEWED_DRAG = "reviewed_drag"
     LESSON_PRESS = "lesson_press"
+    PIXEL_CLICK = "pixel_click"
     DOUBLE = "double"
     DRAG = "drag"
     SCROLL = "scroll"
@@ -100,7 +101,8 @@ REVIEWED_GESTURES = frozenset({CommandKind.REVIEWED_CLICK, CommandKind.REVIEWED_
 # Steps the Mac classifies itself under act.general.v1. It may run them, ask the
 # user in place or refuse. The Brain can only ask for more care, never less.
 GENERAL_STEPS = frozenset({CommandKind.AX_PRESS, CommandKind.CLICK, CommandKind.MENU, CommandKind.SELECT,
-                           CommandKind.TYPE, CommandKind.AX_SET, CommandKind.PRESS})
+                           CommandKind.TYPE, CommandKind.AX_SET, CommandKind.PRESS,
+                           CommandKind.PIXEL_CLICK})
 
 
 def valid_gesture(kind: CommandKind, args: dict[str, Any]) -> bool:
@@ -291,6 +293,12 @@ def parse_command(line: str) -> Command | None:
         if not valid_gesture(kind, args):
             raise CommandParseError("Invalid visual target, coordinates or expected effect")
         return Command(kind, stripped, args)
+
+    if verb == "pixel_click":
+        if (len(rest) != 3 or not all(re.fullmatch(r"[0-9]{1,5}", n) for n in rest[:2])
+                or not rest[2].strip() or len(rest[2]) > 96 or not rest[2].isprintable()):
+            raise CommandParseError('pixel_click expects X Y "what is there"')
+        return Command(CommandKind.PIXEL_CLICK, stripped, dict(x=int(rest[0]), y=int(rest[1]), target=rest[2]))
 
     if verb == "visual_click":
         if (len(rest) != 4 or not all(re.fullmatch(r"[0-9]{1,5}", n) for n in rest[:2])
@@ -662,7 +670,7 @@ class CommandStreamGuard:
         t = time.monotonic() if now is None else now
 
         # Deduplicate mutating pointer/AX clicks within the retry window
-        if cmd.kind in {CommandKind.CLICK, CommandKind.VISUAL_CLICK, CommandKind.DOUBLE,
+        if cmd.kind in {CommandKind.CLICK, CommandKind.VISUAL_CLICK, CommandKind.PIXEL_CLICK, CommandKind.DOUBLE,
                         CommandKind.AX_PRESS, *REVIEWED_GESTURES}:
             fp = cmd.fingerprint
             prev = self._recent_actions.get(fp)

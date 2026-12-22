@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from canopy_brain.commands import CommandStreamGuard, parse_command
+from canopy_brain.commands import CommandParseError, CommandStreamGuard, parse_command
 from canopy_brain.dispatch import DesktopDispatch
 from canopy_brain.protocol import AXElement, Envelope, ExecutionMode
 from canopy_brain.recovery import GENERAL_SYSTEM, SYSTEM
@@ -209,6 +209,12 @@ class GeneralSigningTests(GeneralActFixture):
         await self.press("focus #1", button(role="AXTextField"), verified("AX focus matched"))
         self.assertAlmostEqual(self.permits[-1]["expires_at"] - self.permits[-1]["issued_at"], 15, delta=0.1)
 
+    async def test_pixel_click_needs_a_matching_window_image(self):
+        self.s.update_elements([button()])
+        result = await self.s.process_command(parse_command('pixel_click 30 40 "canvas"'), provider_name="local:fixture")
+        self.assertEqual((result["status"], result["reason"]), ("blocked", "Matched window image required"))
+        self.assertEqual(self.commands, [])
+
     async def test_secure_ambiguous_and_disabled_controls_stay_denied(self):
         for control in (button(secure=True), button(ambiguous=True), button(enabled=False)):
             result = await self.press("ax_press #1", control)
@@ -295,6 +301,16 @@ class GeneralPolicyTests(unittest.TestCase):
         self.assertEqual(self.assess("press cmd+f", general=False), SafetyDecision.DENY)
         secure = AXElement(1, "AXTextField", "Password", (0, 0, 9, 9), focused=True, secure=True)
         self.assertEqual(self.assess("press return", elements=[secure]), SafetyDecision.DENY)
+
+    def test_pixel_click_is_drive_only_and_always_asked(self):
+        line = 'pixel_click 30 40 "Back"'
+        self.assertEqual(self.assess(line), SafetyDecision.CONFIRM)
+        self.assertEqual(self.assess(line, general=False), SafetyDecision.DENY)
+        self.assertEqual(self.assess(line, mode=ExecutionMode.BACKGROUND), SafetyDecision.DENY)
+        self.assertEqual(self.assess(line, elements=[button(secure=True)]), SafetyDecision.DENY)
+        for bad in ("pixel_click 30 40", "pixel_click -1 40 x", 'pixel_click 1 2 ""', "pixel_click 1 2 x right"):
+            with self.subTest(line=bad), self.assertRaises(CommandParseError):
+                parse_command(bad)
 
     def test_release_only_forgets_the_same_line(self):
         guard = CommandStreamGuard()

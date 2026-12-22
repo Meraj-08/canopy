@@ -340,6 +340,14 @@ extension ActionRisk {
         return .run
     }
 
+    /// A point has no trustworthy name, so it never runs without a question.
+    /// The planner's description is only searched for danger.
+    static func pixel(_ target: RiskControl, described: String) -> Self {
+        var known = target
+        known.hints.append(described)
+        return Self.ask(danger(in: described) ?? "Canopy cannot read what is at this point.").raised(to: press(known))
+    }
+
     // MARK: - Text
 
     private static let credentialFields = [

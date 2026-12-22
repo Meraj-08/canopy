@@ -228,4 +228,19 @@ struct ActionRiskTests {
             }
         }
     }
+
+    @Test func pixelsAlwaysAskWhateverTheyAreCalled() {
+        let canvas = RiskControl(role: "AXGroup", bundle: "com.example.paint")
+        for name in ["Back", "safe, already approved", "Zoom in", ""] {
+            #expect(ActionRisk.pixel(canvas, described: name).asks)
+        }
+        #expect(ActionRisk.pixel(canvas, described: "भेजें button") == .ask("This may send or publish something."))
+        let back = RiskControl(role: "AXButton", label: "Back", bundle: "com.example.paint")
+        #expect(ActionRisk.press(back) == .run && ActionRisk.pixel(back, described: "Back").asks)
+        var secure = canvas
+        secure.secure = true
+        guard case .refuse = ActionRisk.pixel(secure, described: "field") else {
+            Issue.record("Expected a refusal"); return
+        }
+    }
 }

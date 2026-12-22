@@ -689,7 +689,7 @@ class BrainSession:
         if gesture and not gesture_ready():
             record_outcome(pending_id, False, failed_reason="blocked")
             return {"ok": False, "status": "blocked", "reason": "Current image and local gesture review required"}
-        if cmd.kind == CommandKind.VISUAL_CLICK and (
+        if cmd.kind in (CommandKind.VISUAL_CLICK, CommandKind.PIXEL_CLICK) and (
             self.media_requirement != MediaRequirement.IMAGE_REQUIRED or not self.screen_authorized
             or not self.bound_window_id or not self.bound_display_id or not self.bound_display_scale
             or self.capture_generation <= 0 or self.latest_frame_seq <= 0 or self.is_visual_turn_blocked()

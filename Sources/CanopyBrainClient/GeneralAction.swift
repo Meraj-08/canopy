@@ -11,6 +11,13 @@ package struct ActionConfirmation: Equatable, Sendable {
     package let reason: String
     /// The exact text to be typed, shown in full.
     package var text: String?
+    /// For a pixel click: the shared image and the exact point in it.
+    package var picture: Picture?
+
+    package struct Picture: Equatable, Sendable {
+        package let jpeg: Data
+        package let point, size: CGPoint
+    }
 
     /// Labels are untrusted. Show them on one line, bounded and without
     /// characters that could hide or reorder part of the text.
