@@ -24,14 +24,10 @@ public struct PlannerModelSelection: Codable, Equatable, Hashable, Sendable {
         let specs = (saved ?? "").split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        // A retired primary never needed a paid fallback. Do not promote one
-        // or make it reachable after a local failure. Match egress.policy.LOCAL_VENDORS.
-        let localOnly = specs.first.map(isRetired) == true
-        return specs.filter { spec in
-            guard localOnly else { return !isRetired(spec) }
-            guard let model = Self(providerSpec: spec) else { return false }
-            return ["ollama", "lmstudio", "vllm"].contains(model.routeID)
-        }.joined(separator: ",")
+        // Fallbacks behind a retired primary were never chosen as the model.
+        // An independent explicit preference is resolved before this chain.
+        guard specs.first.map(isRetired) != true else { return "" }
+        return specs.filter { !isRetired($0) }.joined(separator: ",")
     }
 
     public static func isRetired(_ spec: String) -> Bool {

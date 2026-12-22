@@ -264,10 +264,10 @@ struct LiveSessionRuntimeTests {
 
     @Test func savedChainsReachLaunchWithoutRewritingSettings() throws {
         let cases: [(String?, String)] = [
-            (nil, ""), ("fake:demo", ""), ("fake:demo,ollama:x", "ollama:x"),
-            ("fake:demo,openai:paid", ""), ("fake:demo,codex-acp:plan", ""),
-            (" fake:demo ,unknown:x,lmstudio:m,openai:paid,vllm:v", "lmstudio:m,vllm:v"),
-            ("fake:demo,ollama:x,openai:paid", "ollama:x"),
+            (nil, ""), ("fake:demo", ""), ("fake:demo,ollama:x", ""),
+            ("fake:demo,openai:x", ""), ("fake:demo,codex-acp:plan", ""),
+            (" fake:demo ,unknown:x,lmstudio:m,openai:paid,vllm:v", ""),
+            ("fake:demo,ollama:x,openai:paid", ""),
             ("ollama:real,openai:custom", "ollama:real,openai:custom")
         ]
         for (saved, expected) in cases {
@@ -279,7 +279,7 @@ struct LiveSessionRuntimeTests {
             let plan = try BrainProcessManager.makeLaunchPlan(
                 repoRoot: .temporaryDirectory, providerChain: session.configuredProviderChain)
             #expect(session.preferredPlannerModel == nil)
-            #expect(plan.providerChain == expected)
+            #expect(plan.providerChain == expected, "saved chain \(saved ?? "none")")
             #expect(!plan.arguments.contains { $0.contains("fake:") })
             if expected.isEmpty {
                 #expect(!plan.arguments.contains("--provider"))
@@ -299,23 +299,32 @@ struct LiveSessionRuntimeTests {
     // The real local server runs the worktree's sources. No AX, media or writer grant.
     @Test(.enabled(if: ProcessInfo.processInfo.environment["CANOPY_TEST_BRAIN_PYTHON"] != nil))
     func authenticatedOfflineHUDRoundTrip() async throws {
-        try await exerciseHUD(withPlanner: true)
+        try await exerciseHUD(chain: "ollama:hud-fixture")
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["CANOPY_TEST_BRAIN_PYTHON"] != nil))
     func authenticatedRetiredPlannerStillRunsDirectCommands() async throws {
-        try await exerciseHUD(withPlanner: false)
+        try await exerciseHUD(chain: "fake:demo", preference: "fake:demo")
     }
 
-    private func exerciseHUD(withPlanner: Bool) async throws {
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["CANOPY_TEST_BRAIN_PYTHON"] != nil))
+    func retiredPrimaryDoesNotPromoteDormantRoutes() async throws {
+        for localOnly: Bool? in [nil, true, false] {
+            try await exerciseHUD(chain: "fake:demo,openai:x", localOnly: localOnly)
+        }
+        try await exerciseHUD(chain: "fake:demo,ollama:x", localOnly: nil)
+        try await exerciseHUD(chain: "fake:demo,ollama:x,openai:x", localOnly: false)
+        try await exerciseHUD(chain: "fake:demo,openai:x", preference: "ollama:hud-fixture")
+    }
+
+    private func exerciseHUD(chain: String, preference: String? = nil, localOnly: Bool? = true) async throws {
+        let withPlanner = (preference ?? chain) == "ollama:hud-fixture"
         let defaults = settings
         defer { defaults.removePersistentDomain(forName: domain) }
-        defaults.set(withPlanner ? "ollama:hud-fixture" : "fake:demo", forKey: "canopy.providerChain")
-        if !withPlanner {
-            defaults.set("fake:demo", forKey: "canopy.preferredPlannerModel")
-            defaults.set("old-digest", forKey: "canopy.savedRouteDigest")
-        }
-        defaults.set(true, forKey: "canopy.localOnly")
+        defaults.set(chain, forKey: "canopy.providerChain")
+        if let preference { defaults.set(preference, forKey: "canopy.preferredPlannerModel") }
+        if !withPlanner { defaults.set("old-digest", forKey: "canopy.savedRouteDigest") }
+        if let localOnly { defaults.set(localOnly, forKey: "canopy.localOnly") }
         defaults.set(true, forKey: "canopy.autoStartBrain")
         let manager = BrainProcessManager()
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
@@ -362,16 +371,25 @@ struct LiveSessionRuntimeTests {
             #expect(samples >= 2)
             #expect(session.statusLine.contains("Target changed"))
             #expect(HUDActivity.resolve(companion: session.companion) == .blocked)
+            let launch = try #require(await manager.requestedPlan)
+            #expect(defaults.string(forKey: "canopy.providerChain") == chain)
+            #expect(defaults.string(forKey: "canopy.preferredPlannerModel") == preference)
+            #expect(!launch.arguments.contains { $0.contains("openai:") })
             if withPlanner {
+                try #require(launch.providerChain == "ollama:hud-fixture")
                 try await submit("Explain the structure of this example project")
                 #expect(session.statusLine.contains("Preview only: 3 command"))
                 #expect(HUDActivity.resolve(companion: session.companion) == .idle)
                 #expect(session.connectedProviders == ["ollama:hud-fixture"])
             } else {
-                #expect(session.connectedProviders.isEmpty)
+                // Do not submit a non-direct request unless the signed session has no providers.
+                try #require(session.connectedProviders.isEmpty && launch.providerChain.isEmpty)
+                try #require(!launch.arguments.contains("--provider"))
                 #expect(session.preferredPlannerModel == nil)
                 #expect(defaults.string(forKey: "canopy.savedRouteDigest") == "old-digest")
-                #expect(defaults.string(forKey: "canopy.providerChain") == "fake:demo")
+                try await submit("Explain the structure of this example project")
+                #expect(session.statusLine.contains("needs a model"))
+                #expect(HUDActivity.resolve(companion: session.companion) == .blocked)
             }
             try await submit(withPlanner ? "Open Calculator" : "Open Notes")
             #expect(session.statusLine.contains("Preview only: 2 command"))
@@ -383,7 +401,7 @@ struct LiveSessionRuntimeTests {
                 #expect(entries.map(\.status) == [.failed, .preview, .preview])
                 #expect(entries[1].reply?.contains("Preview only: 3 command") == true)
             } else {
-                #expect(entries.map(\.status) == [.failed, .preview])
+                #expect(entries.map(\.status) == [.failed, .blocked, .preview])
             }
             #expect(entries.last?.reply == session.statusLine)
             #expect(session.activeRequest == nil)
