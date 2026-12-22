@@ -765,8 +765,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     if session.active_app != app or session.mode != mode:
                         return finish("stale", "Application or mode changed unexpectedly")
                     sent += 1
-                    if not moved:
-                        unproven.add(effect)
+                    # Even a relevant change proves progress only. A later
+                    # refusal, ref change or revision cannot authorize replay.
+                    unproven.add(effect)
                     completed.add(key)
                     if moved:
                         step_revision += 1

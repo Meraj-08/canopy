@@ -69,8 +69,12 @@ class LongTasks(GeneralActFixture):
         self.assertFalse(self.commands)
 
     async def test_cycle_ignores_renumbering(self):
-        task = await self.run_goal([f"ax_press #{i}" for i in range(1, 7)],
-                                   [(sent(), [button(i)]) for i in range(2, 8)])
+        def controls(offset):
+            return [button(offset + i, f"Section {i}") for i in range(1, 7)]
+
+        self.s.update_elements(controls(0))
+        task = await self.run_goal([f"ax_press #{11*i+1}" for i in range(6)],
+                                   [(sent(), controls(10*i)) for i in range(1, 7)])
         self.assertIn("Repeated screen", task["summary"])
         self.assertFalse(task["steps"][0]["done"])
 

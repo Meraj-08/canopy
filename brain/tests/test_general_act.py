@@ -92,12 +92,12 @@ class GeneralPlanTests(GeneralActFixture):
         self.assertIsNone(self.s.pending_effect)
         self.assertNotIn("verified", json.dumps([p["feedback"] for p in self.prompts]).replace("not verified", ""))
 
-    async def test_same_press_repeats_only_after_an_observed_change(self):
+    async def test_unproven_press_stays_blocked_after_an_observed_change(self):
         same = [button()]
-        task = await self.run_goal(["ax_press #1"] * 4 + ['done "ok"'],
-                                   [(sent(), same), (sent(changed=False), same)])
-        self.assertEqual(len(self.commands), 2)
-        self.assertEqual(len({p["permit_id"] for p in self.permits}), 2)
+        task = await self.run_goal(["ax_press #1"] * 3 + ['done "ok"'],
+                                   [(sent(), same)])
+        self.assertEqual(len(self.commands), 1)
+        self.assertEqual(len(self.permits), 1)
         self.assertEqual(task["status"], "dispatched")
         self.assertIn("already ran", self.prompts[-1]["feedback"][-1]["evidence"])
 
@@ -160,12 +160,12 @@ class GeneralTextTests(GeneralActFixture):
         self.assertEqual(task["commands_verified"], 1)
         self.assertEqual(task["status"], "dispatched")
 
-    async def test_shortcut_repeats_after_change_and_destructive_keys_are_flagged(self):
+    async def test_shortcut_replay_blocked_after_change_and_destructive_keys_are_flagged(self):
         self.s.update_elements([self.FIELD])
         await self.run_goal(["press tab", "press tab", "press cmd+w", 'done "ok"'],
-                            [(sent(), [self.FIELD])] * 3)
+                            [(sent(), [self.FIELD])] * 2)
         self.assertEqual([c["args"] for c in self.commands],
-                         [{"keys": "tab"}, {"keys": "tab"}, {"keys": "cmd+w", "review": "required"}])
+                         [{"keys": "tab"}, {"keys": "cmd+w", "review": "required"}])
 
     async def test_same_words_are_never_typed_twice(self):
         self.s.update_elements([self.FIELD])
