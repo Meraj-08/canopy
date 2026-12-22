@@ -85,6 +85,7 @@ struct ContrastTests {
 }
 
 @MainActor
+@Suite(.serialized)
 struct DesignRenderTests {
     nonisolated private static let looks: [RenderSupport.Look] = [.light, .dark, .init(reduceTransparency: true),
                                                                       .init(dark: true, reduceMotion: false),
@@ -110,6 +111,23 @@ struct DesignRenderTests {
         try RenderSupport.save(image, "components-\(look.name)")
         #expect(image.pixelsWide >= 1600)
         #expect(RenderSupport.colourCount(image) > 60)
+    }
+
+    /// Dark + Increase Contrast must keep the selected mode pill dark behind light text.
+    @Test func selectedModePillStaysReadableInDarkHighContrast() throws {
+        let look = RenderSupport.Look(dark: true, highContrast: true, reduceTransparency: true)
+        let view = SegmentPicker.modes(.constant(.act)).padding(12).background(.canopyCanvas)
+        let image = try RenderSupport.image(of: view, look: look, settle: 0)
+        var dark = 0
+        var total = 0
+        for y in 28..<(image.pixelsHigh - 28) {
+            for x in 28..<(image.pixelsWide / 3) {
+                let c = RenderSupport.pixel(image, x: x, y: y)
+                if max(c.red, c.green, c.blue) < 80 { dark += 1 }
+                total += 1
+            }
+        }
+        #expect(total > 0 && Double(dark) / Double(total) > 0.5)
     }
 
     /// An off switch must not look like an on switch in the pictures we review.
@@ -142,30 +160,33 @@ struct DesignRenderTests {
         for style in PipMenuBarIcon.Style.allCases {
             let icon = PipMenuBarIcon.image(style)
             #expect(icon.isTemplate && icon.size.height <= 18)
-            let image = try RenderSupport.image(of: Image(nsImage: icon), size: icon.size)
+            let image = try RenderSupport.image(of: Image(nsImage: icon), size: icon.size, settle: 0)
             shapes.insert(try #require(image.tiffRepresentation))
         }
         #expect(shapes.count == 3)
         #expect(PipMenuBarIcon.image(for: .noModel).accessibilityDescription == "Canopy, No model connected")
-        try RenderSupport.pictures("menu-bar-icon", of: MenuBarSheet())
+        for look in RenderSupport.Look.both {
+            let image = try RenderSupport.image(of: MenuBarSheet(), look: look, settle: 0)
+            try RenderSupport.save(image, "menu-bar-icon-\(look.name)")
+        }
     }
 
     /// Wrapped text once pushed the whole view outside the picture.
     @Test func helperKeepsWrappedTextInsideThePicture() throws {
         let view = EmptyState("Pip", message: String(repeating: "wrapped words ", count: 12)) { Pip(.idle) } actions: {}
-        let image = try RenderSupport.image(of: view, size: CGSize(width: 480, height: 300))
+        let image = try RenderSupport.image(of: view, size: CGSize(width: 480, height: 300), settle: 0)
         #expect(RenderSupport.colourCount(image) > 60)
     }
 
     @Test func helperDrawsAtTheSizeAndScaleAsked() throws {
-        let image = try RenderSupport.image(of: Color.red, size: CGSize(width: 30, height: 20))
+        let image = try RenderSupport.image(of: Color.red, size: CGSize(width: 30, height: 20), settle: 0)
         #expect(image.pixelsWide == 60 && image.pixelsHigh == 40)
     }
 
     /// Nothing the kit draws may need a window on screen or take the keyboard.
     @Test func renderingShowsNoWindow() throws {
         let before = NSApplication.shared.windows.filter(\.isVisible).count
-        _ = try RenderSupport.image(of: Text("Pip"))
+        _ = try RenderSupport.image(of: Text("Pip"), settle: 0)
         #expect(NSApplication.shared.windows.filter(\.isVisible).count == before)
     }
 }

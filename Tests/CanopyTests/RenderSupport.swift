@@ -80,8 +80,10 @@ enum RenderSupport {
         window.contentView = host
         defer { window.contentView = nil; window.close() }
         host.layoutSubtreeIfNeeded()
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: settle))
-        host.layoutSubtreeIfNeeded()
+        if settle > 0 {
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: settle))
+            host.layoutSubtreeIfNeeded()
+        }
 
         drawSelection(in: host)
         guard size.width >= 1, size.height >= 1, let image = NSBitmapImageRep(

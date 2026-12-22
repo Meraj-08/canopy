@@ -216,7 +216,7 @@ struct PipPortraitTests {
     @Test(arguments: [28, 56, 120])
     func elevenLooksAreDistinct(width: Int) throws {
         func ink(_ look: MascotExpression) throws -> Set<Int> {
-            let image = try RenderSupport.image(of: Pip(look, width: CGFloat(width)))
+            let image = try RenderSupport.image(of: Pip(look, width: CGFloat(width)), settle: 0)
             var dark = Set<Int>()
             for y in 0..<image.pixelsHigh {
                 for x in 0..<image.pixelsWide {
@@ -241,7 +241,9 @@ struct PipPortraitTests {
     }
 
     @Test func pipSheet() throws {
-        for image in try RenderSupport.pictures("pip-looks", of: PipSheet()) {
+        for look in RenderSupport.Look.both {
+            let image = try RenderSupport.image(of: PipSheet(), look: look, settle: 0)
+            try RenderSupport.save(image, "pip-looks-\(look.name)")
             #expect(RenderSupport.colourCount(image) > 100)
         }
     }

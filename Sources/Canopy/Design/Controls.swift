@@ -21,6 +21,7 @@ struct SegmentPicker<Value: Hashable>: View {
     @Namespace private var space
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.isEnabled) private var isEnabled
 
     init(_ name: String, selection: Binding<Value>, options: [Option]) {
@@ -45,8 +46,12 @@ struct SegmentPicker<Value: Hashable>: View {
                 .frame(minHeight: 24)
                 .background {
                     if isOn {
-                        Capsule(style: .circular).fill(scheme == .dark ? .canopyBorder : .canopySurface)
-                            .overlay { Capsule(style: .circular).strokeBorder(.canopyHairline) }
+                        let fill: Color = scheme == .dark && contrast == .standard ? .canopyBorder : .canopySurface
+                        Capsule(style: .circular).fill(fill)
+                            .overlay {
+                                Capsule(style: .circular)
+                                    .strokeBorder(contrast == .increased ? .canopyControlBorder : .canopyHairline)
+                            }
                             .compositingGroup()
                             .shadow(color: .black.opacity(scheme == .dark ? 0.25 : 0.10), radius: 1.5, y: 0.5)
                             .matchedGeometryEffect(id: "choice", in: space)
