@@ -26,6 +26,7 @@ _AMBIENT = dict.fromkeys((
     "OPENAI_API_KEY", "XAI_API_KEY", "AWS_SESSION_TOKEN", "GH_TOKEN", "SSH_AUTH_SOCK",
     "CANOPY_OWNER_TOKEN", "HOST_SESSION_TOKEN", "HTTPS_PROXY", "NODE_OPTIONS",
     "DYLD_INSERT_LIBRARIES", "PYTHONPATH", "CLAUDE_CONFIG_DIR", "UNKNOWN_FUTURE_KEY",
+    "LD_PRELOAD", "SHELL", "BASH_ENV", "XDG_CONFIG_HOME", "CLAUDE_MODEL_CONFIG",
 ), "fixture")
 
 
@@ -48,6 +49,12 @@ class ExternalEnvironmentTests(unittest.TestCase):
         child = mod.build_external_agent_env(base_env={
             "HOME": ".", "TMPDIR": "tmp", "PATH": "/ambient", "CLAUDE_CODE_EXECUTABLE": "/ambient/cli"})
         self.assertEqual(child, {"PATH": os.pathsep.join(mod._SYSTEM_BIN_DIRS)})
+
+    def test_relative_binary_cannot_select_workspace_executable(self):
+        for binary in ("claude", "./claude", "bin/claude", "../bin/claude"):
+            with self.subTest(binary=binary):
+                child = mod.build_external_agent_env(base_env={}, claude_binary=binary)
+                self.assertEqual(child, {"PATH": os.pathsep.join(mod._SYSTEM_BIN_DIRS)})
 
 
 def _write_executable(path: Path, content: str) -> Path:

@@ -268,7 +268,7 @@ def build_external_agent_env(
             seen.add(part)
             path_parts.append(part)
     env["PATH"] = os.pathsep.join(path_parts)
-    if claude_binary:
+    if claude_binary and os.path.isabs(claude_binary):
         # Mirror agent-orchestrator: point claude-agent-acp at the user's
         # unmodified Claude binary so login, subscription, settings, and hooks
         # remain the user's own.
