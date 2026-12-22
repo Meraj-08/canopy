@@ -62,7 +62,14 @@ extension LiveSessionController {
         try await pending.value
     }
 
+    func launchChain(integration: BrainIntegrationMode, selected: [String]?) -> String {
+        guard integration == .canopyUsesPlanner, !external else { return "" }
+        return selected?.joined(separator: ",") ?? configuredProviderChain
+    }
+
     private func connect(mode: BrainExecutionMode) async throws {
+        try Task.checkCancellation()
+        await credentialShutdown?.value
         try Task.checkCancellation()
         let autoStart = defaults.object(forKey: "canopy.autoStartBrain") as? Bool ?? true
         let savedCap = defaults.double(forKey: "canopy.maxSpendUSD")
@@ -81,7 +88,7 @@ extension LiveSessionController {
         }
         let fallback = preferred.flatMap(effectiveFallback(for:))
         let selectedProviders = preferred.map { [$0.providerSpec, fallback?.providerSpec].compactMap { $0 } }
-        let providerChain = selectedProviders?.joined(separator: ",") ?? configuredProviderChain
+        let providerChain = launchChain(integration: integrationMode, selected: selectedProviders)
         // A digest pinned to a retired route cannot match the filtered chain.
         // Pin the exact provider echo instead, without updating the saved configuration.
         let migrated = preferred == nil && ["canopy.providerChain", "canopy.preferredPlannerModel"].contains { key in
