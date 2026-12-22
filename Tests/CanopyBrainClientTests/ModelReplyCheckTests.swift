@@ -173,3 +173,77 @@ extension ModelReplyCheckTests {
         _ = try await service.check(online, sessionID: session, localOnly: false, consent: approval(online, "OpenAI"))
     }
 }
+
+extension ModelReplyCheckTests {
+    private final class Calls: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+        func record() { lock.withLock { count += 1 } }
+        var total: Int { lock.withLock { count } }
+    }
+
+    @Test func directServicesRejectMissingOrRedirectedRuntimeBeforeAccountAccess() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let python = root.appendingPathComponent(".venv/bin/python3")
+        try FileManager.default.createDirectory(at: python.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let presence = Calls(), supplier = Calls()
+        let discovery = ModelConnectionService(repoRoot: root) { _ in
+            presence.record()
+            return false
+        }
+        let check = ModelReplyCheckService(repoRoot: root) { _, _ in supplier.record() }
+        let model = PlannerModelSelection(routeID: "openai", modelID: "gpt-6.2-sol")
+        for target in [nil, "/usr/bin/env", "/bin/sh"] {
+            if let target {
+                try FileManager.default.createSymbolicLink(atPath: python.path, withDestinationPath: target)
+            }
+            await #expect(throws: ModelConnectionError.helperUnavailable) {
+                _ = try await discovery.discover()
+            }
+            await #expect(throws: ModelConnectionError.helperUnavailable) {
+                _ = try await check.check(model, sessionID: UUID(), localOnly: false, consent: approval(model, "OpenAI"))
+            }
+            if target != nil { try FileManager.default.removeItem(at: python) }
+        }
+        #expect(presence.total == 0)
+        #expect(supplier.total == 0)
+    }
+
+    @Test func directAPIUsesOneSupplierWithBundledOrLinkedVenvRuntime() async throws {
+        let root = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let python = root.appendingPathComponent(".venv/bin/python3")
+        let versioned = root.appendingPathComponent("python3.12")
+        try FileManager.default.moveItem(at: python, to: versioned)
+        try FileManager.default.createSymbolicLink(at: python, withDestinationURL: versioned)
+        let supplier = Calls()
+        let service = ModelReplyCheckService(repoRoot: root) { request, supply in
+            supplier.record()
+            try supply(request, "one")
+        }
+        let model = PlannerModelSelection(routeID: "openai", modelID: "gpt-6.2-sol")
+        let consent = approval(model, "OpenAI")
+        _ = try await service.check(model, sessionID: UUID(), localOnly: false, consent: consent)
+        #expect(supplier.total == 1)
+        let bundled = root.appendingPathComponent("python/bin/python3")
+        try FileManager.default.createDirectory(at: bundled.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.moveItem(at: versioned, to: bundled)
+        _ = try await service.check(model, sessionID: UUID(), localOnly: false, consent: consent)
+        #expect(supplier.total == 2)
+    }
+
+    @Test func runtimeRemovedDuringSupplyCannotFallBack() async throws {
+        let root = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = ModelReplyCheckService(repoRoot: root) { request, supply in
+            try FileManager.default.removeItem(at: root.appendingPathComponent(".venv/bin/python3"))
+            try supply(request, "one")
+        }
+        let model = PlannerModelSelection(routeID: "openai", modelID: "gpt-6.2-sol")
+        await #expect(throws: ModelConnectionError.helperUnavailable) {
+            _ = try await service.check(model, sessionID: UUID(), localOnly: false, consent: approval(model, "OpenAI"))
+        }
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("input").path))
+    }
+}
