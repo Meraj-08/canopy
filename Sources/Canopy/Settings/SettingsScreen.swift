@@ -1,0 +1,186 @@
+import CanopyBrainClient
+import SwiftUI
+
+/// Inputs from the host. No settings store, permissions or network access in these views.
+struct SettingsContent {
+    enum Access: Equatable { case missing, waiting(String), allowed, limited, reopen, lost }
+    enum Discovery { case looking, failed, results([ModelRow]) }
+    enum Speed: String, CaseIterable { case slow = "Slow", normal = "Normal", fast = "Fast" }
+    enum Speech: Hashable { case off, apple, whisper }
+    enum Language: String, CaseIterable {
+        case india = "English (India)", us = "English (US)", hindi = "Hindi", hinglish = "Hinglish"
+    }
+
+    var version: String
+    var shortcuts: [String]
+    var shortcut: String?
+    var language: Language
+    var whisperSize: String
+    var keyCompanies: [String]
+    var permissions: [CanopyPermission: Access] = [:]
+    var login = false
+    var showPip = true
+    var saveHistory = true
+    var taskRunning = false
+    var pointer = false
+    var speed = Speed.normal
+    var steady = false
+    var speech = Speech.off
+    var appleAvailable = false
+    var whisperInstalled = false
+    var holdToTalk = false
+    var microphones: [String] = []
+    var microphone: String?
+    var externalTools = false
+    var address: String?
+    var hasActivity = false
+    var notes: [String] = []
+    var discovery = Discovery.looking
+    var active: ModelRow?
+    var plans: Set<String> = [] // ModelRow IDs
+    var agreements: [String] = [] // Companies
+    var creditNotices: [String: String] = [:]
+    var savedKeys: Set<String> = []
+    /// Exact models independently checked by the host, including upstream recipient checks.
+    var eligible: Set<String> = []
+    var connected: Set<String> = []
+    var alternative: String?
+    var limit = 2.0
+    var localOnly = true
+    var shareText: Set<String> = []
+    var sharePictures: Set<String> = []
+
+    var rows: [ModelRow] {
+        guard case .results(let rows) = discovery else { return [] }
+        return rows.filter { $0.state != .unsupported && !(plans.contains($0.id) && $0.company == "Anthropic") }
+    }
+
+    var alternatives: [ModelRow] {
+        guard let active else { return [] }
+        return rows.filter {
+            $0.id != active.id && eligible.contains($0.id) && connected.contains($0.id)
+                && ($0.company == nil || (!localOnly && (!plans.contains(active.id) || plans.contains($0.id))))
+                && ($0.state == .working || $0.state == .signedIn || $0.state == .keySaved || $0.state == .found)
+        }
+    }
+}
+
+enum SettingsRequest {
+    case allow(CanopyPermission), reopen, introduction, licences, source, history, clearHistory
+    case addNote, editNote(String), clearNotes, clearKeys, removeKey(String), removePlan(String)
+    case refresh, check(ModelRow), signIn(ModelRow), help(ModelRow), getOllama, stopPlan
+    case use(ModelRow, shareText: Bool, creditNotice: String?), alternative(ModelRow?)
+    case localOnly(Bool), downloadWhisper, configureTools, editAddress, previewReport, activity, restart
+}
+
+struct SettingsScreen: View {
+    enum Page: String, CaseIterable {
+        case general = "General", model = "Model", privacy = "Privacy", safety = "Safety"
+        case voice = "Voice", history = "History", advanced = "Advanced"
+    }
+
+    @Binding var content: SettingsContent
+    let send: (SettingsRequest) -> Void
+    let saveKey: (String, String) -> Void
+    @KitState var page: Page? = .general
+    @KitState var keyCompany: String?
+    @KitState var decision: ModelRow?
+    enum Removal {
+        case history, notes, keys, key(String)
+        var title: String {
+            switch self {
+            case .history: "history"
+            case .notes: "notes"
+            case .keys: "keys"
+            case .key(let company): "\(company) API key"
+            }
+        }
+        var request: SettingsRequest {
+            switch self {
+            case .history: .clearHistory
+            case .notes: .clearNotes
+            case .keys: .clearKeys
+            case .key(let company): .removeKey(company)
+            }
+        }
+    }
+    @KitState var deletion: Removal?
+    @Environment(\.accessibilityReduceTransparency) private var solid
+
+    init(content: Binding<SettingsContent>, page: Page = .general,
+         send: @escaping (SettingsRequest) -> Void, saveKey: @escaping (String, String) -> Void) {
+        _content = content
+        _page = State(initialValue: page)
+        self.send = send
+        self.saveKey = saveKey
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            CanopySidebar(selection: $page, groups: [
+                [.init(.general, "General", symbol: "gearshape"), .init(.model, "Model", symbol: "cpu"),
+                 .init(.privacy, "Privacy", symbol: "hand.raised.fill"), .init(.safety, "Safety", symbol: "shield.lefthalf.filled"),
+                 .init(.voice, "Voice", symbol: "mic.fill"), .init(.history, "History", symbol: "clock.arrow.circlepath")],
+                [.init(.advanced, "Advanced", symbol: "wrench.and.screwdriver")]
+            ]) {
+                HStack {
+                    Pip(.idle, width: 44)
+                    VStack(alignment: .leading) {
+                        Text("Canopy").font(.canopyHeadline)
+                        Text("Settings").foregroundStyle(.canopyTextSecondary)
+                    }
+                }.padding(.vertical, 8)
+            }
+            .scrollContentBackground(.hidden)
+            .background(solid ? Color.canopySurface : Color.canopySidebar)
+            .frame(width: Theme.Size.settingsSidebar)
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    HStack {
+                        Text((page ?? .general).rawValue).font(.canopyTitle).accessibilityAddTraits(.isHeader)
+                        Spacer()
+                        if page == .model { Button("Check now") { send(.refresh) } }
+                        if page == .voice { Tag("Early", tone: .accent) }
+                    }
+                    if content.taskRunning && page != .history {
+                        Text("Applies to your next task").foregroundStyle(.canopyTextSecondary)
+                    }
+                    switch page ?? .general {
+                    case .general: general
+                    case .model: models
+                    case .privacy: privacy
+                    case .safety: safety
+                    case .voice: voice
+                    case .history: history
+                    case .advanced: advanced
+                    }
+                }
+                .buttonStyle(.canopySecondary)
+                .padding(22)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .id(page)
+            .background(.canopyCanvas)
+        }
+        .foregroundStyle(.canopyText)
+        .tint(.canopyAccent)
+        .frame(minWidth: Theme.Size.settings.width, minHeight: Theme.Size.settings.height)
+        .sheet(item: $decision) { row in
+            ModelAgreement(row: row, notice: content.creditNotices[row.id]) { text, notice in
+                guard content.canChoose(row),
+                      notice == content.creditNotices[row.id] else { send(.refresh); return }
+                send(.use(row, shareText: text, creditNotice: notice))
+            }
+        }
+        .sheet(isPresented: Binding(get: { keyCompany != nil }, set: { if !$0 { keyCompany = nil } })) {
+            if let keyCompany { SettingsKeyEntry(company: keyCompany, save: saveKey) }
+        }
+        .confirmationDialog("Delete saved \(deletion?.title ?? "") from this Mac? This can’t be undone.",
+                            isPresented: Binding(get: { deletion != nil }, set: { if !$0 { deletion = nil } }),
+                            titleVisibility: .visible, presenting: deletion) { item in
+            Button("Delete \(item.title)", role: .destructive) { send(item.request) }
+            Button("Cancel", role: .cancel) {}
+        }
+    }
+}
