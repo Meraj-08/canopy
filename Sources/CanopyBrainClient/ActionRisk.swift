@@ -305,6 +305,33 @@ extension ActionRisk {
         "com.mitchellh.ghostty", "org.alacritty", "io.alacritty", "com.github.wez.wezterm", "co.zeit.hyper"
     ]
 
+    private static let developmentBundles = [
+        "com.microsoft.vscode", "com.microsoft.visual-studio", "com.jetbrains.", "com.apple.dt.xcode",
+        "com.google.android.studio", "com.sublimetext.", "com.sublimehq.", "dev.zed.", "com.todesktop.230313mzl4w4u92",
+        "com.cursor.", "com.exafunction.windsurf", "com.vscodium.", "com.visualstudio.code", "com.github.atom",
+        "com.panic.nova", "com.barebones.bbedit", "com.macromates.textmate", "org.eclipse.", "org.vim.",
+        "org.gnu.emacs", "org.neovide.", "org.rstudio.", "com.posit.", "com.google.antigravity"
+    ]
+
+    private static func developmentWarning(_ field: RiskControl) -> String? {
+        let id = field.bundle.lowercased()
+        let shellNames: Set<String> = ["terminal", "shell", "zsh", "bash", "powershell", "xterm", "iterm"]
+        if terminalBundles.contains(where: id.hasPrefix) ||
+            ["com.apple.terminal", "com.termius.", "com.panic.prompt", "com.github.wez.", "co.zeit.hyper",
+             "com.electron.hyper", "org.tabby", "com.fig.", "com.cmuxterm.", "com.mitchellh.ghostty"].contains(where: id.hasPrefix) ||
+            ([field.label, field.identifier] + field.hints).contains(where: { !shellNames.isDisjoint(with: words($0)) }) {
+            return "Text in a terminal can run commands."
+        }
+        let host = field.page.flatMap { URLComponents(string: $0)?.host?.lowercased() }
+        if developmentBundles.contains(where: id.hasPrefix) ||
+            ["vscode.dev", "github.dev", "replit.com", "codesandbox.io", "stackblitz.com"].contains(where: {
+                host == $0 || host?.hasSuffix("." + $0) == true
+            }) {
+            return "This editor may save or run changes automatically."
+        }
+        return nil
+    }
+
     private static func protected(_ bundle: String) -> Bool {
         bundle.isEmpty || protectedBundles.contains(bundle.lowercased()) ||
             !CapturePrivacyFilter().allowsWindow(bundleID: bundle)
@@ -424,6 +451,9 @@ extension ActionRisk {
             return .ask("This link leads to another site.")
         }
         let path = to.path.split(separator: "/").map(String.init)
+        if path.isEmpty && to.fragment != nil {
+            return .ask("The page may act on this link.")
+        }
         guard !downloads.contains(path.last.map { ($0 as NSString).pathExtension.lowercased() } ?? "") else {
             return .ask("This link may download a file.")
         }
@@ -508,7 +538,8 @@ extension ActionRisk {
     /// means existing characters would be lost, which only the user can judge.
     static func text(_ text: String, into field: RiskControl, replaces: Bool) -> Self {
         let decision = textDecision(text, into: field, replaces: replaces)
-        guard live(field) else { return decision }
+        let development = developmentWarning(field)
+        guard live(field) || development != nil else { return decision }
         let reason: String
         switch decision {
         case .refuse: return decision
@@ -516,7 +547,7 @@ extension ActionRisk {
         case .run: reason = ""
         }
         let warning = "Others may see this text as soon as it is typed."
-        return .ask(reason + warning +
+        return .ask(reason + (development.map { $0 + " " } ?? "") + warning +
                     (replaces ? " This replaces existing text." : ""))
     }
 
@@ -553,12 +584,11 @@ extension ActionRisk {
         if field.web, field.page.flatMap({ URLComponents(string: $0)?.host }) == nil {
             return .ask("Canopy cannot read which page this field belongs to.")
         }
-        if terminalBundles.contains(field.bundle.lowercased()) { return .ask("Text in a terminal can run commands.") }
         if settingsBundles.contains(field.bundle.lowercased()), field.subrole != "AXSearchField" {
             return .ask("This changes a system setting.")
         }
         if text.utf16.count > 2048 { return .ask("This is a long piece of text.") }
-        if replaces, !live(field), field.web || field.subrole != "AXSearchField" { return .ask("This replaces text that is already there.") }
+        if replaces, !live(field), developmentWarning(field) == nil, field.web || field.subrole != "AXSearchField" { return .ask("This replaces text that is already there.") }
         return .run
     }
 
@@ -595,6 +625,11 @@ extension ActionRisk {
              "app.zen-browser."].contains(where: id.hasPrefix)
     }
 
+    static let menuShortcuts: Set<String> = [
+        "cmd+n", "cmd+t", "cmd+f", "cmd+c", "cmd+a", "cmd+g", "shift+cmd+g",
+        "cmd+=", "shift+cmd+=", "cmd+-", "cmd+0", "cmd+z", "shift+cmd+z", "cmd+b", "cmd+i", "cmd+u"
+    ]
+
     /// `field` is the focused editor, when one is known. `inMenu` is an open
     /// menu or popover, which Escape only closes.
     static func shortcut(_ keys: String, bundle: String, field: RiskControl?, inMenu: Bool = false,
@@ -618,23 +653,18 @@ extension ActionRisk {
         case "cmd+s": return .ask("Saving replaces the previous version.")
         case "escape":
             return inMenu ? .run : .ask("Escape may discard what is open.")
-        case "cmd+n", "cmd+t", "cmd+f":
+        case _ where menuShortcuts.contains(keys):
+            if ["cmd+z", "shift+cmd+z"].contains(keys), field == nil { break }
+            if ["cmd+b", "cmd+i", "cmd+u"].contains(keys), field == nil || !textEditors.contains(id) { break }
             guard !inMenu, !inDialog, !isBrowser(bundle), field?.web != true,
                   let item = menuItem, item.bundle == bundle, !item.web, item.role == "AXMenuItem",
                   item.surface == .menu, item.menuBar != nil else {
                 return .ask("Canopy cannot verify what this shortcut does here.")
             }
             return press(item)
-        case "tab", "shift+tab", "cmd+c", "cmd+a", "cmd+g", "shift+cmd+g", "pageup", "pagedown", "home", "end":
-            guard !terminalBundles.contains(id) || keys.contains("cmd") else { break }
+        case "tab", "shift+tab", "pageup", "pagedown", "home", "end":
+            guard !terminalBundles.contains(id) else { break }
             return .run
-        case "cmd+=", "shift+cmd+=", "cmd+-", "cmd+0":
-            return .run
-        case "cmd+z", "shift+cmd+z":
-            if field != nil { return .run }
-        case "cmd+b", "cmd+i", "cmd+u":
-            // Elsewhere these can build, run or share something.
-            if let field, !field.web, textEditors.contains(id) { return .run }
         case "cmd+l", "cmd+[", "cmd+]", "ctrl+tab", "ctrl+shift+tab":
             if browsers.contains(id) { return .run }
         default: break
