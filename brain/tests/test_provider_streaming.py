@@ -55,6 +55,9 @@ class PlannerStreaming(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.dict(os.environ, {
             "ANTHROPIC_API_KEY": "fixture", "GEMINI_API_KEY": "fixture",
         }, clear=True))
+        self.enterContext(patch.dict("canopy_brain.providers.MODEL_PRICING_PER_1M", {
+            vendor + ":test": (2.5, 10) for vendor in ("openai", "anthropic", "gemini", "openrouter")
+        }))
         self.requests = []
 
     def router(self, body, vendor="openai", **kwargs):
@@ -62,10 +65,14 @@ class PlannerStreaming(unittest.IsolatedAsyncioTestCase):
             self.requests.append(request)
             return httpx.Response(200, stream=body, headers={"Content-Type": "text/event-stream"})
 
-        return ModelRouter(
-            [parse_provider_spec(vendor + ":test"), parse_provider_spec("fake:demo")],
+        from planner_fixture import FakeAdapter
+        router = ModelRouter(
+            [parse_provider_spec(vendor + ":test"), parse_provider_spec("ollama:fixture")],
             transport=httpx.MockTransport(handle), **kwargs,
         )
+
+        router.adapters[1] = FakeAdapter(router.specs[1])
+        return router
 
     async def test_audit_before_first_byte_on_failure_and_cancellation(self):
         for cancel in (False, True):

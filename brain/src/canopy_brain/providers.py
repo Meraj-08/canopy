@@ -1,7 +1,7 @@
 """Model-agnostic streaming provider adapters, SmartModelRouter, and BudgetGuard.
 
 Supports OpenAI Chat Completions, Anthropic Messages, Google Gemini, OpenRouter, Ollama,
-LM Studio, vLLM, any OpenAI-compatible endpoint, and deterministic Fake scripts —
+LM Studio, vLLM, and OpenAI-compatible endpoints
 with automatic circuit-breaker failover and live USD/token spend caps.
 """
 
@@ -23,6 +23,7 @@ from typing import Any, AsyncIterator
 
 import httpx
 
+from .egress.catalog import MODEL_CATALOG
 from .egress.policy import EgressPolicy, EgressViolation, LOCAL_VENDORS
 from .provider_routes import Billing, Capability, RouteRequest, select_route
 from . import subscription
@@ -57,20 +58,21 @@ DEFAULT_BASE_URLS: dict[str, str] = {
     "vllm": "http://127.0.0.1:8000/v1",
 }
 
-# Approximate per-1M-token USD pricing for live budget estimation (0.0 for local/fake)
+# Paid rates must match an exact model. Never substitute a vendor average.
 MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
-    "openai": (2.50, 10.00),
-    "anthropic": (3.00, 15.00),
-    "gemini": (0.15, 0.60),
-    # Standard text rates: https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash-lite#pricing
-    "gemini:gemini-3.5-flash-lite": (0.30, 2.50),
-    "openrouter": (1.50, 6.00),
+    **{entry.spec: (entry.input_usd_per_1m, entry.output_usd_per_1m) for entry in MODEL_CATALOG},
+    "openai:gpt-4o-realtime-preview": (5.00, 20.00),
     "ollama": (0.0, 0.0),
     "lmstudio": (0.0, 0.0),
     "vllm": (0.0, 0.0),
-    "fake": (0.0, 0.0),
     **dict.fromkeys(subscription.SUBSCRIPTION_ROUTES, (0.0, 0.0)),
 }
+
+
+def _price_key(vendor: str, model: str) -> str:
+    if vendor in LOCAL_VENDORS or vendor in subscription.SUBSCRIPTION_ROUTES:
+        return vendor
+    return f"{vendor}:{model}"
 
 
 def parse_provider_spec(spec: str, *, key_env: str | None = None, base_url: str | None = None) -> ProviderSpec:
@@ -79,6 +81,8 @@ def parse_provider_spec(spec: str, *, key_env: str | None = None, base_url: str 
     vendor, model = spec.split(":", 1)
     vendor = vendor.strip().lower()
     model = model.strip()
+    if vendor == "fake":
+        raise ValueError("Unsupported planner provider")
     if not vendor or not model:
         raise ValueError(f"Invalid provider spec: {spec!r}")
     return ProviderSpec(
@@ -257,6 +261,7 @@ class BudgetGuard:
     provider_managed_attempts: int = 0
     reservations: list[BudgetReservation] = field(default_factory=list)
     _seq: int = 0
+    price_unknown: bool = False
 
     @staticmethod
     def validate_max_usd(value: float) -> float:
@@ -273,15 +278,10 @@ class BudgetGuard:
             raise ValueError("Token budget must be a nonnegative integer")
 
     def estimate_usd(self, vendor: str, in_tok: int, out_tok: int, *, strict_cap: bool | None = None) -> float:
-        strict = self.strict_cap if strict_cap is None else strict_cap
         if vendor not in MODEL_PRICING_PER_1M:
-            if strict:
-                raise BudgetExceededError(
-                    f"Unpriceable paid route {vendor!r} blocked under strict budget cap"
-                )
-            in_rate, out_rate = (1.0, 4.0)
-        else:
-            in_rate, out_rate = MODEL_PRICING_PER_1M[vendor]
+            self.price_unknown = True
+            raise BudgetExceededError("Model cost unknown. Choose a model with a known price.")
+        in_rate, out_rate = MODEL_PRICING_PER_1M[vendor]
         return (max(0, in_tok) * in_rate + max(0, out_tok) * out_rate) / 1_000_000.0
 
     def check_before_call(self) -> None:
@@ -303,8 +303,7 @@ class BudgetGuard:
         model: str = "",
         role: str = "planner",
     ) -> BudgetReservation:
-        route = f"{vendor}:{model}"
-        pricing = route if route in MODEL_PRICING_PER_1M else vendor
+        pricing = _price_key(vendor, model)
         est_usd = self.estimate_usd(pricing, max_in_tok, max_out_tok)
         est_tok = max(0, max_in_tok) + max(0, max_out_tok)
         committed_usd = self.spent_usd + self.reserved_usd
@@ -343,8 +342,7 @@ class BudgetGuard:
             return
         self.reserved_usd = max(0.0, self.reserved_usd - res.reserved_usd)
         self.reserved_tokens = max(0, self.reserved_tokens - res.reserved_tokens)
-        route = f"{res.vendor}:{res.model}"
-        pricing = route if route in MODEL_PRICING_PER_1M else res.vendor
+        pricing = _price_key(res.vendor, res.model)
         actual = self.estimate_usd(pricing, in_tok, out_tok, strict_cap=False)
         self.calls += 1
         self.input_tokens += max(0, in_tok)
@@ -377,11 +375,10 @@ class BudgetGuard:
         res.reason = "usage_unavailable"
 
     def record(self, vendor: str, in_tok: int, out_tok: int) -> None:
+        self.spent_usd += self.estimate_usd(vendor, in_tok, out_tok)
         self.calls += 1
         self.input_tokens += max(0, in_tok)
         self.output_tokens += max(0, out_tok)
-        in_rate, out_rate = MODEL_PRICING_PER_1M.get(vendor, (1.0, 4.0))
-        self.spent_usd += (in_tok * in_rate + out_tok * out_rate) / 1_000_000.0
 
     def report(self) -> dict[str, Any]:
         unknown = [r for r in self.reservations if r.status in {"failed_pending", "usage_pending"}]
@@ -397,7 +394,7 @@ class BudgetGuard:
             "unknown_usage_reservations": len(unknown),
             "unknown_usage_reserved_usd": round(sum(r.reserved_usd for r in unknown), 6),
             "unknown_usage_reserved_tokens": sum(r.reserved_tokens for r in unknown),
-            "cost_basis": "estimate",
+            "cost_basis": "unknown" if self.price_unknown or self.provider_managed_attempts else "estimate",
             "cost_scope": "Settled usage and pending reservations use approximate token counts and rates.",
             "billing_verified": False,
             "quota_verified": False,
@@ -467,47 +464,6 @@ class BaseAdapter:
         frame_jpeg: bytes | None = None,
     ) -> AsyncIterator[str]:
         raise NotImplementedError
-
-
-class FakeAdapter(BaseAdapter):
-    """Deterministic offline provider for demos, CI, and zero-key onboarding."""
-
-    SCRIPTS: dict[str, list[str]] = {
-        "demo": [
-            'say "Checking the screen and highlighting the target."',
-            'box 120 80 260 44 "Search field" color=cyan @search',
-            'step 1 120 80 "Click search" color=green @step1',
-            'done "Demo dry-run completed with zero side effects."',
-        ],
-        "directory": [
-            'ax_set #1 "Jev"',
-            "ax_press #2",
-            'verify "Results for Jev"',
-            'say "Found Jev in Directory."',
-            'done "Searched Directory for Jev"',
-        ],
-        "guide": [
-            'circle #1 "Click here" color=blue keep @hint1',
-            'answer "Click the highlighted button to toggle Dark Mode."',
-            'done "Guided user to Dark Mode toggle"',
-        ],
-    }
-
-    async def stream_lines(
-        self,
-        *,
-        prompt: str,
-        system: str = CANOPY_PLANNER_SYSTEM_PROMPT,
-        frame_jpeg: bytes | None = None,
-    ) -> AsyncIterator[str]:
-        script = self.SCRIPTS.get(self.spec.model)
-        if script is None:
-            script = [
-                f'say "Planning: {prompt[:60]}"',
-                f'done "Simulated completion for: {prompt[:80]}"',
-            ]
-        for line in script:
-            yield line
 
 
 # One bounded turn. Count wire bytes (including comments and framing) separately
@@ -885,11 +841,11 @@ class SubscriptionPlannerAdapter(BaseAdapter):
 def validate_subscription_chain(specs: list[ProviderSpec]) -> bool:
     has_subscription = any(s.vendor in subscription.SUBSCRIPTION_ROUTES for s in specs)
     if has_subscription and any(
-        s.vendor not in subscription.SUBSCRIPTION_ROUTES | {"fake"}
+        s.vendor not in subscription.SUBSCRIPTION_ROUTES
         or s.base_url is not None or s.key_env is not None
         for s in specs
     ):
-        raise ValueError("Subscription chains support subscription routes and offline fake fixtures only.")
+        raise ValueError("Subscription chains support subscription routes only.")
     return has_subscription
 
 
@@ -901,8 +857,8 @@ def build_adapter(
 ) -> BaseAdapter:
     if spec.vendor in subscription.SUBSCRIPTION_ROUTES:
         return SubscriptionPlannerAdapter(spec, egress=egress)
-    if spec.vendor == "fake":
-        return FakeAdapter(spec, egress=egress, transport=transport)
+    if spec.vendor.strip().lower() == "fake":
+        raise ValueError("Unsupported planner provider")
     if spec.vendor == "anthropic":
         return AnthropicAdapter(spec, egress=egress, transport=transport)
     if spec.vendor == "gemini":
@@ -940,15 +896,13 @@ class ModelRouter:
         subscription_snapshot: Callable[[], object] | None = None,
         subscription_audit: Callable[[str, str, bool], None] | None = None,
     ) -> None:
-        if not specs:
-            raise ValueError("ModelRouter requires at least one ProviderSpec")
         self.specs = specs
         self.has_subscription = validate_subscription_chain(specs)
         self.subscription_allow_cloud = subscription_allow_cloud
         self.subscription_allow_fallback = subscription_allow_fallback
         if subscription_provider_billing is not None and (
             subscription_provider_billing not in subscription.SUBSCRIPTION_ROUTES - {"claude-code"}
-            or subscription_provider_billing != specs[0].vendor
+            or not specs or subscription_provider_billing != specs[0].vendor
         ):
             raise ValueError("Provider-managed billing must name the explicitly selected primary subscription route.")
         self.subscription_provider_billing = subscription_provider_billing
@@ -966,6 +920,13 @@ class ModelRouter:
         self.last_timing: dict[str, Any] | None = None
         self.before_planner_turn: Callable[[], Awaitable[None]] | None = None
         self.on_planner_success: Callable[[str], Awaitable[None]] | None = None
+
+    @property
+    def primary_price_unknown(self) -> bool:
+        if not self.specs:
+            return False
+        primary = self.specs[0]
+        return _price_key(primary.vendor, primary.model) not in MODEL_PRICING_PER_1M
 
     def select_subscription(self, specs: list[ProviderSpec], *, managed_billing: bool = False) -> None:
         self.has_subscription = validate_subscription_chain(specs)
@@ -992,8 +953,6 @@ class ModelRouter:
 
     def _validate_adapter(self, adapter: BaseAdapter) -> None:
         vendor = adapter.spec.vendor
-        if vendor == "fake":
-            return
         if self.egress.local_only_mode and vendor not in LOCAL_VENDORS:
             raise EgressViolation(f"Local-only privacy mode blocks remote vendor {vendor!r}")
         url = adapter.endpoint_url()
@@ -1059,6 +1018,8 @@ class ModelRouter:
         if self.before_planner_turn:
             async with asyncio.timeout_at(deadline):
                 await self.before_planner_turn()
+        if not self.adapters:
+            raise ValueError("no_model")
         if frame_jpeg and self.adapters is not adapters:
             raise ImageRouteError()
         return self._prepared_lines(prompt, system, frame_jpeg, role, on_submit, deadline, snapshot, self.adapters)
@@ -1074,7 +1035,6 @@ class ModelRouter:
         egress_err: EgressViolation | None = None
 
         image_allowance = 256 if frame_jpeg else 0
-        est_in = max(1, (len(prompt) + len(system)) // 4) + image_allowance
         # Use a conservative text allowance for admission. Provider framing
         # and image tokenization can still vary.
         input_allowance = max(1, len(prompt.encode("utf-8")) + len(system.encode("utf-8"))) + image_allowance
@@ -1185,8 +1145,6 @@ class ModelRouter:
             def account() -> None:
                 if usage is not None:
                     self.budget.settle(res, *usage)
-                elif isinstance(adapter, FakeAdapter):
-                    self.budget.settle(res, est_in, max(1, (output_chars + 3) // 4))
                 else:
                     self.budget.mark_usage_unknown(res)
 

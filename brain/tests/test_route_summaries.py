@@ -56,7 +56,7 @@ class RouteSummaries(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(200, stream=Body(delta("click #"), httpx.ReadError("fixture")))
 
         self.session.router = ModelRouter(
-            [parse_provider_spec("openai:test"), parse_provider_spec("anthropic:test")],
+            [parse_provider_spec("openai:gpt-5"), parse_provider_spec("anthropic:claude-sonnet-4-20250514")],
             transport=httpx.MockTransport(handle))
         task = await self.run_request()
         self.assertEqual(len(hosts), 1)

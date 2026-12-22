@@ -19,6 +19,8 @@ class ModelEntry:
 
 
 MODEL_CATALOG: tuple[ModelEntry, ...] = (
+    # Standard text rates: https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash-lite#pricing
+    ModelEntry("gemini:gemini-3.5-flash-lite", "gemini", False, False, False, False, 0.30, 2.50, "Written hints"),
     ModelEntry("gemini:gemini-2.5-flash", "gemini", True, False, False, False, 0.15, 0.60, "Fastest low-cost vision planner"),
     ModelEntry("gemini-live:gemini-2.5-flash", "gemini", True, True, False, False, 0.30, 1.20, "Native bidirectional audio+video Live mode"),
     ModelEntry("gemini-computer-use:gemini-2.5-computer-use", "gemini", True, False, True, False, 0.30, 1.20, "Dedicated computer-use grounding"),
@@ -28,7 +30,6 @@ MODEL_CATALOG: tuple[ModelEntry, ...] = (
     ModelEntry("openrouter:anthropic/claude-sonnet-4", "openrouter", True, False, False, False, 3.00, 15.00, "Unified OpenRouter gateway"),
     ModelEntry("ollama:qwen2.5-vl", "ollama", True, False, False, True, 0.0, 0.0, "100% local private vision model"),
     ModelEntry("lmstudio:qwen2.5-vl-7b", "lmstudio", True, False, False, True, 0.0, 0.0, "100% local LM Studio vision model"),
-    ModelEntry("fake:demo", "fake", True, True, True, True, 0.0, 0.0, "Offline deterministic fixture for zero-key demos"),
 )
 
 
@@ -46,11 +47,11 @@ def recommend_stack(*, privacy_mode: str = "balanced", budget_tier: str = "low")
             "planner_chain": "gemini:gemini-2.5-flash,ollama:qwen2.5-vl",
             "decider": "local",
             "live": "gemini-live:gemini-2.5-flash",
-            "estimated_monthly_cost": "~$1–$5/mo (vs $100–$500/mo Skydive)",
+            "estimated_monthly_cost": "unknown",
         }
     return {
         "planner_chain": "anthropic:claude-sonnet-4-20250514,gemini:gemini-2.5-flash,openai:gpt-5",
         "decider": "local",
         "live": "gemini-live:gemini-2.5-flash",
-        "estimated_monthly_cost": "~$10–$25/mo with hard BudgetGuard cap",
+        "estimated_monthly_cost": "unknown",
     }
