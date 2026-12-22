@@ -31,6 +31,10 @@ async def gemini(raw, allowed, repeat=False):
     assert (session.task_text_recipient == spec) == allowed
     assert not session.screen_authorized
     observe(session)
+    # The router pins turns carrying a frame to slot zero before projection.
+    # Exercise rejection/fallback on text-only turns, and frame removal on the others.
+    if repeat:
+        session.latest_frame_jpeg = None
     bodies = []
 
     def capture(request):
