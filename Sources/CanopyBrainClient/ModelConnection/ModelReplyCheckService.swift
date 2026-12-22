@@ -24,7 +24,7 @@ public enum ModelReplyAccount: String, Sendable {
     }
 }
 
-/// The launcher returns this exact request after authorizing only its account.
+/// The launcher supplies this exact request after authorizing only its account.
 public struct ModelReplyAuthorization: Sendable, Equatable {
     public let model: PlannerModelSelection
     public let account: ModelReplyAccount
@@ -80,7 +80,11 @@ private struct ReplyResult: Decodable {
 /// One instance per settings/onboarding context. Cancel on selection, privacy or
 /// session changes. Compare both proof fields again before updating the UI.
 public actor ModelReplyCheckService {
-    public typealias ConfigureAPI = @Sendable (ModelReplyAuthorization, Process) throws -> ModelReplyAuthorization
+    /// Validate the live grant and supply exactly one matching account value.
+    /// The synchronous supplier cannot escape or change the helper process.
+    public typealias ConfigureAPI = @Sendable (
+        ModelReplyAuthorization, (ModelReplyAuthorization, String) throws -> Void
+    ) throws -> Void
     private let root: URL
     private let configureAPI: ConfigureAPI?
     private var active: Task<Data, Error>?
@@ -131,18 +135,13 @@ public actor ModelReplyCheckService {
                                    local_only: localOnly, verified_local: local && verifiedLocal, consent: approval)
         current = id
         let task = Task.detached(priority: .userInitiated) { [root, configureAPI] in
-            try await ModelConnectionService.run(request, root: root, module: "canopy_brain.connection_reply") { process in
-                guard let account else { return }
-                let authorization = ModelReplyAuthorization(model: model, account: account,
-                                                          sessionID: sessionID, requestID: id)
-                // Validate names only. The launcher owns the store and all secret handling.
-                guard let configureAPI, let baseline = process.environment?.keys,
-                      let receipt = try? configureAPI(authorization, process), receipt == authorization,
-                      let configured = process.environment?.keys,
-                      Set(configured) == Set(baseline).union([account.rawValue]) else {
-                    throw ModelReplyCheckError.rejected("auth_required")
-                }
+            let authorization = account.map {
+                ModelReplyAuthorization(model: model, account: $0, sessionID: sessionID, requestID: id)
             }
+            return try await ModelConnectionService.run(
+                request, root: root, module: "canopy_brain.connection_reply",
+                authorization: authorization, configureAPI: configureAPI
+            )
         }
         active = task
         defer { if current == id { active = nil; current = nil } }

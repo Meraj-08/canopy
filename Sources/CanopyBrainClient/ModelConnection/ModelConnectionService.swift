@@ -76,7 +76,8 @@ public actor ModelConnectionService {
 
     static func run<Request: Encodable & Sendable>(
         _ request: Request, root: URL, module: String,
-        configure: @Sendable (Process) throws -> Void = { _ in }
+        authorization: ModelReplyAuthorization? = nil,
+        configureAPI: ModelReplyCheckService.ConfigureAPI? = nil
     ) async throws -> Data {
         let input = try JSONEncoder().encode(request)
         guard input.count <= 65536 else { throw ModelConnectionError.requestTooLarge }
@@ -86,13 +87,36 @@ public actor ModelConnectionService {
         process.arguments = (plan.executablePath == "/usr/bin/env" ? ["python3"] : []) +
             ["-m", module]
         process.currentDirectoryURL = root
-        process.environment = PlannerProviderUtility.helperEnvironment(for: plan)
+        var environment = PlannerProviderUtility.helperEnvironment(for: plan)
         let stdin = Pipe(), stdout = Pipe()
         process.standardInput = stdin
         process.standardOutput = stdout
         process.standardError = FileHandle.nullDevice
         try Task.checkCancellation()
-        try configure(process)
+        if let authorization {
+            let denied = ModelReplyCheckError.rejected("auth_required")
+            guard module == "canopy_brain.connection_reply", let configureAPI,
+                  ModelReplyAccount(provider: authorization.model.routeID) == authorization.account else {
+                throw denied
+            }
+            var attempted = false
+            var accepted = false
+            do {
+                try configureAPI(authorization) { receipt, value in
+                    accepted = false
+                    defer { attempted = true }
+                    guard !attempted, receipt == authorization, !value.isEmpty,
+                          !value.utf8.contains(0) else { throw denied }
+                    environment[authorization.account.rawValue] = value
+                    accepted = true
+                }
+            } catch {
+                try Task.checkCancellation()
+                throw denied
+            }
+            guard accepted else { throw denied }
+        }
+        process.environment = environment
         try Task.checkCancellation()
         try process.run()
         let stop: @Sendable () -> Void = {

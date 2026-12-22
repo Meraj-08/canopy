@@ -102,25 +102,23 @@ extension ModelReplyCheckTests {
         let cases: [ModelReplyCheckService.ConfigureAPI?] = [
             nil,
             { _, _ in throw CocoaError(.fileReadNoPermission) },
-            { request, _ in request },
-            { request, process in
-                process.environment?["GEMINI_API_KEY"] = "three"
-                return request
+            { _, _ in },
+            { request, supply in try supply(request, "") },
+            { request, supply in
+                try supply(request, "one")
+                try? supply(request, "two")
             },
-            { request, process in
-                process.environment?["OPENAI_API_KEY"] = "one"
-                process.environment?["ANTHROPIC_API_KEY"] = "two"
-                return request
+            { request, supply in
+                try supply(request, "one")
+                throw CocoaError(.fileReadNoPermission)
             },
-            { request, process in
-                process.environment?["OPENAI_API_KEY"] = "one"
-                return ModelReplyAuthorization(model: request.model, account: request.account,
-                                               sessionID: request.sessionID, requestID: UUID())
+            { request, supply in
+                try supply(ModelReplyAuthorization(model: request.model, account: request.account,
+                                                   sessionID: request.sessionID, requestID: UUID()), "one")
             },
-            { request, process in
-                process.environment?["OPENAI_API_KEY"] = "one"
-                return ModelReplyAuthorization(model: request.model, account: .gemini,
-                                               sessionID: request.sessionID, requestID: request.requestID)
+            { request, supply in
+                try supply(ModelReplyAuthorization(model: request.model, account: .gemini,
+                                                   sessionID: request.sessionID, requestID: request.requestID), "three")
             }
         ]
         for configure in cases {
@@ -132,15 +130,36 @@ extension ModelReplyCheckTests {
         #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("input").path))
     }
 
+    @Test func privacyAndBudgetPrecedeAccountAccess() async throws {
+        let root = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = ModelReplyCheckService(repoRoot: root) { _, _ in
+            Issue.record("Unexpected account access")
+        }
+        let model = PlannerModelSelection(routeID: "openai", modelID: "gpt-6.2-sol")
+        for cap in [0.0, -1.0, .infinity, .nan] {
+            let consent = ModelReplyConsent(model: model, recipient: "OpenAI", useApproved: true,
+                                            sharingApproved: true, billingApproved: true, maxSpendUSD: cap)
+            await #expect(throws: ModelReplyCheckError.rejected("budget_exceeded")) {
+                _ = try await service.check(model, sessionID: UUID(), localOnly: false, consent: consent)
+            }
+        }
+        await #expect(throws: ModelReplyCheckError.rejected("consent_required")) {
+            _ = try await service.check(model, sessionID: UUID(), localOnly: true, consent: approval(model, "OpenAI"))
+        }
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("input").path))
+    }
+
     @Test func onlySelectedAccountReachesEachHelper() async throws {
         let root = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }
         let store: [ModelReplyAccount: String] = [.openai: "one", .anthropic: "two", .gemini: "three"]
         let session = UUID()
-        let service = ModelReplyCheckService(repoRoot: root) { request, process in
-            guard request.sessionID == session else { throw CocoaError(.fileReadNoPermission) }
-            process.environment?[request.account.rawValue] = store[request.account]
-            return request
+        let service = ModelReplyCheckService(repoRoot: root) { request, supply in
+            guard request.sessionID == session, let value = store[request.account] else {
+                throw CocoaError(.fileReadNoPermission)
+            }
+            try supply(request, value)
         }
         for (provider, name, recipient) in [("openai", "gpt-6.2-sol", "OpenAI"),
                                             ("anthropic", "claude-sonnet-5-6", "Anthropic"),
