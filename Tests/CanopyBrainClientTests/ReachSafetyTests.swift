@@ -63,12 +63,14 @@ extension ReachTests {
                 #expect(WindowCaptureScope.allowsText(item.text, words: false) == kept, reason)
             case "screen_area":
                 let online = item.recipient == "online"
-                let window = try area(item.text)
-                let result = window.readArea(named: "Inbox", for: online ? .online("A") : .local,
-                                             approvedOnlineRecipient: "A")
-                if kept { #expect(result?.text == item.text, reason) }
-                else if online { #expect(result == nil, reason) }
-                else { #expect(result?.text.contains("[REDACTED]") == true, reason) }
+                for input in [item.text, "Public\n" + item.text + "\n\nEnd"] {
+                    let window = try area(input)
+                    let result = window.readArea(named: "Inbox", for: online ? .online("A") : .local,
+                                                 approvedOnlineRecipient: "A")
+                    if kept { #expect(result?.text == input, reason) }
+                    else if online { #expect(result == nil, reason) }
+                    else { #expect(result?.text.contains("[REDACTED]") == true, reason) }
+                }
             default: Issue.record("Unknown protocol case")
             }
         }
@@ -173,5 +175,22 @@ extension ReachTests {
         let window = try area("Inbox\nPIN 4821\n1\n2\n3\n4\n5\nPublic")
         #expect(window.readArea(named: "Inbox", for: .local)?.text == "Inbox\n[REDACTED]\nPublic")
         #expect(window.readArea(named: "Inbox", for: .online("A"), approvedOnlineRecipient: "A") == nil)
+    }
+}
+
+
+extension ReachTests {
+    @Test func surroundingProseAndLaterOTP() throws {
+        for (input, expected) in [
+            ("Public\nPass\nword: secret123\n\nEnd", "Public\n[REDACTED]\n\nEnd"),
+            ("123456 is your\nverification\ncode\n\nOTP: 9999", "[REDACTED]\n\n[REDACTED]"),
+            ("Public\nPassword\nSign in", "Public\n[REDACTED]\nSign in"),
+            ("Public\nPassword\nseveral private words\n\nEnd", "Public\n[REDACTED]\n\nEnd"),
+            ("Forgot password?\nContinue", "[REDACTED]\nContinue")
+        ] {
+            let window = try area(input)
+            #expect(window.readArea(named: "Inbox", for: .local)?.text == expected)
+            #expect(window.readArea(named: "Inbox", for: .online("A"), approvedOnlineRecipient: "A") == nil)
+        }
     }
 }

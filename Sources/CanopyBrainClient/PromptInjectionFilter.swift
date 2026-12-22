@@ -861,9 +861,9 @@ enum ScreenSecrets {
     private static let digits = #"(?<!\d)\d(?: ?\d){3,7}(?!\d)"#
     private static let marker = try! NSRegularExpression(pattern: word)
     private static let paired = try! NSRegularExpression(pattern:
-        word + #"(?:\s*(?:[:=#]|\bis\b)\s*\S+|\s*\(current\)\s+\S+|\s+\d|\s+<[^>]+>)"# +
+        word + #"(?:\s*(?:[:=#]|(?:is|hai|है)(?=[:=\s])\s*[:=]?)\s*\S+|\s*\(current\)\s+\S+|\s+\d|\s+<[^>]+>)"# +
         "|" + digits + #"(?: is)?(?: your)? "# + word +
-        #"|\b(?:code|कोड)\b(?: is| hai)?[ :=#]*"# + digits +
+        #"|\b(?:code|कोड)\b(?: is| hai| है)?[ :=#]*"# + digits +
         "|" + digits + #"(?: is)?(?: your| आपका| aapka)? (?:code|कोड)\b|\bg \d{6}\b"#)
     private static let blockHeader = try! NSRegularExpression(pattern: word + #"\s*\n\s*\S"#)
     private static let exceptions = try! NSRegularExpression(
@@ -901,51 +901,75 @@ enum ScreenSecrets {
         }
     }
 
+    private static let number = try! NSRegularExpression(pattern: digits)
+
+    /// Match across the seam only. Joining every label can destroy the word
+    /// boundary at the start of a credential, or hide a second independent hit.
+    private static func sensitiveLines(_ lines: [String]) -> Set<Int> {
+        var marked = Set<Int>()
+        for i in lines.indices where !lines[i].isEmpty {
+            let right = lines[i]
+            if contains(marker, right) || blocksLabel(right, words: true) { marked.insert(i) }
+            guard i > 0, !lines[i - 1].isEmpty else { continue }
+            let left = lines[i - 1]
+            let boundary = left.utf16.count
+            for separator in ["", " "] {
+                let pair = left + separator + right
+                let spans = [marker, paired].contains { pattern in
+                    pattern.matches(in: pair, range: NSRange(pair.startIndex..., in: pair)).contains {
+                        $0.range.location < boundary && NSMaxRange($0.range) > boundary + separator.utf16.count
+                    }
+                }
+                if spans {
+                    marked.formUnion([i - 1, i])
+                    if i >= 2 && contains(number, lines[i - 2]) { marked.insert(i - 2) }
+                    break
+                }
+            }
+        }
+        return marked
+    }
+
     static func area(_ raw: String, online: Bool) -> String? {
         let filter = PromptInjectionFilter()
         guard !filter.scanAndQuarantine(raw).detected else { return nil }
         let lines = raw.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
-        let joined = lines.joined()
+        let folded = lines.map(normalized)
+        let marked = sensitiveLines(folded)
         let structured = filter.redactSecrets(raw)
-        let merged = filter.redactSecrets(joined)
-        let normalizedText = normalized(raw)
-        let collapsed = lines.count == 1 ? normalizedText : lines.map(normalized).joined()
-        let splitSecret = contains(marker, collapsed) || blocksLabel(collapsed, words: true)
+        let merged = filter.redactSecrets(lines.joined())
+        let collapsed = folded.joined()
         if online {
-            guard !contains(marker, normalizedText), !blocksLabel(raw, words: true),
-                  !splitSecret,
+            guard marked.isEmpty, !blocksLabel(raw, words: true),
+                  !contains(marker, collapsed), !blocksLabel(collapsed, words: true),
                   structured.redactionCount == 0, merged.redactionCount == 0 else { return nil }
             return raw
         }
-        // A credential split across AX labels may have no safe line boundary.
-        if merged.redactionCount > structured.redactionCount && !contains(marker, normalizedText) {
-            return "[REDACTED]"
-        }
-        if !contains(marker, normalizedText) && !blocksLabel(raw, words: true) {
-            if splitSecret { return "[REDACTED]" }
+        if marked.isEmpty {
+            if merged.redactionCount > structured.redactionCount || contains(marker, collapsed) ||
+                blocksLabel(collapsed, words: true) || blocksLabel(raw, words: true) { return "[REDACTED]" }
             return structured.redactedText
         }
         var output = [String](), remaining = 0
         for (index, line) in lines.enumerated() {
-            if line.trimmingCharacters(in: .whitespaces).isEmpty {
+            if folded[index].isEmpty {
                 output.append(line)
                 remaining = 0
                 continue
             }
-            let next = index + 1 < lines.count ? lines[index + 1] : ""
-            let normalizedLine = normalized(line)
-            let spansLines = (normalizedLine.hasSuffix("code") || normalizedLine.hasSuffix("कोड") ||
-                normalizedLine.last?.isNumber == true) && contains(paired, normalized(line + " " + next))
-            let sensitive = contains(marker, normalizedLine) || blocksLabel(line, words: true) || spansLines
-            if sensitive || remaining > 0 {
+            if marked.contains(index) || remaining > 0 {
                 if remaining == 0 { output.append("[REDACTED]") }
-                remaining = sensitive ? 5 : remaining - 1
+                remaining = max(0, remaining - 1)
+                let next = index + 1 < lines.count ? folded[index + 1] : ""
+                let prompt = folded[index] == "forgot password?" || (folded[index] == "password" &&
+                    ["", "sign in", "sign out", "log in", "forgot password?", "manage your account"].contains(next))
+                if marked.contains(index), !prompt { remaining = 5 }
             } else {
                 output.append(line)
             }
         }
         let result = output.joined(separator: "\n")
-        guard result != raw else { return "[REDACTED]" }
+        guard filter.redactSecrets(output.joined()).redactionCount == 0 else { return "[REDACTED]" }
         return filter.redactSecrets(result).redactedText
     }
 }
