@@ -193,6 +193,10 @@ public final class ExecutionBroker {
         sentInputs = []
         askedInputs = []
         askedNames = []
+        sentNames = []
+        declinedNames = []
+        verifiedNavigation = []
+        reopenedName = nil
         declined = []
         (pendingInput, reopened) = (nil, nil)
         return .accepted(grant)
@@ -216,6 +220,7 @@ public final class ExecutionBroker {
         // Older sessions keep their one rule: the same body never runs twice.
         let input = general && Self.steps.contains(action.kind) ? Input(action, bundle: sourceBundle, target: target) : nil
         guard asking || !repeats(input, name: name), input.map(declined.contains) != true else { throw Failure.revoked }
+        if let input, let name, declinedNames.contains(NamedInput(input, name)) { throw Failure.revoked }
         let times = input.map { attempts[$0, default: 0] } ?? 0
         try consume(grant, command: action.id, body: action.signedContent(signature: sessionID),
                     isActivation: action.kind == "open", alreadyActive: destination != nil && sourceBundle == destination,
@@ -269,6 +274,11 @@ public final class ExecutionBroker {
     private var pendingQuestion = false
     private var askedInputs = Set<Input>()
     private var askedNames = Set<NamedInput>()
+    private var sentNames = Set<NamedInput>()
+    private var declinedNames = Set<NamedInput>()
+    private var verifiedNavigation = Set<Input>()
+    private var reopenedName: NamedInput?
+    private static let navigation: Set<String> = ["scroll", "focus"]
     private var attempts: [Input: Int] = [:]
     private var sentInputs = Set<Input>()
     /// Refused for good, for example by the user. Asking at once again would only nag.
@@ -279,8 +289,11 @@ public final class ExecutionBroker {
 
     private func repeats(_ input: Input?, name: ControlName?) -> Bool {
         guard let input else { return false }
-        if askedInputs.contains(input) || askedNames.contains(NamedInput(input, name)) { return true }
-        return sentInputs.contains(input) && reopened != input
+        let named = NamedInput(input, name)
+        if askedInputs.contains(input) || askedNames.contains(named) { return true }
+        if verifiedNavigation.contains(input) { return false }
+        if sentInputs.contains(input) { return reopened != input }
+        return sentNames.contains(named) && reopenedName != named
     }
 
     /// The same input may already have reached this control. Only the user can
@@ -294,10 +307,26 @@ public final class ExecutionBroker {
         pendingInput = nil
         // A refused command was never an input. It reopens only itself.
         guard result.dispatchCertainty != .notSent else {
-            if !result.retryable { declined.insert(input) }
+            if !result.retryable {
+                declined.insert(input)
+                if let pendingName { declinedNames.insert(NamedInput(input, pendingName)) }
+            }
             return
         }
-        declined = []
+        let named = NamedInput(input, pendingName)
+        if Self.navigation.contains(input.kind) {
+            verifiedNavigation.remove(input)
+            if result.verified && result.dispatchCertainty == .observedEffect { verifiedNavigation.insert(input) }
+        } else {
+            declined = []
+            declinedNames = []
+        }
+        // Without a field name a verified edit cannot safely be distinguished
+        // from the same edit in a freshly drawn field.
+        if pendingName != nil || (result.verified && ["type", "ax_set"].contains(input.kind)) {
+            sentNames.insert(named)
+        }
+        reopenedName = opens && pendingName != nil ? named : nil
         if pendingQuestion || result.approved {
             askedInputs.insert(input)
             if pendingName != nil { askedNames.insert(NamedInput(input, pendingName)) }
@@ -314,8 +343,10 @@ public final class ExecutionBroker {
     /// Text can not reopen itself: typing the same words again would double them.
     static func opensStep(_ action: DesktopAction, _ result: DesktopResult) -> Bool {
         guard steps.contains(action.kind), action.kind != "type", action.kind != "ax_set" else { return false }
-        return result.dispatchCertainty == .dispatched && result.changeObserved ||
-            result.verified && result.dispatchCertainty == .observedEffect && ["scroll", "focus"].contains(action.kind)
+        if navigation.contains(action.kind) {
+            return result.verified && result.dispatchCertainty == .observedEffect
+        }
+        return result.dispatchCertainty == .dispatched && result.changeObserved
     }
 
     private func consume(_ grant: Grant, command: String, body: Data, isActivation: Bool,

@@ -319,6 +319,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     # The last input sent, and whether something changed right after it.
     last_input, last_changed = None, False
     asked_inputs, asked_names = set(), set()
+    sent_names, verified_navigation = set(), set()
+    last_name = None
     offered = set()
     activation = activation_targets(goal)
     _, activate_each_once = goal_activation_requirement(goal)
@@ -640,8 +642,12 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 # Only a change seen right after this same input makes it new. A
                 # refused or unrelated step in between proves nothing about it.
                 name = _input_name(session, cmd) if general else None
+                navigation = cmd.kind in (K.SCROLL, K.FOCUS)
+                prior = key in completed or name in sent_names
+                reopened = last_changed and (key == last_input or
+                                              (key not in completed and name is not None and name == last_name))
                 repeated = general and (key in asked_inputs or name in asked_names or
-                                        (key in completed and not (key == last_input and last_changed)))
+                                        (prior and not reopened and key not in verified_navigation))
                 if repeated and key not in offered and rejected < 2:
                     offered.add(key)
                     rejected += 1
@@ -743,7 +749,10 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         return finish("stale", "Application or mode changed unexpectedly")
                     sent += 1
                     completed.add(key)
-                    last_input, last_changed = key, moved
+                    if name is not None:
+                        sent_names.add(name)
+                    verified_navigation.discard(key)
+                    last_input, last_name, last_changed = key, name, moved and not navigation
                     evidence = result["evidence"]
                 else:
                     certainty = result.get("dispatch_certainty")
@@ -776,7 +785,11 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     if cmd.kind == K.OPEN and session.active_app != app:
                         activation_revision += 1
                     if not cmd.is_read_only:
-                        last_input, last_changed = key, cmd.kind in (K.SCROLL, K.FOCUS)
+                        if name is not None:
+                            sent_names.add(name)
+                        if navigation:
+                            verified_navigation.add(key)
+                        last_input, last_name, last_changed = key, name, navigation
                     evidence = result["evidence"]
                 safe = GUARD.quarantine(session.privacy.scrub_text(evidence)[0])[0][:200]
                 if result["ok"] and not accepted:

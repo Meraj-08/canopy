@@ -126,6 +126,24 @@ struct ReviewFindingsTests {
         #expect(try !goal.repeats(goal.command("type", args: ["text": "hi"]), target: 3)) // Another field.
     }
 
+    @Test func navigationNeedsVerificationAndPreservesDeclines() throws {
+        for kind in ["scroll", "focus"] {
+            let goal = try Goal()
+            let declined = try goal.command("ax_press", element: 8)
+            try goal.run(declined, target: 1, .refused("Declined"))
+            let nav = try goal.command(kind)
+            try goal.run(nav, target: 0, .success("verified"))
+            #expect(throws: ExecutionBroker.Failure.self) {
+                try goal.run(goal.command("ax_press", element: 8), target: 1, .success("bad"), asking: true)
+            }
+            try goal.run(goal.command("ax_press", element: 9), target: 2, .dispatched("x", changed: true))
+            #expect(!goal.repeats(nav, target: 0))
+            try goal.run(goal.command(kind), target: 0, .dispatched("x", changed: true))
+            #expect(goal.repeats(nav, target: 0))
+            #expect(try goal.repeats(goal.command("ax_press", element: 9), target: 2))
+        }
+    }
+
     @Test func aRefusalReopensOnlyItself() throws {
         let goal = try Goal()
         try goal.run(goal.command("ax_press", element: 5), target: 0, .refused("stale", refresh: true))

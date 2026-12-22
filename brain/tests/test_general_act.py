@@ -200,6 +200,14 @@ class GeneralTextTests(GeneralActFixture):
         await self.run_goal(['type "hello"'] * 3, [(sent(), [self.FIELD]), (refused(), [self.FIELD])])
         self.assertEqual([c["args"].get("review") for c in self.commands], [None, "required"])
 
+    async def test_redrawn_field_does_not_repeat_verified_text(self):
+        def field(ref):
+            return AXElement(ref, "AXTextField", "Draft", (0, 0, 9, 9), focused=True)
+        self.s.update_elements([field(1)])
+        await self.run_goal(['type "hello"'] * 3,
+                            [(verified("AX selection replacement matched"), [field(2)]), (refused(), [field(2)])])
+        self.assertEqual([c["args"].get("review") for c in self.commands], [None, "required"])
+
     async def test_same_words_in_another_field_are_a_new_input(self):
         def fields(focused):
             return [AXElement(n, "AXTextField", f"Line {n}", (0, 0, 9, 9), focused=n == focused) for n in (1, 2)]
