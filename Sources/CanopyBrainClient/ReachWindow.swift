@@ -109,6 +109,13 @@ struct ReachWindow<ID: Hashable> {
             }
         }
         guard running() else { return .unfinished }
+        let rows = result.rowNames(running: running)
+        for id in result.order {
+            if let name = rows[id] {
+                if result.visible.contains(id) { result.add(id, label: name) }
+                else { result.groups[name, default: []].append(id) }
+            }
+        }
         return running() ? .complete(result) : .unfinished
     }
 
