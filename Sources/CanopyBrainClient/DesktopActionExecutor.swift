@@ -1802,9 +1802,9 @@ public final class DesktopActionExecutor {
         }
     }
 
-    /// Resolve Command alone from the active app. Never open a menu to discover a shortcut.
+    /// Resolve Command and Shift-Command from the active app. Never open a menu to discover a shortcut.
     private func shortcutItem(_ keys: String, in context: GeneralContext) -> RiskControl? {
-        guard ["cmd+n", "cmd+t", "cmd+f"].contains(keys),
+        guard ActionRisk.menuShortcuts.contains(keys),
               let focus = context.root.element(kAXFocusedUIElementAttribute),
               let chain = path(focus, through: context.window),
               chain.allSatisfy({ !["", "AXWebArea"].contains($0.string(kAXRoleAttribute)) }),
@@ -1834,9 +1834,10 @@ public final class DesktopActionExecutor {
                 let keyStatus = AXUIElementCopyAttributeValue(item, kAXMenuItemCmdCharAttribute as CFString, &value)
                 if keyStatus == .noValue || keyStatus == .attributeUnsupported { continue }
                 guard keyStatus == .success, let key = value as? String else { return nil }
-                guard key.lowercased() == String(keys.suffix(1)) else { continue }
+                guard key.lowercased() == String(keys.suffix(1)) ||
+                        (keys == "shift+cmd+=" && key == "+") else { continue }
                 guard let modifiers = item.read(kAXMenuItemCmdModifiersAttribute) as? NSNumber else { return nil }
-                guard modifiers.intValue == 0 else { continue }
+                guard modifiers.intValue == (keys.hasPrefix("shift+") ? 1 : 0) else { continue }
                 guard match == nil, item.bool(kAXEnabledAttribute) == true, !item.sensitive,
                       !item.rawLabel.isEmpty, !heading.rawLabel.isEmpty else { return nil }
                 var facts = RiskControl(item, chain: [item], window: context.window, bundle: context.bundle)

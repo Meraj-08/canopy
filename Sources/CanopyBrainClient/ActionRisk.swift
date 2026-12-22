@@ -625,6 +625,11 @@ extension ActionRisk {
              "app.zen-browser."].contains(where: id.hasPrefix)
     }
 
+    static let menuShortcuts: Set<String> = [
+        "cmd+n", "cmd+t", "cmd+f", "cmd+c", "cmd+a", "cmd+g", "shift+cmd+g",
+        "cmd+=", "shift+cmd+=", "cmd+-", "cmd+0", "cmd+z", "shift+cmd+z", "cmd+b", "cmd+i", "cmd+u"
+    ]
+
     /// `field` is the focused editor, when one is known. `inMenu` is an open
     /// menu or popover, which Escape only closes.
     static func shortcut(_ keys: String, bundle: String, field: RiskControl?, inMenu: Bool = false,
@@ -648,23 +653,18 @@ extension ActionRisk {
         case "cmd+s": return .ask("Saving replaces the previous version.")
         case "escape":
             return inMenu ? .run : .ask("Escape may discard what is open.")
-        case "cmd+n", "cmd+t", "cmd+f":
+        case _ where menuShortcuts.contains(keys):
+            if ["cmd+z", "shift+cmd+z"].contains(keys), field == nil { break }
+            if ["cmd+b", "cmd+i", "cmd+u"].contains(keys), field == nil || !textEditors.contains(id) { break }
             guard !inMenu, !inDialog, !isBrowser(bundle), field?.web != true,
                   let item = menuItem, item.bundle == bundle, !item.web, item.role == "AXMenuItem",
                   item.surface == .menu, item.menuBar != nil else {
                 return .ask("Canopy cannot verify what this shortcut does here.")
             }
             return press(item)
-        case "tab", "shift+tab", "cmd+c", "cmd+a", "cmd+g", "shift+cmd+g", "pageup", "pagedown", "home", "end":
-            guard !terminalBundles.contains(id) || keys.contains("cmd") else { break }
+        case "tab", "shift+tab", "pageup", "pagedown", "home", "end":
+            guard !terminalBundles.contains(id) else { break }
             return .run
-        case "cmd+=", "shift+cmd+=", "cmd+-", "cmd+0":
-            return .run
-        case "cmd+z", "shift+cmd+z":
-            if field != nil { return .run }
-        case "cmd+b", "cmd+i", "cmd+u":
-            // Elsewhere these can build, run or share something.
-            if let field, !field.web, textEditors.contains(id) { return .run }
         case "cmd+l", "cmd+[", "cmd+]", "ctrl+tab", "ctrl+shift+tab":
             if browsers.contains(id) { return .run }
         default: break
