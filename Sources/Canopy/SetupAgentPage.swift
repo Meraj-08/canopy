@@ -63,7 +63,7 @@ enum SetupModelChoice: CaseIterable {
 
     var detail: String {
         switch self {
-        case .offline: "Try scripted replies without a key or connection."
+        case .offline: "Try direct commands without a model or API key."
         case .local: "Run a model on this Mac with Ollama or LM Studio."
         case .cloud: "Use your API key. Review sharing and costs next."
         }
@@ -195,7 +195,7 @@ struct SetupAgentPage: View {
                     SetupChoiceButton(choice: choice, model: model, browser: $browser)
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("setup.choice.\(choice)")
-                    .accessibilityHint(choice == .offline ? "Use scripted replies" : "Shows models below. Choose one to switch.")
+                    .accessibilityHint(choice == .offline ? "Use direct commands without a model" : "Shows models below. Choose one to switch.")
                 }
             }
             .background(scheme == .dark ? Color.white.opacity(0.055) : .white)

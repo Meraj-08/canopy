@@ -265,6 +265,9 @@ struct LiveSessionRuntimeTests {
     @Test func savedChainsReachLaunchWithoutRewritingSettings() throws {
         let cases: [(String?, String)] = [
             (nil, ""), ("fake:demo", ""), ("fake:demo,ollama:x", "ollama:x"),
+            ("fake:demo,openai:paid", ""), ("fake:demo,codex-acp:plan", ""),
+            (" fake:demo ,unknown:x,lmstudio:m,openai:paid,vllm:v", "lmstudio:m,vllm:v"),
+            ("fake:demo,ollama:x,openai:paid", "ollama:x"),
             ("ollama:real,openai:custom", "ollama:real,openai:custom")
         ]
         for (saved, expected) in cases {
@@ -275,11 +278,15 @@ struct LiveSessionRuntimeTests {
             let session = LiveSessionController(defaults: defaults, foreground: { nil })
             let plan = try BrainProcessManager.makeLaunchPlan(
                 repoRoot: .temporaryDirectory, providerChain: session.configuredProviderChain)
+            #expect(session.preferredPlannerModel == nil)
             #expect(plan.providerChain == expected)
             #expect(!plan.arguments.contains { $0.contains("fake:") })
             if expected.isEmpty {
                 #expect(!plan.arguments.contains("--provider"))
                 #expect(session.plannerModelTitle == "No planner configured")
+                let menu = MenuBarRecipientDisclosure.from(liveSession: session, defaults: defaults)
+                #expect(menu.headline == "No planner configured")
+                #expect(menu.plannerLabel == "None configured")
             } else {
                 let flag = try #require(plan.arguments.firstIndex(of: "--provider"))
                 #expect(plan.arguments[flag + 1] == expected)

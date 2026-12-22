@@ -243,9 +243,9 @@ enum SetupModelRecommendationEngine {
         let measurement = evidence.measurements[route.providerSpec]?.summary
         let memGB = evidence.physicalMemoryGB
 
-        // 1. Offline scripted baseline (always works with zero keys or network).
+        // 1. Direct commands need no planner.
         if route.providerSpec.isEmpty {
-            var reasons = ["Runs scripted local responses immediately with no API key or network."]
+            var reasons = ["Direct commands run on this Mac without a model or API key."]
             if noRemoteSharing {
                 reasons.append("Matches your local-only privacy setting.")
             }
