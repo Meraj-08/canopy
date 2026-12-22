@@ -123,6 +123,7 @@ final class RunHistoryModel: ObservableObject {
     func clear(acknowledgeUnresolved: Bool = false) {
         do {
             let report = try archive.clear(acknowledgeUnresolved: acknowledgeUnresolved)
+            NotificationCenter.default.post(name: .runHistoryCleared, object: nil)
             refresh()
             if let warning = report.warning { notice = warning }
         } catch {

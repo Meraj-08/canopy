@@ -1,5 +1,6 @@
 import AppKit
 import CanopyEngine
+import Darwin
 import Foundation
 import SwiftUI
 import Testing
@@ -305,5 +306,84 @@ struct TelemetryDashboardTests {
         #expect(stored.comparison == withIDs.comparison)
         #expect(ActivityRecorder(archive: archive).attach(TaskCostEvidence(runID: base.id, microUSD: 0, basis: .includedInPlan)))
         #expect(try archive.list().first?.effectID == "effect-1")
+    }
+
+    private func hold(_ directory: URL) -> Int32 {
+        let fd = open(directory.appendingPathComponent(".lock").path, O_RDWR)
+        _ = flock(fd, LOCK_EX | LOCK_NB)
+        return fd
+    }
+
+    private func release(_ fd: Int32) { flock(fd, LOCK_UN); close(fd) }
+
+    private func settle(_ done: () -> Bool) async {
+        for _ in 0..<200 where !done() { try? await Task.sleep(for: .milliseconds(10)) }
+    }
+
+    private func seeded() throws -> (URL, ReceiptArchive, ActivityRecorder) {
+        let directory = directory()
+        let archive = ReceiptArchive(directory: directory)
+        try archive.append(finished())
+        let recorder = ActivityRecorder(archive: archive, retryDelays: [.milliseconds(10), .milliseconds(10), .milliseconds(10)])
+        return (directory, archive, recorder)
+    }
+
+    @Test func busyArchiveKeepsReceiptsInOrderAndSavesOnceReleased() async throws {
+        let (directory, archive, recorder) = try seeded()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var changes = 0
+        recorder.onChange = { changes += 1 }
+        let first = finished(), second = finished()
+        let fd = hold(directory)
+        #expect(recorder.submit(first) == .pending)
+        #expect(recorder.submit(second) == .pending)
+        #expect(recorder.submit(first) == .duplicate)
+        release(fd)
+        await settle { (try? archive.list().count) == 3 }
+        let stored = try ReceiptArchive(directory: directory).list()
+        #expect(stored.map(\.id).prefix(2) == [second.id, first.id])
+        #expect(stored.count == 3)
+        #expect(recorder.saveProblem == nil && changes >= 1)
+        #expect(recorder.submit(second) == .duplicate)
+    }
+
+    @Test func persistentLockGivesUpWithPlainNoticeAndNoTaskContent() async throws {
+        let (directory, archive, recorder) = try seeded()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = TelemetryDashboardModel(archive: archive)
+        model.bind(to: recorder)
+        let fd = hold(directory)
+        #expect(recorder.submit(finished()) == .pending)
+        await settle { recorder.saveProblem != nil }
+        release(fd)
+        #expect(recorder.saveProblem == ActivityRecorder.saveProblemText)
+        #expect(model.notice == ActivityRecorder.saveProblemText)
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(try archive.list().count == 1)
+    }
+
+    @Test func permanentErrorsAreNotRetried() throws {
+        let (directory, archive, recorder) = try seeded()
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+        #expect(recorder.submit(finished()) == .failed)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        #expect(recorder.saveProblem != nil)
+        #expect(try archive.list().count == 1)
+    }
+
+    @Test func clearingHistoryDropsReceiptsStillWaiting() async throws {
+        let (directory, archive, recorder) = try seeded()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let fd = hold(directory)
+        #expect(recorder.submit(finished()) == .pending)
+        release(fd)
+        _ = try archive.clear()
+        NotificationCenter.default.post(name: .runHistoryCleared, object: nil)
+        try await Task.sleep(for: .milliseconds(120))
+        #expect(try archive.list().isEmpty)
     }
 }

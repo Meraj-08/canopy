@@ -28,6 +28,14 @@ public final class TelemetryDashboardModel: ObservableObject {
         }
     }
 
+    /// Refreshes when a receipt that had to wait is saved, and shows a plain note if one could not be.
+    func bind(to recorder: ActivityRecorder) {
+        recorder.onChange = { [weak self, weak recorder] in
+            self?.refresh()
+            if let problem = recorder?.saveProblem { self?.notice = problem }
+        }
+    }
+
     public func syncFromLiveSession(spentUSD: Double, maxUSD: Double, redactionCount: Int) {
         refresh()
     }
