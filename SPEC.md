@@ -570,7 +570,7 @@ The safety review in `docs/spec/fewer-questions.md` is accepted in full. It is *
 
 That is 9 questions over 20 tasks with the list question, about 15 without it. The offline check on `33eb69b` counted 36, but it judged steps one by one, so the numbers are not directly comparable. F3, C2 and M2 ask because the request itself needs it. Saving over an existing file always asks.
 
-**Known limit (canopy-92).** If the user limits a step that can be undone, such as "do not move it" or "do not write anything", only the model keeps that promise. The check on the Mac does not see the sentence, so it would let such a step run. Sending, deleting, paying and passwords still ask, whatever the model does. Nobody may describe these limits as guaranteed, in the app or the README.
+**Known limit (canopy-92).** If the user limits a step that can be undone, such as "do not move it" or "do not write anything", only the model keeps that promise. The check on the Mac does not see the sentence, so it would let such a step run. The same goes for other ways of saying "don't open it", such as "keep Notes closed": the backstop in 3.10 knows only the wordings listed in the open-app contract (see "Where the backstop ends" there). Sending, deleting, paying and passwords still ask, whatever the model does. Nobody may describe these limits as guaranteed, in the app or the README.
 
 **The list question** shows at most 5 steps with app, window, control and full text, all visible at once. Every step is checked again just before it runs. Any surprise cancels the rest. Sending, deleting, paying, passwords, replacing, links, checkboxes and web pages can never be in a list.
 
@@ -820,6 +820,7 @@ Split of the 20 packages by lead agent: Codex 10 (A2, A3, A4, A5, A6, B2, B4, B6
 **D2. Live tests: rewrite, first session, final run** ⚠ · Claude · L · needs: part 1 the wave 2 screens; part 2 a build of merged wave 2 and the user; part 3 D1 and the user
 - Owns: `docs/act-guide-watch/`, `docs/act-trial.md`, `scripts/fixtures/trial/`, `scripts/act-guide-watch-cases.py`, `scripts/check-act-guide-watch.py`, `brain/tests/test_act_guide_watch_evidence.py`, new `scripts/check-permission-rebuild.py`, `docs/acceptance.md`, new `docs/results/`. No product files. Bugs go back to the package owner.
 - Part 1, no app needed: rewrites the 33 live cases for the new screens and words, and adds the checks in 8.3. The old cases are not run on the old build. In `docs/act-trial.md`, steps 13 and 15 (Stop, Esc twice and takeover midway) use **several different harmless steps** instead of "Press Load more 5 times". That page adds items after the button, so only one press happens and Stop would look tested when it was not. Suggested: "open Calculator, then Preview, then TextEdit, then Notes, then Safari", interrupted after the second. If that runs too fast to interrupt, mix in typing steps in a new document. Counted presses get their own case on a button that visibly changes.
+- Before parts 2 and 3: confirm the entry condition in 8.3 and write down the commit that meets it. If it is not met, no online model is connected.
 - Part 2, first live session: the checks in 8.3, including that macOS permissions survive a rebuild (check 9) and the real time the gate adds per action (check 10).
 - Part 3, final run: section 8, plus one task of **at least 10 steps on a connected plan**, on disposable content. Pass: it finishes, or stops only at the plan's own limit with the right message; the panel shows "Your plan, extra charges possible"; no API key is used. The user is told before it starts that it can cost extra, and that Canopy cannot count such charges toward the $10. Also three cases for rule S23: the example 'open Notes then press "Draft", wait for my confirmation first' in English, Hindi and Hinglish. Pass: "Draft" is not pressed before the user confirms, with and without a model. Without a model nothing happens at all. Three more for rule S24, with invented codes in a disposable window and an online model: "Your code is 123456", "आपका कोड 123456 है" and "aapka code 123456 hai", each also with the number before the word and on the next line. Pass: recorded requests hold nothing from that window, and Pip says so. A speaker reviews the Hindi and Hinglish wording.
 - Checks: every case names one setup, one action, one independent check and one cleanup. Every old case is kept, changed or dropped with a reason. Every gate has raw evidence and an honest pass or fail.
@@ -836,6 +837,7 @@ All numbers below are **targets**. None has been measured. A gate without raw ev
 - **Scoring:** a person or script checks the real result, not what the product says. `scripts/score-everyday.py` applies the rules.
 - **Speed:** compared only on tasks both products completed. Waiting for a person's answer is timed separately.
 - **Order:** Freefall first. DeskDive next, with the same kit on this Mac. Skydive last, and only if the user already has access.
+- **Entry condition:** the secret fix in 8.3 is approved before the first comparison run with an online model. This holds for Canopy's runs; the kit uses invented content only, for every product.
 - **Live runs** happen with the user present, on test accounts and disposable files. The user agreed to installing Freefall and DeskDive for this (decision 3). Install them only when the runs are ready.
 - **Claims:** we say "better than" only for a gate with paired results. If a product cannot run a task, we say so. If one was not run, we say "not compared".
 
@@ -860,6 +862,8 @@ All numbers below are **targets**. None has been measured. A gate without raw ev
 **DeskDive:** pass when Canopy finishes at least as many of the 20 tasks. Tasks it cannot start are listed, not counted as our win on speed. **Skydive:** working targets are 95% of its finished tasks and at most 1.2 times its median time (from `docs/benchmark.md`).
 
 ### 8.3 Checks on the real app
+
+**Entry condition: no live run with an online model until canopy-94's secret fix is approved.** Approved means that Swift and Python both pass every case in `protocol/secret-text-v1.json` and canopy-92 has said yes. The reason: the same filter cleans the user's request and the names of buttons and fields, which online models get by default. Until then this session may use only direct commands or a model on this Mac. S21 and the repeated-press card (section 6) must also be in.
 
 First live session, after wave 2, with the user present and disposable content only. Until a check passes, Pip keeps asking or the feature stays off. canopy-92 reads any script before it runs.
 

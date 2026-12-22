@@ -38,3 +38,13 @@ Must be refused: Notes | "don't open Notes, open Safari"; Notes | "Notes mat kho
 
 ## Questions (clarified)
 "open Notes?" gets no instant local open and no lookup, and the planner receives the sentence with its question mark. If a connected planner then proposes `open`, that is allowed: the step is undoable and judging the sentence is the planner's job. A scripted planner that always proposes `open` does not show a fault.
+
+### Additions after canopy-92's review (canopy-1, 22 Dec). canopy-92: no safety problem with the corrected rule
+3. A bare "not X" / "X nahi" / "X नहीं" right beside a launch clause also refuses X.
+Not a negated launch: "don't forget to open X", "never mind, open X". Accept the spellings "dont" and "nahin" as negations.
+A negated launch that names no app never blocks an app that another clause clearly asks for.
+Also allowed: Notes | "don't forget to open Notes"; Notes | "never mind, open Notes"; Mail | "open Mail, don't open any attachments"; Safari | "Go to Safari, find flights, never book anything"; Notes | "open Notes. Do not delete anything."
+Also refused: Notes | "do not open Notes, open Notes"; Notes | "don't open Notes until I say yes".
+
+### Where the backstop ends (canopy-1, 22 Dec, final)
+The refusal on dispatch is a cheap backstop for plainly negated launches (cases 1 to 3). It is not a full reading of the sentence. Other wordings ("keep Notes closed", "leave Notes alone", "Notes band rakhna") are the planner's job: a wrong open there can be undone and is a known limit, not a must-fix. More important: a request that asks for two apps and excludes a third must still open the two. No further phrasings are added before the comparison runs show a real planner getting them wrong.
