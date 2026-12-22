@@ -20,7 +20,7 @@ class ProviderBudgetTests(unittest.TestCase):
             (BudgetGuard(max_usd=0), "estimate"),
             (BudgetGuard(subscription_plan=True), "included in your plan"),
             (BudgetGuard(price_unknown=True), "unknown"),
-            (BudgetGuard(subscription_plan=True, provider_managed_attempts=1), "unknown"),
+            (BudgetGuard(subscription_plan=True, provider_managed_attempts=1), "plan, extra charges possible"),
             (BudgetGuard(price_unknown=True, spent_usd=0.07), "unknown"),
         ):
             with self.subTest(basis=basis):
@@ -38,7 +38,7 @@ class ProviderBudgetTests(unittest.TestCase):
                 self.assertAlmostEqual(data["remaining_usd"], budget.max_usd - budget.spent_usd)
 
     def test_unknown_cost_blocks_paid_calls_even_with_remaining_headroom(self):
-        for budget in (BudgetGuard(price_unknown=True), BudgetGuard(provider_managed_attempts=1)):
+        for budget in (BudgetGuard(price_unknown=True), BudgetGuard(price_unknown=True, provider_managed_attempts=1)):
             self.assertGreater(budget.report()["remaining_usd"], 0)
             with self.assertRaises(PriceUnknownError):
                 budget.reserve("openai", 20, 20, model="gpt-6.2-sol")

@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from canopy_brain.goal_check import APP_NAMES, task_steps
-from canopy_brain.providers import BudgetExceededError
+from canopy_brain.providers import BudgetExceededError, parse_provider_spec
 if __package__:
     from .test_general_act import GeneralActFixture, ReviewFixture, button, refused, sent, verified
 else:
@@ -213,16 +213,31 @@ class LongTasks(GeneralActFixture):
         self.s.update_elements([], window_id=42)
         return saved
 
-    async def test_resume_never_relabels_unknown_cost_as_included(self):
+    async def test_resume_keeps_the_same_plan_agreement(self):
+        specs = [parse_provider_spec("codex-acp:model")]
+        self.s.router.select_subscription(specs, managed_billing=True)
         self.s.budget.provider_managed_attempts = 1
         saved = await self.pause_after_open(spent=0)
-        self.s.budget.subscription_plan = True
+        self.s.router.select_subscription(specs, managed_billing=True)
         self.outcomes = [(verified("Inspected"), [button(8)], "com.apple.Notes", 42)]
         self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", ['say "Check editor"'], 1))
         await self.s.resume_task(saved, "resume")
         report = self.s.budget.report()
         self.assertEqual(report["spent_usd"], 0)
-        self.assertEqual(report["cost_basis"], "unknown")
+        self.assertEqual(report["cost_basis"], "plan, extra charges possible")
+        self.assertEqual(self.s.budget.provider_managed_attempts, 1)
+        self.assertEqual(self.s.router.subscription_provider_billing, "codex-acp")
+
+    async def test_resume_cannot_add_consent_or_transfer_it_to_another_company(self):
+        for old_consent, new_provider in ((False, "codex-acp"), (True, "antigravity-acp")):
+            self.s.router.select_subscription([parse_provider_spec("codex-acp:model")], managed_billing=old_consent)
+            saved = await self.pause_after_open(spent=0)
+            self.s.router.select_subscription([parse_provider_spec(new_provider + ":model")], managed_billing=True)
+            self.s.router.stream_plan = AsyncMock()
+            result = await self.s.resume_task(saved, "resume")
+            self.assertEqual(result["task"]["status"], "blocked")
+            self.s.router.stream_plan.assert_not_awaited()
+            self.assertFalse(self.commands)
 
     async def test_resume_preserves_unknown_cost_and_pending_dollars(self):
         self.s.budget.price_unknown = True

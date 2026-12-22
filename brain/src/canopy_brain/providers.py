@@ -295,6 +295,7 @@ class BudgetGuard:
     _seq: int = 0
     price_unknown: bool = False
     subscription_plan: bool = False
+    provider_managed_plan: bool = False
 
     @staticmethod
     def validate_max_usd(value: float) -> float:
@@ -323,8 +324,8 @@ class BudgetGuard:
         in_rate, out_rate = MODEL_PRICING_PER_1M[vendor]
         return (max(0, in_tok) * in_rate + max(0, out_tok) * out_rate) / 1_000_000.0
 
-    def check_paid_call(self) -> None:
-        if self.price_unknown or self.provider_managed_attempts:
+    def check_api_price(self) -> None:
+        if self.price_unknown:
             raise PriceUnknownError()
 
     def check_before_call(self) -> None:
@@ -347,7 +348,7 @@ class BudgetGuard:
         role: str = "planner",
     ) -> BudgetReservation:
         if vendor not in LOCAL_VENDORS and vendor not in subscription.SUBSCRIPTION_ROUTES:
-            self.check_paid_call()
+            self.check_api_price()
         pricing = _price_key(vendor, model, role, max_in_tok)
         est_usd = self.estimate_usd(pricing, max_in_tok, max_out_tok)
         # Never count on a hit. Reserve up to the full input at the write rate.
@@ -446,8 +447,10 @@ class BudgetGuard:
         # Preserve known API charges if a session also used a subscription.
         plan_only = self.subscription_plan and not (self.spent_usd or self.reserved_usd)
         basis = "estimate"
-        if self.price_unknown or self.provider_managed_attempts:
+        if self.price_unknown and not (plan_only and self.provider_managed_plan):
             basis = "unknown"
+        elif self.provider_managed_plan or self.provider_managed_attempts:
+            basis = "plan, extra charges possible"
         elif plan_only:
             basis = "included in your plan"
         unknown = [r for r in self.reservations if r.status in {"failed_pending", "usage_pending"}]
@@ -1000,6 +1003,7 @@ class ModelRouter:
         self._task_route: ContextVar[int | None] = ContextVar("task_route", default=None)
         self.budget = budget or BudgetGuard()
         self.budget.subscription_plan = self.has_subscription
+        self.budget.provider_managed_plan = subscription_provider_billing is not None
         self.egress = egress if egress is not None else EgressPolicy(local_only_mode=local_only)
         if local_only:
             self.egress.local_only_mode = True
@@ -1025,6 +1029,7 @@ class ModelRouter:
     def select_subscription(self, specs: list[ProviderSpec], *, managed_billing: bool = False) -> None:
         self.has_subscription = validate_subscription_chain(specs)
         self.budget.subscription_plan = self.has_subscription
+        self.budget.provider_managed_plan = managed_billing
         self.specs = specs
         self.adapters = [build_adapter(spec, egress=self.egress) for spec in specs]
         self._circuits = {spec.full_name: _CircuitState() for spec in specs}
@@ -1207,8 +1212,8 @@ class ModelRouter:
                 self._validate_adapter(adapter)
                 if self.subscription_snapshot and self.subscription_snapshot() != snapshot:
                     raise EgressViolation("The authorized observation changed during provider discovery.")
-                if managed_billing or (not is_subscription and adapter.spec.vendor not in LOCAL_VENDORS):
-                    self.budget.check_paid_call()
+                if not is_subscription and adapter.spec.vendor not in LOCAL_VENDORS:
+                    self.budget.check_api_price()
                 if is_subscription and self.subscription_audit:
                     self.subscription_audit(name, prompt, frame_jpeg is not None)
                 if not is_subscription and on_submit is not None:
