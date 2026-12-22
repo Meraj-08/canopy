@@ -16,7 +16,7 @@ from .goal_check import (advance_step, task_steps, layout_complete, activation_t
 from .task_progress import account, input_identity, matching_inputs, repeats, target_changed
 from .guardrails import PromptInjectionGuard
 from .protocol import AXElement
-from .providers import BudgetExceededError, ImageRouteError, ModelRouter
+from .providers import BudgetExceededError, ImageRouteError, InterruptedPlannerReply, ModelRouter
 from .streaming_risk import StreamingRiskPipeline
 from .subscription import SUBSCRIPTION_ROUTES, SubscriptionError
 from .telemetry import DEFAULT_CLOCK_ORIGIN, AttemptTrace, now_monotonic_ns
@@ -305,6 +305,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     inference = 0.0
     rejected = waits = turns = 0
     completed = set()
+    verified_edits = set()
     replay_blocked = False
     unproven = set()
     prior_inputs = tuple(task.verified_inputs) if resuming else ()
@@ -669,7 +670,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     return finish("blocked", "That step was already verified before the pause. Check the remaining steps.")
                 replay = repeats(effect, unproven)
                 replay_blocked |= replay
-                repeated = key in completed or replay
+                verified_repeat = key in completed or repeats(effect, verified_edits)
+                repeated = verified_repeat or replay
                 if repeated and session.general_act and cmd.kind in GENERAL_STEPS and rejected < 2:
                     rejected += 1
                     record_turn_failure("blocked", "Repeated step without an observed change")
@@ -678,7 +680,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     continue
                 if replay:
                     return finish("dispatched", sent_summary(sent))
-                if key in completed and not (activation and cmd.kind == K.OPEN):
+                if verified_repeat and not (activation and cmd.kind == K.OPEN):
                     return finish("blocked", "Repeated action after verification")
                 if cmd.element_ref is not None and cmd.element_ref not in refs:
                     if rejected >= 2:
@@ -802,7 +804,10 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     if document_action and not session.settle_document_effect(result.get("cmd_id")):
                         return finish("stale", "TextEdit receipt no longer matches the pending action")
                     task.commands_verified += 1
-                    completed.add(key)
+                    if text_step:
+                        verified_edits.add(effect)
+                    else:
+                        completed.add(key)
                     if cmd.kind == K.OPEN and session.active_app != app:
                         activation_revision += 1
                     if session.general_act and cmd.kind in (K.SCROLL, K.FOCUS):
@@ -828,7 +833,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         receipts[-1]["matched_steps"] = matched
                     if verified or already_placed:
                         cursor = account(task.steps, cursor, receipts[-1])
-                        if not cmd.is_read_only:
+                        if cursor > prior_cursor and not cmd.is_read_only:
                             stalled = waits = rejected = 0
                         if cursor == prior_cursor + 1:
                             task.verified_prefix.append(receipts[-1])
@@ -865,6 +870,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
         return finish("blocked", str(exc))
     except BudgetExceededError:
         return finish("blocked", "User spend limit reached")
+    except InterruptedPlannerReply:
+        return finish("failed", "Planner unavailable. The reply was cut off. Nothing more was sent. "
+                      "Check the app before retrying the remaining steps.")
     except (RuntimeError, PermissionError):
         return finish("failed", "Planner unavailable or budget exhausted")
     return finish("blocked", "Planning turn limit reached")

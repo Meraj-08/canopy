@@ -68,11 +68,14 @@ class LongTasks(GeneralActFixture):
         from dataclasses import replace
         first = button(1, "City", "AXTextField", focused=True)
         second = replace(button(2, "Town", "AXTextField"), frame=(100, 2, 3, 4))
-        self.s.update_elements([first, second])
         after = [replace(first, focused=False), replace(second, focused=True)]
-        await self.run_goal(['type "Oslo"', 'type "Oslo"', 'done "ok"'],
-                            [(sent(), after)] * 2, "Enter Oslo in both fields")
-        self.assertEqual([c["kind"] for c in self.commands], ["type", "type"])
+        for result in (sent(), verified("AX selection replacement matched")):
+            with self.subTest(result=result):
+                self.setUp()
+                self.s.update_elements([first, second])
+                await self.run_goal(['type "Oslo"', 'type "Oslo"', 'say "Check both"'],
+                                    [(result, after)] * 2, "Enter Oslo in both fields")
+                self.assertEqual([c["kind"] for c in self.commands], ["type", "type"])
 
     async def test_unverified_edit_cannot_repeat_via_different_syntax(self):
         editor = button(1, "Draft", "AXTextField", focused=True)
@@ -163,6 +166,18 @@ class LongTasks(GeneralActFixture):
         self.assertEqual(len(steps), 2)
         self.assertEqual(steps[-1]["request"], 'type "Friday and then open Safari"')
 
+    async def test_resume_keeps_lower_limit_and_charges_reserved_tokens(self):
+        self.s.budget.max_tokens = 10
+        saved = await self.pause_after_open()
+        self.s.budget.input_tokens = 1
+        self.s.router.stream_plan = AsyncMock()
+        outcome = await self.s.resume_task(saved, "resume")
+        self.assertEqual(outcome["task"]["status"], "blocked")
+        self.assertIn("token limit", outcome["task"]["summary"])
+        self.assertEqual(self.s.budget.max_tokens, 10)
+        self.s.router.stream_plan.assert_not_awaited()
+        self.assertFalse(self.commands)
+
     async def pause_after_open(self):
         self.s.scope_id = "old"
         self.s.update_elements([], window_id=10)
@@ -180,6 +195,9 @@ class LongTasks(GeneralActFixture):
         await asyncio.wait_for(ready.wait(), 1)
         task = next(iter(self.s.tasks.values()))
         self.s.budget.spent_usd = 0.01
+        self.s.budget.input_tokens = 4
+        self.s.budget.output_tokens = 3
+        self.s.budget.reserved_tokens = 2
         self.s.stop_all()
         job.cancel()
         with self.assertRaises(asyncio.CancelledError):

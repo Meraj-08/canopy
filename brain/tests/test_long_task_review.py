@@ -162,7 +162,10 @@ class DismissalReview(ReviewFixture):
         token = (await self.read("task.progress")).data["id"]
         self.post("task.dismiss")
         await self.status("stopped")
+        self.assertNotIn(token, self.server.paused)
+        self.assertFalse(next(iter(self.session.tasks.values())).resumable)
         await self.close()
+        self.assertNotIn(token, self.server.paused)
 
         self.sid = None
         self.handle = asyncio.create_task(self.server.handle_connection(self))

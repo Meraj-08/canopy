@@ -706,12 +706,12 @@ public actor BrainConnection {
         try await sendEnvelope(type: "undo.request", data: [:])
     }
 
-    public func stopAndDisconnect() async {
+    public func stopAndDisconnect(preservingTask: Bool = false) async {
         voiceGate = .closed
         authority?.revoke()
         receiveLoopTask?.cancel()
         receiveLoopTask = nil
-        try? await sendEnvelope(type: "task.dismiss", data: [:])
+        if !preservingTask { try? await sendEnvelope(type: "task.dismiss", data: [:]) }
         task?.cancel(with: .normalClosure, reason: nil)
         task = nil
         state = .stopped

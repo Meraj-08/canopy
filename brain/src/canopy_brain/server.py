@@ -1079,8 +1079,13 @@ class BrainSession:
         return results
 
     def checkpoint(self, task: TaskRecord) -> tuple:
-        return (task, self.route_digest(), self.budget.spent_usd + self.budget.reserved_usd,
-                self.session_id, *task.checkpoint_target)
+        # Session limits follow the task across reconnects. Unknown usage
+        # stays charged even if the original transport has gone away.
+        b = self.budget
+        usage = BudgetGuard(max_usd=b.max_usd, max_tokens=b.max_tokens,
+                            spent_usd=b.spent_usd + b.reserved_usd,
+                            input_tokens=b.input_tokens + b.reserved_tokens, output_tokens=b.output_tokens)
+        return task, self.route_digest(), usage, self.session_id, *task.checkpoint_target
 
     async def resume_task(self, saved: tuple | None, request: str) -> dict:
         def blocked():
@@ -1088,7 +1093,7 @@ class BrainSession:
 
         if not saved or self.stopped or self.mode != ExecutionMode.DRIVE or not self.safety.drive_consent:
             return blocked()
-        task, route, cost, old_session, app, window = saved
+        task, route, usage, old_session, app, window = saved
         if (not task.resumable or task.attempts >= 128 or task.active_seconds >= 1200 or self.session_id == old_session
                 or self.route_digest() != route or self.pending_effect or not self.desktop
                 or not app or not window or (self.active_app, self.observed_window_id) != (app, window)
@@ -1114,7 +1119,16 @@ class BrainSession:
         task.resume_id = str(uuid.uuid4())
         task.status = "running"
         self.tasks[task.task_id] = task
-        self.budget.spent_usd += cost
+        self.budget.max_tokens = min(self.budget.max_tokens, usage.max_tokens)
+        self.budget.max_usd = min(self.budget.max_usd, usage.max_usd)
+        self.budget.spent_usd += usage.spent_usd
+        self.budget.input_tokens += usage.input_tokens
+        self.budget.output_tokens += usage.output_tokens
+        try:
+            self.budget.check_before_call()
+        except BudgetExceededError:
+            task.status, task.summary = "blocked", "User spend or token limit reached"
+            return dict(task=task.to_dict())
         with self.router.task_scope():
             return await run_live_plan(self, task, task.text, redactions,
                                        max_turns=128 - task.attempts, deadline=1200 - task.active_seconds, resuming=True)
@@ -1518,6 +1532,7 @@ class CanopyBrainServer:
     async def handle_connection(self, websocket: Any) -> None:
         session = None
         worker: asyncio.Task | None = None
+        checkpoint_on_disconnect = False
         voice: VoiceInput | None = None
         task_events = False
         teaching = False
@@ -1720,7 +1735,7 @@ class CanopyBrainServer:
         async def progress(task):
             await emit("task.progress", dict(id=task.resume_id, steps=task.steps))
 
-        async def run(text: str | None, resume_id: str | None = None) -> None:
+        async def run(text: str | None, *, resuming=False, saved=None) -> None:
             if task_events:
                 await emit("task.started", {"mode": session.mode.value, "target_app": session.active_app})
             try:
@@ -1735,8 +1750,7 @@ class CanopyBrainServer:
                 else:
                     observation, revision = session.observation_id, session.guidance_revision
                     session.guidance_revision = None
-                    if resume_id is not None:
-                        saved = self.paused.pop(resume_id, None) if session.on_progress else None
+                    if resuming:
                         outcome = await session.resume_task(saved, text)
                     else:
                         outcome = await session.run_task(text)
@@ -1746,7 +1760,7 @@ class CanopyBrainServer:
                         for marker in session.guide_markers(outcome, observation, revision):
                             await emit("overlay.draw", marker)
             except asyncio.CancelledError:
-                if session.on_progress and not session.pending_effect:
+                if checkpoint_on_disconnect and session.on_progress and not session.pending_effect:
                     task = next(reversed(session.tasks.values()), None)
                     if task and task.checkpoint_target and task.steps and task.resumable and task.status in ("running", "stopped"):
                         if len(self.paused) >= 16:
@@ -2007,7 +2021,12 @@ class CanopyBrainServer:
             await emit("live.state", state.data)
 
         async def shutdown(reason: str, *, written_reply: str | None = None) -> None:
-            nonlocal voice, pending_model, current_lesson
+            nonlocal voice, pending_model, current_lesson, checkpoint_on_disconnect
+            checkpoint_on_disconnect = reason == "disconnect"
+            if not checkpoint_on_disconnect:
+                for task in session.tasks.values():
+                    task.resumable = False
+                    self.paused.pop(task.resume_id, None)
             current_lesson = None
             model, pending_model = pending_model, None
             if idle_switch and not idle_switch.done():
@@ -2400,7 +2419,8 @@ class CanopyBrainServer:
                                 or current_lesson or (worker and not worker.done())):
                             await emit("error", {"code": "invalid_resume", "message": "Cannot resume here"})
                         else:
-                            worker = asyncio.create_task(run(correction or text, token))
+                            saved = self.paused.pop(token, None)
+                            worker = asyncio.create_task(run(correction or text, resuming=True, saved=saved))
                     elif current_lesson and is_urgent_stop(text):
                         await shutdown("task.dismiss")
                     else:

@@ -1059,7 +1059,7 @@ def task_steps(goal: str) -> list[dict]:
         request = re.sub(r"\ufffc(\d+)", lambda m: quotes[int(m[1])] if int(m[1]) < len(quotes) else m[0], part)
         if name := requested_app(request):
             condition = f"{name} verified frontmost"
-        elif _NEW_DOCUMENT.match(part):
+        elif _NEW_DOCUMENT.match(part) and allows_textedit_creation(request):
             condition = "New focused TextEdit document verified"
         elif target := requested_input(request):
             condition = ("Requested text read back in the intended editor" if target[0] == "edit"
@@ -1081,7 +1081,7 @@ def advance_step(steps: list[dict], row: dict, index: int) -> bool:
     app = APP_NAMES.get(row["after"], "")
     if name := requested_app(part):
         matched = row["action"] == "open" and app.casefold() == name.casefold()
-    elif _NEW_DOCUMENT.match(part):
+    elif _NEW_DOCUMENT.match(part) and allows_textedit_creation(part):
         matched = row["action"] == "new_document" and _verified_document_receipt(row, row.get("document_id"))
     elif target := requested_input(part):
         if target[0] == "edit":

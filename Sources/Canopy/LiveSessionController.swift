@@ -1221,7 +1221,8 @@ final class LiveSessionController: ObservableObject {
         connection = nil
         plannerSwitch.disconnect()
         plannerSwitchSupported = false
-        Task.detached { await activeConn?.stopAndDisconnect() }
+        let preservingTask = pausedTask != nil
+        Task.detached { await activeConn?.stopAndDisconnect(preservingTask: preservingTask) }
         inputDriver.releaseAllHeldInputs()
         audio.stop()
         revokeVoiceDraftRecovery()
