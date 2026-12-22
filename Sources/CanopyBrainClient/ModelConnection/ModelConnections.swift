@@ -43,7 +43,7 @@ public struct ModelConnection: Decodable, Identifiable, Equatable, Sendable {
 
     /// A candidate for the disclosure sheet, never permission to send a task.
     public var needsCreditAgreement: Bool {
-        routeID == ModelAccountCheck.codex.rawValue && signedIn == true &&
+        ModelAccountCheck(rawValue: routeID) != nil && signedIn == true &&
             code == .billingUnverified && !models.isEmpty
     }
 
@@ -99,7 +99,7 @@ public struct ModelConnectionReport: Sendable {
                       request.verified_local[row.id]?.contains(model.modelID) == true
                 else { throw ModelConnectionError.invalidReport }
             } else {
-                guard row.id == ModelAccountCheck.codex.rawValue, row.signedIn == true,
+                guard account != nil, row.signedIn == true,
                       model.routeID == row.id else { throw ModelConnectionError.invalidReport }
             }
         }

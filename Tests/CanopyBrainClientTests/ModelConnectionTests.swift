@@ -58,6 +58,26 @@ struct ModelConnectionTests {
         #expect(throws: ModelConnectionError.self) { try decode([plan.replacingOccurrences(of: "codex-app-server", with: "claude-code")]) }
     }
 
+    @Test func agreementIsScopedToTheCheckedCompany() throws {
+        for account in [ModelAccountCheck.codex, .antigravity, .grok] {
+            let row = plan.replacingOccurrences(of: "codex-app-server", with: account.rawValue)
+            let wire = #"{"schema_version":1,"state":"no_model","connections":[\#(row)]}"#
+            let request = ConnectionRequest(check_online: account.rawValue, managed_billing: false,
+                                            stored_keys: [:], verified_local: [:])
+            let report = try ModelConnectionReport(data: Data(wire.utf8), request: request, answered: nil)
+            #expect(report.recommended?.needsCreditAgreement == true)
+            #expect(report.recommended?.selection == nil)
+            let approved = ConnectionRequest(check_online: account.rawValue, managed_billing: true,
+                                             stored_keys: [:], verified_local: [:])
+            let ready = row.replacingOccurrences(of: "billing_unverified", with: "ready")
+                .replacingOccurrences(of: #""usable":false"#, with: #""usable":true,"provider_spec":"\#(account.rawValue):chat""#)
+            let result = #"{"schema_version":1,"state":"ready","recommended":"\#(account.rawValue)","connections":[\#(ready)]}"#
+            let connected = try ModelConnectionReport(data: Data(result.utf8), request: approved, answered: nil)
+            #expect(connected.recommended?.selection?.routeID == account.rawValue)
+            #expect(connected.working == nil)
+        }
+    }
+
     @Test func passiveScanRejectsUnrequestedAccountResults() {
         let request = ConnectionRequest(check_online: nil, managed_billing: false, stored_keys: [:], verified_local: [:])
         for status in ModelConnection.Status.allCases {
@@ -95,7 +115,7 @@ struct ModelConnectionTests {
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: launcher.path)
         let service = ModelConnectionService(repoRoot: root) { $0 == "OPENAI_API_KEY" ? true : nil }
         for destination in [nil, ModelAccountCheck.codex, .grok, .antigravity] {
-            let result = try await service.discover(checkOnline: destination, codexCreditsApproved: true)
+            let result = try await service.discover(checkOnline: destination, creditsApprovedFor: .codex)
             #expect(result.working == nil)
             let data = try Data(contentsOf: root.appendingPathComponent("request"))
             let input = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])

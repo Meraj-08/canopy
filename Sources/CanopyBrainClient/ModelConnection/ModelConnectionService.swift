@@ -24,7 +24,7 @@ public actor ModelConnectionService {
     /// and the exact model that answered successfully in this session.
     public func discover(
         checkOnline: ModelAccountCheck? = nil,
-        codexCreditsApproved: Bool = false,
+        creditsApprovedFor: ModelAccountCheck? = nil,
         verifiedLocal: [String: [String]] = [:],
         answered: PlannerModelSelection? = nil
     ) async throws -> ModelConnectionReport {
@@ -36,7 +36,7 @@ public actor ModelConnectionService {
                             "gemini-api": "GEMINI_API_KEY", "openrouter-api": "OPENROUTER_API_KEY"]
             let request = ConnectionRequest(
                 check_online: checkOnline?.rawValue,
-                managed_billing: checkOnline == .codex && codexCreditsApproved,
+                managed_billing: checkOnline != nil && creditsApprovedFor == checkOnline,
                 stored_keys: accounts.compactMapValues(presence),
                 verified_local: verifiedLocal
             )
