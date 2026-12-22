@@ -10,6 +10,53 @@ struct LiveSessionRuntimeTests {
     private let domain = "CanopyRuntimeTests." + UUID().uuidString
     private var settings: UserDefaults { UserDefaults(suiteName: domain)! }
 
+    @Test func privacyBeforePreferencesInitialization() {
+        let defaults = settings
+        defer { defaults.removePersistentDomain(forName: domain) }
+        defaults.set(1.0, forKey: "canopy.maxSpendUSD")
+        for choice in [nil, false, true, nil] as [Bool?] {
+            defaults.set(choice, forKey: "canopy.localOnly")
+            let session = LiveSessionController(defaults: defaults, foreground: { nil })
+            let view = CanopySettingsView(liveSession: session)
+            let expected = choice ?? true
+            #expect(Preferences.localOnly(defaults) == expected)
+            #expect(view.localOnly == expected)
+            #expect(session.plannerLocalOnly == expected)
+            if expected { #expect(!session.writtenHintsAllowed) }
+            #expect(defaults.object(forKey: Preferences.key) == nil)
+        }
+    }
+
+    @Test func malformedBudgetStopsActiveWork() async {
+        let defaults = settings
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        session.isRunning = true
+        await session.handleServerEvent(.invalidBudget)
+        #expect(!session.isRunning && session.costBasis == .unknown)
+        #expect(session.statusLine.contains("spending limit"))
+    }
+
+    @Test func planBudgetRequiresTheSelectedAgreement() async throws {
+        let defaults = settings
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let spec = "codex-acp:fixture"
+        defaults.set(false, forKey: "canopy.localOnly")
+        defaults.set(true, forKey: "canopy.subscriptionAllowCloud")
+        defaults.set(spec, forKey: "canopy.preferredPlannerModel")
+        defaults.set(spec, forKey: "canopy.providerManagedPlannerModel")
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        session.connectedProviders = [spec]
+        session.isRunning = true
+        let message = #"{"type":"budget.report","data":{"calls":12,"input_tokens":40,"output_tokens":30,"spent_usd":0,"max_usd":0,"remaining_usd":0,"cost_basis":"plan, extra charges possible"}}"#
+        let event = try #require(BrainServerEvent.parse(jsonString: message))
+        await session.handleServerEvent(event)
+        #expect(session.isRunning && session.costBasis == .managed)
+        defaults.removeObject(forKey: "canopy.providerManagedPlannerModel")
+        await session.handleServerEvent(event)
+        #expect(!session.isRunning && session.costBasis == .unknown)
+    }
+
     @Test func originalTextEditGoalRemainsACompoundComposerRequest() {
         let request = "Open TextEdit, create a new blank document, and type Canopy test."
         let draft = GoalDraft()

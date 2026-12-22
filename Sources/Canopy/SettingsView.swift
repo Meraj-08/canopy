@@ -34,7 +34,14 @@ public struct CanopySettingsView: View {
     @AppStorage("canopy.subscriptionAllowCloud") private var subscriptionCloud = false
     @AppStorage("canopy.integrationMode") private var integrationModeRaw = BrainIntegrationMode.canopyUsesPlanner.rawValue
     @AppStorage("canopy.providerChain") private var providerChain = "fake:demo"
-    @AppStorage("canopy.localOnly") private var localOnly = false
+    @AppStorage("canopy.localOnly") private var storedLocalOnly: Bool?
+    var localOnly: Bool { storedLocalOnly ?? Preferences.localOnly(liveSession.defaults) }
+
+    init(liveSession: LiveSessionController, shortcut: AssistantShortcutController? = nil) {
+        self.liveSession = liveSession
+        self.shortcut = shortcut
+        _storedLocalOnly = AppStorage("canopy.localOnly", store: liveSession.defaults)
+    }
     @AppStorage("canopy.maxSpendUSD") private var maxSpendUSD = 2.0
     @AppStorage("canopy.savedRouteDigest") private var savedRouteDigest = ""
     @AppStorage("canopy.driveConsent") private var driveConsent = false
@@ -75,7 +82,8 @@ public struct CanopySettingsView: View {
                             savedRouteDigest = ""
                             liveSession.plannerPrivacyChanged()
                         }
-                    Toggle("Local-only privacy mode (block cloud fallbacks & remote STT)", isOn: $localOnly)
+                    Toggle("Local-only privacy mode (block cloud fallbacks & remote STT)", isOn: Binding(
+                        get: { localOnly }, set: { storedLocalOnly = $0 }))
                         .onChange(of: localOnly) { _, _ in
                             savedRouteDigest = ""
                             liveSession.plannerPrivacyChanged()
