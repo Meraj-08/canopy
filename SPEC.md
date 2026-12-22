@@ -658,12 +658,12 @@ public struct TaskStepItem: Identifiable, Equatable, Sendable { public let id: I
 public enum TaskEnd: Equatable, Sendable {            // 3.3
     case checked(String), sentNotChecked, partly, mayHaveChanged, notPossible(String)
     case question(String), stopped, takenOver, paused(until: Date)
-    case needsWholeRequest(pending: String)           // to be added by canopy-107, with modelRetired and secretOnScreen below
+    case needsWholeRequest(pending: String)           // to be added by canopy-107, with modelRetired, priceUnknown and secretOnScreen below
 }
 public enum TaskState: Equatable, Sendable { case idle, looking, working, asking, ended(TaskEnd) }
 public enum Blocker: Equatable, Sendable {            // 3.9
     case noModel, modelRetired(String), signedOut, planUsedUp(resets: Date?), badKey, chargesUnclear(canAccept: Bool)
-    case offline, slow, localServerOff, spendingLimit(Decimal), noAccessibility, permissionLost
+    case offline, slow, localServerOff, spendingLimit(Decimal), priceUnknown, noAccessibility, permissionLost
     case noScreenRecording, needsNamesAndText, noWindow, unreadableWindow, windowTooBig
     case passwordOnScreen, secretOnScreen, humanCheck, helperRestarted(changed: Bool?), busy
 }
