@@ -561,6 +561,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     verified_edits = set()
     # This is a completion veto only. Never derive an action from these captures.
     draft = _MAIL_DRAFT.fullmatch(goal.strip())
+    foreground_mail = re.fullmatch(r"(?:please )?bring Mail to the foreground[.!]?", goal.strip(), re.I)
+    mail_write = bool(_MAIL_WRITE.search(goal))
+    mail_requested = bool(draft or (mail_write and re.search(r"\bMail\b", goal, re.I)))
     recipient_revision = draft_revision = None
     replay_blocked = False
     unproven = set()
@@ -828,6 +831,10 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 destination = planned_destination(cmd)
                 if cmd.kind == K.OPEN and open_conflicts_with_request(goal, cmd.args["target"]):
                     return finish("blocked", "Which app should I open? Please name only that app.")
+                if (foreground_mail or mail_requested) and cmd.kind == K.OPEN and destination != "com.apple.mail":
+                    return finish("unverified", "I couldn't confirm the requested Mail destination.")
+                if foreground_mail and cmd.kind not in (K.OPEN, K.DONE, K.SAY, K.ANSWER):
+                    return finish("blocked", "Only bringing Mail to the foreground was requested.")
                 # Mixed tasks may return to another app. A once-only activation
                 # request must verify its existing receipts before any repeat.
                 repeated_open = cmd.kind == K.OPEN and (destination == app or activate_each_once) and any(
@@ -841,14 +848,15 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         return finish("unverified", "No verified actions")
                     # Native receipts have no reply-thread identity. A reviewer
                     # cannot supply missing destination, content or thread proof.
-                    if (any(r["after"] == "com.apple.mail" for r in receipts)
-                            and _MAIL_WRITE.search(goal) and draft_revision != session.observation_id):
+                    if (mail_write and draft_revision != session.observation_id
+                            and (mail_requested or any(r["after"] == "com.apple.mail" for r in receipts))):
                         return finish("unverified", "I couldn't verify the message and its destination. Check Mail.")
                     # A foreground receipt alone cannot prove a draft, even if
                     # the planner and its reviewer both claim success.
                     if (any(r["action"] == "open" and r["after"] == "com.apple.mail" for r in receipts)
                             and all(r["action"] in {"open", "inspect", "verify"} for r in receipts)
-                            and (installed_app_name(goal) or "").casefold() != "mail"):
+                            and (installed_app_name(goal) or "").casefold() != "mail"
+                            and not foreground_mail):
                         return finish("unverified", "Mail opened. Check the app for the rest of your request.")
                     await cleanup.aclose()
                     turn.check_stream()
@@ -900,6 +908,11 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         ok=True,
                     )
                     active_turn_recorded = True
+                    if foreground_mail and len(task.steps) == 1 and len(receipts) == 1:
+                        if receipts[0]["action"] != "open" or session.active_app != "com.apple.mail":
+                            return finish("unverified", "I couldn't verify that Mail came forward.")
+                        task.steps[0].update(done=True, state="verified")
+                        return finish("completed", "Mail is in front.")
                     return finish("completed", f"Goal checked against {len(receipts)} verified actions")
                 if cmd.kind in (K.SAY, K.ANSWER):
                     return finish("handoff", session.privacy.scrub_text(cmd.args.get("text", ""))[0][:240])
@@ -965,6 +978,18 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 # intent by changing refs, syntax or the intervening step revision.
                 control = session.elements.get(cmd.element_ref)
                 mail_fields = _mail_fields(session) if draft and cmd.kind == K.AX_SET else None
+                if (mail_write and cmd.kind in (K.TYPE, K.AX_SET)
+                        and (mail_requested or app == "com.apple.mail"
+                             or any(r["after"] == "com.apple.mail" for r in receipts))):
+                    # No native thread proof is available. Reject unverifiable
+                    # drafts before writing, including a switch to another app.
+                    if not mail_fields:
+                        return finish("unverified", "I couldn't verify the Mail editor or reply. Check Mail.")
+                    recipient = recipient_revision is None
+                    if (draft_revision is not None or (not recipient and recipient_revision != revision)
+                            or cmd.element_ref != mail_fields[2 if recipient else 3]
+                            or cmd.args["value"] != draft[1 if recipient else 2]):
+                        return finish("unverified", "I couldn't match the recipient or message. Check Mail.")
                 effect = input_identity(app, binding.window_id, cmd, control, session.elements)
                 if repeats(effect, prior_inputs):
                     return finish("blocked", "That step was already verified before the pause. Check the remaining steps.")

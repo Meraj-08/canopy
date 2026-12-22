@@ -299,9 +299,9 @@ class PlannedMail(GeneralActFixture):
                     task = await self.run_goal(['open "Mail"', cmd, 'done "Draft ready"', "complete"],
                                                [(launch("Mail", bundle="com.apple.mail"), [control],
                                                  "com.apple.mail", 2), (verified(proof), after, "com.apple.mail", 2)], goal)
-                    self.assertEqual(task["commands_verified"], 2, task["summary"])
+                    self.assertEqual(task["commands_verified"], 1 if cmd.startswith("type") else 2, task["summary"])
                     self.assertEqual(task["status"], "unverified")
-                    self.assertEqual(len(self.prompts), 3)
+                    self.assertEqual(len(self.prompts), 2 if cmd.startswith("type") else 3)
 
     async def test_mail_draft_needs_matching_content_destination_and_context(self):
         goal = 'draft an email to sam@example.com saying "Thanks"'
@@ -325,8 +325,11 @@ class PlannedMail(GeneralActFixture):
                         launch("Mail", bundle="com.apple.mail"), verified("AX field value matched"), verified(proof))],
                     request)
                 self.assertEqual(task["status"], expected, task["summary"])
-                self.assertEqual([c["kind"] for c in self.commands], ["open", "ax_set", "ax_set"])
-                self.assertEqual(len(self.prompts), 5 if expected == "completed" or verdict == "incomplete" else 4)
+                edits = 0 if request != goal or recipient != "sam@example.com" or label != "Message Body" else (
+                    1 if body != "Thanks" else 2)
+                self.assertEqual([c["kind"] for c in self.commands], ["open"] + ["ax_set"] * edits)
+                reviewed = expected == "completed" or verdict == "incomplete"
+                self.assertEqual(len(self.prompts), 2 + edits + int(reviewed))
 
     async def test_mail_proof_expires_after_another_change(self):
         self.s.scan_status = "complete"
@@ -350,8 +353,35 @@ class PlannedMail(GeneralActFixture):
                                     (verified("AX selection replacement matched"), [editor], "com.apple.mail", 2)],
                                    "reply to Sam but do not send it")
         self.assertEqual(task["status"], "unverified")
-        self.assertEqual(len(self.commands), 2)
-        self.assertEqual(len(self.prompts), 3)
+        self.assertEqual(len(self.commands), 1)
+        self.assertEqual(len(self.prompts), 2)
+
+    async def test_no_reply_edit_in_wrong_app_or_editor(self):
+        goal = 'Open Mail and draft a reply to Sam saying "Thanks", do not send it'
+        for app, label in (("Notes", "Note Body"), ("Mail", "Signature"), ("Mail", "Message Body")):
+            self.setUp()
+            editor = button(7, label, "AXTextArea", focused=True)
+            task = await self.run_goal([f'open "{app}"', 'type "Thanks"', 'done "Ready"', "complete"],
+                                       [(launch("Mail", bundle="com.apple.mail"), [editor], "com.apple.mail", 2)], goal)
+            self.assertEqual(task["status"], "unverified")
+            self.assertEqual([c["kind"] for c in self.commands], ["open"] if app == "Mail" else [])
+
+    async def test_bring_mail_to_foreground(self):
+        for state in ("opened", "already_open"):
+            self.setUp()
+            task = await self.run_goal(['open "Mail"', 'done "Mail is open"', "complete"],
+                                       [(launch("Mail", state, "com.apple.mail"), [], "com.apple.mail", 2)],
+                                       "Please bring Mail to the foreground")
+            self.assertEqual(task["status"], "completed")
+            self.assertEqual(task["summary"], "Mail is in front.")
+            self.assertEqual(len(self.commands), 1)
+
+    async def test_foreground_request_does_not_authorize_another_action(self):
+        task = await self.run_goal(['open "Mail"', "ax_press #1"],
+                                   [(launch("Mail", bundle="com.apple.mail"), [button()], "com.apple.mail", 2)],
+                                   "Please bring Mail to the foreground")
+        self.assertEqual(task["status"], "blocked")
+        self.assertEqual([c["kind"] for c in self.commands], ["open"])
 
     async def test_open_only_mail_still_completes(self):
         self.outcomes = [(launch("Mail", bundle="com.apple.mail"), [], "com.apple.mail", 2)]
