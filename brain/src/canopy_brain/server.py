@@ -1043,7 +1043,8 @@ class BrainSession:
         return True
 
     async def _execute_plan(self, task: TaskRecord, commands: list[Command], provider: str,
-                            summary: str = "", *, trace_context: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+                            summary: str = "", *, routine_target: str | None = None,
+                            trace_context: dict[str, Any] | None = None) -> list[dict[str, Any]]:
         results = []
         if not commands or len(commands) > 24:
             task.status = "blocked"
@@ -1051,6 +1052,9 @@ class BrainSession:
             return results
         scope = self.scope_id, self.mode, self.target_app
         for index, cmd in enumerate(commands):
+            if routine_target is not None and self.active_app != routine_target:
+                task.status, task.summary = "blocked", "The routine's app is no longer in front."
+                return results
             revision = self.observation_id
             before = self.active_app
             step_ctx = None
@@ -1236,6 +1240,9 @@ class BrainSession:
 
         # 3. Try self-healing saved routine
         if routine := self.routines.get(scrubbed_text):
+            if not routine.target_app or self.active_app != routine.target_app:
+                task.status, task.summary = "blocked", "Bring the routine's app to the front first."
+                return dict(task=task.to_dict(), route="routine", results=[], budget=self.budget.report())
             resolution = self.routines.resolve(
                 routine,
                 elements=list(self.elements.values()),
@@ -1249,7 +1256,8 @@ class BrainSession:
                     "admission_ns": admission_ns,
                     "snapshot_ready_ns": now_monotonic_ns() if (self.active_app or self.elements) else None,
                 }
-                results = await self._execute_plan(task, resolution.commands, "routine:local", trace_context=ctx)
+                results = await self._execute_plan(task, resolution.commands, "routine:local",
+                                                   routine_target=routine.target_app, trace_context=ctx)
                 return {
                     "task": task.to_dict(),
                     "route": "routine",
