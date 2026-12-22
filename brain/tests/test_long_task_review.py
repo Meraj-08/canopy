@@ -181,3 +181,92 @@ class DismissalReview(ReviewFixture):
         reply = await asyncio.wait_for(self.outgoing.get(), 1)
         self.assertEqual(reply.type, "task.updated", reply.data.get("kind"))
         self.assertEqual(reply.data["task"]["status"], "blocked")
+
+    async def reconnect(self, nonce):
+        await self.close()
+        self.sid = None
+        self.handle = asyncio.create_task(self.server.handle_connection(self))
+        self.post("session.create", owner_nonce=nonce, owner_proof=make_owner_proof(self.owner_token, nonce),
+                  **self.options)
+        self.sid = (await self.read("session.created")).session
+        self.session = self.server.sessions[self.sid]
+
+    async def pause_and_reconnect(self):
+        self.target = dict(active_app="com.apple.TextEdit", elements=[self.field], window_id=41,
+                           scope_id="11111111-1111-1111-1111-111111111111", scan_status="complete")
+        self.post("ax.elements", **self.target)
+
+        async def pending(**kw):
+            await asyncio.Future()
+
+        self.session.router.stream_plan = pending
+        self.post("input.text.append", text="Prepare a draft and check the date")
+        await self.read("task.started")
+        token = (await self.read("task.progress")).data["id"]
+        await self.reconnect("second")
+        self.assertIn(token, self.server.paused)
+        return token
+
+    async def assert_resume_blocked(self, token):
+        self.session.router.stream_plan = AsyncMock()
+        self.target["scope_id"] = "22222222-2222-2222-2222-222222222222"
+        self.post("ax.elements", **self.target)
+        self.post("task.resume", resume_id=token, text="resume")
+        await self.read("task.started")
+        await self.status("blocked")  # No action.execute, even for inspection.
+        self.session.router.stream_plan.assert_not_awaited()
+
+    async def test_dismiss_paused(self):
+        token = await self.pause_and_reconnect()
+        self.post("task.dismiss", resume_id=token)
+        await self.status("stopped")
+        await self.reconnect("third")
+        await self.assert_resume_blocked(token)
+
+    async def test_stop_paused(self):
+        token = await self.pause_and_reconnect()
+        self.post("live.stop", resume_id=token)
+        await self.read("live.state")
+        await self.reconnect("third")
+        await self.assert_resume_blocked(token)
+
+    async def test_expired_before_timer_callback(self):
+        from unittest.mock import patch
+        token = await self.pause_and_reconnect()
+        expiry, _ = self.server.paused[token]
+        loop = asyncio.get_running_loop()
+        self.assertLessEqual(expiry.when() - loop.time(), 60)
+        with patch.object(loop, "time", return_value=expiry.when()):
+            self.assertIsNone(self.server._take_checkpoint(token))
+        await self.assert_resume_blocked(token)
+
+    async def test_dismiss_while_disconnect_is_cancelling(self):
+        cancelling, release = asyncio.Event(), asyncio.Event()
+
+        async def pending(**kw):
+            try:
+                await asyncio.Future()
+            finally:
+                cancelling.set()
+                await release.wait()
+
+        self.session.router.stream_plan = pending
+        self.post("input.text.append", text="Prepare a draft and check the date")
+        await self.read("task.started")
+        token = (await self.read("task.progress")).data["id"]
+        original = self.handle
+        self.incoming.put_nowait(None)
+        try:
+            await asyncio.wait_for(cancelling.wait(), 2)
+            self.sid = None
+            self.handle = asyncio.create_task(self.server.handle_connection(self))
+            self.post("session.create", owner_nonce="second",
+                      owner_proof=make_owner_proof(self.owner_token, "second"), **self.options)
+            self.sid = (await self.read("session.created")).session
+            self.session = self.server.sessions[self.sid]
+            self.post("task.dismiss", resume_id=token)
+            await self.status("stopped")
+        finally:
+            release.set()
+            await asyncio.wait_for(original, 2)
+        self.assertNotIn(token, self.server.paused)

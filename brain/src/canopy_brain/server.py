@@ -1404,7 +1404,7 @@ class CanopyBrainServer:
             raise ValueError("Local-only mode blocks cloud decisions")
         self.owner_token = owner_token
         # One-use, process-local continuations. Never keep a connection or AX refs.
-        self.paused: dict[str, tuple] = {}
+        self.paused: dict[str, tuple[asyncio.TimerHandle, tuple]] = {}
         self.subscription_allow_cloud = subscription_allow_cloud
         self.subscription_allow_fallback = subscription_allow_fallback
         self.subscription_provider_billing = subscription_provider_billing
@@ -1415,6 +1415,34 @@ class CanopyBrainServer:
         self.integration_mode = integration_mode
         self.nonces: set[str] = set()
         self.sessions: dict[str, BrainSession] = {}
+
+    def _take_checkpoint(self, token: str) -> tuple | None:
+        entry = self.paused.pop(token, None)
+        if entry is None:
+            return None
+        expiry, saved = entry
+        expiry.cancel()
+        # The callback may still be queued when a suspended event loop wakes.
+        return saved if asyncio.get_running_loop().time() < expiry.when() else None
+
+    def _revoke_checkpoint(self, token: str) -> None:
+        self._take_checkpoint(token)
+        # A disconnect may still be cancelling its worker. Prevent it from
+        # publishing the checkpoint after a different owner socket dismissed it.
+        for session in self.sessions.values():
+            for task in session.tasks.values():
+                if task.resume_id == token:
+                    task.resumable = False
+                    return
+
+    def _pause(self, session: BrainSession, task: TaskRecord) -> None:
+        if len(self.paused) >= 16:
+            self._take_checkpoint(next(iter(self.paused)))
+        # Stop after takeover may be entirely offline. Bound both the lifetime
+        # of the capability and retention of the in-memory goal without traffic.
+        token = task.resume_id
+        expiry = asyncio.get_running_loop().call_later(60, self.paused.pop, token, None)
+        self.paused[token] = expiry, session.checkpoint(task)
 
     async def serve_forever(self) -> None:
         async with websockets.serve(self.handle_connection, self.host, self.port):
@@ -1763,9 +1791,7 @@ class CanopyBrainServer:
                 if checkpoint_on_disconnect and session.on_progress and not session.pending_effect:
                     task = next(reversed(session.tasks.values()), None)
                     if task and task.checkpoint_target and task.steps and task.resumable and task.status in ("running", "stopped"):
-                        if len(self.paused) >= 16:
-                            self.paused.pop(next(iter(self.paused)))
-                        self.paused[task.resume_id] = session.checkpoint(task)
+                        self._pause(session, task)
                 raise
             except Exception:
                 # Avoid leaking provider error bodies, credentials or raw desktop text.
@@ -2026,7 +2052,7 @@ class CanopyBrainServer:
             if not checkpoint_on_disconnect:
                 for task in session.tasks.values():
                     task.resumable = False
-                    self.paused.pop(task.resume_id, None)
+                    self._take_checkpoint(task.resume_id)
             current_lesson = None
             model, pending_model = pending_model, None
             if idle_switch and not idle_switch.done():
@@ -2152,6 +2178,10 @@ class CanopyBrainServer:
                         or (task_events and env.session is None)):
                     await emit("error", {"code": "no_session", "message": "Session mismatch"})
                     continue
+                if self.owner_token and env.type in ("task.dismiss", "live.stop"):
+                    token = env.data.get("resume_id")
+                    if isinstance(token, str):
+                        self._revoke_checkpoint(token)
                 if text_only_hints:
                     # A dedicated socket cannot dispatch commands, issue approvals, or accept media.
                     if env.session != session.session_id or env.type in (
@@ -2419,7 +2449,7 @@ class CanopyBrainServer:
                                 or current_lesson or (worker and not worker.done())):
                             await emit("error", {"code": "invalid_resume", "message": "Cannot resume here"})
                         else:
-                            saved = self.paused.pop(token, None)
+                            saved = self._take_checkpoint(token)
                             worker = asyncio.create_task(run(correction or text, resuming=True, saved=saved))
                     elif current_lesson and is_urgent_stop(text):
                         await shutdown("task.dismiss")
@@ -2475,5 +2505,7 @@ class CanopyBrainServer:
             pass
         finally:
             if session:
-                self.sessions.pop(session.session_id, None)
-                await shutdown("disconnect")
+                try:
+                    await shutdown("disconnect")
+                finally:
+                    self.sessions.pop(session.session_id, None)
