@@ -39,7 +39,8 @@ struct PipWatchWindowTreeTests {
                                 backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.title = "Watch tree \(UUID().uuidString)"
-        if fullScreen { window.collectionBehavior = .fullScreenPrimary }
+        // Accessibility lists only windows on the Space in front.
+        window.collectionBehavior = [.canJoinAllSpaces, fullScreen ? .fullScreenPrimary : .fullScreenAuxiliary]
         window.orderBack(nil)
         // The window server lists a new window a little later, longest for the first one.
         let app = AXUIElementCreateApplication(getpid())
@@ -77,7 +78,14 @@ struct PipWatchWindowTreeTests {
         }
         let running = try #require(try read(element))
         #expect(running.signal == .running)
+        let progress = try #require(running.handle.progress)
+        bar.doubleValue = bar.maxValue / 4
+        let value = try #require(attribute(progress, kAXValueAttribute) as? NSNumber)
+        let maximum = try #require(attribute(progress, kAXMaxValueAttribute) as? NSNumber)
+        #expect(value.doubleValue == maximum.doubleValue / 4)
         label.stringValue = "Export complete"
+        #expect(throws: (any Error).self) { try read(element) }
+        bar.doubleValue = bar.maxValue
         let done = try #require(try read(element))
         #expect(done.signal == .completed && done.continues(running))
     }
