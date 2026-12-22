@@ -6,6 +6,7 @@ public enum OpenGoalReview: Sendable, Equatable {
     case refused
     case lookup(String)
 
+    // Legacy draft spellings and reserved identities only. Never a source of launch URLs.
     static let applications = [
         "calculator": "com.apple.calculator", "textedit": "com.apple.TextEdit",
         "safari": "com.apple.Safari", "google chrome": "com.google.Chrome",
@@ -71,12 +72,6 @@ public enum OpenGoalReview: Sendable, Equatable {
         }
     }
 
-    static func uniqueApplication(for bundle: String) -> URL? {
-        let urls = Set(NSWorkspace.shared.urlsForApplications(withBundleIdentifier: bundle))
-        guard urls.count == 1, let url = urls.first, url.isFileURL else { return nil }
-        return url
-    }
-
     /// Read only bundles already in the launch allowlist. Never pick the first
     /// of several installations, even if only one has a particular translation.
     public static func resolve(_ name: String) async -> String? {
@@ -134,5 +129,158 @@ public enum OpenGoalReview: Sendable, Equatable {
               let canonical = applications.first(where: { $0.value == id })?.key else { return nil }
         // The instant router spells Adobe Photoshop's shortcut "photoshop".
         return "open " + (canonical == "adobe photoshop" ? "photoshop" : canonical)
+    }
+}
+
+extension OpenGoalReview {
+    struct Installed: Equatable, Sendable {
+        let url: URL
+        let bundle: String
+        let display: String
+        let names: Set<String>
+
+        /// A metadata match alone never authorizes a script or an external executable.
+        var hasNativeExecutable: Bool {
+            guard let app = Bundle(url: url), app.bundleIdentifier == bundle,
+                  let executable = app.executableURL, executable.deletingLastPathComponent().path ==
+                    url.appending(path: "Contents/MacOS").path,
+                  executable.resolvingSymlinksInPath().path == executable.path,
+                  (try? executable.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true,
+                  FileManager.default.isExecutableFile(atPath: executable.path),
+                  let handle = try? FileHandle(forReadingFrom: executable) else { return false }
+            defer { try? handle.close() }
+            guard let header = try? handle.read(upToCount: 4) else { return false }
+            // Mach-O 64-bit and universal (fat / fat64) headers.
+            return [Data([0xcf, 0xfa, 0xed, 0xfe]), Data([0xca, 0xfe, 0xba, 0xbe]),
+                    Data([0xca, 0xfe, 0xba, 0xbf])].contains(header)
+        }
+    }
+
+    enum Match: Equatable, Sendable {
+        case unique(Installed)
+        case ambiguous([String])
+        case notFound
+        case unavailable
+    }
+
+    /// Local only. An incomplete directory walk cannot establish uniqueness.
+    struct Catalog: Sendable {
+        private let roots: [URL]
+        private var entries: [Installed]?
+        static let folders = [URL(filePath: "/Applications"), URL(filePath: "/System/Applications"),
+                              URL.homeDirectory.appending(path: "Applications")]
+
+        init(roots: [URL] = folders) { self.roots = roots }
+
+        private static let aliases = [
+            "calc": "com.apple.calculator", "कैलकुलेटर": "com.apple.calculator",
+            "टेक्स्ट एडिट": "com.apple.TextEdit", "टेक्स्टएडिट": "com.apple.TextEdit",
+            "text edit": "com.apple.TextEdit", "सफारी": "com.apple.Safari",
+            "chrome": "com.google.Chrome", "क्रोम": "com.google.Chrome",
+            "फाइंडर": "com.apple.finder", "नोट्स": "com.apple.Notes", "photoshop": "com.adobe.Photoshop"
+        ]
+
+        private static func key(_ name: String) -> String {
+            name.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+        }
+
+        private static func valid(_ name: String) -> Bool {
+            guard (1...512).contains(name.utf8.count), name.first?.isLetter == true || name.first?.isNumber == true,
+                  !name.contains(" -"), !name.hasSuffix(" "), key(name) != "localhost",
+                  !["installer", "install macos", "terminal"].contains(key(name)) else { return false }
+            return name.unicodeScalars.allSatisfy {
+                CharacterSet.alphanumerics.contains($0) || CharacterSet.nonBaseCharacters.contains($0)
+                    || " +-&()'’".unicodeScalars.contains($0)
+            }
+        }
+
+        mutating func lookup(_ requested: String, refresh: Bool = false) -> Match {
+            guard Self.valid(requested) else { return .notFound }
+            if !refresh, let entries {
+                let hit = Self.match(requested, in: entries)
+                if hit != .notFound { return hit }
+            }
+            entries = scan()
+            guard let entries else { return .unavailable }
+            return Self.match(requested, in: entries)
+        }
+
+        private static func match(_ name: String, in entries: [Installed]) -> Match {
+            let wanted = key(name)
+            let alias = aliases.first { key($0.key) == wanted }?.value
+            let matches = entries.filter { $0.names.contains(wanted) || $0.bundle == alias }
+            guard let first = matches.first else { return .notFound }
+            let copies = entries.filter { $0.bundle == first.bundle }
+            if matches.count > 1 || copies.count > 1 {
+                let options = matches.count > 1 ? matches : copies
+                return .ambiguous(Array(options.map(\.display).sorted().prefix(5)))
+            }
+            // Never let a different app appropriate an absent instant alias.
+            if let reserved = alias ?? applications[wanted], first.bundle != reserved { return .notFound }
+            return .unique(first)
+        }
+
+        private func scan() -> [Installed]? {
+            let fm = FileManager.default
+            var found = [Installed]()
+            var visited = Set<String>()
+            for root in roots {
+                guard root.isFileURL, fm.fileExists(atPath: root.path) else { continue }
+                guard Self.kind(root) == .typeDirectory else { continue }
+                var pending = [root]
+                while let folder = pending.popLast() {
+                    guard !Task.isCancelled else { return nil }
+                    guard visited.insert(folder.path).inserted else { continue }
+                    guard let urls = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys:
+                        [.isSymbolicLinkKey, .isDirectoryKey, .isPackageKey], options: [.skipsHiddenFiles])
+                    else { return nil }
+                    for url in urls {
+                        guard !Task.isCancelled, let info = try? url.resourceValues(forKeys:
+                            [.isSymbolicLinkKey, .isDirectoryKey, .isPackageKey]) else { return nil }
+                        guard info.isDirectory == true, Self.kind(url) == .typeDirectory else { continue }
+                        if url.pathExtension.lowercased() == "app" {
+                            if let app = Self.inspect(url) { found.append(app) }
+                        } else if info.isPackage != true && url.pathExtension.isEmpty {
+                            pending.append(url)
+                        }
+                    }
+                }
+            }
+            return found
+        }
+
+        private static func kind(_ url: URL) -> FileAttributeType? {
+            try? FileManager.default.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType
+        }
+
+        private static func inspect(_ url: URL) -> Installed? {
+            let plist = url.appending(path: "Contents/Info.plist")
+            guard kind(plist.deletingLastPathComponent()) == .typeDirectory, kind(plist) == .typeRegular,
+                  let data = try? Data(contentsOf: plist), data.count <= 4_194_304,
+                  let info = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+                  info["CFBundlePackageType"] as? String == "APPL",
+                  let bundle = info["CFBundleIdentifier"] as? String,
+                  bundle.utf8.count <= 255,
+                  bundle.range(of: #"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$"#, options: .regularExpression) != nil,
+                  !ActionRisk.protectedBundles.contains(bundle.lowercased()),
+                  !ActionRisk.terminalBundles.contains(bundle.lowercased()),
+                  !["com.apple.installer", "com.apple.scripteditor2", "com.apple.diskimagemounter",
+                    "dev.canopy.canopy"].contains(bundle.lowercased()),
+                  CapturePrivacyFilter().allowsWindow(bundleID: bundle) else { return nil }
+            let executable = info["CFBundleExecutable"] as? String ?? ""
+            guard !["applet", "droplet", "installer"].contains(executable.lowercased()),
+                  !executable.contains("/"), !executable.contains("..") else { return nil }
+            let filename = url.deletingPathExtension().lastPathComponent
+            let finder = FileManager.default.displayName(atPath: url.path)
+            let display = finder.lowercased().hasSuffix(".app") ? String(finder.dropLast(4)) : finder
+            let names = [display, filename, info["CFBundleDisplayName"] as? String,
+                         info["CFBundleName"] as? String].compactMap { $0 }
+            guard valid(display), !names.contains(where: {
+                key($0).range(of: #"\binstaller\b|^install macos\b"#, options: .regularExpression) != nil
+            }) else { return nil }
+            let result = Installed(url: url, bundle: bundle, display: display, names: Set(names.filter(valid).map(key)))
+            guard executable.isEmpty || result.hasNativeExecutable else { return nil }
+            return result
+        }
     }
 }

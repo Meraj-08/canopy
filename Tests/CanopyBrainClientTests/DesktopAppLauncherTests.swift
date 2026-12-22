@@ -57,3 +57,27 @@ import Testing
         #expect(failure.message.contains("launch pending"))
     }
 }
+
+extension DesktopAppLauncherTests {
+    @Test func receiptRequiresVerificationAndBoundsLocalChoices() throws {
+        typealias Reply = DesktopAppLauncher.OpenReply
+        let app = OpenGoalReview.Installed(url: URL(filePath: "/Applications/Example.app"),
+                                          bundle: "test.example", display: "Example", names: ["example"])
+        #expect(Reply(requested: "Example", match: .unique(app), alreadyOpen: false) == nil)
+        #expect(Reply(requested: "Example", match: .unavailable) == nil)
+        for active in [false, true] {
+            let receipt = try #require(Reply(requested: "EXAMPLE", match: .unique(app),
+                                             alreadyOpen: active, verified: true))
+            #expect(receipt.state == (active ? .alreadyOpen : .opened))
+            #expect(receipt.requested == "EXAMPLE" && receipt.cameForward == true)
+            #expect(receipt.bundleID == "test.example" && receipt.candidates.isEmpty)
+        }
+        let choices = try #require(Reply(requested: "Example", match: .ambiguous((1...8).map { "Option \($0)" })))
+        #expect(choices.candidates.count == 5 && choices.state == .ambiguous)
+        let missing = try #require(Reply(requested: "Other", match: .notFound))
+        let data = try JSONEncoder().encode(missing)
+        let json = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(json["bundle_id"] is NSNull && json["came_forward"] is NSNull)
+        #expect(json["state"] as? String == "not_found" && json["candidates"] == nil)
+    }
+}
