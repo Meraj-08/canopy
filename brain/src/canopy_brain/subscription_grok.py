@@ -412,6 +412,11 @@ async def _default_command_runner(
     )
     try:
         stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.CancelledError:
+        with suppress(ProcessLookupError):
+            proc.kill()
+        await proc.wait()
+        raise
     except asyncio.TimeoutError:
         with suppress(ProcessLookupError):
             proc.kill()
@@ -1120,12 +1125,12 @@ class GrokSubscriptionAdapter:
                 with suppress(ProcessLookupError):
                     proc.terminate()
                 try:
-                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                    await asyncio.wait_for(proc.wait(), timeout=0.5)
                 except asyncio.TimeoutError:
                     with suppress(ProcessLookupError):
                         proc.kill()
                     with suppress(Exception):
-                        await asyncio.wait_for(proc.wait(), timeout=2.0)
+                        await asyncio.wait_for(proc.wait(), timeout=0.5)
 
         if self._tempdir is not None:
             with suppress(Exception):

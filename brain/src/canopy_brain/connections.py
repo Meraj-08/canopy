@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
@@ -32,6 +33,7 @@ class Connection:
     detail: str = "Canopy could not verify this connection."
     models: tuple[str, ...] = ()
     provider_spec: str | None = None
+    reset_at: int | None = None
 
     def status(self, code: str, detail: str) -> Connection:
         return replace(self, code=code, detail=detail)
@@ -116,7 +118,7 @@ def _key(route: Route, stored: bool | None) -> Connection:
         return row.status("key_unknown", "Canopy hasn’t confirmed whether a key is saved.")
     if not stored:
         return row.status("key_missing", f"Save a {name} API key in Settings.")
-    return row.status("key_unverified", "Key saved. Access and billing haven’t been checked.")
+    return row.status("key_unverified", "Key saved. You pay per use. Access hasn’t been checked.")
 
 
 async def _command(binary: str, args: tuple[str, ...], env: dict[str, str]) -> bytes:
@@ -153,11 +155,18 @@ async def _plan(
     try:
         evidence = await adapter.discover()
     finally:
-        await adapter.aclose()
+        # A stop arriving during normal shutdown must not interrupt reaping.
+        cleanup = asyncio.create_task(adapter.aclose())
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            await cleanup
+            raise
     if not evidence.available or evidence.identity is not Identity.SUBSCRIPTION:
         raise subscription.SubscriptionError("auth_required", "")
     row = replace(row, signed_in=True)
     if evidence.quota_available is False:
+        row = replace(row, reset_at=evidence.reset_at)
         return row.status("limit_reached", f"{row.name} usage limit reached. Wait for it to reset.")
     if evidence.quota_available is None:
         return row.status("quota_unknown", f"{row.name} hasn’t confirmed remaining usage.")
@@ -187,8 +196,8 @@ async def _plan(
         return row.status("model_unverified", f"Canopy couldn’t verify an exact {row.name} chat model.")
     row = replace(row, models=tuple(models))
     if not evidence.no_paid_fallback and not managed:
-        return row.status("billing_unverified", f"If extra credits are on, {row.recipient} may charge for them. "
-                          "Canopy can’t see that setting.")
+        return row.status("billing_unverified", f"This uses your {row.recipient} plan. If extra charges are turned on "
+                          "in your account, tasks can cost extra, and Canopy can't check or limit that.")
     detail = (f"{row.name} reports included usage available." if evidence.no_paid_fallback
               else f"{row.recipient} may charge for extra usage.")
     return replace(row, usable=True, provider_spec=f"{row.route_id}:{models[0]}").status("ready", detail)
@@ -246,7 +255,7 @@ async def _subscription(route: Route, check: str | None, managed: bool, env: dic
             return await _plan(row, adapter, managed, snapshot.group_availability)
     except subscription.SubscriptionError as error:
         if error.code == "key_override_unknown":
-            return row.status("model_unverified", "Canopy can’t rule out an API key in Grok’s custom settings.")
+            return row.status("model_unverified", "Grok has a custom settings file. Canopy can’t use this plan because the file may contain a paid API key.")
         if error.code == "auth_required":
             return replace(row, signed_in=False).status("signed_out", f"Sign in to {row.name} and try again.")
         if error.code == "quota_exhausted":
@@ -282,7 +291,7 @@ async def discover_connections(
     ):
         raise ValueError
     env = subscription._provider_environment()
-    env["PATH"] = os.pathsep.join(p for p in env.get("PATH", "").split(os.pathsep) if os.path.isabs(p))
+    env["PATH"] = os.pathsep.join(p for p in env.get("PATH", "").split(os.pathsep) if os.path.isabs(p)) or "/usr/bin:/bin"
     probes = [_local(r, local.get(r.id, ()), env) for r in routes if r.identity is Identity.LOCAL]
     probes.extend(_subscription(r, check_online, managed_billing, env) for r in routes if r.id in _NAMES)
     rows = tuple(await asyncio.gather(*probes)) + tuple(_key(r, keys.get(r.id)) for r in routes if r.id in api_ids)
@@ -290,12 +299,33 @@ async def discover_connections(
     return ConnectionReport("ready" if recommended else "no_model", recommended, rows)
 
 
+async def _run_helper(**options) -> ConnectionReport:
+    """SIGTERM must unwind discovery before the parent escalates to SIGKILL."""
+    loop = asyncio.get_running_loop()
+    if os.name != "posix":
+        return await discover_connections(**options)
+    task = asyncio.current_task()
+    assert task is not None
+
+    def cancel_once():
+        if not task.cancelling():
+            task.cancel()
+
+    loop.add_signal_handler(signal.SIGTERM, cancel_once)
+    try:
+        return await discover_connections(**options)
+    finally:
+        loop.remove_signal_handler(signal.SIGTERM)
+
+
 def main() -> int:
     try:
         raw = sys.stdin.buffer.read(65537)
         if len(raw) > 65536:
             return 2
-        report = asyncio.run(discover_connections(**json.loads(raw or b"{}")))
+        report = asyncio.run(_run_helper(**json.loads(raw or b"{}")))
+    except asyncio.CancelledError:
+        return 1
     except (ValueError, TypeError, RecursionError):
         return 2
     print(json.dumps(asdict(report)))

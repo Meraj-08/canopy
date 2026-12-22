@@ -2,7 +2,9 @@
 import io
 import json
 import os
+import subprocess
 import sys
+import time
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -93,6 +95,15 @@ class Connections(unittest.IsolatedAsyncioTestCase):
         for value in ("AIzaExample", "xai-example", "XAI-example"):
             self.assertFalse(c._model_id(value))
 
+    async def test_empty_path_uses_system_directories(self):
+        env = {"PATH": ".::relative"}
+        with patch.object(c.subscription, "_provider_environment", return_value=env), \
+             patch.object(c.shutil, "which", return_value=None) as which:
+            await self.scan()
+        for call in which.call_args_list:
+            if call.args[0] in {"ollama", "gemini", "vllm", "lms"}:
+                self.assertEqual(call.kwargs["path"], "/usr/bin:/bin")
+
     async def test_local_scope_and_ranking(self):
         self.responses[11434] = httpx.Response(200, json={"data": [
             {"id": "a-cloud"}, {"id": "z:7b"}, {"id": "remote", "remote_host": "elsewhere"}]})
@@ -172,6 +183,9 @@ for line in sys.stdin:
                 adapter.discover.return_value = evidence
                 _, rows = await self.scan(check_online=route)
                 self.assertTrue(rows[route].signed_in)
+                self.assertEqual(rows[route].detail, f"This uses your {rows[route].recipient} plan. "
+                                 "If extra charges are turned on in your account, tasks can cost extra, "
+                                 "and Canopy can't check or limit that.")
                 self.assertFalse(rows[route].usable)
                 self.assertEqual(rows[route].code, "billing_unverified")
                 self.assertEqual(rows[route].models, ("chat",))
@@ -200,9 +214,13 @@ for line in sys.stdin:
             report, rows = await self.scan(check_online=route, managed_billing=True)
             self.assertEqual(report.recommended, route)
             self.assertEqual(rows[route].provider_spec, route + ":chat")
-            adapter.discover.return_value = replace(evidence, quota_available=False)
+            limit = c.codex.evaluate_rate_limits({"rateLimits": {
+                "primary": {"usedPercent": 100, "resetsAt": 1800000000},
+                "secondary": {"usedPercent": 20, "resetsAt": 1900000000}}})
+            adapter.discover.return_value = replace(evidence, quota_available=False, reset_at=limit.reset_at)
             _, rows = await self.scan(check_online=route, managed_billing=True)
             self.assertEqual(rows[route].code, "limit_reached")
+            self.assertEqual(rows[route].reset_at, 1800000000)
             self.assertEqual(adapter.aclose.await_count, 3)
             adapter.complete.assert_not_called()
 
@@ -214,6 +232,42 @@ for line in sys.stdin:
 
 
 class Bridge(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "POSIX signal handling")
+    def test_sigterm_reaps_unresponsive_vendor_before_escalation(self):
+        program = """
+from canopy_brain import connections as c
+async def offline(route, *_):
+    return c.Connection(route.id, route.provider, "This Mac", True)
+c._local = offline
+raise SystemExit(c.main())
+"""
+        for route, tool in [("antigravity-acp", "agy"), ("codex-app-server", "codex"), ("grok-acp", "grok")]:
+            with self.subTest(route=route), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                marker = root / "pid"
+                binary = root / tool
+                binary.write_text(f"#!/bin/sh\ntrap '' TERM\necho $$ > '{marker}'\nexec /bin/sleep 10\n")
+                binary.chmod(0o700)
+                env = {"PATH": folder, "HOME": folder, "PYTHONPATH": str(Path(c.__file__).parents[1])}
+                with subprocess.Popen([sys.executable, "-c", program], env=env, stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                    try:
+                        proc.stdin.write(json.dumps({"check_online": route}).encode())
+                        proc.stdin.close()
+                        deadline = time.monotonic() + 6
+                        while not marker.exists() and proc.poll() is None and time.monotonic() < deadline:
+                            time.sleep(0.02)
+                        self.assertTrue(marker.exists(), route)
+                        pid = int(marker.read_text())
+                        proc.terminate()
+                        self.assertEqual(proc.wait(timeout=2), 1)
+                        with self.assertRaises(ProcessLookupError):
+                            os.kill(pid, 0)
+                        self.assertEqual(proc.stdout.read(), b"")
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+
     def test_json(self):
         out = io.StringIO()
         with patch.object(c.sys, "stdin") as stdin, redirect_stdout(out), patch.object(
