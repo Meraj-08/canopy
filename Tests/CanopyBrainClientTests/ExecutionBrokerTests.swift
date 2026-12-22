@@ -38,7 +38,12 @@ struct ExecutionBrokerTests {
             else { Issue.record("Not admitted"); return }
             grant = ticket
             if boundary > 0 { try first.consume(ticket, command: "one", body: Data()) }
-            if boundary == 2 { effects += 1 }
+            if boundary == 2 {
+                #expect(throws: ExecutionBroker.Failure.busy) {
+                    try first.admit(caller: "paired-B", request: "another", body: "overlap")
+                }
+                effects += 1
+            }
         }
         let second = try ExecutionBroker(directory: path)
         #expect(second.unresolved.map(\.id) == (boundary == 0 ? [] : [grant.id]))

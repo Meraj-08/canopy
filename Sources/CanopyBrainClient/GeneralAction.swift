@@ -45,3 +45,23 @@ package struct ActionConfirmation: Equatable, Sendable {
         return line.isEmpty ? "(no name)" : "“" + (line.count > limit ? line.prefix(limit) + "…" : line) + "”"
     }
 }
+
+/// A requested press number is display context only. It cannot identify a
+/// control, lower risk, replace an approval or authorize another press.
+struct PressContext {
+    let place: String?
+    let mark: CGRect?
+    let needsReview: Bool
+
+    init(index: Int?, total: Int?, repeated: Bool, row: AXSameLabel?, frame: CGRect?, hasFields: Bool = false) {
+        let numbered = hasFields || index != nil || total != nil
+        let valid = index.flatMap { i in
+            total.flatMap { n in (2...20).contains(n) && i > 0 && i <= n ? "Press \(i) of \(n)" : nil }
+        }
+        needsReview = repeated || (numbered && (valid == nil || index != 1))
+        let step = valid ?? (needsReview ? "Repeated press. Count unavailable" : nil)
+        let lines = [step, row?.place].compactMap { $0 }
+        place = lines.isEmpty ? nil : lines.joined(separator: "\n")
+        mark = place == nil ? nil : frame
+    }
+}
