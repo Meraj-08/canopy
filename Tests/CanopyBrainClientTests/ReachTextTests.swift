@@ -20,6 +20,7 @@ extension ReachTests {
         }
         #expect(window.readArea(named: "Results", for: .online("A"), approvedOnlineRecipient: "B") == nil)
         let read = try #require(window.readArea(named: "Results", for: .online("A"), approvedOnlineRecipient: "A"))
+        #expect(read.pageTextWasRead && read.requiresWebConfirmation)
         #expect(read.source == .untrustedPage && read.area == 1)
         #expect(read.text.hasPrefix("2 matches") && !read.text.contains("123456"))
         #expect(read.truncated && read.text.utf8.count <= 2048)

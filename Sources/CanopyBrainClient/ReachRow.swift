@@ -10,6 +10,27 @@ struct ReachRow<ID: Hashable>: Equatable {
     let frame: CGRect
     let twins: [ID]
 
+    enum Surface { case finderList, notes, reminders, previewThumbnails, settingsSidebar }
+
+    enum Decision { case refuse, ask, select }
+
+    func decision(surface: Surface?, previous: [ID]?, locked: Bool?) -> Decision {
+        guard let previous else { return .refuse }
+        switch (bundle, surface) {
+        case ("com.apple.finder", .finderList), ("com.apple.reminders", .reminders),
+             ("com.apple.Preview", .previewThumbnails), ("com.apple.systempreferences", .settingsSidebar): break
+        case ("com.apple.Notes", .notes):
+            if locked != false { return .ask }
+        default: return .refuse
+        }
+        return twins.count > 1 || previous.count > 1 ? .ask : .select
+    }
+
+    /// Check the retained identity and selection again for every subsequent input.
+    func stillSelected(in snapshot: ReachWindow<ID>?, selected: [ID]?) -> Bool {
+        selected == [row] && snapshot?.row(row) == self
+    }
+
     enum Outcome { case refused, unverified, verified }
 
     /// Never retry a write. Each proof comes from a new complete window and
@@ -26,7 +47,7 @@ struct ReachRow<ID: Hashable>: Equatable {
                 do { try await Task.sleep(for: .milliseconds(80)) } catch { return .unverified }
             }
             guard !Task.isCancelled, current(), let after = refresh(),
-                  after.row(row) == self, selected() == [row], after.fresh, current() else { return .unverified }
+                  stillSelected(in: after, selected: selected()), after.fresh, current() else { return .unverified }
         }
         return .verified
     }
@@ -69,7 +90,8 @@ extension ReachWindow {
 
 extension ReachRow where ID == AXUIElement {
     @MainActor
-    func selectAX(authority: LiveExecutionAuthority, approvedTwin: Bool = false,
+    func selectAX(authority: LiveExecutionAuthority, surface: Surface?, locked: Bool?,
+                  expectedSelection: [ID], approved: Bool,
                   current: () -> Bool, refresh: () -> ReachWindow<ID>?) async -> Outcome {
         func writable(_ element: ID, _ key: String) -> Bool {
             var flag = DarwinBoolean(false)
@@ -82,11 +104,13 @@ extension ReachRow where ID == AXUIElement {
                   items.allSatisfy({ CFGetTypeID($0) == AXUIElementGetTypeID() }) else { return nil }
             return items.map { $0 as! ID }
         }
-        guard selection() != nil else { return .refused }
+        let decision = decision(surface: surface, previous: expectedSelection, locked: locked)
+        guard decision == .select || (decision == .ask && approved),
+              selection() == expectedSelection else { return .refused }
         let container = writable(list, kAXSelectedRowsAttribute)
         guard container || writable(row, kAXSelectedAttribute) else { return .refused }
-        return await select(approvedTwin: approvedTwin, current: current, refresh: refresh, write: {
-            guard current(), !Task.isCancelled, authority.commitWrite() else { return false }
+        return await select(approvedTwin: approved, current: current, refresh: refresh, write: {
+            guard selection() == expectedSelection, current(), !Task.isCancelled, authority.commitWrite() else { return false }
             if container {
                 return AXUIElementSetAttributeValue(list, kAXSelectedRowsAttribute as CFString, [row] as CFArray) == .success
             }

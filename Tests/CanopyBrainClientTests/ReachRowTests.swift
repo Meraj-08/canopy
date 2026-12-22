@@ -65,3 +65,21 @@ extension ReachTests {
         #expect(result == .refused)
     }
 }
+
+extension ReachTests {
+    @Test func selectionBindsLaterInput() throws {
+        let window = try table()
+        let row = try #require(window.row(3))
+        #expect(row.decision(surface: .finderList, previous: [], locked: nil) == .select)
+        #expect(row.decision(surface: nil, previous: [], locked: nil) == .refuse)
+        #expect(row.decision(surface: .finderList, previous: nil, locked: nil) == .refuse)
+        #expect(row.decision(surface: .finderList, previous: [3, 4], locked: nil) == .ask)
+        #expect(row.stillSelected(in: window, selected: [3]))
+        #expect(!row.stillSelected(in: window, selected: [4]))
+        #expect(!row.stillSelected(in: nil, selected: [3]))
+        let note = try #require(try table("com.apple.Notes").row(3))
+        #expect(note.decision(surface: .notes, previous: [], locked: true) == .ask)
+        #expect(note.decision(surface: .notes, previous: [], locked: nil) == .ask)
+        #expect(note.decision(surface: .notes, previous: [], locked: false) == .select)
+    }
+}

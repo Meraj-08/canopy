@@ -4,6 +4,9 @@ import Foundation
 struct ReachText<ID: Hashable> {
     enum Source: String { case untrustedPage, untrustedApp }
     let source: Source
+    var pageTextWasRead: Bool { source == .untrustedPage }
+    // Sticky for the remainder of the task, including after a native app read.
+    var requiresWebConfirmation: Bool { true }
     let window: ID
     let area: ID
     let bundle: String
