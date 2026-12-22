@@ -14,12 +14,14 @@ acceptance criteria. The steps below were written later, for build `2a63a40`.
 **Build.** Run `dist/Canopy.app` from a commit that contains `affb9f1` or later. In older
 builds the app's Python version check writes into the app and breaks its signature. Record the revision and code hash (`codesign -dvvv <app>`) with every attempt.
 
-**Permissions**, in System Settings > Privacy & Security, granted by the user to Canopy itself:
+**Permissions.** In Canopy, open **Setup > Permissions** and press **Allow**. macOS lists Canopy on the matching
+Privacy & Security page, and the user switches it on there. Canopy is the only app that needs access:
+never add a test helper, Terminal or Python.
 
 | Order | Permission | Needed for | Relaunch Canopy after? |
 | --- | --- | --- | --- |
-| 1 | Accessibility | Every live case in groups B, C and D | Not expected. Click back into Canopy to refresh. |
-| 2 | Input Monitoring | Drive mode, and Esc Esc to stop | Yes |
+| 1 | Accessibility, shown as **System & App Protection Override** since macOS 27.3 | Every live case in groups B, C and D. Choosing single apps there is enough if it includes every app in the case. | Not expected. Setup updates by itself. |
+| 2 | Input Monitoring. Setup lists it once **Drive input authority** is on. | Drive mode, and Esc Esc to stop | Yes |
 | 3 | Screen Recording | A04, W09, visual parts of G01, B02, B03 | Yes. One relaunch covers 2 and 3. |
 | 4 | Microphone | Spoken part of W05 | Not expected. Use Allow in Canopy Setup. |
 

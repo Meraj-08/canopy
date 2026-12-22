@@ -126,7 +126,7 @@ Check **Diagnostics…** from the workspace or leaf menu, or **Settings → Diag
 | Selected app notes | You choose notes for a single Dry Run after reviewing the target context. | The planner and any authorized cloud fallback. |
 | Browser search or external-agent handoff | Explicit **Search YouTube** or a reviewed handoff. | The selected site or external agent. They have separate network and billing boundaries. |
 
-Grant permissions to **Canopy.app** itself in macOS Privacy & Security. Terminal grants apply to Terminal. **Local-only privacy mode** blocks hosted planning fallback and remote STT on the Canopy planner path. **Preview** controls desktop input. **Private mode** controls conversation persistence. Check both storage and route settings before sharing sensitive material. [Recipient disclosure](docs/recipient-disclosure.md) · [Window capture](docs/mac-window-capture.md).
+Canopy asks for its own permissions in **Setup → Permissions**, one at a time, when you press **Allow**. **Canopy.app** is the only app that needs them. Access that a terminal already has does not count. **Local-only privacy mode** blocks hosted planning fallback and remote STT on the Canopy planner path. **Preview** controls desktop input. **Private mode** controls conversation persistence. Check both storage and route settings before sharing sensitive material. [Recipient disclosure](docs/recipient-disclosure.md) · [Window capture](docs/mac-window-capture.md).
 
 <details>
 <summary>Conversation retention, saved receipts and app notes</summary>

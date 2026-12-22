@@ -91,34 +91,33 @@ Early model runs proposed a missing control, used bundle IDs, repeated an activa
 
 ## Reproduce the checks
 
-Run from the repository root. The live scenarios change the foreground application. The protocol-only scenario requires no desktop input.
+Run from the repository root. None of these needs a macOS permission.
 
 ```sh
 .venv/bin/python -m unittest discover -s brain/tests
 CANOPY_WEB_SMOKE=1 CANOPY_DOCUMENT_TEST=1 CANOPY_VISION_TEST=1 ./scripts/test.sh
 .venv/bin/python scripts/smoke-live.py --protocol-only
-.venv/bin/python scripts/smoke-live.py --local-loop
-.venv/bin/python scripts/smoke-live.py --loop
 .venv/bin/python scripts/smoke-live.py --delivery-only
-.venv/bin/python scripts/smoke-live.py --voice-only en
 ```
 
-Live model tests use the configured provider key and can incur charges. The visual scenario also requires the local Whisper runtime to start a Live session. It sends no microphone audio.
+### Live checks use Canopy.app
 
-```sh
-.venv/bin/python scripts/smoke-live.py --model openrouter:openai/gpt-4.1-mini
-.venv/bin/python scripts/smoke-live.py --visual-model openrouter:openai/gpt-4.1-mini
-./scripts/build-smoke.sh
-# Approve dist/CanopyLiveSmoke.app in macOS Accessibility after building.
-.venv/bin/python scripts/smoke-live.py --native-app
-.venv/bin/python scripts/smoke-live.py --review-app
-```
+Canopy.app is the only app that may read or control other apps. The separate test helper used for the
+evidence on this page has been removed. Live checks now run in Canopy.app through its normal
+approvals, following the [run guide](act-guide-watch/RUN-GUIDE.md), and aim at a disposable document or
+at the [Watch test window](act-guide-watch/RUN-GUIDE.md#the-watch-test-window), which needs no permission.
+`scripts/check-permission-scope.py` fails if another app or script starts to need access.
 
-The ad-hoc helper signature can change on rebuild. If macOS still associates the enabled row with the old build, remove that helper row and add the new app again. The review test only proposes inserting the literal words “send email” in a disposable file. It waits for two matching observations of the focused blank editor with an empty selection, then checks task start and command-specific readback. Only the initial observation is retried.
-
-The speech scenario requires macOS speech synthesis, FFmpeg and a local Whisper binary and multilingual model. Without flags the smoke script tests English and Hindi insertion into a disposable TextEdit document. It checks Accessibility, process, document URL and actual text before proceeding. A blocked check counts as a failure.
-
-When the test executable is packaged as `dist/CanopyLiveSmoke.app` and enabled in macOS Accessibility, run `.venv/bin/python scripts/smoke-live.py --textedit-app`. This launches the approved bundle through Launch Services. Keep the disposable document untouched during the test. If it changes unexpectedly, the runner leaves it available for inspection.
+| Removed check | Replaced by |
+| --- | --- |
+| Typing English and Hindi into TextEdit (default mode, `--textedit-app`) | A06 with `type Canopy test`, then `लिखो नमस्ते`. The document is compared by hand, not by a second program. |
+| Interactive review (`--review-app`) | A02 and A06, in the real review window. |
+| Placement and Undo (`--native-app`) | A09, plus `WindowHistoryTests` for the logic. |
+| Background typing and selection with another app in front (`--native-app`) | **No live replacement.** `RichNativeInputTests` and `LiveCGEventDriver` tests cover the logic only. |
+| Opening apps, and one request across two apps (`--launch-only`, `--local-loop`) | Submit `open Calculator फिर टेक्स्ट एडिट खोलो` in Drive. |
+| Fixed four-step plan on real apps (`--loop`) | **No exact replacement.** Python tests cover the planner loop. B00 and A01 cover several steps with a hosted planner. |
+| Hosted planner (`--model`, `--visual-model`) | B00 and A01 for text, A04 for images. These can cost money. |
+| Synthesized speech opening Calculator (`--voice-only`) | W05, with a person speaking. **There is no automatic speech-to-action check now.** |
 
 ## Development Mac evidence · 17 December 2026
 

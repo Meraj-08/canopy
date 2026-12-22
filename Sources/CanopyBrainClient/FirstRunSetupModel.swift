@@ -590,6 +590,11 @@ public final class FirstRunSetupModel: ObservableObject {
         reevaluateAllRoutes()
     }
 
+    /// Cheap enough to repeat while the permissions page is open.
+    public func updatePermissionsIfChanged() {
+        if deps.permissionProvider() != permissions { refreshPermissions() }
+    }
+
     /// Runs a local simulation Dry Run without requesting OS permissions or granting live authority.
     @discardableResult
     public func runLocalDryRun() -> LocalDryRunResult {
@@ -813,7 +818,7 @@ public final class FirstRunSetupModel: ObservableObject {
                 detail: permissions.accessibility
                     ? "Accessibility granted for reading UI controls (separate from Drive input authority)."
                     : "Accessibility not granted. Typed input and local Dry Run remain usable.",
-                actionableFix: permissions.accessibility ? nil : "Open System Settings → Privacy & Security → Accessibility and enable Canopy, then click Recheck All.",
+                actionableFix: permissions.accessibility ? nil : "In Setup > Permissions, press Allow, then switch on Canopy in \(CanopyPermission.accessibility.settingsName).",
                 systemSettingsPermission: .accessibility
             )
         )
@@ -844,7 +849,7 @@ public final class FirstRunSetupModel: ObservableObject {
                     detail: permissions.screenRecording
                         ? "Screen Recording authorized for approved-window capture."
                         : "Screen Images opted in, but Screen Recording is denied. Typed/AX-only modes remain usable.",
-                    actionableFix: permissions.screenRecording ? nil : "Grant Screen Recording in System Settings or turn off Screen Images opt-in.",
+                    actionableFix: permissions.screenRecording ? nil : "In Setup > Permissions, press Allow for Screen Recording, or turn off Screen Images opt-in.",
                     systemSettingsPermission: .screenRecording
                 )
             )

@@ -90,7 +90,7 @@ EXCLUDED_FIELDS = (
 )
 
 SETTINGS_PATHS: dict[str, str] = {
-    "accessibility": "System Settings > Privacy & Security > Accessibility",
+    "accessibility": "System Settings > Privacy & Security > System & App Protection Override (named Accessibility before macOS 27.3)",
     "screen_recording": "System Settings > Privacy & Security > Screen Recording",
     "microphone": "System Settings > Privacy & Security > Microphone",
     "input_monitoring": "System Settings > Privacy & Security > Input Monitoring",
@@ -391,8 +391,8 @@ def build_actionable_fixes(
                 "app",
                 "permission",
                 "app_accessibility",
-                "Canopy.app does not have Accessibility permission (granting it to Terminal/IDE does nothing for Canopy.app).",
-                f"Open {SETTINGS_PATHS['accessibility']} and enable Canopy.app. After ad-hoc rebuilds, remove and re-add the current app.",
+                "Canopy.app does not have Accessibility permission (access that a terminal or editor already has does not count).",
+                f"In Canopy, open Setup > Permissions and press Allow. Then switch on Canopy in {SETTINGS_PATHS['accessibility']}. If it is already on there, that entry belongs to an older build: remove it and press Allow again.",
             )
 
         if not perms.get("screen_recording", False) or "screen_recording" in issues:

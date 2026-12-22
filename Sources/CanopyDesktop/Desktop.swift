@@ -9,7 +9,7 @@ public enum DesktopError: LocalizedError {
         case .missing: "App is not installed."
         case .activation: "Could not verify the foreground app."
         case .focus: "Window changed. Inspect the app before retrying."
-        case .permission: "Window placement needs Accessibility access for Canopy in System Settings."
+        case .permission: "Window placement needs Accessibility access. Allow it in Canopy Setup."
         case .unsupported: "This window cannot be resized or has a dialog open."
         case .partial: "Window may have moved. Its final size or position could not be verified."
         }

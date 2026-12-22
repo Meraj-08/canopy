@@ -237,7 +237,7 @@ public struct SetupPracticePage: View {
                                 openSettings(permission.systemSettingsURL)
                             }
                             .controlSize(.small)
-                            .accessibilityHint("Opens Privacy & Security for \(permission.rawValue).")
+                            .accessibilityHint("Opens Privacy & Security for \(permission.settingsName).")
                         }
                     }
                     .accessibilityElement(children: .contain)
