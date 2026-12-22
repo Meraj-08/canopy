@@ -364,7 +364,14 @@ struct LiveSessionRuntimeTests {
         try await exerciseHUD(chain: "fake:demo,openai:x", preference: "ollama:hud-fixture")
     }
 
-    private func exerciseHUD(chain: String, preference: String? = nil, localOnly: Bool? = true) async throws {
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["CANOPY_TEST_BRAIN_PYTHON"] != nil))
+    func retiredPreferenceStaysDisconnectedAfterMigration() async throws {
+        try await exerciseHUD(chain: "openai:x", preference: "fake:demo", localOnly: false, migrate: true)
+        try await exerciseHUD(chain: "ollama:x", preference: "fake:demo", localOnly: nil, migrate: true)
+    }
+
+    private func exerciseHUD(chain: String, preference: String? = nil, localOnly: Bool? = true,
+                             migrate: Bool = false) async throws {
         let withPlanner = (preference ?? chain) == "ollama:hud-fixture"
         let defaults = settings
         defer { defaults.removePersistentDomain(forName: domain) }
@@ -373,6 +380,12 @@ struct LiveSessionRuntimeTests {
         if !withPlanner { defaults.set("old-digest", forKey: "canopy.savedRouteDigest") }
         if let localOnly { defaults.set(localOnly, forKey: "canopy.localOnly") }
         defaults.set(true, forKey: "canopy.autoStartBrain")
+        if migrate {
+            let store = Preferences(defaults: defaults)
+            try #require(!store.unreadable && store.value.providerChain.isEmpty)
+            try #require(defaults.object(forKey: "canopy.savedRouteDigest") == nil)
+            try #require(Preferences(defaults: defaults).value.preferredPlannerModel == nil)
+        }
         let manager = BrainProcessManager()
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
@@ -419,8 +432,8 @@ struct LiveSessionRuntimeTests {
             #expect(session.statusLine.contains("Target changed"))
             #expect(HUDActivity.resolve(companion: session.companion) == .blocked)
             let launch = try #require(await manager.requestedPlan)
-            #expect(defaults.string(forKey: "canopy.providerChain") == chain)
-            #expect(defaults.string(forKey: "canopy.preferredPlannerModel") == preference)
+            #expect(defaults.string(forKey: "canopy.providerChain") == (migrate ? "" : chain))
+            #expect(defaults.string(forKey: "canopy.preferredPlannerModel") == (migrate ? nil : preference))
             #expect(!launch.arguments.contains { $0.contains("openai:") })
             if withPlanner {
                 try #require(launch.providerChain == "ollama:hud-fixture")
@@ -433,7 +446,14 @@ struct LiveSessionRuntimeTests {
                 try #require(session.connectedProviders.isEmpty && launch.providerChain.isEmpty)
                 try #require(!launch.arguments.contains("--provider"))
                 #expect(session.preferredPlannerModel == nil)
-                #expect(defaults.string(forKey: "canopy.savedRouteDigest") == "old-digest")
+                if migrate {
+                    let handshake = await session.connection?.routeHandshake
+                    let digest = try #require(handshake?.routeDigest)
+                    #expect(!digest.isEmpty && digest != "old-digest")
+                    #expect(defaults.string(forKey: "canopy.savedRouteDigest") == digest)
+                } else {
+                    #expect(defaults.string(forKey: "canopy.savedRouteDigest") == "old-digest")
+                }
                 try await submit("Explain the structure of this example project")
                 #expect(session.statusLine.contains("needs a model"))
                 #expect(HUDActivity.resolve(companion: session.companion) == .blocked)

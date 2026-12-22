@@ -70,6 +70,29 @@ struct PreferencesTests {
         }
     }
 
+    @Test func missingSelectionNeverPromotesEarlierRoutes() throws {
+        for preferred in ["fake:demo", "invalid", "missing:model"] {
+            for chain in ["openai:x", "ollama:x", "ollama:x,openai:y"] {
+                try isolated { defaults in
+                    defaults.set(preferred, forKey: "canopy.preferredPlannerModel")
+                    defaults.set(chain, forKey: "canopy.providerChain")
+                    defaults.set("openai:y", forKey: "canopy.plannerFallback")
+                    defaults.set("stale", forKey: "canopy.savedRouteDigest")
+                    defaults.set(false, forKey: "canopy.localOnly")
+                    let store = Preferences(defaults: defaults, modelExists: { !$0.hasPrefix("missing:") })
+                    for record in [store.value, Preferences(defaults: defaults).value] {
+                        #expect(record.providerChain.isEmpty && record.preferredPlannerModel == nil)
+                        #expect(record.plannerFallback == nil && record.savedRouteDigest == nil)
+                    }
+                    #expect(defaults.string(forKey: "canopy.providerChain") == "")
+                    #expect(defaults.object(forKey: "canopy.preferredPlannerModel") == nil)
+                    #expect(defaults.object(forKey: "canopy.plannerFallback") == nil)
+                    #expect(defaults.object(forKey: "canopy.savedRouteDigest") == nil)
+                }
+            }
+        }
+    }
+
     @Test func unreadableAndFutureRecordsStayIntact() throws {
         for raw in ["broken", "{\"version\":3}"] {
             try isolated { defaults in

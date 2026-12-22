@@ -115,13 +115,21 @@ public final class Preferences: ObservableObject {
         if models.first.flatMap({ $0 }) != nil {
             record.providerChain = models.compactMap { $0 }.joined(separator: ",")
         }
-        record.preferredPlannerModel = model(defaults.string(forKey: "canopy.preferredPlannerModel"))
-        record.plannerFallback = model(defaults.string(forKey: "canopy.plannerFallback"))
+        let preferredKey = "canopy.preferredPlannerModel"
+        record.preferredPlannerModel = model(defaults.string(forKey: preferredKey))
+        // Removing an unavailable explicit selection also removes the marker
+        // that kept an older provider chain dormant at runtime.
+        let lostSelection = defaults.object(forKey: preferredKey) != nil && record.preferredPlannerModel == nil
+        if lostSelection {
+            record.providerChain = ""
+        } else {
+            record.plannerFallback = model(defaults.string(forKey: "canopy.plannerFallback"))
+        }
         if let preferred = record.preferredPlannerModel,
            defaults.string(forKey: "canopy.providerManagedPlannerModel") == preferred {
             record.providerManagedPlannerModel = preferred
         }
-        if oldChain == record.providerChain {
+        if !lostSelection, oldChain == record.providerChain {
             record.savedRouteDigest = defaults.string(forKey: "canopy.savedRouteDigest")
         }
         if !save(record) { unreadable = true }
