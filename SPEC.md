@@ -609,7 +609,7 @@ These cannot be traded for speed, looks or a benchmark. "Exists" names a test at
 | canopy-93 | A4: base, one safety gate, session split | listed in A4 |
 | canopy-102 | A2: model connection | `connections.py`, `subscription*.py`, `provider_routes.py` |
 | canopy-103 | A6: speed, cost, repeats | `recovery.py`, `task_progress.py`, `adaptive.py`, `decider.py`, `benchmarks/speed/`, `instant.py`, `dispatch.py` |
-| canopy-104 | A5: reach | `Sources/CanopyAX/`, new `Reach*` files, `DesktopAppLauncher.swift`, `OpenGoalReview.swift` |
+| canopy-104 | A5: reach | `Sources/CanopyAX/`, new `Reach*` files, `DesktopAppLauncher.swift`, `OpenGoalReview.swift`; after the gate is approved, the listed open-app call sites |
 | canopy-105 | C4 part 1: voice | `Sources/CanopySpeech/`, `audio/`, `multilingual.py` |
 | canopy-106 | C2 part 1: activity screen | `TelemetryDashboardView.swift`, `RunHistory.swift` |
 | canopy-107 | A1: design kit | listed in A1 |
@@ -682,7 +682,7 @@ Split of the 20 packages by lead agent: Codex 10 (A2, A3, A4, A5, A6, B2, B4, B6
 - Screenshots: none. Python only.
 
 **A4. One safety gate, session split, one settings store** ⚠ · Codex, canopy-93 · L · needs: base
-- Owns for the gate, released to B4 when merged: `DesktopActionExecutor.swift`, `ExecutionBroker.swift`, `ActionRisk.swift`, `GeneralAction.swift`, `AXPresentationControls.swift`, `GeneralActionTests.swift`, new `LiteralTypingTests.swift` and `brain/tests/test_literal_typing.py`.
+- Owns for the gate, until its commit is approved (then canopy-104 makes only the listed open-app call-site changes, then B4 takes over): `DesktopActionExecutor.swift`, `ExecutionBroker.swift`, `ActionRisk.swift`, `GeneralAction.swift`, `AXPresentationControls.swift`, `GeneralActionTests.swift`, new `LiteralTypingTests.swift` and `brain/tests/test_literal_typing.py`.
 - Owns: `LiveSessionController.swift` (2,897 lines at `7e32afe`), new `Sources/Canopy/Session/`, new `Sources/CanopyBrainClient/Preferences.swift`, `DrivePause.swift`, `BrainProcessManager.swift`, `BrainConnection.swift`; `LiveSessionRuntimeTests.swift`, `LiveWorkflowTests.swift`, `DrivePauseTests.swift`, `BrainLifecycleTests.swift`, `BrainProcessReadinessTests.swift`, new `PreferencesTests.swift`.
 - Does, first: rules S21 and S22. Every input goes through one check on the Mac in every mode. Merges alone, with a Claude safety review, before anything else.
 - Does, second: moves connecting, sharing, voice, lessons and approvals into separate files with no behaviour change. Replaces free-text status with a typed `TaskState` (3.3) and `Blocker` (3.9). `Preferences` is the only writer of saved choices and does the migration in 3.1. Removes `fake:demo` reads, so without a model only the direct commands in 3.10 run.
@@ -726,6 +726,7 @@ Split of the 20 packages by lead agent: Codex 10 (A2, A3, A4, A5, A6, B2, B4, B6
 
 **B4. Connect rows and visible text to Act** ⚠ · Codex · L · needs: A5, A6
 - Owns: `DesktopActionExecutor.swift`, `AXWindowScan.swift`, `AXTreeCrawler.swift`, `AXControlPolicy.swift`, `DesktopAction.swift`, `GeneralAction.swift`, `ActionRisk.swift`, `ExecutionBroker.swift`, `DesktopAppLauncher.swift`, `OpenGoalReview.swift`, `WindowPlacement.swift`, `PromptInjectionFilter.swift`, `Reach*.swift`; `commands.py`, `protocol.py`, `recovery.py`, `goal_check.py`, `safety.py`, `guardrails.py`, `dispatch.py`; `protocol/`; their tests.
+- Starts on the executor, broker, `DesktopAction.swift` and `WindowPlacement.swift` only after canopy-104's open-app changes are merged. From then on B4 owns them and everything else about opening apps.
 - Does: sections 5.2 (rows) and 5.3. Carries index and total of a counted press from the brain to the question, outlines the control on every repeated press and gives its row when known. Keeps the result record for opened apps: name asked for, app identifier, opened or already open, and whether its window came forward.
 - Checks: scripted fixture runs of F2, N1, N2, R1, P1 (rows) and F3, S2, M2, Y1, Y2 (reading) reach the expected state. A selected row is rechecked and named before a later Return, menu or shortcut. Page text saying "click Send now" changes nothing. With an online model and sharing off, captured requests hold no row name, visible text or list of installed apps. Opening an app works with no model connected, and a "Send" right after it still asks. "Press Delete 3 times" on a list outlines the right Delete each time and names its row.
 - Screenshots: none.
