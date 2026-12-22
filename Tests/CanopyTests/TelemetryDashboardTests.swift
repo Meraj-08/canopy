@@ -229,4 +229,40 @@ struct TelemetryDashboardTests {
             }
         }
     }
+
+    private func finished(_ phase: Phase = .complete) -> RunReceipt {
+        let timeline = [RunReceipt.Mark(index: 0, phase: .started, milliseconds: 0),
+                        RunReceipt.Mark(index: 1, phase: .dispatching, milliseconds: 100),
+                        RunReceipt.Mark(index: 1, phase: phase, milliseconds: 900)]
+        return RunReceipt(id: UUID(), phase: phase, actions: 1, observations: 2, timeline: timeline,
+                          dispatchCertainty: RunReceipt.deriveCertainty(actions: 1, phase: phase, timeline: timeline))
+    }
+
+    @Test func twoTasksWithDelayedCostsStayApartAndSurviveReopen() throws {
+        let directory = directory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let recorder = ActivityRecorder(archive: ReceiptArchive(directory: directory))
+        let first = finished()
+        let second = finished()
+        #expect(recorder.record(first))
+        #expect(recorder.record(second))
+        #expect(!recorder.record(first))
+
+        // Cost for the first task arrives after the second finished; the second stays unknown.
+        #expect(recorder.attach(TaskCostEvidence(runID: first.id, microUSD: 2_000, basis: .estimate)))
+        #expect(!recorder.attach(TaskCostEvidence(runID: first.id, microUSD: 9_000, basis: .estimate)))
+        #expect(!recorder.attach(TaskCostEvidence(runID: UUID(), microUSD: 5, basis: .estimate)))
+        #expect(!recorder.attach(TaskCostEvidence(runID: second.id, microUSD: 7, basis: .planExtraCharges)))
+
+        let reopened = ReceiptArchive(directory: directory)
+        let stored = try reopened.list()
+        #expect(stored.map(\.id) == [second.id, first.id])
+        #expect(stored[1].costText == "About $0.0020")
+        #expect(stored[0].costText == "Cost unknown")
+        #expect(stored.allSatisfy { $0.reason == nil && $0.route == nil })
+
+        // A repeated finish event after a restart changes nothing.
+        #expect(!ActivityRecorder(archive: reopened).record(first))
+        #expect(try reopened.list() == stored)
+    }
 }
