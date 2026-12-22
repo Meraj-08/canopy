@@ -34,6 +34,8 @@ final class ActivityRecorder {
             version: receipt.version, id: receipt.id, phase: receipt.phase,
             actions: receipt.actions, observations: receipt.observations, timeline: receipt.timeline,
             issue: receipt.issue, dispatchCertainty: receipt.dispatchCertainty,
+            effectID: receipt.effectID, attemptID: receipt.attemptID,
+            observationID: receipt.observationID, comparison: receipt.comparison,
             route: route ?? receipt.route, timing: receipt.timing,
             cost: CostMetadata(microUSD: 0, estimated: false, basis: .unknown), reason: receipt.reason)
         return (try? archive.append(item)) != nil
@@ -46,9 +48,8 @@ final class ActivityRecorder {
         guard evidence.microUSD >= 0, evidence.basis != .unknown,
               evidence.basis.carriesAmount || evidence.microUSD == 0,
               let stored = try? archive.list(),
-              let position = stored.firstIndex(where: { $0.id == evidence.runID }),
-              case let old = stored[position],
-              old.cost == nil || old.cost?.basis == .unknown else { return false }
+              let old = stored.first(where: { $0.id == evidence.runID }),
+              Self.costIsUnknown(old) else { return false }
         let item = RunReceipt(
             version: old.version, id: old.id, phase: old.phase, actions: old.actions,
             observations: old.observations, timeline: old.timeline, issue: old.issue,
@@ -58,9 +59,11 @@ final class ActivityRecorder {
             cost: CostMetadata(microUSD: evidence.microUSD, estimated: evidence.basis == .estimate,
                                basis: evidence.basis),
             reason: old.reason)
-        guard (try? archive.append(item)) != nil else { return false }
-        // Appending moves a receipt to the front, so put the newer ones back above it.
-        for newer in stored[..<position].reversed() { try? archive.append(newer) }
-        return true
+        // One in-place write: on any failure the archive and its order are unchanged.
+        return (try? archive.replace(item, only: Self.costIsUnknown)) != nil
+    }
+
+    private nonisolated static func costIsUnknown(_ receipt: RunReceipt) -> Bool {
+        receipt.cost == nil || receipt.cost?.basis == .unknown
     }
 }
