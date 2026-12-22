@@ -36,7 +36,7 @@ class LiveConfig:
     language_hint: str = "auto"  # auto | en | hi
     settle_timeout_s: float = 1.5
     goal_timeout_s: float = 1200.0
-    max_turns: int = 10
+    max_turns: int = 128
 
 
 @dataclass(slots=True)
@@ -341,7 +341,6 @@ class LiveGoal:
                 elif prior:
                     del self.verified[step.effect_id]
                     self._outputs.pop(step.effect_id, None)
-        self._paused = False
         return self._event("review_required" if self._conflict else "corrected")
 
     def _event(self, kind: str) -> LiveEvent:
@@ -385,6 +384,14 @@ class LiveGoal:
                 if not after and target.enabled:
                     return obs, target
         return "reconcile" if after else "unavailable"
+
+    async def resume(self, adapter: LiveAdapter) -> LiveEvent:
+        """Explicit user resume. Discard media and settle a new observation."""
+        if self.running or self.cancelled or self.live.goal is not self:
+            return self._event("paused")
+        self.live._upload = None
+        self._paused = False
+        return await self.run(adapter)
 
     async def run(self, adapter: LiveAdapter) -> LiveEvent:
         if self.running or self.live.goal is not self:

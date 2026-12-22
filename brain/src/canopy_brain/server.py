@@ -12,6 +12,7 @@ import asyncio
 from copy import deepcopy
 import hmac
 import math
+import re
 import time
 import uuid
 from dataclasses import dataclass, field, replace
@@ -80,6 +81,12 @@ class TaskRecord:
     commands_verified: int = 0
     summary: str = ""
     steps: list[dict] = field(default_factory=list)
+    resume_id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    verified_prefix: list[dict] = field(default_factory=list)
+    resumable: bool = True
+    attempts: int = 0
+    checkpoint_target: tuple = ()
+    active_seconds: float = 0
     created_at: float = field(default_factory=time.time)
 
     def to_dict(self) -> dict[str, Any]:
@@ -1070,6 +1077,47 @@ class BrainSession:
             task.summary = summary or "No desktop action executed"
         return results
 
+    def checkpoint(self, task: TaskRecord) -> tuple:
+        return (task, self.route_digest(), self.budget.spent_usd + self.budget.reserved_usd,
+                self.session_id, *task.checkpoint_target)
+
+    async def resume_task(self, saved: tuple | None, request: str) -> dict:
+        def blocked():
+            return dict(task=dict(status="blocked", summary="Cannot safely resume. Check the target and remaining work."))
+
+        if not saved or self.stopped or self.mode != ExecutionMode.DRIVE or not self.safety.drive_consent:
+            return blocked()
+        task, route, cost, old_session, app, window = saved
+        if (not task.resumable or task.attempts >= 128 or task.active_seconds >= 1200 or self.session_id == old_session
+                or self.route_digest() != route or self.pending_effect or not self.desktop
+                or not app or not window or (self.active_app, self.observed_window_id) != (app, window)
+                or not self.scope_id or self.scope_revoked or self.capture_held
+                or self.has_secure_control() or self.observation_invalidated.is_set()
+                or self.scan_status != "complete" or self.transient_layer):
+            return blocked()
+        goal = task.text
+        if request.strip().casefold() != "resume":
+            correction = re.fullmatch(r"actually,? +(.+)", request.strip(), re.I)
+            if not correction:
+                return blocked()
+            done = [s["request"] for s in task.steps if s["done"]]
+            remaining = " then ".join(s["request"] for s in task.steps if not s["done"])
+            change = correction[1]
+            day = r"(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)"
+            if match := re.fullmatch(rf"use ({day})", change, re.I):
+                change, n = re.subn(rf"\b{day}\b", match[1], remaining, flags=re.I)
+                if n != 1:
+                    return blocked()
+            goal = " then ".join([*done, change])
+        task.text, redactions = self.privacy.scrub_text(goal)
+        task.resume_id = str(uuid.uuid4())
+        task.status = "running"
+        self.tasks[task.task_id] = task
+        self.budget.spent_usd += cost
+        with self.router.task_scope():
+            return await run_live_plan(self, task, task.text, redactions,
+                                       max_turns=128 - task.attempts, deadline=1200 - task.active_seconds, resuming=True)
+
     async def run_task(self, text: str, *, routine_param: str = "") -> dict[str, Any]:
         """Run an end-to-end user request through instant, routine, and planner paths."""
         with self.router.task_scope():
@@ -1340,6 +1388,8 @@ class CanopyBrainServer:
         if self.decider_backend.allow_paid and local_only:
             raise ValueError("Local-only mode blocks cloud decisions")
         self.owner_token = owner_token
+        # One-use, process-local continuations. Never keep a connection or AX refs.
+        self.paused: dict[str, tuple] = {}
         self.subscription_allow_cloud = subscription_allow_cloud
         self.subscription_allow_fallback = subscription_allow_fallback
         self.subscription_provider_billing = subscription_provider_billing
@@ -1454,6 +1504,8 @@ class CanopyBrainServer:
                         and (mode == ExecutionMode.BACKGROUND
                              or mode == ExecutionMode.DRIVE and session.safety.drive_consent)
                         and integration_mode == "canopy_uses_planner"):
+                    if mode == ExecutionMode.DRIVE and "task.progress" in requested:
+                        reply["capabilities"].append("task.progress")
                     session.enable_general_act()
                     reply["capabilities"].append(GENERAL_CAPABILITY)
                 reply["capabilities"].extend(["permits.hmac", "action.execute", "live"])
@@ -1664,7 +1716,10 @@ class CanopyBrainServer:
             if worker is None or worker.done():
                 idle_switch = asyncio.create_task(apply_model_switch())
 
-        async def run(text: str | None) -> None:
+        async def progress(task):
+            await emit("task.progress", dict(id=task.resume_id, steps=task.steps))
+
+        async def run(text: str | None, resume_id: str | None = None) -> None:
             if task_events:
                 await emit("task.started", {"mode": session.mode.value, "target_app": session.active_app})
             try:
@@ -1679,12 +1734,24 @@ class CanopyBrainServer:
                 else:
                     observation, revision = session.observation_id, session.guidance_revision
                     session.guidance_revision = None
-                    outcome = await session.run_task(text)
+                    if resume_id is not None:
+                        saved = self.paused.pop(resume_id, None) if session.on_progress else None
+                        outcome = await session.resume_task(saved, text)
+                    else:
+                        outcome = await session.run_task(text)
                     if asyncio.current_task().cancelling():
                         return
                     if task_events:
                         for marker in session.guide_markers(outcome, observation, revision):
                             await emit("overlay.draw", marker)
+            except asyncio.CancelledError:
+                if session.on_progress and not session.pending_effect:
+                    task = next(reversed(session.tasks.values()), None)
+                    if task and task.checkpoint_target and task.steps and task.resumable and task.status in ("running", "stopped"):
+                        if len(self.paused) >= 16:
+                            self.paused.pop(next(iter(self.paused)))
+                        self.paused[task.resume_id] = session.checkpoint(task)
+                raise
             except Exception:
                 # Avoid leaking provider error bodies, credentials or raw desktop text.
                 if not task_events:
@@ -2045,6 +2112,8 @@ class CanopyBrainServer:
                     self.sessions[session.session_id] = session
                     task_events = "task.started" in reply["capabilities"]
                     session.tracked_observations = task_events
+                    if "task.progress" in reply["capabilities"]:
+                        session.on_progress = progress
                     teaching = "lesson.v1" in reply["capabilities"]
                     refresh_voice = "voice.observe" in reply["capabilities"]
                     requested = env.data.get("capabilities")
@@ -2088,7 +2157,7 @@ class CanopyBrainServer:
                 # Live planning always requires a command-tagged snapshot, even
                 # when the client did not subscribe to task lifecycle events.
                 bind_observation = session.tracked_observations
-                if voice and env.type in ("input.text.append", "undo.request", "planner.model.switch",
+                if voice and env.type in ("input.text.append", "task.resume", "undo.request", "planner.model.switch",
                                           "observation.held", "ax.invalidated"):
                     voice.supersede()
                     if preparation and env.type in ("planner.model.switch", "ax.invalidated"):
@@ -2320,9 +2389,18 @@ class CanopyBrainServer:
                             accept_screen_gen = session.capture_generation
                 elif env.type == "memory.set":
                     session.memory_text = str(env.data.get("text", ""))[:2000]
-                elif env.type == "input.text.append":
+                elif env.type in ("input.text.append", "task.resume"):
                     text = str(env.data.get("text", ""))
-                    if current_lesson and is_urgent_stop(text):
+                    if env.type == "task.resume":
+                        token = env.data.get("resume_id")
+                        correction = env.data.get("correction", "")
+                        if (text.casefold() != "resume" or not isinstance(correction, str)
+                                or not isinstance(token, str) or not session.on_progress or session.stopped
+                                or current_lesson or (worker and not worker.done())):
+                            await emit("error", {"code": "invalid_resume", "message": "Cannot resume here"})
+                        else:
+                            worker = asyncio.create_task(run(correction or text, token))
+                    elif current_lesson and is_urgent_stop(text):
                         await shutdown("task.dismiss")
                     else:
                         await start(text)

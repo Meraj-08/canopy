@@ -1052,7 +1052,7 @@ def task_steps(goal: str) -> list[dict]:
 
 def advance_step(steps: list[dict], row: dict, index: int) -> bool:
     """Only exact local predicates can advance before the final independent review."""
-    if index >= len(steps):
+    if index >= len(steps) or not has_independent_readback_evidence(row.get("evidence"), row.get("evidence_source")):
         return False
     step = steps[index]
     part = step["request"]
@@ -1065,10 +1065,28 @@ def advance_step(steps: list[dict], row: dict, index: int) -> bool:
         matched = row["action"] in _WRITES and row.get("exact_document_literal") is True
     elif re.fullmatch(rf"(?:maximize|minimize) ({_APP})", part, re.I):
         matched = part.casefold() == f"{row['action']} {app}".casefold()
-    elif re.fullmatch(rf"(?:move|place|snap) ({_APP}) (?:to (?:the )?)?(?:left|right|center)", part, re.I):
-        matched = (row["action"] == "move_window" and app.casefold() in part.casefold()
-                   and _matches_parameters(index, part.lower(), row))
+    elif match := re.fullmatch(rf"(?:move|place|snap) ({_APP}|it) (?:to (?:the )?)?(left|right|center)", part, re.I):
+        name = match[1]
+        if name.lower() == "it":
+            prior = _ACTIVATE.fullmatch(steps[index - 1]["request"]) if index else None
+            if not prior:
+                return False
+            name = prior[1]
+        matched = (row["action"] == "move_window" and app.casefold() == name.casefold()
+                   and row.get("position") == match[2].lower())
     else:
         return False
     step["done"] = bool(matched)
     return step["done"]
+
+
+def layout_complete(goal: str, receipts: list[dict], app: str) -> bool:
+    """Require one exact named-app/placement predicate per receipt and no undone moves."""
+    if not receipts or not any(r["action"] == "move_window" for r in receipts):
+        return False
+    if any(r["action"] not in ("open", "move_window") for r in receipts):
+        return False
+    steps = task_steps(goal)
+    return (len(steps) == len(receipts)
+            and all(advance_step(steps, row, i) for i, row in enumerate(receipts))
+            and _evidence_covers_goal(goal, receipts, app))

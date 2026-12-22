@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 from .commands import Command, CommandKind as K, CommandParseError, GENERAL_STEPS, REVIEWED_GESTURES, parse_command
 from .dispatch import DispatchCertainty
-from .goal_check import (advance_step, task_steps, activation_targets, activation_verdict, allows_textedit_creation,
+from .goal_check import (advance_step, task_steps, layout_complete, activation_targets, activation_verdict, allows_textedit_creation,
                          document_insertion, document_readback_matches, goal_activation_requirement,
                          normalize_app, receipt, requests_document, verify_goal)
 from .guardrails import PromptInjectionGuard
@@ -262,35 +262,47 @@ class _LiveTurn:
 
 async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, redactions: dict,
                         *, max_turns: int = 128, deadline: float = 1200,
-                        admission_ns: int | None = None) -> dict:
+                        admission_ns: int | None = None, resuming: bool = False) -> dict:
     # Cleanup may settle a completed stream or leave an interrupted call reserved.
     # Require command-tagged observations throughout the task, including batch
     # planners and inspections that outlive the producer.
+    started = asyncio.get_running_loop().time()
     tracked = session.tracked_observations
     session.tracked_observations = True
     try:
-        outcome = await _run_live_plan(session, task, goal, redactions, max_turns, deadline, admission_ns)
+        outcome = await _run_live_plan(session, task, goal, redactions, max_turns, deadline, admission_ns, resuming)
     finally:
+        task.active_seconds += asyncio.get_running_loop().time() - started
         session.tracked_observations = tracked
     outcome["budget"] = session.budget.report()
     return outcome
 
 
 async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, redactions: dict,
-                         max_turns: int, deadline: float, admission_ns: int | None) -> dict:
+                         max_turns: int, deadline: float, admission_ns: int | None, resuming: bool) -> dict:
     history, results, receipts = [], [], []
     task.steps = task_steps(goal)
     cursor = stalled = 0
     visits = {}
+
     async def publish():
+        task.checkpoint_target = (session.active_app, session.observed_window_id)
         if session.on_progress:
             await session.on_progress(task)
 
-    await publish()
+    if resuming:
+        for row in task.verified_prefix:
+            if not advance_step(task.steps, row, cursor):
+                task.resumable = False
+                break
+            cursor += 1
+            receipts.append(row)
+            history.append(dict(action=row["action"], status="verified", after=row["after"]))
     used = None
     inference = 0.0
     rejected = waits = turns = 0
     completed = set()
+    unproven = set()
     activation_revision = 0
     # Mirrors the native broker. The same press is new intent only after an
     # observed change, or when the Mac refused it before sending anything.
@@ -317,7 +329,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
         trace = AttemptTrace(
             goal_id=task.task_id,
             revision=int(info.get("revision", session.observation_id)),
-            attempt_id=str(info.get("attempt_id") or f"{task.task_id}:turn:{turns}"),
+            attempt_id=str(info.get("attempt_id") or f"{task.task_id}:turn:{task.attempts}"),
             route=str(info.get("route") or (f"planner:{used}" if used else "planner")),
             clock_origin=DEFAULT_CLOCK_ORIGIN,
         )
@@ -384,7 +396,14 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
 
     try:
         async with asyncio.timeout(deadline) as task_timeout, AsyncExitStack() as cleanup:
+            if resuming and (not task.resumable or cursor >= len(task.steps)
+                             or not await inspect(session.active_app, session.mode, session.scope_id)
+                             or session.has_secure_control() or session.scan_status != "complete"
+                             or session.transient_layer or session.capture_held or session.scope_revoked):
+                return finish("blocked", "Could not recheck the paused task and its target")
+            await publish()
             for turns in range(1, max_turns + 1):
+                task.attempts += 1
                 await cleanup.aclose()
                 turn_admission_ns = goal_admission_ns if turns == 1 else now_monotonic_ns()
                 active_turn_recorded = False
@@ -392,7 +411,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 active_turn_ctx = {
                     "goal_id": task.task_id,
                     "revision": revision,
-                    "attempt_id": f"{task.task_id}:turn:{turns}",
+                    "attempt_id": f"{task.task_id}:turn:{task.attempts}",
                     "route": "planner",
                     "admission_ns": turn_admission_ns,
                 }
@@ -509,7 +528,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 repeated_open = cmd.kind == K.OPEN and (destination == app or activate_each_once) and any(
                     r["action"] == "open" and r["after"] == destination for r in receipts
                 )
-                if cmd.kind == K.DONE and sent:
+                if sent and (cmd.kind == K.DONE or (repeated_open and not activation)):
                     # The planner's opinion is not evidence. Say what was sent.
                     return finish("dispatched", sent_summary(sent))
                 if cmd.kind == K.DONE or (repeated_open and not activation):
@@ -628,12 +647,24 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         return finish(status, "Wait ended without a fresh target")
                     history.append(dict(action="wait", status="refreshed", app=app, ms=delay))
                     continue
-                if key in completed and session.general_act and cmd.kind in GENERAL_STEPS and rejected < 2:
+                # AX refs churn on refresh. An unchanged dispatch cannot become new
+                # intent by changing refs, syntax or the intervening step revision.
+                control = session.elements.get(cmd.element_ref)
+                if cmd.kind in (K.TYPE, K.AX_SET):
+                    effect = (app, "edit", cmd.args.get("value") or cmd.args.get("text"))
+                elif cmd.kind in (K.CLICK, K.AX_PRESS) and control and not control.secure:
+                    effect = (app, "press", control.role, control.label)
+                else:
+                    effect = (app, cmd.kind, tuple(sorted(cmd.args.items()))) if cmd.kind in GENERAL_STEPS else None
+                repeated = key in completed or effect in unproven
+                if repeated and session.general_act and cmd.kind in GENERAL_STEPS and rejected < 2:
                     rejected += 1
                     record_turn_failure("blocked", "Repeated step without an observed change")
                     history.append(dict(action=cmd.kind.value, ref=cmd.element_ref, status="blocked", app=app,
                                         evidence="No input sent. That step already ran. Choose another, or finish."))
                     continue
+                if effect in unproven:
+                    return finish("dispatched", sent_summary(sent))
                 if key in completed and not (activation and cmd.kind == K.OPEN):
                     return finish("blocked", "Repeated action after verification")
                 if cmd.element_ref is not None and cmd.element_ref not in refs:
@@ -655,8 +686,10 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 if bound_edit:
                     cmd.args["expect"] = "new_document"
                 previous_refs = set(session.elements)
-                control = session.elements.get(cmd.element_ref)
                 pending_dispatch = not cmd.is_read_only
+                previously_safe = task.resumable
+                if pending_dispatch:
+                    task.resumable = False
                 general = session.general_act and cmd.kind in GENERAL_STEPS
                 step_started = asyncio.get_running_loop().time()
                 if general:
@@ -674,6 +707,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 if general:
                     waited = min(NATIVE_QUESTION_S, asyncio.get_running_loop().time() - step_started)
                     task_timeout.reschedule(task_timeout.when() - NATIVE_QUESTION_S + waited)
+                    task.active_seconds -= waited
                 results.append(result)
                 task.commands_dispatched += int(result.get("dispatched", False))
                 if session.stopped:
@@ -711,6 +745,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                             (session.active_app, session.mode, session.scope_id) == (app, mode, scope)):
                         return finish(result["status"], result.get("reason") or "Action rejected")
                     rejected += 1
+                    task.resumable = previously_safe
                     evidence = "Stale control rejected before input. Re-evaluate the new controls."
                     if general:
                         evidence = "No input sent. " + str(result.get("reason") or "")
@@ -720,6 +755,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     if session.active_app != app or session.mode != mode:
                         return finish("stale", "Application or mode changed unexpectedly")
                     sent += 1
+                    if not moved:
+                        unproven.add(effect)
                     completed.add(key)
                     if moved:
                         step_revision += 1
@@ -766,13 +803,24 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                                                 readback_matched=True))
                     else:
                         receipts.append(receipt(cmd, app, session.active_app, safe, goal))
-                    if verified and advance_step(task.steps, receipts[-1], cursor):
+                    already_placed = (cmd.kind == K.MOVE_WINDOW and result.get("dispatch_certainty")
+                                      == DispatchCertainty.NOT_SENT and safe == "AX placement already matched")
+                    if (verified or already_placed) and advance_step(task.steps, receipts[-1], cursor):
+                        task.verified_prefix.append(receipts[-1])
+                        # Editor identity and approval cannot survive a new Drive session.
+                        task.resumable = previously_safe and not document_action
                         cursor += 1
                         stalled = waits = rejected = 0
                         visits.clear()
+                        observation = session._subscription_snapshot()
                         await publish()
                         if session.stopped:
                             return finish("stopped", "Stopped")
+                        if session._subscription_snapshot() != observation:
+                            return finish("stale", "Target changed while reporting progress")
+                    if (not sent and cursor == len(task.steps) and not challenge_visible(session.elements)
+                            and layout_complete(goal, receipts, session.active_app)):
+                        return finish("completed", f"Verified all {cursor} app and window steps")
                     if (activation and activation_verdict(goal, receipts, session.active_app)
                             and not challenge_visible(session.elements)):
                         return finish("completed", f"Verified requested order of {len(activation[0])} applications")
