@@ -68,6 +68,7 @@ extension LiveSessionController {
     }
 
     func prepareManagedConnection(_ plan: BrainLaunchPlan, autoStart: Bool) async throws {
+        guard !plan.mixesSubscriptionRoutes else { throw BrainProcessError.mixedSubscriptionRoutes }
         let running = await processManager.isRunning
         let previous = await processManager.requestedPlan
         if !needsManagedLaunch(running: running, active: previous, requested: plan) {

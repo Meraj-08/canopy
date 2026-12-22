@@ -2,12 +2,12 @@ import Foundation
 
 extension BrainLaunchPlan {
     // Match validate_subscription_chain before probing Python or touching a store.
-    var mixesSubscriptionRoutes: Bool {
+    package var mixesSubscriptionRoutes: Bool {
         let specs = providerChain.components(separatedBy: ",")
         let subscriptions = specs.filter { spec in
             guard let vendor = spec.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).first
             else { return false }
-            return ["codex-app-server", "antigravity-acp", "grok-acp", "claude-code"]
+            return ["codex-app-server", "codex-acp", "antigravity-acp", "grok-acp", "claude-code"]
                 .contains(vendor.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
         }
         return !subscriptions.isEmpty && subscriptions.count != specs.count

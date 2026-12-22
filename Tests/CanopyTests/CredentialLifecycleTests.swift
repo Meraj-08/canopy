@@ -29,7 +29,7 @@ struct CredentialLifecycleTests {
         try Data("[project]\n".utf8).write(to: root.appending(path: "brain/pyproject.toml"))
         let script = #"""
         #!/bin/sh
-        if [ "$1" = -c ]; then echo 3.12.0; exit; fi
+        if [ "$1" = -c ]; then echo probe >> probes; echo 3.12.0; exit; fi
         case "$GEMINI_API_KEY:$ANTHROPIC_API_KEY" in
           first:) echo original ;;
           second:) echo replaced ;;
@@ -89,6 +89,27 @@ struct CredentialLifecycleTests {
         let choice = try #require(ModelTextChoice(model: model, company: "Google", sendNamesAndText: true))
         #expect(session.saveTextChoice(choice, revision: session.sharingRevision))
         let original = await manager.ownerToken
+        try #require(original != nil)
+        let probes = root.appending(path: "probes")
+        let before = try Data(contentsOf: probes)
+        let reads = store.readCount
+        for chain in ["gemini:fixture,codex-app-server:chat", "codex-app-server:chat,gemini:fixture",
+                      "gemini:fixture,codex-acp:chat", "codex-acp:chat,gemini:fixture"] {
+            let invalid = try plan(chain)
+            for auto in [true, false] {
+                do {
+                    try await session.prepareManagedConnection(invalid, autoStart: auto)
+                    Issue.record("Mixed request reused or replaced the child")
+                } catch BrainProcessError.mixedSubscriptionRoutes {}
+                #expect(store.readCount == reads)
+                #expect(try Data(contentsOf: probes) == before)
+                #expect(try String(contentsOf: starts, encoding: .utf8) == "original\n")
+                #expect(await manager.ownerToken == original)
+                #expect(await manager.requestedPlan == gemini)
+                #expect(await manager.isRunning)
+                #expect(session.activeTextChoice == choice)
+            }
+        }
         try await start(gemini, expected: ["original"])
         #expect(await manager.ownerToken == original)
         #expect(session.activeTextChoice == choice)

@@ -100,7 +100,7 @@ struct BrainLaunchEnvironmentTests {
         await manager.stop()
         let before = try Data(contentsOf: capture)
         let previous = store.lookups
-        for vendor in ["codex-app-server", "antigravity-acp", "grok-acp", "claude-code"] {
+        for vendor in ["codex-app-server", "codex-acp", "antigravity-acp", "grok-acp", "claude-code"] {
             for chain in ["\(vendor):chat,openai:chat", "openai:chat,\(vendor):chat", "ollama:chat,\(vendor):chat"] {
                 let plan = try BrainProcessManager.makeLaunchPlan(repoRoot: root, providerChain: chain)
                 await #expect(throws: BrainProcessError.mixedSubscriptionRoutes) {
