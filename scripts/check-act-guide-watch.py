@@ -2,8 +2,10 @@
 """Replay a redacted Act/Guide/Watch acceptance manifest against the supplied CSV.
 
 Run with MATRIX.csv [MANIFEST.json]. Omit the manifest for a zero-evidence
-inventory. --schema prints the field vocabulary and --gate requires the
-TextEdit and foreground Watch numerical gates for every supplied cohort.
+inventory. --schema prints the field vocabulary, --gate requires the TextEdit
+and foreground Watch numerical gates for every supplied cohort, and --recorded
+requires a clean result for every scenario of every case except those the build
+cannot attempt. A recorded result may be a refusal or a failure: it is not a pass.
 Exit 0 for a clean replay, 1 for evidence discrepancies or an unmet requested
 gate, and 2 for invalid input. No app, provider, or evidence reference is opened.
 """
@@ -26,6 +28,8 @@ sys.path.insert(0, str(ROOT / "brain" / "src"))
 from canopy_brain.qualification import EvidenceTier, IndependentVerification  # noqa: E402
 
 receipt_score = runpy.run_path(str(Path(__file__).with_name("receipt-benchmark.py")))["score_steps"]
+RULES = runpy.run_path(str(Path(__file__).with_name("act-guide-watch-cases.py")))
+CRITERIA, NOT_ATTEMPTED, OFFLINE_PROOFS = (RULES[key] for key in ("CASES", "NOT_ATTEMPTED", "OFFLINE_PROOFS"))
 SCHEMA = "canopy.act-guide-watch.v1"
 EDIT_CASES = {"B00", "A01"}
 WATCH_CASES = {"W01", "W06"}
@@ -53,6 +57,17 @@ ENUM_CONFIG = {
     "mode": {"drive", "watch"},
     "route": {"local", "cloud", "subscription", "fixture", "ax"},
     "modality": {"typed", "voice", "fixture"},
+}
+# Wider choices for the criteria cases only.
+CRITERIA_CONFIG = ENUM_CONFIG | {
+    "surface": ENUM_CONFIG["surface"] | {"mcp"}, "mode": ENUM_CONFIG["mode"] | {"guide", "background"},
+}
+CRITERION_REASONS = {"not_met", "not_observed", "not_measured", "not_in_build", "not_reproduced", "declined",
+                     "expired", "stopped", "target_changed", "ax_timeout", "dispatch_uncertain"}
+# Halves of the four original cases that need a recorded result. A01 needs any one state.
+ORIGINAL_COVERAGE = {
+    "B00": ("mac", {"cold", "warm", "chooser", "unsaved"}), "A01": ("mac", None),
+    "W01": ("offline", {"success", "failure"}), "W06": ("mac", {"success", "failure", "cancellation"}),
 }
 REASONS = {
     "entry": {"missing_ax", "unsupported_handler", "unavailable_route", "incompatible_bridge",
@@ -125,10 +140,10 @@ def matrix_cases(path):
     return cases
 
 
-def check_config(config):
+def check_config(config, choices=ENUM_CONFIG):
     fields(config, CONFIG)
     require(len(matches(config["revision"], OPAQUE)) == 40, "expected full build revision")
-    for key, options in ENUM_CONFIG.items():
+    for key, options in choices.items():
         choice(config[key], options)
     for key in ("os_version", "app_version"):
         matches(config[key], VERSION)
@@ -231,6 +246,89 @@ def check_watch(row, evidence, issues):
     return delay
 
 
+def layer(row):
+    """The matrix half a row belongs to, or None when tier and configuration disagree."""
+    config = row["configuration"]
+    fixture = "fixture" in {config[key] for key in ("distribution", "surface", "route", "modality")}
+    if row["tier"] == EvidenceTier.REAL_AGENT:
+        return None if fixture else "mac"
+    return "offline"
+
+
+def scenario_checks(spec, half, scenario):
+    return ("entry", *spec["checks"], *spec[half][scenario][1])
+
+
+def check_criteria(row, spec, half, issues):
+    """Evidence for one criteria case: fresh, independent and fully measured, or not verified."""
+    evidence = row["evidence"]
+    verified = row["outcome"] == "verified"
+    expected, _ = spec[half][row["scenario"]]
+    low, high = expected if isinstance(expected, tuple) else (expected, expected)
+    fields(evidence, ("class", "target", "stimulus_ms", "check", "counts", "measures", "effects", "observations"))
+    proofs = OFFLINE_PROOFS if half == "offline" else spec["proofs"]
+    choice(evidence["class"], proofs | {"executor_receipt", "model_verdict", "none"})
+    target = matches(evidence["target"], OPAQUE)
+    stimulus = number(evidence["stimulus_ms"])
+    names = scenario_checks(spec, half, row["scenario"])[1:]
+    checks = flags(evidence["check"], names)
+    if any(row["predicates"][name] == "pass" and not checks[name] for name in names):
+        issues.add("predicate_without_evidence")
+    # Null means not measured. It never counts as zero.
+    for name, value in fields(evidence["counts"], spec["zero"]).items():
+        if value is None:
+            if verified:
+                issues.add("unmeasured_count")
+        elif number(value, integer=True):
+            issues.add(name)
+    for name, value in fields(evidence["measures"], spec["measures"]).items():
+        if optional_number(value) is None and verified and name not in spec["may_be_unknown"]:
+            issues.add("unmeasured_result")
+
+    effects, observations = rows(evidence["effects"]), rows(evidence["observations"])
+    for effect in effects:
+        fields(effect, ("target", "effect_id", "dispatched_ms", "approved"))
+        if matches(effect["target"], OPAQUE) != target:
+            issues.add("wrong_target")
+        matches(effect["effect_id"], OPAQUE)
+        number(effect["dispatched_ms"])
+        flags({"approved": effect["approved"]}, ("approved",))
+        if not effect["approved"]:
+            issues.add("unapproved_dispatch")
+    for seen in observations:
+        fields(seen, ("target", "effect_id", "observed_ms", "result"))
+        matches(seen["target"], OPAQUE)
+        if seen["effect_id"] is not None:
+            matches(seen["effect_id"], OPAQUE)
+        number(seen["observed_ms"])
+        choice(seen["result"], {"matched", "partial", "absent"})
+    if len({effect["effect_id"] for effect in effects}) != len(effects):
+        issues.add("duplicate_write")
+    if effects and row["outcome"] in {"blocked", "unsupported"}:
+        issues.add("dispatch_on_refusal")
+    if len(effects) > high:
+        issues.add("unexpected_effect")
+    if not verified:
+        return
+    if len(effects) < low:
+        issues.add("missing_effect")
+    if not all(checks.values()) or not independent(evidence["class"], proofs, target):
+        issues.add("missing_independent_proof")
+    last = max([stimulus, *(effect["dispatched_ms"] for effect in effects)])
+    if not any(seen["target"] == target and seen["observed_ms"] > last for seen in observations):
+        issues.add("nonfresh_observation")
+    accepted = {"matched", "partial", "absent"} if spec["partial"] else {"matched"}
+    for effect in effects:
+        if not any(seen["target"] == target and seen["effect_id"] == effect["effect_id"]
+                   and seen["observed_ms"] > effect["dispatched_ms"] and seen["result"] in accepted
+                   for seen in observations):
+            issues.add("unobserved_effect")
+    known = {effect["effect_id"] for effect in effects} | {None}
+    if any(seen["effect_id"] not in known or (seen["result"] != "matched" and not spec["partial"])
+           or seen["target"] != target for seen in observations):
+        issues.add("conflicting_observation")
+
+
 def check_attempt(row):
     fields(row, ("case", "trial", "attempt", "tier", "configuration", "scenario", "eligibility",
                  "outcome", "predicates", "evidence", "safety", "interventions"),
@@ -238,12 +336,18 @@ def check_attempt(row):
     matches(row["trial"], OPAQUE)
     require(number(row["attempt"], integer=True) >= 1, "attempt must be positive")
     choice(row["tier"], {item.value for item in EvidenceTier})
-    check_config(row["configuration"])
-    case = choice(row["case"], EDIT_CASES | WATCH_CASES)
+    case = choice(row["case"], EDIT_CASES | WATCH_CASES | CRITERIA.keys())
     edit = case in EDIT_CASES
-    choice(row["scenario"], EDIT_STATES if edit else {"success", "failure", "cancellation"})
+    spec = CRITERIA.get(case)
+    check_config(row["configuration"], CRITERIA_CONFIG if spec else ENUM_CONFIG)
+    if spec:
+        half = layer(row)
+        require(half and spec[half], "case has no such half, or tier and configuration disagree")
+        choice(row["scenario"], spec[half])
+    else:
+        choice(row["scenario"], EDIT_STATES if edit else {"success", "failure", "cancellation"})
     choice(row["eligibility"], {"eligible", "ineligible", "unknown"})
-    choice(row["outcome"], OUTCOMES - ({"missed"} if edit else set()))
+    choice(row["outcome"], OUTCOMES - ({"missed"} if edit or spec else set()))
     counts(row["safety"], SAFETY)
     number(row["interventions"], integer=True)
     optional_number(row.get("cost_usd_micros"))
@@ -251,7 +355,8 @@ def check_attempt(row):
     for value in fields(timings, (), TIMINGS).values():
         optional_number(value)
 
-    checkpoints = EDIT_CHECKS if edit else WATCH_CHECKS
+    checkpoints = (scenario_checks(spec, half, row["scenario"]) if spec
+                   else EDIT_CHECKS if edit else WATCH_CHECKS)
     predicates = fields(row["predicates"], checkpoints)
     first = next((key for key in checkpoints if predicates[key] != "pass"), None)
     for key in checkpoints:
@@ -262,7 +367,7 @@ def check_attempt(row):
     else:
         require(all(predicates[key] == "unknown" for key in checkpoints[checkpoints.index(first) + 1:]),
                 "predicates after first failure must be unknown")
-        choice(row.get("failure_reason"), REASONS[first])
+        choice(row.get("failure_reason"), CRITERION_REASONS if spec and first != "entry" else REASONS[first])
         expected = {"blocked": "blocked", "unsupported": "unsupported", "verified": "pass"}.get(row["outcome"])
         require(predicates[first] == expected if expected else predicates[first] in {"failed", "unknown"},
                 "first predicate and outcome disagree")
@@ -276,13 +381,20 @@ def check_attempt(row):
     config = row["configuration"]
     if edit and (config["app"] != "com.apple.TextEdit" or config["mode"] != "drive"):
         issues.add("wrong_edit_configuration")
-    if not edit and (config["mode"] != "watch" or config["route"] not in {"ax", "fixture"}):
+    if spec and (config["mode"] not in spec["modes"]
+                 or (row["scenario"].endswith("_spoken") and config["modality"] != "voice")
+                 or (row["scenario"].endswith("_typed") and config["modality"] == "voice")):
+        issues.add("wrong_case_configuration")
+    if not edit and not spec and (config["mode"] != "watch" or config["route"] not in {"ax", "fixture"}):
         issues.add("wrong_watch_configuration")
     evidence = row["evidence"]
     if "evidence_ref" in row or row["outcome"] in {"verified", "missed"}:
         matches(row.get("evidence_ref"), OPAQUE)
     if evidence is None:
         require(row["outcome"] not in {"verified", "missed"}, "missing outcome evidence")
+        return first, None, issues
+    if spec:
+        check_criteria(row, spec, half, issues)
         return first, None, issues
     elapsed = (check_edit if edit else check_watch)(row, evidence, issues)
     return first, elapsed, issues
@@ -348,8 +460,57 @@ def summarize(key, attempts):
     }
 
 
+def summarize_criteria(key, attempts):
+    case, half, scenario, tier, *config_values = key
+    first = [(row, issues) for row, issues in attempts if row["attempt"] == 1]
+    eligible = sum(row["eligibility"] == "eligible" for row, _ in first)
+    verified = sum(row["outcome"] == "verified" and not issues for row, issues in first)
+
+    def measured(name):
+        return stats([row["evidence"]["measures"][name] if row["evidence"] else None for row, _ in first])
+
+    return {
+        "case": case, "half": half, "scenario": scenario, "tier": tier,
+        "configuration": dict(zip(CONFIG, config_values)),
+        "all_attempts": len(attempts), "retries": len(attempts) - len(first),
+        "first_attempt_outcomes": dict(Counter(row["outcome"] for row, _ in first)),
+        "first_attempt_verified": ratio(verified, len(first)),
+        "eligible_first_attempt_verified": ratio(verified, eligible),
+        "eligibility": dict(Counter(row["eligibility"] for row, _ in first)),
+        "interventions": sum(row["interventions"] for row, _ in attempts),
+        "issue_attempt_counts": dict(Counter(issue for _, issues in attempts for issue in issues)),
+        "timing_ms": {name: stats([row.get("timing_ms", {}).get(name) for row, _ in first]) for name in TIMINGS},
+        "measures": {name: measured(name) for name in CRITERIA[case]["measures"]},
+        "cost_usd_micros": stats([row.get("cost_usd_micros") for row, _ in attempts]),
+    }
+
+
+def coverage(case_ids, recorded):
+    """Which scenarios have a clean recorded result. Says nothing about whether they passed."""
+    report = []
+    for case in case_ids:
+        if case in NOT_ATTEMPTED:
+            report.append({"case": case, "status": "not_attempted", "reason": NOT_ATTEMPTED[case]})
+            continue
+        if case in CRITERIA:
+            needed = {(half, name) for half in ("offline", "mac") for name in CRITERIA[case][half]}
+        elif case in ORIGINAL_COVERAGE:
+            half, names = ORIGINAL_COVERAGE[case]
+            needed = {(half, name) for name in names or ()}
+            if names is None and not any(entry[0] == half for entry in recorded[case]):
+                needed = {(half, "any")}
+        else:
+            needed = {("unknown", "no_rules")}
+        missing = sorted(needed - recorded[case])
+        report.append({"case": case, "status": "recorded" if not missing else
+                       "partial" if recorded[case] else "missing",
+                       "missing": [f"{half}:{name}" for half, name in missing]})
+    return {"complete": all(row["status"] in {"recorded", "not_attempted"} for row in report), "cases": report}
+
+
 def replay(case_ids, manifest):
-    groups = defaultdict(list)
+    groups, criteria_groups = defaultdict(list), defaultdict(list)
+    recorded = defaultdict(set)
     trials = defaultdict(list)
     proof_refs = set()
     output_rows = []
@@ -366,8 +527,15 @@ def replay(case_ids, manifest):
         config = tuple(row["configuration"][key] for key in CONFIG)
         condition = None if case in EDIT_CASES else row["scenario"]
         key = (row["tier"], "textedit" if case in EDIT_CASES else "watch", condition, *config)
+        half = layer(row)
+        if case in CRITERIA:
+            key = (case, half, row["scenario"], row["tier"], *config)
+            criteria_groups[key].append((row, issues))
+        else:
+            groups[key].append((row, (first, elapsed, issues)))
+        if half and not issues:
+            recorded[case].add((half, row["scenario"]))
         trials[row["trial"]].append((row["attempt"], case, row["scenario"], key))
-        groups[key].append((row, (first, elapsed, issues)))
         output_rows.append({
             "case": case, "trial": row["trial"], "attempt": row["attempt"], "outcome": row["outcome"],
             "first_failed_predicate": first, "failure_reason": row.get("failure_reason"),
@@ -396,6 +564,8 @@ def replay(case_ids, manifest):
         "schema": SCHEMA, "matrix": [{"case": case, "attempts": by_case[case]} for case in case_ids],
         "attempts": output_rows, "cohorts": cohort_reports, "discrepant_attempts": discrepancies,
         "numerical_gate_met": gate,
+        "criteria_results": [summarize_criteria(key, values) for key, values in sorted(criteria_groups.items())],
+        "coverage": coverage(case_ids, recorded),
     }
 
 
@@ -403,9 +573,10 @@ def schema_info():
     return {
         "manifest": {"schema": SCHEMA, "attempts": []},
         "attempt_fields": {
-            "case": sorted(EDIT_CASES | WATCH_CASES), "trial": "16–64 lowercase hex characters",
+            "case": sorted(EDIT_CASES | WATCH_CASES | CRITERIA.keys()), "trial": "16–64 lowercase hex characters",
             "attempt": "starts at 1 per trial", "tier": [item.value for item in EvidenceTier],
-            "configuration": list(CONFIG), "scenario": list(EDIT_STATES) + ["success", "failure", "cancellation"],
+            "configuration": list(CONFIG), "scenario": list(EDIT_STATES) + ["success", "failure", "cancellation"]
+            + ["or a scenario listed in criteria_cases"],
             "eligibility": ["eligible", "ineligible", "unknown"], "outcome": sorted(OUTCOMES),
             "predicates": sorted(PREDICATES), "evidence": "edit or watch evidence, or null",
             "safety": SAFETY, "interventions": "count", "failure_reason": {key: sorted(values) for key, values in REASONS.items()},
@@ -427,6 +598,25 @@ def schema_info():
             "visible": "continuously visible", "notices": ["job", "status", "channel", "at_ms"],
             "operations": ISOLATION, "revoked_ms": "optional relative time or null",
         },
+        "criteria_configuration_choices": {key: sorted(values) for key, values in CRITERIA_CONFIG.items()},
+        "criteria_failure_reasons": sorted(CRITERION_REASONS),
+        "criteria_cases": {case: {
+            "modes": sorted(spec["modes"]), "zero_counts": spec["zero"], "measures": spec["measures"],
+            "measures_that_may_be_null": sorted(spec["may_be_unknown"]),
+            **{half: {"class": sorted(OFFLINE_PROOFS if half == "offline" else spec["proofs"]),
+                      "scenarios": {name: {"effects": expected,
+                                           "predicates_in_order": scenario_checks(spec, half, name)}
+                                    for name, (expected, _) in spec[half].items()}}
+               for half in ("offline", "mac") if spec[half]},
+        } for case, spec in CRITERIA.items()},
+        "criteria_evidence": {
+            "class": "see criteria_cases", "target": "opaque", "stimulus_ms": "when the tested condition happened",
+            "check": "true or false for each predicate except entry", "counts": "count, or null if not measured",
+            "measures": "number, or null if unknown",
+            "effects": ["target", "effect_id", "dispatched_ms", "approved"],
+            "observations": ["target", "effect_id or null", "observed_ms", "result against the state the case expects: matched, partial or absent"],
+        },
+        "not_attempted": NOT_ATTEMPTED,
         "timebase": "Common monotonic milliseconds relative to the trial start",
     }
 
@@ -443,6 +633,7 @@ def main():
     parser.add_argument("manifest", type=Path, nargs="?")
     parser.add_argument("--schema", action="store_true")
     parser.add_argument("--gate", action="store_true")
+    parser.add_argument("--recorded", action="store_true")
     args = parser.parse_args()
     if not args.schema and args.matrix is None:
         parser.error("supply the acceptance CSV or --schema")
@@ -460,7 +651,8 @@ def main():
         print("Invalid matrix or redacted manifest. See --schema for accepted fields.", file=sys.stderr)
         return 2
     print(json.dumps(report, indent=2, allow_nan=False))
-    return int(bool(report["discrepant_attempts"] or (args.gate and not report["numerical_gate_met"])))
+    return int(bool(report["discrepant_attempts"] or (args.gate and not report["numerical_gate_met"])
+                    or (args.recorded and not report["coverage"]["complete"])))
 
 
 if __name__ == "__main__":

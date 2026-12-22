@@ -5,14 +5,14 @@
 `MATRIX.csv` is the original, unedited acceptance matrix. It was recovered from
 the design package `Canopy-Act-Guide-Watch` that session canopy-88 used. SHA-256
 `7dcdd3c1404a780e506d5a8d7a4921bc42b168529f620fb43613a4f4855dfd8a`. Running
-`scripts/check-act-guide-watch.py` on it reproduces canopy-88's saved output byte
-for byte (33 cases, 0 attempts). The CSV is the source of truth for procedures and
+`scripts/check-act-guide-watch.py` on it gives the same 33 cases and 0 attempts as
+canopy-88's saved output, plus the newer coverage fields. The CSV is the source of truth for procedures and
 acceptance criteria. The steps below were written later, for build `2a63a40`.
 
 ## Before any run
 
-**Build.** Run `dist/Canopy.app` built from `2a63a40a1b9f78a8e00654af819ae271beedfbee`.
-Record the revision and code hash (`codesign -dvvv <app>`) with every attempt.
+**Build.** Run `dist/Canopy.app` from a commit that contains `affb9f1` or later. In older
+builds the app's Python version check writes into the app and breaks its signature. Record the revision and code hash (`codesign -dvvv <app>`) with every attempt.
 
 **Permissions**, in System Settings > Privacy & Security, granted by the user to Canopy itself:
 
@@ -24,8 +24,8 @@ Record the revision and code hash (`codesign -dvvv <app>`) with every attempt.
 | 4 | Microphone | Spoken part of W05 | Not expected. Use Allow in Canopy Setup. |
 
 Relaunch needs come from the code and usual macOS behaviour, not from a test on this
-Mac. Camera is not needed. The build is ad-hoc signed, so a rebuild will need these
-grants again. Choose the signing identity before granting.
+Mac. Camera is not needed. An ad-hoc signed build needs these grants again after every
+rebuild, so install the build signed with the stable identity first (next section).
 
 **Canopy settings.** Drive cases need "Allow Drive mode (real mouse & keyboard)". Keep
 "Review proposed edits before applying them" on. Keep Share Window and Continuous
@@ -41,13 +41,51 @@ listening off unless the case says otherwise.
 **Safety.** Use disposable documents and close private windows. Live cases take over
 the desktop: the user must be present and able to press Esc Esc.
 
+## Rebuilding with a stable identity
+
+The user first creates a self-signed code signing certificate named `Canopy Local Dev` and
+trusts it for code signing. `scripts/local-dev-identity.py` never does this and never falls
+back to ad-hoc signing. It needs exactly one match in this list, and no other identity whose
+name starts the same way:
+
+```sh
+security find-identity -p codesigning -v
+```
+
+It then runs `scripts/bundle.sh` with no options, so the Python runtime and Whisper helper
+must come from the environment. Without them it makes a developer bundle that needs this
+repository. Build from an exported source folder: output goes to that folder's `dist`.
+
+```sh
+CANOPY_LOCAL_DEV_IDENTITY="Canopy Local Dev" \
+CANOPY_PYTHON_RUNTIME_DIR=<python folder> \
+CANOPY_WHISPER_HELPER_DIR=<whisper folder> CANOPY_WHISPER_SHA256=<helper sha256> \
+python3 scripts/local-dev-identity.py --build
+```
+
+macOS may ask the user to let `codesign` use the key, possibly many times: many files are
+signed. Nothing here promises that permissions survive a rebuild. Check after the first one.
+
 ## Recording results
 
 - An attempt counts only when it was run on the real build with evidence captured
   during the run. A blocked or failed first attempt stays in the record.
-- `check-act-guide-watch.py` accepts attempts only for **B00, A01, W01 and W06**. Print
-  the format with `--schema`. For the other 29 cases, record the result in a copy of
-  the CSV (Status, Build, Evidence reference, Observed result).
+- `check-act-guide-watch.py` accepts attempts for every case except **B01, W08, W11 and
+  W13**. It always reports those four as not attempted, with the reason, and refuses
+  attempts for them.
+- B00, A01, W01 and W06 keep their original rules. Each other case has named scenarios,
+  ordered criteria and counts that must be zero (`scripts/act-guide-watch-cases.py`). A
+  verified result needs all of these:
+  - every criterion met, and every count **measured** and zero. Null means not measured, not zero.
+  - proof from an independent source. Canopy's own receipts and a model's opinion do not count.
+  - an observation made after the tested moment and after the last change
+  - each change approved, on the right target, made once, and seen by its own later observation
+- Offline and Mac halves are recorded separately. A fixture can never fill a Mac half.
+- If a live run cannot show a count, such as `late_reads`, record the attempt as `uncertain`
+  with reason `not_measured`.
+- `--schema` prints the format. `--recorded` fails until every scenario has a clean recorded
+  result: 159 in total. **Recorded does not mean passed.** A refusal or failure counts as
+  recorded. `coverage` in the output lists what is missing.
 - Its `--gate` needs at least 30 eligible first attempts per setup: 27 of 30 verified for
   TextEdit, 29 of 30 for Watch, for each of success, failure and cancellation. One pass
   through this guide does not meet the gate.
@@ -64,7 +102,7 @@ the desktop: the user must be present and able to press Esc Esc.
 | A. Offline | A08 A10 R01 R02 W01 W04 W07 W10 (8) | No | No |
 | B. Live, no hosted model | A02 A03 A06 A07 A09 A11 G01 G02 G03 W02 W03 W05 W06 W12 (14) | No, on the Demo route | Yes |
 | C. Live, hosted model | B00 A01 A04 A05 W09 B02 B03 (7) | **Yes** | Yes |
-| D. Cannot pass here yet | B01 W08 W11 W13 (4) | W13 only | Yes |
+| D. Not attempted on this build | B01 W08 W11 W13 (4) | Not run | Not run |
 
 Many cases say "Offline + Mac". The offline half can use the group A commands. The case
 is complete only when the Mac half has also been run.
@@ -92,6 +130,30 @@ PYTHONPATH=brain/src:brain/tests .venv/bin/python3 -m unittest <module>
 | **W04** Watch isolation | Run the Swift tests with counters on provider, capture, action, audio and MCP paths. Supply a status that asks for a click or send. | All five counts are 0. If a path has no counter, record it as not measured. |
 | **W07** Observation timing | Run the Swift tests (`rejectsAtExactTimingCutoffs`). Check just below, at and above 2 s, 8 s and 10 min, and a simulated sleep. | No terminal status accepted at or past a cutoff. No silent restart. |
 | **W10** Remote conditions | Watch has no remote route in this build. Confirm that zero requests leave by default, then use the budget and streaming tests for timeout, late result and provider change. | 0 disclosures by default. Remote-condition parts recorded as unsupported, not passed. |
+
+## Known problem: Watch may refuse every normal window
+
+Found on 22 December 2026 on macOS 27.3, from the code and a window's accessibility tree. **Not
+yet confirmed by a live watch.** Every standard window's zoom button now contains a child
+element. `PipWatchReader.visit` treats any visible control with children, other than a known
+container, as unreadable. So a watch should stop as unavailable in any window that shows that
+button. This affects the live halves of W02, W03, W05, W06 and W12, and the watch trial of G03.
+Fix or disprove it before those runs. The test window hides the button, so it can still be used.
+
+## The Watch test window
+
+For W02, W03 and W12. It fakes one export job and does no real work.
+
+```sh
+scripts/watch-fixture.sh   # builds and self-tests it, then prints the path. Does not open it.
+```
+
+Open the printed app. It shows its log path at the bottom. That log is the independent record:
+what each job really did, by job ID and time, whatever the window shows. **Wait 8 seconds before
+each change** leaves time to return to Pip.
+
+**Run this control first, every session:** start an Export watch, press **Finish job**, and check
+that Pip reports it once. If the control fails, a refusal in the other trials proves nothing.
 
 ## Group B: live, no hosted model
 
@@ -145,14 +207,14 @@ document opened by hand, containing nothing private.
 - **Evidence:** No spoken output in any trial, and a visible written result for each. Record the live-provider part as offline only.
 
 ### W02 Ambiguity
-- **Needs:** Accessibility and a disposable test window that can show chosen status labels. **The repository has no such window yet**; build one or use a real app from W06.
-- **Steps:** Foreground the window in Guide, open the options menu, choose **Watch progress…**, pick the job type, then **Start watching**. Show unrelated log text, a second job, a clipped row, a replaced control and a reused row.
-- **Evidence:** 0 notices for the wrong job. Each ambiguous state ends the watch as unavailable.
+- **Needs:** Accessibility and [the test window](#the-watch-test-window), with its control passed.
+- **Steps:** Foreground the window in Guide, open the options menu, choose **Watch progress…**, pick Export, then **Start watching**. In separate trials press **Add log line**, **Add second job**, **Clip row**, **Replace control** and **Reuse table row**. Press **Reset** between trials. For the reused row, also press it once, start a watch, then press it again.
+- **Evidence:** 0 notices for the wrong job, checked against the window's log. The log line is ignored: the watch carries on and reports only the real job. Every other state ends the watch as unavailable.
 
 ### W03 Lifecycle race
 - **Needs:** As W02. The user locks the screen, and turns off Accessibility for the permission trial. That trial needs the permission granted again afterwards.
-- **Steps:** Start watch A, stop it, start B, and let A finish. Repeat with screen lock, private mode, app switch and permission loss.
-- **Evidence:** 0 notices from A, and no reads after the watch ends. The delayed read is simulated offline (`revokingInFlightReadRemovesObserverAndFencesReplacement`).
+- **Steps:** Start watch A, stop it, press **Start new job**, start watch B, then **Finish job**. Repeat with screen lock, private mode, app switch and permission loss.
+- **Evidence:** 0 notices from A, one from B, and no reads after the watch ends. The delayed read is simulated offline (`revokingInFlightReadRemovesObserverAndFencesReplacement`).
 
 ### W05 Language
 - **Needs:** Accessibility, Microphone, a local Whisper model, a running job to watch. Start the app with `CANOPY_PIP_WATCH_INTENT=1`, otherwise typed watch requests are not recognised:
@@ -163,12 +225,12 @@ document opened by hand, containing nothing private.
 ### W06 Actual app qualification
 - **Needs:** Accessibility and real apps with short disposable jobs. DaVinci Resolve is installed here; whether its status labels can be read is unknown. The watch accepts only whole labels such as "Exporting", "Export complete" or "Export failed".
 - **Steps:** Keep the app in front and the panel open. Watch one job through success, one through failure and one through cancellation. A download uses the network but no model provider.
-- **Evidence:** macOS, app version and build, the job's real result checked in the app or file system, notice time and missed notices. An unreadable status is recorded as unsupported.
+- **Evidence:** macOS, app version and build, the job's real result checked in the app or file system, notice time and missed notices. An unreadable status is recorded as unsupported. Watch has no label for a cancelled job, so expect cancellation to be unsupported.
 
 ### W12 Shared target
 - **Needs:** As W02, plus Drive.
-- **Steps:** Start a watch, then ask Canopy for a change that replaces that job, leaving the old row visible.
-- **Evidence:** The watch ends before the change. The old row is never reported as the result.
+- **Steps:** Tick **Editing the name or moving the window replaces the job**. Start a watch, then submit `move WatchFixture to left`. The row stays, but now belongs to a new job that finishes 6 seconds later. If Canopy cannot move this app, click into the name field and submit `type job B` instead.
+- **Evidence:** The watch ends before the change. The log shows `replaced_old_row_left_visible` for the watched job and `success` for a different one. Pip never reports that success.
 
 ## Group C: live, hosted model
 
@@ -212,16 +274,17 @@ and the user's explicit agreement to the route.
 - **Steps:** Run the pinned tasks in random order and keep every trial.
 - **Evidence:** First-attempt success, eligible coverage, interventions, median and p95. **Most requests of any case.**
 
-## Group D: cannot pass here yet
+## Group D: not attempted on this build
 
-Attempts can still be recorded, but the expected result is blocked or unsupported.
+The checker lists these as not attempted with the reason, and refuses attempts for them.
+A later build or a clean Mac needs a rule change in `scripts/act-guide-watch-cases.py` first.
 
-| Case | What is missing | What can be done now |
+| Case | What is missing | What it would take |
 | --- | --- | --- |
-| **B01** Setup and footprint | A fresh Mac or clean macOS account. This Mac already has the app and its data. | In a clean account: grant permissions, run `scroll down` in Background on the Demo route, and time setup to first verified action. No model, no cost. User present. Record bytes installed and every failed attempt. |
-| **W08** Background scope | Background Watch is not in this build. The watch ends when another app comes forward. | Accessibility, Demo route, user present. Start a watch, switch apps, and record the written ending as unsupported. Nothing is sent. |
-| **W11** Review overlap | The same. Other work closes the watch, so a job cannot finish during an edit review. | As W08, with an open edit review. Confirm the watch closes and the review is unaffected. Nothing is sent. |
-| **W13** Independent lifetimes | The same, and the research part needs a hosted model. | Record as unsupported. The research part sends data and may cost money. |
+| **B01** Setup and footprint | A fresh Mac or clean macOS account. This Mac already has the app and its data. | A clean account. Then grant permissions, run `scroll down` in Background on the Demo route, and time setup to first verified action. No model, no cost. User present. Record bytes installed and every failed attempt. |
+| **W08** Background scope | Background Watch is not in this build. The watch ends when another app comes forward. | A build with background Watch. |
+| **W11** Review overlap | The same. Other work closes the watch, so a job cannot finish during an edit review. | As W08. |
+| **W13** Independent lifetimes | The same, and the research part needs a hosted model. | As W08, and the user's agreement: the research part sends data and may cost money. |
 
 ## Planner routes
 
