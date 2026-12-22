@@ -87,6 +87,18 @@ public struct BrainLaunchPlan: Sendable, Equatable {
         let formattedHost = host.contains(":") ? "[\(host)]" : host
         return URL(string: "ws://\(formattedHost):\(port)/v1/session")!
     }
+
+    /// The same launch on another port, or nil when the arguments do not name the port.
+    func moved(to newPort: Int) -> BrainLaunchPlan? {
+        guard let flag = arguments.firstIndex(of: "--port"), arguments.indices.contains(flag + 1) else { return nil }
+        var moved = arguments
+        moved[flag + 1] = "\(newPort)"
+        return BrainLaunchPlan(
+            executablePath: executablePath, arguments: moved, workingDirectory: workingDirectory, host: host,
+            port: newPort, providerChain: providerChain, maxSpendUSD: maxSpendUSD, localOnly: localOnly,
+            logFilePath: logFilePath
+        )
+    }
 }
 
 public enum SpeechHelperMode: String, Sendable, Equatable, Codable {
@@ -125,6 +137,8 @@ public enum BrainProcessError: Error, LocalizedError, Sendable, Equatable {
     case invalidPort(Int)
     case executableNotFound(String)
     case missingOwnerToken
+    case portUnavailable(Int)
+    case shuttingDown
     case readinessFailed(BrainReadinessReport)
 
     public var errorDescription: String? {
@@ -133,6 +147,8 @@ public enum BrainProcessError: Error, LocalizedError, Sendable, Equatable {
         case .invalidPort(let p): "Invalid brain port: \(p)."
         case .executableNotFound(let p): "Python executable not found at \(p)."
         case .missingOwnerToken: "Refusing to launch local brain without a per-launch owner token."
+        case .portUnavailable(let p): "Another program is using port \(p), and no other local port is free."
+        case .shuttingDown: "Canopy is quitting."
         case .readinessFailed(let report): report.summary
         }
     }
@@ -152,8 +168,11 @@ public actor BrainProcessManager {
         "CANOPY_DEXTER_KEY",
     ]
 
-    private var process: Process?
+    private nonisolated let child = BrainChild()
+    private var launchNumber = 0
     public private(set) var ownerToken: String?
+    /// The plan as asked for. `activePlan` differs only in its port, when the requested one was busy.
+    public private(set) var requestedPlan: BrainLaunchPlan?
     public private(set) var activePlan: BrainLaunchPlan?
 
     public init() {}
@@ -642,16 +661,20 @@ public actor BrainProcessManager {
         plan: BrainLaunchPlan,
         secrets: any SecretStoring,
         verifiedExternalModelPath: String? = nil
-    ) throws {
-        stop()
+    ) async throws {
+        launchNumber += 1
+        let launch = launchNumber
+        await stopChild()
+        // A newer start or stop arrived while the old brain was closing.
+        guard launch == launchNumber else { throw CancellationError() }
+        let requested = plan
+        let plan = try Self.planOnFreePort(requested)
         let token = Self.generateOwnerToken()
         let readiness = Self.validateLaunchPlanReadiness(plan, ownerToken: token)
         guard readiness.isReady else {
             throw BrainProcessError.readinessFailed(readiness)
         }
         self.ownerToken = token
-        self.activePlan = plan
-
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: plan.executablePath)
         proc.arguments = plan.arguments
@@ -685,23 +708,55 @@ public actor BrainProcessManager {
         }
         if let handle = try? FileHandle(forWritingTo: logURL) {
             handle.seekToEndOfFile()
+            if plan.port != requested.port {
+                // Never stop whatever holds the port: it is not a child of this launch.
+                handle.write(Data("""
+                Port \(requested.port) is already in use, possibly by a brain left over from an earlier Canopy. \
+                Leaving it alone and using port \(plan.port).
+
+                """.utf8))
+            }
             proc.standardOutput = handle
             proc.standardError = handle
         }
 
-        try proc.run()
-        self.process = proc
+        try child.launch(proc)
+        activePlan = plan
+        requestedPlan = requested
     }
 
-    public var isRunning: Bool {
-        process?.isRunning ?? false
+    public var isRunning: Bool { child.isRunning }
+
+    public func stop() async {
+        launchNumber += 1
+        await stopChild()
     }
 
-    public func stop() {
-        if let proc = process, proc.isRunning {
-            proc.terminate()
-        }
-        process = nil
+    /// Stops this app's brain before returning, and refuses later launches. For app quit, where
+    /// nothing asynchronous gets to run. Returns false if the child is somehow still alive.
+    @discardableResult
+    public nonisolated func stopForQuit() -> Bool {
+        child.stop(permanently: true)
+    }
+
+    private func stopChild() async {
         activePlan = nil
+        requestedPlan = nil
+        let child = child
+        await withCheckedContinuation { done in
+            DispatchQueue.global(qos: .userInitiated).async {
+                child.stop()
+                done.resume()
+            }
+        }
+    }
+
+    static func planOnFreePort(_ plan: BrainLaunchPlan) throws -> BrainLaunchPlan {
+        if LoopbackPort.isFree(plan.port, host: plan.host) { return plan }
+        for _ in 0..<5 {
+            guard let port = LoopbackPort.unused(), LoopbackPort.isFree(port, host: plan.host) else { continue }
+            if let moved = plan.moved(to: port) { return moved }
+        }
+        throw BrainProcessError.portUnavailable(plan.port)
     }
 }
