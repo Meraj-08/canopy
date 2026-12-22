@@ -203,10 +203,18 @@ struct OnboardingPictureTests {
     }
 
     @Test func longNamesKeepTheirButtons() throws {
-        var choices = Example.choices
-        choices[0].row.name = "Qwen3-VL 235B A22B Thinking with LM Studio"
-        choices[1].row.name = "मेरे मैक पर चलने वाला हिंदी मॉडल"
-        try picture("2-model-long-names", model(.init(search: .found(choices))))
+        let models = OnboardingModels(search: .found([
+            .init(row: ModelRow(id: "lm-studio", name: "Qwen3-VL 235B A22B Thinking with LM Studio",
+                                state: .found), kind: .local),
+            .init(row: ModelRow(id: "hindi", name: "मेरे मैक पर चलने वाला हिंदी मॉडल",
+                                state: .notRunning), kind: .local)
+        ]))
+        #expect(models.companiesToAsk.isEmpty)
+        for choice in models.choices {
+            #expect(choice.row.company == nil)
+            #expect(choice.detail == "Stays on this Mac. Free.")
+        }
+        try picture("2-model-long-names", model(models))
     }
 }
 
