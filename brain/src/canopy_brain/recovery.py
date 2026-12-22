@@ -14,6 +14,7 @@ from .goal_check import (activation_targets, activation_verdict, allows_textedit
                          document_insertion, document_readback_matches, goal_activation_requirement,
                          normalize_app, receipt, requests_document, verify_goal)
 from .guardrails import PromptInjectionGuard
+from .instant import open_conflicts_with_request
 from .protocol import AXElement
 from .providers import ImageRouteError, ModelRouter
 from .streaming_risk import StreamingRiskPipeline
@@ -422,6 +423,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 if cmd is None:
                     return finish("blocked", "Empty plan")
                 destination = normalize_app(cmd)
+                if cmd.kind == K.OPEN and open_conflicts_with_request(goal, cmd.args["target"]):
+                    return finish("blocked", "Which app should I open? Please name only that app.")
                 # Mixed tasks may return to another app. A once-only activation
                 # request must verify its existing receipts before any repeat.
                 repeated_open = cmd.kind == K.OPEN and (destination == app or activate_each_once) and any(
