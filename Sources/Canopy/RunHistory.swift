@@ -1,14 +1,53 @@
+import Foundation
 import CanopyEngine
 import SwiftUI
 
+extension RunReceipt {
+    var outcomeText: String {
+        switch phase {
+        case .complete: "Task completed"
+        case .stopped: "Task stopped"
+        case .uncertain: "Task needs attention"
+        case .blocked: "Task could not start"
+        default: "Task recorded"
+        }
+    }
+
+    var durationText: String {
+        if durationMS < 1_000 {
+            return "\(durationMS) ms"
+        }
+        return String(format: "%.1f s", Double(durationMS) / 1_000)
+    }
+
+    var costText: String {
+        guard let cost else { return "Not recorded" }
+        return String(format: "$%.4f", Double(cost.microUSD) / 1_000_000)
+    }
+
+    var modelText: String {
+        route?.model ?? "Not recorded"
+    }
+
+    var activityText: String {
+        let actionWord = actions == 1 ? "action" : "actions"
+        let observationWord = observations == 1 ? "observation" : "observations"
+        return "\(actions) \(actionWord), \(observations) \(observationWord)"
+    }
+}
+
 @MainActor
-private final class HistoryModel: ObservableObject {
+final class RunHistoryModel: ObservableObject {
     @Published var receipts = [RunReceipt]()
     @Published var unresolved = [UnresolvedEffectRecord]()
     @Published var notice = ""
     @Published var exportText = ""
     @Published var confirmClear = false
-    private let archive = ReceiptArchive()
+    let archive: ReceiptArchive
+
+    init(archive: ReceiptArchive = ReceiptArchive()) {
+        self.archive = archive
+    }
 
     func refresh() {
         do {
@@ -46,54 +85,37 @@ private final class HistoryModel: ObservableObject {
 }
 
 struct RunDetails: View {
-    @StateObject private var model = HistoryModel()
+    @StateObject private var model = RunHistoryModel()
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Saved run history").font(.title2.bold())
-            Text("Timings and outcomes saved by earlier versions of Canopy.").foregroundStyle(.secondary)
+            Text("What Canopy did").font(.title2.bold())
+            Text("Tasks saved on this Mac.").foregroundStyle(.secondary)
             if !model.notice.isEmpty { Text(model.notice).textSelection(.enabled) }
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     ForEach(model.receipts, id: \.id) { receipt in
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {
-                                Text(receipt.phase.rawValue.capitalized).bold()
+                                Text(receipt.outcomeText).bold()
                                 Spacer()
-                                Text("\(receipt.actions) actions · \(receipt.observations) observations")
+                                Text(receipt.durationText).monospacedDigit()
                             }
-                            Text(receipt.summary).font(.caption)
-                            Text("Dispatch · " + (receipt.dispatchCertainty?.rawValue ?? "unspecified"))
-                                .font(.caption).foregroundStyle(.secondary)
-                            if let route = receipt.route {
-                                Text("Route · \(route.role.rawValue) \(route.id)").font(.caption)
+                            Text(receipt.activityText).font(.caption).foregroundStyle(.secondary)
+                            HStack {
+                                Text("Cost: \(receipt.costText)")
+                                Text("Model: \(receipt.modelText)")
                             }
-                            if let cost = receipt.cost {
-                                Text("Cost · \(cost.microUSD) microUSD").font(.caption)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            DisclosureGroup("Technical details") {
+                                Text("Record: \(receipt.id.uuidString)")
+                                    .font(.caption.monospaced())
+                                    .textSelection(.enabled)
                             }
-                            if let issue = receipt.issue {
-                                Text("Diagnostic · " + issue.rawValue).font(.caption).foregroundStyle(.secondary)
-                            }
-                            Grid(alignment: .leading, horizontalSpacing: 16) {
-                                GridRow {
-                                    Text("Step")
-                                    Text("Status")
-                                    Text("Actions")
-                                    Text("Waiting")
-                                    Text("Total")
-                                }.foregroundStyle(.secondary)
-                                ForEach(receipt.goals, id: \.index) { goal in
-                                    GridRow {
-                                        Text("\(goal.index)")
-                                        Text(goal.phase.rawValue)
-                                        Text("\(goal.actions)")
-                                        Text("\(goal.waitingMS) ms")
-                                        Text("\(goal.durationMS) ms")
-                                    }
-                                }
-                            }.monospacedDigit()
                         }
+                        .padding(.vertical, 6)
                         Divider()
                     }
                 }.padding(.trailing, 8)
