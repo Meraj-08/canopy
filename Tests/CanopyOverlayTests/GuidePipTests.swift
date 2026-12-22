@@ -24,6 +24,8 @@ struct GuidePipPlacementTests {
 @MainActor
 struct GuidePipLifetimeTests {
     @Test func negativeOriginAndDisplayMoveInvalidateTheOldCue() throws {
+        let started = ContinuousClock.now
+        defer { print("G01 move", started.duration(to: .now)) }
         let state = OverlayRenderState()
         let identity = UUID()
         let primary = CGRect(x: 0, y: 0, width: 800, height: 600)

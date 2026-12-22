@@ -1,6 +1,6 @@
 # Act, Guide and Watch: run guide for the 33 cases
 
-**No live case has been attempted yet.** This guide prepares them. It is not evidence.
+**No live case has been attempted yet.** This guide prepares them. It is not evidence. See [offline fixture results and limitations](OFFLINE.md) for the separate offline observations.
 
 `MATRIX.csv` is the original, unedited acceptance matrix. It was recovered from
 the design package `Canopy-Act-Guide-Watch` that session canopy-88 used. SHA-256
