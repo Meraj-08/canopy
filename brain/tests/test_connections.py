@@ -104,6 +104,20 @@ class Connections(unittest.IsolatedAsyncioTestCase):
             if call.args[0] in {"ollama", "gemini", "vllm", "lms"}:
                 self.assertEqual(call.kwargs["path"], "/usr/bin:/bin")
 
+    async def test_api_catalog_excludes_realtime_and_never_replaces_retired_choice(self):
+        item = next(entry for entry in c.catalog.MODEL_CATALOG if entry.vendor == "openai" and not entry.realtime)
+        catalog = [replace(item, spec="openai:current"), replace(item, spec="openai:retired"),
+                   replace(item, spec="openai:audio", realtime=True)]
+        with patch.object(c.catalog, "MODEL_CATALOG", catalog), \
+             patch.object(c.catalog, "UNAVAILABLE", {"openai:retired"}, create=True):
+            for saved in ("openai:retired", "openai:audio", "openai-realtime:audio", "openai:current"):
+                _, rows = await self.scan(saved_api_model=saved, stored_keys={"openai-api": True})
+                row = rows["openai-api"]
+                self.assertEqual(row.models, ("current",))
+                self.assertEqual(row.code, "key_unverified" if saved == "openai:current" else "model_unavailable")
+                self.assertIsNone(row.provider_spec)
+                self.assertFalse(row.usable)
+
     async def test_local_scope_and_ranking(self):
         self.responses[11434] = httpx.Response(200, json={"data": [
             {"id": "a-cloud"}, {"id": "z:7b"}, {"id": "remote", "remote_host": "elsewhere"}]})

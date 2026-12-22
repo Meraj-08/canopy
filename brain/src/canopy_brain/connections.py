@@ -16,6 +16,7 @@ import httpx
 
 from . import subscription, subscription_antigravity as agy, subscription_codex as codex
 from . import subscription_claude as claude, subscription_grok as grok
+from .egress import catalog
 from .provider_routes import Billing, Identity, Route, RouteRequest, discover_routes, select_route
 
 
@@ -110,10 +111,22 @@ async def _local(route: Route, verified: Sequence[str], env: dict[str, str]) -> 
     return row.status("local_unverified", "Check that this chat model runs entirely on this Mac.")
 
 
-def _key(route: Route, stored: bool | None) -> Connection:
+def _key(route: Route, stored: bool | None, saved: str | None) -> Connection:
     recipient = _RECIPIENT[route.provider]
     name = {"gemini": "Gemini", "openrouter": "OpenRouter"}.get(route.provider, recipient)
-    row = Connection(route.id, f"{name} API", recipient, False, key_stored=stored)
+    # Only offer the reviewed catalog with retirement metadata. Older builds
+    # can report key presence but must not revive obsolete model IDs.
+    retired = getattr(catalog, "UNAVAILABLE", None)
+    models = tuple(entry.spec.partition(":")[2] for entry in catalog.MODEL_CATALOG
+                   if retired is not None and not entry.realtime and not entry.local
+                   and entry.vendor == route.provider and entry.spec not in retired)
+    row = Connection(route.id, f"{name} API", recipient, False, key_stored=stored, models=models)
+    if saved is not None:
+        vendor, _, model = saved.partition(":")
+        if vendor.removesuffix("-realtime").removesuffix("-live") == route.provider and (
+            vendor != route.provider or model not in models
+        ):
+            return row.status("model_unavailable", "Your saved model is unavailable. Choose a new model.")
     if stored is None:
         return row.status("key_unknown", "Canopy hasn’t confirmed whether a key is saved.")
     if not stored:
@@ -273,11 +286,14 @@ async def discover_connections(
     *, check_online: str | None = None, managed_billing: bool = False,
     stored_keys: Mapping[str, bool] | None = None,
     verified_local: Mapping[str, Sequence[str]] | None = None,
+    saved_api_model: str | None = None,
 ) -> ConnectionReport:
     """Check at most one approved online destination. Inputs contain metadata only."""
     if check_online is not None and check_online not in _CHECKABLE:
         raise ValueError
     if type(managed_billing) is not bool or (managed_billing and not check_online):
+        raise ValueError
+    if saved_api_model is not None and (not isinstance(saved_api_model, str) or ":" not in saved_api_model):
         raise ValueError
     keys = {} if stored_keys is None else stored_keys
     local = {} if verified_local is None else verified_local
@@ -294,7 +310,9 @@ async def discover_connections(
     env["PATH"] = os.pathsep.join(p for p in env.get("PATH", "").split(os.pathsep) if os.path.isabs(p)) or "/usr/bin:/bin"
     probes = [_local(r, local.get(r.id, ()), env) for r in routes if r.identity is Identity.LOCAL]
     probes.extend(_subscription(r, check_online, managed_billing, env) for r in routes if r.id in _NAMES)
-    rows = tuple(await asyncio.gather(*probes)) + tuple(_key(r, keys.get(r.id)) for r in routes if r.id in api_ids)
+    rows = tuple(await asyncio.gather(*probes)) + tuple(
+        _key(r, keys.get(r.id), saved_api_model) for r in routes if r.id in api_ids
+    )
     recommended = next((r.route_id for r in rows if r.usable), None)
     return ConnectionReport("ready" if recommended else "no_model", recommended, rows)
 
