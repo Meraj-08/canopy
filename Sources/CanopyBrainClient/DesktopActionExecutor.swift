@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon.HIToolbox
 
 /// A submission binds to a process and an AX window, never just a bundle name.
 /// A missing window can identify an app for Open but cannot authorize field edits.
@@ -80,6 +81,10 @@ public final class DesktopActionExecutor {
     private var app: NSRunningApplication?
     private var window: AXUIElement?
     private var focused: AXUIElement?
+    private var approvedActionID: String?
+    /// Tests only. The shared broker owns the user's real writer lock and journal.
+    var isolatedBroker: ExecutionBroker?
+    private var inputTargets: (grant: ExecutionBroker.Grant?, controls: [AXUIElement]) = (nil, [])
     private var createdDocument: (window: AXUIElement, field: AXUIElement)?
     private var handles: [Int: AXUIElement] = [:]
     private var states: [Int: Int] = [:]
@@ -89,6 +94,11 @@ public final class DesktopActionExecutor {
     public private(set) var captureHeld = false
     public private(set) var scopeRevoked = false
     public private(set) var hasSecureControl = false
+    /// A control mentions a password or private content. The window stays
+    /// usable, but no image, voice context or note may be taken from it.
+    private var hasSensitiveWord = false
+    public var hasSensitiveContent: Bool { hasSecureControl || hasSensitiveWord }
+    private var sameLabel: [Int: AXWindowScan<AXUIElement>.Group] = [:]
     public private(set) var mediaRequirement: MediaRequirement = .axSufficient
     public private(set) var boundScope: WindowCaptureScope?
 
@@ -355,7 +365,7 @@ public final class DesktopActionExecutor {
     }
 
     public func captureScope() -> WindowCaptureScope? {
-        guard !requiresHuman, !captureHeld, !scopeRevoked, !hasSecureControl, !invalidated, !visualHold, let app, let window, let bundle = app.bundleIdentifier, !app.isTerminated,
+        guard !requiresHuman, !captureHeld, !scopeRevoked, !hasSensitiveContent, !invalidated, !visualHold, let app, let window, let bundle = app.bundleIdentifier, !app.isTerminated,
               documentMatches(window), bindingMatches(root: AXUIElementCreateApplication(app.processIdentifier), window: window)
         else { return nil }
         return WindowCaptureScope.focused(pid: app.processIdentifier, bundle: bundle, observedWindow: window)
@@ -476,6 +486,8 @@ public final class DesktopActionExecutor {
         selectedTabs.removeAll()
         requiresHuman = false
         hasSecureControl = false
+        hasSensitiveWord = false
+        sameLabel.removeAll()
         scopeRevoked = false
         boundScope = nil
         let previousSnapshots = snapshots
@@ -522,19 +534,10 @@ public final class DesktopActionExecutor {
         let current = readSurface(root: root, window: win, pid: target.processIdentifier)
         surface = current
         if previousScope != current { scopeID = UUID() }
-        let deadline = ContinuousClock.now + .milliseconds(450)
-        var layer = transientLayer(root: root, window: win)
-        let scan = AXTraversal.scan([layer.0 ?? win], withinBudget: { .now < deadline }, children: children)
-        // Some apps expose the transient only in their ordinary child tree.
-        let discovered = scan.nodes.filter { node in
-            isTransient(node) && node.bool("AXHidden") != true
-                && AXTreeCrawler.frameAttribute(node).map { !$0.isEmpty } == true
-        }
-        if layer.1 != .ambiguous, !discovered.isEmpty {
-            layer = AXActiveLayer.select(discovered + [layer.0].compactMap { $0 }) {
-                self.path($1, through: $0) != nil
-            }
-        }
+        let deadline = ContinuousClock.now + .milliseconds(generalActions ? 700 : 450)
+        let scanLimit = generalActions ? Self.generalScanLimit : 160
+        let scan = AXTraversal.scan([win], limit: scanLimit, withinBudget: { .now < deadline }, children: children)
+        let layer = transientLayer(root: root, window: win, observed: scan, deadline: deadline)
         activeLayer = layer.0
         if let activeLayer {
             layerPath = path(activeLayer, through: win)
@@ -543,13 +546,11 @@ public final class DesktopActionExecutor {
         layerStatus = layer.1
         let selectedScan: AXTraversal<AXUIElement>
         if let active = layer.0, scan.nodes.first != active {
-            selectedScan = AXTraversal.scan([active], withinBudget: { .now < deadline }, children: children)
+            selectedScan = AXTraversal.scan([active], limit: scanLimit, withinBudget: { .now < deadline },
+                                            children: children)
         } else {
             selectedScan = scan
         }
-        let visible = layer.1 != .ambiguous ? selectedScan.nodes.filter {
-            path($0, through: layer.0 ?? win) != nil
-        } : []
         for element in scan.nodes {
             if let selected = tabSelection(element, role: element.string(kAXRoleAttribute)) {
                 selectedTabs[element] = selected
@@ -558,14 +559,15 @@ public final class DesktopActionExecutor {
         if previousScope == current && selectedTabs.contains(where: { tab, selected in
             previousTabs[tab].map { $0 != selected } == true
         }) { scopeID = UUID() }
-        let controls = visible.filter {
-            let role = $0.string(kAXRoleAttribute)
-            return !$0.sensitive &&
-                (AXTreeCrawler.interactiveRoles.contains(role) || ["AXScrollArea", "AXScrollBar"].contains(role))
-        }
-        let names = controls.map { label($0) }
-        let counts = Dictionary(grouping: names, by: \.self).mapValues(\.count)
-        let status = layer.1 == .complete ? selectedScan.status : layer.1
+        let found = AXWindowScan(selectedScan, root: layer.1 != .ambiguous ? layer.0 ?? win : nil, bundle: bundle,
+                                 general: generalActions, reader: reader, label: label, withinBudget: { .now < deadline })
+        // The Brain reads at most this many. Names are still compared across all.
+        let allControls = found.controls
+        let controls = Array(allControls.prefix(Self.generalControlLimit))
+        hasSensitiveWord = !found.worded.isEmpty
+        let listed: AXScanStatus = selectedScan.status == .complete && controls.count < allControls.count
+            ? .truncated : selectedScan.status
+        let status = layer.1 == .complete ? listed : layer.1
         scanStatus = status
         let layerRole = activeLayer?.string(kAXRoleAttribute)
         let sameContext = previousScope == current && previousTabs == selectedTabs && previousLayer == layer.0
@@ -578,14 +580,16 @@ public final class DesktopActionExecutor {
             return nextReference
         }
         var elements: [AXElementSnapshot] = []
-        for element in visible {
-            let role = element.string(kAXRoleAttribute)
-            if element.sensitive {
+        for finding in found.findings {
+            let element: AXUIElement
+            switch finding {
+            case .blocked:
                 hasSecureControl = true
                 continue
+            case .human(let node), .other(let node), .control(let node): element = node
             }
-            if role == kAXStaticTextRole && (AXControlPolicy.humanCheck(in: element.string(kAXValueAttribute))
-                    || AXControlPolicy.humanCheck(in: label(element))) {
+            let role = element.string(kAXRoleAttribute)
+            if case .human = finding {
                 requiresHuman = true
                 hasSecureControl = true
                 let marker = AXElementSnapshot(ref: nextReference, role: role, label: "Human verification",
@@ -612,12 +616,17 @@ public final class DesktopActionExecutor {
                 let frame = AXTreeCrawler.frameAttribute(element) ?? .zero
                 let name = label(element)
                 let ref = reference(for: element, role: role, label: name)
-                let snapshot = AXElementSnapshot(
+                let group = found.groups[name]
+                var snapshot = AXElementSnapshot(
                     ref: ref, role: role, label: name,
                     frame: [frame.minX, frame.minY, frame.width, frame.height],
                     enabled: element.bool(kAXEnabledAttribute) != false, focused: element == focused,
-                    ambiguous: !name.isEmpty && counts[name, default: 0] > 1
+                    ambiguous: group != nil
                 )
+                if generalActions, let group {
+                    snapshot.sameLabel = group.place(of: element)
+                    sameLabel[ref] = group
+                }
                 handles[ref] = element
                 ancestry[ref] = path(element, through: layer.0 ?? win)
                 snapshots[ref] = snapshot
@@ -633,10 +642,9 @@ public final class DesktopActionExecutor {
                 elements.append(presentationStates[ref]?.shortcutObservation(wire) ?? wire)
             }
         }
-        if !hasSecureControl, WindowCaptureScope.containsSecureControl(in: elements) {
-            hasSecureControl = true
-        }
-        if !requiresHuman, !hasSecureControl {
+        if found.blocked { hasSecureControl = true }
+        // Without a scope there is no image of this window.
+        if !requiresHuman, !hasSensitiveContent {
             let fresh = WindowCaptureScope.focused(pid: target.processIdentifier, bundle: bundle, observedWindow: win)
             boundScope = fresh?.revalidatedAXScope(
                 previous: previousCapture,
@@ -675,6 +683,24 @@ public final class DesktopActionExecutor {
         return (nodes, count > limit ? .truncated : .complete)
     }
 
+    private var reader: AXNodeReader<AXUIElement> {
+        .init(text: { $0.string($1) }, frame: { AXTreeCrawler.frameAttribute($0) },
+              parent: {
+                  AXUIElementSetMessagingTimeout($0, 0.04)
+                  return $0.element(kAXParentAttribute)
+              }, children: children, acceptsText: { $0.acceptsText })
+    }
+
+    /// Look at the window again and require the same controls with the same
+    /// name, in the same order, places and surroundings.
+    private func sameLabelUnchanged(_ ref: Int, bundle: String, window: AXUIElement) -> Bool {
+        guard let before = sameLabel[ref], let name = snapshots[ref]?.label else { return snapshots[ref]?.ambiguous != true }
+        let deadline = ContinuousClock.now + .milliseconds(700)
+        let root = activeLayer ?? window
+        return AXWindowScan.again(root, bundle: bundle, limit: Self.generalScanLimit, reader: reader, label: label,
+                                  withinBudget: { .now < deadline }).keeps(before, named: name)
+    }
+
     private func path(_ element: AXUIElement?, through ancestor: AXUIElement? = nil) -> [AXUIElement]? {
         var current = element
         var chain: [AXUIElement] = []
@@ -688,26 +714,62 @@ public final class DesktopActionExecutor {
     }
 
     private func isTransient(_ element: AXUIElement) -> Bool {
-        let role = element.string(kAXRoleAttribute)
-        return ["AXSheet", "AXDialog", "AXPopover", "AXMenu"].contains(role)
-            || ["AXDialog", "AXSystemDialog", "AXPopover"].contains(element.string(kAXSubroleAttribute))
-            || element.bool(kAXModalAttribute) == true
+        transientRole { element.read($0) } ?? true
     }
 
-    private func transientLayer(root: AXUIElement, window: AXUIElement) -> (AXUIElement?, AXScanStatus) {
-        let focusPath = path(root.element(kAXFocusedUIElementAttribute)) ?? []
-        let direct = children(window, limit: 160)
-        let shownMenus = ([root, window] + focusPath).compactMap { $0.element("AXShownMenuUIElement") }
-        let sheets = window.read("AXSheets") as? [AXUIElement] ?? []
-        let directLayers = direct.nodes.filter { node in
-            guard isTransient(node), node.bool("AXHidden") != true else { return false }
-            let frame = AXTreeCrawler.frameAttribute(node)
-            return frame.map { !$0.isEmpty } ?? false
+    private func transientRole(read: (String) -> CFTypeRef?) -> Bool? {
+        guard let role = read(kAXRoleAttribute) as? String, !role.isEmpty else { return nil }
+        let dialogs = ["AXDialog", "AXSystemDialog", "AXPopover", "AXApplicationDialog", "AXApplicationAlertDialog"]
+        return role == "AXSheet" || role == "AXMenu" || dialogs.contains(role)
+            || dialogs.contains(read(kAXSubroleAttribute) as? String ?? "")
+            || (read(kAXModalAttribute) as? NSNumber)?.boolValue == true
+    }
+
+    private func transientLayer(root: AXUIElement, window: AXUIElement,
+                                observed: AXTraversal<AXUIElement>? = nil,
+                                deadline: ContinuousClock.Instant? = nil) -> (AXUIElement?, AXScanStatus) {
+        let deadline = deadline ?? ContinuousClock.now + .milliseconds(generalActions ? 700 : 450)
+        // Optional attributes may be absent. AX failures (including messaging
+        // timeouts) must never be taken as evidence that a layer is absent.
+        var failed = false
+        func read(_ node: AXUIElement, _ key: String) -> CFTypeRef? {
+            var value: CFTypeRef?
+            switch AXUIElementCopyAttributeValue(node, key as CFString, &value) {
+            case .success: return value
+            case .attributeUnsupported, .noValue: return nil
+            default: failed = true; return nil
+            }
         }
-        let candidates = ([window] + focusPath).filter(isTransient) + directLayers + sheets + shownMenus
-        let layer = AXActiveLayer.select(candidates) { self.path($1, through: $0) != nil }
-        if layer.1 == .complete && direct.status == .unavailable { return (layer.0, .unavailable) }
-        return layer
+        func element(_ node: AXUIElement, _ key: String) -> AXUIElement? {
+            guard let value = read(node, key) else { return nil }
+            guard CFGetTypeID(value) == AXUIElementGetTypeID() else { failed = true; return nil }
+            return (value as! AXUIElement)
+        }
+        var focusPath: [AXUIElement] = []
+        var next = element(root, kAXFocusedUIElementAttribute)
+        while let node = next, node != root {
+            guard focusPath.count < 24, !focusPath.contains(node), .now < deadline else { return (nil, .truncated) }
+            focusPath.append(node)
+            if node == window { break }
+            next = element(node, kAXParentAttribute)
+        }
+        let shownMenus = ([root, window] + focusPath).compactMap { element($0, "AXShownMenuUIElement") }
+        let sheets = read(window, "AXSheets") as? [AXUIElement] ?? []
+        let result = AXActiveLayer.recheck(window, focusPath: focusPath, attached: sheets + shownMenus,
+            observed: observed, limit: generalActions ? Self.generalScanLimit : 160,
+            withinBudget: { !failed && !Task.isCancelled && .now < deadline },
+            children: children, isTransient: { node in
+                guard let transient = transientRole(read: { read(node, $0) }) else {
+                    failed = true
+                    return false
+                }
+                return transient
+            }, visible: { node in
+                if (read(node, "AXHidden") as? NSNumber)?.boolValue == true { return false }
+                guard let frame = AXTreeCrawler.frameAttribute(node) else { failed = true; return false }
+                return !frame.isEmpty
+            }, contains: { self.path($1, through: $0) != nil })
+        return failed ? (nil, .unavailable) : result
     }
 
     private func tabSelection(_ element: AXUIElement, role: String) -> Bool? {
@@ -743,13 +805,10 @@ public final class DesktopActionExecutor {
               root.element(kAXFocusedUIElementAttribute) == focused else { return false }
         let current = transientLayer(root: root, window: window)
         guard layerStatus == .complete, current.1 == .complete else { return false }
-        if current.0 == activeLayer { return true }
-        // A nested popover may be visible in the window's subtree without
-        // being published as a separate root or containing keyboard focus.
-        guard current.0 == nil, let activeLayer, let layerPath, let layerFrame else { return false }
-        return path(activeLayer, through: window) == layerPath
-            && activeLayer.bool("AXHidden") != true
-            && AXTreeCrawler.frameAttribute(activeLayer) == layerFrame
+        guard current.0 == activeLayer else { return false }
+        guard let activeLayer else { return true }
+        return path(activeLayer, through: window) == layerPath &&
+            activeLayer.bool("AXHidden") != true && AXTreeCrawler.frameAttribute(activeLayer) == layerFrame
     }
 
     public func holdForVisualInspection() {
@@ -886,6 +945,18 @@ public final class DesktopActionExecutor {
     package var reviewGesture: (@MainActor (GesturePreview) async -> Bool)?
     package var passiveOverlayID: (@MainActor () -> UInt32?)?
     package var gestureConsent: (@MainActor () -> Bool)?
+
+    /// On only when both sides agreed to general actions for this session.
+    package static func allowsGeneralActions(requested: Bool, granted: Bool, paired: Bool,
+                                             integration: BrainIntegrationMode) -> Bool {
+        requested && granted && !paired && integration == .canopyUsesPlanner
+    }
+
+    package var generalActions = false
+    /// Asks the user about one risky input. Absent means approvals are off.
+    package var confirmAction: (@MainActor (ActionConfirmation, @escaping @MainActor () -> Bool) async -> Bool)?
+    private static let generalScanLimit = 400
+    private static let generalControlLimit = 160
 
     private func performReviewed(_ action: DesktopAction, authority: LiveExecutionAuthority,
                                  window: AXUIElement, stillCurrent: () -> Bool) async -> DesktopResult {
