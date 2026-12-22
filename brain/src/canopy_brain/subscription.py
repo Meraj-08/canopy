@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+import time
 from collections.abc import Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from importlib import import_module
@@ -19,10 +20,16 @@ SUBSCRIPTION_ROUTES = frozenset(
 class SubscriptionError(RuntimeError):
     """A provider-independent failure. Details must exclude provider payloads and secrets."""
 
-    def __init__(self, code: str, detail: str) -> None:
+    def __init__(self, code: str, detail: str, *, reset_at: int | None = None) -> None:
         super().__init__(detail)
         self.code = code
         self.detail = detail
+        # RouteEvidence uses integer Unix seconds. Never guess units from a
+        # provider string or treat a millisecond epoch as a displayable date.
+        self.reset_at = (
+            reset_at if code == "quota_exhausted" and type(reset_at) is int
+            and time.time() < reset_at < 253402300800 else None
+        )
 
 
 class SubscriptionAdapter(Protocol):
