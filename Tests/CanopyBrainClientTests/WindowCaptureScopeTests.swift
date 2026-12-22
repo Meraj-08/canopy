@@ -12,6 +12,8 @@ struct WindowCaptureScopeTests {
     }
 
     @Test func scopedImagePointMapsCropAndPaddingAtANegativeDisplayOrigin() {
+        let started = ContinuousClock.now
+        defer { print("G01 crop", started.duration(to: .now)) }
         let crop = CGRect(x: 50, y: 30, width: 600, height: 400)
         let size = CGSize(width: 1_200, height: 800)
         let expected = CGPoint(x: frame.minX + 250, y: frame.minY + 130)
@@ -58,6 +60,18 @@ struct WindowCaptureScopeTests {
         #expect(scope.match(unrelated + [candidate], filter: filter) == 4)
         #expect(scope.match([candidate, candidate], filter: filter) == nil)
         #expect(scope.match([], filter: filter) == nil)
+    }
+
+    @Test func movingNeighborAndOverlayNeverBecomeCaptureTargets() {
+        let filter = CapturePrivacyFilter()
+        for offset in [0.0, 100.0, -50.0] {
+            let neighbor = WindowCaptureScope.Candidate(pid: 12, bundle: "test.neighbor",
+                bounds: frame.offsetBy(dx: offset, dy: 0), layer: 0)
+            let overlay = WindowCaptureScope.Candidate(pid: 13, bundle: "test.overlay",
+                bounds: frame, layer: 8)
+            #expect(scope.match([neighbor, overlay, candidate], filter: filter) == 2)
+            #expect(scope.match([neighbor, overlay], filter: filter) == nil)
+        }
     }
 
     @Test func targetAndExclusionRulesAreMandatory() {
