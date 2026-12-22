@@ -160,6 +160,8 @@ def match_instant_command(
     if 1 < len(parts) <= 4:
         chain = []
         for part in parts:
+            if chain and _resolve_app(part):
+                part = "open " + part
             match = match_instant_command(part)
             if not match or match.intent != "open_app":
                 return None
@@ -372,3 +374,30 @@ def match_instant_command(
         followup_context=followup_context,
         elements=elements,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class DirectRequest:
+    """Resolve each action against its own observation, never a prebuilt list."""
+    label: str | None
+    count: int
+
+
+def direct_request(text: str) -> DirectRequest | None:
+    raw = text.strip().rstrip(".!।")
+    if len(raw.splitlines()) != 1:
+        return None
+    if raw.casefold() in {"keep scrolling", "keep scrolling down", "scroll to the bottom",
+                          "नीचे तक स्क्रॉल करो", "neeche tak scroll karo"}:
+        return DirectRequest(None, 30)
+    quoted = r'(?:"([^"]+)"|“([^”]+)”)'
+    match = re.fullmatch(rf'(?:press {quoted}|{quoted} (?:dabao|दबाओ))(?: (\d+) (?:times?|baar|बार))?',
+                         raw, re.I)
+    if match:
+        label = next(value for value in match.groups()[:-1] if value)
+        count = match.groups()[-1] or "1"
+    elif match := re.fullmatch(r'press ([^"“”]+?) (\d+) times?', raw, re.I):
+        label, count = match.groups()
+    else:
+        return None
+    return DirectRequest(label, int(count) if len(count) <= 2 else 0)
