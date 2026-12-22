@@ -116,6 +116,8 @@ public struct KeychainStore: SecretStoring, Sendable {
 public final class InMemorySecretStore: SecretStoring, @unchecked Sendable {
     private let lock = NSLock()
     private var storage: [String: String] = [:]
+    private var reads = 0
+    var readCount: Int { lock.withLock { reads } }
 
     public init() {}
 
@@ -124,7 +126,10 @@ public final class InMemorySecretStore: SecretStoring, @unchecked Sendable {
     }
 
     public func getSecret(for account: String) throws -> String? {
-        lock.withLock { storage[account] }
+        lock.withLock {
+            reads += 1
+            return storage[account]
+        }
     }
 
     public func deleteSecret(for account: String) throws {

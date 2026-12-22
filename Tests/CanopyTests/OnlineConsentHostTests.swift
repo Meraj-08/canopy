@@ -27,6 +27,7 @@ struct OnlineConsentHostTests {
         #!/bin/sh
         [ "$*" = "-m canopy_brain.connection_reply" ] || exit 1
         [ "$OPENAI_API_KEY:$GEMINI_API_KEY" = "synthetic:" ] || exit 2
+        echo launched >> launches
         /bin/cat > input
         if [ -f delay ]; then /bin/sleep 1; fi
         /usr/bin/sed 's/^{/{"schema_version":1,"code":"answered",/' input
@@ -38,6 +39,24 @@ struct OnlineConsentHostTests {
     private func grant(_ session: LiveSessionController, _ root: URL, billing: Bool = true) -> OnlineModelCheck {
         OnlineModelCheck(root: root, session: session, consent: ModelReplyConsent(model: model, recipient: "OpenAI",
             useApproved: true, sharingApproved: true, billingApproved: billing, maxSpendUSD: 1), remainingUSD: 1)
+    }
+
+    @Test func sameApprovalCannotReadOrLaunchTwice() async throws {
+        try await fixture { session, root in
+            let store = try #require(session.keychain as? InMemorySecretStore)
+            let approved = grant(session, root)
+            let id = UUID()
+            let reads = store.readCount
+            let proof = try await approved.check(model, id: id, for: session)
+            #expect(proof.sessionID == id && proof.model == model)
+            #expect(store.readCount == reads + 1)
+            await #expect(throws: CancellationError.self) {
+                _ = try await approved.check(model, id: id, for: session)
+            }
+            #expect(store.readCount == reads + 1)
+            let launches = try String(contentsOf: root.appending(path: "launches"), encoding: .utf8)
+            #expect(launches == "launched\n")
+        }
     }
 
     @Test func settingsProjectsOnlyActiveModel() async throws {
