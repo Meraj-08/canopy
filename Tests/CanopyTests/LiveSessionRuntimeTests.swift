@@ -10,6 +10,37 @@ struct LiveSessionRuntimeTests {
     private let domain = "CanopyRuntimeTests." + UUID().uuidString
     private var settings: UserDefaults { UserDefaults(suiteName: domain)! }
 
+    @Test func lostV2PreferenceCannotReactivateDormantRoutes() throws {
+        let defaults = settings
+        defer { defaults.removePersistentDomain(forName: domain) }
+        for lost in ["fake:demo", "malformed", "ollama:missing"] {
+            defaults.removePersistentDomain(forName: domain)
+            var record = Preferences.Record()
+            record.localOnly = false
+            record.preferredPlannerModel = lost
+            record.providerChain = "openai:dormant"
+            record.plannerFallback = "ollama:fallback"
+            record.savedRouteDigest = "old"
+            defaults.set(try JSONEncoder().encode(record), forKey: Preferences.key)
+            defaults.set(false, forKey: "canopy.localOnly")
+            defaults.set(lost, forKey: "canopy.preferredPlannerModel")
+            defaults.set(record.providerChain, forKey: "canopy.providerChain")
+            defaults.set(record.plannerFallback, forKey: "canopy.plannerFallback")
+            defaults.set(record.savedRouteDigest, forKey: "canopy.savedRouteDigest")
+            for pass in 0...2 {
+                let prefs = Preferences(defaults: defaults, modelExists: { $0 != "ollama:missing" })
+                let session = LiveSessionController(defaults: defaults, foreground: { nil })
+                #expect(session.configuredProviderChain.isEmpty, "choice \(lost), reopen \(pass)")
+                #expect(session.preferredPlannerModel == nil && session.plannerFallback == nil)
+                #expect(session.connection == nil && !prefs.unreadable && !prefs.value.localOnly)
+                #expect(prefs.value.savedRouteDigest == nil && prefs.value.providerChain.isEmpty)
+                #expect(defaults.object(forKey: "canopy.savedRouteDigest") == nil)
+                if pass == 0 { try #require(prefs.update { $0.maxSpendUSD = 1.25 }) }
+                else { #expect(prefs.value.maxSpendUSD == 1.25) }
+            }
+        }
+    }
+
     @Test func privacyBeforePreferencesInitialization() {
         let defaults = settings
         defer { defaults.removePersistentDomain(forName: domain) }

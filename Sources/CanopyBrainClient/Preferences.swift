@@ -50,12 +50,26 @@ public final class Preferences: ObservableObject {
     public init(defaults: UserDefaults, hasPriorData: Bool = false,
                 modelExists: (String) -> Bool = { _ in true }) {
         self.defaults = defaults
+        func model(_ raw: String?) -> String? {
+            guard let raw, let selection = PlannerModelSelection(providerSpec: raw),
+                  selection.routeID != "fake", modelExists(selection.providerSpec) else { return nil }
+            return selection.providerSpec
+        }
         if defaults.object(forKey: Self.key) != nil {
             guard let data = defaults.data(forKey: Self.key),
                   var record = try? JSONDecoder().decode(Record.self, from: data),
                   Self.valid(record) else { unreadable = true; return }
             saved = data
             value = record
+            // Pre-release v2 stores can still contain an unavailable explicit
+            // choice. Repair before writing any compatibility mirrors.
+            if let preferred = record.preferredPlannerModel, model(preferred) == nil {
+                record.preferredPlannerModel = nil
+                record.providerChain = ""
+                record.plannerFallback = nil
+                record.providerManagedPlannerModel = nil
+                record.savedRouteDigest = nil
+            }
             respectRevocations(&record)
             if defaults.bool(forKey: Self.completedKey), record.step != .finished {
                 record.step = .finished
@@ -66,11 +80,6 @@ public final class Preferences: ObservableObject {
                 if !save(record) { unreadable = true }
             }
             return
-        }
-        func model(_ raw: String?) -> String? {
-            guard let raw, let selection = PlannerModelSelection(providerSpec: raw),
-                  selection.routeID != "fake", modelExists(selection.providerSpec) else { return nil }
-            return selection.providerSpec
         }
         var record = Record()
         if defaults.bool(forKey: Self.completedKey) {
