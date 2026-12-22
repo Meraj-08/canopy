@@ -43,10 +43,11 @@ final class ActivityRecorder {
 
     init(archive: ReceiptArchive = ReceiptArchive(),
          retryDelays: [Duration] = [.milliseconds(50), .milliseconds(100), .milliseconds(200),
-                                    .milliseconds(400), .milliseconds(800)]) {
+                                    .milliseconds(400), .milliseconds(800)],
+         center: NotificationCenter = .default) {
         self.archive = archive
         self.delays = retryDelays
-        clearObserver = NotificationCenter.default.addObserver(
+        clearObserver = center.addObserver(
             forName: .runHistoryCleared, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.dropWaiting() }
         }

@@ -320,11 +320,11 @@ struct TelemetryDashboardTests {
         for _ in 0..<200 where !done() { try? await Task.sleep(for: .milliseconds(10)) }
     }
 
-    private func seeded() throws -> (URL, ReceiptArchive, ActivityRecorder) {
+    private func seeded(center: NotificationCenter = NotificationCenter()) throws -> (URL, ReceiptArchive, ActivityRecorder) {
         let directory = directory()
         let archive = ReceiptArchive(directory: directory)
         try archive.append(finished())
-        let recorder = ActivityRecorder(archive: archive, retryDelays: [.milliseconds(10), .milliseconds(10), .milliseconds(10)])
+        let recorder = ActivityRecorder(archive: archive, retryDelays: [.milliseconds(10), .milliseconds(10), .milliseconds(10)], center: center)
         return (directory, archive, recorder)
     }
 
@@ -376,13 +376,14 @@ struct TelemetryDashboardTests {
     }
 
     @Test func clearingHistoryDropsReceiptsStillWaiting() async throws {
-        let (directory, archive, recorder) = try seeded()
+        let center = NotificationCenter()
+        let (directory, archive, recorder) = try seeded(center: center)
         defer { try? FileManager.default.removeItem(at: directory) }
         let fd = hold(directory)
         #expect(recorder.submit(finished()) == .pending)
         release(fd)
         _ = try archive.clear()
-        NotificationCenter.default.post(name: .runHistoryCleared, object: nil)
+        center.post(name: .runHistoryCleared, object: nil)
         try await Task.sleep(for: .milliseconds(120))
         #expect(try archive.list().isEmpty)
     }
