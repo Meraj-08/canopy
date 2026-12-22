@@ -51,7 +51,10 @@ struct CanopyHUDTests {
 
         let application = NSApplication.shared
         let existing = Set(application.windows.map(ObjectIdentifier.init))
-        let delegate = CanopyAppDelegate()
+        let launchDomain = UUID().uuidString
+        let launchDefaults = try #require(UserDefaults(suiteName: launchDomain))
+        defer { launchDefaults.removePersistentDomain(forName: launchDomain) }
+        let delegate = CanopyAppDelegate(defaults: launchDefaults, hasPriorData: false)
         _ = delegate.assistant
         #expect(!application.windows.contains { !existing.contains(ObjectIdentifier($0)) && $0.title == "Canopy Settings" })
         let settings = delegate.settingsWindowForPresentation()

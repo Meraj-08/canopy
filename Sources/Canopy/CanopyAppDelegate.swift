@@ -7,7 +7,23 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var introduction: OnboardingLaunch?
     private var setupModel: FirstRunSetupModel?
     // The same session backs the assistant, Workspace, Settings and menu extra.
-    private(set) lazy var liveSession = LiveSessionController()
+    private let startupDefaults: UserDefaults
+    let initialIntroduction: OnboardingState?
+    private(set) lazy var liveSession = LiveSessionController(defaults: startupDefaults)
+
+    override convenience init() {
+        self.init(defaults: .standard, hasPriorData: FileManager.default.fileExists(
+            atPath: URL.applicationSupportDirectory.appending(path: "Canopy").path))
+    }
+
+    init(defaults: UserDefaults, hasPriorData: Bool) {
+        // SwiftUI can construct MenuBarHost before applicationDidFinishLaunching.
+        // Prepare compatibility keys before the delegate can expose any session.
+        startupDefaults = defaults
+        initialIntroduction = OnboardingLaunch.prepare(defaults: defaults, prior: hasPriorData)
+        super.init()
+    }
+
     private let telemetry = TelemetryDashboardModel()
     private var workspaceWindow: NSWindow?
     private var setupWindow: NSWindow?
@@ -25,13 +41,9 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     )
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let state = OnboardingLaunch.prepare(
-            defaults: .standard,
-            prior: FileManager.default.fileExists(atPath: URL.applicationSupportDirectory.appending(path: "Canopy").path)
-        )
         assistant.start()
         shortcut.start()
-        if let state { showIntroduction(state) }
+        if let initialIntroduction { showIntroduction(initialIntroduction) }
         refreshReadiness()
     }
 

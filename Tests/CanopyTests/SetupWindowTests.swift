@@ -21,7 +21,11 @@ struct SetupWindowTests {
         let suite = UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let delegate = CanopyAppDelegate()
+        // The legacy setup fixture must start before any v2 migration.
+        let launchDomain = UUID().uuidString
+        let launchDefaults = try #require(UserDefaults(suiteName: launchDomain))
+        defer { launchDefaults.removePersistentDomain(forName: launchDomain) }
+        let delegate = CanopyAppDelegate(defaults: launchDefaults, hasPriorData: false)
         let model = makeModel(defaults)
         let first = try #require(delegate.startupWindow(defaults: defaults, hasPriorData: false) { model })
         #expect(!first.isVisible && !first.isRestorable)

@@ -104,10 +104,9 @@ final class LiveSessionController: ObservableObject {
     @Published var connectedProviders: [String] = []
 
     var configuredProviderChain: String {
-        // Retiring an explicit selection must not reactivate an older cloud route.
-        if PlannerModelSelection.isRetired(defaults.string(forKey: "canopy.preferredPlannerModel") ?? "") {
-            return ""
-        }
+        // An explicit choice supersedes the compatibility chain, including
+        // when a session is constructed before a malformed choice is repaired.
+        guard defaults.object(forKey: "canopy.preferredPlannerModel") == nil else { return "" }
         return PlannerModelSelection.runtimeChain(defaults.string(forKey: "canopy.providerChain"))
     }
 

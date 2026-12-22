@@ -25,7 +25,6 @@ final class OnboardingLaunch: ObservableObject {
     static func prepare(defaults: UserDefaults, prior: Bool, manual: Bool = false) -> OnboardingState? {
         let store = OnboardingStore(defaults: defaults)
         let saved = store.load()
-        guard saved != .unreadable else { return nil }
         let preferences = Preferences(defaults: defaults, hasPriorData: prior)
         guard !preferences.unreadable else { return nil }
         var state: OnboardingState
