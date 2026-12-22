@@ -88,9 +88,6 @@ private final class Fixture: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         window.isReleasedWhenClosed = false
         window.contentView = root
         window.delegate = self
-        // macOS 27 gives the zoom button a child element, which makes Pip's reader refuse the
-        // whole window. Left in, every scene would be refused for that reason and prove nothing.
-        window.standardWindowButton(.zoomButton)?.isHidden = true
         for (index, action) in actions.enumerated() {
             let button = NSButton(title: action.0, target: self, action: #selector(press(_:)))
             button.tag = index
@@ -264,7 +261,6 @@ private final class Fixture: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     func selfTest() {
         NSApp.finishLaunching()
         window.orderBack(nil)
-        RunLoop.current.run(until: Date().addingTimeInterval(0.5))
         func read(_ node: AXUIElement, _ key: String) -> CFTypeRef? {
             var value: CFTypeRef?
             return AXUIElementCopyAttributeValue(node, key as CFString, &value) == .success ? value : nil
@@ -282,7 +278,10 @@ private final class Fixture: NSObject, NSApplicationDelegate, NSWindowDelegate, 
             let role = read(node, kAXRoleAttribute) as? String ?? "?"
             let children = read(node, kAXChildrenAttribute) as? [AXUIElement] ?? []
             // Pip refuses a window with a visible control it cannot look inside.
-            if !roles.contains("AXTable") {
+            // The green button's own child is the one exception it knows.
+            let green = [kAXZoomButtonSubrole, kAXFullScreenButtonSubrole]
+                .contains(read(node, kAXSubroleAttribute) as? String ?? "") && children.count == 1
+            if !roles.contains("AXTable"), !green {
                 precondition(containers.contains(role) || children.isEmpty, "\(role) hides children from Pip")
             }
             if role == kAXStaticTextRole, let text = read(node, kAXValueAttribute) as? String, text.hasPrefix("Export") {
@@ -298,9 +297,13 @@ private final class Fixture: NSObject, NSApplicationDelegate, NSWindowDelegate, 
             window.displayIfNeeded()
             RunLoop.current.run(until: Date().addingTimeInterval(0.05))
             let app = AXUIElementCreateApplication(getpid())
-            guard let windows = read(app, kAXWindowsAttribute) as? [AXUIElement], windows.count == 1 else {
-                fatalError("The window is not visible to accessibility")
+            var windows: [AXUIElement] = []
+            // The first window can take a moment to be listed.
+            for _ in 0..<50 where windows.count != 1 {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+                windows = read(app, kAXWindowsAttribute) as? [AXUIElement] ?? []
             }
+            guard windows.count == 1 else { fatalError("The window is not visible to accessibility") }
             precondition(read(windows[0], kAXSubroleAttribute) as? String == kAXStandardWindowSubrole)
             var found: [Status] = []
             statuses(windows[0], [], .infinite, &found)

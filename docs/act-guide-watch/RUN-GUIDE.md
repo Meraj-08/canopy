@@ -131,14 +131,13 @@ PYTHONPATH=brain/src:brain/tests .venv/bin/python3 -m unittest <module>
 | **W07** Observation timing | Run the Swift tests (`rejectsAtExactTimingCutoffs`). Check just below, at and above 2 s, 8 s and 10 min, and a simulated sleep. | No terminal status accepted at or past a cutoff. No silent restart. |
 | **W10** Remote conditions | Watch has no remote route in this build. Confirm that zero requests leave by default, then use the budget and streaming tests for timeout, late result and provider change. | 0 disclosures by default. Remote-condition parts recorded as unsupported, not passed. |
 
-## Known problem: Watch may refuse every normal window
+## Watch and the green window button
 
-Found on 22 December 2026 on macOS 27.3, from the code and a window's accessibility tree. **Not
-yet confirmed by a live watch.** Every standard window's zoom button now contains a child
-element. `PipWatchReader.visit` treats any visible control with children, other than a known
-container, as unreadable. So a watch should stop as unavailable in any window that shows that
-button. This affects the live halves of W02, W03, W05, W06 and W12, and the watch trial of G03.
-Fix or disprove it before those runs. The test window hides the button, so it can still be used.
+On macOS 27 the green title-bar button contains an extra empty element. Before the fix in
+`PipWatchReader`, Pip refused every normal window because of it, so do not run live Watch cases
+on an older build. Tests run Pip's reader on real windows of the test process and pass on macOS
+27.3. Reading **another** app's window needs Accessibility, so that part is **unconfirmed** until
+the control run below.
 
 ## The Watch test window
 
@@ -154,6 +153,7 @@ each change** leaves time to return to Pip.
 
 **Run this control first, every session:** start an Export watch, press **Finish job**, and check
 that Pip reports it once. If the control fails, a refusal in the other trials proves nothing.
+For example, a build without the green-button fix refuses everything.
 
 ## Group B: live, no hosted model
 
@@ -314,6 +314,8 @@ compared for quality. Before group C the user should:
 ## Suggested order
 
 1. Group A.
-2. Group B, starting with A02, A06 and A03 in one TextEdit session, then A09, G02 and W06.
-3. B00, then A01, on the hosted route. Stop and review if either is blocked.
-4. The rest of group C.
+2. The smallest live batch: the Watch control, then W02 (5 results), W12 (1) and A06 (3), all on
+   the Demo route. These nine finish the Mac half of three cases.
+3. The rest of group B, starting with A02 and A03 in one TextEdit session, then A09, G02 and W06.
+4. B00, then A01, on the hosted route. Stop and review if either is blocked.
+5. The rest of group C.
