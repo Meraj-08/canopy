@@ -75,6 +75,21 @@ class SecretTextTests(unittest.TestCase):
                 self.assertEqual(self.shield.scrub_area(text, recipient=recipient)[0], "")
             self.assertEqual(self.shield.scrub_area(text, recipient="local")[0], "Public\n\nEnd")
 
+    def test_split_screen_secrets_with_surrounding_text_and_later_otp(self):
+        cases = (
+            ("Public\nPass\nword: secret123\n\nEnd", ("secret123",), "Public\n\nEnd"),
+            ("123456 is your\nverification\ncode\n\nOTP: 9999", ("123456", "9999"), "\n"),
+        )
+        for text, secrets, local in cases:
+            for recipient in ("online", "local"):
+                safe, counts = self.shield.scrub_area(text, recipient=recipient)
+                for secret in secrets:
+                    with self.subTest(recipient=recipient, secret=secret):
+                        self.assertNotIn(secret, safe)
+                with self.subTest(recipient=recipient, text=text):
+                    self.assertTrue(counts)
+                    self.assertEqual(safe, local if recipient == "local" else "")
+
     def test_split_identifier_and_request_boundaries(self):
         for route in ("local", "online"):
             self.assertEqual(self.shield.scrub_area("sk-1234567890\nabcdefghijklmnop", recipient=route)[0], "")
