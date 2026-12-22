@@ -69,7 +69,7 @@ enum SettingsRequest {
     case allow(CanopyPermission), reopen, introduction, licences, source, history, clearHistory
     case addNote, editNote(String), clearNotes, clearKeys, removeKey(String), removePlan(String)
     case refresh, check(ModelRow), signIn(ModelRow), help(ModelRow), getOllama, stopPlan
-    case use(ModelRow, shareText: Bool, sharePictures: Bool, creditNotice: String?), alternative(ModelRow?)
+    case use(ModelRow, shareText: Bool, creditNotice: String?), alternative(ModelRow?)
     case localOnly(Bool), downloadWhisper, configureTools, editAddress, previewReport, activity, restart
 }
 
@@ -167,6 +167,7 @@ struct SettingsScreen: View {
                     .padding(22)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .scrollIndicatorsFlash(onAppear: true)
                 .id(page)
                 .background(.canopyCanvas)
             }
@@ -175,10 +176,10 @@ struct SettingsScreen: View {
         .tint(.canopyAccent)
         .frame(minWidth: Theme.Size.settings.width, minHeight: Theme.Size.settings.height)
         .sheet(item: $decision) { row in
-            ModelAgreement(row: row, notice: content.creditNotices[row.id]) { text, pictures, notice in
+            ModelAgreement(row: row, notice: content.creditNotices[row.id]) { text, notice in
                 guard content.canChoose(row),
                       notice == content.creditNotices[row.id] else { send(.refresh); return }
-                send(.use(row, shareText: text, sharePictures: pictures, creditNotice: notice))
+                send(.use(row, shareText: text, creditNotice: notice))
             }
         }
         .sheet(isPresented: Binding(get: { keyCompany != nil }, set: { if !$0 { keyCompany = nil } })) {

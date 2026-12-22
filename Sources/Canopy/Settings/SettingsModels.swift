@@ -120,7 +120,7 @@ extension SettingsScreen {
                     } else if content.canChoose(row) {
                         Button("Use") {
                             if row.company != nil { decision = row }
-                            else { send(.use(row, shareText: false, sharePictures: false, creditNotice: nil)) }
+                            else { send(.use(row, shareText: false, creditNotice: nil)) }
                         }.accessibilityLabel("Use \(row.name)")
                     } else {
                         Button("Check again") { send(.refresh) }
@@ -180,21 +180,24 @@ extension SettingsContent {
 struct ModelAgreement: View {
     let row: ModelRow
     let notice: String?
-    let approve: (Bool, Bool, String?) -> Void
+    let approve: (Bool, String?) -> Void
     @KitState private var text = false
-    @KitState private var pictures = false
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         if let company = row.company {
             VStack(alignment: .leading, spacing: 16) {
                 Text("Use \(row.name)?").font(.canopyTitle)
-                OnlineSharing(company: company, text: $text, pictures: $pictures)
+                MessageCard("What \(company) receives", message: OnlineSharing.defaultDisclosure(company),
+                            symbol: "hand.raised.fill")
+                Toggle("Also send file and note names and on-screen text to \(company)", isOn: $text)
+                    .toggleStyle(.checkbox)
+                    .fixedSize(horizontal: false, vertical: true)
                 if let notice { MessageCard(message: notice, tone: .caution) }
                 HStack {
                     Spacer()
                     Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                    Button("Use \(row.name)") { approve(text, pictures, notice); dismiss() }.buttonStyle(.canopyPrimary)
+                    Button("Use \(row.name)") { approve(text, notice); dismiss() }.buttonStyle(.canopyPrimary)
                 }
             }.padding(24).frame(width: 500).background(.canopyCanvas)
         }

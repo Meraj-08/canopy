@@ -209,11 +209,16 @@ struct OnlineSharing: View {
     @Binding var text: Bool
     @Binding var pictures: Bool
 
+    static func defaultDisclosure(_ company: String) -> String {
+        "When you run a task, your request and the names of the buttons and fields in the app go to \(company). "
+            + "By default, Pip leaves out file and note names, page text and screenshots."
+    }
+
     static func disclosure(company: String, text: Bool, pictures: Bool) -> String {
         let basic = "\(company) receives your request and the names of buttons and fields"
         switch (text, pictures) {
         case (false, false):
-            return "\(basic). File names, note names, page text and screenshots stay on this Mac."
+            return defaultDisclosure(company)
         case (true, false):
             return "\(basic), plus names, file names and text on screen. Screenshots stay on this Mac."
         case (false, true):
