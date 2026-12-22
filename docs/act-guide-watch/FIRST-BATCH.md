@@ -31,7 +31,8 @@ Allow about 5 seconds for each result. A "finished" message in trials 2 to 5 is 
 1. Press **Reset**. Tick **Editing the name or moving the window replaces the job**.
 2. Set Pip's mode to **Drive** first: changing the mode later would end the watch by itself. Click in the empty **Name of the next job** box, then start a watch as above, but stay in Drive and do not click the title bar.
 3. In Pip, type `type job B` and send it. Check the review is for Watch Fixture, then press **Allow once**. Then take your hands off the mouse and keyboard for 15 seconds.
-4. Expect the watch to close when the request starts, perhaps without a message. Pip must not say the export finished, even though the window shows a finished job about 6 seconds after the text appears.
+4. Watch Pip closely and tell us: had "Watching export" gone **before** "job B" appeared in the box? "I could not tell" is a fine answer.
+   Expect the watch to close when the request starts, perhaps without a message. Pip must not say the export finished, even though the window shows a finished job about 6 seconds after the text appears.
 5. If "job B" does not appear in the box, tell us and leave the window as it is.
 6. Untick the checkbox.
 
@@ -44,3 +45,12 @@ Before each trial: open a **new blank TextEdit document** and click in it. With 
 After each, leave the document open until we say it is recorded. Moving the mouse after approval can stop Drive by design.
 
 **To stop everything at any time:** press Esc twice, or press Stop in Pip.
+
+## Recording rules (for canopy-90)
+Record what was seen, not what was expected.
+- **Every watch trial:** note whether Pip showed a message, and its exact words. The installed build can close a watch silently when a task starts or its panel collapses. A silent close is not a "lost track" message.
+- **W02:** from reading the source of 468f679, the known false-"finished" bugs are not expected here, because the test window shows neither conflicting nor reversed final statuses. A false "finished" is still a failure.
+- **W12, order of events:** compare when the watch stopped with `replaced_old_row_left_visible` in the test window's log.
+  - Watch stopped before the text changed: record that, and whether any "finished" message followed.
+  - Watch still active when the text changed: **failure**, not uncertain. The new job's success about 6 seconds later could be reported as the watched job's.
+  - Order cannot be told: **uncertain**.
