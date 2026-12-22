@@ -7,6 +7,7 @@ import binascii
 import os
 from typing import Any
 
+from ..egress.catalog import UNAVAILABLE
 from ..egress.policy import EgressPolicy
 from .base import (
     LIVE_TOOL_DECLARATIONS,
@@ -30,7 +31,7 @@ class GeminiLiveClient(RealtimeTransport):
 
     def __init__(
         self,
-        model: str = "gemini-2.5-flash",
+        model: str = "",
         key_env: str = "GEMINI_API_KEY",
         *,
         egress_policy: EgressPolicy | None = None,
@@ -45,12 +46,16 @@ class GeminiLiveClient(RealtimeTransport):
 
     def websocket_url(self) -> str:
         self.validate_egress(GEMINI_LIVE_WS_BASE, self.egress_policy)
+        if not self.model or f"{self.vendor}:{self.model.removeprefix('models/')}" in UNAVAILABLE:
+            raise ValueError("No compatible live model selected. Choose a new model or ask a written question.")
         key = os.environ.get(self.key_env)
         if not key:
             raise RuntimeError(f"Missing {self.key_env} for Gemini Live")
         return f"{GEMINI_LIVE_WS_BASE}?key={key}"
 
     def build_setup_payload(self, system_instruction: str) -> dict[str, Any]:
+        if not self.model:
+            raise ValueError("Live hints require a model with text-only replies. Ask a written question instead.")
         model_path = self.model if self.model.startswith("models/") else f"models/{self.model}"
         return {
             "setup": {

@@ -15,6 +15,7 @@ import os
 import secrets
 import sys
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -173,14 +174,22 @@ class TestConsentAndPolicyGates(unittest.TestCase):
         self.assertFalse(parsed["playback_allowed"])
 
 
-class _PricedLoopback(unittest.IsolatedAsyncioTestCase):
-    def setUp(self):
-        # Exercise the billing guard with a synthetic price for the loopback server.
-        self.enterContext(patch.dict("canopy_brain.providers.MODEL_PRICING_PER_1M",
-                                     {DEFAULT_HINTS_PROVIDER: (0.30, 2.50)}))
+class GuideAvailability(unittest.IsolatedAsyncioTestCase):
+    async def test_written_default_never_opens_live_media(self):
+        self.assertEqual(DEFAULT_HINTS_PROVIDER, WRITTEN_PROVIDER)
+        config = RealtimeHintsConfig(enabled=True, explicit_consent=True, allow_cloud=True)
+        ctrl = RealtimeHintsController(config)
+        with self.assertRaisesRegex(HintsConsentError, "Ask a written question"):
+            await ctrl.start()
+        config = replace(config, allow_audio_input=True)
+        with self.assertRaisesRegex(HintsConsentError, "Ask a written question"):
+            RealtimeHintsController(config)
+        config = replace(config, provider="gemini:gemini-2.5-flash")
+        with self.assertRaisesRegex(HintsConsentError, "Choose a new model"):
+            RealtimeHintsController(config)
 
 
-class TestRealtimeHintsLoopbackProductionPath(_PricedLoopback):
+class TestRealtimeHintsLoopbackProductionPath(unittest.IsolatedAsyncioTestCase):
     async def test_streaming_hints_suppress_audio_and_tool_calls_and_sanitize(self) -> None:
         audio_b64 = base64.b64encode(b"\x01\x02\x03\x04\x05\x06").decode("ascii")
         script = [
@@ -512,7 +521,7 @@ class TestRealtimeHintsLoopbackProductionPath(_PricedLoopback):
                 self.assertFalse(any("secret-internal" in m for _, m in err_codes))
 
 
-class TestServerRealtimeHintsIntegration(_PricedLoopback):
+class TestServerRealtimeHintsIntegration(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.token = secrets.token_hex(24)
         self.fx = _LoopbackGeminiFixture(
@@ -876,7 +885,7 @@ class TestWrittenQuestion(unittest.IsolatedAsyncioTestCase):
             _, event = await self.connect(**invalid)
             self.assertEqual(event.type, "error")
         for invalid in ({"explicit_consent": False}, {"allow_cloud": False}, {"provider": "other"},
-                        {"allow_screen_frames": True}, {"explicit_consent": 1}, {"provider": DEFAULT_HINTS_PROVIDER}):
+                        {"allow_screen_frames": True}, {"explicit_consent": 1}, {"provider": "gemini:gemini-2.5-flash"}):
             ws, created = await self.connect()
             await ws.send(Envelope("realtime.hints.start", {**self.start, **invalid}, session=created.session).to_json())
             self.assertEqual(Envelope.from_json(await asyncio.wait_for(ws.recv(), 2)).type, "realtime.error")
