@@ -99,7 +99,7 @@ final class EditReviewPanel {
                     VStack(alignment: .leading, spacing: 10) {
                         Text(verbatim: request.title).font(.title3.bold())
                         Text(verbatim: request.app + (request.detail.isEmpty ? "" : " · " + request.detail))
-                            .font(.headline).lineLimit(2)
+                            .font(.headline).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                         Text(verbatim: request.reason)
                         if let picture = request.picture, let image = NSImage(data: picture.jpeg) {
                             Image(nsImage: image).resizable().aspectRatio(contentMode: .fit)

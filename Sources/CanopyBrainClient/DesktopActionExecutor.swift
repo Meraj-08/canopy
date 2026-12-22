@@ -1511,7 +1511,7 @@ public final class DesktopActionExecutor {
                     if let ref = lease?.review.editorRef {
                         recordInterruptible(action, field: field, ref: ref, expected: expected, revision: revision,
                             in: GeneralContext(target: target, bundle: bundle, root: root, window: window, mode: mode,
-                                               authority: authority, stillCurrent: stillCurrent))
+                                               authority: authority, repeated: repeated, stillCurrent: stillCurrent))
                     }
                     return true
                 }, readback: { field.editorText?.utf8.elementsEqual(expected.utf8) == true })
@@ -1937,11 +1937,11 @@ public final class DesktopActionExecutor {
             current: { unchanged(control, snapshot, label: label, chain: chain, identity: identity, in: context) },
             recheck: risk, prepare: { before = AXChangeProbe(root: context.root, target: control) },
             write: { [self] in
-                func close(_ menu: AXUIElement, _ reason: String) -> GeneralAction.Delivery {
+                @MainActor func close(_ menu: AXUIElement, _ reason: String) -> GeneralAction.Delivery {
                     AXUIElementPerformAction(menu, kAXCancelAction as CFString) == .success ? .abandoned(reason) : .unknown
                 }
                 /// Opens the menu and reads the real item. Nothing is chosen yet.
-                func open() async -> (menu: AXUIElement, option: AXUIElement?, risk: ActionRisk)? {
+                @MainActor func open() async -> (menu: AXUIElement, option: AXUIElement?, risk: ActionRisk)? {
                     _ = control.pressOnce()
                     var menu: AXUIElement?
                     let deadline = ContinuousClock.now + .milliseconds(600)
@@ -1963,8 +1963,11 @@ public final class DesktopActionExecutor {
                 var askedAgain = false
                 if found.option != nil, found.risk != .run, found.risk != expected {
                     // The item says something its name did not. That is a new question.
+                    guard case .ask(let reason) = found.risk, let ask else {
+                        return close(found.menu, "Opened and closed the menu. Canopy cannot make this choice.")
+                    }
                     let closed = close(found.menu, "Opened and closed the menu. You did not approve the choice.")
-                    guard case .abandoned = closed, case .ask(let reason) = found.risk, let ask, await ask(reason) else { return closed }
+                    guard case .abandoned = closed, await ask(reason) else { return closed }
                     guard !Task.isCancelled, context.target.isActive, observationCurrent(identity),
                           GeneralAction.same(seen, facts()), let permit = action.permit,
                           permit.expiresAt > Date().timeIntervalSince1970, context.authority.commitWrite() else {
