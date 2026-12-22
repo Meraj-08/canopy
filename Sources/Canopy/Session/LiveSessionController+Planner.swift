@@ -166,5 +166,6 @@ extension LiveSessionController {
     func plannerPrivacyChanged() {
         if pausedTask != nil || isRunning || liveEnabled { emergencyStop(reason: "Planner privacy settings changed") }
         else if connection != nil { detachSession() }
+        revokeTextChoice()
     }
 }
