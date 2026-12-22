@@ -135,6 +135,7 @@ public struct BundledSpeechDiscovery: Sendable, Equatable {
 public enum BrainProcessError: Error, LocalizedError, Sendable, Equatable {
     case nonLoopbackHost(String)
     case invalidPort(Int)
+    case mixedSubscriptionRoutes
     case executableNotFound(String)
     case missingOwnerToken
     case portUnavailable(Int)
@@ -144,6 +145,7 @@ public enum BrainProcessError: Error, LocalizedError, Sendable, Equatable {
     public var errorDescription: String? {
         switch self {
         case .nonLoopbackHost(let h): "Refusing to spawn local brain on non-loopback host \(h)."
+        case .mixedSubscriptionRoutes: "Subscription plans cannot be combined with API or local models."
         case .invalidPort(let p): "Invalid brain port: \(p)."
         case .executableNotFound(let p): "Python executable not found at \(p)."
         case .missingOwnerToken: "Refusing to launch local brain without a per-launch owner token."
@@ -664,6 +666,7 @@ public actor BrainProcessManager {
         secrets: any SecretStoring,
         verifiedExternalModelPath: String? = nil
     ) async throws {
+        guard !plan.mixesSubscriptionRoutes else { throw BrainProcessError.mixedSubscriptionRoutes }
         launchNumber += 1
         let launch = launchNumber
         await stopChild()
