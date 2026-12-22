@@ -194,7 +194,7 @@ public final class ExecutionBroker {
         askedInputs = []
         askedNames = []
         sentNames = []
-        declinedNames = []
+        declinedNames = [:]
         verifiedNavigation = []
         reopenedName = nil
         declined = []
@@ -214,13 +214,24 @@ public final class ExecutionBroker {
         try consume(grant, command: command, body: body, isActivation: false, alreadyActive: false)
     }
 
+    /// Returns true when a different visible row needs its own approval.
+    @discardableResult
     func consumeDesktopAction(_ grant: Grant, action: DesktopAction, sessionID: String,
-                              sourceBundle: String?, target: Int? = nil, name: ControlName? = nil, asking: Bool = false, general: Bool = true) throws {
+                              sourceBundle: String?, target: Int? = nil, name: ControlName? = nil,
+                              asking: Bool = false, general: Bool = true,
+                              stillVisible: (Int) -> Bool = { _ in false }) throws -> Bool {
         let destination = action.args.target.flatMap { DesktopAppLauncher.applications[$0.lowercased()] }
         // Older sessions keep their one rule: the same body never runs twice.
         let input = general && Self.steps.contains(action.kind) ? Input(action, bundle: sourceBundle, target: target) : nil
         guard asking || !repeats(input, name: name), input.map(declined.contains) != true else { throw Failure.revoked }
-        if let input, let name, declinedNames.contains(NamedInput(input, name)) { throw Failure.revoked }
+        var askAboutTwin = false
+        if let input, let name, let old = declinedNames[NamedInput(input, name)] {
+            // Only a separate observed button can be a new row. If an old one
+            // vanished, the proposed element might just be its redraw.
+            guard input.kind == "ax_press", input.target != nil,
+                  old.allSatisfy({ $0.map(stillVisible) == true }) else { throw Failure.revoked }
+            askAboutTwin = true
+        }
         let times = input.map { attempts[$0, default: 0] } ?? 0
         try consume(grant, command: action.id, body: action.signedContent(signature: sessionID),
                     isActivation: action.kind == "open", alreadyActive: destination != nil && sourceBundle == destination,
@@ -228,7 +239,8 @@ public final class ExecutionBroker {
         if let input { attempts[input] = times + 1 }
         pendingInput = input
         pendingName = name
-        pendingQuestion = asking || action.args.review == "required"
+        pendingQuestion = asking || askAboutTwin || action.args.review == "required"
+        return askAboutTwin
     }
 
     /// What an input does and to which control, whatever number or review flag
@@ -238,6 +250,8 @@ public final class ExecutionBroker {
         let bundle: String?
         let target: Int?
         let details: [String?]
+
+        var isReturn: Bool { kind == "press" && details[3] == "return" }
 
         init(_ action: DesktopAction, bundle: String?, target: Int?) {
             kind = action.kind == "click" ? "ax_press" : action.kind
@@ -263,7 +277,8 @@ public final class ExecutionBroker {
         let details: [String?]
 
         init(_ input: Input, _ name: ControlName?) {
-            self.name = name
+            // An approved Return can itself move focus away from the original field.
+            self.name = input.isReturn ? nil : name
             kind = input.kind
             bundle = input.bundle
             details = Array(input.details.dropFirst())
@@ -275,7 +290,7 @@ public final class ExecutionBroker {
     private var askedInputs = Set<Input>()
     private var askedNames = Set<NamedInput>()
     private var sentNames = Set<NamedInput>()
-    private var declinedNames = Set<NamedInput>()
+    private var declinedNames: [NamedInput: Set<Int?>] = [:]
     private var verifiedNavigation = Set<Input>()
     private var reopenedName: NamedInput?
     private static let navigation: Set<String> = ["scroll", "focus"]
@@ -309,7 +324,9 @@ public final class ExecutionBroker {
         guard result.dispatchCertainty != .notSent else {
             if !result.retryable {
                 declined.insert(input)
-                if let pendingName { declinedNames.insert(NamedInput(input, pendingName)) }
+                if let pendingName {
+                    declinedNames[NamedInput(input, pendingName), default: []].insert(input.target)
+                }
             }
             return
         }
@@ -319,7 +336,7 @@ public final class ExecutionBroker {
             if result.verified && result.dispatchCertainty == .observedEffect { verifiedNavigation.insert(input) }
         } else {
             declined = []
-            declinedNames = []
+            declinedNames = [:]
         }
         // Without a field name a verified edit cannot safely be distinguished
         // from the same edit in a freshly drawn field.
@@ -329,7 +346,7 @@ public final class ExecutionBroker {
         reopenedName = opens && pendingName != nil ? named : nil
         if pendingQuestion || result.approved {
             askedInputs.insert(input)
-            if pendingName != nil { askedNames.insert(NamedInput(input, pendingName)) }
+            if pendingName != nil || input.isReturn { askedNames.insert(named) }
         }
         sentInputs.insert(input)
         reopened = opens ? input : nil

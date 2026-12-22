@@ -119,6 +119,10 @@ enum GeneralAction {
         prepare()
         guard current() else { return .refused("The window changed before the action. Nothing was sent.") }
         guard recheck() == risk else { return .refused("The control changed before the action. Nothing was sent.") }
+        // Reading the shortcut menu can take long enough for focus to move.
+        if action.kind == "press" && !current() {
+            return .refused("The window changed before the shortcut. Nothing was sent.")
+        }
         guard let permit = action.permit, permit.cmdID == action.id,
               permit.expiresAt > Date().timeIntervalSince1970, authority.activeRevision == turn,
               authority.commitWrite() else { return .refused("Action expired or stopped") }

@@ -207,6 +207,15 @@ class GeneralTextTests(GeneralActFixture):
         self.assertEqual(task["commands_verified"], 1)
         self.assertEqual(task["status"], "dispatched")
 
+    async def test_approved_return_after_focus_change_is_a_repeat(self):
+        self.s.update_elements([self.FIELD])
+        other = [AXElement(2, "AXTextField", "Another", (0, 0, 9, 9), focused=True)]
+        await self.run_goal(["press return", "press enter", "press enter"],
+                            [(dict(sent(), approved=True), other), (refused(), other)])
+        self.assertEqual(len(self.commands), 2)
+        self.assertIn("already ran", self.prompts[-1]["feedback"][-1]["evidence"])
+        self.assertEqual(self.commands[-1]["args"]["review"], "required")
+
     async def test_shortcut_replay_blocked_after_change_and_destructive_keys_are_flagged(self):
         self.s.update_elements([self.FIELD])
         await self.run_goal(["press tab", "press tab", "press cmd+w", 'done "ok"'],
