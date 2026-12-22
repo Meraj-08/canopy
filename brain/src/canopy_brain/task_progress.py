@@ -1,4 +1,5 @@
 """Task-local accounting. No command creation, permissions or model verdicts."""
+import re
 from collections import Counter
 
 from .commands import CommandKind as K
@@ -81,6 +82,21 @@ def repeats(identity, prior):
         if original == target or not {original, target} <= (old_peers & peers):
             return True
     return False
+
+
+def unconditional_sequence(goal, steps):
+    """Recognize the original request, not the lossy progress checklist."""
+    parts = re.split(r" (?:then|फिर|phir) ", goal, flags=re.I)
+    if len(parts) < 2 or parts != [step["request"] for step in steps]:
+        return False
+    for part in parts:
+        if requested_app(part) and re.fullmatch(r"(?:open .+|.+ (?:खोलो|kholo))", part, re.I):
+            continue
+        literal = r'"[^"]+"'
+        if not re.fullmatch(rf'(?:(?:press|type|likho|लिखो) {literal}|{literal} (?:दबाओ|dabao))',
+                            part, re.I):
+            return False
+    return True
 
 
 def navigation_step(steps, cursor, app, elements):

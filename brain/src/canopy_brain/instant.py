@@ -183,13 +183,20 @@ def match_instant_command(
     # Only compose explicit, independently recognized app launches. Never
     # interpret a separator in dictated text as the start of another action.
     parts = re.split(r"\s+(?:then|फिर|phir)\s+", raw, flags=re.IGNORECASE)
-    if 1 < len(parts) <= 4:
+    if len(parts) > 1:
+        if len(parts) > 4 or "?" in raw:
+            return None
         chain = []
         for part in parts:
             if chain and _resolve_app(part):
                 part = "open " + part
             match = match_instant_command(part)
             if not match or match.intent != "open_app":
+                return None
+            # A free-form name can swallow a condition after the first
+            # launch. In a chain require an alias or a quoted literal.
+            if (match.commands[0].args["target"] not in APP_ALIASES.values()
+                    and not re.fullmatch(r'(?:open "[^"]+"|"[^"]+" (?:खोलो|kholo))', part, re.I)):
                 return None
             chain.append(match.commands[0])
         return InstantMatch("open_sequence", lang, chain, f"Verified {len(chain)} app launches.")
@@ -426,7 +433,7 @@ def direct_request(text: str) -> DirectRequest | None:
     if match:
         label = next(value for value in match.groups()[:-1] if value)
         count = match.groups()[-1] or "1"
-    elif match := re.fullmatch(r'press ([^"“”]+?) (\d+) times?', raw, re.I):
+    elif match := re.fullmatch(r'press (Load more) (\d+) times?', raw, re.I):
         label, count = match.groups()
     else:
         return None

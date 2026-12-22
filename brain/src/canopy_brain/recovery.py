@@ -15,7 +15,7 @@ from .dispatch import DispatchCertainty
 from .goal_check import (advance_step, task_steps, layout_complete, activation_targets, activation_verdict, allows_textedit_creation,
                          document_insertion, document_readback_matches, goal_activation_requirement,
                          normalize_app, receipt, requests_document, verify_goal)
-from .task_progress import account, input_identity, matching_inputs, navigation_step, repeats, target_changed
+from .task_progress import account, input_identity, matching_inputs, navigation_step, repeats, target_changed, unconditional_sequence
 from .guardrails import PromptInjectionGuard
 from .protocol import AXElement
 from .providers import BudgetExceededError, ImageRouteError, InterruptedPlannerReply, ModelRouter
@@ -441,6 +441,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     history, results, receipts = [], [], []
     task.steps = task_steps(goal)
     cursor = stalled = 0
+    allow_advance = not resuming and unconditional_sequence(goal, task.steps)
     continuation = None
     visits = {}
 
@@ -1086,7 +1087,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     if (activation and not sent and activation_verdict(goal, receipts, session.active_app)
                             and not challenge_visible(session.elements)):
                         return finish("completed", f"Verified requested order of {len(activation[0])} applications")
-                if (verified and cursor == prior_cursor + 1 and not resuming
+                if (allow_advance and verified and cursor == prior_cursor + 1
                         and (turn.advance or local) and all(step["state"] in ("verified", "sent")
                                                            for step in task.steps[:cursor])
                         and mode.value == "drive" and session.mode == mode):

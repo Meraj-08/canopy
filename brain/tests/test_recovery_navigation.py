@@ -56,3 +56,30 @@ class NavigationTests(GeneralActFixture):
                                    'type "Hello" then open Notes')
         self.assertEqual(task["status"], "dispatched")
         self.assertEqual(len(self.commands), 1)
+
+    async def test_no_extra_action_for_constrained_sequences(self):
+        for first, second, join, clause in (
+            ("open Notes", 'press "Draft"', " then ", "but only if Online is visible"),
+            ("open Notes", 'press "Draft"', " then ", "wait for my confirmation first"),
+            ("Notes खोलो", '"Draft" दबाओ', " फिर ", "लेकिन पहले मुझसे पूछो"),
+            ("Notes kholo", '"Draft" dabao', " phir ", "pehle mujhse pucho"),
+        ):
+            for sep in (", ", " — ", " (", "\n", " "):
+                constraint = sep + clause + (")" if sep == " (" else "")
+                for goal in (constraint.strip() + " " + first + join + second,
+                             first + constraint + join + second, first + join + second + constraint):
+                    with self.subTest(goal=goal):
+                        self.setUp()
+                        self.opened[1].append(button(8, "Offline", "AXStaticText"))
+                        await self.run_goal(['advance 1 open "Notes"', 'say "Check first"', "incomplete"],
+                                            [self.opened, (verified(), [])], goal)
+                        self.assertEqual([c["kind"] for c in self.commands], ["open"])
+
+    def test_local_phrases_require_the_whole_request(self):
+        from canopy_brain.instant import direct_request, match_instant_command
+        for goal in ('press "Draft" 2 times?', "press Load more if online 5 times",
+                     "keep scrolling, wait first", "press Load more\n5 times"):
+            self.assertIsNone(direct_request(goal), goal)
+        for goal in ("open Notes then Calendar?", "open Notes then open Mail if Online",
+                     "open Notes then open Calendar, wait"):
+            self.assertIsNone(match_instant_command(goal), goal)
