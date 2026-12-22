@@ -34,7 +34,7 @@ from .instant import direct_request, is_app_display_name, match_instant_command,
 from .instant_shortcuts import ScrollFollowupContext, ScrollFollowupMemory
 from .multilingual import is_urgent_stop
 from .live import LiveConfig, LiveSession, LiveState
-from .realtime.hints import WRITTEN_PROVIDER, TEXT_HINT_CAPABILITY
+from .realtime.hints import MEDIA_HINTS_UNAVAILABLE, WRITTEN_PROVIDER, TEXT_HINT_CAPABILITY
 from .realtime import (
     HINTS_CAPABILITY,
     HintsConsentError,
@@ -55,8 +55,9 @@ from .protocol import (
     verify_owner_proof,
 )
 from .providers import (BudgetExceededError, BudgetGuard, ImageRouteError, ModelRouter, ProviderSpec, compute_route_digest,
-                        parse_provider_spec, SubscriptionPlannerAdapter, validate_subscription_chain)
-from .recovery import _LiveTurn, run_live_plan, challenge_visible, describe, sent_summary
+                        ModelUnavailableError, PriceUnknownError, parse_provider_spec, SubscriptionPlannerAdapter,
+                        validate_subscription_chain)
+from .recovery import _LiveTurn, run_live_plan, challenge_visible, describe, provider_stop, sent_summary
 from .streaming_risk import escalate
 from .routines import RoutineEngine
 from .review import PendingReview, editor_for, review_edit, reviewable_editor
@@ -1146,11 +1147,12 @@ class BrainSession:
     def _planner_blocker(self, task: TaskRecord) -> dict | None:
         if not self.router.specs:
             code = "no_model"
-            task.summary = "Pip needs a model. Connect a model to continue."
+            task.summary = 'Pip needs a model for this. Connect a model or use a direct command like "open Safari".'
+        elif self.router.primary_unavailable:
+            code, task.summary = provider_stop(ModelUnavailableError())
         elif self.router.primary_price_unknown:
-            code = "price_unknown"
             self.budget.price_unknown = True
-            task.summary = "Canopy doesn't know this model's price, so it can't keep to your limit."
+            code, task.summary = provider_stop(PriceUnknownError())
         else:
             return None
         task.status = "blocked"
@@ -1223,9 +1225,10 @@ class BrainSession:
         self.budget.output_tokens += usage.output_tokens
         try:
             self.budget.check_before_call()
-        except BudgetExceededError:
-            task.status, task.summary = "blocked", "User spend or token limit reached"
-            return dict(task=task.to_dict())
+        except BudgetExceededError as exc:
+            task.status = "blocked"
+            code, task.summary = provider_stop(exc)
+            return dict(task=task.to_dict(), provider_error=code)
         with self.router.task_scope():
             return await run_live_plan(self, task, task.text, redactions,
                                        max_turns=128 - task.attempts, deadline=1200 - task.active_seconds, resuming=True)
@@ -1390,6 +1393,11 @@ class BrainSession:
                 ok=False,
                 failed_reason="planner_error",
             )
+            if isinstance(exc, BudgetExceededError):
+                task.status = "blocked"
+                code, task.summary = provider_stop(exc)
+                return {"task": task.to_dict(), "results": [], "route": "planner",
+                        "provider_error": code, "budget": self.budget.report()}
             if isinstance(exc, SubscriptionError):
                 task.status = "blocked"
                 task.summary = f"Subscription planner unavailable ({exc.code})."
@@ -1767,7 +1775,9 @@ class CanopyBrainServer:
             except Exception:
                 if hints is controller:
                     hints = None
-                    await emit_hints_error("hints_start_failed", "Could not start opt-in hints.")
+                    message = ("Could not start opt-in hints." if text_only_hints or self.realtime_hints_connector is not None
+                               else MEDIA_HINTS_UNAVAILABLE)
+                    await emit_hints_error("hints_start_failed", message)
                     await controller.stop("setup_failed")
 
         async def answer_hint(controller: RealtimeHintsController, question: str) -> None:
@@ -1781,7 +1791,10 @@ class CanopyBrainServer:
         async def start_hints(data: dict[str, Any]) -> None:
             nonlocal hints, hint_job
             if not hints_enabled or session.local_only or session.stopped:
-                await emit_hints_error("hints_unavailable", "Opt-in realtime hints are unavailable in this session.")
+                message = "Opt-in realtime hints are unavailable in this session."
+                if not session.local_only and not session.stopped and self.realtime_hints_connector is None:
+                    message = MEDIA_HINTS_UNAVAILABLE
+                await emit_hints_error("hints_unavailable", message)
                 return
             if hints is not None and (hints.is_active or (hint_job and not hint_job.done())):
                 await emit_hints_error("busy", "Realtime hints are already running.")
@@ -1931,6 +1944,13 @@ class CanopyBrainServer:
                     if task and task.checkpoint_target and task.steps and task.resumable and task.status in ("running", "stopped"):
                         self._pause(session, task)
                 raise
+            except BudgetExceededError as exc:
+                code, message = provider_stop(exc)
+                if not task_events:
+                    await apply_model_switch()
+                    await emit("error", {"code": code, "message": message})
+                    return
+                outcome = {"task": {"status": "blocked", "summary": message}, "provider_error": code}
             except Exception:
                 # Avoid leaking provider error bodies, credentials or raw desktop text.
                 if not task_events:

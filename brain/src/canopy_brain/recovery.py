@@ -19,7 +19,8 @@ from .goal_check import (advance_step, task_steps, layout_complete, activation_t
 from .task_progress import account, input_identity, matching_inputs, navigation_step, repeats, target_changed, unconditional_sequence
 from .guardrails import PromptInjectionGuard
 from .protocol import AXElement
-from .providers import BudgetExceededError, ImageRouteError, InterruptedPlannerReply, ModelRouter
+from .providers import (BudgetExceededError, ImageRouteError, InterruptedPlannerReply, ModelRouter,
+                        ModelUnavailableError, PriceUnknownError)
 from .streaming_risk import StreamingRiskPipeline
 from .subscription import SUBSCRIPTION_ROUTES, SubscriptionError
 from .telemetry import DEFAULT_CLOCK_ORIGIN, AttemptTrace, now_monotonic_ns
@@ -96,6 +97,16 @@ For explicit sequences prefix open or type with advance 1 or advance 2 to also
 perform up to that many following requested app opens or named tab selections
 after verified results. Example: advance 2 type "Hello". Never predict refs.
 Use done "summary" when finished or say "reason" to hand back control."""
+
+
+def provider_stop(error: BudgetExceededError) -> tuple[str, str]:
+    """Only fixed user-facing messages, including for failures on a backup model."""
+    if isinstance(error, ModelUnavailableError):
+        return error.code, str(error)
+    if isinstance(error, PriceUnknownError):
+        return error.code, "Canopy doesn't know this model's price, so it can't keep to your limit. Choose another model."
+    limit = "token limit" if str(error).startswith("Session token cap") else "spend limit"
+    return "limit_reached", f"Pip stopped before the next step to stay within your {limit}."
 
 
 def sent_summary(count: int) -> str:
@@ -1128,8 +1139,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
         return finish("blocked", f"Subscription planner unavailable ({exc.code}).")
     except ImageRouteError as exc:
         return finish("blocked", str(exc))
-    except BudgetExceededError:
-        return finish("blocked", "User spend limit reached")
+    except BudgetExceededError as exc:
+        code, message = provider_stop(exc)
+        return {**finish("blocked", message), "provider_error": code}
     except InterruptedPlannerReply:
         return finish("failed", "Planner unavailable. The reply was cut off. Nothing more was sent. "
                       "Check the app before retrying the remaining steps.")
