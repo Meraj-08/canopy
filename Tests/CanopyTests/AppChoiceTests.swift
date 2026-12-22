@@ -69,41 +69,64 @@ struct AppChoiceTests {
         try #require(session.beginTurn(goal: "Open Example", target: nil, mode: .drive))
         session.beginHandoffProgress(goal: "Open Example", mode: .drive)
         session.isRunning = true
+        func callback(_ action: PanelAction) -> Bool {
+            switch action {
+            case .chooseApp(let id, let index): return session.chooseApp(id: id, index: index)
+            case .dismissAppChoice(let id):
+                session.dismissAppChoice(id: id)
+                return session.ambiguousAppChoice == nil
+            default: return false
+            }
+        }
+        func presentation() throws -> PanelPresentation {
+            let choice = try #require(session.ambiguousAppChoice)
+            var state = PanelState()
+            state.task.state = session.isRunning ? .working : .idle
+            state.ambiguousApp = PanelAppChoice(id: choice.id, requested: choice.requested,
+                                                candidates: choice.displayCandidates)
+            return PanelPresentation(state: state, mode: .act)
+        }
         func offer() throws -> UUID {
-            _ = BrainConnection.prepareActionResult(result(Array(names.prefix(4)) + ["PIN 4821"])) { session.receiveAppChoice($0, from: connection) }
+            _ = BrainConnection.prepareActionResult(result([names[0], "PIN 4821", names[1], names[2], names[3]])) { session.receiveAppChoice($0, from: connection) }
             return try #require(session.ambiguousAppChoice?.id)
         }
         let dismissed = try offer()
-        session.dismissAppChoice(id: dismissed)
+        #expect(callback(.dismissAppChoice(id: dismissed)))
         #expect(session.ambiguousAppChoice == nil)
         let replaced = try offer()
         let current = try offer()
-        session.dismissAppChoice(id: replaced)
+        #expect(!callback(.dismissAppChoice(id: replaced)))
+        #expect(try !presentation().canChooseAmbiguousApp)
         #expect(!session.chooseApp(id: current, index: 0))
         await session.handleServerEvent(.taskUpdated(status: "response", summary: "Which app did you mean?"))
         #expect(!session.chooseApp(id: dismissed, index: 0))
-        #expect(!session.chooseApp(id: replaced, index: 0))
+        #expect(!callback(.chooseApp(id: replaced, index: 0)))
+        let panel = try presentation()
+        let choice = try #require(panel.activeAmbiguousApp)
+        #expect(panel.canChooseAmbiguousApp && choice.id == current)
+        try #require(choice.options.map(\.index) == [0, 2, 3, 4])
+        let pick = PanelAction.chooseApp(id: choice.id, index: choice.options[1].index)
         #expect(session.ambiguousAppChoice?.id == current && session.draft.text.isEmpty)
         #expect(!session.statusLine.contains("Sentinel") && !session.handoffSummary.contains("Sentinel"))
         #expect(!String(decoding: try Data(contentsOf: url), as: UTF8.self).contains("Sentinel"))
         #expect(ConversationStore(fileURL: url).conversations.flatMap(\.entries).count == 1)
         let history = try Data(contentsOf: url)
         #expect(!RequestGuard.allows("Open \"PIN 4821\""))
-        #expect(session.ambiguousAppChoice?.displayCandidates == Array(names.prefix(4)) + [""])
-        #expect(!session.chooseApp(id: current, index: 4))
+        #expect(session.ambiguousAppChoice?.displayCandidates == [names[0], "", names[1], names[2], names[3]])
+        #expect(!callback(.chooseApp(id: current, index: 1)))
         #expect(session.draft.text.isEmpty && session.currentTurn == nil && !session.isRunning)
         #expect(try Data(contentsOf: url) == history)
         session.draft.text = "Keep this draft"
-        #expect(!session.chooseApp(id: current, index: 1))
+        #expect(!callback(pick))
         #expect(session.draft.text == "Keep this draft" && session.statusLine.contains("draft"))
         #expect(session.ambiguousAppChoice?.id == current)
         #expect(try Data(contentsOf: url) == history)
         session.draft.text = ""
         // No Drive consent: a fresh submission must hit normal admission checks.
-        #expect(!session.chooseApp(id: current, index: 1))
+        #expect(!callback(pick))
         #expect(session.statusLine.contains("Drive consent"))
         #expect(session.draft.text == "Open \"Sentinel Editor\"")
-        #expect(session.ambiguousAppChoice == nil && !session.chooseApp(id: current, index: 1))
+        #expect(session.ambiguousAppChoice == nil && !callback(pick))
         let entries = ConversationStore(fileURL: url).conversations.flatMap(\.entries)
         #expect(entries.count == 2)
         #expect(entries.contains { $0.goal == session.draft.text && $0.status == .blocked })
