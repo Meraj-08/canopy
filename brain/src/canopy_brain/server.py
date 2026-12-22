@@ -30,7 +30,7 @@ from .commands import (Command, CommandKind, CommandStreamGuard, CommandParseErr
 from .decider import DecisionConfig, DecisionEngine, DecisionKind, direct_only
 from .egress.policy import EgressPolicy, LOOPBACK_HOSTS
 from .goal_check import APP_NAMES, normalize_app
-from .instant import direct_request, is_app_display_name, match_instant_command
+from .instant import direct_request, is_app_display_name, match_instant_command, only_refuses_open
 from .instant_shortcuts import ScrollFollowupContext, ScrollFollowupMemory
 from .multilingual import is_urgent_stop
 from .live import LiveConfig, LiveSession, LiveState
@@ -1249,6 +1249,9 @@ class BrainSession:
                                                    self._scroll_target(), time.monotonic(), self.scope_id),
         )
         self.scroll_memory = ScrollFollowupMemory()
+        if only_refuses_open(scrubbed_text):
+            task.status, task.summary = "blocked", "I did not open an app. Please name only the app you want opened."
+            return dict(task=task.to_dict(), route="instant", results=[], budget=self.budget.report())
         if instant is not None:
             ctx = {
                 "goal_id": task_id,

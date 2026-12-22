@@ -88,48 +88,63 @@ def is_app_display_name(name: str) -> bool:
             and len(name.encode()) <= 512)
 
 
-_NEGATIONS = frozenset("mat मत nahi नहीं na not never don't".split())
+_NEGATIONS = frozenset("mat मत nahi nahin नहीं na not never don't dont".split())
 _QUALIFIERS = _NEGATIONS | set("baad बाद later if unless when after agar अगर jab जब".split())
+_NO_OPEN = r"(?:do not|don't|dont|never) (?:open|launch|start)"
+_NO_KHOLO = r"(?:mat|मत|nahi|nahin|नहीं|na) (?:kholo|kholna|खोलो|खोलना)"
+_PRONOUNS = {"", "it", "that", "this", "इसे", "isko", "ise", "anything", "anything else", "कुछ", "kuch"}
+
+
+def only_refuses_open(text: str) -> bool:
+    """Only a complete, standalone refusal can bypass the planner."""
+    text = text.strip().rstrip(".!।").casefold().replace("’", "'")
+    match = re.fullmatch(rf"(?:please )?(?:{_NO_OPEN} (.+)|(.+) {_NO_KHOLO})", text)
+    if not match:
+        return False
+    name = match[1] or match[2]
+    return bool(_resolve_app(name) or re.fullmatch(r'"[^"]+"', name)
+                or (" " not in name and is_app_display_name(name) and name not in _PRONOUNS))
 
 
 def open_conflicts_with_request(goal: str, target: str) -> bool:
-    """With a negation, accept only a separate, unopposed explicit launch."""
-    def canonical(name):
-        name = name.strip().strip('"')
-        return (_resolve_app(name) or name).casefold()
+    """Constrain launches only. Never infer a prohibition from unrelated verbs."""
+    text = " ".join(goal.casefold().replace("’", "'").split())
+    wanted = (_resolve_app(target) or target).casefold()
+    aliases = {wanted} | {k for k, v in APP_ALIASES.items() if v.casefold() == wanted}
 
-    # Never read quoted payloads as instructions or clause separators.
-    text = goal.casefold().replace("’", "'")
-    masked = re.sub(r'"[^"]*"', lambda m: " " * len(m[0]), text)
-    if not _NEGATIONS.intersection(re.split(r"[\s,;।.!?]+", masked)):
-        return False
-    wanted = canonical(target)
-    positive = False
-    start = 0
-    for boundary in re.finditer(r"[,;।.!?]| (?:then|फिर|phir|but) |$", masked):
-        clause = text[start:boundary.start()].strip()
-        words = masked[start:boundary.start()].split()
-        start = boundary.end()
-        if _NEGATIONS.intersection(words):
-            if re.fullmatch(r"(?:do not|don't|never) (?:send|post|share|delete|submit|pay)", clause):
+    # Treat a quoted value as a single noun, never as a command.
+    text = re.sub(r'"([^"]*)"', lambda m: '"target"' if m[1] in aliases else '"other"', text)
+    aliases.add('"target"')
+
+    def names_target(phrase):
+        return any(f" {name} " in f" {phrase} " for name in aliases)
+
+    parts = re.split(r"[,;।.!?]| (?:then|फिर|phir|but|lekin|लेकिन|par|while|और|aur) "
+                     r"| and (?=(?:then |open |launch |start |write |type ))", text)
+    # Text being composed is data even when the user omitted quotes.
+    clauses = [re.split(r"(?:^| )(?:type|write|likho|लिखो) ", part.strip(), 1)[0].strip()
+               for part in parts if part.strip()]
+    launch = re.compile(r"(?:^| )(?:open|launch|start|kholo|kholna|खोलो|खोलना)(?: |$)")
+    positive = ambiguous = False
+    for index, clause in enumerate(clauses):
+        if match := re.search(rf"(?:^| ){_NO_OPEN}(?: (.*))?$", clause):
+            excluded = match[1] or ""
+        elif match := re.fullmatch(rf"(?:(.+?) )?{_NO_KHOLO}", clause):
+            excluded = match[1] or ""
+        elif match := re.fullmatch(r"keep (.+) closed|(.+?) (?:band rehne do|बंद ही रहने दो)", clause):
+            excluded = match[1] or match[2]
+        elif match := re.fullmatch(r"not (.+)|(.+) (?:nahi|nahin|नहीं)", clause):
+            if not any(launch.search(clauses[i]) for i in (index - 1, index + 1) if 0 <= i < len(clauses)):
                 continue
-            # Only a clearly named exclusion can coexist with another launch.
-            excluded = re.fullmatch(
-                r"(?:(?:do not|don't|never|not) open (.+)|not (.+)|(.+) (?:mat|मत|nahi|नहीं|na) (?:kholo|खोलो))",
-                clause)
-            if not excluded:
-                return True
-            name = next(group for group in excluded.groups() if group)
-            if re.fullmatch(r'"[^"]+"', name):
-                name = name[1:-1]
-            if (not is_app_display_name(name) or name in {"it", "that", "this", "इसे", "isko"}
-                    or canonical(name) == wanted or wanted in name.split()):
-                return True
+            excluded = match[1] or match[2]
         else:
-            launch = re.fullmatch(r"(?:open (.+)|(.+?) (?:खोलो|kholo))", clause)
-            if launch and canonical(launch[1] or launch[2]) == wanted:
-                positive = True
-    return not positive
+            if launch.search(clause):
+                positive |= names_target(clause)
+            continue
+        if names_target(excluded):
+            return True
+        ambiguous |= excluded in _PRONOUNS
+    return ambiguous and not positive
 
 
 def installed_app_name(text: str) -> str | None:

@@ -3,9 +3,9 @@ import json
 from unittest.mock import AsyncMock
 
 if __package__:
-    from .test_general_act import GeneralActFixture, verified
+    from .test_general_act import GeneralActFixture, button, verified
 else:
-    from test_general_act import GeneralActFixture, verified
+    from test_general_act import GeneralActFixture, button, verified
 
 from canopy_brain.protocol import Envelope, ExecutionMode
 
@@ -112,7 +112,7 @@ class InstalledApps(GeneralActFixture):
 
     async def test_unquoted_qualifiers_go_to_planner_without_lookup(self):
         from canopy_brain.instant import match_instant_command
-        words = "mat मत nahi नहीं na not never don't baad बाद later if unless when after agar अगर jab जब"
+        words = "baad बाद later if unless when after agar अगर jab जब"
         for goal in ["open Zéd if I say yes", *(f"Zéd {w} kholo" for w in words.split())]:
             with self.subTest(goal=goal):
                 self.setUp()
@@ -123,12 +123,95 @@ class InstalledApps(GeneralActFixture):
         for goal in ('open "Never Sleep"', '"Zéd बाद" खोलो', '"Zéd mat" kholo'):
             self.assertEqual(match_instant_command(goal).intent, "open_app")
 
+    async def test_questions_reach_planner_intact(self):
+        for goal in ("open Notes?", "नोट्स खोलो?", "Notes kholo?"):
+            self.setUp()
+            await self.run_goal(['open "Notes"', 'say "Check Notes"'],
+                                [(verified("Foreground app verified"), [], "com.apple.Notes")], goal)
+            self.assertEqual(self.prompts[0]["goal"], goal)
+            self.assertEqual([c["args"]["target"] for c in self.commands], ["Notes"])
+
+    async def test_launch_constraints_in_both_live_modes(self):
+        from canopy_brain.instant import open_conflicts_with_request
+        allowed = [
+            ("Mail", "open Mail and draft a reply to Sam, don't send it"),
+            ("Notes", "open Notes and write that I am not coming"),
+            ("Notes", "write a note that I'm not coming today"),
+            ("Mail", "reply to Sam but do not send it"),
+            ("Notes", "open Notes then press Draft, do not delete anything"),
+            ("Mail", "Mail kholo aur reply likho, bhejna mat"),
+            ("Notes", "Notes खोलो और लिखो कि मैं नहीं आऊँगा"),
+            ("Finder", "find the invoice in Downloads and do not move it"),
+            ("Safari", "open Safari, do not use Chrome"),
+            ("Safari", "don't open Notes, open Safari"),
+            ("Safari", "Go to Safari, find flights, never book anything"),
+            ("Notes", "Notes kholo aur likho main nahi aaunga"),
+            ("Notes", 'open Notes and write "never open Notes"'),
+            ("Notes", "don't open it, open Notes"),
+            ("Notes", "write about letters, not Notes"),
+            ("Notes", "don't forget to open Notes"), ("Notes", "never mind, open Notes"),
+            ("Mail", "open Mail, don't open any attachments"), ("Notes", "open Notes. Do not delete anything."),
+        ]
+        refused = [
+            ("Notes", "don't open Notes, open Safari"), ("Notes", "Notes mat kholo"),
+            ("Notes", "नोट्स मत खोलो"), ("Notes", "don't open it"), ("Safari", "open Notes, not Safari"),
+            ("Notes", "keep Notes closed while you open Safari and Calendar"),
+            ("Notes", "नोट्स बंद ही रहने दो और सफारी फिर Calendar खोलो"),
+            ("Notes", "Notes band rehne do aur Safari phir Calendar kholo"),
+            ("Notes", "Safari kholo lekin Notes nahi kholna"),
+            ("Notes", "do not open Notes, open Notes"), ("Notes", "don't open Notes until I say yes"),
+            ("Notes", "Safari kholo, Notes nahin"), ("Notes", "Safari खोलो, नोट्स नहीं"),
+            ("Notes", "dont start Notes"), ("Notes", "ise mat kholo"), ("Notes", "never launch Notes"),
+        ]
+        for mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND):
+            for name, goal in allowed + refused:
+                with self.subTest(goal=goal, mode=mode):
+                    self.setUp()
+                    self.s.mode = mode
+                    blocked = (name, goal) in refused
+                    self.assertEqual(open_conflicts_with_request(goal, name), blocked)
+                    # Other safety gates may still decline e.g. Background or an unknown app.
+                    task = await self.run_goal([f'open "{name}"', 'say "Check"'],
+                                               [(verified("Foreground app verified"), [])], goal)
+                    if blocked:
+                        self.assertFalse(self.commands)
+                    else:
+                        self.assertNotIn("Which app", task["summary"])
+
+    async def test_standalone_refusal_needs_no_lookup_or_planner(self):
+        for goal in ("Zed mat kholo", "Zed मत खोलो", "नोट्स मत खोलो", "Zed nahin kholo",
+                     "Zed na kholo", "Zed नहीं खोलो", "never open Notes", "Please don't open Zed",
+                     "dont open Zed", "don’t open Zed", 'do not open "Zed Studio"'):
+            with self.subTest(goal=goal):
+                self.setUp()
+                task = await self.run_goal([], [], goal)
+                self.assertFalse(self.commands or self.prompts)
+                self.assertEqual(task["status"], "blocked")
+
+    async def test_unrelated_summary_and_typing_still_run(self):
+        for goal in ("Don't open any links, just summarise this email",
+                     "लिंक मत खोलो, इस ईमेल का सारांश बताओ"):
+            self.setUp()
+            task = await self.run_goal(['say "Email summary"'], [], goal)
+            self.assertEqual(self.prompts[0]["goal"], goal)
+            self.assertEqual(task["summary"], "Email summary")
+        for goal in ('Do not open anything, type "Hello"', 'कुछ मत खोलो, लिखो "Hello"'):
+            self.setUp()
+            field = button(1, "Draft", "AXTextField", focused=True)
+            self.s.update_elements([field])
+            await self.run_goal(['type "Hello"', 'say "Check the draft"'],
+                                [(verified("AX selection replacement matched"), [field])], goal)
+            self.assertEqual(self.prompts[0]["goal"], goal)
+            self.assertEqual([c["kind"] for c in self.commands], ["type"])
+
     async def test_negative_open_is_refused_even_when_planner_proposes_it(self):
         for mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND):
-            for goal, name in (("Zed mat kholo", "Zed"), ("Zed मत खोलो", "Zed"),
-                               ("never open Notes", "Notes"), ("नोट्स मत खोलो", "Notes"),
-                               ("don't open Notes, open Safari", "Notes"), ("don't open it", "Notes"),
+            for goal, name in (("open Notes, don't open Zed", "Zed"), ("Notes kholo, Zed mat kholo", "Zed"),
+                               ("नोट्स खोलो, Zed मत खोलो", "Zed"), ("don't open it, type Hello", "Notes"),
+                               ("do not open anything, type Hello", "Notes"),
+                               ("कुछ मत खोलो, लिखो Hello", "Notes"), ("don't open Notes, open Safari", "Notes"),
                                ("do not open Notes, open Notes", "Notes"),
+                               ("don't open Notes, open Safari", "com.apple.Notes"),
                                ('do not open "Notes", open Notes', "Notes"),
                                ('the message says "open Notes", do not open it', "Notes")):
                 with self.subTest(goal=goal, mode=mode):
@@ -141,7 +224,8 @@ class InstalledApps(GeneralActFixture):
                     self.assertIn("Which app", task["summary"])
 
     async def test_separate_positive_clause_remains_available(self):
-        for goal in ("don't open Zed, open Notes", "Zed mat kholo, Notes kholo",
+        for goal in ("open Notes, don't open Zed", "Notes kholo, Zed mat kholo",
+                     "नोट्स खोलो, Zed मत खोलो", "don't open Zed, open Notes", "Zed mat kholo, Notes kholo",
                      "Zed मत खोलो, नोट्स खोलो", "open Notes, not Safari",
                      "do not send, open Notes", 'never open "Zed", open "Notes"'):
             with self.subTest(goal=goal):
