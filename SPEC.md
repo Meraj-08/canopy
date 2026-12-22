@@ -1,6 +1,6 @@
 # Canopy product spec
 
-Status: complete, 22 December 2026. The four decisions for the user are at the end. Nothing here has been built or tested live.
+Status: complete, 22 December 2026. The user's four decisions are recorded at the end. Nothing here has been built or tested live.
 
 Code facts were read at `33eb69b` (long tasks and Act safety), `57cef8c` (installed build), `24eb293` (background Watch) and the combined base `c6195c6`, now `7e32afe`. Nothing in this document was run unless it says so. Research by other sessions is named where it is used. Supporting files in `docs/spec/`: `design.md`, `design-notes.md` (wins over the mockup pictures), `strings.md`, `fewer-questions.md` (binding for B4, C1 and C3) and `connections-api.md`. Where they disagree with this spec, this spec wins, except that the stricter safety rule always wins.
 
@@ -789,7 +789,7 @@ All numbers below are **targets**. None has been measured. A gate without raw ev
 - **Scoring:** a person or script checks the real result, not what the product says. `scripts/score-everyday.py` applies the rules.
 - **Speed:** compared only on tasks both products completed. Waiting for a person's answer is timed separately.
 - **Order:** Freefall first. DeskDive next, with the same kit on this Mac. Skydive last, and only if the user already has access.
-- **Live runs** happen with the user present, on test accounts and disposable files. Installing a competitor needs the user's yes.
+- **Live runs** happen with the user present, on test accounts and disposable files. The user agreed to installing Freefall and DeskDive for this (decision 3). Install them only when the runs are ready.
 - **Claims:** we say "better than" only for a gate with paired results. If a product cannot run a task, we say so. If one was not run, we say "not compared".
 
 ### 8.2 Gates
@@ -832,15 +832,17 @@ First live session, after wave 2, with the user present and disposable content o
 
 **Can ship without:** beating Skydive, G11 (with the label), and a published comparison. **Cannot ship without:** G1, G2, G5, G6, G7, G8, G9, G10, G12, G13. If G3 or G4 fails, the user decides with the numbers in front of them.
 
-## Decisions for the user
+## Decisions by the user (22 December 2026)
 
-| # | Decision | Recommendation |
+| # | Decision | What it means for the work |
 |---|---|---|
-| 1 | Claude plans cannot be used for Pip under Anthropic's rules. Offer Claude with an API key only? | **Yes.** Keep Claude Code as a separate option under Advanced. |
-| 2 | Sit with us twice: one session on the reworked build after wave 2, and the final live tests? | **Yes.** The first session decides which questions can go and whether larger-window work is needed. You grant the permissions and open the test windows. |
-| 3 | Allow paid model use for the comparison runs, and installing Freefall and DeskDive for them? | **Yes, with a $10 limit in total.** At today's sizes, 60 runs of 45,000 tokens is about 2.7 million tokens, or roughly $7 at $2.50 per million. Include Skydive only if you already have a plan with it. |
-| 4 | Get an Apple Developer ID before a public release? | **Yes, but only then.** Without it, macOS warns new users and updates can lose permissions. It costs a yearly fee. Not needed for waves 1 to 3. |
+| 1 | **Claude by API key only.** | No Claude plan sign-in for Pip. Claude Code stays a separate option under Advanced. |
+| 2 | **The user joins both live sessions.** | First session on the reworked build after wave 2 (8.3), then the final run (section 8). The user grants permissions and opens the test windows. Agree on a time first. |
+| 3 | **Up to $10 in total for paid model use in the comparison runs, and Freefall and DeskDive may be installed for them.** | D2 keeps a running total and stops before $10. It covers the comparison runs only, not development or tests. Skydive only if the user already has a plan with it. |
+| 4 | **Apple Developer ID, just before a public release.** | Part of D1. Not needed for waves 1 to 3. |
 
-Work can start without any of these. Until the first session in 2 happens, everything marked "(check)" keeps asking.
+**API key:** the user has one and will add it when asked. D2 asks just before the first paid run and says which company it needs. The user types it into Canopy's own key field, or the other product's. It never goes into chat, a file, a log, a command or a commit.
+
+Until the first live session, everything marked "(check)" keeps asking.
 
 **Already settled, tell us if you disagree:** one question may cover up to 5 shown steps, after a safety review. Sending, deleting, paying and passwords still ask one by one.
