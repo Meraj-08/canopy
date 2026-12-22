@@ -632,7 +632,8 @@ class BrainSession:
                               task: TaskRecord | None = None, literal_input: bool = False,
                               trace_context: dict[str, Any] | None = None,
                               live_turn: _LiveTurn | None = None,
-                              defer_document_receipt: bool = False) -> dict[str, Any]:
+                              defer_document_receipt: bool = False,
+                              repeated: bool = False) -> dict[str, Any]:
         """Run a single Command through StreamGuard -> SafetyGate -> PermitIssuer -> Telemetry."""
         admission_ns = now_monotonic_ns()
         entry_revision = self.observation_id
@@ -847,8 +848,9 @@ class BrainSession:
             # signed and can only raise the risk, whatever the planner wrote.
             # Words being typed are not an instruction to send, pay or delete, so
             # keyword votes do not apply to text. A denial above still stands.
-            if (assessment.decision == SafetyDecision.CONFIRM
-                    and cmd.kind not in (CommandKind.TYPE, CommandKind.AX_SET)):
+            # A repeat may already have been sent, so it is always a question.
+            if repeated or (assessment.decision == SafetyDecision.CONFIRM
+                            and cmd.kind not in (CommandKind.TYPE, CommandKind.AX_SET)):
                 cmd = replace(cmd, args={**cmd.args, "review": "required"})
             review = False
             cmd_id = self.next_cmd_id()
