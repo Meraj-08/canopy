@@ -69,6 +69,7 @@ extension SettingsScreen {
                     }
                 }
             }
+            .id(Page.model)
         }
         if let active = content.active {
             let plan = content.plans.contains(active.id)
@@ -119,7 +120,7 @@ extension SettingsScreen {
                     } else if content.canChoose(row) {
                         Button("Use") {
                             if row.company != nil { decision = row }
-                            else { send(.use(row, shareText: false, creditNotice: nil)) }
+                            else { send(.use(row, shareText: false, sharePictures: false, creditNotice: nil)) }
                         }.accessibilityLabel("Use \(row.name)")
                     } else {
                         Button("Check again") { send(.refresh) }
@@ -179,24 +180,23 @@ extension SettingsContent {
 struct ModelAgreement: View {
     let row: ModelRow
     let notice: String?
-    let approve: (Bool, String?) -> Void
+    let approve: (Bool, Bool, String?) -> Void
     @KitState private var text = false
+    @KitState private var pictures = false
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         if let company = row.company {
             VStack(alignment: .leading, spacing: 16) {
                 Text("Use \(row.name)?").font(.canopyTitle)
-                MessageCard(message: "When you run a task, your request and the names of the buttons and fields in the app go to \(company).")
-                Toggle("Also send names, file names and text on screen to \(company), so Pip can do more", isOn: $text)
-                    .fixedSize(horizontal: false, vertical: true)
+                OnlineSharing(company: company, text: $text, pictures: $pictures)
                 if let notice { MessageCard(message: notice, tone: .caution) }
                 HStack {
                     Spacer()
                     Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                    Button("Use \(row.name)") { approve(text, notice); dismiss() }.buttonStyle(.canopyPrimary)
+                    Button("Use \(row.name)") { approve(text, pictures, notice); dismiss() }.buttonStyle(.canopyPrimary)
                 }
-            }.padding(24).frame(width: 460)
+            }.padding(24).frame(width: 500).background(.canopyCanvas)
         }
     }
 }

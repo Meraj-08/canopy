@@ -69,7 +69,7 @@ enum SettingsRequest {
     case allow(CanopyPermission), reopen, introduction, licences, source, history, clearHistory
     case addNote, editNote(String), clearNotes, clearKeys, removeKey(String), removePlan(String)
     case refresh, check(ModelRow), signIn(ModelRow), help(ModelRow), getOllama, stopPlan
-    case use(ModelRow, shareText: Bool, creditNotice: String?), alternative(ModelRow?)
+    case use(ModelRow, shareText: Bool, sharePictures: Bool, creditNotice: String?), alternative(ModelRow?)
     case localOnly(Bool), downloadWhisper, configureTools, editAddress, previewReport, activity, restart
 }
 
@@ -135,42 +135,50 @@ struct SettingsScreen: View {
             .background(solid ? Color.canopySurface : Color.canopySidebar)
             .frame(width: Theme.Size.settingsSidebar)
             Divider()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    HStack {
-                        Text((page ?? .general).rawValue).font(.canopyTitle).accessibilityAddTraits(.isHeader)
-                        Spacer()
-                        if page == .model { Button("Check now") { send(.refresh) } }
-                        if page == .voice { Tag("Early", tone: .accent) }
+            ScrollViewReader { scroll in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        HStack {
+                            Text((page ?? .general).rawValue).font(.canopyTitle).accessibilityAddTraits(.isHeader)
+                            Spacer()
+                            if page == .model {
+                                if !content.rows.isEmpty && !content.keyCompanies.isEmpty {
+                                    Button("Show API keys") { scroll.scrollTo(Page.model, anchor: .top) }
+                                        .buttonStyle(.canopyQuiet)
+                                }
+                                Button("Check now") { send(.refresh) }
+                            }
+                            if page == .voice { Tag("Early", tone: .accent) }
+                        }
+                        if content.taskRunning && page != .history {
+                            Text("Applies to your next task").foregroundStyle(.canopyTextSecondary)
+                        }
+                        switch page ?? .general {
+                        case .general: general
+                        case .model: models
+                        case .privacy: privacy
+                        case .safety: safety
+                        case .voice: voice
+                        case .history: history
+                        case .advanced: advanced
+                        }
                     }
-                    if content.taskRunning && page != .history {
-                        Text("Applies to your next task").foregroundStyle(.canopyTextSecondary)
-                    }
-                    switch page ?? .general {
-                    case .general: general
-                    case .model: models
-                    case .privacy: privacy
-                    case .safety: safety
-                    case .voice: voice
-                    case .history: history
-                    case .advanced: advanced
-                    }
+                    .buttonStyle(.canopySecondary)
+                    .padding(22)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .buttonStyle(.canopySecondary)
-                .padding(22)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .id(page)
+                .background(.canopyCanvas)
             }
-            .id(page)
-            .background(.canopyCanvas)
         }
         .foregroundStyle(.canopyText)
         .tint(.canopyAccent)
         .frame(minWidth: Theme.Size.settings.width, minHeight: Theme.Size.settings.height)
         .sheet(item: $decision) { row in
-            ModelAgreement(row: row, notice: content.creditNotices[row.id]) { text, notice in
+            ModelAgreement(row: row, notice: content.creditNotices[row.id]) { text, pictures, notice in
                 guard content.canChoose(row),
                       notice == content.creditNotices[row.id] else { send(.refresh); return }
-                send(.use(row, shareText: text, creditNotice: notice))
+                send(.use(row, shareText: text, sharePictures: pictures, creditNotice: notice))
             }
         }
         .sheet(isPresented: Binding(get: { keyCompany != nil }, set: { if !$0 { keyCompany = nil } })) {
