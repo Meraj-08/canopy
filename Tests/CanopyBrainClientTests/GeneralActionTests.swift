@@ -10,9 +10,12 @@ struct GeneralActionTests {
         var asked: [String] = []
         var answer = true
         var current = true
+        var ready = true
+        var requireVerification = false
         var risk = ActionRisk.run
         var effect = GeneralAction.Effect.none
         var delivery = GeneralAction.Delivery.delivered
+        var onReady: () -> Void = {}
         var onAsk: () -> Void = {}
         var onWrite: () -> Void = {}
     }
@@ -43,9 +46,24 @@ struct GeneralActionTests {
         let result = await GeneralAction.perform(action, authority: gate, risk: app.risk,
             confirm: approvals ? { app.asked.append($0); app.onAsk(); return app.answer } : nil,
             current: { app.current }, recheck: { app.risk },
+            ready: { app.onReady(); return app.ready }, requireVerification: app.requireVerification,
             write: { app.writes += 1; app.onWrite(); return app.delivery }, effect: { app.effect },
             evidence: "Pressed.", timing: .init(settle: .milliseconds(60), interval: .milliseconds(10)))
         return gate.endCommand(result)
+    }
+
+    @Test func targetChangesDuringLayerScan() async throws {
+        let app = App()
+        app.onReady = { [weak app] in app?.current = false }
+        let result = try await run(app)
+        #expect(result.dispatchCertainty == .notSent && app.writes == 0)
+    }
+
+    @Test func riskChangesDuringLayerScan() async throws {
+        let app = App()
+        app.onReady = { [weak app] in app?.risk = .ask("Delete?") }
+        let result = try await run(app)
+        #expect(result.dispatchCertainty == .notSent && app.writes == 0)
     }
 
     @Test func focusMovesDuringFinalMenuRead() async throws {
@@ -61,6 +79,24 @@ struct GeneralActionTests {
             }, write: { app.writes += 1; return .delivered }, effect: { .none }, evidence: "Pressed.")
         #expect(gate.endCommand(result).dispatchCertainty == .notSent)
         #expect(app.writes == 0)
+    }
+
+    @Test func expiredEditLeaseCannotWriteAfterApproval() async throws {
+        let app = App()
+        app.risk = .ask("Replace text?")
+        app.onAsk = { [weak app] in app?.ready = false }
+        let result = try await run(app)
+        #expect(app.asked.count == 1 && app.writes == 0)
+        #expect(!result.ok && result.dispatchCertainty == .notSent)
+    }
+
+    @Test func reviewedEditRequiresExactReadback() async throws {
+        let app = App()
+        app.requireVerification = true
+        app.effect = .changed
+        let result = try await run(app)
+        #expect(app.writes == 1)
+        #expect(!result.ok && !result.verified)
     }
 
     @Test func reversiblePressRunsWithoutAskingAndNeverClaimsProof() async throws {

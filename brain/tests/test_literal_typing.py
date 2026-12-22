@@ -11,8 +11,12 @@ class LiteralBackgroundTests(ReviewFixture):
     options = dict(mode="background", confirmations=True, target_app="com.apple.TextEdit",
                    capabilities=["task.started", "capture.invalidation", "act.general.v1"])
 
-    async def test_literal_uses_general_native_typing(self):
-        self.assertTrue(self.session.review_enabled and self.session.general_act and self.session.desktop.general)
+    general = True
+
+    async def test_literal_reaches_native_decision(self):
+        self.assertTrue(self.session.review_enabled)
+        self.assertEqual(self.session.general_act, self.general)
+        self.assertEqual(self.session.desktop.general, self.general)
         self.session.router.stream_plan = AsyncMock(side_effect=AssertionError("Unexpected planner"))
         for text in ("Canopy test", "password"):
             self.post("input.text.append", text="type " + text)
@@ -33,3 +37,23 @@ class LiteralBackgroundTests(ReviewFixture):
 class LiteralDriveTests(LiteralBackgroundTests):
     options = dict(mode="drive", drive_consent=True, confirmations=True,
                    capabilities=["task.started", "capture.invalidation", "act.general.v1"])
+
+
+class MissingCapabilityBackgroundTests(LiteralBackgroundTests):
+    general = False
+    options = dict(LiteralBackgroundTests.options, capabilities=["task.started", "capture.invalidation"])
+
+
+class MissingCapabilityDriveTests(LiteralDriveTests):
+    general = False
+    options = dict(LiteralDriveTests.options, capabilities=["task.started", "capture.invalidation"])
+
+
+class ExternalBackgroundTests(LiteralBackgroundTests):
+    general = False
+    options = dict(LiteralBackgroundTests.options, integration_mode="external_agent_uses_canopy")
+
+
+class ExternalDriveTests(LiteralDriveTests):
+    general = False
+    options = dict(LiteralDriveTests.options, integration_mode="external_agent_uses_canopy")

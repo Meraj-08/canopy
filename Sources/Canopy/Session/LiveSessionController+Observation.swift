@@ -1,0 +1,256 @@
+import AppKit
+import Combine
+import CryptoKit
+import CanopyBrainClient
+import CanopyOverlay
+import CanopySpeech
+import Foundation
+import os
+import SwiftUI
+
+extension LiveSessionController {
+    func invalidateGuidance() {
+        annotationStore.clearAll()
+        if !isRunning { frameProbe = nil }
+        if companion.state == .guiding {
+            companion.transition(to: isLiveStreaming ? .listening : .idle,
+                                 text: isLiveStreaming ? "Live voice + screen" : "Canopy ready")
+        }
+        overlayController.update(annotations: [], companion: companion)
+    }
+
+    func observeTarget(on conn: BrainConnection, target: DesktopTarget?, allowWindowChange: Bool = false,
+                               after actionID: String? = nil, voiceQuery: String? = nil,
+                               capture: Bool = true, frameSince: Double = 0) async throws {
+        guard hudVisible != false, connection === conn, let executor,
+              let gate = conn.authority, let turn = gate.activeRevision else { throw CancellationError() }
+        if actionID == nil {
+            executor.resetVisualHold()
+            executor.clearNewDocumentBinding()
+        }
+        frameProbe = nil
+        observationGeneration &+= 1
+        let observationID = observationGeneration
+        let mediaID = mediaGeneration
+        overlayController.clearGuidance()
+        let pinnedBackground = activeMode == .background && actionID != nil
+        let mediaRequirement: MediaRequirement = screenCaptureEnabled && capture ? .imageRequired : .axSufficient
+        // Freeze the candidate BEFORE observing AX. Never substitute a newer
+        // JPEG after crawling, including during a suspended WebSocket send.
+        let stream = windowStream
+        var selected: CapturedObservationFrame?
+        if mediaRequirement == .imageRequired {
+            guard let stream, target == stream.target, !executor.captureHeld else {
+                emergencyStop(reason: "Share the intended window again before continuing", interrupted: true)
+                throw CancellationError()
+            }
+            selected = try? await stream.frame(since: frameSince)
+            guard !Task.isCancelled, connection === conn, gate.activeRevision == turn,
+                  windowStream === stream, observationID == observationGeneration,
+                  mediaID == mediaGeneration else { throw CancellationError() }
+        }
+        guard let target, pinnedBackground || allowWindowChange || foreground() == target,
+              let observation = executor.observe(mediaRequirement: mediaRequirement, matching: target,
+                                                 allowWindowChange: allowWindowChange,
+                                                 adaptiveLesson: lesson.map { $0.workflow != .photoshop } ?? false),
+              let observed = executor.observedTarget, pinnedBackground || foreground() == observed
+        else {
+            if mediaRequirement == .imageRequired {
+                emergencyStop(reason: "Shared window unavailable", interrupted: true)
+                throw CancellationError()
+            }
+            boundTarget = nil
+            guard gate.activeRevision == turn else { throw CancellationError() }
+            if let voiceQuery {
+                try await conn.replyToVoiceQuery(voiceQuery, observation: nil)
+                return
+            }
+            try await conn.sendAXElements([], after: actionID)
+            if actionID == nil && (activeMode != .dryRun || target != nil || screenCaptureEnabled) {
+                throw BrainProtocolError.invalidEnvelope("Target changed or unavailable. Focus the intended window and try again.")
+            }
+            return
+        }
+        guard gate.activeRevision == turn else { throw CancellationError() }
+        boundTarget = observed
+        let revision: UUID?
+        if isRunning || voiceQuery != nil {
+            revision = overlayController.beginGuidance()
+        } else {
+            overlayController.refreshTarget()
+            revision = nil
+        }
+
+        func evidence() throws -> LessonEvidence? {
+            guard lesson != nil else { return nil }
+            let approved = lesson?.phase == .approved
+            let dispatched = lesson?.phase == .dispatched
+            guard let revision, let sample = lessonSample(observation, executor),
+                  sample.workflow == .photoshop || (!approved && !dispatched) ||
+                    executor.nativeLessonControl(ref: sample.control.ref),
+                  lesson?.observe(sample, revalidate: approved) == true else {
+                throw BrainProtocolError.invalidEnvelope("The current lesson step could not be verified")
+            }
+            lessonRevision = revision
+            return LessonEvidence(documentID: sample.document, statusVerified: executor.lessonStatusVerified)
+        }
+
+        // Intentional AX-only turn: requires neither image nor microphone.
+        guard mediaRequirement == .imageRequired else {
+            let axBinding = executor.currentCaptureBinding
+            if let voiceQuery {
+                try await conn.replyToVoiceQuery(
+                    voiceQuery,
+                    observation: observation,
+                    guidanceRevision: revision,
+                    binding: axBinding,
+                    micAuthorized: micEnabled,
+                    screenAuthorized: false, lesson: try evidence()
+                )
+            } else {
+                try await conn.sendAXElements(
+                    observation.elements,
+                    activeApp: observation.bundleID,
+                    after: actionID,
+                    guidanceRevision: revision,
+                    binding: axBinding,
+                    micAuthorized: micEnabled,
+                    screenAuthorized: false,
+                    observation: observation, lesson: try evidence()
+                )
+            }
+            return
+        }
+        func captureIsCurrent() -> Bool {
+            connection === conn && screenCaptureEnabled && !Task.isCancelled &&
+                gate.activeRevision == turn && mediaID == mediaGeneration &&
+                observationID == observationGeneration && (pinnedBackground || foreground() == observed)
+        }
+        guard captureIsCurrent() else { throw CancellationError() }
+
+        let scope = executor.captureScope()
+        if let frame = selected, let stream, stream.target == observed, let scope,
+           !WindowCaptureScope.containsSecureControl(in: observation.elements),
+           scope.invalidationReason(comparedTo: frame.scope) == nil, stream.isCurrent(frame) {
+            executor.bindVisualFrame(frame, stream: stream)
+            let binding = executor.currentCaptureBinding
+            frameProbe = WindowPlanProbe(frame, layoutRevision: stream.currentLayoutRevision)
+            if let voiceQuery {
+                try await conn.replyToVoiceQuery(
+                    voiceQuery,
+                    observation: observation,
+                    frameSequence: frame.seq,
+                    guidanceRevision: revision,
+                    binding: binding,
+                    micAuthorized: micEnabled,
+                    screenAuthorized: true, lesson: try evidence()
+                )
+            } else {
+                try await conn.sendAXElements(
+                    observation.elements,
+                    activeApp: observation.bundleID,
+                    after: actionID,
+                    guidanceRevision: revision,
+                    binding: binding,
+                    micAuthorized: micEnabled,
+                    screenAuthorized: true,
+                    observation: observation, lesson: try evidence()
+                )
+            }
+            guard captureIsCurrent(), windowStream === stream, executor.captureScope() == scope,
+                  executor.currentCaptureBinding == binding, stream.isCurrent(frame) else {
+                if connection === conn, observationID == observationGeneration {
+                    emergencyStop(reason: "Window changed while sharing the observation", interrupted: true)
+                }
+                throw CancellationError()
+            }
+            try await conn.sendScreenFrame(jpeg: frame.jpeg, seq: frame.seq, timestamp: frame.timestamp)
+        } else {
+            guard captureIsCurrent() else { throw CancellationError() }
+            // Do not send even the AX text of a rejected visual observation.
+            // In particular, do not submit the typed command after a failed pair.
+            stream?.pause()
+            let held = executor.holdCapture()
+            let reason: CaptureInvalidationReason = executor.hasSensitiveContent
+                ? .secureControlDetected : .windowAmbiguousOrMissing
+            if let voiceQuery {
+                try? await conn.replyToVoiceQuery(voiceQuery, observation: nil)
+            } else {
+                try? await conn.sendObservationHeld(generation: held, reason: reason, scopeBundle: observation.bundleID)
+            }
+            if connection === conn, observationID == observationGeneration {
+                emergencyStop(reason: "Window unavailable or unsafe to share. Check the window and share again.",
+                              interrupted: true)
+            }
+            throw CancellationError()
+        }
+    }
+
+    var guidanceProbeIsCurrent: Bool {
+        guard let probe = frameProbe else { return true }
+        return windowStream?.allowsPlan(probe) == true
+    }
+
+    func guidanceObservationIsCurrent() -> Bool {
+        guard guidanceProbeIsCurrent else {
+            overlayController.clearGuidance()
+            return false
+        }
+        return true
+    }
+
+    func validateVisualPlan() -> Bool {
+        guard let probe = frameProbe else { return true }
+        guard windowStream?.allowsPlan(probe) == true else {
+            emergencyStop(reason: "Shared window changed during planning", interrupted: true)
+            return false
+        }
+        return true
+    }
+
+    func watchObservation() {
+        observationWatch?.cancel()
+        guard let conn = connection, activeMode != .dryRun || screenCaptureEnabled else { return }
+        observationWatch = Task { [weak self] in
+            var nextSample = ContinuousClock.now
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled, let self, self.connection === conn, self.taskStarted else { return }
+                guard !self.nativeActionPending, let executor = self.executor else { continue }
+                var invalid = executor.pollInvalidation(mode: self.activeMode)
+                if !invalid, .now >= nextSample, var probe = self.frameProbe, let stream = self.windowStream {
+                    nextSample = .now + .milliseconds(500)
+                    invalid = !stream.owns(probe)
+                    var candidate = stream.latest()
+                    if !invalid, !stream.isStreaming {
+                        let revision = self.observationGeneration
+                        candidate = try? await stream.frame(since: Date().timeIntervalSince1970)
+                        guard !Task.isCancelled, self.connection === conn, self.taskStarted,
+                              !self.nativeActionPending, self.observationGeneration == revision else { continue }
+                        invalid = candidate == nil || !stream.owns(probe)
+                    }
+                    if invalid || stream.inspectObservedPixels(&probe, fallback: candidate) {
+                        executor.holdForVisualInspection()
+                        invalid = true
+                    } else {
+                        self.frameProbe = probe
+                    }
+                }
+                guard invalid else { continue }
+                self.frameProbe = nil
+                self.overlayController.clearGuidance()
+                self.pendingApproval = nil
+                self.takeoverDetector?.setReviewWindow(nil)
+                self.editReviews.invalidate()
+                self.reviewPanel.dismiss()
+                self.noteTextEditFailure("observation.invalidated")
+                do { try await conn.invalidateAXObservation() }
+                catch {
+                    guard !Task.isCancelled, self.connection === conn else { return }
+                    self.emergencyStop(reason: "Could not invalidate the observation")
+                    return
+                }
+            }
+        }
+    }
+}

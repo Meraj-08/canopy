@@ -30,6 +30,8 @@ struct ExecutionBrokerTests {
     @Test(arguments: [0, 1, 2])
     func restart(boundary: Int) throws {
         let path = directory
+        let start = ContinuousClock.now
+        var dispatched: ContinuousClock.Instant?
         var effects = 0
         let grant: ExecutionBroker.Grant
         do {
@@ -38,7 +40,13 @@ struct ExecutionBrokerTests {
             else { Issue.record("Not admitted"); return }
             grant = ticket
             if boundary > 0 { try first.consume(ticket, command: "one", body: Data()) }
-            if boundary == 2 { effects += 1 }
+            if boundary == 2 {
+                #expect(throws: ExecutionBroker.Failure.busy) {
+                    try first.admit(caller: "paired-B", request: "another", body: "overlap")
+                }
+                dispatched = .now
+                effects += 1
+            }
         }
         let second = try ExecutionBroker(directory: path)
         #expect(second.unresolved.map(\.id) == (boundary == 0 ? [] : [grant.id]))
@@ -49,6 +57,10 @@ struct ExecutionBrokerTests {
         }
         if case .accepted = try second.admit(caller: "A", request: "1", body: "private goal") { effects += 1 }
         #expect(effects == (boundary == 2 ? 1 : 0))
+        if let dispatched {
+            print("Restart fixture", start.duration(to: dispatched), start.duration(to: .now),
+                  effects, second.unresolved.count)
+        }
         if boundary > 0 {
             #expect(second.goalAdmissionStatus(available: true) == "unavailable")
             #expect(throws: ExecutionBroker.Failure.unavailable) {
