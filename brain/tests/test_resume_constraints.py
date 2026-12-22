@@ -30,3 +30,36 @@ class ResumeConstraints(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(task.to_dict(), prior)
                         self.assertIn(wait, out["task"]["summary"])
                         self.assertIn("whole request", out["task"]["summary"])
+
+
+class ConsumedCorrection(checkpoints.ReviewFixture):
+    options = checkpoints.DismissalReview.options
+    reconnect = checkpoints.DismissalReview.reconnect
+    observe_target = checkpoints.DismissalReview.observe_target
+    pause_and_reconnect = checkpoints.DismissalReview.pause_and_reconnect
+
+    async def test_refusal_ends_resume_and_only_returns_a_short_scrubbed_excerpt(self):
+        token = await self.pause_and_reconnect()
+        task = self.server.paused[token][1][0]
+        task.text = "wait for 4111 1111 1111 1111\n" + "x" * 512
+        task.steps = task_steps(task.text)
+        self.target["scope_id"] = "22222222-2222-2222-2222-222222222222"
+        self.post("ax.elements", **self.target)
+        self.session.router.stream_plan = checkpoints.AsyncMock()
+        for i, correction in enumerate(("Actually, use Friday", "Actually, use Monday", "")):
+            self.post("task.resume", resume_id=token, text="resume", correction=correction)
+            await self.read("task.started")
+            reply = (await self.read("task.updated")).data["task"]
+            await self.read("budget.update")
+            self.assertNotIn(token, self.server.paused)
+            self.assertEqual(reply["status"], "blocked")
+            self.assertFalse(reply["resumable"])
+            self.assertNotIn("resume_id", reply)
+            self.assertNotIn("4111", str(reply))
+            self.assertNotIn("\n", reply["summary"])
+            self.assertLess(len(reply["summary"]), 256)
+            if not i:
+                self.assertIn("[REDACTED_CARD]", reply["summary"])
+            else:
+                self.assertIn("nothing to resume", reply["summary"].lower())
+        self.session.router.stream_plan.assert_not_awaited()

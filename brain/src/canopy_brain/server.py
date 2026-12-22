@@ -1140,6 +1140,9 @@ class BrainSession:
 
     async def resume_task(self, saved: tuple | None, request: str) -> dict:
         def blocked():
+            if not saved:
+                return dict(task=dict(status="blocked", resumable=False,
+                                      summary="There is nothing to resume here. Check that the task is still available and confirmed."))
             return dict(task=dict(status="blocked", summary="Cannot safely resume. Check the target and remaining work."))
 
         if not saved or self.stopped or self.mode != ExecutionMode.DRIVE or not self.safety.drive_consent:
@@ -1172,8 +1175,12 @@ class BrainSession:
                         requested_app(part) or re.fullmatch(plain, part, re.I)))
                     for part, step in zip(parts, task.steps))):
                 pending = remaining if parts == [s["request"] for s in task.steps] else goal
-                return dict(task={**task.to_dict(), "status": "blocked",
-                                  "summary": f"This task still has: {pending}. Tell me the whole request again."})
+                # The checkpoint is single use. Return no task body or resume token.
+                pending, _ = self.privacy.scrub_text(pending)
+                pending = " ".join(pending.split())
+                excerpt = pending[:159] + "…" if len(pending) > 160 else pending
+                return dict(task=dict(status="blocked", resumable=False,
+                                      summary=f'Pending step “{excerpt}”. Tell me the whole request again.'))
             change = correction[1]
             day = r"(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)"
             if match := re.fullmatch(rf"use ({day})", change, re.I):
