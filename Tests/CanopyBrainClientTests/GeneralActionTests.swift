@@ -107,12 +107,15 @@ struct GeneralActionTests {
                                    expiresAt: Date().timeIntervalSince1970 + 60))
     }
 
-    @Test func timedOutDeliveryIsUncertainUnlessTheAppChanged() async throws {
+    @Test func timedOutDeliveryIsUncertainUnlessItsOwnEffectIsProven() async throws {
         let app = App()
         app.delivery = .unknown
-        #expect(try await run(app).dispatchCertainty == .possiblySent)
-        app.effect = .changed
-        #expect(try await run(app).dispatchCertainty == .dispatched)
+        for effect in [GeneralAction.Effect.none, .changed] {
+            app.effect = effect
+            #expect(try await run(app).dispatchCertainty == .possiblySent)
+        }
+        app.effect = .verified("AX tab selected")
+        #expect(try await run(app).verified)
         app.effect = .none
         app.delivery = .abandoned("Opened and closed the menu.")
         let closed = try await run(app)

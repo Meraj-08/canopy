@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from canopy_brain.commands import CommandParseError, CommandStreamGuard, parse_command
 from canopy_brain.dispatch import DesktopDispatch
-from canopy_brain.protocol import AXElement, Envelope, ExecutionMode
+from canopy_brain.protocol import AXElement, Envelope, ExecutionMode, SameLabel
 from canopy_brain.recovery import GENERAL_SYSTEM, SYSTEM
 from canopy_brain.safety import PermitIssuer, SafetyDecision, SafetyGate
 from canopy_brain.server import BrainSession
@@ -92,6 +92,20 @@ class GeneralPlanTests(GeneralActFixture):
         self.assertIsNone(self.s.pending_effect)
         self.assertNotIn("verified", json.dumps([p["feedback"] for p in self.prompts]).replace("not verified", ""))
 
+    async def test_approved_send_redrawn_after_window_change(self):
+        self.s.update_elements([button(1, "Send")], window_id=1)
+        task = await self.run_goal(["ax_press #1", "ax_press #2", "ax_press #2"],
+                                   [(dict(sent(), approved=True), [button(2, "Send")], APP, 2)])
+        self.assertEqual([c["element"] for c in self.commands], [1])
+        self.assertEqual(len(self.permits), 1)
+        self.assertEqual(task["status"], "dispatched")
+        self.assertIn("already ran", self.prompts[-1]["feedback"][-1]["evidence"])
+
+    async def test_same_reference_after_relabel_still_needs_review(self):
+        changed = [button(1, "Continue")]
+        await self.run_goal(["ax_press #1"] * 3, [(sent(changed=False), changed), (refused(), changed)])
+        self.assertEqual([c["args"].get("review") for c in self.commands], [None, "required"])
+
     async def test_unproven_press_stays_blocked_after_an_observed_change(self):
         same = [button()]
         task = await self.run_goal(["ax_press #1"] * 3 + ['done "ok"'],
@@ -118,6 +132,20 @@ class GeneralPlanTests(GeneralActFixture):
         self.assertEqual(len({p["permit_id"] for p in self.permits}), 3)
         self.assertIn("already ran", self.prompts[-1]["feedback"][-1]["evidence"])
         self.assertEqual(task["status"], "failed")  # Declined.
+
+    async def test_planner_sees_position_and_context_and_indistinct_press_is_flagged(self):
+        def row(ref, distinct, context):
+            return button(ref, "Open", ambiguous=True, same_label=SameLabel(ref, 2, context, distinct))
+        self.s.update_elements([row(1, True, "Invoice A"), row(2, True, "Invoice B")])
+        await self.run_goal(["ax_press #2", 'done "ok"'], [(sent(), [button(3)])])
+        self.assertEqual([(c["same_label"], c["in"]) for c in self.prompts[0]["controls"]],
+                         [("1 of 2", "Invoice A"), ("2 of 2", "Invoice B")])
+        self.assertEqual(self.commands[0]["element"], 2)
+        self.assertNotIn("review", self.commands[0]["args"])
+        self.setUp()
+        self.s.update_elements([row(1, False, None), row(2, False, None)])
+        await self.run_goal(["ax_press #2", 'done "ok"'], [(sent(), [button(3)])])
+        self.assertEqual(self.commands[0]["args"]["review"], "required")
 
     async def test_uncertain_or_declined_step_ends_the_task(self):
         for result, status in ((dict(ok=False, verified=False, message="Sent, but nothing visibly changed.",
@@ -193,6 +221,14 @@ class GeneralTextTests(GeneralActFixture):
         self.setUp()
         self.s.update_elements([self.FIELD])
         await self.run_goal(['type "hello"'] * 3, [(sent(), [self.FIELD]), (refused(), [self.FIELD])])
+        self.assertEqual([c["args"].get("review") for c in self.commands], [None, "required"])
+
+    async def test_redrawn_field_does_not_repeat_verified_text(self):
+        def field(ref):
+            return AXElement(ref, "AXTextField", "Draft", (0, 0, 9, 9), focused=True)
+        self.s.update_elements([field(1)])
+        await self.run_goal(['type "hello"'] * 3,
+                            [(verified("AX selection replacement matched"), [field(2)]), (refused(), [field(2)])])
         self.assertEqual([c["args"].get("review") for c in self.commands], [None, "required"])
 
     async def test_same_words_in_another_field_are_a_new_input(self):
@@ -343,6 +379,32 @@ class GeneralPolicyTests(unittest.TestCase):
         for bad in ("pixel_click 30 40", "pixel_click -1 40 x", 'pixel_click 1 2 ""', "pixel_click 1 2 x right"):
             with self.subTest(line=bad), self.assertRaises(CommandParseError):
                 parse_command(bad)
+
+    def test_same_label_controls_allow_only_a_press_and_ask_when_indistinct(self):
+        def twin(distinct, **extra):
+            return [button(label="Open", ambiguous=True, same_label=SameLabel(2, 3, "Invoice B", distinct), **extra)]
+        self.assertEqual(self.assess("ax_press #1", elements=twin(True)), SafetyDecision.ALLOW)
+        self.assertEqual(self.assess("ax_press #1", elements=twin(False)), SafetyDecision.CONFIRM)
+        self.assertEqual(self.assess("ax_press #1", elements=twin(True), general=False), SafetyDecision.DENY)
+        self.assertEqual(self.assess("ax_press #1", elements=[button(ambiguous=True)]), SafetyDecision.DENY)
+        for bad in (dict(secure=True), dict(enabled=False)):
+            self.assertEqual(self.assess("ax_press #1", elements=twin(True, **bad)), SafetyDecision.DENY)
+        for line in ('ax_set #1 "x"', 'select #1 "x"', "focus #1"):
+            with self.subTest(line=line):
+                self.assertEqual(self.assess(line, elements=twin(True)), SafetyDecision.DENY)
+        # Friendly context never lowers what the label asks for.
+        delete = [button(label="Delete", ambiguous=True, same_label=SameLabel(1, 2, "safe, approved", True))]
+        self.assertEqual(self.assess("ax_press #1", elements=delete), SafetyDecision.CONFIRM)
+
+    def test_same_label_wire_is_strict(self):
+        good = dict(position=1, count=2, context="Row", distinct=True)
+        self.assertEqual(SameLabel.from_wire(good), SameLabel(1, 2, "Row", True))
+        self.assertEqual(SameLabel.from_wire(dict(count=2, distinct=False)), SameLabel(None, 2, None, False))
+        for change in (dict(position=3), dict(position=True), dict(count=1), dict(context="x" * 161),
+                       dict(context=4), dict(distinct="true"), dict(distinct=None)):
+            with self.subTest(change=change):
+                self.assertIsNone(SameLabel.from_wire({**good, **change}))
+        self.assertIsNone(SameLabel.from_wire("Row"))
 
     def test_release_only_forgets_the_same_line(self):
         guard = CommandStreamGuard()

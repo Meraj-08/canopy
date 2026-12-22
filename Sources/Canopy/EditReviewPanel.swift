@@ -87,6 +87,31 @@ final class EditReviewPanel {
         return answer == true && current() && !Task.isCancelled
     }
 
+    /// Outlines the control in question. It takes no clicks or focus and is
+    /// left out of screen capture, so it cannot change what the planner sees.
+    static func outline(_ mark: CGRect) -> NSPanel? {
+        guard let primary = NSScreen.screens.first?.frame, !mark.isEmpty, !mark.isInfinite, !mark.isNull else { return nil }
+        // Accessibility counts from the top left, AppKit from the bottom left.
+        let frame = CGRect(x: mark.minX, y: primary.maxY - mark.maxY, width: mark.width, height: mark.height)
+            .insetBy(dx: -6, dy: -6)
+        let ring = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        ring.isOpaque = false
+        ring.backgroundColor = .clear
+        ring.hasShadow = false
+        ring.ignoresMouseEvents = true
+        ring.hidesOnDeactivate = false
+        ring.isReleasedWhenClosed = false
+        ring.sharingType = .none
+        ring.level = .floating
+        ring.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        ring.contentView = NSHostingView(rootView: RoundedRectangle(cornerRadius: 6).strokeBorder(.yellow, lineWidth: 3)
+            .overlay(RoundedRectangle(cornerRadius: 6).inset(by: 3).strokeBorder(.black, lineWidth: 1.5))
+            .accessibilityHidden(true))
+        ring.setFrame(frame, display: false)
+        ring.orderFrontRegardless()
+        return ring
+    }
+
     /// One risky input, described only with facts read on this Mac.
     func confirmAction(_ request: ActionConfirmation, detector: HumanTakeoverDetector?,
                        current: @MainActor () -> Bool) async -> Bool {
@@ -95,33 +120,40 @@ final class EditReviewPanel {
         let size = request.picture == nil ? CGSize(width: 460, height: 335) : CGSize(width: 560, height: 540)
         present(title: "Canopy · Allow this step?", size: size, reply: { answer = $0 }) { finish in
             VStack(alignment: .leading, spacing: 12) {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text(verbatim: request.title).font(.title3.bold())
-                        Text(verbatim: request.app + (request.detail.isEmpty ? "" : " · " + request.detail))
-                            .font(.headline).lineLimit(2)
-                        Text(verbatim: request.reason)
-                        if let picture = request.picture, let image = NSImage(data: picture.jpeg) {
-                            Image(nsImage: image).resizable().aspectRatio(contentMode: .fit)
-                                .overlay {
-                                    Canvas { context, size in
-                                        let x = picture.point.x * size.width / picture.size.x
-                                        let y = picture.point.y * size.height / picture.size.y
-                                        let ring = Path(ellipseIn: CGRect(x: x - 8, y: y - 8, width: 16, height: 16))
-                                        context.stroke(ring, with: .color(.black), lineWidth: 5)
-                                        context.stroke(ring, with: .color(.yellow), lineWidth: 2.5)
-                                    }
+                let details = VStack(alignment: .leading, spacing: 10) {
+                    Text(verbatim: request.title).font(.title3.bold())
+                    Text(verbatim: request.app + (request.detail.isEmpty ? "" : " · " + request.detail))
+                        .font(.headline).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                    if let place = request.place { Text(verbatim: place + (request.mark == nil ? "" : ". It is outlined on screen.")) }
+                    Text(verbatim: request.reason)
+                    if let picture = request.picture, let image = NSImage(data: picture.jpeg) {
+                        Image(nsImage: image).resizable().aspectRatio(contentMode: .fit)
+                            .overlay {
+                                Canvas { context, size in
+                                    let x = picture.point.x * size.width / picture.size.x
+                                    let y = picture.point.y * size.height / picture.size.y
+                                    let ring = Path(ellipseIn: CGRect(x: x - 8, y: y - 8, width: 16, height: 16))
+                                    context.stroke(ring, with: .color(.black), lineWidth: 5)
+                                    context.stroke(ring, with: .color(.yellow), lineWidth: 2.5)
                                 }
-                                .accessibilityLabel("Shared window. Target at pixel \(Int(picture.point.x)), \(Int(picture.point.y))")
-                        }
-                        if let text = request.text {
-                            Text(verbatim: text).font(.body.monospaced()).textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading).padding(8)
-                                .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
-                        }
-                        Text("Canopy cannot undo this for you.").foregroundStyle(.secondary)
-                    }.frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .accessibilityLabel("Shared window. Target at pixel \(Int(picture.point.x)), \(Int(picture.point.y))")
+                    }
+                    if let text = request.text {
+                        Text(verbatim: text).font(.body.monospaced()).textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading).padding(8)
+                            .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                ViewThatFits(in: .vertical) {
+                    details.fixedSize(horizontal: false, vertical: true)
+                    VStack(alignment: .leading, spacing: 4) {
+                        ScrollView { details }.scrollIndicatorsFlash(onAppear: true)
+                        Label("Scroll to review all details", systemImage: "arrow.up.arrow.down")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
+                Text("Canopy cannot undo this for you.").foregroundStyle(.secondary).fixedSize()
                 HStack {
                     Text("Expires in 30 seconds").font(.caption).foregroundStyle(.secondary)
                     Spacer()
@@ -131,8 +163,10 @@ final class EditReviewPanel {
             }.padding(20).frame(width: size.width, height: size.height)
         }
         let original = panel
+        let outline = request.mark.flatMap(Self.outline)
         detector?.setReviewWindow(windowNumber)
         defer {
+            outline?.orderOut(nil)
             if panel === original { dismiss() }
             if panel == nil { detector?.setReviewWindow(nil) }
         }

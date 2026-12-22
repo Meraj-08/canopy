@@ -63,6 +63,7 @@ class LongTasks(GeneralActFixture):
         await self.run_goal(["ax_press #1", "ax_press #2", 'done "ok"'],
                             [(sent(False), controls)] * 2, "Press Next on each card")
         self.assertEqual([c["element"] for c in self.commands], [1, 2])
+        self.assertEqual(self.commands[1]["args"]["review"], "required")
 
     async def test_same_text_in_two_distinct_fields(self):
         from dataclasses import replace

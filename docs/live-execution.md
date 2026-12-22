@@ -45,17 +45,25 @@ The Mac app and the brain agree on general actions with the `act.general.v1` cap
 
 | Result | Examples |
 | --- | --- |
-| Runs | Ordinary named controls such as Back, tabs, checkboxes and view menus. Reversible text in an ordinary field. Shortcuts such as copy and undo. |
-| Asks | Anything that may send, delete, pay, sign in or change permissions, in English, Hindi or Hinglish. Unlabeled or unknown controls. Return where it may submit. Every pixel click. |
-| Refused | Password and other secure fields, human-verification challenges, system-wide shortcuts, and targets that changed since they were observed. |
+| Runs | A short list of exact names, such as Back, Zoom In and Show Sidebar. Tabs and disclosure triangles that the Mac can prove are native. Plain links to another page of the same site. Reversible text in a named, ordinary field. Shortcuts such as copy and undo. |
+| Asks | Everything else, whatever role a control claims. That includes anything that may send, delete, pay, sign in, share or change permissions, in English, Hindi or Hinglish. Checkboxes, menus and tabs inside a web page. Links to another site or with instructions in the address. Codes and other credentials. Text in editors that may show it to others as you type, such as Notes, Slack and Google Docs. Return where it may submit. Every pixel click. |
+| Refused | Password and other secure fields, human-verification challenges, system-wide shortcuts, windows that could not be read completely, and targets that changed since they were observed. |
 
-A question covers one step on one target. Canopy checks the app, window and target again after approval. Decline, expiry, Stop, double Esc or taking over sends no input.
+Buttons in a web page run only with an exact name such as "Load more", outside a dialog, and with no form or input control found nearby. If that cannot be read, Canopy asks. **A page can still lie about a name.** If a page makes a plain "Read more" button send something, Canopy cannot tell and may press it.
 
-Many presses have no known end state. When input was delivered and something changed, the receipt says **Sent, not verified** and the planner continues from a fresh observation. If a question was asked or time ran out and no change was seen, the effect is uncertain and the task ends. Canopy does not repeat it.
+The same input on the same control repeats without a question only if something changed right after it and no other input came in between. Otherwise Canopy asks and says it may already have been sent. Typed text never repeats without a question.
+
+A question covers one step on one target. For a link it shows the address. Canopy checks the app, window, target and address again after approval. Decline, expiry, Stop, double Esc or taking over sends no input.
+
+Many presses have no known end state. When the app accepted the input and the window changed, the receipt says **Sent, not verified** and the planner continues from a fresh observation. If the app never confirmed the input, only proof of its own effect counts, not a change elsewhere. If a question was asked and no change was seen, or the input was never confirmed, the effect is uncertain and the task ends. Canopy does not repeat it. A task with an unproven step is never reported as plainly completed.
 
 Shortcuts, pop-up choices and pixel clicks need Drive. A pixel click also needs a current shared window image, a point that is not a listed control, and unchanged pixels. The question shows the image with the point marked.
 
-Current limits: scrolling needs one writable vertical scrollbar, controls that share a label can be refused as ambiguous, menu items that open submenus are refused, and a window showing a secure field is blocked. These paths are tested with fixtures, not in real third-party apps.
+When several controls in an app share a label, Canopy tells them apart by role or by the row or section that holds each one. Position alone is never enough. If they cannot be told apart, or they are in a web page, Canopy always asks. The question says which one is meant, such as number 2 of 5, and outlines it on screen. It looks at the whole group again right before the press and refuses if the number, order, place or surroundings changed. The row or section name is page text and never lowers a risk.
+
+A word such as "password" on a link or button makes that control ask, and the window stays usable. This applies only if the control cannot take the keyboard focus or a value. Otherwise the window is blocked, which may include links in some browsers. No image of that window is shared. If Share Window is on, the session stops, as before. A secure field, a field with a credential hint, or such a word on a heading, group or window title still blocks the whole window. So does "private" or "incognito" on a browser control.
+
+Current limits: scrolling needs one writable vertical scrollbar, controls that share a label can be pressed but not typed into, menu items that open submenus are refused, and a window showing a secure field is blocked. These paths are tested with fixtures, not in real third-party apps.
 
 Sessions without general actions keep the older policy: each text change pauses for one review, approval expires after 30 seconds, and payments, sends and deletions are left to you.
 

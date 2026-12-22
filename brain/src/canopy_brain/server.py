@@ -50,6 +50,7 @@ from .protocol import (
     ExecutionMode,
     MediaKind,
     MediaRequirement,
+    SameLabel,
     decode_media_frame,
     verify_owner_proof,
 )
@@ -2424,6 +2425,7 @@ class CanopyBrainServer:
                                 focused=bool(e.get("focused")), secure=bool(e.get("secure")),
                                 value_preview=None if e.get("secure") else e.get("value"),
                                 ambiguous=e.get("ambiguous") is True,
+                                same_label=SameLabel.from_wire(e.get("same_label")) if session.general_act else None,
                             ) for e in env.data.get("elements", [])
                         ],
                         guidance_revision=env.data.get("guidance_revision"),
