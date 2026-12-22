@@ -294,12 +294,13 @@ class BrainSession:
         self.review_timeout = 30.0
         self._cmd_counter = 0
 
-    def _project_task(self, spec: ProviderSpec, prompt: str, frame: bytes | None) -> tuple[str, bytes | None]:
+    def _project_task(self, spec: ProviderSpec, primary: bool, prompt: str,
+                      frame: bytes | None) -> tuple[str, bytes | None]:
         if spec.vendor in LOCAL_VENDORS:
             return prompt, frame
         if self.media_requirement == MediaRequirement.IMAGE_REQUIRED:
             raise ImageRouteError("This step needs a screenshot. Choose a local model that can read images.")
-        if (spec != self.task_text_recipient or self.stopped or self.capture_held or self.scope_revoked
+        if (not primary or spec != self.task_text_recipient or self.stopped or self.capture_held or self.scope_revoked
                 or self.observation_invalidated.is_set()):
             prompt = task_text.basic_prompt(prompt)
         return prompt, None

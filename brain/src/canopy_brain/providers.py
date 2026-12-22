@@ -1014,7 +1014,7 @@ class ModelRouter:
         self.cooldown_s = cooldown_s
         self._circuits: dict[str, _CircuitState] = {s.full_name: _CircuitState() for s in specs}
         self.last_timing: dict[str, Any] | None = None
-        self.project_task: Callable[[ProviderSpec, str, bytes | None], tuple[str, bytes | None]] | None = None
+        self.project_task: Callable[[ProviderSpec, bool, str, bytes | None], tuple[str, bytes | None]] | None = None
         self.before_planner_turn: Callable[[], Awaitable[None]] | None = None
         self.on_planner_success: Callable[[str], Awaitable[None]] | None = None
 
@@ -1182,7 +1182,7 @@ class ModelRouter:
 
             # Resolve the actual recipient after switches and again for every fallback.
             if self.project_task:
-                prompt, frame_jpeg = self.project_task(adapter.spec, original_prompt, original_frame)
+                prompt, frame_jpeg = self.project_task(adapter.spec, index == 0, original_prompt, original_frame)
 
             image_allowance = 256 if frame_jpeg else 0
             # Use a conservative text allowance for admission. Provider framing
