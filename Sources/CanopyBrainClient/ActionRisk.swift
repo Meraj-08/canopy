@@ -40,6 +40,28 @@ struct RiskControl: Equatable, Sendable {
     var isDefault = false
     var secure = false
     var url: String?
+    /// The address of the page that holds this control.
+    var page: String?
+    var form = Form.unknown
+    /// Native structure shows that a press only selects a tab or opens a section.
+    var proven = false
+    /// An editable field: the executor only gives it the keyboard focus.
+    var focusOnly = false
+    /// The pop-up button a choice belongs to.
+    var choiceOf = ""
+    /// An internal name. It can raise a risk but does not name a field for a person.
+    var identifier = ""
+
+    /// Where a page button sits. Pages do not always publish their forms.
+    enum Form: Equatable, Sendable {
+        case unknown
+        /// No published form up to the page, and no input control near the button.
+        /// A page can still submit a form it does not publish.
+        case outside
+        case inside
+        /// A published search landmark with one text field and one button.
+        case search
+    }
     /// The item sits in the app's own menu bar, below this heading.
     var menuBar: String?
     /// The item is a choice inside a pop-up button.
@@ -142,8 +164,8 @@ extension ActionRisk {
     private static let dangers: [Danger] = [
         Danger(reason: "This may delete or discard something.",
                exact: ["trash", "bin", "clear", "discard", "reset", "wipe", "format", "empty", "cut", "band",
-                       "revert", "overwrite", "replace", "archive", "end", "leave", "डिलिट"],
-               stems: ["delet", "remov", "eras", "destroy", "purg", "terminat", "eliminar", "borrar", "supprim",
+                       "revert", "overwrite", "replace", "archive", "end", "leave", "unlink", "unpair", "डिलिट"],
+               stems: ["deactiv", "disconnect", "delet", "remov", "eras", "destroy", "purg", "terminat", "eliminar", "borrar", "supprim",
                        "effacer", "loschen", "excluir", "apagar", "hata", "mita", "nikal", "khali", "radd", "cancel",
                        "हटा", "मिटा", "डिलीट", "निकाल", "खाली", "रद्द", "बंद", "रीसेट", "साफ"]),
         Danger(reason: "This may spend or move money.",
@@ -159,6 +181,10 @@ extension ActionRisk {
                        "सेंड", "कॉल"],
                stems: ["submit", "publish", "upload", "broadcast", "announc", "bhej", "sajha",
                        "भेज", "पोस्ट", "शेयर", "साझा", "प्रकाशित", "सबमिट", "अपलोड", "जवाब", "रिपोर्ट"]),
+        Danger(reason: "This may change who can see or hear something.",
+               exact: ["public", "everyone", "anyone", "location", "visible", "visibility", "unmute", "follow",
+                       "unfollow", "notify", "commit", "push", "sabko", "सबको"],
+               stems: ["लोकेशन", "सार्वजनिक", "sarvajanik"]),
         Danger(reason: "This may give access or change an account.",
                exact: ["allow", "grant", "revoke", "trust", "agree", "consent", "login", "logout", "signin",
                        "signout", "signup", "password", "passcode", "passkey", "pin", "otp", "cvv", "cvc", "secret",
@@ -191,35 +217,70 @@ extension ActionRisk {
 
     // MARK: - Known reversible actions
 
-    /// Matched as the whole label only. "Back" is known, "Back up now" is not.
-    private static let reversible: Set<String> = [
-        "back", "go back", "go forward", "previous", "previous page", "next page", "home", "top",
+    /// Exact whole names. "Back" is known, "Back up now" is not. Every other
+    /// name asks, whatever the role.
+    private static let reversible: Set<String> = names([
+        "back", "go back", "go forward", "previous", "previous page", "next page", "home", "top", "next",
         "zoom in", "zoom out", "actual size", "zoom to fit", "fit", "full screen", "enter full screen",
         "exit full screen", "expand", "collapse", "expand all", "collapse all",
         "more", "more options", "more info", "see more", "see all", "view more", "load more", "read more", "view all",
         "details", "options", "view options", "filter", "filters", "sort", "sort by", "menu", "main menu", "sidebar", "toolbar",
         "inspector", "list", "grid", "columns", "icons", "gallery", "list view", "icon view", "column view",
         "grid view", "gallery view", "today", "day", "week", "month", "year", "search", "find",
-        "play", "pause", "mute", "unmute",
+        "play", "pause", "mute",
         "bold", "italic", "underline", "align left", "align center", "align right", "center", "justify",
         "bulleted list", "numbered list", "increase indent", "decrease indent", "bigger", "smaller",
         "undo", "redo", "copy", "select all", "deselect all",
         "new tab", "new window", "new note", "new document", "new folder", "new message", "compose",
-        "वापस", "पीछे", "पिछला", "और देखें", "अधिक", "अधिक देखें", "विवरण", "विकल्प", "मेनू", "खोज", "खोजें",
+        "वापस", "पीछे", "पिछला", "और देखें", "अधिक", "अधिक देखें", "विवरण", "विकल्प", "मेनू", "खोज", "खोजें", "अगला", "आगे",
         "ज़ूम इन", "ज़ूम आउट", "चलाएं", "बोल्ड", "इटैलिक", "पूर्ववत करें", "फिर से करें", "कॉपी", "कॉपी करें",
         "सभी चुनें", "नया टैब", "नई विंडो", "नया नोट", "नया दस्तावेज़",
-        "wapas", "peeche", "aur dekho", "khojo", "khojein", "copy karo", "sab chuno", "naya tab", "nayi window"
-    ].reduce(into: []) { $0.insert(normalized($1)) }
+        "wapas", "peeche", "aage", "agla", "aur dekho", "khojo", "khojein", "copy karo", "sab chuno", "naya tab", "nayi window"
+    ]).union(views)
 
-    /// Page buttons with these names often submit the form they belong to.
-    private static let nativeReversible: Set<String> = ["next", "forward", "अगला", "आगे", "aage", "agla"]
-        .reduce(into: []) { $0.insert(normalized($1)) }
+    /// Parts of a window that can be shown and hidden again.
+    private static let views: Set<String> = {
+        let parts = ["toolbar", "sidebar", "status bar", "path bar", "tab bar", "ruler", "grid", "invisibles",
+                     "line numbers", "preview", "bookmarks bar", "favorites bar", "formatting bar", "bookmarks sidebar",
+                     "navigator", "inspector", "thumbnails", "details", "more", "less"]
+        let hindi = ["साइडबार", "टूलबार"], hinglish = ["sidebar", "toolbar"]
+        return names(parts.flatMap { ["show " + $0, "hide " + $0] } +
+                     hindi.flatMap { [$0 + " दिखाएं", $0 + " छिपाएं"] } +
+                     hinglish.flatMap { [$0 + " dikhao", $0 + " chhupao"] })
+    }()
 
-    private static let cancels: Set<String> = ["cancel", "रद्द करें", "radd karo", "cancel karo"]
-        .reduce(into: []) { $0.insert(normalized($1)) }
+    /// The only page buttons that can run. A page can still lie about a name.
+    private static let pageButtons: Set<String> = names([
+        "back", "go back", "previous page", "next page", "load more", "show more", "show less", "read more", "see more",
+        "view more", "show details", "hide details", "expand", "collapse", "expand all", "collapse all", "play", "pause",
+        "zoom in", "zoom out", "वापस", "और देखें", "अधिक देखें", "wapas", "aur dekho"
+    ])
 
-    private static let revealSuffixes = ["दिखाएं", "दिखाओ", "छिपाएं", "छुपाओ", "dikhao", "dikhaye", "chhupao", "chupao"]
-        .map(normalized)
+    /// Names that commonly only lead to another page of the same site.
+    private static let pageLinks: Set<String> = names([
+        "home", "about", "about us", "contact", "contact us", "help", "faq", "docs", "documentation", "blog", "news",
+        "next", "previous", "back", "next page", "previous page", "read more", "see more", "view more", "continue reading",
+        "होम", "मदद", "अगला", "पिछला", "वापस", "और पढ़ें"
+    ])
+
+    /// Pop-up buttons that only change how something is displayed.
+    private static let viewMenus: Set<String> = names([
+        "zoom", "zoom level", "magnification", "scale", "view", "view options", "sort by", "group by", "arrange by",
+        "font size", "text size", "icon size", "thumbnail size"
+    ])
+    private static let viewChoices: Set<String> = names([
+        "small", "medium", "large", "extra large", "page width", "fit width", "fit page", "name", "size", "kind",
+        "date modified", "date created"
+    ])
+
+    /// Menu items whose panel does nothing until it is answered.
+    private static let openers: Set<String> = names([
+        "open", "find", "go to folder", "page setup", "print", "customize toolbar", "export as pdf"
+    ])
+
+    private static func names(_ list: [String]) -> Set<String> { list.reduce(into: []) { $0.insert(normalized($1)) } }
+
+    private static let cancels: Set<String> = names(["cancel", "रद्द करें", "radd karo", "cancel karo"])
 
     private static let calculatorKeys: Set<String> = [
         "add", "subtract", "multiply", "divide", "equals", "equal", "percent", "point", "decimal", "decimal point",
@@ -229,11 +290,6 @@ extension ActionRisk {
     /// Trailing ellipses and shortcuts do not change what a title names.
     private static func phrase(_ label: String) -> String {
         normalized(label).trimmingCharacters(in: CharacterSet(charactersIn: ".… "))
-    }
-
-    private static func isReveal(_ phrase: String) -> Bool {
-        phrase.hasPrefix("show ") || phrase.hasPrefix("hide ") ||
-            revealSuffixes.contains { phrase.hasSuffix(" " + $0) }
     }
 
     static let protectedBundles: Set<String> = [
@@ -290,28 +346,48 @@ extension ActionRisk {
         if let reason = names.lazy.compactMap(danger).first { return .ask(reason) }
         guard !control.isDefault else { return .ask("This is the default button and may submit the window.") }
 
+        // An editable field is given the keyboard focus. It is not clicked.
+        if control.focusOnly, ["AXTextField", "AXTextArea", "AXComboBox"].contains(control.role) { return .run }
+        if control.web { return page(control, label: label) }
+
         switch control.role {
-        case "AXButton":
-            if reversible.contains(label) || isReveal(label) { return .run }
-            if !control.web, nativeReversible.contains(label) { return .run }
-        case "AXTab", "AXDisclosureTriangle", "AXPopUpButton", "AXMenuButton", "AXMenuBarItem",
-             "AXTextField", "AXTextArea", "AXComboBox":
+        case "AXButton", "AXCheckBox":
+            if settings { return .ask("This changes a system setting.") }
+            if (control.role == "AXButton" ? reversible : views).contains(label) { return .run }
+        case "AXTab", "AXDisclosureTriangle":
+            if control.proven { return .run }
+        case "AXRadioButton":
+            if control.proven, control.subrole == "AXTabButton" { return .run }
+        case "AXPopUpButton", "AXMenuButton":
+            if !settings, viewMenus.contains(label) { return .run }
+        case "AXMenuBarItem":
             return .run
-        case "AXRadioButton" where control.subrole == "AXTabButton":
-            return .run
-        case "AXCheckBox", "AXRadioButton":
-            return settings ? .ask("This changes a system setting.") : .run
         case "AXMenuItem":
             if settings { return .ask("This changes a system setting.") }
             if control.menuBar.map({ phrase($0) == "apple" }) == true { break }
-            if reversible.contains(label) || isReveal(label) { return .run }
-            if !control.web, nativeReversible.contains(label) || control.isChoice { return .run }
-            // The platform convention: an ellipsis only opens a further question.
-            let title = normalized(control.label)
-            if control.menuBar != nil, !control.web, title.hasSuffix("...") { return .run }
-        case "AXLink":
-            return link(control.url)
+            if control.isChoice {
+                let percent = label.hasSuffix("%") && label.dropLast().allSatisfy(\.isNumber) && (2...5).contains(label.count)
+                if viewMenus.contains(phrase(control.choiceOf)), percent || viewChoices.contains(label) || reversible.contains(label) {
+                    return .run
+                }
+                break
+            }
+            if reversible.contains(label) { return .run }
+            if control.menuBar != nil, normalized(control.label).hasSuffix("..."), openers.contains(label) { return .run }
         default: break
+        }
+        return .ask("Canopy cannot be sure what this control does.")
+    }
+
+    /// The page chooses every role and name here, so a role never helps.
+    private static func page(_ control: RiskControl, label: String) -> Self {
+        if control.role == "AXLink" { return link(control, label: label) }
+        guard control.role == "AXButton" else { return .ask("Canopy cannot be sure what this control does.") }
+        switch control.form {
+        case .outside: if pageButtons.contains(label) { return .run }
+        case .search: if ["search", "खोजें", "खोज"].map(normalized).contains(label) { return .run }
+        case .inside: return .ask("This button is in a form and may submit it.")
+        case .unknown: break
         }
         return .ask("Canopy cannot be sure what this control does.")
     }
@@ -320,24 +396,46 @@ extension ActionRisk {
         "dmg", "pkg", "zip", "exe", "msi", "app", "sh", "command", "jar", "iso", "gz", "tgz", "xip", "deb", "rpm", "mobileconfig"
     ]
 
-    /// Following an ordinary web link can be undone with Back. A link that
-    /// names an action in its address, leaves the web or saves a file cannot.
-    private static func link(_ address: String?) -> Self {
-        guard let address, address.utf8.count <= 2048, let parts = URLComponents(string: address),
-              ["http", "https"].contains(parts.scheme?.lowercased() ?? ""), parts.host?.isEmpty == false,
-              parts.user == nil, parts.password == nil else {
+    /// Only a plain move to another page of the same site runs. A link can
+    /// change something on a server, and its label and address are both page text.
+    private static func link(_ control: RiskControl, label: String) -> Self {
+        guard let address = control.url, address.utf8.count <= 2048, let to = URLComponents(string: address),
+              let scheme = to.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = to.host?.lowercased(), !host.isEmpty, to.user == nil, to.password == nil else {
             return .ask("This link does not open an ordinary web page.")
         }
-        let path = parts.path.split(separator: "/").map(String.init)
+        guard let page = control.page.flatMap({ URLComponents(string: $0) }), page.scheme?.lowercased() == scheme,
+              page.host?.lowercased() == host, page.port == to.port else {
+            return .ask("This link leads to another site.")
+        }
+        let path = to.path.split(separator: "/").map(String.init)
         guard !downloads.contains(path.last.map { ($0 as NSString).pathExtension.lowercased() } ?? "") else {
             return .ask("This link may download a file.")
         }
-        let query = (parts.queryItems ?? []).flatMap { [$0.name, $0.value ?? ""] }
-        for component in path + query {
-            let words = normalized(component).unicodeScalars.split { !isWord($0) }
-            if words.count <= 2, let reason = danger(in: component) { return .ask(reason) }
+        for part in path + [to.fragment ?? ""] {
+            if let reason = danger(in: part) { return .ask(reason) }
+            guard !disguised(part), !opaque(part) else { return .ask("The address of this link does not say what it does.") }
+        }
+        let query = to.queryItems ?? []
+        guard query.isEmpty && (to.query ?? "").isEmpty || query.count == 1 && query[0].name == "page" &&
+                query[0].value.map({ (1...4).contains($0.count) && $0.allSatisfy(\.isNumber) }) == true else {
+            return .ask("The address of this link carries instructions for the site.")
+        }
+        guard (to.fragment ?? "").unicodeScalars.allSatisfy({ isWord($0) || $0 == "-" || $0 == "_" }) else {
+            return .ask("The address of this link carries instructions for the site.")
+        }
+        let number = label.hasPrefix("page ") ? String(label.dropFirst(5)) : label
+        guard pageLinks.contains(label) || (1...4).contains(number.count) && number.allSatisfy(\.isNumber) else {
+            return .ask("Canopy cannot be sure what this link does.")
         }
         return .run
+    }
+
+    /// Looks like a token or key, so nobody can read what it stands for.
+    private static func opaque(_ part: String) -> Bool {
+        part.count > 80 || part.split { !$0.isLetter && !$0.isNumber }.contains { word in
+            word.count > 24 || word.count >= 6 && word.contains(where: \.isNumber) && word.contains(where: \.isLetter)
+        }
     }
 
     /// A point has no trustworthy name, so it never runs without a question.
@@ -352,8 +450,32 @@ extension ActionRisk {
 
     private static let credentialFields = [
         "password", "passcode", "passphrase", "pin", "otp", "cvv", "cvc", "card", "iban", "ssn", "aadhaar", "aadhar",
-        "upi", "secret", "token", "credential", "credentials", "username", "पासवर्ड", "पिन", "ओटीपी", "कार्ड", "आधार"
+        "upi", "secret", "token", "credential", "credentials", "username", "code", "codes", "digit", "digits",
+        "verification", "authentication", "security", "recovery", "seed", "mnemonic", "phrase", "account", "key", "pwd",
+        "passwort", "kennwort", "contraseña", "clave", "código", "passe", "senha", "wachtwoord", "parola", "hasło", "пароль",
+        "पासवर्ड", "पिन", "ओटीपी", "कार्ड", "आधार", "कोड", "खाता"
     ].map(normalized)
+
+    /// Everything typed here can reach other people before it is submitted.
+    /// Canopy cannot tell whether one document is shared, so it asks for all.
+    private static let liveBundles = [
+        "com.apple.notes", "com.apple.mobilesms", "com.apple.iwork.", "com.microsoft.word", "com.microsoft.excel",
+        "com.microsoft.powerpoint", "com.microsoft.onenote", "com.microsoft.teams", "com.tinyspeck.slackmacgap", "notion.id",
+        "com.figma.desktop", "com.hnc.discord", "net.whatsapp.", "ru.keepcoder.telegram", "org.telegram.", "com.linear",
+        "com.facebook.archon", "org.whispersystems.signal"
+    ]
+    private static let liveSites = [
+        "docs.google.com", "notion.so", "notion.site", "figma.com", "office.com", "office365.com", "sharepoint.com",
+        "live.com", "slack.com", "discord.com", "whatsapp.com", "telegram.org", "messenger.com", "teams.microsoft.com",
+        "coda.io", "miro.com", "quip.com", "dropbox.com", "linear.app", "airtable.com", "etherpad.org", "hackmd.io"
+    ]
+
+    private static func live(_ field: RiskControl) -> Bool {
+        let id = field.bundle.lowercased()
+        if liveBundles.contains(where: id.hasPrefix) { return true }
+        guard let host = field.page.flatMap({ URLComponents(string: $0)?.host?.lowercased() }) else { return false }
+        return liveSites.contains { host == $0 || host.hasSuffix("." + $0) }
+    }
 
     /// Typed characters stay editable until something submits them. `replaces`
     /// means existing characters would be lost, which only the user can judge.
@@ -382,6 +504,15 @@ extension ActionRisk {
             PromptInjectionFilter().redactSecrets(text).redactionCount > 0 {
             return .ask("This looks like a password, code or payment detail.")
         }
+        // A plain TextEdit document is the one ordinary editor without a name.
+        let document = field.bundle.lowercased() == "com.apple.textedit" && field.role == "AXTextArea" && !field.web
+        guard document || names.contains(where: { $0 != field.identifier && !words($0).isEmpty }) else {
+            return .ask("This field has no readable name.")
+        }
+        if field.web, field.page.flatMap({ URLComponents(string: $0)?.host }) == nil {
+            return .ask("Canopy cannot read which page this field belongs to.")
+        }
+        if live(field) { return .ask("Others may see this text while it is typed.") }
         if terminalBundles.contains(field.bundle.lowercased()) { return .ask("Text in a terminal can run commands.") }
         if settingsBundles.contains(field.bundle.lowercased()), field.subrole != "AXSearchField" {
             return .ask("This changes a system setting.")
@@ -409,6 +540,9 @@ extension ActionRisk {
         "cmd+tab", "shift+cmd+tab", "cmd+space", "alt+cmd+space", "ctrl+space", "ctrl+cmd+space", "ctrl+cmd+q",
         "shift+cmd+3", "shift+cmd+4", "shift+cmd+5", "shift+cmd+6", "alt+cmd+escape", "shift+cmd+q", "alt+shift+cmd+q"
     ]
+    private static let textEditors: Set<String> = [
+        "com.apple.textedit", "com.apple.notes", "com.apple.iwork.pages", "com.microsoft.word"
+    ]
     private static let browsers: Set<String> = [
         "com.apple.safari", "com.google.chrome", "com.microsoft.edgemac", "com.brave.browser", "org.mozilla.firefox",
         "company.thebrowser.browser", "com.vivaldi.vivaldi", "com.operasoftware.opera"
@@ -427,7 +561,7 @@ extension ActionRisk {
         case "return":
             // Only a plain document or a native search box is known not to send.
             if let field, !field.web, !inDialog {
-                if field.role == "AXTextArea", ["com.apple.textedit", "com.apple.notes"].contains(id) { return .run }
+                if field.role == "AXTextArea", id == "com.apple.textedit" { return .run }
                 if field.subrole == "AXSearchField" { return .run }
             }
             return .ask("Return can send or submit.")
@@ -442,8 +576,11 @@ extension ActionRisk {
             return .run
         case "cmd+=", "shift+cmd+=", "cmd+-", "cmd+0", "cmd+n", "cmd+t":
             return .run
-        case "cmd+z", "shift+cmd+z", "cmd+b", "cmd+i", "cmd+u":
+        case "cmd+z", "shift+cmd+z":
             if field != nil { return .run }
+        case "cmd+b", "cmd+i", "cmd+u":
+            // Elsewhere these can build, run or share something.
+            if let field, !field.web, textEditors.contains(id) { return .run }
         case "cmd+l", "cmd+[", "cmd+]", "ctrl+tab", "ctrl+shift+tab":
             if browsers.contains(id) { return .run }
         default: break

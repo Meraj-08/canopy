@@ -81,6 +81,7 @@ public final class DesktopActionExecutor {
     private var app: NSRunningApplication?
     private var window: AXUIElement?
     private var focused: AXUIElement?
+    private var inputTargets: (grant: ExecutionBroker.Grant?, controls: [AXUIElement]) = (nil, [])
     private var createdDocument: (window: AXUIElement, field: AXUIElement)?
     private var handles: [Int: AXUIElement] = [:]
     private var states: [Int: Int] = [:]
@@ -1049,10 +1050,14 @@ public final class DesktopActionExecutor {
         }
         interruptedEdit = nil
         let sourceBundle = app?.bundleIdentifier
+        let repeated: Bool
         do {
-            try broker.consumeDesktopAction(grant, action: action, sessionID: sessionID, sourceBundle: sourceBundle)
+            let input = generalActions ? inputTarget(action, grant: grant) : nil
+            repeated = generalActions && broker.mayHaveRun(action, sourceBundle: sourceBundle, target: input)
+            try broker.consumeDesktopAction(grant, action: action, sessionID: sessionID, sourceBundle: sourceBundle,
+                                            target: input, asking: repeated, general: generalActions)
         } catch { return authority.endCommand(.refused("Missing or spent native grant")) }
-        let dispatched = await dispatch(action, sessionID: sessionID, mode: mode, authority: authority)
+        let dispatched = await dispatch(action, sessionID: sessionID, mode: mode, repeated: repeated, authority: authority)
         let result = authority.endCommand(dispatched)
         let destination = action.args.target.flatMap { DesktopAppLauncher.applications[$0.lowercased()] }
         broker.returned(grant, result: result, verifiedAppTransition: action.kind == "open" &&
@@ -1064,7 +1069,18 @@ public final class DesktopActionExecutor {
         return result
     }
 
-    private func dispatch(_ action: DesktopAction, sessionID: String, mode: BrainExecutionMode,
+    /// One number per real control for the length of a goal. A planner's own
+    /// numbers can change while the control stays the same.
+    private func inputTarget(_ action: DesktopAction, grant: ExecutionBroker.Grant) -> Int? {
+        if inputTargets.grant != grant { inputTargets = (grant, []) }
+        let control = action.element.map { handles[$0] } ?? (["type", "press"].contains(action.kind) ? focused : nil)
+        guard let control else { return nil }
+        if let known = inputTargets.controls.firstIndex(of: control) { return known }
+        inputTargets.controls.append(control)
+        return inputTargets.controls.count - 1
+    }
+
+    private func dispatch(_ action: DesktopAction, sessionID: String, mode: BrainExecutionMode, repeated: Bool,
                           authority: LiveExecutionAuthority) async -> DesktopResult {
         let approval = approvedLesson
         approvedLesson = nil
@@ -1232,12 +1248,13 @@ public final class DesktopActionExecutor {
            !generalActions || !["select", "type", "press"].contains(action.kind) {
             return .refused("An active transient obscures the window")
         }
-        if ["press", "type", "scroll"].contains(action.kind) && !scanAllows(action) {
+        if (["press", "type", "scroll"] + (generalActions ? ["menu", "pixel_click"] : [])).contains(action.kind),
+           !scanAllows(action) {
             return .refused("AX subtree incomplete", refresh: true)
         }
         if generalActions {
             let context = GeneralContext(target: target, bundle: bundle, root: root, window: window, mode: mode,
-                                         authority: authority, stillCurrent: stillCurrent)
+                                         authority: authority, repeated: repeated, stillCurrent: stillCurrent)
             switch action.kind {
             case "ax_press", "click":
                 guard let ref = action.element, let control = referenced, let snapshot = snapshots[ref] else {
@@ -1248,13 +1265,16 @@ public final class DesktopActionExecutor {
             case "pixel_click": return await pixelGeneral(action, in: context)
             case "press":
                 // Caret and selection keys keep their exact, silent AX route.
-                if action.args.review == nil, let keys = action.args.keys, let field = focused, isObservedEditor(field),
+                if action.args.review == nil, !repeated, let keys = action.args.keys, let field = focused, isObservedEditor(field),
                    let text = field.editorText, let range = field.selectedRange,
                    AXPresentationPolicy.selection(keys: keys, value: text, current: range) != nil { break }
                 return await shortcutGeneral(action, in: context)
             case "type", "ax_set":
                 // An approved edit review still takes the older, reviewed path below.
-                guard lease == nil else { break }
+                guard lease == nil else {
+                    guard !repeated else { return .refused("This text may already have been typed.") }
+                    break
+                }
                 defer { createdDocument = nil }
                 guard let field = action.kind == "type" ? focused : referenced else {
                     return .refused("Text needs a focused, ordinary field", refresh: true)
@@ -1265,6 +1285,21 @@ public final class DesktopActionExecutor {
                     return .refused("Use an observed control")
                 }
                 return await selectGeneral(action, control: control, snapshot: snapshot, in: context)
+            case "focus", "scroll":
+                guard repeated || action.args.review != nil else { break }
+                guard action.args.review == nil || action.args.review == "required" else {
+                    return .refused("Unknown review request")
+                }
+                let identity = binding
+                guard let ask = confirmation(action, title: action.kind == "scroll" ? "Scroll again?" : "Move the focus again?",
+                                             detail: windowDetail(window), in: context),
+                      await ask(repeated ? "This may already have been sent." : "This step was flagged for your approval.") else {
+                    return .refused("You did not approve this step.")
+                }
+                guard stillCurrent(), observationCurrent(identity), let permit = action.permit,
+                      permit.expiresAt > Date().timeIntervalSince1970 else {
+                    return .refused("The window changed before the action. Nothing was sent.")
+                }
             default:
                 guard action.args.review == nil else { return .refused("This step cannot be approved here") }
             }
@@ -1512,16 +1547,13 @@ public final class DesktopActionExecutor {
         }
     }
 
-    /// A general action binds to one exact handle and layer, so a long tree
-    /// does not weaken it. Text matching across the window still needs all of it.
+    /// An unread part of the window may hold a password field or a dialog.
     private func scanAllows(_ action: DesktopAction) -> Bool {
         Self.scanAllows(action.kind, scan: scanStatus, layer: layerStatus, general: generalActions)
     }
 
     nonisolated static func scanAllows(_ kind: String, scan: AXScanStatus, layer: AXScanStatus, general: Bool) -> Bool {
-        if scan == .complete { return true }
-        return general && scan == .truncated && layer == .complete &&
-            ["ax_press", "click", "select", "focus", "type", "ax_set", "press"].contains(kind)
+        scan == .complete && layer == .complete
     }
 
     private struct GeneralContext {
@@ -1530,7 +1562,12 @@ public final class DesktopActionExecutor {
         let root, window: AXUIElement
         let mode: BrainExecutionMode
         let authority: LiveExecutionAuthority
+        let repeated: Bool
         let stillCurrent: () -> Bool
+    }
+
+    private func windowDetail(_ window: AXUIElement, control: RiskControl? = nil) -> String {
+        ActionConfirmation.detail(window: window.string(kAXTitleAttribute), control: control)
     }
 
     private func observationCurrent(_ identity: UUID) -> Bool {
@@ -1576,9 +1613,9 @@ public final class DesktopActionExecutor {
         guard field ? control.accepts(kAXFocusedAttribute) : control.supports(kAXPressAction) else {
             return .refused("This control cannot be pressed. Choose another control.", refresh: true)
         }
-        func risk() -> ActionRisk {
-            .press(RiskControl(control, chain: chain, window: window, bundle: context.bundle))
-        }
+        func facts() -> RiskControl { RiskControl(control, chain: chain, window: window, bundle: context.bundle) }
+        let seen = facts()
+        func risk() -> ActionRisk { GeneralAction.recheck(seen, facts()) { .press($0) } }
         let role = snapshot.role
         let tab = tabSelection(control, role: role)
         let binary = tab == nil && [kAXCheckBoxRole, kAXRadioButtonRole].contains(role) ? control.binaryState : nil
@@ -1606,9 +1643,9 @@ public final class DesktopActionExecutor {
             }
             return nil
         }
-        return await GeneralAction.perform(action, authority: context.authority, risk: risk(),
+        return await GeneralAction.perform(action, authority: context.authority, risk: risk(), repeated: context.repeated,
             confirm: confirmation(action, title: "Press " + ActionConfirmation.quoted(label) + "?",
-                                  detail: window.string(kAXTitleAttribute), in: context),
+                                  detail: windowDetail(window, control: seen), in: context),
             current: { unchanged(control, snapshot, label: label, chain: chain, identity: identity, in: context) },
             recheck: risk, prepare: { before = AXChangeProbe(root: context.root, target: control) },
             write: {
@@ -1654,14 +1691,14 @@ public final class DesktopActionExecutor {
         }
         let replaces = inserting ? (selection?.length ?? 0) > 0 : !prior.isEmpty
         let label = field.rawLabel
-        func risk() -> ActionRisk {
-            .text(text, into: RiskControl(field, chain: chain, window: window, bundle: context.bundle), replaces: replaces)
-        }
+        func facts() -> RiskControl { RiskControl(field, chain: chain, window: window, bundle: context.bundle) }
+        let seen = facts()
+        func risk() -> ActionRisk { GeneralAction.recheck(seen, facts()) { .text(text, into: $0, replaces: replaces) } }
         guard let revision = context.authority.activeRevision else { return .refused("Stopped") }
-        return await GeneralAction.perform(action, authority: context.authority, risk: risk(),
+        return await GeneralAction.perform(action, authority: context.authority, risk: risk(), repeated: context.repeated,
             confirm: confirmation(action, title: (replaces ? "Replace text in " : "Type in ") +
                                   ActionConfirmation.quoted(label) + "?",
-                                  detail: window.string(kAXTitleAttribute), text: text, in: context),
+                                  detail: windowDetail(window), text: text, in: context),
             current: {
                 // Contents and selection are compared last: they are what the edit was planned against.
                 unchanged(field, snapshot, label: label, chain: chain, identity: identity, in: context) &&
@@ -1728,9 +1765,9 @@ public final class DesktopActionExecutor {
         }
         guard CGPreflightPostEventAccess() else { return .refused("Accessibility permission is needed for shortcuts") }
         var before: AXChangeProbe?
-        return await GeneralAction.perform(action, authority: context.authority, risk: risk(),
+        return await GeneralAction.perform(action, authority: context.authority, risk: risk(), repeated: context.repeated,
             confirm: confirmation(action, title: "Press " + ActionConfirmation.quoted(keys) + "?",
-                                  detail: window.string(kAXTitleAttribute), in: context),
+                                  detail: windowDetail(window), in: context),
             current: { context.stillCurrent() && observationCurrent(identity) && context.target.isActive },
             recheck: risk, prepare: { before = AXChangeProbe(root: context.root, target: field) },
             write: {
@@ -1773,17 +1810,17 @@ public final class DesktopActionExecutor {
               stream.matches(bound), CGPreflightPostEventAccess() else {
             return .refused("The window image changed", refresh: true)
         }
-        func risk() -> ActionRisk {
-            let facts = RiskControl(target, chain: path(target, through: window) ?? [target], window: window,
-                                    bundle: context.bundle)
-            return ActionRisk.pixel(facts, described: name)
+        func facts() -> RiskControl {
+            RiskControl(target, chain: path(target, through: window) ?? [target], window: window, bundle: context.bundle)
         }
+        let seen = facts()
+        func risk() -> ActionRisk { GeneralAction.recheck(seen, facts()) { .pixel($0, described: name) } }
         let picture = ActionConfirmation.Picture(jpeg: frame.jpeg, point: CGPoint(x: x, y: y),
             size: CGPoint(x: bound.imageSizePx.width, y: bound.imageSizePx.height))
         let ask = confirmation(action, title: "Click the marked point?",
-                               detail: window.string(kAXTitleAttribute), picture: picture, in: context)
+                               detail: windowDetail(window, control: seen), picture: picture, in: context)
         var before: AXChangeProbe?
-        return await GeneralAction.perform(action, authority: context.authority, risk: risk(),
+        return await GeneralAction.perform(action, authority: context.authority, risk: risk(), repeated: context.repeated,
             confirm: ask.map { ask in { reason in
                 guard await ask(reason) else { return false }
                 // The question can outlast the sample. Look at the window once more.
@@ -1843,18 +1880,20 @@ public final class DesktopActionExecutor {
         }
         let label = command.rawLabel, identity = binding
         let inverse = AXPresentationPolicy.inverseMenu(section: section, item: label)
-        func risk() -> ActionRisk {
+        func facts() -> RiskControl {
             var control = RiskControl(command, chain: [command, menu, heading], window: context.window,
                                       bundle: context.bundle)
             control.menuBar = heading.rawLabel
             control.surface = .menu
-            return .press(control)
+            return control
         }
+        let seen = facts()
+        func risk() -> ActionRisk { GeneralAction.recheck(seen, facts()) { .press($0) } }
         var before: AXChangeProbe?
-        return await GeneralAction.perform(action, authority: context.authority, risk: risk(),
+        return await GeneralAction.perform(action, authority: context.authority, risk: risk(), repeated: context.repeated,
             confirm: confirmation(action, title: "Choose " + ActionConfirmation.quoted(label) + " in the " +
                                   ActionConfirmation.quoted(section) + " menu?",
-                                  detail: context.window.string(kAXTitleAttribute), in: context),
+                                  detail: windowDetail(context.window), in: context),
             current: {
                 guard context.stillCurrent(), observationCurrent(identity), let now = find() else { return false }
                 return now.command == command && command.rawLabel == label
@@ -1881,49 +1920,71 @@ public final class DesktopActionExecutor {
         let window = context.window, identity = binding, label = control.rawLabel
         func value() -> String { control.string(kAXValueAttribute) }
         guard value() != choice else { return .refused("This is already selected.", refresh: true) }
-        func risk() -> ActionRisk {
-            let owner = RiskControl(control, chain: chain, window: window, bundle: context.bundle)
-            var option = RiskControl(role: kAXMenuItemRole, label: choice, bundle: context.bundle, surface: .menu)
-            option.web = owner.web
-            option.isChoice = true
-            return ActionRisk.press(owner).raised(to: .press(option))
-        }
+        func facts() -> RiskControl { RiskControl(control, chain: chain, window: window, bundle: context.bundle) }
+        let seen = facts()
+        var named = RiskControl(role: kAXMenuItemRole, label: choice, bundle: context.bundle, surface: .menu)
+        named.web = seen.web
+        named.isChoice = true
+        named.choiceOf = label
+        let expected = ActionRisk.press(named)
+        func risk() -> ActionRisk { GeneralAction.recheck(seen, facts()) { .press($0).raised(to: expected) } }
         let approved = risk()
+        let ask = confirmation(action, title: "Choose " + ActionConfirmation.quoted(choice) + " for " +
+                               ActionConfirmation.quoted(label) + "?", detail: windowDetail(window), in: context)
         var before: AXChangeProbe?
-        return await GeneralAction.perform(action, authority: context.authority, risk: approved,
-            confirm: confirmation(action, title: "Choose " + ActionConfirmation.quoted(choice) + " for " +
-                                  ActionConfirmation.quoted(label) + "?",
-                                  detail: window.string(kAXTitleAttribute), in: context),
+        return await GeneralAction.perform(action, authority: context.authority, risk: approved, repeated: context.repeated,
+            confirm: ask,
             current: { unchanged(control, snapshot, label: label, chain: chain, identity: identity, in: context) },
             recheck: risk, prepare: { before = AXChangeProbe(root: context.root, target: control) },
             write: { [self] in
-                _ = control.pressOnce()
-                var menu: AXUIElement?
-                let deadline = ContinuousClock.now + .milliseconds(600)
-                while !Task.isCancelled, .now < deadline {
-                    menu = AXPresentationControls.child(control, role: kAXMenuRole)
-                    if menu != nil { break }
-                    try? await Task.sleep(for: .milliseconds(30))
-                }
-                guard let menu else { return .unknown }
-                func close(_ reason: String) -> GeneralAction.Delivery {
+                func close(_ menu: AXUIElement, _ reason: String) -> GeneralAction.Delivery {
                     AXUIElementPerformAction(menu, kAXCancelAction as CFString) == .success ? .abandoned(reason) : .unknown
                 }
-                guard let option = AXPresentationControls.child(menu, role: kAXMenuItemRole, title: choice),
-                      option.bool(kAXEnabledAttribute) == true, !option.sensitive, option.supports(kAXPressAction),
-                      AXPresentationControls.child(option, role: kAXMenuRole) == nil else {
-                    return close("Opened and closed the menu. That choice is not in it.")
+                /// Opens the menu and reads the real item. Nothing is chosen yet.
+                func open() async -> (menu: AXUIElement, option: AXUIElement?, risk: ActionRisk)? {
+                    _ = control.pressOnce()
+                    var menu: AXUIElement?
+                    let deadline = ContinuousClock.now + .milliseconds(600)
+                    while !Task.isCancelled, .now < deadline {
+                        menu = AXPresentationControls.child(control, role: kAXMenuRole)
+                        if menu != nil { break }
+                        try? await Task.sleep(for: .milliseconds(30))
+                    }
+                    guard let menu else { return nil }
+                    guard let option = AXPresentationControls.child(menu, role: kAXMenuItemRole, title: choice),
+                          option.bool(kAXEnabledAttribute) == true, !option.sensitive, option.supports(kAXPressAction),
+                          AXPresentationControls.child(option, role: kAXMenuRole) == nil else { return (menu, nil, .run) }
+                    var facts = RiskControl(option, chain: [option, menu, control], window: window, bundle: context.bundle)
+                    facts.surface = .menu
+                    facts.isChoice = true
+                    return (menu, option, .press(facts))
                 }
-                var facts = RiskControl(option, chain: [option, menu, control], window: window, bundle: context.bundle)
-                facts.surface = .menu
-                facts.isChoice = true
-                // The user approved this name. Anything riskier is a new question.
-                guard approved.raised(to: .press(facts)) == approved, context.target.isActive,
-                      control.element(kAXWindowAttribute) == window, control.rawLabel == label,
+                guard var found = await open() else { return .unknown }
+                var askedAgain = false
+                if found.option != nil, found.risk != .run, found.risk != expected {
+                    // The item says something its name did not. That is a new question.
+                    let closed = close(found.menu, "Opened and closed the menu. You did not approve the choice.")
+                    guard case .abandoned = closed, case .ask(let reason) = found.risk, let ask, await ask(reason) else { return closed }
+                    guard !Task.isCancelled, context.target.isActive, observationCurrent(identity),
+                          GeneralAction.same(seen, facts()), let permit = action.permit,
+                          permit.expiresAt > Date().timeIntervalSince1970, context.authority.commitWrite() else {
+                        return .abandoned("Opened and closed the menu. The window changed before the choice.")
+                    }
+                    let agreed = found.risk
+                    guard let again = await open() else { return .unknown }
+                    guard again.risk == agreed else { return close(again.menu, "Opened and closed the menu. The choice changed.") }
+                    (found, askedAgain) = (again, true)
+                }
+                guard let option = found.option else {
+                    return close(found.menu, "Opened and closed the menu. That choice is not in it.")
+                }
+                guard context.target.isActive, control.element(kAXWindowAttribute) == window, control.rawLabel == label,
                       context.authority.commitWrite() else {
-                    return close("Opened and closed the menu. The choice needs another look.")
+                    return close(found.menu, "Opened and closed the menu. The choice needs another look.")
                 }
-                return option.pressOnce()
+                let delivery = option.pressOnce()
+                // After the second question only the matching selection counts as proof.
+                return askedAgain ? .unknown : delivery
             }, effect: {
                 if value() == choice { return .verified("AX dropdown selection matched") }
                 return before.map { AXChangeProbe(root: context.root, target: control).differs(from: $0) } == true

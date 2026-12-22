@@ -14,7 +14,6 @@ public final class ExecutionBroker {
         fileprivate let caller, request, digest: Data
         fileprivate var commands: [Data: Data] = [:]
         fileprivate var activationRevision: UInt64?
-        fileprivate var stepRevision: UInt64?
         fileprivate var uncertaintyAcknowledged: Bool?
     }
 
@@ -190,6 +189,10 @@ public final class ExecutionBroker {
         do { try persist() }
         catch { receipts[grant.id] = nil; throw error }
         active = grant
+        attempts = [:]
+        sentInputs = []
+        declined = []
+        (pendingInput, reopened) = (nil, nil)
         return .accepted(grant)
     }
 
@@ -206,30 +209,85 @@ public final class ExecutionBroker {
     }
 
     func consumeDesktopAction(_ grant: Grant, action: DesktopAction, sessionID: String,
-                              sourceBundle: String?) throws {
+                              sourceBundle: String?, target: Int? = nil, asking: Bool = false, general: Bool = true) throws {
         let destination = action.args.target.flatMap { DesktopAppLauncher.applications[$0.lowercased()] }
+        // Older sessions keep their one rule: the same body never runs twice.
+        let input = general && Self.steps.contains(action.kind) ? Input(action, bundle: sourceBundle, target: target) : nil
+        guard asking || !repeats(input), input.map(declined.contains) != true else { throw Failure.revoked }
+        let times = input.map { attempts[$0, default: 0] } ?? 0
         try consume(grant, command: action.id, body: action.signedContent(signature: sessionID),
                     isActivation: action.kind == "open", alreadyActive: destination != nil && sourceBundle == destination,
-                    isStep: Self.steps.contains(action.kind))
+                    attempt: times)
+        if let input { attempts[input] = times + 1 }
+        pendingInput = input
+    }
+
+    /// What an input does and to which control, whatever number or review flag
+    /// the planner used for it this time.
+    private struct Input: Hashable {
+        let kind: String
+        let bundle: String?
+        let target: Int?
+        let details: [String?]
+
+        init(_ action: DesktopAction, bundle: String?, target: Int?) {
+            kind = action.kind == "click" ? "ax_press" : action.kind
+            self.bundle = bundle
+            self.target = target
+            let args = action.args
+            details = [target == nil ? action.element.map(String.init) : nil, args.text, args.value,
+                       args.keys.map { ActionRisk.canonicalKeys($0) ?? $0 }, args.target] +
+                [args.x, args.y, args.dx, args.dy].map { $0.map(String.init) }
+        }
+    }
+
+    // Held in memory for the active grant only. No loaded receipt can repeat.
+    private var attempts: [Input: Int] = [:]
+    private var sentInputs = Set<Input>()
+    /// Refused for good, for example by the user. Asking at once again would only nag.
+    private var declined = Set<Input>()
+    private var pendingInput: Input?
+    /// The last input sent, if something changed right after it.
+    private var reopened: Input?
+
+    private func repeats(_ input: Input?) -> Bool {
+        guard let input else { return false }
+        return sentInputs.contains(input) && reopened != input
+    }
+
+    /// The same input may already have reached this control. Only the user can
+    /// decide to send it again.
+    func mayHaveRun(_ action: DesktopAction, sourceBundle: String?, target: Int?) -> Bool {
+        Self.steps.contains(action.kind) && repeats(Input(action, bundle: sourceBundle, target: target))
+    }
+
+    private func settleInput(_ result: DesktopResult, opens: Bool) {
+        guard let input = pendingInput else { return }
+        pendingInput = nil
+        // A refused command was never an input. It reopens only itself.
+        guard result.dispatchCertainty != .notSent else {
+            if !result.retryable { declined.insert(input) }
+            return
+        }
+        declined = []
+        sentInputs.insert(input)
+        reopened = opens ? input : nil
     }
 
     /// Pressing "Next" twice is ordinary use of an app. The same input is new
-    /// intent only after an observed change, never after an uncertain effect.
+    /// intent only after a change seen right after it, before any other input.
     private static let steps: Set<String> = ["ax_press", "click", "press", "menu", "select", "type", "ax_set",
                                              "focus", "scroll", "pixel_click"]
 
     /// Text can not reopen itself: typing the same words again would double them.
     static func opensStep(_ action: DesktopAction, _ result: DesktopResult) -> Bool {
-        guard steps.contains(action.kind) else { return false }
-        // A stale reference was refused before any input. Nothing can repeat.
-        if result.dispatchCertainty == .notSent, result.retryable { return true }
-        guard action.kind != "type", action.kind != "ax_set" else { return false }
+        guard steps.contains(action.kind), action.kind != "type", action.kind != "ax_set" else { return false }
         return result.dispatchCertainty == .dispatched && result.changeObserved ||
             result.verified && result.dispatchCertainty == .observedEffect && ["scroll", "focus"].contains(action.kind)
     }
 
     private func consume(_ grant: Grant, command: String, body: Data, isActivation: Bool,
-                         alreadyActive: Bool, isStep: Bool = false) throws {
+                         alreadyActive: Bool, attempt: Int = 0) throws {
         guard healthy, active == grant, !draining, var receipt = receipts[grant.id],
               receipt.state == .admitted else { throw Failure.revoked }
         let id = fingerprint(Data(command.utf8))
@@ -237,11 +295,10 @@ public final class ExecutionBroker {
         // Transport IDs still remain single-use for the entire grant.
         var revision = receipt.activationRevision ?? 0
         if alreadyActive && revision > 0 { revision -= 1 }
-        let step = isStep ? receipt.stepRevision ?? 0 : 0
         let scopedBody = isActivation ? Data("activation:\(revision):".utf8) + body :
-            step > 0 ? Data("step:\(step):".utf8) + body : body
+            attempt > 0 ? Data("step:\(attempt):".utf8) + body : body
         let digest = fingerprint(scopedBody)
-        if let old = receipt.commands[id] { throw old == digest ? Failure.revoked : Failure.conflict }
+        if let old = receipt.commands[id] { throw old == digest || attempt > 0 ? Failure.revoked : Failure.conflict }
         // A new transport ID cannot turn the same effect into fresh intent.
         guard !receipt.commands.values.contains(digest) else { throw Failure.revoked }
         receipt.commands[id] = digest
@@ -256,20 +313,18 @@ public final class ExecutionBroker {
     func returned(_ grant: Grant, result: DesktopResult, verifiedAppTransition: Bool = false, opensStep: Bool = false) {
         returned(grant, verified: result.verified || result.partialChange || result.dispatchCertainty == .notSent ||
                     result.dispatchCertainty == .dispatched,
-                 advanceActivation: result.verified && verifiedAppTransition, advanceStep: opensStep)
+                 advanceActivation: result.verified && verifiedAppTransition)
+        settleInput(result, opens: opensStep)
     }
 
     public func returned(_ grant: Grant, verified: Bool) {
         returned(grant, verified: verified, advanceActivation: false)
     }
 
-    private func returned(_ grant: Grant, verified: Bool, advanceActivation: Bool, advanceStep: Bool = false) {
+    private func returned(_ grant: Grant, verified: Bool, advanceActivation: Bool) {
         guard active == grant, receipts[grant.id]?.state == .dispatching else { return }
         if advanceActivation && !draining, let receipt = receipts[grant.id] {
             receipts[grant.id]?.activationRevision = (receipt.activationRevision ?? 0) &+ 1
-        }
-        if advanceStep && !draining, let receipt = receipts[grant.id] {
-            receipts[grant.id]?.stepRevision = (receipt.stepRevision ?? 0) &+ 1
         }
         receipts[grant.id]?.state = verified ? (draining ? .stopped : .admitted) : .unresolved
         if draining { active = nil; draining = false }

@@ -19,7 +19,12 @@ package struct ActionConfirmation: Equatable, Sendable {
         package let point, size: CGPoint
     }
 
-    static func detail(window: String, control: RiskControl? = nil) -> String { window }
+    /// The window, and for a link the address the answer is about.
+    static func detail(window: String, control: RiskControl? = nil) -> String {
+        let title = quoted(window)
+        guard let control, control.role == "AXLink" else { return title }
+        return title + "\nOpens " + (control.url.map { quoted($0, limit: 600) } ?? "an address Canopy cannot read")
+    }
 
     /// Labels are untrusted. Show them on one line, bounded and without
     /// characters that could hide or reorder part of the text.
@@ -54,9 +59,13 @@ enum GeneralAction {
         case verified(String)
     }
 
-    /// The control an answer was given for is still the same one.
-    static func same(_ before: RiskControl, _ after: RiskControl) -> Bool {
-        ActionRisk.press(before) == ActionRisk.press(after)
+    /// The control an answer was given for is still the same one. Two links can
+    /// carry the same risk and still lead to different places.
+    static func same(_ before: RiskControl, _ after: RiskControl) -> Bool { before == after }
+
+    /// The risk now, or a refusal when any fact behind the first answer moved.
+    static func recheck(_ before: RiskControl, _ after: RiskControl, risk: (RiskControl) -> ActionRisk) -> ActionRisk {
+        same(before, after) ? risk(after) : .refuse("The control changed.")
     }
 
     struct Timing {
@@ -64,7 +73,7 @@ enum GeneralAction {
         var interval = Duration.milliseconds(80)
     }
 
-    static func perform(_ action: DesktopAction, authority: LiveExecutionAuthority, risk: ActionRisk,
+    static func perform(_ action: DesktopAction, authority: LiveExecutionAuthority, risk: ActionRisk, repeated: Bool = false,
                         confirm: ((String) async -> Bool)?,
                         current: () -> Bool, recheck: () -> ActionRisk, prepare: () -> Void = {},
                         write: () async -> Delivery, effect: () -> Effect,
@@ -77,6 +86,14 @@ enum GeneralAction {
         case nil: break
         case "required": decision = decision.raised(to: .ask("This step was flagged for your approval."))
         default: return .refused("Unknown review request")
+        }
+        if repeated {
+            let notice = "This may already have been sent."
+            switch decision {
+            case .run: decision = .ask(notice)
+            case .ask(let reason): decision = .ask(notice + " " + reason)
+            case .refuse: break
+            }
         }
         var asked = false
         switch decision {
@@ -120,10 +137,15 @@ enum GeneralAction {
         guard !Task.isCancelled, authority.activeRevision == turn else {
             return .failure("Stopped after the input was sent. Check the app before continuing.")
         }
+        // Something else can change at the same moment. Only a verified effect
+        // settles an input the app never confirmed.
+        guard delivery == .delivered else {
+            return .failure("The app did not confirm the input. Check the app before continuing.")
+        }
         if changed { return .dispatched(evidence + " The app changed. The result is not verified.", changed: true) }
         // Silence after a reversible input is harmless. Silence after a send,
-        // a deletion or a timed-out delivery is not, so the task stops there.
-        guard delivery == .delivered, !asked else {
+        // or a deletion is not, so the task stops there.
+        guard !asked else {
             return .failure("Sent, but nothing visibly changed. Check the app before continuing.")
         }
         return .dispatched(evidence + " No visible change.", changed: false)
@@ -174,11 +196,12 @@ struct AXChangeProbe: Equatable {
             let node = queue[offset]
             offset += 1
             AXUIElementSetMessagingTimeout(node, 0.04)
-            hash.combine(node.string(kAXRoleAttribute))
-            hash.combine(node.rawLabel)
-            hash.combine(state(node))
+            // Structure only. A clock, a counter or a spinner changes on its own.
+            let role = node.string(kAXRoleAttribute)
+            guard !["AXProgressIndicator", "AXBusyIndicator"].contains(role) else { continue }
+            hash.combine(role)
             guard let children = node.read(kAXChildrenAttribute) as? [AXUIElement] else { continue }
-            hash.combine(children.count)
+            hash.combine(children.count { !["AXProgressIndicator", "AXBusyIndicator"].contains($0.string(kAXRoleAttribute)) })
             queue.append(contentsOf: children.prefix(max(0, 240 - queue.count)))
         }
         return hash.finalize()
@@ -195,6 +218,8 @@ extension RiskControl {
         subrole = element.string(kAXSubroleAttribute)
         label = element.rawLabel
         secure = element.sensitive
+        focusOnly = element.editable
+        identifier = String(element.string(kAXIdentifierAttribute).prefix(512))
         var names = [element.string(kAXDescriptionAttribute), element.string(kAXHelpAttribute),
                      element.string(kAXIdentifierAttribute), element.string(kAXPlaceholderValueAttribute)]
         if let title = element.element(kAXTitleUIElementAttribute), !title.sensitive {
@@ -211,6 +236,21 @@ extension RiskControl {
         let roles = ancestors.map { $0.string(kAXRoleAttribute) }
         web = roles.contains("AXWebArea")
         isChoice = role == kAXMenuItemRole && roles.contains(kAXPopUpButtonRole)
+        if isChoice, let owner = ancestors.first(where: { $0.string(kAXRoleAttribute) == kAXPopUpButtonRole }) {
+            choiceOf = owner.rawLabel
+        }
+        if let top = roles.firstIndex(of: "AXWebArea") {
+            page = (ancestors[top].read(kAXURLAttribute) as? URL)?.absoluteString
+            if role == kAXButtonRole { form = Self.form(around: element, ancestors[..<top].filter { $0 != element }) }
+        } else {
+            switch role {
+            case "AXTab", kAXRadioButtonRole:
+                proven = element.element(kAXParentAttribute)?.string(kAXRoleAttribute) == kAXTabGroupRole
+            case kAXDisclosureTriangleRole:
+                proven = element.bool(kAXExpandedAttribute) != nil || element.binaryState != nil
+            default: break
+            }
+        }
         let dialog = window.bool(kAXModalAttribute) == true || (ancestors + [window]).contains {
             ["AXSheet", "AXDialog"].contains($0.string(kAXRoleAttribute)) ||
                 ["AXDialog", "AXSystemDialog", "AXApplicationDialog", "AXApplicationAlertDialog", "AXApplicationAlert"]
@@ -221,6 +261,49 @@ extension RiskControl {
         if role == "AXLink" {
             url = (element.read(kAXURLAttribute) as? URL)?.absoluteString ?? element.string(kAXURLAttribute)
         }
+    }
+
+    /// Browsers publish few forms, so an input control close to the button
+    /// counts as one too. Anything unreadable or too large stays unknown.
+    @MainActor
+    private static func form(around button: AXUIElement, _ ancestors: [AXUIElement]) -> Form {
+        let marks = ancestors.map { $0.string(kAXSubroleAttribute) }
+        if let index = marks.firstIndex(of: "AXLandmarkSearch"), !marks[..<index].contains("AXLandmarkForm") {
+            guard let roles = inputs(in: ancestors[index]) else { return .unknown }
+            return roles.count == 2 && roles.contains(kAXButtonRole) &&
+                (roles.contains(kAXTextFieldRole) || roles.contains(kAXComboBoxRole)) ? .search : .inside
+        }
+        if marks.contains("AXLandmarkForm") || ancestors.contains(where: { $0.string(kAXRoleAttribute) == "AXForm" }) {
+            return .inside
+        }
+        // A button directly in the page has no smaller part that could be checked.
+        guard let near = ancestors.prefix(3).last, let roles = inputs(in: near) else { return .unknown }
+        return roles.allSatisfy { $0 == kAXButtonRole } ? .outside : .inside
+    }
+
+    /// Roles of every input control below one element, or nil if not all could be read.
+    @MainActor
+    private static func inputs(in container: AXUIElement) -> [String]? {
+        let deadline = ContinuousClock.now + .milliseconds(120)
+        let kinds: Set<String> = [kAXButtonRole, kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole, kAXCheckBoxRole,
+                                  kAXRadioButtonRole, kAXPopUpButtonRole, kAXMenuButtonRole, kAXSliderRole, kAXIncrementorRole]
+        var queue = [container], offset = 0, found: [String] = []
+        while offset < queue.count {
+            guard .now < deadline, queue.count <= 120 else { return nil }
+            let node = queue[offset]
+            offset += 1
+            AXUIElementSetMessagingTimeout(node, 0.04)
+            let role = node.string(kAXRoleAttribute)
+            guard !role.isEmpty else { return nil }
+            if kinds.contains(role) { found.append(role) }
+            var children: CFTypeRef?
+            switch AXUIElementCopyAttributeValue(node, kAXChildrenAttribute as CFString, &children) {
+            case .success: queue += children as? [AXUIElement] ?? []
+            case .noValue, .attributeUnsupported: break
+            default: return nil
+            }
+        }
+        return found
     }
 }
 
