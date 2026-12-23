@@ -56,7 +56,7 @@ class RouteSummaries(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(200, stream=Body(delta("click #"), httpx.ReadError("fixture")))
 
         self.session.router = ModelRouter(
-            [parse_provider_spec("openai:test"), parse_provider_spec("anthropic:test")],
+            [parse_provider_spec("openai:gpt-6.2-sol"), parse_provider_spec("anthropic:claude-sonnet-5-6")],
             transport=httpx.MockTransport(handle))
         task = await self.run_request()
         self.assertEqual(len(hosts), 1)
@@ -64,3 +64,11 @@ class RouteSummaries(unittest.IsolatedAsyncioTestCase):
         self.assertIn("reply was cut off", task["summary"])
         self.assertIn("Nothing more was sent", task["summary"])
         self.assertIn("Check the app before retrying", task["summary"])
+
+    async def test_model_and_price_blocks_are_not_budget_caps(self):
+        for spec, reason in (("openai:gpt-5", "no longer available"), ("openai:new", "cost unknown")):
+            with self.subTest(spec=spec):
+                self.session.router = ModelRouter([parse_provider_spec(spec)])
+                task = await self.run_request()
+                self.assertEqual(task["status"], "blocked")
+                self.assertIn(reason, task["summary"])

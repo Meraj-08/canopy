@@ -17,7 +17,9 @@ from .task_progress import account, input_identity, matching_inputs, navigation_
 from .guardrails import PromptInjectionGuard
 from .instant import open_conflicts_with_request
 from .protocol import AXElement
-from .providers import BudgetExceededError, ImageRouteError, InterruptedPlannerReply, ModelRouter
+from .providers import (
+    BudgetExceededError, ImageRouteError, InterruptedPlannerReply, ModelRouter, ModelUnavailableError, PriceUnknownError,
+)
 from .streaming_risk import StreamingRiskPipeline
 from .subscription import SUBSCRIPTION_ROUTES, SubscriptionError
 from .telemetry import DEFAULT_CLOCK_ORIGIN, AttemptTrace, now_monotonic_ns
@@ -1028,7 +1030,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
         return finish("timeout", "Task time limit reached")
     except SubscriptionError as exc:
         return finish("blocked", f"Subscription planner unavailable ({exc.code}).")
-    except ImageRouteError as exc:
+    except (ImageRouteError, ModelUnavailableError, PriceUnknownError) as exc:
         return finish("blocked", str(exc))
     except BudgetExceededError:
         return finish("blocked", "User spend limit reached")
