@@ -135,7 +135,11 @@ class SafetyGate:
         drive_consent: bool = False,
         target_app: str | None = None,
         excluded_apps: set[str] | None = None,
+        general: bool = False,
     ) -> None:
+        # The authenticated Mac classifies each input itself (act.general.v1).
+        # This gate stays a second, stricter opinion and never approves for it.
+        self.general = general
         self.confirmations_enabled = confirmations_enabled
         self.drive_consent = drive_consent
         self.target_app = target_app
@@ -224,6 +228,11 @@ class SafetyGate:
                         or not _reviewable_gesture(cmd, active_app, elements or {})):
                     return RiskAssessment(SafetyDecision.DENY, "unsupported_visual_gesture")
                 return RiskAssessment(SafetyDecision.CONFIRM, "visual_review_required", countdown_s=30)
+            if cmd.kind == CommandKind.PIXEL_CLICK:
+                if (not self.general or mode != ExecutionMode.DRIVE or not self.confirmations_enabled
+                        or not active_app or any(e.secure for e in (elements or {}).values())):
+                    return RiskAssessment(SafetyDecision.DENY, "unsupported_pixel_click")
+                return RiskAssessment(SafetyDecision.CONFIRM, "pixel_target_unknown", risk_score=0.9, countdown_s=30)
             if cmd.kind == CommandKind.VISUAL_CLICK:
                 title = cmd.args.get("target")
                 matches = [e for e in (elements or {}).values() if e.label == title]
@@ -235,7 +244,11 @@ class SafetyGate:
                         or len(matches) != 1 or matches[0].role != "AXButton" or matches[0].secure
                         or not matches[0].enabled or matches[0].ambiguous):
                     return RiskAssessment(SafetyDecision.DENY, "unique_reversible_visual_button_required")
-            if cmd.kind == CommandKind.MENU:
+            if cmd.kind == CommandKind.MENU and self.general:
+                if self.confirmations_enabled and CONFIRM_ELEMENT_LABELS.search(cmd.args.get("value", "")):
+                    return RiskAssessment(SafetyDecision.CONFIRM, "confirm_high_impact_menu", risk_score=0.85,
+                                          countdown_s=30)
+            elif cmd.kind == CommandKind.MENU:
                 if cmd.args.get("target") != "View" or not _VIEW_COMMAND.fullmatch(cmd.args.get("value", "")):
                     return RiskAssessment(SafetyDecision.DENY, "unsupported_menu_action")
             if cmd.kind in (CommandKind.TYPE, CommandKind.PRESS) and elements:
@@ -246,7 +259,8 @@ class SafetyGate:
         if cmd.element_ref is not None and elements:
             el = elements.get(cmd.element_ref)
             if el is not None:
-                if el.ambiguous:
+                pressing = cmd.kind in (CommandKind.AX_PRESS, CommandKind.CLICK)
+                if el.ambiguous and not (self.general and pressing and el.same_label):
                     return RiskAssessment(SafetyDecision.DENY, "ambiguous_element")
                 if el.secure:
                     return RiskAssessment(
@@ -296,12 +310,17 @@ class SafetyGate:
                 editor = (elements or {}).get(cmd.element_ref)
                 if not editor or not editor.focused or editor.role not in {"AXTextField", "AXTextArea", "AXComboBox"}:
                     return RiskAssessment(SafetyDecision.DENY, "focused_editor_required")
-            if live and (not is_selection_shortcut(combo) or set(cmd.args) != {"keys"}):
+            if live and self.general and cmd.element_ref is None and set(cmd.args) == {"keys"}:
+                if mode != ExecutionMode.DRIVE and not is_selection_shortcut(combo):
+                    return RiskAssessment(SafetyDecision.DENY, "shortcut_requires_drive")
+            elif live and (not is_selection_shortcut(combo) or set(cmd.args) != {"keys"}):
                 return RiskAssessment(SafetyDecision.DENY, "unsupported_shortcut")
 
         # Label-based confirmation for sends/deletes/payments
         if cmd.element_ref is not None and elements and (el := elements.get(cmd.element_ref)):
-            if CONFIRM_ELEMENT_LABELS.search(el.label):
+            # Text in a field named "Send a message" stays editable until it is submitted.
+            typing = self.general and cmd.kind == CommandKind.AX_SET
+            if CONFIRM_ELEMENT_LABELS.search(el.label) and not typing:
                 if self.confirmations_enabled and mode != ExecutionMode.DRY_RUN:
                     return RiskAssessment(
                         SafetyDecision.CONFIRM,
@@ -312,6 +331,12 @@ class SafetyGate:
                     )
                 if live:
                     return RiskAssessment(SafetyDecision.DENY, "unsupported_high_impact_action")
+
+            if el.same_label and not el.same_label.distinct and mode != ExecutionMode.DRY_RUN:
+                if not self.confirmations_enabled:
+                    return RiskAssessment(SafetyDecision.DENY, "ambiguous_element")
+                return RiskAssessment(SafetyDecision.CONFIRM, "confirm_indistinct_control", risk_score=0.85,
+                                      countdown_s=30)
 
         if live and not active_app and cmd.kind != CommandKind.OPEN:
             return RiskAssessment(SafetyDecision.DENY, "missing_observation_target")
@@ -565,6 +590,7 @@ class PermitIssuer:
         frame_seq: int,
         now: float | None = None,
         reviewed_gesture: bool = False,
+        native_question: bool = False,
         capture_generation: int | None = None,
         window_id: int | None = None,
         display_id: int | None = None,
@@ -572,8 +598,8 @@ class PermitIssuer:
     ) -> DispatchPermit:
         t = time.time() if now is None else now
         pid = secrets.token_hex(12)
-        # Only the native visual path holds a signed proposal across its 30s review.
-        exp = t + (35.0 if reviewed_gesture else self.ttl_s)
+        # Only a step the Mac may ask about holds its permit across a 30s question.
+        exp = t + (35.0 if reviewed_gesture or native_question else self.ttl_s)
         sig = self._sign(
             pid,
             session_id,
@@ -607,6 +633,9 @@ class PermitIssuer:
                   "x", "y", "dx", "dy", "count", "ms")
         values = [permit.signature, command["kind"], command.get("element")]
         values.extend(command["args"].get(field) for field in fields)
+        # Appended only when present, so older commands keep the same proof.
+        if "review" in command["args"]:
+            values.append(command["args"]["review"])
         payload = bytearray(b"canopy action\n")
         for value in values:
             if value is None:
