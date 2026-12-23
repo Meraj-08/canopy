@@ -441,7 +441,7 @@ struct PipWatchPanel: View {
                 }.pickerStyle(.segmented).labelsHidden()
                 if watch.notification == .failureOnly { Text("Notify on failure only.") }
                 Toggle("Check extended labels like ‘Upload has finished’ with Apple Natural Language on this Mac · one changed verb, once",
-                       isOn: Binding(get: { watch.assistsWithVerbs }, set: watch.allowVerbCheck))
+                       isOn: Binding(get: { watch.assistsWithVerbs }, set: { watch.allowVerbCheck($0) }))
                 Toggle("Include next-step hints for watches on this Mac", isOn: $hints)
                 HStack {
                     Button("Start watching") {
