@@ -39,10 +39,14 @@ struct PipWatchReading: Sendable {
     let signal: PipWatchKind.Signal
     var percent: Int? = nil
     var reportsStart = false
+    var windowID: CGWindowID?
+    var document: String?
+    var verb: PipWatchKind.Verb?
 
     func continues(_ previous: Self?) -> Bool {
         guard let previous else { return true }
-        guard handle == previous.handle, !reportsStart || previous.reportsStart else { return false }
+        guard windowID == previous.windowID, document == previous.document,
+              handle == previous.handle, !reportsStart || previous.reportsStart else { return false }
         if let percent, let prior = previous.percent { return percent >= prior }
         return true
     }
@@ -69,15 +73,17 @@ struct PipWatchReader: Sendable {
     func sample() -> PipWatchReading? {
         do {
             let app = AXUIElementCreateApplication(pid)
-            try validate(app)
-            let match = try scan()
-            try validate(app)
+            let identity = try validate(app)
+            var match = try scan()
+            guard try validate(app) == identity else { return nil }
+            match?.windowID = identity.0
+            match?.document = identity.1
             try check(window.element)
             return match
         } catch { return nil }
     }
 
-    /// Reads the window's tree only. `sample()` adds the foreground and identity checks around it.
+    /// Reads the window's tree only. `sample()` adds the visibility and identity checks around it.
     func scan() throws -> PipWatchReading? {
         var remaining = 256
         var match: PipWatchReading?
@@ -106,26 +112,43 @@ struct PipWatchReader: Sendable {
         return CFEqual(raw, window.element)
     }
 
-    private func validate(_ app: AXUIElement) throws {
+    private func validate(_ app: AXUIElement) throws -> (CGWindowID, String?) {
         let root = window.element
         guard AXIsProcessTrusted(), AXUIElementSetMessagingTimeout(app, 0.12) == .success,
               AXUIElementSetMessagingTimeout(root, 0.12) == .success,
-              try attribute(app, kAXFrontmostAttribute) as? Bool == true,
-              try sameWindow(app, kAXFocusedWindowAttribute),
+              let windows = try attribute(app, kAXWindowsAttribute) as? [AXUIElement],
+              windows.filter({ CFEqual($0, root) }).count == 1,
               try attribute(root, kAXSubroleAttribute) as? String == kAXStandardWindowSubrole,
               try attribute(root, kAXMinimizedAttribute) as? Bool == false,
               try attribute(root, kAXModalAttribute) as? Bool == false else { throw Failure.unavailable }
         _ = try safeLabels(root, role: kAXWindowRole)
-        if let raw = try attribute(app, kAXFocusedUIElementAttribute) {
-            guard CFGetTypeID(raw) == AXUIElementGetTypeID() else { throw Failure.unavailable }
-            let focused = raw as! AXUIElement
-            guard try CFEqual(focused, root) || sameWindow(focused, kAXWindowAttribute),
-                  let role = try attribute(focused, kAXRoleAttribute) as? String else { throw Failure.unavailable }
-            _ = try safeLabels(focused, role: role)
-        }
         if let sheets = try attribute(root, "AXSheets"), (sheets as? [AXUIElement])?.isEmpty != true {
             throw Failure.unavailable
         }
+        let frame = try bounds(root)
+        guard let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                     kCGNullWindowID) as? [[String: Any]],
+              let id = Self.uniqueWindow(pid: pid, frame: frame, rows: rows) else { throw Failure.unavailable }
+        return (id, try attribute(root, kAXDocumentAttribute) as? String)
+    }
+
+    static func uniqueWindow(pid: pid_t, frame: CGRect, rows: [[String: Any]]) -> CGWindowID? {
+        let matches = rows.filter { row in
+            guard row[kCGWindowOwnerPID as String] as? pid_t == pid,
+                  row[kCGWindowLayer as String] as? Int == 0,
+                  let bounds = row[kCGWindowBounds as String] as? NSDictionary else { return false }
+            return CGRect(dictionaryRepresentation: bounds as CFDictionary) == frame
+        }
+        guard matches.count == 1, let id = matches.first?[kCGWindowNumber as String] as? CGWindowID,
+              id != 0 else { return nil }
+        return id
+    }
+
+    private static func text(_ value: Any?) throws -> String {
+        guard let value else { return "" }
+        if let text = value as? String { return text }
+        if let text = value as? NSAttributedString { return text.string }
+        throw Failure.unavailable
     }
 
     private func safeLabels(_ node: AXUIElement, role: String) throws -> (String, String) {
@@ -133,10 +156,12 @@ struct PipWatchReader: Sendable {
             if let flag = try attribute(node, key), flag as? Bool != false { throw Failure.unavailable }
         }
 
-        func string(_ key: String) throws -> String { try attribute(node, key) as? String ?? "" }
+        func string(_ key: String) throws -> String { try Self.text(attribute(node, key)) }
+        let subrole = try string(kAXSubroleAttribute)
+        guard subrole != kAXSecureTextFieldSubrole else { throw Failure.unavailable }
         let title = try string(kAXTitleAttribute)
         let description = try string(kAXDescriptionAttribute)
-        guard try !AXTreeCrawler.isSecureField(role: role, subrole: string(kAXSubroleAttribute),
+        guard try !AXTreeCrawler.isSecureField(role: role, subrole: subrole,
             title: title, descriptionText: description, identifier: string(kAXIdentifierAttribute),
             placeholder: string(kAXPlaceholderValueAttribute)) else { throw Failure.unavailable }
         return (title, description)
@@ -153,11 +178,50 @@ struct PipWatchReader: Sendable {
         return CGRect(origin: point, size: size)
     }
 
+    // Keep the actual AX type until both the status text and any progress
+    // reading have been checked. CFBoolean also bridges to NSNumber.
+    static func status(kind: PipWatchKind, labels: [String], value: Any?, progress: Bool,
+                       maximum: Any?, alreadyMatched: Bool) throws -> (PipWatchKind.Signal?, [String]) {
+        var fields = labels
+        let belowMaximum: Bool
+        if progress, let number = value as? NSNumber {
+            guard let limit = maximum as? NSNumber,
+                  CFGetTypeID(number) != CFBooleanGetTypeID(), CFGetTypeID(limit) != CFBooleanGetTypeID(),
+                  number.doubleValue.isFinite, limit.doubleValue.isFinite,
+                  number.doubleValue >= 0, limit.doubleValue > 0,
+                  number.compare(limit) != .orderedDescending else { throw Failure.unavailable }
+            belowMaximum = number.compare(limit) == .orderedAscending
+        } else {
+            fields.append(try text(value))
+            belowMaximum = false
+        }
+        let signal = try candidate(kind: kind, labels: fields, alreadyMatched: alreadyMatched)
+        guard !belowMaximum || signal != .completed else { throw Failure.unavailable }
+        return (signal, fields)
+    }
+
+    private func readStatus(_ node: AXUIElement, labels: [String], progress: Bool,
+                        alreadyMatched: Bool) throws -> (PipWatchKind.Signal?, [String]) {
+        let value = try attribute(node, kAXValueAttribute)
+        let maximum = try progress && value is NSNumber ? attribute(node, kAXMaxValueAttribute) : nil
+        return try Self.status(kind: kind, labels: labels, value: value, progress: progress,
+                               maximum: maximum, alreadyMatched: alreadyMatched)
+    }
+
     static func candidate(kind: PipWatchKind, labels: [String], alreadyMatched: Bool) throws -> PipWatchKind.Signal? {
-        let signals = Set(labels.compactMap(kind.signal))
-        guard !signals.isEmpty else { return nil }
-        guard signals.count == 1, !alreadyMatched else { throw Failure.unavailable }
-        return signals.first
+        // Title, description and value can update independently. An unknown status
+        // (including cancellation) must not disappear beside an old success label.
+        let fields = labels.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let canonical = fields.compactMap(kind.signal)
+        let extended = fields.compactMap(kind.extendedVerb)
+        guard !canonical.isEmpty || !extended.isEmpty else { return nil }
+        guard !alreadyMatched else { throw Failure.unavailable }
+        if !extended.isEmpty {
+            guard extended.count == fields.count, Set(extended).count == 1 else { throw Failure.unavailable }
+            return extended.first?.expected
+        }
+        guard canonical.count == fields.count, Set(canonical).count == 1 else { throw Failure.unavailable }
+        return canonical.first
     }
 
     static func clippedRegion(_ frame: CGRect, within clip: CGRect) throws -> CGRect? {
@@ -278,9 +342,9 @@ struct PipWatchReader: Sendable {
         if leaf, let frame {
             let linked = try role == kAXStaticTextRole ? linkedProgress(node) : nil
             guard Self.acceptsStatus(role: role, statusParent: statusParent, titlesProgress: linked != nil) else { return }
-            let value = try attribute(node, kAXValueAttribute) as? String ?? ""
-            if let signal = try Self.candidate(kind: kind, labels: [title, description, value],
-                                               alreadyMatched: match != nil) {
+            let (candidate, labels) = try readStatus(node, labels: [title, description],
+                                                 progress: role == kAXProgressIndicatorRole, alreadyMatched: match != nil)
+            if let signal = candidate {
                 var display = CGDirectDisplayID()
                 var count: UInt32 = 0
                 guard clip.contains(frame),
@@ -290,14 +354,18 @@ struct PipWatchReader: Sendable {
                     throw Failure.unavailable
                 }
                 let linkedLineage: [PipWatchHandle.Control]
-                if let linked { linkedLineage = try progressLineage(linked) }
-                else { linkedLineage = [] }
-                let labels = [title, description, value]
+                if let linked {
+                    linkedLineage = try progressLineage(linked)
+                    let (linkedTitle, linkedDescription) = try safeLabels(linked, role: kAXProgressIndicatorRole)
+                    _ = try readStatus(linked, labels: labels + [linkedTitle, linkedDescription],
+                                   progress: true, alreadyMatched: false)
+                } else { linkedLineage = [] }
                 let percents = Set(labels.compactMap(kind.runningPercent))
                 guard percents.count <= 1 else { throw Failure.unavailable }
                 match = PipWatchReading(
                     handle: .init(node, progress: linked, lineage: lineage, progressLineage: linkedLineage),
-                    signal: signal, percent: percents.first, reportsStart: labels.contains(where: kind.reportsStart)
+                    signal: signal, percent: percents.first, reportsStart: labels.contains(where: kind.reportsStart),
+                    verb: labels.compactMap(kind.extendedVerb).first
                 )
             }
             return
@@ -330,8 +398,7 @@ struct PipWatchReader: Sendable {
     }
 }
 
-/// Installed before the first sample. Any focus transition revokes the watch,
-/// even if polling would see the original window again. Main run loop only.
+/// Foreground-only observer for voice review. Background Watch uses PipWatchEvents.
 @MainActor
 enum PipWatchFocus {
     typealias Callback = @MainActor @Sendable () -> Void
