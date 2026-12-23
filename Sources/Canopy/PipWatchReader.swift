@@ -70,13 +70,19 @@ struct PipWatchReader: Sendable {
         do {
             let app = AXUIElementCreateApplication(pid)
             try validate(app)
-            var remaining = 256
-            var match: PipWatchReading?
-            try visit(window.element, depth: 0, clip: .infinite, remaining: &remaining, match: &match)
+            let match = try scan()
             try validate(app)
             try check(window.element)
             return match
         } catch { return nil }
+    }
+
+    /// Reads the window's tree only. `sample()` adds the foreground and identity checks around it.
+    func scan() throws -> PipWatchReading? {
+        var remaining = 256
+        var match: PipWatchReading?
+        try visit(window.element, depth: 0, clip: .infinite, remaining: &remaining, match: &match)
+        return match
     }
 
     private func check(_ node: AXUIElement) throws {
@@ -217,6 +223,32 @@ struct PipWatchReader: Sendable {
         }
     }
 
+    /// macOS 27 puts one empty, unlabelled group inside the green title-bar button. The
+    /// button's subrole depends on whether the window can go full screen. Accept only that
+    /// child, in the window's own button. Any other child still ends the read.
+    static func isZoomButtonDecoration(role: String, subrole: String?, childRoles: [String?],
+                                       childIsEmpty: Bool) -> Bool {
+        role == kAXButtonRole && (subrole == kAXZoomButtonSubrole || subrole == kAXFullScreenButtonSubrole)
+            && childRoles == [kAXGroupRole] && childIsEmpty
+    }
+
+    private func hasOnlyZoomDecoration(_ node: AXUIElement, role: String, count: Int) throws -> Bool {
+        guard count == 1, role == kAXButtonRole else { return false }
+        let subrole = try attribute(node, kAXSubroleAttribute) as? String
+        let owner = subrole == kAXZoomButtonSubrole ? kAXZoomButtonAttribute : kAXFullScreenButtonAttribute
+        guard let own = try attribute(window.element, owner), CFEqual(own, node),
+              let children = try attribute(node, kAXChildrenAttribute) as? [AXUIElement],
+              children.count == 1, let child = children.first,
+              AXUIElementSetMessagingTimeout(child, 0.12) == .success,
+              try sameWindow(child, kAXWindowAttribute) else { return false }
+        let childRole = try attribute(child, kAXRoleAttribute) as? String
+        let (title, description) = try safeLabels(child, role: childRole ?? "")
+        let nested = try attribute(child, kAXChildrenAttribute) as? [AXUIElement] ?? []
+        let empty = try nested.isEmpty && title.isEmpty && description.isEmpty
+            && attribute(child, kAXValueAttribute) == nil
+        return Self.isZoomButtonDecoration(role: role, subrole: subrole, childRoles: [childRole], childIsEmpty: empty)
+    }
+
     private func visit(_ node: AXUIElement, depth: Int, clip: CGRect, statusParent: Bool = false,
                        ancestors: [PipWatchHandle.Control] = [],
                        remaining: inout Int,
@@ -283,6 +315,7 @@ struct PipWatchReader: Sendable {
         }
         guard count > 0 else { return }
         guard container else {
+            if try hasOnlyZoomDecoration(node, role: role, count: count) { return }
             try Self.validateUnknownChildren(frame: bounds(node), clip: clip)
             return
         }
