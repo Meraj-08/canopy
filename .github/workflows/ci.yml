@@ -44,7 +44,7 @@ jobs:
 
   macos-swift6:
     name: macOS Swift 6 App & Runtime Tests
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
