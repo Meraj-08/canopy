@@ -1,0 +1,425 @@
+import AppKit
+import ApplicationServices
+import Carbon.HIToolbox
+
+/// What the user is asked before one risky input. Built only from facts the
+/// Mac reports. The planner's reasoning is never shown as a reason to agree.
+package struct ActionConfirmation: Equatable, Sendable {
+    package let app: String
+    package let title: String
+    package let detail: String
+    package let reason: String
+    /// Which one is meant when several controls share the name.
+    package var place: String?
+    /// Its frame on screen, from the top left, to outline while the question is open.
+    package var mark: CGRect?
+    /// The exact text to be typed, shown in full.
+    package var text: String?
+    /// For a pixel click: the shared image and the exact point in it.
+    package var picture: Picture?
+
+    package struct Picture: Equatable, Sendable {
+        package let jpeg: Data
+        package let point, size: CGPoint
+    }
+
+    /// The window, and for a link the address the answer is about.
+    static func detail(window: String, control: RiskControl? = nil) -> String {
+        let title = quoted(window)
+        guard let control, control.role == "AXLink" else { return title }
+        return title + "\nOpens " + (control.url.map { quoted($0, limit: 600) } ?? "an address Canopy cannot read")
+    }
+
+    /// Labels are untrusted. Show them on one line, bounded and without
+    /// characters that could hide or reorder part of the text.
+    static func quoted(_ text: String, limit: Int = 160) -> String {
+        var clean = String.UnicodeScalarView()
+        for scalar in text.unicodeScalars {
+            switch scalar.properties.generalCategory {
+            case .control, .lineSeparator, .paragraphSeparator: clean.append(" ")
+            case .format where scalar.value != 0x200C && scalar.value != 0x200D: continue
+            default: clean.append(scalar)
+            }
+        }
+        let line = String(clean).split(separator: " ").joined(separator: " ")
+        return line.isEmpty ? "(no name)" : "“" + (line.count > limit ? line.prefix(limit) + "…" : line) + "”"
+    }
+}
+
+/// One input with a native risk decision. The only repetition here is reading.
+@MainActor
+enum GeneralAction {
+    enum Delivery: Equatable {
+        case delivered
+        /// The app may or may not have received the input.
+        case unknown
+        /// Only a harmless first part was sent, such as opening a menu.
+        case abandoned(String)
+    }
+
+    enum Effect: Equatable {
+        case none
+        case changed
+        case verified(String)
+    }
+
+    /// The control an answer was given for is still the same one. Two links can
+    /// carry the same risk and still lead to different places.
+    static func same(_ before: RiskControl, _ after: RiskControl) -> Bool { before == after }
+
+    /// The risk now, or a refusal when any fact behind the first answer moved.
+    static func recheck(_ before: RiskControl, _ after: RiskControl, risk: (RiskControl) -> ActionRisk) -> ActionRisk {
+        same(before, after) ? risk(after) : .refuse("The control changed.")
+    }
+
+    struct Timing {
+        var settle = Duration.milliseconds(1200)
+        var interval = Duration.milliseconds(80)
+    }
+
+    static func perform(_ action: DesktopAction, authority: LiveExecutionAuthority, risk: ActionRisk, repeated: Bool = false,
+                        confirm: ((String) async -> Bool)?,
+                        current: () -> Bool, recheck: () -> ActionRisk, prepare: () -> Void = {},
+                        ready: () -> Bool = { true }, requireVerification: Bool = false,
+                        write: () async -> Delivery, effect: () -> Effect,
+                        evidence: String, timing: Timing = .init()) async -> DesktopResult {
+        guard let turn = authority.activeRevision, !authority.hasUnresolvedWrite, current() else {
+            return .refused("Control changed before the action", refresh: true)
+        }
+        var decision = risk
+        switch action.args.review {
+        case nil: break
+        case "required": decision = decision.raised(to: .ask("This step was flagged for your approval."))
+        default: return .refused("Unknown review request")
+        }
+        if repeated {
+            let notice = "This may already have been sent."
+            switch decision {
+            case .run: decision = .ask(notice)
+            case .ask(let reason): decision = .ask(notice + " " + reason)
+            case .refuse: break
+            }
+        }
+        var asked = false
+        switch decision {
+        case .refuse(let reason): return .refused(reason)
+        case .ask(let reason):
+            guard let confirm else {
+                return .refused(reason + " Canopy must ask first, and approvals are turned off.")
+            }
+            asked = true
+            guard await confirm(reason) else { return .refused("You did not approve this step.") }
+        case .run: break
+        }
+        guard !Task.isCancelled, authority.activeRevision == turn, !authority.hasUnresolvedWrite, current() else {
+            return .refused("The window changed before the action. Nothing was sent.", refresh: !asked)
+        }
+        // The answer covers what was shown. A control that now looks riskier
+        // or different is a new question.
+        guard recheck() == risk else { return .refused("The control changed before the action. Nothing was sent.") }
+        prepare()
+        guard current() else { return .refused("The window changed before the action. Nothing was sent.") }
+        guard recheck() == risk else { return .refused("The control changed before the action. Nothing was sent.") }
+        // Reading the shortcut menu can take long enough for focus to move.
+        if action.kind == "press" && !current() {
+            return .refused("The window changed before the shortcut. Nothing was sent.")
+        }
+        // The layer scan can take hundreds of milliseconds. Re-read the risk
+        // and check focus, label and hit target after it, immediately before commit.
+        guard ready(), recheck() == risk, current() else {
+            return .refused("The window changed before the action. Nothing was sent.", refresh: !asked)
+        }
+        guard let permit = action.permit, permit.cmdID == action.id,
+              permit.expiresAt > Date().timeIntervalSince1970, authority.activeRevision == turn,
+              authority.commitWrite() else { return .refused("Action expired or stopped") }
+        let delivery = await write()
+        if case .abandoned(let reason) = delivery, !asked, !Task.isCancelled, authority.activeRevision == turn {
+            return .dispatched(reason, changed: false)
+        }
+        let deadline = ContinuousClock.now + timing.settle
+        var changed = false
+        while !Task.isCancelled, authority.activeRevision == turn {
+            switch effect() {
+            case .verified(let proof):
+                guard authority.activeRevision == turn, !Task.isCancelled else { break }
+                return .success(proof)
+            case .changed: changed = true
+            case .none: break
+            }
+            guard .now < deadline else { break }
+            do { try await Task.sleep(for: timing.interval) } catch { break }
+        }
+        guard !Task.isCancelled, authority.activeRevision == turn else {
+            return .failure("Stopped after the input was sent. Check the app before continuing.")
+        }
+        // Something else can change at the same moment. Only a verified effect
+        // settles an input the app never confirmed.
+        guard delivery == .delivered else {
+            return .failure("The app did not confirm the input. Check the app before continuing.")
+        }
+        if requireVerification { return .failure("Could not verify the edit. Check the app before continuing.") }
+        if changed { return .dispatched(evidence + " The app changed. The result is not verified.", changed: true) }
+        // Silence after a reversible input is harmless. Silence after a send,
+        // or a deletion is not, so the task stops there.
+        guard !asked else {
+            return .failure("Sent, but nothing visibly changed. Check the app before continuing.")
+        }
+        return .dispatched(evidence + " No visible change.", changed: false)
+    }
+}
+
+/// A bounded, local fingerprint of what the user can see. It never leaves the
+/// Mac and proves only that something is different.
+struct AXChangeProbe: Equatable {
+    private let window: AXUIElement?
+    private let windows: Int
+    private let title: String
+    private let focus: AXUIElement?
+    private let target: [String]
+    private let content: Int?
+
+    @MainActor
+    init(root: AXUIElement, target element: AXUIElement?) {
+        let front = root.element(kAXFocusedWindowAttribute) ?? root.element(kAXMainWindowAttribute)
+        window = front
+        windows = (root.read(kAXWindowsAttribute) as? [AXUIElement])?.count ?? -1
+        title = front?.string(kAXTitleAttribute) ?? ""
+        focus = root.element(kAXFocusedUIElementAttribute)
+        target = element.map { [$0.string(kAXRoleAttribute), $0.rawLabel, Self.state($0)] } ?? []
+        content = front.flatMap(Self.fingerprint)
+    }
+
+    /// Unreadable content on either side is no evidence either way.
+    func differs(from other: Self) -> Bool {
+        window != other.window || windows != other.windows || title != other.title || focus != other.focus ||
+            target != other.target || (content != nil && other.content != nil && content != other.content)
+    }
+
+    private static func state(_ element: AXUIElement) -> String {
+        guard !element.sensitive else { return "" }
+        return [kAXValueAttribute, kAXSelectedAttribute, kAXExpandedAttribute, kAXEnabledAttribute].map {
+            let value = element.read($0)
+            return (value as? String) ?? (value as? NSNumber)?.stringValue ?? "-"
+        }.joined(separator: "|")
+    }
+
+    private static func fingerprint(_ window: AXUIElement) -> Int? {
+        let deadline = ContinuousClock.now + .milliseconds(120)
+        var queue = [window], offset = 0
+        var hash = Hasher()
+        while offset < queue.count, offset < 120 {
+            guard .now < deadline else { return nil }
+            let node = queue[offset]
+            offset += 1
+            AXUIElementSetMessagingTimeout(node, 0.04)
+            // Structure only. A clock, a counter or a spinner changes on its own.
+            let role = node.string(kAXRoleAttribute)
+            guard !["AXProgressIndicator", "AXBusyIndicator"].contains(role) else { continue }
+            hash.combine(role)
+            guard let children = node.read(kAXChildrenAttribute) as? [AXUIElement] else { continue }
+            hash.combine(children.count { !["AXProgressIndicator", "AXBusyIndicator"].contains($0.string(kAXRoleAttribute)) })
+            queue.append(contentsOf: children.prefix(max(0, 240 - queue.count)))
+        }
+        return hash.finalize()
+    }
+}
+
+extension RiskControl {
+    /// Read every name the control has. A missing attribute is only a missing
+    /// hint, while the role, surface and label decide what is recognized.
+    @MainActor
+    init(_ element: AXUIElement, chain: [AXUIElement], window: AXUIElement, bundle: String) {
+        let role = element.string(kAXRoleAttribute)
+        self.init(role: role, bundle: bundle)
+        subrole = element.string(kAXSubroleAttribute)
+        label = element.rawLabel
+        let sensitivity = element.sensitivity(in: bundle)
+        secure = sensitivity == .blocking
+        sensitiveWord = sensitivity == .word
+        focusOnly = element.editable
+        identifier = String(element.string(kAXIdentifierAttribute).prefix(512))
+        var names = [element.string(kAXDescriptionAttribute), element.string(kAXHelpAttribute),
+                     element.string(kAXIdentifierAttribute), element.string(kAXPlaceholderValueAttribute)]
+        if let title = element.element(kAXTitleUIElementAttribute), !title.sensitive {
+            names += [title.rawLabel, title.string(kAXValueAttribute)]
+        }
+        hints = names.filter { !$0.isEmpty && $0 != label }.map { String($0.prefix(512)) }
+        // Look past the active layer. A menu or popover can sit inside a dialog.
+        var ancestors = chain
+        var parent = chain.last?.element(kAXParentAttribute)
+        while let node = parent, ancestors.count < 48, !ancestors.contains(node) {
+            ancestors.append(node)
+            parent = node.element(kAXParentAttribute)
+        }
+        let roles = ancestors.map { $0.string(kAXRoleAttribute) }
+        web = roles.contains("AXWebArea")
+        isChoice = role == kAXMenuItemRole && roles.contains(kAXPopUpButtonRole)
+        if isChoice, let owner = ancestors.first(where: { $0.string(kAXRoleAttribute) == kAXPopUpButtonRole }) {
+            choiceOf = owner.rawLabel
+        }
+        if let top = roles.firstIndex(of: "AXWebArea") {
+            page = (ancestors[top].read(kAXURLAttribute) as? URL)?.absoluteString
+            if role == kAXButtonRole { form = Self.form(around: element, ancestors[..<top].filter { $0 != element }) }
+        } else {
+            switch role {
+            case "AXTab", kAXRadioButtonRole:
+                proven = element.element(kAXParentAttribute)?.string(kAXRoleAttribute) == kAXTabGroupRole
+            case kAXDisclosureTriangleRole:
+                proven = element.bool(kAXExpandedAttribute) != nil || element.binaryState != nil
+            default: break
+            }
+        }
+        let dialog = window.bool(kAXModalAttribute) == true || (ancestors + [window]).contains {
+            ["AXSheet", "AXDialog"].contains($0.string(kAXRoleAttribute)) ||
+                ["AXDialog", "AXSystemDialog", "AXApplicationDialog", "AXApplicationAlertDialog", "AXApplicationAlert"]
+                    .contains($0.string(kAXSubroleAttribute))
+        }
+        surface = roles.dropFirst().contains(kAXMenuRole) ? .menu : dialog ? .dialog : .window
+        isDefault = (ancestors + [window]).contains { $0.element(kAXDefaultButtonAttribute) == element }
+        if role == "AXLink" {
+            url = (element.read(kAXURLAttribute) as? URL)?.absoluteString ?? element.string(kAXURLAttribute)
+        }
+    }
+
+    /// Browsers publish few forms, so an input control close to the button
+    /// counts as one too. Anything unreadable or too large stays unknown.
+    @MainActor
+    private static func form(around button: AXUIElement, _ ancestors: [AXUIElement]) -> Form {
+        let marks = ancestors.map { $0.string(kAXSubroleAttribute) }
+        if let index = marks.firstIndex(of: "AXLandmarkSearch"), !marks[..<index].contains("AXLandmarkForm") {
+            guard let roles = inputs(in: ancestors[index]) else { return .unknown }
+            return roles.count == 2 && roles.contains(kAXButtonRole) &&
+                (roles.contains(kAXTextFieldRole) || roles.contains(kAXComboBoxRole)) ? .search : .inside
+        }
+        if marks.contains("AXLandmarkForm") || ancestors.contains(where: { $0.string(kAXRoleAttribute) == "AXForm" }) {
+            return .inside
+        }
+        // A button directly in the page has no smaller part that could be checked.
+        guard let near = ancestors.prefix(3).last, let roles = inputs(in: near) else { return .unknown }
+        return roles.allSatisfy { $0 == kAXButtonRole } ? .outside : .inside
+    }
+
+    /// Roles of every input control below one element, or nil if not all could be read.
+    @MainActor
+    private static func inputs(in container: AXUIElement) -> [String]? {
+        let deadline = ContinuousClock.now + .milliseconds(120)
+        let kinds: Set<String> = [kAXButtonRole, kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole, kAXCheckBoxRole,
+                                  kAXRadioButtonRole, kAXPopUpButtonRole, kAXMenuButtonRole, kAXSliderRole, kAXIncrementorRole]
+        var queue = [container], offset = 0, found: [String] = []
+        while offset < queue.count {
+            guard .now < deadline, queue.count <= 120 else { return nil }
+            let node = queue[offset]
+            offset += 1
+            AXUIElementSetMessagingTimeout(node, 0.04)
+            let role = node.string(kAXRoleAttribute)
+            guard !role.isEmpty else { return nil }
+            if kinds.contains(role) { found.append(role) }
+            var children: CFTypeRef?
+            switch AXUIElementCopyAttributeValue(node, kAXChildrenAttribute as CFString, &children) {
+            case .success: queue += children as? [AXUIElement] ?? []
+            case .noValue, .attributeUnsupported: break
+            default: return nil
+            }
+        }
+        return found
+    }
+}
+
+extension AXUIElement {
+    func sensitivity(in bundle: String) -> AXSensitivity {
+        .of(role: string(kAXRoleAttribute), subrole: string(kAXSubroleAttribute), title: string(kAXTitleAttribute),
+            description: string(kAXDescriptionAttribute), bundle: bundle, acceptsText: { acceptsText })
+    }
+
+    /// Roles are chosen by the page, so ask what the element can do. Anything
+    /// that can take the keyboard focus or a value might hold protected text.
+    var acceptsText: Bool {
+        for key in [kAXFocusedAttribute, kAXValueAttribute, kAXSelectedTextAttribute, kAXSelectedTextRangeAttribute] {
+            var settable = DarwinBoolean(false)
+            switch AXUIElementIsAttributeSettable(self, key as CFString, &settable) {
+            case .success: if settable.boolValue { return true }
+            case .attributeUnsupported, .noValue: continue
+            default: return true
+            }
+        }
+        return element("AXEditableAncestor") != nil
+    }
+
+    func supports(_ operation: String) -> Bool {
+        var names: CFArray?
+        guard AXUIElementCopyActionNames(self, &names) == .success else { return false }
+        return (names as? [String])?.contains(operation) == true
+    }
+
+    /// Some apps answer a press only after the resulting dialog closes, so a
+    /// timeout says nothing about whether the press arrived.
+    @MainActor
+    func pressOnce() -> GeneralAction.Delivery {
+        AXUIElementSetMessagingTimeout(self, 0.6)
+        defer { AXUIElementSetMessagingTimeout(self, 0.04) }
+        return AXUIElementPerformAction(self, kAXPressAction as CFString) == .success ? .delivered : .unknown
+    }
+}
+
+/// Key events for one classified chord, sent to one process only.
+enum KeyDelivery {
+    /// The character a key produces on a keyboard layout, without modifiers.
+    private static func character(_ code: CGKeyCode, source: TISInputSource?) -> String? {
+        guard let source, let raw = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return nil }
+        let data = Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue() as Data
+        var dead: UInt32 = 0, length = 0
+        var units = [UniChar](repeating: 0, count: 4)
+        let status = data.withUnsafeBytes { bytes in
+            bytes.bindMemory(to: UCKeyboardLayout.self).baseAddress.map {
+                UCKeyTranslate($0, code, UInt16(kUCKeyActionDown), 0, UInt32(LMGetKbdType()),
+                               OptionBits(kUCKeyTranslateNoDeadKeysMask), &dead, units.count, &length, &units)
+            } ?? OSStatus(paramErr)
+        }
+        return status == noErr && length > 0 ? String(utf16CodeUnits: units, count: length).lowercased() : nil
+    }
+
+    /// Key codes are positions. On another layout Command-A could be Command-Q,
+    /// so a printable key must produce the character that was classified.
+    static func matchesLayout(_ keys: String, produced: String?, ascii: String?) -> Bool {
+        guard let key = keys.split(separator: "+").last.map(String.init) else { return false }
+        guard key.count == 1 else { return true }
+        if produced == key { return true }
+        // Hindi and other non-Latin layouts use a Latin layout for Command keys.
+        guard keys.contains("cmd+"), let produced, produced.unicodeScalars.allSatisfy({ !$0.isASCII }) else { return false }
+        return ascii == key
+    }
+
+    @MainActor
+    static func events(_ keys: String) -> [CGEvent]? {
+        guard let spec = MacKeyMapper.parseChord(keys), matchesLayout(keys,
+                  produced: character(spec.keyCode, source: TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue()),
+                  ascii: character(spec.keyCode, source: TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue())),
+              let down = CGEvent(keyboardEventSource: nil, virtualKey: spec.keyCode, keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: spec.keyCode, keyDown: false) else { return nil }
+        for event in [down, up] {
+            event.flags = event.flags.subtracting([.maskCommand, .maskShift, .maskAlternate, .maskControl]).union(spec.flags)
+            event.setIntegerValueField(.eventSourceUserData, value: HumanTakeoverConfig().injectedEventMagicTag)
+        }
+        return [down, up]
+    }
+}
+
+/// A requested press number is display context only. It cannot identify a
+/// control, lower risk, replace an approval or authorize another press.
+struct PressContext {
+    let place: String?
+    let mark: CGRect?
+    let needsReview: Bool
+
+    init(index: Int?, total: Int?, repeated: Bool, row: AXSameLabel?, frame: CGRect?, hasFields: Bool = false) {
+        let numbered = hasFields || index != nil || total != nil
+        let valid = index.flatMap { i in
+            total.flatMap { n in (2...20).contains(n) && i > 0 && i <= n ? "Press \(i) of \(n)" : nil }
+        }
+        needsReview = repeated || (numbered && (valid == nil || index != 1))
+        let step = valid ?? (needsReview ? "Repeated press. Count unavailable" : nil)
+        let lines = [step, row?.place].compactMap { $0 }
+        place = lines.isEmpty ? nil : lines.joined(separator: "\n")
+        mark = place == nil ? nil : frame
+    }
+}

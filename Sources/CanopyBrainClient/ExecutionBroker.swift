@@ -189,6 +189,16 @@ public final class ExecutionBroker {
         do { try persist() }
         catch { receipts[grant.id] = nil; throw error }
         active = grant
+        attempts = [:]
+        sentInputs = []
+        askedInputs = []
+        askedNames = []
+        sentNames = []
+        declinedNames = [:]
+        verifiedNavigation = []
+        reopenedName = nil
+        declined = []
+        (pendingInput, reopened) = (nil, nil)
         return .accepted(grant)
     }
 
@@ -204,15 +214,160 @@ public final class ExecutionBroker {
         try consume(grant, command: command, body: body, isActivation: false, alreadyActive: false)
     }
 
+    /// Returns true when a different visible row needs its own approval.
+    @discardableResult
     func consumeDesktopAction(_ grant: Grant, action: DesktopAction, sessionID: String,
-                              sourceBundle: String?) throws {
+                              sourceBundle: String?, target: Int? = nil, name: ControlName? = nil,
+                              asking: Bool = false, general: Bool = true,
+                              stillVisible: (Int) -> Bool = { _ in false }) throws -> Bool {
         let destination = action.args.target.flatMap { DesktopAppLauncher.applications[$0.lowercased()] }
-        try consume(grant, command: action.id, body: action.signedContent(signature: sessionID),
-                    isActivation: action.kind == "open", alreadyActive: destination != nil && sourceBundle == destination)
+        // Older sessions keep their one rule: the same body never runs twice.
+        let input = Self.steps.contains(action.kind) ? Input(action, bundle: sourceBundle, target: target) : nil
+        guard asking || !repeats(input, name: name), input.map(declined.contains) != true else { throw Failure.revoked }
+        var askAboutTwin = false
+        if let input, let name, let old = declinedNames[NamedInput(input, name)] {
+            // Only a separate observed button can be a new row. If an old one
+            // vanished, the proposed element might just be its redraw.
+            guard input.kind == "ax_press", input.target != nil,
+                  old.allSatisfy({ $0.map(stillVisible) == true }) else { throw Failure.revoked }
+            askAboutTwin = true
+        }
+        let times = input.map { attempts[$0, default: 0] } ?? 0
+        try consume(grant, command: action.id, body: action.signedContent(signature: sessionID, includeRepeat: false),
+                    isActivation: action.kind == "open", alreadyActive: destination != nil && sourceBundle == destination,
+                    attempt: general ? times : 0)
+        if let input { attempts[input] = times + 1 }
+        pendingInput = input
+        pendingName = name
+        pendingQuestion = asking || askAboutTwin || action.args.review == "required"
+        return askAboutTwin
+    }
+
+    /// What an input does and to which control, whatever number or review flag
+    /// the planner used for it this time.
+    private struct Input: Hashable {
+        let kind: String
+        let bundle: String?
+        let target: Int?
+        let details: [String?]
+
+        var isReturn: Bool { kind == "press" && details[3] == "return" }
+
+        init(_ action: DesktopAction, bundle: String?, target: Int?) {
+            kind = action.kind == "click" ? "ax_press" : action.kind
+            self.bundle = bundle
+            self.target = target
+            let args = action.args
+            details = [target == nil ? action.element.map(String.init) : nil, args.text, args.value,
+                       args.keys.map { ActionRisk.canonicalKeys($0) ?? $0 }, args.target] +
+                [args.x, args.y, args.dx, args.dy].map { $0.map(String.init) }
+        }
+    }
+
+    // Held in memory for the active grant only. No loaded receipt can repeat.
+    struct ControlName: Hashable {
+        let role: String
+        let label: String
+    }
+
+    private struct NamedInput: Hashable {
+        let name: ControlName?
+        let kind: String
+        let bundle: String?
+        let details: [String?]
+
+        init(_ input: Input, _ name: ControlName?) {
+            // An approved Return can itself move focus away from the original field.
+            self.name = input.isReturn ? nil : name
+            kind = input.kind
+            bundle = input.bundle
+            details = Array(input.details.dropFirst())
+        }
+    }
+
+    private var pendingName: ControlName?
+    private var pendingQuestion = false
+    private var askedInputs = Set<Input>()
+    private var askedNames = Set<NamedInput>()
+    private var sentNames = Set<NamedInput>()
+    private var declinedNames: [NamedInput: Set<Int?>] = [:]
+    private var verifiedNavigation = Set<Input>()
+    private var reopenedName: NamedInput?
+    private static let navigation: Set<String> = ["scroll", "focus"]
+    private var attempts: [Input: Int] = [:]
+    private var sentInputs = Set<Input>()
+    /// Refused for good, for example by the user. Asking at once again would only nag.
+    private var declined = Set<Input>()
+    private var pendingInput: Input?
+    /// The last input sent, if something changed right after it.
+    private var reopened: Input?
+
+    private func repeats(_ input: Input?, name: ControlName?) -> Bool {
+        guard let input else { return false }
+        let named = NamedInput(input, name)
+        if askedInputs.contains(input) || askedNames.contains(named) { return true }
+        if verifiedNavigation.contains(input) { return false }
+        if sentInputs.contains(input) { return reopened != input }
+        return sentNames.contains(named) && reopenedName != named
+    }
+
+    /// The same input may already have reached this control. Only the user can
+    /// decide to send it again.
+    func mayHaveRun(_ action: DesktopAction, sourceBundle: String?, target: Int?, name: ControlName? = nil) -> Bool {
+        Self.steps.contains(action.kind) && repeats(Input(action, bundle: sourceBundle, target: target), name: name)
+    }
+
+    private func settleInput(_ result: DesktopResult, opens: Bool) {
+        guard let input = pendingInput else { return }
+        pendingInput = nil
+        // A refused command was never an input. It reopens only itself.
+        guard result.dispatchCertainty != .notSent else {
+            if !result.retryable {
+                declined.insert(input)
+                if let pendingName {
+                    declinedNames[NamedInput(input, pendingName), default: []].insert(input.target)
+                }
+            }
+            return
+        }
+        let named = NamedInput(input, pendingName)
+        if Self.navigation.contains(input.kind) {
+            verifiedNavigation.remove(input)
+            if result.verified && result.dispatchCertainty == .observedEffect { verifiedNavigation.insert(input) }
+        } else {
+            declined = []
+            declinedNames = [:]
+        }
+        // Without a field name a verified edit cannot safely be distinguished
+        // from the same edit in a freshly drawn field.
+        if pendingName != nil || (result.verified && ["type", "ax_set"].contains(input.kind)) {
+            sentNames.insert(named)
+        }
+        reopenedName = opens && pendingName != nil ? named : nil
+        if pendingQuestion || result.approved {
+            askedInputs.insert(input)
+            if pendingName != nil || input.isReturn { askedNames.insert(named) }
+        }
+        sentInputs.insert(input)
+        reopened = opens ? input : nil
+    }
+
+    /// Pressing "Next" twice is ordinary use of an app. The same input is new
+    /// intent only after a change seen right after it, before any other input.
+    private static let steps: Set<String> = ["ax_press", "click", "press", "menu", "select", "type", "ax_set",
+                                             "focus", "scroll", "pixel_click"]
+
+    /// Text can not reopen itself: typing the same words again would double them.
+    static func opensStep(_ action: DesktopAction, _ result: DesktopResult) -> Bool {
+        guard steps.contains(action.kind), action.kind != "type", action.kind != "ax_set" else { return false }
+        if navigation.contains(action.kind) {
+            return result.verified && result.dispatchCertainty == .observedEffect
+        }
+        return result.dispatchCertainty == .dispatched && result.changeObserved
     }
 
     private func consume(_ grant: Grant, command: String, body: Data, isActivation: Bool,
-                         alreadyActive: Bool) throws {
+                         alreadyActive: Bool, attempt: Int = 0) throws {
         guard healthy, active == grant, !draining, var receipt = receipts[grant.id],
               receipt.state == .admitted else { throw Failure.revoked }
         let id = fingerprint(Data(command.utf8))
@@ -220,9 +375,10 @@ public final class ExecutionBroker {
         // Transport IDs still remain single-use for the entire grant.
         var revision = receipt.activationRevision ?? 0
         if alreadyActive && revision > 0 { revision -= 1 }
-        let scopedBody = isActivation ? Data("activation:\(revision):".utf8) + body : body
+        let scopedBody = isActivation ? Data("activation:\(revision):".utf8) + body :
+            attempt > 0 ? Data("step:\(attempt):".utf8) + body : body
         let digest = fingerprint(scopedBody)
-        if let old = receipt.commands[id] { throw old == digest ? Failure.revoked : Failure.conflict }
+        if let old = receipt.commands[id] { throw old == digest || attempt > 0 ? Failure.revoked : Failure.conflict }
         // A new transport ID cannot turn the same effect into fresh intent.
         guard !receipt.commands.values.contains(digest) else { throw Failure.revoked }
         receipt.commands[id] = digest
@@ -234,9 +390,11 @@ public final class ExecutionBroker {
 
     /// A native refusal leaves the goal available for a fresh command.
     /// The refused command and its digest remain spent.
-    func returned(_ grant: Grant, result: DesktopResult, verifiedAppTransition: Bool = false) {
-        returned(grant, verified: result.verified || result.partialChange || result.dispatchCertainty == .notSent,
+    func returned(_ grant: Grant, result: DesktopResult, verifiedAppTransition: Bool = false, opensStep: Bool = false) {
+        returned(grant, verified: result.verified || result.partialChange || result.dispatchCertainty == .notSent ||
+                    result.dispatchCertainty == .dispatched,
                  advanceActivation: result.verified && verifiedAppTransition)
+        settleInput(result, opens: opensStep)
     }
 
     public func returned(_ grant: Grant, verified: Bool) {

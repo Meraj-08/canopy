@@ -437,6 +437,14 @@ extension ActionRisk {
         return .ask("Canopy cannot be sure what this control does.")
     }
 
+    /// Being one of several can only add a question. The context that tells
+    /// them apart is page text and is not consulted here.
+    static func press(_ control: RiskControl, among twins: AXSameLabel?) -> Self {
+        // A page chooses its own rows and roles, so nothing there tells twins apart.
+        guard let twins, !twins.distinct || control.web else { return press(control) }
+        return press(control).raised(to: .ask("Canopy cannot tell this control from another with the same name."))
+    }
+
     private static let downloads: Set<String> = [
         "dmg", "pkg", "zip", "exe", "msi", "app", "sh", "command", "jar", "iso", "gz", "tgz", "xip", "deb", "rpm", "mobileconfig"
     ]
@@ -673,5 +681,55 @@ extension ActionRisk {
         default: break
         }
         return .ask("Canopy cannot be sure what this shortcut does here.")
+    }
+}
+
+extension ActionRisk {
+    enum Route {
+        case text, button, shortcut, menu, choice, pixel, navigation
+        case activate, newDocument, window, slider, reviewedGesture, visual, inspection
+    }
+
+    /// A peer can narrow the supported actions, never opt out of risk checks.
+    /// Fixed operations have their own native predicates. No generic key or
+    /// pointer fallback is available when a command fails its predicate.
+    static func route(_ action: DesktopAction, bundle: String, general: Bool, reviewedEdit: Bool = false) -> Route? {
+        guard !protected(bundle), action.args.review == nil ||
+              (general && action.args.review == "required") else { return nil }
+        switch action.kind {
+        case "type", "ax_set": return general || reviewedEdit ? .text : nil
+        case "click", "ax_press": return .button
+        case "menu": return .menu
+        case "press": return .shortcut
+        case "select": return .choice
+        case "focus", "scroll": return .navigation
+        case "pixel_click": return general ? .pixel : nil
+        default: break
+        }
+        guard action.args.review == nil else { return nil }
+        switch action.kind {
+        case "open": return .activate
+        case "new_document": return .newDocument
+        case "move_window", "minimize", "maximize": return .window
+        case "drag": return .slider
+        case "reviewed_click", "reviewed_drag": return .reviewedGesture
+        case "lesson_press", "visual_click": return .visual
+        case "inspect", "verify": return .inspection
+        default: return nil
+        }
+    }
+
+    static func focus(_ control: RiskControl) -> Self {
+        guard control.focusOnly, ["AXTextField", "AXTextArea", "AXComboBox"].contains(control.role),
+              press(control) == .run else { return .refuse("Focus requires an ordinary text field.") }
+        return .run
+    }
+
+    static func slider(_ control: RiskControl) -> Self {
+        guard control.role == "AXSlider", !control.web, !control.secure, !control.sensitiveWord,
+              !control.label.isEmpty, ([control.label] + control.hints).allSatisfy({
+                  danger(in: $0) == nil && !AXControlPolicy.humanCheck(in: $0)
+              }) else { return .refuse("Cannot verify this slider.") }
+        return .run
     }
 }

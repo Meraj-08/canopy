@@ -98,3 +98,51 @@ class LocalChain(LocalPlanFixture):
                     self.assertNotEqual(task["status"], "completed")
                     if case not in ("missing", "invalidated"):
                         self.assertIn("1", task["summary"])
+
+
+class GeneralActIntegration(LocalPlanFixture):
+    def setUp(self):
+        super().setUp()
+        self.s.enable_general_act()
+        self.s.scan_status = "complete"
+        self.s.update_elements([button(7, "First"), button(8)], window_id=1)
+
+    async def test_refusal_then_direct_press_stays_local(self):
+        from unittest.mock import AsyncMock
+
+        self.s.router.stream_plan = AsyncMock(side_effect=AssertionError("unexpected planner"))
+        refused = await self.s.run_task("never open Notes")
+        self.assertEqual(refused["task"]["status"], "blocked")
+        self.assertFalse(self.commands)
+        self.outcomes = [(verified(), [], self.s.active_app, 1)]
+        pressed = await self.s.run_task('press "Next"')
+        self.assertEqual(pressed["route"], "instant")
+        self.assertEqual([c["element"] for c in self.commands], [8])
+        self.s.router.stream_plan.assert_not_called()
+
+    async def test_freshness_after_verified_and_dispatched_steps(self):
+        sent = dict(ok=True, verified=False, evidence="Pressed once.", dispatch_certainty="dispatched",
+                    change_observed=True)
+        for status, first in (("verified", verified()), ("dispatched", sent)):
+            for case in ("extra_scan", "dialog", "clear"):
+                with self.subTest(status=status, case=case):
+                    self.setUp()
+                    app = self.s.active_app
+                    self.s.routines.register(Routine("review draft", app, "review draft",
+                        [RoutineStep("press", "AXButton", name) for name in ("First", "Next")]))
+                    self.outcomes = [(first, [button(9)], app, 1), (verified(), [], app, 1)]
+
+                    async def send(raw):
+                        await self.native(raw)
+                        if case == "extra_scan":
+                            self.s.update_elements([button(9)], window_id=1)
+                        elif case == "dialog":
+                            self.s.transient_layer = "AXDialog"
+
+                    self.s.desktop.send = send
+                    result = await self.s.run_task("review draft")
+                    self.assertEqual(result["results"][0]["status"], status)
+                    expected = [7, 9] if case == "clear" else [7]
+                    self.assertEqual([c["element"] for c in self.commands], expected)
+                    final = "completed" if status == "verified" else "dispatched"
+                    self.assertEqual(result["task"]["status"], final if case == "clear" else "stale")

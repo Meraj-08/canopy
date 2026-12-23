@@ -30,7 +30,7 @@ from .commands import (Command, CommandKind, CommandStreamGuard, CommandParseErr
 from .decider import DecisionConfig, DecisionEngine, DecisionKind, direct_only
 from .egress.policy import EgressPolicy, LOOPBACK_HOSTS
 from .goal_check import APP_NAMES, normalize_app
-from .instant import match_instant_command, only_refuses_open
+from .instant import direct_request, match_instant_command, only_refuses_open
 from .instant_shortcuts import ScrollFollowupContext, ScrollFollowupMemory
 from .multilingual import is_urgent_stop
 from .live import LiveConfig, LiveSession, LiveState
@@ -105,6 +105,7 @@ class TaskRecord:
         }
 
 GENERAL_CAPABILITY = "act.general.v1"
+REPEAT_CAPABILITY = "act.repeat.v1"
 PAUSE_SECONDS = 30 * 60
 REVIEW_AFTER_SECONDS = 5 * 60
 
@@ -268,6 +269,7 @@ class BrainSession:
         self.lesson_status_verified = False
         self.visual_review = False
         self.general_act = False
+        self.repeat_display = False
         self.visual_binding_complete = False
         self.review_enabled = confirmations
         self.safety = SafetyGate(
@@ -647,7 +649,7 @@ class BrainSession:
                               trace_context: dict[str, Any] | None = None,
                               live_turn: _LiveTurn | None = None,
                               defer_document_receipt: bool = False,
-                              repeated: bool = False) -> dict[str, Any]:
+                              repeated: bool = False, repeat_position: tuple[int, int] | None = None) -> dict[str, Any]:
         """Run a single Command through StreamGuard -> SafetyGate -> PermitIssuer -> Telemetry."""
         admission_ns = now_monotonic_ns()
         entry_revision = self.observation_id
@@ -923,6 +925,10 @@ class BrainSession:
             record_outcome(cmd_id, False, failed_reason="blocked")
             return {"ok": False, "status": "blocked", "reason": "Insufficient time for visual review"}
         command = cmd.to_wire(cmd_id)
+        # Display only. Keep position out of repeat detection and safety decisions.
+        if general and self.repeat_display and cmd.kind == CommandKind.AX_PRESS and repeat_position is not None:
+            index, total = repeat_position
+            command["args"] = {**command["args"], "repeat_index": index, "repeat_total": total}
         bind_capture = (
             self.capture_generation > 0
             or self.bound_window_id is not None
@@ -1123,8 +1129,10 @@ class BrainSession:
         # stays charged even if the original transport has gone away.
         b = self.budget
         usage = BudgetGuard(max_usd=b.max_usd, max_tokens=b.max_tokens,
-                            spent_usd=b.spent_usd + b.reserved_usd,
-                            input_tokens=b.input_tokens + b.reserved_tokens, output_tokens=b.output_tokens)
+                            spent_usd=b.spent_usd, reserved_usd=b.reserved_usd,
+                            price_unknown=b.price_unknown, provider_managed_attempts=b.provider_managed_attempts,
+                            input_tokens=b.input_tokens, reserved_tokens=b.reserved_tokens, output_tokens=b.output_tokens,
+                            cache_read_tokens=b.cache_read_tokens, cache_creation_tokens=b.cache_creation_tokens)
         return task, self.route_digest(), usage, self.session_id, *task.checkpoint_target
 
     async def resume_task(self, saved: tuple | None, request: str) -> dict:
@@ -1170,7 +1178,13 @@ class BrainSession:
         self.budget.max_tokens = min(self.budget.max_tokens, usage.max_tokens)
         self.budget.max_usd = min(self.budget.max_usd, usage.max_usd)
         self.budget.spent_usd += usage.spent_usd
+        self.budget.reserved_usd += usage.reserved_usd
+        self.budget.reserved_tokens += usage.reserved_tokens
+        self.budget.price_unknown |= usage.price_unknown
+        self.budget.provider_managed_attempts += usage.provider_managed_attempts
         self.budget.input_tokens += usage.input_tokens
+        self.budget.cache_read_tokens += usage.cache_read_tokens
+        self.budget.cache_creation_tokens += usage.cache_creation_tokens
         self.budget.output_tokens += usage.output_tokens
         try:
             self.budget.check_before_call()
@@ -1291,7 +1305,9 @@ class BrainSession:
                     failed_reason="unavailable",
                 )
                 return {"task": task.to_dict(), "results": [], "route": "planner"}
-            return await run_live_plan(self, task, scrubbed_text, redactions, admission_ns=admission_ns)
+            request = direct_request(text) if self.mode == ExecutionMode.DRIVE and text == scrubbed_text else None
+            return await run_live_plan(self, task, scrubbed_text, redactions, admission_ns=admission_ns,
+                                       request=request)
 
         # 4. General multi-model streaming planner with PrivacyShield audit
         full_prompt = describe(self, [], scrubbed_text)
@@ -1629,6 +1645,9 @@ class CanopyBrainServer:
                         reply["capabilities"].append("task.progress")
                     session.enable_general_act()
                     reply["capabilities"].append(GENERAL_CAPABILITY)
+                    if REPEAT_CAPABILITY in requested:
+                        session.repeat_display = True
+                        reply["capabilities"].append(REPEAT_CAPABILITY)
                 reply["capabilities"].extend(["permits.hmac", "action.execute", "live"])
             reply["server_proof"] = hmac.digest(
                 key, f"canopy brain\n{nonce}\n{session.session_id}".encode(), "sha256"
