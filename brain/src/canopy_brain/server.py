@@ -990,13 +990,35 @@ class BrainSession:
         return True
 
     async def _execute_plan(self, task: TaskRecord, commands: list[Command], provider: str,
-                            summary: str = "", *, trace_context: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+                            summary: str = "", *, routine_target: str | None = None,
+                            trace_context: dict[str, Any] | None = None) -> list[dict[str, Any]]:
         results = []
         if not commands or len(commands) > 24:
             task.status = "blocked"
             task.summary = "Plan is empty or exceeds the 24 action limit"
             return results
+        scope = self.scope_id, self.mode, self.target_app
+        routine_window = self.observed_window_id
+        original = dict(self.elements) if routine_target else {}
         for index, cmd in enumerate(commands):
+            if routine_target is not None and self.active_app != routine_target:
+                task.status, task.summary = "blocked", "The routine's app is no longer in front."
+                return results
+            if routine_target and index:
+                if (not routine_window or self.observed_window_id != routine_window
+                        or self.scan_status != "complete"):
+                    task.status, task.summary = "stale", "Stopped. I could not verify the original routine window."
+                    return results
+                if cmd.element_ref is not None:
+                    # A ref is local to one scan. Preserve the initial binding,
+                    # never fuzzy-match a different label after the first input.
+                    old = original[cmd.element_ref]
+                    matches = [e for e in self.elements.values() if (e.role, e.label) == (old.role, old.label)]
+                    if (not old.label or len(matches) != 1 or not matches[0].enabled or matches[0].secure
+                            or matches[0].ambiguous or getattr(matches[0], "same_label", None)):
+                        task.status, task.summary = "stale", f"Stopped before step {index + 1}. The control changed."
+                        return results
+                    cmd = parse_command(cmd.raw.replace(f"#{old.ref}", f"#{matches[0].ref}", 1))
             revision = self.observation_id
             before = self.active_app
             step_ctx = None
@@ -1022,10 +1044,16 @@ class BrainSession:
             if result["status"] == "verified" and any(
                 not c.is_read_only for c in commands[index + 1:]
             ):
-                if (self.observation_id <= revision or not self.active_app or
+                if (self.observation_id != revision + 1 or not self.active_app
+                        or self.observation_invalidated.is_set() or self.stopped or self.capture_held
+                        or self.scope_revoked or scope != (self.scope_id, self.mode, self.target_app)
+                        or self.scan_status not in (None, "complete") or self.transient_layer
+                        or self.has_secure_control() or challenge_visible(self.elements) or
                         (cmd.kind != CommandKind.OPEN and before != self.active_app)):
                     task.status = "stale"
-                    task.summary = "Cannot continue without a fresh observation of the expected application"
+                    task.summary = (f"Stopped after step {index + 1} ({result['status']}). "
+                                    f"Step {index + 2} was not sent. I need a fresh observation "
+                                    "of the expected app without a dialog or security check.")
                     return results
         if task.commands_verified:
             task.status = "completed"
@@ -1083,6 +1111,9 @@ class BrainSession:
 
         # 3. Try self-healing saved routine
         if routine := self.routines.get(scrubbed_text):
+            if not routine.target_app or self.active_app != routine.target_app:
+                task.status, task.summary = "blocked", "Bring the routine's app to the front first."
+                return dict(task=task.to_dict(), route="routine", results=[], budget=self.budget.report())
             resolution = self.routines.resolve(
                 routine,
                 elements=list(self.elements.values()),
@@ -1096,7 +1127,8 @@ class BrainSession:
                     "admission_ns": admission_ns,
                     "snapshot_ready_ns": now_monotonic_ns() if (self.active_app or self.elements) else None,
                 }
-                results = await self._execute_plan(task, resolution.commands, "routine:local", trace_context=ctx)
+                results = await self._execute_plan(task, resolution.commands, "routine:local",
+                                                   routine_target=routine.target_app, trace_context=ctx)
                 return {
                     "task": task.to_dict(),
                     "route": "routine",
