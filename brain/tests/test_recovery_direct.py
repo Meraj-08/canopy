@@ -94,6 +94,63 @@ class DirectTests(GeneralActFixture):
             self.assertIn(expected, task["summary"])
             self.assertEqual(len(self.commands), len(outcomes))
 
+    async def test_private_direct_request_never_starts(self):
+        self.s.router.stream_plan = AsyncMock()
+        with patch("canopy_brain.server.direct_request") as direct:
+            outcome = await self.s.run_task('press "PIN 4821"')
+            self.assertEqual(outcome, self.s.private_request_stop())
+            direct.assert_not_called()
+        self.assertFalse(self.commands or self.s.tasks)
+        self.s.router.stream_plan.assert_not_called()
+
+    async def test_private_direct_feedback_stops_repeats_without_echo(self):
+        for response in (sent(text="PIN 4821"), refused("PIN 4821")):
+            self.setUp()
+            self.outcomes = [(response, page(1)), (sent(), page(2))]
+            outcome = await self.s.run_task("Press Load more 2 times")
+            self.assertNotIn("4821", str(outcome))
+            self.assertIn("Private feedback withheld", outcome["task"]["summary"])
+            if response["ok"]:
+                self.assertEqual(outcome["task"]["status"], "dispatched")
+            self.assertEqual(len(self.commands), 1)
+            self.assertEqual(outcome["task"]["commands_verified"], 0)
+
+    async def test_private_feedback_crossing_clip_boundary(self):
+        prefix = "4111 1111"
+        def crossing(limit):
+            return "x" * (limit - len(prefix) - 1) + " " + prefix + " 1111 1111"
+
+        for response in (sent(text=crossing(500)), verified(crossing(500)), refused(crossing(300), True)):
+            with self.subTest(certainty=response["dispatch_certainty"]):
+                self.setUp()
+                self.outcomes = [(response, page(1)), (sent(), page(2))]
+                outcome = await self.s.run_task("Press Load more 2 times")
+                self.assertEqual(len(self.commands), 1)
+                self.assertNotIn(prefix, str(outcome))
+                self.assertEqual(outcome["task"]["commands_verified"], 0)
+                self.assertEqual(outcome["results"][0]["dispatch_certainty"], response["dispatch_certainty"])
+                self.assertFalse(outcome["results"][0].get("retryable"))
+                self.assertIn("Private feedback withheld", outcome["task"]["summary"])
+
+    async def test_public_feedback_still_clips_and_preserves_retry(self):
+        for response, key, limit in ((verified("x" * 501), "evidence", 500),
+                                     (refused("x" * 301, True), "reason", 300)):
+            self.outcomes = [(response, page(1))]
+            result = await self.s.desktop.execute({"cmd_id": "public", "kind": "inspect"}, {})
+            self.assertEqual(result[key], "x" * limit)
+            self.assertEqual(result["ok"], response["ok"])
+            if not result["ok"]:
+                self.assertTrue(result["retryable"])
+
+    async def test_private_partial_placement_preserves_uncertainty(self):
+        message = "x" * 290 + " 4111 1111 1111 1111"
+        self.outcomes = [(dict(refused(message), partial_change=True), page(1))]
+        result = await self.s.desktop.execute({"cmd_id": "partial", "kind": "move_window"}, {})
+        self.assertTrue(result["partial_change"])
+        self.assertEqual(result["dispatch_certainty"], "possibly_sent")
+        self.assertFalse(result["retryable"])
+        self.assertNotIn("4111", str(result))
+
     async def test_no_model_call_even_with_remote_decider(self):
         from canopy_brain.decision_adapters import DecisionConfig
         from canopy_brain.decider import DecisionEngine, direct_only

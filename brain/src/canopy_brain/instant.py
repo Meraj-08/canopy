@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 import shlex
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -77,6 +78,76 @@ def _resolve_app(raw: str) -> str | None:
     return APP_ALIASES.get(cleaned)
 
 
+def is_app_display_name(name: str) -> bool:
+    """Validate a display name only. The Mac must resolve it uniquely."""
+    return (isinstance(name, str) and bool(name) and name == name.strip()
+            and name[0].isalnum() and len(name) <= 200
+            and name.casefold() not in {"localhost", "terminal"}
+            and " -" not in name
+            and all(c.isalnum() or c in " -" or unicodedata.category(c).startswith("M") for c in name)
+            and len(name.encode()) <= 512)
+
+
+_NO_OPEN = r"(?:do not|don't|dont|never) (?:open|launch|start)"
+_NO_KHOLO = r"(?:mat|मत|nahi|nahin|नहीं|na) (?:kholo|kholna|खोलो|खोलना)"
+_PRONOUNS = {"", "it", "that", "this", "इसे", "isko", "ise", "anything", "anything else", "कुछ", "kuch"}
+
+
+_LAUNCH_QUOTES = str.maketrans({'’': "'", '“': '"', '”': '"'})
+
+
+def only_refuses_open(text: str) -> bool:
+    """Only a complete, standalone refusal can bypass the planner."""
+    text = text.strip().rstrip(".!।").casefold().translate(_LAUNCH_QUOTES)
+    match = re.fullmatch(rf"(?:please )?(?:{_NO_OPEN} (.+)|(.+) {_NO_KHOLO})", text)
+    if not match:
+        return False
+    name = match[1] or match[2]
+    return bool(_resolve_app(name) or re.fullmatch(r'"[^"]+"', name)
+                or (" " not in name and is_app_display_name(name) and name not in _PRONOUNS))
+
+
+def open_conflicts_with_request(goal: str, target: str) -> bool:
+    """Constrain launches only. Never infer a prohibition from unrelated verbs."""
+    text = " ".join(goal.casefold().translate(_LAUNCH_QUOTES).split())
+    wanted = (_resolve_app(target) or target).casefold()
+    aliases = {wanted} | {k for k, v in APP_ALIASES.items() if v.casefold() == wanted}
+
+    # Treat a quoted value as a single noun, never as a command.
+    text = re.sub(r'"([^"]*)"', lambda m: '"target"' if m[1] in aliases else '"other"', text)
+    aliases.add('"target"')
+
+    def names_target(phrase):
+        return any(f" {name} " in f" {phrase} " for name in aliases)
+
+    parts = re.split(r"[,;।.!?]| (?:then|फिर|phir|but|lekin|लेकिन|par|while|और|aur) "
+                     r"| and (?=(?:then |open |launch |start |write |type ))", text)
+    # Text being composed is data even when the user omitted quotes.
+    clauses = [re.split(r"(?:^| )(?:type|write|likho|लिखो) ", part.strip(), 1)[0].strip()
+               for part in parts if part.strip()]
+    launch = re.compile(r"(?:^| )(?:open|launch|start|kholo|kholna|खोलो|खोलना)(?: |$)")
+    positive = ambiguous = False
+    for index, clause in enumerate(clauses):
+        if match := re.search(rf"(?:^| ){_NO_OPEN}(?: (.*))?$", clause):
+            excluded = match[1] or ""
+        elif match := re.fullmatch(rf"(?:(.+?) )?{_NO_KHOLO}", clause):
+            excluded = match[1] or ""
+        elif match := re.fullmatch(r"keep (.+) closed|(.+?) (?:band rehne do|बंद ही रहने दो)", clause):
+            excluded = match[1] or match[2]
+        elif match := re.fullmatch(r"not (.+)|(.+) (?:nahi|nahin|नहीं)", clause):
+            if not any(launch.search(clauses[i]) for i in (index - 1, index + 1) if 0 <= i < len(clauses)):
+                continue
+            excluded = match[1] or match[2]
+        else:
+            if launch.search(clause):
+                positive |= names_target(clause)
+            continue
+        if names_target(excluded):
+            return True
+        ambiguous |= excluded in _PRONOUNS
+    return ambiguous and not positive
+
+
 def _normalize_instant_position(raw: str) -> str | None:
     cleaned = " ".join(raw.lower().strip().split())
     display = None
@@ -119,6 +190,9 @@ def match_instant_command(
     if m := re.fullmatch(r"(?:type|लिखो|likho)\s+(.+)", raw, re.IGNORECASE):
         return InstantMatch("type", lang, parse_commands("type " + shlex.quote(m[1])), "Text entered.")
 
+    if "?" in raw or "？" in raw:
+        return None
+
     if low in {"select all", "select all text", "सब चुनो", "सभी चुनें", "sab chuno"}:
         return InstantMatch("press", lang, parse_commands("press cmd+a"), "Text selected.")
     if m := re.fullmatch(r"(?:press\s+(.+)|(.+?)\s+(?:दबाओ|dabao))", low):
@@ -157,9 +231,13 @@ def match_instant_command(
     # Only compose explicit, independently recognized app launches. Never
     # interpret a separator in dictated text as the start of another action.
     parts = re.split(r"\s+(?:then|फिर|phir)\s+", raw, flags=re.IGNORECASE)
-    if 1 < len(parts) <= 4:
+    if len(parts) > 1:
+        if len(parts) > 4:
+            return None
         chain = []
         for part in parts:
+            if chain and _resolve_app(part):
+                part = "open " + part
             match = match_instant_command(part)
             if not match or match.intent != "open_app":
                 return None

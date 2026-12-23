@@ -12,6 +12,7 @@ import unittest
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -123,6 +124,12 @@ class _RogueAudioTransport(RealtimeTransport):
 
 
 class TestTextOnlyEnforcement(unittest.TestCase):
+    def test_no_unverified_live_default_or_redirect(self):
+        for client in (GeminiLiveClient(), OpenAIRealtimeClient(),
+                       GeminiLiveClient("models/gemini-2.5-flash"), OpenAIRealtimeClient("gpt-4o-realtime-preview")):
+            with self.assertRaisesRegex(ValueError, "Choose a new model"):
+                client.websocket_url()
+
     def test_clients_reject_disabling_text_only(self) -> None:
         with self.assertRaises(AudioOutputBlockedError):
             OpenAIRealtimeClient(text_only=False)
@@ -136,7 +143,7 @@ class TestTextOnlyEnforcement(unittest.TestCase):
         self.assertNotIn("output_audio_format", oa["session"])
         self.assertTrue(oa["session"]["turn_detection"]["interrupt_response"])
 
-        gm = GeminiLiveClient().build_setup_payload("Help the user.")
+        gm = GeminiLiveClient(model="fixture").build_setup_payload("Help the user.")
         self.assertEqual(gm["setup"]["generationConfig"]["responseModalities"], ["TEXT"])
 
     def test_incoming_audio_blocked_across_openai_gemini_and_bridge(self) -> None:
@@ -153,7 +160,7 @@ class TestTextOnlyEnforcement(unittest.TestCase):
         self.assertEqual(oa_bridge.blocked_audio_chunks, 1)
         self.assertEqual(oa_bridge.blocked_audio_bytes, len(fake_pcm))
 
-        gm_bridge = RealtimeStreamBridge(GeminiLiveClient())
+        gm_bridge = RealtimeStreamBridge(GeminiLiveClient(model="fixture"))
         gm_bridge.prepare_setup("Sys")
         gm_ev = gm_bridge.handle_server_event(
             {
@@ -199,7 +206,7 @@ class TestTextOnlyEnforcement(unittest.TestCase):
                     "item": {"content": [{"type": "output_audio", "audio": "AQI="}]},
                 },
             ),
-            (GeminiLiveClient(), {"unrecognizedEvent": {"audio": "AQI="}}),
+            (GeminiLiveClient(model="fixture"), {"unrecognizedEvent": {"audio": "AQI="}}),
         )
         for client, frame in cases:
             with self.subTest(vendor=client.vendor):
@@ -218,7 +225,7 @@ class TestToolProposalFramingAndComputerUse(unittest.TestCase):
             ToolProposal(proposal_id="p1", call_id="c1", tool_name="act", executable=True)
 
     def test_valid_and_rejected_proposals_from_bridge(self) -> None:
-        bridge = RealtimeStreamBridge(GeminiLiveClient())
+        bridge = RealtimeStreamBridge(GeminiLiveClient(model="fixture"))
         bridge.bind_observation("obs_42", advance_generation=True)
         out = bridge.handle_server_event(
             {
@@ -310,7 +317,7 @@ class TestLifecycleBargeInAndHooks(unittest.TestCase):
         )
         bridge.add_cancel_listener(lambda reason, ep, gen: events_seen.append((reason, ep, gen)))
 
-        setup = bridge.prepare_setup("Sys", url="wss://api.openai.com/v1/realtime?model=gpt-4o-realtime-preview")
+        setup = bridge.prepare_setup("Sys", url="wss://api.openai.com/v1/realtime?model=fixture-realtime")
         self.assertEqual(setup["session"]["modalities"], ["text"])
         self.assertEqual(bridge.state, RealtimeSessionState.CONNECTING)
         bridge.mark_ready()
@@ -357,7 +364,7 @@ class TestLifecycleBargeInAndHooks(unittest.TestCase):
     def test_terminal_stop_blocks_all_further_activity(self) -> None:
         budget = _FakeBudgetGuard(remaining_calls=2)
         bridge = RealtimeStreamBridge(
-            GeminiLiveClient(),
+            GeminiLiveClient(model="fixture"),
             policy=RealtimeSessionPolicy(budget_guard=budget),
         )
         bridge.mark_ready()
@@ -416,11 +423,13 @@ class TestLifecycleBargeInAndHooks(unittest.TestCase):
     def test_real_budget_guard_integration(self) -> None:
         from canopy_brain.providers import BudgetExceededError, BudgetGuard
 
+        self.enterContext(patch.dict("canopy_brain.providers.MODEL_PRICING_PER_1M",
+                                     {"openai:fixture-realtime": (5.0, 20.0)}))
         # Real BudgetGuard shortfall blocks turn before any bytes leave
         tiny_guard = BudgetGuard(max_usd=0.0001, strict_cap=True)
         bridge_tiny = RealtimeStreamBridge(
             OpenAIRealtimeClient(),
-            policy=RealtimeSessionPolicy(budget_guard=tiny_guard, model="gpt-4o-realtime-preview"),
+            policy=RealtimeSessionPolicy(budget_guard=tiny_guard, model="fixture-realtime"),
         )
         with self.assertRaises(BudgetExceededError):
             bridge_tiny.begin_turn(max_in_tokens=50_000, max_out_tokens=50_000)
@@ -429,7 +438,7 @@ class TestLifecycleBargeInAndHooks(unittest.TestCase):
         guard = BudgetGuard(max_usd=1.00, strict_cap=True)
         bridge = RealtimeStreamBridge(
             OpenAIRealtimeClient(),
-            policy=RealtimeSessionPolicy(budget_guard=guard, model="gpt-4o-realtime-preview"),
+            policy=RealtimeSessionPolicy(budget_guard=guard, model="fixture-realtime"),
         )
         bridge.begin_turn(max_in_tokens=1000, max_out_tokens=500)
         self.assertGreater(guard.reserved_usd, 0.0)

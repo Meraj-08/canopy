@@ -106,7 +106,7 @@ class TestAdversarialSafetyAndGrammar(unittest.TestCase):
             "ghp_1234567890abcdefghijklmnop, AKIAIOSFODNN7EXAMPLE, "
             "SSN 123-45-6789"
         )
-        scrubbed, counts = shield.scrub_text(sample)
+        scrubbed, counts = shield.scrub_request(sample)
         self.assertNotIn("4111-1111-1111-1111", scrubbed)
         self.assertIn("1234-5678-1234-5678", scrubbed)  # non-Luhn preserved!
         self.assertEqual(counts["credit_card"], 1)

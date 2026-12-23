@@ -97,6 +97,13 @@ class InterruptedPlannerReply(RuntimeError):
     """Partial provider output cannot be retried on another route."""
 
 
+class ModelUnavailableError(BudgetExceededError):
+    code = "model_unavailable"
+
+    def __init__(self):
+        super().__init__("This model is no longer available. Choose a new model in Settings.")
+
+
 class ImageRouteError(EgressViolation):
     """The selected planner could not handle the shared window image."""
 
@@ -850,7 +857,9 @@ class SubscriptionPlannerAdapter(BaseAdapter):
         readiness = select_route(request, evidence)
         if readiness.code == "quota_unavailable":
             code = "quota_exhausted" if evidence.quota_available is False else "quota_unknown"
-            raise subscription.SubscriptionError(code, readiness.detail)
+            raise subscription.SubscriptionError(
+                code, readiness.detail, reset_at=getattr(evidence, "reset_at", None)
+            )
         if not readiness.ready and readiness.acp_config is None:
             raise subscription.SubscriptionError(readiness.code, readiness.detail)
 
