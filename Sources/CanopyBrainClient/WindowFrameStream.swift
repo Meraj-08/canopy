@@ -947,6 +947,12 @@ package final class WindowFrameStream {
         output?.cache.conflicts(with: probe) == true
     }
 
+    /// The pixels seen most recently differ from the approved image.
+    func hasNewerPixels(than selection: VisualFrameBinding) -> Bool {
+        guard consentIsCurrent, let now = output?.cache.latestPixels(now: Date().timeIntervalSince1970) else { return false }
+        return now.timestamp > selection.timestamp && now.sample != selection.sample
+    }
+
     func matches(_ selection: VisualFrameBinding) -> Bool {
         guard consentIsCurrent, !closed, pinned == selection.scope,
               generation == selection.captureGeneration, layoutRevision == selection.layoutRevision,

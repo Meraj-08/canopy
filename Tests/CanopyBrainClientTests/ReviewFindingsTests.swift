@@ -2,8 +2,20 @@ import Foundation
 import Testing
 @testable import CanopyBrainClient
 
+/// Findings 7, 8 and 9 of the safety review at 0e39cbb. Each failed there first.
 @MainActor
 struct ReviewFindingsTests {
+    // 7. A cut-short scan may hide a password field, a dialog or a twin.
+    @Test(arguments: ["ax_press", "click", "select", "focus", "type", "ax_set", "press", "menu", "pixel_click", "scroll"])
+    func incompleteScansRefuse(kind: String) {
+        for general in [true, false] {
+            #expect(DesktopActionExecutor.scanAllows(kind, scan: .complete, layer: .complete, general: general))
+            for scan in [AXScanStatus.truncated, .unavailable, .ambiguous] {
+                #expect(!DesktopActionExecutor.scanAllows(kind, scan: scan, layer: .complete, general: general))
+            }
+        }
+    }
+
     // 8. The answer is about one address.
     @Test func linkAddressIsShownAndMustNotChange() {
         var link = RiskControl(role: "AXLink", label: "Here", bundle: "com.example.browser")
