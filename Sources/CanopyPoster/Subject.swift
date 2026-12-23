@@ -8,7 +8,7 @@ enum SubjectError: LocalizedError {
         switch self {
         case .missing: "No clear foreground found. Try a closer crop or a different image."
         case .capture: "Capture cancelled or unavailable. Check Screen Recording permission."
-        case .untrusted: "Allow Screen Recording and try again."
+        case .untrusted: "Screen capture is not available here. Choose an image file instead."
         }
     }
 }

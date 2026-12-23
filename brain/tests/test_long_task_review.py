@@ -123,6 +123,28 @@ class LongTaskReview(GeneralActFixture):
         with self.assertRaises(BudgetExceededError):
             self.s.budget.check_before_call()
 
+    async def test_private_resume_never_reactivates_task(self):
+        task, saved = await self.pause_after_first_step()
+        self.s.router.stream_plan = AsyncMock()
+        self.s.on_progress = AsyncMock()
+        original = task.text, task.resume_id, task.status
+        for grant in (None, saved):
+            self.assertEqual(await self.s.resume_task(grant, "Actually, use OTP 123456"),
+                             self.s.private_request_stop())
+        self.assertEqual((task.text, task.resume_id, task.status), original)
+        task.text = "type PIN 4821"
+        self.assertEqual(await self.s.resume_task(saved, "Resume"), self.s.private_request_stop())
+        task.text = original[0]
+        task.steps[0]["request"] = "type PIN 4821"
+        self.assertEqual(await self.s.resume_task(saved, "Resume"), self.s.private_request_stop())
+        # Harmless in isolation, sensitive after the completed step is prepended.
+        task.steps[0]["request"] = "type PIN"
+        self.assertEqual(await self.s.resume_task(saved, "Actually, 4821"), self.s.private_request_stop())
+        self.assertEqual((task.text, task.resume_id, task.status), original)
+        self.assertFalse(self.s.tasks or self.commands)
+        self.s.router.stream_plan.assert_not_called()
+        self.s.on_progress.assert_not_called()
+
     async def test_resume_preserves_exhausted_token_budget(self):
         _, saved = await self.pause_after_first_step(exhausted="tokens")
         self.outcomes = [(verified("Inspected"), [], self.s.active_app, 42)]
@@ -293,6 +315,23 @@ class DismissalReview(ReviewFixture):
         timer.when.return_value = expiry.when() - seconds
         self.server.paused[token] = timer, saved
 
+    async def test_sensitive_correction_consumes_fresh_grant_without_start(self):
+        await self.check_sensitive_correction(0)
+
+    async def test_sensitive_correction_consumes_unconfirmed_grant_without_start(self):
+        await self.check_sensitive_correction(600)
+
+    async def check_sensitive_correction(self, age):
+        token = await self.pause_and_reconnect()
+        if age:
+            self.age_pause(token, age)
+        self.session.router.stream_plan = AsyncMock()
+        self.post("task.resume", resume_id=token, text="resume", correction="Actually, use OTP 123456")
+        self.assertEqual((await self.read("task.updated")).data, self.session.private_request_stop())
+        self.assertNotIn(token, self.server.paused)
+        self.session.router.stream_plan.assert_not_called()
+        await self.assert_resume_blocked(token, confirmed=True)
+
     async def test_ten_minutes_requires_confirmation_then_fresh_inspection(self):
         token = await self.pause_and_reconnect()
         self.age_pause(token, 600)
@@ -336,6 +375,14 @@ class DismissalReview(ReviewFixture):
         self.session = self.server.sessions[self.sid]
         self.assertIs(created.data["revocations_processed"], True)
         await self.assert_resume_blocked(token)
+
+    async def test_private_correction_without_handshake_cannot_consume_grant(self):
+        token = await self.pause_and_reconnect()
+        self.options = {k: v for k, v in self.options.items() if k != "revoked_tasks"}
+        await self.reconnect("third")
+        self.post("task.resume", resume_id=token, text="resume", correction="Actually, use OTP 123456")
+        self.assertEqual((await self.read("task.updated")).data, self.session.private_request_stop())
+        self.assertIn(token, self.server.paused)
 
     async def test_missing_handshake_cannot_resume(self):
         token = await self.pause_and_reconnect()

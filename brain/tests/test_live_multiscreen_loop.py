@@ -97,7 +97,10 @@ class LiveLoopTests(unittest.IsolatedAsyncioTestCase):
                     return await prepare(attempt, frame)
 
                 mac.prepare = correct_during_inference
-                self.assertEqual((await goal.run(mac)).kind, "completed")
+                self.assertEqual((await goal.run(mac)).kind, "paused")
+                self.assertEqual((await goal.run(mac)).kind, "paused")
+                self.assertEqual(len(mac.inputs), 2)
+                self.assertEqual((await goal.resume(mac)).kind, "completed")
                 self.assertEqual([a.step.expected for a in mac.inputs],
                                  ["middle", "Mysuru tomorrow", "Mysuru Friday", "Mysuru Friday: 06:05, 09:00"])
                 self.assertEqual(mac.windows, {"Work#2": "middle"})
@@ -109,7 +112,7 @@ class LiveLoopTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(mac.notes, ["Mysuru Friday: 06:05, 09:00"])
                 event = await live.on_partial_transcript("Actually use Saturday", is_final=True)
                 self.assertEqual(event.kind, "review_required")
-                self.assertEqual((await goal.run(mac)).kind, "review_required")
+                self.assertEqual((await goal.resume(mac)).kind, "review_required")
                 self.assertEqual(len(mac.inputs), 4)
 
     async def test_existing_note_and_duplicates(self):
@@ -171,7 +174,8 @@ class LiveLoopTests(unittest.IsolatedAsyncioTestCase):
 
         mac.dispatch = correct
         goal = live.begin_goal([SEARCH, NOTE], date="tomorrow")
-        self.assertEqual((await goal.run(mac)).kind, "review_required")
+        self.assertEqual((await goal.run(mac)).kind, "paused")
+        self.assertEqual((await goal.resume(mac)).kind, "review_required")
         self.assertEqual((await goal.run(mac)).kind, "review_required")
         self.assertEqual(mac.notes, ["Mysuru tomorrow: 07:10, 08:15"])
 

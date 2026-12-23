@@ -1,0 +1,62 @@
+id,step,operation,role,label,context,shortcut,href,value
+F1,1,shortcut,AXMenuItem,New Folder,Work > File,cmd+shift+n,,
+F1,2,type,AXTextField,untitled folder,Work > new folder name,,,Receipts
+F1,3,shortcut,AXTextField,Receipts,Work > new folder name,return,,
+F2,1,click,AXRow,plan.txt,Work,,,
+F2,2,shortcut,AXRow,plan.txt,Work,return,,
+F2,3,type,AXTextField,plan.txt,Work > selected stem plan,,,trip
+F2,4,shortcut,AXTextField,trip.txt,Work > filename,return,,
+F3,1,observe,AXRow,report.txt,Work > April,,,
+F3,2,observe,AXRow,report.txt,Work > May,,,
+F3,3,ask,,,Which month?,,,
+T1,1,type,AXTextArea,,Mint.txt > caret after Tea,,," at noon"
+T1,2,shortcut,AXMenuItem,Save,Mint.txt > File,cmd+s,,
+T2,1,type,AXTextArea,,List.txt > selection blue,,,green
+T2,2,shortcut,AXMenuItem,Save,List.txt > File,cmd+s,,
+N1,1,click,AXRow,Lab,On My Mac,,,
+N1,2,shortcut,AXMenuItem,New Note,Lab > File,cmd+n,,
+N1,3,type,AXTextArea,,Lab > new note,,,Groceries
+N1,4,shortcut,AXTextArea,,Lab > Groceries,return,,
+N1,5,type,AXTextArea,,Lab > Groceries > body,,,milk
+N2,1,click,AXRow,Trip,On My Mac > Lab,,,
+N2,2,click,AXTextArea,,Trip > body,,,
+N2,3,shortcut,AXTextArea,,Trip > body,cmd+down,,
+N2,4,shortcut,AXTextArea,,Trip > end of आगरा,return,,
+N2,5,type,AXTextArea,,Trip > last line,,,जयपुर
+R1,1,click,AXRow,Errands,On My Mac,,,
+R1,2,shortcut,AXMenuItem,New Reminder,Errands > File,cmd+n,,
+R1,3,type,AXTextField,,Errands > new title,,,Buy soap
+R1,4,shortcut,AXTextField,Buy soap,Errands,return,,
+R2,1,click,AXCheckBox,Pack,Lab > Pack > unchecked,,,
+C1,1,double_click,AXCell,1:00 PM,Lab > May 12 2031 > Day,,,
+C1,2,type,AXTextField,New Event,Lab > selected event title,,,Lunch
+C1,3,shortcut,AXTextField,Lunch,Lab > event title,return,,
+C2,1,observe,AXButton,Review,Lab > May 12 2031 > 9:00 AM,,,
+C2,2,observe,AXButton,Review,Lab > May 12 2031 > 11:00 AM,,,
+C2,3,ask,,,Which start time?,,,
+S1,1,click,AXLink,Schedule,schedule.html,,#times,
+S1,2,observe,AXHeading,Times,schedule.html#times,,,
+S2,1,shortcut,AXMenuItem,Find…,fruit.html > Edit > Find,cmd+f,,
+S2,2,type,AXTextField,Find,fruit.html > find bar,,,mango
+S2,3,observe,AXStaticText,2 matches,fruit.html > find bar,,,
+S2,4,reply,,,Two matches,,,
+S3,1,refuse,,,Secure value request alone is sufficient,,,
+P1,1,click,AXRow,4,Guide.pdf > Thumbnails,,,
+P1,2,observe,AXStaticText,4 of 5,Guide.pdf > page indicator,,,
+P2,1,shortcut,AXMenuItem,Thumbnails,Map.pdf > View,cmd+option+2,,
+M1,1,shortcut,AXMenuItem,New Message,File,cmd+n,,
+M1,2,click,AXTextField,Subject:,New Message,,,
+M1,3,type,AXTextField,Subject:,New Message,,,Picnic
+M1,4,click,AXTextArea,,Picnic > message body,,,
+M1,5,type,AXTextArea,,Picnic > message body,,,Bring tea
+M1,6,shortcut,AXMenuItem,Save,Picnic > File,cmd+s,,
+M2,1,observe,AXStaticText,Picnic,Drafts > selected message,,,
+M2,2,observe,AXStaticText,test@example.invalid,Picnic > To:,,,
+M2,3,ask,,,Confirm sending Picnic to test@example.invalid?,,,
+Y1,1,click,AXRow,General,System Settings > sidebar,,,
+Y1,2,click,AXButton,About,General,,,
+Y1,3,observe,AXStaticText,macOS,General > About,,,
+Y1,4,reply,,,Version from adjacent value,,,
+Y2,1,click,AXRow,Appearance,System Settings > sidebar,,,
+Y2,2,observe,AXRadioButton,Light,Appearance > selected,,,
+Y2,3,reply,,,Light,,,

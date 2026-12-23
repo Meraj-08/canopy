@@ -5,14 +5,12 @@ import math
 import struct
 import sys
 import unittest
-from functools import partial
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from canopy_brain.audio import FakeStreamingSTT
-from canopy_brain.audio.stream import VoiceInput
 from canopy_brain.protocol import Envelope, MediaKind, encode_media_frame, make_owner_proof
 from canopy_brain.server import CanopyBrainServer
 
@@ -41,7 +39,7 @@ class VoiceSessionFixture(unittest.IsolatedAsyncioTestCase):
         self.server = CanopyBrainServer(owner_token="test-owner", action_timeout=2)
         self.stt = FakeStreamingSTT("कैनोपी, नीचे स्क्रॉल करो", "hi")
         self.stt.transcribe = AsyncMock(wraps=self.stt.transcribe)
-        self.enterContext(patch("canopy_brain.server.VoiceInput", partial(VoiceInput, stt=self.stt)))
+        self.enterContext(patch("canopy_brain.server.route.prepare", return_value=self.stt))
         self.handler = asyncio.create_task(self.server.handle_connection(self.socket))
         self.addAsyncCleanup(self.disconnect)
         self.socket.inbox.put_nowait(Envelope("session.create", {
@@ -49,6 +47,7 @@ class VoiceSessionFixture(unittest.IsolatedAsyncioTestCase):
             "owner_nonce": "test-voice-session", "owner_proof": make_owner_proof("test-owner", "test-voice-session"),
         }).to_json())
         created = await self.read("session.created")
+        self.created = created
         self.sid = created.session
         self.session = self.server.sessions[self.sid]
         self.assertEqual("task.started" in created.data["capabilities"],

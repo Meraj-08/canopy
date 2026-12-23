@@ -15,6 +15,7 @@ from .goal_check import (advance_step, task_steps, layout_complete, activation_t
                          normalize_app, receipt, requests_document, verify_goal)
 from .task_progress import account, input_identity, matching_inputs, navigation_step, repeats, target_changed, unconditional_sequence
 from .guardrails import PromptInjectionGuard
+from .instant import open_conflicts_with_request
 from .protocol import AXElement
 from .providers import BudgetExceededError, ImageRouteError, InterruptedPlannerReply, ModelRouter
 from .streaming_risk import StreamingRiskPipeline
@@ -149,6 +150,54 @@ def _document_editor(session: BrainSession) -> tuple[int, int | None, str | None
     return None
 
 
+PRIVATE_WINDOW = "Pip withheld this window because it may contain private information."
+
+
+def private_window(session: BrainSession, feedback=()) -> bool:
+    """Check the complete AX area, including off-prompt controls.
+
+    A single control name has label semantics. Joining all fragments separately
+    from labels also catches a value split across controls or stored off-prompt.
+    Always use the online policy because a fallback can change the recipient.
+    """
+    privacy = session.privacy
+    labels, area, contexts, combined = [], [], [], []
+    for e in session.elements.values():
+        if e.secure:
+            continue  # Never projected. Secure windows cannot include an image.
+        if e.label:
+            if privacy.scrub_label(e.label)[1]:
+                return True
+            labels.append(e.label)
+            area.append(e.label)
+            combined.append(e.label)
+        if e.same_label and e.same_label.context:
+            context = e.same_label.context
+            if privacy.scrub_label(context)[1]:
+                return True
+            contexts.append(context)
+            combined.append(context)
+        if e.value_preview:
+            if not isinstance(e.value_preview, str):
+                return True
+            area.append(e.value_preview)
+            combined.append(e.value_preview)
+        if privacy.scrub_label(e.role)[1]:
+            return True
+    if len(labels) > 1 and privacy.scrub_area("\n".join(labels))[1]:
+        return True
+    if area != labels and privacy.scrub_area("\n".join(area))[1]:
+        return True
+    # Retain the original projections: context must not break adjacent label fragments.
+    if contexts and any(len(parts) > 1 and privacy.scrub_area("\n".join(parts))[1]
+                        for parts in (contexts, combined)):
+        return True
+    messages = [v for row in feedback for v in row.values() if isinstance(v, str) and v]
+    return bool(privacy.scrub_area("\n".join(messages))[1]
+                or privacy.scrub_area(session.active_app or "")[1]
+                or privacy.scrub_area(session.transient_layer or "")[1])
+
+
 def _same_label(e: AXElement, clean) -> dict:
     if not e.same_label:
         return {}
@@ -157,13 +206,17 @@ def _same_label(e: AXElement, clean) -> dict:
     return {"same_label": where, "in": clean(twin.context or ""), "distinct": twin.distinct}
 
 
-def describe(session: BrainSession, feedback: list[dict], goal: str, steps=(), unproven=()) -> str:
+def describe(session: BrainSession, feedback: list[dict], goal: str, steps=(), unproven=()) -> str | None:
+    if private_window(session, feedback):
+        return None
+
     def clean(text):
-        return GUARD.quarantine(session.privacy.scrub_text(text)[0])[0][:160]
+        return GUARD.quarantine(session.privacy.scrub_label(text)[0])[0][:160]
 
     # Values are intentionally excluded. AX names and tool messages are untrusted.
     return json.dumps({
-        "goal": goal, "mode": session.mode.value, "preferences": clean(session.memory_text),
+        "goal": goal, "mode": session.mode.value,
+        "preferences": GUARD.quarantine(session.privacy.scrub_area(session.memory_text)[0])[0][:160],
         "app": session.active_app,
         "feedback": feedback,
         **({"unproven_steps": unproven} if unproven else {}),
@@ -517,6 +570,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         elif count:
                             local = navigation_step(task.steps, cursor, app, session.elements)
                             remaining = count - 1
+                prompt = describe(session, feedback, goal, task.steps, pending_proof)
+                if prompt is None:
+                    return finish("blocked", PRIVATE_WINDOW)
                 # A pre-action image is stale after desktop input, even when AX is fresh.
                 frame = (
                     session.latest_frame_jpeg
@@ -544,7 +600,6 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         used, latency = "local:navigation", 0.0
                         cmd = parse_command(local)
                     else:
-                        prompt = describe(session, feedback, goal, task.steps, pending_proof)
                         used, cmd, latency = await turn.propose(cleanup, prompt, frame, redactions)
                 except Exception:
                     last_timing = getattr(session.router, "last_timing", None)
@@ -598,6 +653,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 if cmd is None:
                     return finish("blocked", "Empty plan")
                 destination = normalize_app(cmd)
+                if cmd.kind == K.OPEN and open_conflicts_with_request(goal, cmd.args["target"]):
+                    return finish("blocked", "Which app should I open? Please name only that app.")
                 # Mixed tasks may return to another app. A once-only activation
                 # request must verify its existing receipts before any repeat.
                 repeated_open = cmd.kind == K.OPEN and (destination == app or activate_each_once) and any(
@@ -615,6 +672,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         return finish("stopped", "Stopped")
                     if (session._subscription_snapshot() != snapshot or session.current_capture_binding() != binding):
                         return finish("stale", "Observation changed before goal verification")
+                    if private_window(session, receipts):
+                        return finish("blocked", PRIVATE_WINDOW)
                     passed, latency = await verify_goal(session, goal, receipts, redactions)
                     inference += latency
                     active_turn_ctx.setdefault("external_intervals", {})["goal_verification_ms"] = {
@@ -661,7 +720,10 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     active_turn_recorded = True
                     return finish("completed", f"Goal checked against {len(receipts)} verified actions")
                 if cmd.kind in (K.SAY, K.ANSWER):
-                    return finish("handoff", session.privacy.scrub_text(cmd.args.get("text", ""))[0][:240])
+                    answer, sensitive = session.privacy.scrub_area(cmd.args.get("text", ""))
+                    if sensitive:
+                        return finish("blocked", "Pip withheld private text.")
+                    return finish("handoff", GUARD.quarantine(answer)[0][:240])
                 if cmd.kind in {K.VISUAL_CLICK, K.PIXEL_CLICK, *REVIEWED_GESTURES} and not frame:
                     return finish("blocked", "Visual targeting needs the current window image")
                 if cmd.kind not in ALLOWED:
@@ -902,7 +964,12 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         if name is not None:
                             sent_names.add(name)
                     evidence = result["evidence"]
-                safe = GUARD.quarantine(session.privacy.scrub_text(evidence)[0])[0][:200]
+                screened, sensitive = session.privacy.scrub_area(evidence)
+                if sensitive:
+                    result.pop("evidence", None)
+                    result.pop("reason", None)
+                    return finish("blocked", PRIVATE_WINDOW)
+                safe = GUARD.quarantine(screened)[0][:200]
                 matched = matching_inputs(task.steps, cmd, control)
                 prior_cursor = cursor
                 if accepted:

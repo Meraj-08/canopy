@@ -25,6 +25,14 @@ class NavigationTests(GeneralActFixture):
         self.assertEqual(task["status"], "unverified")
         self.assertIn("receipts", self.prompts[0])
 
+    async def test_private_window_stops_local_continuation(self):
+        self.opened[1].append(button(8, "PIN 4821", "AXStaticText"))
+        task = await self.run_goal(['advance 1 open "Notes"'], [self.opened], self.goal)
+        self.assertEqual(task["status"], "blocked")
+        self.assertEqual([c["kind"] for c in self.commands], ["open"])
+        self.assertEqual(len(self.prompts), 1)
+        self.assertNotIn("4821", str(task))
+
     async def test_unresolved_tab_replans(self):
         for scan, controls in [
             ("truncated", [self.tab]),
