@@ -22,6 +22,7 @@ enum SetupMicrophoneAccess: Equatable, Sendable {
 }
 
 enum SetupPermissionButton: Equatable, Sendable {
+    case ask
     case allowMicrophone
     case recheck
     case openSettings
@@ -37,11 +38,13 @@ enum SetupPermissionActions {
     static func button(
         permission: CanopyPermission,
         granted: Bool,
+        asked: Bool = false,
         microphone: SetupMicrophoneAccess,
         canPromptMicrophone: Bool
     ) -> SetupPermissionButton? {
         guard !granted else { return nil }
-        guard permission == .microphone else { return .openSettings }
+        if permission == .camera { return .openSettings }
+        guard permission == .microphone else { return asked ? .openSettings : .ask }
         switch microphone {
         case .notDetermined: return canPromptMicrophone ? .allowMicrophone : .openSettings
         case .authorized: return .recheck
@@ -65,7 +68,7 @@ enum SetupPermissionActions {
 
     static func title(for button: SetupPermissionButton) -> String {
         switch button {
-        case .allowMicrophone: "Allow"
+        case .ask, .allowMicrophone: "Allow"
         case .recheck: "Recheck"
         case .openSettings: "Open Settings"
         }
@@ -73,12 +76,14 @@ enum SetupPermissionActions {
 
     static func hint(for button: SetupPermissionButton, permission: CanopyPermission) -> String {
         switch button {
+        case .ask:
+            "macOS asks first. Then you allow Canopy under \(permission.settingsName)."
         case .allowMicrophone:
             "macOS asks once. Canopy does not turn microphone input on from this button."
         case .recheck:
             "Reads the current permission again. Does not prompt or send anything."
         case .openSettings:
-            "Opens Privacy & Security for \(permission.rawValue). Turn on Canopy there, then return."
+            "Opens Privacy & Security for \(permission.settingsName). Allow Canopy there, then return."
         }
     }
 }

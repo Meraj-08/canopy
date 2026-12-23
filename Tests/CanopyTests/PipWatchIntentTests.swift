@@ -3,6 +3,9 @@ import Testing
 
 struct PipWatchIntentTests {
     @Test(arguments: [
+        ("Tell me when the upload finishes", PipWatchIntent.propose(.upload, .completionOrFailure, .english)),
+        ("जब अपलोड पूरा हो जाए तो बताना", .propose(.upload, .completionOrFailure, .hindi)),
+        ("jab upload complete ho jaye toh bata dena", .propose(.upload, .completionOrFailure, .hinglish)),
         ("Watch this build.", PipWatchIntent.propose(.build, .completionOrFailure, .english)),
         ("Pip, tell me when my export finishes.", .propose(.export, .completionOrFailure, .english)),
         ("Let me know if the export fails.", .propose(.export, .failureOnly, .english)),

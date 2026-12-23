@@ -248,16 +248,16 @@ class UsageSnapshot:
     overage_enabled: bool | None
 
 
-def resolve_grok_binary(explicit: str | None = None) -> str | None:
+def resolve_grok_binary(explicit: str | None = None, *, search_path: str | None = None) -> str | None:
     """Resolve the installed ``grok`` executable from explicit path, PATH, or standard locations."""
     if explicit:
         candidate = Path(explicit).expanduser()
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate.resolve())
-        found = shutil.which(explicit)
+        found = shutil.which(explicit, path=search_path)
         return str(Path(found).resolve()) if found else None
 
-    found = shutil.which("grok")
+    found = shutil.which("grok", path=search_path)
     if found:
         return str(Path(found).resolve())
 
@@ -304,7 +304,17 @@ def _read_byok_models(
 
     Never reads ``auth.json``. Returns ``(config_ok, byok_model_ids)``.
     """
-    path = _default_config_path(env) if config_path is None else config_path
+    # The user's TOML may embed actual API keys. Never open it. Without an
+    # isolated profile we cannot prove that a model isn't a paid override.
+    if config_path is None:
+        try:
+            _default_config_path(env).lstat()
+        except FileNotFoundError:
+            return True, frozenset()
+        except OSError:
+            pass
+        raise SubscriptionError("key_override_unknown", "Grok model overrides could not be excluded.")
+    path = config_path
     if not path.exists():
         return True, frozenset()
     try:
@@ -402,6 +412,11 @@ async def _default_command_runner(
     )
     try:
         stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.CancelledError:
+        with suppress(ProcessLookupError):
+            proc.kill()
+        await proc.wait()
+        raise
     except asyncio.TimeoutError:
         with suppress(ProcessLookupError):
             proc.kill()
@@ -1110,12 +1125,12 @@ class GrokSubscriptionAdapter:
                 with suppress(ProcessLookupError):
                     proc.terminate()
                 try:
-                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                    await asyncio.wait_for(proc.wait(), timeout=0.5)
                 except asyncio.TimeoutError:
                     with suppress(ProcessLookupError):
                         proc.kill()
                     with suppress(Exception):
-                        await asyncio.wait_for(proc.wait(), timeout=2.0)
+                        await asyncio.wait_for(proc.wait(), timeout=0.5)
 
         if self._tempdir is not None:
             with suppress(Exception):
