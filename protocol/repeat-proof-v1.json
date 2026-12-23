@@ -1,0 +1,47 @@
+{
+  "secret": "canopy-repeat-test-secret-000001",
+  "permit_signature": "abababababababababababababababababababababababababababababababab",
+  "cases": [
+    {
+      "command": {
+        "kind": "ax_press",
+        "element": 7,
+        "args": {}
+      },
+      "proof": "97b0ed4fb1183c79f5384370e46709fc31a443c8646b9bf76c0f833d29f7a389"
+    },
+    {
+      "command": {
+        "kind": "ax_press",
+        "element": 7,
+        "args": {
+          "review": "required"
+        }
+      },
+      "proof": "6145c40cb801682b37dd29f2a206514c7a1ef2fab481cb8b2b41aadb91625224"
+    },
+    {
+      "command": {
+        "kind": "ax_press",
+        "element": 7,
+        "args": {
+          "repeat_index": 1,
+          "repeat_total": 5
+        }
+      },
+      "proof": "5bb9d538d2b153368ac09780d27d2c8565d62fbd179adf1668e83a85a4a20fa7"
+    },
+    {
+      "command": {
+        "kind": "ax_press",
+        "element": 7,
+        "args": {
+          "review": "required",
+          "repeat_index": 2,
+          "repeat_total": 5
+        }
+      },
+      "proof": "4908aa6c03e5e39400be7c08bc5dcc6c1f15e0ac1d6b03e1ff3de78f95497f23"
+    }
+  ]
+}

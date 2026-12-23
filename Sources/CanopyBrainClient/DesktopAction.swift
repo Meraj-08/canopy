@@ -6,6 +6,35 @@ public struct DesktopAction: Decodable, Sendable, Equatable {
     public struct Arguments: Decodable, Sendable, Equatable {
         public let text, value, keys, target, app, position, button, expect: String?
         public let x, y, dx, dy, count, ms: Int?
+        /// The Brain can only raise the risk. "required" is the one known value.
+        public let review: String?
+        let repeat_index, repeat_total: RepeatField?
+        var hasRepeat: Bool { repeat_index != nil || repeat_total != nil }
+    }
+
+    /// Preserve the signed representation even for an invalid display value.
+    enum RepeatField: Decodable, Sendable, Equatable {
+        case integer(Int), invalid(String)
+
+        init(from decoder: Decoder) throws {
+            let field = try decoder.singleValueContainer()
+            if let value = try? field.decode(Bool.self) { self = .invalid(value ? "True" : "False") }
+            else if let value = try? field.decode(Int.self) { self = .integer(value) }
+            else if let value = try? field.decode(String.self) { self = .invalid(value) }
+            else { self = .invalid(String(try field.decode(Double.self))) }
+        }
+
+        var number: Int? {
+            if case .integer(let value) = self { return value }
+            return nil
+        }
+
+        var signed: String {
+            switch self {
+            case .integer(let value): String(value)
+            case .invalid(let text): text
+            }
+        }
     }
     public let id: String
     public let kind: String
@@ -16,13 +45,18 @@ public struct DesktopAction: Decodable, Sendable, Equatable {
 
     // Match PermitIssuer.action_proof. Byte lengths distinguish nil, empty,
     // embedded separators and multi-byte Hindi text without JSON normalization.
-    func signedContent(signature: String) -> Data {
+    func signedContent(signature: String, includeRepeat: Bool = true) -> Data {
         var data = Data("canopy action\n".utf8)
         var values: [String?] = [signature, kind, element.map(String.init), args.text,
                                 args.value, args.keys, args.target, args.app, args.position,
                                 args.button, args.expect]
         for number in [args.x, args.y, args.dx, args.dy, args.count, args.ms] {
             values.append(number.map(String.init))
+        }
+        // Appended only when present, so every older command keeps its proof.
+        if let review = args.review { values.append(review) }
+        if includeRepeat && args.hasRepeat {
+            values.append(contentsOf: ["repeat", args.repeat_index?.signed, args.repeat_total?.signed])
         }
         for value in values {
             if let value {
@@ -46,6 +80,8 @@ public enum DispatchCertainty: String, Sendable {
     case notSent = "not_sent"
     case possiblySent = "possibly_sent"
     case observedEffect = "observed_effect"
+    /// The app accepted the input. Whether it did what was wanted is unknown.
+    case dispatched
 }
 
 public struct DesktopResult: Sendable, Equatable {
@@ -56,9 +92,13 @@ public struct DesktopResult: Sendable, Equatable {
     public let retryable: Bool
     public let partialChange: Bool
     public let dispatchCertainty: DispatchCertainty
+    /// Something in the app changed after a dispatched input. Not proof of the goal.
+    public let changeObserved: Bool
+    var approved = false
 
     init(ok: Bool, verified: Bool, message: String, evidence: String, retryable: Bool,
-         partialChange: Bool = false, dispatchCertainty: DispatchCertainty = .possiblySent) {
+         partialChange: Bool = false, dispatchCertainty: DispatchCertainty = .possiblySent,
+         changeObserved: Bool = false) {
         self.ok = ok
         self.verified = verified
         self.message = message
@@ -66,6 +106,13 @@ public struct DesktopResult: Sendable, Equatable {
         self.retryable = retryable
         self.partialChange = partialChange
         self.dispatchCertainty = dispatchCertainty
+        self.changeObserved = changeObserved
+    }
+
+    /// Sent once and accepted, with no proof of the intended result.
+    static func dispatched(_ evidence: String, changed: Bool) -> Self {
+        .init(ok: true, verified: false, message: "Sent, not verified", evidence: evidence, retryable: false,
+              dispatchCertainty: .dispatched, changeObserved: changed)
     }
 
     static func failure(_ message: String, retryable: Bool = false) -> Self {
@@ -93,8 +140,13 @@ public struct DesktopResult: Sendable, Equatable {
     }
 
     func wire(id: String) -> [String: Any] {
-        ["cmd_id": id, "ok": ok, "verified": verified, "message": message,
-         "evidence": evidence, "retryable": retryable, "partial_change": partialChange, "dispatch_certainty": dispatchCertainty.rawValue]
+        var data: [String: Any] = [
+            "cmd_id": id, "ok": ok, "verified": verified, "message": message, "evidence": evidence,
+            "retryable": retryable, "partial_change": partialChange, "dispatch_certainty": dispatchCertainty.rawValue
+        ]
+        if dispatchCertainty == .dispatched { data["change_observed"] = changeObserved }
+        if approved { data["approved"] = true }
+        return data
     }
 }
 

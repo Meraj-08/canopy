@@ -1035,7 +1035,7 @@ public final class DesktopActionExecutor {
         interruptedEdit = nil
         let sourceBundle = app?.bundleIdentifier
         do {
-            try broker.consumeDesktopAction(grant, action: action, sessionID: sessionID, sourceBundle: sourceBundle)
+            try broker.consumeDesktopAction(grant, action: action, sessionID: sessionID, sourceBundle: sourceBundle, general: false)
         } catch { return authority.endCommand(.refused("Missing or spent native grant")) }
         let dispatched = await dispatch(action, sessionID: sessionID, mode: mode, authority: authority)
         let result = authority.endCommand(dispatched)
