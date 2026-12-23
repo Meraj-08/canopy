@@ -437,6 +437,14 @@ extension ActionRisk {
         return .ask("Canopy cannot be sure what this control does.")
     }
 
+    /// Being one of several can only add a question. The context that tells
+    /// them apart is page text and is not consulted here.
+    static func press(_ control: RiskControl, among twins: AXSameLabel?) -> Self {
+        // A page chooses its own rows and roles, so nothing there tells twins apart.
+        guard let twins, !twins.distinct || control.web else { return press(control) }
+        return press(control).raised(to: .ask("Canopy cannot tell this control from another with the same name."))
+    }
+
     private static let downloads: Set<String> = [
         "dmg", "pkg", "zip", "exe", "msi", "app", "sh", "command", "jar", "iso", "gz", "tgz", "xip", "deb", "rpm", "mobileconfig"
     ]
