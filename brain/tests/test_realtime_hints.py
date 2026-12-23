@@ -980,6 +980,27 @@ class TestWrittenQuestion(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.brain.sessions[sid].review)
         self.assertEqual(len(self.requests), 1)
 
+    async def test_secret_question_stops_before_turn_and_network(self):
+        from canopy_brain.safety import PrivacyShield
+        with patch.object(RealtimeHintsController, "begin_turn") as begin:
+            for text in ("type 4111 1111 1111 1111", "type card 4111 1111 1111 1111 please",
+                         "my password is sample", "Your code is\n123456"):
+                ws, sid = await self.ready()
+                await ws.send(Envelope("realtime.hints.text", {"text": text}, session=sid).to_json())
+                reply = Envelope.from_json(await asyncio.wait_for(ws.recv(), 2))
+                self.assertEqual(reply.type, "realtime.error")
+                self.assertEqual(reply.data, dict(code="question_rejected", message=PrivacyShield.REQUEST_BLOCKED))
+                self.assertFalse(self.brain.sessions[sid].tasks)
+            begin.assert_not_called()
+        self.assertFalse(self.requests)
+
+    async def test_secret_answer_withholds_all_text_before_clipping(self):
+        self.parts = [{"text": "Public context " * 25}, {"text": "password: sample"}]
+        ws, sid = await self.ready()
+        await ws.send(Envelope("realtime.hints.text", {"text": "Where is Export?"}, session=sid).to_json())
+        reply = Envelope.from_json(await asyncio.wait_for(ws.recv(), 2))
+        self.assertEqual(reply.data.get("text"), "Pip withheld a hint that may contain private information.")
+
     async def test_question_limit_and_no_partial_authorization(self):
         for invalid in ("", "x" * 513, "a\nb", 1, None):
             ws, sid = await self.ready()

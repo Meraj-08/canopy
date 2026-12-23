@@ -183,6 +183,27 @@ class CaptureBinding:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class SameLabel:
+    """How the Mac tells controls with one label apart. The context is untrusted text."""
+    position: int | None
+    count: int
+    context: str | None
+    distinct: bool
+
+    @classmethod
+    def from_wire(cls, value: Any) -> SameLabel | None:
+        if not isinstance(value, dict):
+            return None
+        position, count, context = value.get("position"), value.get("count"), value.get("context")
+        if (type(count) is not int or not 2 <= count <= 1000
+                or position is not None and (type(position) is not int or not 1 <= position <= count)
+                or context is not None and (not isinstance(context, str) or len(context) > 160)
+                or type(value.get("distinct")) is not bool):
+            return None
+        return cls(position, count, context, value["distinct"])
+
+
 @dataclass(slots=True)
 class AXElement:
     ref: int
@@ -194,6 +215,7 @@ class AXElement:
     secure: bool = False
     value_preview: str | None = None  # Always None when secure=True
     ambiguous: bool = False
+    same_label: SameLabel | None = None
 
     def safe_summary(self) -> dict[str, Any]:
         """Return a privacy-safe summary that never leaks secure field values."""
