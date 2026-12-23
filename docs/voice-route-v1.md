@@ -52,10 +52,17 @@ Installation and removal require the corresponding exclusive lock.
 | Apple, remote STT, loopback server, conflicting override or missing identity | Blocked, including when remote planning is allowed |
 | Missing route after negotiating v1 | Blocked |
 
-Failure returns `voice_unavailable` and leaves typing available. Clients
-without the v1 capability retain their legacy route and receive no verified
-identity. Legacy local-only clients can use a configured local CLI and model
-when policy excludes OpenAI. Never treat a legacy response as v1 readiness.
+Failure returns `voice_unavailable` and leaves typing available. A v1 client
+must reconnect before another attempt, even if preparation failed or was cancelled.
+
+Legacy clients on authenticated loopback connections omit both `voice.route.v1`
+and `voice_route`. The Brain verifies the local `whisper-base` model before
+authorizing audio, even when remote planning is allowed. If verification fails,
+the Brain leaves the microphone unauthorized and never falls back to a remote
+transcription service. After a failed or cancelled load finishes, a legacy
+client can retry on the same connection. Wait for `live.state` to report
+`listening` with provider `whisper.cpp` before starting capture. This reply
+omits the nested route and cannot establish v1 readiness.
 
 Audio goes to the local helper. A local speech choice alone allows a separate
 planner to receive the command and permitted screen context. Use session

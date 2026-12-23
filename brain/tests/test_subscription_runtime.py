@@ -49,6 +49,27 @@ class SubscriptionRuntime(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "loopback"):
             CanopyBrainServer(providers=SPECS, host="0.0.0.0", owner_token="t" * 32)
 
+    async def test_only_structured_future_seconds_survive_exhausted_quota(self):
+        future = 2_000_000_000
+        for quota, raw, expected in (
+            (False, future, future), (None, future, None), (False, None, None),
+            (False, True, None), (False, str(future), None), (False, future * 1000, None),
+            (False, float("nan"), None), (False, future - 1, None), (False, -1, None),
+        ):
+            primary = adapter(PRIMARY, quota_available=quota, reset_at=raw)
+            router = ModelRouter(SPECS[:1], subscription_allow_cloud=True)
+            with self.subTest(quota=quota, raw=raw), patch(
+                "canopy_brain.subscription.make_adapter", return_value=primary
+            ), patch("canopy_brain.subscription.time.time", return_value=future - 1):
+                with self.assertRaises(SubscriptionError) as caught:
+                    await router.stream_plan(prompt="goal")
+                self.assertEqual(caught.exception.code, "quota_unknown" if quota is None else "quota_exhausted")
+                self.assertEqual(caught.exception.reset_at, expected)
+                self.assertNotIn(str(future), str(caught.exception))
+                primary.complete.assert_not_awaited()
+        self.assertIsNone(SubscriptionError("quota_exhausted", "reset at 2000000000").reset_at)
+        self.assertIsNone(SubscriptionError("auth_required", "Sign in", reset_at=future).reset_at)
+
     async def test_only_explicit_fallback_on_known_quota_exhaustion(self):
         for opt_in, quota, safe, expected in (
             (False, False, True, "quota_exhausted"),

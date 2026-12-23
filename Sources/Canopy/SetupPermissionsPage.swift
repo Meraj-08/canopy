@@ -11,7 +11,8 @@ public struct SetupPermissionsPage: View {
     @ObservedObject public var model: FirstRunSetupModel
     private let openSettings: (URL) -> Void
     private let microphoneAccessOverride: SetupMicrophoneAccess?
-    private let requestMicrophone: () async -> Bool
+    private let ask: (CanopyPermission) async -> Void
+    @SetupState private var asked: Set<CanopyPermission> = []
 
     public init(model: FirstRunSetupModel) {
         self.init(
@@ -20,9 +21,7 @@ public struct SetupPermissionsPage: View {
                 _ = NSWorkspace.shared.open(url)
             },
             microphoneAccess: nil,
-            requestMicrophone: {
-                await AVCaptureDevice.requestAccess(for: .audio)
-            }
+            ask: { await PermissionManager.ask(for: $0) }
         )
     }
 
@@ -30,12 +29,12 @@ public struct SetupPermissionsPage: View {
         model: FirstRunSetupModel,
         openSettings: @escaping (URL) -> Void,
         microphoneAccess: SetupMicrophoneAccess?,
-        requestMicrophone: @escaping () async -> Bool
+        ask: @escaping (CanopyPermission) async -> Void
     ) {
         self.model = model
         self.openSettings = openSettings
         self.microphoneAccessOverride = microphoneAccess
-        self.requestMicrophone = requestMicrophone
+        self.ask = ask
     }
 
     public var body: some View {
@@ -119,6 +118,7 @@ public struct SetupPermissionsPage: View {
         let action = SetupPermissionActions.button(
             permission: permission,
             granted: false,
+            asked: asked.contains(permission),
             microphone: access,
             canPromptMicrophone: Bundle.main.object(forInfoDictionaryKey: "NSMicrophoneUsageDescription") != nil
         )
@@ -136,6 +136,9 @@ public struct SetupPermissionsPage: View {
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                    if asked.contains(permission), permission != .microphone {
+                        Text(permission.allowStep).font(.callout).fixedSize(horizontal: false, vertical: true)
+                    }
                     if permission == .microphone, let note = SetupPermissionActions.microphoneNote(granted: false, access: access) {
                         Text(note)
                             .font(.callout.weight(.semibold))
@@ -205,20 +208,24 @@ public struct SetupPermissionsPage: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(granted ? .green : .secondary)
             Spacer()
-            if !granted {
-                Button("Open Settings") {
-                    openSettings(permission.systemSettingsURL)
+            if let action = SetupPermissionActions.button(
+                permission: permission, granted: granted, asked: asked.contains(permission),
+                microphone: microphoneAccess, canPromptMicrophone: false
+            ) {
+                Button(SetupPermissionActions.title(for: action)) {
+                    perform(action, permission: permission)
                 }
-                .accessibilityHint(SetupPermissionActions.hint(for: .openSettings, permission: permission))
+                .accessibilityHint(SetupPermissionActions.hint(for: action, permission: permission))
             }
         }
     }
 
     private func perform(_ action: SetupPermissionButton, permission: CanopyPermission) {
         switch action {
-        case .allowMicrophone:
+        case .ask, .allowMicrophone:
             Task { @MainActor in
-                _ = await requestMicrophone()
+                await ask(permission)
+                asked.insert(permission)
                 model.refreshPermissions()
             }
         case .recheck:
