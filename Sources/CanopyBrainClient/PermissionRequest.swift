@@ -2,6 +2,7 @@ import AVFoundation
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import Security
 
 extension CanopyPermission {
     /// The page title in System Settings > Privacy & Security, which macOS has renamed twice.
@@ -29,7 +30,23 @@ extension CanopyPermission {
     }
 }
 
+/// How much Canopy may control. Since macOS 27.3 the user can allow chosen apps only.
+public enum AccessibilityReach: Sendable, Equatable {
+    case none, chosenApps, allApps
+}
+
 extension PermissionManager {
+    public static var accessibilityReach: AccessibilityReach {
+        // True since macOS 27.3 even when only one app is allowed.
+        guard AXIsProcessTrusted() else { return .none }
+        guard let everyApp = everyAppOption else { return .allApps }
+        return checkAccessibility(everyApp) ? .allApps : .chosenApps
+    }
+
+    private static func checkAccessibility(_ options: [CFString: CFTypeRef]) -> Bool {
+        AXIsProcessTrustedWithOptions(options as CFDictionary)
+    }
+
     /// The only place Canopy asks macOS for access. Call it from a button the user pressed: macOS shows
     /// its own dialog and offers Canopy on the matching page, and only the user can allow it there.
     @MainActor public static func ask(for permission: CanopyPermission) async {
@@ -37,7 +54,7 @@ extension PermissionManager {
         case .accessibility:
             var options = everyAppOption ?? [:]
             options[constant("kAXTrustedCheckOptionPrompt") ?? "AXTrustedCheckOptionPrompt" as CFString] = kCFBooleanTrue
-            _ = AXIsProcessTrustedWithOptions(options as CFDictionary)
+            _ = checkAccessibility(options)
         case .inputMonitoring: _ = CGRequestListenEventAccess()
         case .screenRecording: _ = CGRequestScreenCaptureAccess()
         case .microphone: _ = await AVCaptureDevice.requestAccess(for: .audio)
@@ -56,5 +73,48 @@ extension PermissionManager {
         let everyImage = UnsafeMutableRawPointer(bitPattern: -2) // RTLD_DEFAULT
         return dlsym(everyImage, name)?
             .assumingMemoryBound(to: Unmanaged<CFString>.self).pointee.takeUnretainedValue()
+    }
+
+    /// The signature rule macOS ties a grant to. An ad-hoc build gets a new one every time.
+    public static func signatureRequirement() -> String? {
+        var code: SecCode?
+        var file: SecStaticCode?
+        var requirement: SecRequirement?
+        var text: CFString?
+        guard SecCodeCopySelf([], &code) == errSecSuccess, let code,
+              SecCodeCopyStaticCode(code, [], &file) == errSecSuccess, let file,
+              SecCodeCopyDesignatedRequirement(file, [], &requirement) == errSecSuccess, let requirement,
+              SecRequirementCopyString(requirement, [], &text) == errSecSuccess else { return nil }
+        return text as String?
+    }
+}
+
+/// A changed signature can explain a missing grant. Only current status determines access.
+public struct PermissionGrantHistory {
+    public static let defaultsKey = "canopy.permissionSignatures"
+    private let defaults: UserDefaults
+    private let signature: String?
+
+    public init(defaults: UserDefaults = .standard, signature: String? = PermissionManager.signatureRequirement()) {
+        self.defaults = defaults
+        self.signature = signature
+    }
+
+    private var recorded: [String: String] {
+        defaults.dictionary(forKey: Self.defaultsKey) as? [String: String] ?? [:]
+    }
+
+    public func record(_ snapshot: PermissionSnapshot) {
+        guard let signature else { return }
+        var next = recorded
+        for permission in CanopyPermission.allCases where snapshot.isGranted(permission) {
+            next[permission.rawValue] = signature
+        }
+        if next != recorded { defaults.set(next, forKey: Self.defaultsKey) }
+    }
+
+    public func belongsToOlderBuild(_ permission: CanopyPermission, in snapshot: PermissionSnapshot) -> Bool {
+        guard !snapshot.isGranted(permission), let signature, let old = recorded[permission.rawValue] else { return false }
+        return old != signature
     }
 }

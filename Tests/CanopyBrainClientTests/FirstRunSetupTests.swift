@@ -57,6 +57,26 @@ struct FirstRunSetupTests {
 
     // MARK: - Step 1: Typed Input Default, Independent Opt-Ins, AX vs Drive, Local Dry Run
 
+    @Test @MainActor func permissionRefreshTracksChangesInAccessibilityReach() {
+        let (defaults, suite) = Self.makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let reach = OSAllocatedUnfairLock(initialState: AccessibilityReach.chosenApps)
+        let deps = FirstRunDependencies(permissionProvider: {
+            let current = reach.withLock { $0 }
+            return PermissionSnapshot(screenRecording: false, accessibility: current != .none,
+                                      microphone: false, inputMonitoring: false,
+                                      accessibilityChosenAppsOnly: current == .chosenApps)
+        })
+        let model = FirstRunSetupModel(defaults: defaults, secretStore: InMemorySecretStore(), dependencies: deps)
+        #expect(model.permissions.accessibilityChosenAppsOnly)
+        reach.withLock { $0 = .allApps }
+        model.updatePermissionsIfChanged()
+        #expect(model.permissions.accessibility && !model.permissions.accessibilityChosenAppsOnly)
+        reach.withLock { $0 = .none }
+        model.updatePermissionsIfChanged()
+        #expect(!model.permissions.accessibility && !model.permissions.accessibilityChosenAppsOnly)
+    }
+
     @Test @MainActor func step1DefaultsToTypedInputNoMediaAndNoRemoteSharing() {
         let (defaults, suite) = Self.makeIsolatedDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
