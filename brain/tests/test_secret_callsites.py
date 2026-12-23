@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, Mock
 
 from canopy_brain.providers import ProviderSpec
 from canopy_brain.dispatch import DesktopDispatch
-from canopy_brain.protocol import AXElement, Envelope, ExecutionMode
+from canopy_brain.protocol import AXElement, Envelope, ExecutionMode, SameLabel
 from canopy_brain.server import BrainSession
 from canopy_brain.routines import Routine, RoutineStep
 from canopy_brain.safety import PrivacyShield
@@ -110,10 +110,36 @@ class RequestStops(GeneralActFixture):
 
 
 class WindowStops(GeneralActFixture):
+    async def test_dispatch_checks_complete_feedback_before_clipping(self):
+        self.s.desktop.general = True
+        for status, limit in (("verified", 500), ("dispatched", 500), ("failed", 300), ("partial", 300)):
+            with self.subTest(status=status):
+                text = "x" * (limit - 10) + " 4111 1111 1111 1111"
+                response = {
+                    "verified": verified(text),
+                    "dispatched": dict(ok=True, verified=False, evidence=text, change_observed=True,
+                                       dispatch_certainty="dispatched"),
+                    "failed": dict(ok=False, verified=False, message=text, retryable=True,
+                                   dispatch_certainty="not_sent"),
+                    "partial": dict(ok=False, verified=False, message=text, partial_change=True),
+                }[status]
+                self.outcomes = [(response, [])]
+                kind = "move_window" if status == "partial" else "ax_press"
+                result = await self.s.desktop.execute(dict(cmd_id=status, kind=kind), {})
+                self.assertFalse(result["ok"] or result.get("retryable"))
+                self.assertNotIn("4111", str(result))
+                self.assertEqual(result["dispatch_certainty"], response.get("dispatch_certainty", "possibly_sent"))
+                self.assertEqual(bool(result.get("partial_change")), status == "partial")
+
     async def test_whole_window_checked_before_egress_or_clipping(self):
         from canopy_brain.recovery import describe
         for controls in (
             [button(2, "PIN 4821")],
+            [button(2, "Open", same_label=SameLabel(1, 2, "PIN 4821", True))],
+            [button(2, "Your code is", same_label=SameLabel(1, 2, "123456", True))],
+            [button(2, "Your code is", same_label=SameLabel(1, 2, "Public", True)), button(3, "123456")],
+            [button(i, "Public") for i in range(2, 164)]
+            + [button(164, "Open", same_label=SameLabel(1, 2, "OTP 987654", True))],
             [button(2, "Public " * 50 + "password: example")],
             [button(2, "Public"), button(3, "Your code is"), button(4, "123456")],
             [button(2, "123456"), button(3, "आपका कोड")],
@@ -135,6 +161,12 @@ class WindowStops(GeneralActFixture):
                 self.s.router.stream_plan.assert_not_called()
                 self.s.privacy.record_egress.assert_not_called()
                 self.assertFalse(self.commands)
+
+    def test_safe_duplicate_context_survives(self):
+        from canopy_brain.recovery import describe
+        self.s.update_elements([button(1, "Open", same_label=SameLabel(1, 2, "Invoices", True))])
+        control = json.loads(describe(self.s, [], "Check my draft"))["controls"][0]
+        self.assertEqual((control["same_label"], control["in"]), ("1 of 2", "Invoices"))
 
     async def test_bare_label_and_separate_private_memory(self):
         from canopy_brain.recovery import describe
@@ -192,9 +224,11 @@ class WindowStops(GeneralActFixture):
             return decisions[-1][1]
 
         self.s.decider.decide = decide
-        for label in ["PIN 4821", "Public"]:
-            self.s.update_elements([button(1, label)])
+        for control in (button(1, "PIN 4821"),
+                        button(1, "Your code is", same_label=SameLabel(1, 2, "123456", True)),
+                        button(1, "Public")):
+            self.s.update_elements([control])
             await self.s.process_command(parse_command("open Notes"))
             self.assertFalse(direct_only.get())
-        self.assertEqual([private for private, _ in decisions], [True, False])
+        self.assertEqual([private for private, _ in decisions], [True, True, False])
         self.assertEqual(decisions[0][1].reason, "direct_command_requires_local_review")
