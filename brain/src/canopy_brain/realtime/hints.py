@@ -40,7 +40,8 @@ import websockets
 
 from ..egress.policy import EgressPolicy, EgressViolation
 from ..guardrails import PromptInjectionGuard
-from ..providers import BudgetExceededError, BudgetGuard
+from ..egress.catalog import GEMINI_WRITTEN, UNAVAILABLE
+from ..providers import BudgetExceededError, BudgetGuard, ModelUnavailableError
 from ..safety import PrivacyShield
 from .base import (
     AudioOutputBlockedError,
@@ -53,9 +54,15 @@ from .gemini_live import GeminiLiveClient
 
 SUPPORTED_HINTS_VENDORS: frozenset[str] = frozenset({"gemini"})
 BLOCKED_HINTS_VENDORS: frozenset[str] = frozenset({"grok", "xai"})
-DEFAULT_HINTS_PROVIDER = "gemini:gemini-2.5-flash"
+# https://ai.google.dev/gemini-api/docs/live (2026-12-22) documents audio
+# and transcripts, not the text-only Live output required for shared media.
+MEDIA_HINTS_UNAVAILABLE = (
+    "Live screen and microphone hints need a Gemini Live model that replies only in text. "
+    "None is available in Guide. Ask a written question instead."
+)
+DEFAULT_HINTS_PROVIDER = GEMINI_WRITTEN
 HINTS_CAPABILITY = "realtime.hints.v1"
-WRITTEN_PROVIDER = "gemini:gemini-3.5-flash-lite"
+WRITTEN_PROVIDER = GEMINI_WRITTEN
 WRITTEN_URL = "https://generativelanguage.googleapis.com/v1beta/models/" + WRITTEN_PROVIDER.split(":")[1] + ":generateContent"
 TEXT_HINT_CAPABILITY = "realtime.hints.text.v1"
 
@@ -131,7 +138,7 @@ def _sanitize_hint_text(
 
 def _parse_provider_route(provider: str) -> tuple[str, str]:
     if not isinstance(provider, str) or ":" not in provider:
-        raise HintsConsentError("Provider route must be 'vendor:model' (e.g. 'gemini:gemini-2.5-flash')")
+        raise HintsConsentError("Provider route must be 'vendor:model'")
     vendor, model = provider.split(":", 1)
     vendor = vendor.strip().lower()
     model = model.strip()
@@ -187,6 +194,8 @@ class RealtimeHintsConfig:
         if not self.explicit_consent:
             raise HintsConsentError("Explicit user consent is required to start realtime hints")
         vendor, model = _parse_provider_route(self.provider)
+        if f"{vendor}:{model}" in UNAVAILABLE:
+            raise HintsConsentError(str(ModelUnavailableError()))
         if self.allow_screen_frames and (
             not self.target_app or not self.scope_id or type(self.window_id) is not int or self.window_id <= 0
             or type(self.display_id) is not int or self.display_id <= 0
@@ -337,6 +346,8 @@ class RealtimeHintsController:
         self._on_error = on_error
 
         self._vendor, self._model = config.validate(local_only=self.egress_policy.local_only_mode)
+        if ws_connector is None and (config.allow_audio_input or config.allow_screen_frames):
+            raise HintsConsentError(MEDIA_HINTS_UNAVAILABLE)
         if transport is not None:
             if not getattr(transport, "text_only", True):
                 raise AudioOutputBlockedError("Realtime hints require a text-only transport")
@@ -614,7 +625,7 @@ class RealtimeHintsController:
             return self.state_payload("ready")
 
         if self._ws_connector is None:
-            raise HintsConsentError("Shared media hints are unavailable without a verified text-output Live route")
+            raise HintsConsentError(MEDIA_HINTS_UNAVAILABLE)
         if url_override is not None:
             # Used for local loopback fixture servers only; still validated by EgressPolicy.
             url = url_override
