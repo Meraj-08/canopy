@@ -45,24 +45,7 @@ from urllib.parse import urlparse
 
 from .provider_routes import Billing, Capability, Identity, ModelOffer, RouteEvidence
 
-try:
-    from .subscription import SubscriptionError, image_mime_type
-except ImportError:  # Standalone before runtime lead's subscription.py is merged
-
-    class SubscriptionError(RuntimeError):  # type: ignore[no-redef]
-        """A provider-independent failure. Details must exclude provider payloads and secrets."""
-
-        def __init__(self, code: str, detail: str) -> None:
-            super().__init__(detail)
-            self.code = code
-            self.detail = detail
-
-    def image_mime_type(image: bytes) -> str | None:
-        if image.startswith(b"\x89PNG\r\n\x1a\n"):
-            return "image/png"
-        if image.startswith(b"\xff\xd8\xff"):
-            return "image/jpeg"
-        return None
+from .subscription import SubscriptionError, image_mime_type
 
 
 ROUTE_ID = "codex-acp"
@@ -380,6 +363,7 @@ def evaluate_rate_limits(payload: Any) -> CodexQuotaAssessment:
     primary_pct: float | None = None
     secondary_pct: float | None = None
     reached = False
+    spend_blocked = False
     saw_valid_window = False
     resets: list[int] = []
 
@@ -394,6 +378,7 @@ def evaluate_rate_limits(payload: Any) -> CodexQuotaAssessment:
             reached = True
         if bucket.get("spendControlReached") is True:
             reached = True
+            spend_blocked = True
 
         p_pct = _parse_used_percent(bucket.get("primary"))
         s_pct = _parse_used_percent(bucket.get("secondary"))
@@ -432,7 +417,8 @@ def evaluate_rate_limits(payload: Any) -> CodexQuotaAssessment:
         primary_used_percent=primary_pct,
         secondary_used_percent=secondary_pct,
         rate_limit_reached=reached,
-        reset_at=max(resets, default=None),
+        # A window reset cannot establish when a separate spend block clears.
+        reset_at=None if spend_blocked else max(resets, default=None),
     )
 
 
@@ -1291,7 +1277,8 @@ class CodexSubscriptionAdapter:
             )
         if evidence.quota_available is not True:
             code = "quota_exhausted" if evidence.quota_available is False else "quota_unknown"
-            raise SubscriptionError(code, "Codex included subscription quota is not available.")
+            raise SubscriptionError(code, "Included subscription quota is not available.",
+                                    reset_at=evidence.reset_at)
 
         matching_offers = [offer for offer in evidence.models if offer.model == model]
         if len(matching_offers) != 1 or not matching_offers[0].exact_model:
