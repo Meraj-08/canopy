@@ -7,7 +7,7 @@ enum PipWatchIntent: Equatable, Sendable {
     case globalStop
 
     static var isEnabled: Bool {
-        ProcessInfo.processInfo.environment["CANOPY_PIP_WATCH_INTENT"] == "1"
+        ProcessInfo.processInfo.environment["CANOPY_PIP_WATCH_INTENT"] != "0"
     }
 
     /// Use only for locally submitted text or speech the user has reviewed.
@@ -35,6 +35,8 @@ enum PipWatchIntent: Equatable, Sendable {
         for (kind, english, hindi) in [
             (PipWatchKind.export, "export", "एक्सपोर्ट"),
             (.download, "download", "डाउनलोड"),
+            (.upload, "upload", "अपलोड"),
+            (.render, "render", "रेंडर"),
             (.build, "build", "बिल्ड"),
         ] {
             if let outcome = englishOutcome(phrase, job: english) {
@@ -73,7 +75,7 @@ enum PipWatchIntent: Equatable, Sendable {
     }
 
     private static func hindiOutcome(_ phrase: String, job: String) -> PipWatchNotification? {
-        for prefix in ["", "अगर ", "यदि "] {
+        for prefix in ["", "अगर ", "यदि ", "जब "] {
             for reply in ["तो मुझे बताना", "तो मुझे बताओ", "तो बताना"] {
                 if ["फेल हो जाए", "विफल हो जाए"].contains(where: {
                     phrase == "\(prefix)\(job) \($0) \(reply)"
@@ -120,7 +122,7 @@ enum PipWatchIntent: Equatable, Sendable {
         let words = Set(phrase.split { character in
             character.isWhitespace || character.isPunctuation
         })
-        guard !words.isDisjoint(with: ["export", "download", "build", "एक्सपोर्ट", "डाउनलोड", "बिल्ड"]) else {
+        guard !words.isDisjoint(with: ["export", "download", "build", "upload", "render", "अपलोड", "रेंडर", "एक्सपोर्ट", "डाउनलोड", "बिल्ड"]) else {
             return false
         }
         return ["watch ", "monitor ", "keep an eye on ", "can you watch ",

@@ -15,6 +15,7 @@ import os
 import secrets
 import sys
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -171,6 +172,21 @@ class TestConsentAndPolicyGates(unittest.TestCase):
         self.assertEqual(parsed["kind"], "error")
         self.assertEqual(parsed["code"], 429)
         self.assertFalse(parsed["playback_allowed"])
+
+
+class GuideAvailability(unittest.IsolatedAsyncioTestCase):
+    async def test_written_default_never_opens_live_media(self):
+        self.assertEqual(DEFAULT_HINTS_PROVIDER, WRITTEN_PROVIDER)
+        config = RealtimeHintsConfig(enabled=True, explicit_consent=True, allow_cloud=True)
+        ctrl = RealtimeHintsController(config)
+        with self.assertRaisesRegex(HintsConsentError, "Ask a written question"):
+            await ctrl.start()
+        config = replace(config, allow_audio_input=True)
+        with self.assertRaisesRegex(HintsConsentError, "Ask a written question"):
+            RealtimeHintsController(config)
+        config = replace(config, provider="gemini:gemini-2.5-flash")
+        with self.assertRaisesRegex(HintsConsentError, "Choose a new model"):
+            RealtimeHintsController(config)
 
 
 class TestRealtimeHintsLoopbackProductionPath(unittest.IsolatedAsyncioTestCase):
@@ -869,7 +885,7 @@ class TestWrittenQuestion(unittest.IsolatedAsyncioTestCase):
             _, event = await self.connect(**invalid)
             self.assertEqual(event.type, "error")
         for invalid in ({"explicit_consent": False}, {"allow_cloud": False}, {"provider": "other"},
-                        {"allow_screen_frames": True}, {"explicit_consent": 1}, {"provider": DEFAULT_HINTS_PROVIDER}):
+                        {"allow_screen_frames": True}, {"explicit_consent": 1}, {"provider": "gemini:gemini-2.5-flash"}):
             ws, created = await self.connect()
             await ws.send(Envelope("realtime.hints.start", {**self.start, **invalid}, session=created.session).to_json())
             self.assertEqual(Envelope.from_json(await asyncio.wait_for(ws.recv(), 2)).type, "realtime.error")
@@ -963,6 +979,27 @@ class TestWrittenQuestion(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.brain.sessions[sid].tasks)
         self.assertIsNone(self.brain.sessions[sid].review)
         self.assertEqual(len(self.requests), 1)
+
+    async def test_secret_question_stops_before_turn_and_network(self):
+        from canopy_brain.safety import PrivacyShield
+        with patch.object(RealtimeHintsController, "begin_turn") as begin:
+            for text in ("type 4111 1111 1111 1111", "type card 4111 1111 1111 1111 please",
+                         "my password is sample", "Your code is\n123456"):
+                ws, sid = await self.ready()
+                await ws.send(Envelope("realtime.hints.text", {"text": text}, session=sid).to_json())
+                reply = Envelope.from_json(await asyncio.wait_for(ws.recv(), 2))
+                self.assertEqual(reply.type, "realtime.error")
+                self.assertEqual(reply.data, dict(code="question_rejected", message=PrivacyShield.REQUEST_BLOCKED))
+                self.assertFalse(self.brain.sessions[sid].tasks)
+            begin.assert_not_called()
+        self.assertFalse(self.requests)
+
+    async def test_secret_answer_withholds_all_text_before_clipping(self):
+        self.parts = [{"text": "Public context " * 25}, {"text": "password: sample"}]
+        ws, sid = await self.ready()
+        await ws.send(Envelope("realtime.hints.text", {"text": "Where is Export?"}, session=sid).to_json())
+        reply = Envelope.from_json(await asyncio.wait_for(ws.recv(), 2))
+        self.assertEqual(reply.data.get("text"), "Pip withheld a hint that may contain private information.")
 
     async def test_question_limit_and_no_partial_authorization(self):
         for invalid in ("", "x" * 513, "a\nb", 1, None):

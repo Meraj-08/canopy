@@ -1,0 +1,735 @@
+import Foundation
+
+/// The native, final risk decision for one input. It reads only facts taken
+/// from Accessibility on this Mac. Nothing a planner writes is an argument
+/// here, so model text can never lower a result. Unknown means ask.
+enum ActionRisk: Equatable, Sendable {
+    case run
+    case ask(String)
+    case refuse(String)
+
+    private var rank: Int {
+        switch self {
+        case .run: 0
+        case .ask: 1
+        case .refuse: 2
+        }
+    }
+
+    /// Combine two opinions. The stricter one always wins.
+    func raised(to other: Self) -> Self { other.rank > rank ? other : self }
+
+    var asks: Bool { if case .ask = self { true } else { false } }
+}
+
+/// What the Mac reports about one control. Labels are untrusted text: they
+/// can raise the risk from any attribute, but only the visible title or
+/// description can match a known reversible action.
+struct RiskControl: Equatable, Sendable {
+    enum Surface: Equatable, Sendable { case window, dialog, menu }
+
+    var role: String
+    var subrole = ""
+    /// Title, or description when there is no title.
+    var label = ""
+    /// Every other readable name: description, help and identifier.
+    var hints: [String] = []
+    var bundle = ""
+    var surface = Surface.window
+    var web = false
+    var isDefault = false
+    var secure = false
+    /// A credential or privacy word on a control that takes no text.
+    var sensitiveWord = false
+    var url: String?
+    /// The address of the page that holds this control.
+    var page: String?
+    var form = Form.unknown
+    /// Native structure shows that a press only selects a tab or opens a section.
+    var proven = false
+    /// An editable field: the executor only gives it the keyboard focus.
+    var focusOnly = false
+    /// The pop-up button a choice belongs to.
+    var choiceOf = ""
+    /// An internal name. It can raise a risk but does not name a field for a person.
+    var identifier = ""
+
+    /// Where a page button sits. Pages do not always publish their forms.
+    enum Form: Equatable, Sendable {
+        case unknown
+        /// No published form up to the page, and no input control near the button.
+        /// A page can still submit a form it does not publish.
+        case outside
+        case inside
+        /// A published search landmark with one text field and one button.
+        case search
+    }
+    /// The item sits in the app's own menu bar, below this heading.
+    var menuBar: String?
+    /// The item is a choice inside a pop-up button.
+    var isChoice = false
+}
+
+extension ActionRisk {
+    // MARK: - Untrusted label text
+
+    /// Compatibility forms, case, accents, nukta and invisible characters do
+    /// not change the meaning of a label, so they must not change its risk.
+    static func normalized(_ text: String) -> String {
+        var out = String.UnicodeScalarView()
+        for scalar in text.decomposedStringWithCompatibilityMapping.unicodeScalars {
+            switch scalar.value {
+            case 0x0300...0x036F, 0x093C: continue
+            case 0x0901: out.append("\u{0902}")
+            default:
+                if scalar.properties.generalCategory == .format || scalar.properties.isDefaultIgnorableCodePoint { continue }
+                out.append(scalar)
+            }
+        }
+        return String(out).lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    private static func isWord(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.properties.generalCategory {
+        case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter,
+             .decimalNumber, .nonspacingMark, .spacingMark: true
+        default: false
+        }
+    }
+
+    /// Words of a label. "deleteButton" yields delete and button as well.
+    static func words(_ text: String) -> [String] {
+        var spaced = ""
+        var previous: Character?
+        for character in text {
+            if let previous, previous.isLowercase, character.isUppercase { spaced.append(" ") }
+            spaced.append(character)
+            previous = character
+        }
+        func split(_ value: String) -> [String] {
+            normalized(value).unicodeScalars.split { !isWord($0) }.map { String(String.UnicodeScalarView($0)) }
+        }
+        let plain = split(text), camel = split(spaced)
+        return plain == camel ? plain : plain + camel
+    }
+
+    /// Lookalike letters, hidden characters and spaced-out words can disguise
+    /// a label. Never treat one as recognized.
+    static func disguised(_ text: String) -> Bool {
+        func script(_ value: UInt32) -> Int? {
+            switch value {
+            case 0x41...0x5A, 0x61...0x7A, 0xC0...0x24F, 0x1E00...0x1EFF: 0
+            case 0x900...0x97F: 1
+            case 0x370...0x3FF, 0x1F00...0x1FFF: 2
+            case 0x400...0x52F: 3
+            default: nil
+            }
+        }
+        let compatible = text.precomposedStringWithCompatibilityMapping
+        let hindi = compatible.unicodeScalars.contains { script($0.value) == 1 }
+        for scalar in text.unicodeScalars {
+            if scalar.properties.generalCategory == .control { return true }
+            guard scalar.properties.generalCategory == .format || scalar.properties.isDefaultIgnorableCodePoint else { continue }
+            // Joiners are ordinary spelling in Devanagari. Emoji use a variation selector.
+            if (scalar.value == 0x200C || scalar.value == 0x200D) && hindi || scalar.value == 0xFE0F { continue }
+            return true
+        }
+        var single = 0
+        for word in compatible.unicodeScalars.split(whereSeparator: { !isWord($0) }) {
+            var scripts = Set<Int>()
+            for scalar in word {
+                if let known = script(scalar.value) { scripts.insert(known) }
+                else if scalar.properties.isAlphabetic { return true } // A script these rules cannot read.
+            }
+            if scripts.count > 1 || scripts.contains(2) || scripts.contains(3) { return true }
+            single = word.count == 1 && word.first?.properties.isAlphabetic == true ? single + 1 : 0
+            if single >= 3 { return true }
+        }
+        return false
+    }
+
+    private struct Danger {
+        let reason: String
+        var exact: Set<String> = []
+        var stems: [String] = []
+
+        func matches(_ word: String) -> Bool {
+            // Scalars, not characters: a Devanagari vowel sign joins the last
+            // letter of the stem, so a character prefix would never match.
+            exact.contains(word) || stems.contains { word.unicodeScalars.starts(with: $0.unicodeScalars) }
+        }
+    }
+
+    // English, Hindi and Hinglish. A missing word is still safe for buttons,
+    // because unknown button labels ask. The list matters most for links,
+    // checkboxes, menus and the Show/Hide rule.
+    private static let dangers: [Danger] = [
+        Danger(reason: "This may delete or discard something.",
+               exact: ["trash", "bin", "clear", "discard", "reset", "wipe", "format", "empty", "cut", "band",
+                       "revert", "overwrite", "replace", "archive", "end", "leave", "unlink", "unpair", "डिलिट"],
+               stems: ["deactiv", "disconnect", "delet", "remov", "eras", "destroy", "purg", "terminat", "eliminar", "borrar", "supprim",
+                       "effacer", "loschen", "excluir", "apagar", "hata", "mita", "nikal", "khali", "radd", "cancel",
+                       "हटा", "मिटा", "डिलीट", "निकाल", "खाली", "रद्द", "बंद", "रीसेट", "साफ"]),
+        Danger(reason: "This may spend or move money.",
+               exact: ["pay", "pays", "paid", "paypal", "payment", "payments", "buy", "order", "orders", "donate",
+                       "upi", "wire", "bid", "tip", "rent", "invest", "pagar", "comprar", "payer", "acheter",
+                       "kaufen", "bezahlen", "paisa", "paise", "पे", "पैसा", "पैसे", "यूपीआई"],
+               stems: ["purchas", "checkout", "transfer", "refund", "withdraw", "subscri", "unsubscri", "book",
+                       "kharid", "khareed", "bhugtan", "jama",
+                       "भुगतान", "पेमेंट", "खरीद", "ऑर्डर", "आर्डर", "ट्रांसफर", "स्थानांतर", "जमा", "सदस्यता", "दान"]),
+        Danger(reason: "This may send or publish something.",
+               exact: ["send", "sends", "sending", "resend", "post", "posts", "tweet", "reply", "share", "forward",
+                       "call", "dial", "apply", "invite", "react", "vote", "report", "enviar", "envoyer", "senden",
+                       "सेंड", "कॉल"],
+               stems: ["submit", "publish", "upload", "broadcast", "announc", "bhej", "sajha",
+                       "भेज", "पोस्ट", "शेयर", "साझा", "प्रकाशित", "सबमिट", "अपलोड", "जवाब", "रिपोर्ट"]),
+        Danger(reason: "This may change who can see or hear something.",
+               exact: ["public", "everyone", "anyone", "location", "visible", "visibility", "unmute", "follow",
+                       "unfollow", "notify", "commit", "push", "sabko", "सबको"],
+               stems: ["लोकेशन", "सार्वजनिक", "sarvajanik"]),
+        Danger(reason: "This may give access or change an account.",
+               exact: ["allow", "grant", "revoke", "trust", "agree", "consent", "login", "logout", "signin",
+                       "signout", "signup", "password", "passcode", "passkey", "pin", "otp", "cvv", "cvc", "secret",
+                       "token", "key", "keys", "credential", "credentials", "block", "unblock", "ban", "deny",
+                       "enable", "disable", "unlock", "admin", "private", "protected", "secure", "incognito", "permission", "permissions", "ओटीपी", "पिन"],
+               stems: ["authori", "authenti", "approv", "accept", "verif", "anumati", "manzoor", "manjoor", "sweekar",
+                       "swikar", "sahmat", "पासवर्ड", "अनुमति", "स्वीकार", "सहमत", "मंजूर", "लॉग", "साइन"]),
+        Danger(reason: "This may change software or stop something.",
+               exact: ["quit", "restart", "shutdown", "sleep", "eject", "kill", "execute", "sudo"],
+               stems: ["install", "uninstall", "updat", "upgrad", "download", "deploy", "merg",
+                       "इंस्टॉल", "अनइंस्टॉल", "अपडेट", "डाउनलोड"]),
+        Danger(reason: "This may confirm a choice that cannot be undone.",
+               exact: ["ok", "okay", "yes", "done", "save", "continue", "proceed", "start", "run", "finish",
+                       "haan", "theek", "हां", "ठीक", "सेव"],
+               stems: ["confirm", "pushti", "पुष्टि", "कन्फर्म", "जारी", "सहेज"])
+    ]
+
+    private static let accessPhrases = ["sign in", "sign out", "sign up", "log in", "log out", "log off", "shut down",
+                                        "turn off", "turn on", "force quit", "do not", "don't"]
+
+    static func danger(in text: String) -> String? {
+        let words = words(text)
+        for danger in dangers where words.contains(where: danger.matches) { return danger.reason }
+        let joined = " " + words.joined(separator: " ") + " "
+        if accessPhrases.contains(where: { joined.contains(" " + $0 + " ") }) || joined.contains(" don t ") {
+            return "This may give access or change an account."
+        }
+        return nil
+    }
+
+    // MARK: - Known reversible actions
+
+    /// Exact whole names. "Back" is known, "Back up now" is not. Every other
+    /// name asks, whatever the role.
+    private static let reversible: Set<String> = names([
+        "back", "go back", "go forward", "previous", "previous page", "next page", "home", "top", "next",
+        "zoom in", "zoom out", "actual size", "zoom to fit", "fit", "full screen", "enter full screen",
+        "exit full screen", "expand", "collapse", "expand all", "collapse all",
+        "more", "more options", "more info", "see more", "see all", "view more", "load more", "read more", "view all",
+        "details", "options", "view options", "filter", "filters", "sort", "sort by", "menu", "main menu", "sidebar", "toolbar",
+        "inspector", "list", "grid", "columns", "icons", "gallery", "list view", "icon view", "column view",
+        "grid view", "gallery view", "today", "day", "week", "month", "year", "search", "find",
+        "play", "pause", "mute",
+        "bold", "italic", "underline", "align left", "align center", "align right", "center", "justify",
+        "bulleted list", "numbered list", "increase indent", "decrease indent", "bigger", "smaller",
+        "undo", "redo", "copy", "select all", "deselect all",
+        "new tab", "new window", "new note", "new document", "new folder", "new message", "compose",
+        "वापस", "पीछे", "पिछला", "और देखें", "अधिक", "अधिक देखें", "विवरण", "विकल्प", "मेनू", "खोज", "खोजें", "अगला", "आगे",
+        "ज़ूम इन", "ज़ूम आउट", "चलाएं", "बोल्ड", "इटैलिक", "पूर्ववत करें", "फिर से करें", "कॉपी", "कॉपी करें",
+        "सभी चुनें", "नया टैब", "नई विंडो", "नया नोट", "नया दस्तावेज़",
+        "wapas", "peeche", "aage", "agla", "aur dekho", "khojo", "khojein", "copy karo", "sab chuno", "naya tab", "nayi window"
+    ]).union(views)
+
+    /// Parts of a window that can be shown and hidden again.
+    private static let views: Set<String> = {
+        let parts = ["toolbar", "sidebar", "status bar", "path bar", "tab bar", "ruler", "grid", "invisibles",
+                     "line numbers", "preview", "bookmarks bar", "favorites bar", "formatting bar", "bookmarks sidebar",
+                     "navigator", "inspector", "thumbnails", "details", "more", "less"]
+        let hindi = ["साइडबार", "टूलबार"], hinglish = ["sidebar", "toolbar"]
+        var labels: [String] = []
+        for part in parts {
+            labels.append("show " + part)
+            labels.append("hide " + part)
+        }
+        for part in hindi {
+            labels.append(part + " दिखाएं")
+            labels.append(part + " छिपाएं")
+        }
+        for part in hinglish {
+            labels.append(part + " dikhao")
+            labels.append(part + " chhupao")
+        }
+        return names(labels)
+    }()
+
+    /// The only page buttons that can run. A page can still lie about a name.
+    private static let pageButtons: Set<String> = names([
+        "back", "go back", "previous page", "next page", "load more", "show more", "show less", "read more", "see more",
+        "view more", "show details", "hide details", "expand", "collapse", "expand all", "collapse all", "play", "pause",
+        "zoom in", "zoom out", "वापस", "और देखें", "अधिक देखें", "wapas", "aur dekho"
+    ])
+
+    /// Names that commonly only lead to another page of the same site.
+    private static let pageLinks: Set<String> = names([
+        "home", "about", "about us", "contact", "contact us", "help", "faq", "docs", "documentation", "blog", "news",
+        "next", "previous", "back", "next page", "previous page", "read more", "see more", "view more", "continue reading",
+        "होम", "मदद", "अगला", "पिछला", "वापस", "और पढ़ें"
+    ])
+
+    /// Pop-up buttons that only change how something is displayed.
+    private static let viewMenus: Set<String> = names([
+        "zoom", "zoom level", "magnification", "scale", "view", "view options", "sort by", "group by", "arrange by",
+        "font size", "text size", "icon size", "thumbnail size"
+    ])
+    private static let viewChoices: Set<String> = names([
+        "small", "medium", "large", "extra large", "page width", "fit width", "fit page", "name", "size", "kind",
+        "date modified", "date created"
+    ])
+
+    /// Menu items whose panel does nothing until it is answered.
+    private static let openers: Set<String> = names([
+        "open", "find", "go to folder", "page setup", "print", "customize toolbar", "export as pdf"
+    ])
+
+    private static func names(_ list: [String]) -> Set<String> { list.reduce(into: []) { $0.insert(normalized($1)) } }
+
+    private static let cancels: Set<String> = names(["cancel", "रद्द करें", "radd karo", "cancel karo"])
+
+    private static let calculatorKeys: Set<String> = [
+        "add", "subtract", "multiply", "divide", "equals", "equal", "percent", "point", "decimal", "decimal point",
+        "all clear", "clear", "change sign", "negate", "delete", "+", "-", "−", "×", "÷", "=", "%", ".", "ac", "c", "+/-", "±"
+    ]
+
+    /// Trailing ellipses and shortcuts do not change what a title names.
+    private static func phrase(_ label: String) -> String {
+        normalized(label).trimmingCharacters(in: CharacterSet(charactersIn: ".… "))
+    }
+
+    static let protectedBundles: Set<String> = [
+        "com.apple.securityagent", "com.apple.loginwindow", "com.apple.usernotificationcenter",
+        "com.apple.universalaccessauthwarn", "com.apple.localauthentication.uiagent",
+        "com.apple.coreservices.uiagent", "com.apple.screensaver.engine", "com.apple.accessibility.universalaccessauthwarn"
+    ]
+    private static let settingsBundles: Set<String> = ["com.apple.systempreferences", "com.apple.systemsettings"]
+    static let terminalBundles: Set<String> = [
+        "com.apple.terminal", "com.googlecode.iterm2", "dev.warp.warp-stable", "net.kovidgoyal.kitty",
+        "com.mitchellh.ghostty", "org.alacritty", "io.alacritty", "com.github.wez.wezterm", "co.zeit.hyper"
+    ]
+
+    private static let developmentBundles = [
+        "com.microsoft.vscode", "com.microsoft.visual-studio", "com.jetbrains.", "com.apple.dt.xcode",
+        "com.google.android.studio", "com.sublimetext.", "com.sublimehq.", "dev.zed.", "com.todesktop.230313mzl4w4u92",
+        "com.cursor.", "com.exafunction.windsurf", "com.vscodium.", "com.visualstudio.code", "com.github.atom",
+        "com.panic.nova", "com.barebones.bbedit", "com.macromates.textmate", "org.eclipse.", "org.vim.",
+        "org.gnu.emacs", "org.neovide.", "org.rstudio.", "com.posit.", "com.google.antigravity"
+    ]
+
+    private static func developmentWarning(_ field: RiskControl) -> String? {
+        let id = field.bundle.lowercased()
+        let shellNames: Set<String> = ["terminal", "shell", "zsh", "bash", "powershell", "xterm", "iterm"]
+        if terminalBundles.contains(where: id.hasPrefix) ||
+            ["com.apple.terminal", "com.termius.", "com.panic.prompt", "com.github.wez.", "co.zeit.hyper",
+             "com.electron.hyper", "org.tabby", "com.fig.", "com.cmuxterm.", "com.mitchellh.ghostty"].contains(where: id.hasPrefix) ||
+            ([field.label, field.identifier] + field.hints).contains(where: { !shellNames.isDisjoint(with: words($0)) }) {
+            return "Text in a terminal can run commands."
+        }
+        let host = field.page.flatMap { URLComponents(string: $0)?.host?.lowercased() }
+        if developmentBundles.contains(where: id.hasPrefix) ||
+            ["vscode.dev", "github.dev", "replit.com", "codesandbox.io", "stackblitz.com"].contains(where: {
+                host == $0 || host?.hasSuffix("." + $0) == true
+            }) {
+            return "This editor may save or run changes automatically."
+        }
+        return nil
+    }
+
+    static func protected(_ bundle: String) -> Bool {
+        bundle.isEmpty || protectedBundles.contains(bundle.lowercased()) ||
+            !CapturePrivacyFilter().allowsWindow(bundleID: bundle)
+    }
+
+    // MARK: - Press
+
+    static func press(_ control: RiskControl) -> Self {
+        let decision = known(control)
+        return control.sensitiveWord ? decision.raised(to: .ask("This mentions a password or private content.")) : decision
+    }
+
+    private static func known(_ control: RiskControl) -> Self {
+        guard !control.secure else { return .refuse("Canopy does not operate secure fields.") }
+        guard !protected(control.bundle) else { return .refuse("Canopy does not operate this app.") }
+        let names = [control.label] + control.hints
+        guard !names.contains(where: AXControlPolicy.humanCheck) else {
+            return .refuse("Complete human verification yourself.")
+        }
+        let label = phrase(control.label)
+        let settings = settingsBundles.contains(control.bundle.lowercased())
+
+        // Window controls carry their meaning in the subrole, not in a title.
+        if control.role == "AXButton", !control.web, control.surface == .window {
+            switch control.subrole {
+            case "AXMinimizeButton", "AXZoomButton", "AXFullScreenButton": return .run
+            case "AXCloseButton": return .ask("Closing this may discard unsaved changes.")
+            default: break
+            }
+        }
+        guard !words(control.label).isEmpty || calculatorKeys.contains(normalized(control.label)) else {
+            return .ask("This control has no readable name.")
+        }
+        if control.bundle == "com.apple.calculator", control.role == "AXButton", control.surface == .window,
+           !control.isDefault || label == "equals" || label == "=",
+           calculatorKeys.contains(normalized(control.label)) || label.utf8.count == 1 && label.utf8.allSatisfy({ (48...57).contains($0) }) {
+            return .run
+        }
+        if control.surface == .dialog, control.role == "AXButton" {
+            if cancels.contains(label), !control.web, !control.isDefault, !names.contains(where: disguised) { return .run }
+            return .ask(names.lazy.compactMap(danger).first ?? "This button answers a dialog.")
+        }
+        guard control.label.count <= 512, !names.contains(where: disguised) else {
+            return .ask("Canopy cannot be sure what this control does.")
+        }
+        if let reason = names.lazy.compactMap(danger).first { return .ask(reason) }
+        guard !control.isDefault else { return .ask("This is the default button and may submit the window.") }
+
+        // An editable field is given the keyboard focus. It is not clicked.
+        if control.focusOnly, ["AXTextField", "AXTextArea", "AXComboBox"].contains(control.role) { return .run }
+        if control.web { return page(control, label: label) }
+
+        switch control.role {
+        case "AXButton", "AXCheckBox":
+            if settings { return .ask("This changes a system setting.") }
+            if (control.role == "AXButton" ? reversible : views).contains(label) { return .run }
+        case "AXTab", "AXDisclosureTriangle":
+            if control.proven { return .run }
+        case "AXRadioButton":
+            if control.proven, control.subrole == "AXTabButton" { return .run }
+        case "AXPopUpButton", "AXMenuButton":
+            if !settings, viewMenus.contains(label) { return .run }
+        case "AXMenuBarItem":
+            return .run
+        case "AXMenuItem":
+            if settings { return .ask("This changes a system setting.") }
+            if control.menuBar.map({ phrase($0) == "apple" }) == true { break }
+            if control.isChoice {
+                let percent = label.hasSuffix("%") && label.dropLast().allSatisfy(\.isNumber) && (2...5).contains(label.count)
+                if viewMenus.contains(phrase(control.choiceOf)), percent || viewChoices.contains(label) || reversible.contains(label) {
+                    return .run
+                }
+                break
+            }
+            if reversible.contains(label) { return .run }
+            if control.menuBar != nil, normalized(control.label).hasSuffix("..."), openers.contains(label) { return .run }
+        default: break
+        }
+        return .ask("Canopy cannot be sure what this control does.")
+    }
+
+    /// The page chooses every role and name here, so a role never helps.
+    private static func page(_ control: RiskControl, label: String) -> Self {
+        if control.role == "AXLink" { return link(control, label: label) }
+        guard control.role == "AXButton" else { return .ask("Canopy cannot be sure what this control does.") }
+        switch control.form {
+        case .outside: if pageButtons.contains(label) { return .run }
+        case .search: if ["search", "खोजें", "खोज"].map(normalized).contains(label) { return .run }
+        case .inside: return .ask("This button is in a form and may submit it.")
+        case .unknown: break
+        }
+        return .ask("Canopy cannot be sure what this control does.")
+    }
+
+    /// Being one of several can only add a question. The context that tells
+    /// them apart is page text and is not consulted here.
+    static func press(_ control: RiskControl, among twins: AXSameLabel?) -> Self {
+        // A page chooses its own rows and roles, so nothing there tells twins apart.
+        guard let twins, !twins.distinct || control.web else { return press(control) }
+        return press(control).raised(to: .ask("Canopy cannot tell this control from another with the same name."))
+    }
+
+    private static let downloads: Set<String> = [
+        "dmg", "pkg", "zip", "exe", "msi", "app", "sh", "command", "jar", "iso", "gz", "tgz", "xip", "deb", "rpm", "mobileconfig"
+    ]
+
+    /// Only a plain move to another page of the same site runs. A link can
+    /// change something on a server, and its label and address are both page text.
+    private static func link(_ control: RiskControl, label: String) -> Self {
+        guard let address = control.url, address.utf8.count <= 2048, let to = URLComponents(string: address),
+              let scheme = to.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = to.host?.lowercased(), !host.isEmpty, to.user == nil, to.password == nil else {
+            return .ask("This link does not open an ordinary web page.")
+        }
+        guard let page = control.page.flatMap({ URLComponents(string: $0) }), page.scheme?.lowercased() == scheme,
+              page.host?.lowercased() == host, page.port == to.port else {
+            return .ask("This link leads to another site.")
+        }
+        let path = to.path.split(separator: "/").map(String.init)
+        if path.isEmpty && to.fragment != nil {
+            return .ask("The page may act on this link.")
+        }
+        guard !downloads.contains(path.last.map { ($0 as NSString).pathExtension.lowercased() } ?? "") else {
+            return .ask("This link may download a file.")
+        }
+        for part in path + [to.fragment ?? ""] {
+            if let reason = danger(in: part) { return .ask(reason) }
+            guard !disguised(part), !opaque(part) else { return .ask("The address of this link does not say what it does.") }
+        }
+        let query = to.queryItems ?? []
+        guard query.isEmpty && (to.query ?? "").isEmpty || query.count == 1 && query[0].name == "page" &&
+                query[0].value.map({ (1...4).contains($0.count) && $0.allSatisfy(\.isNumber) }) == true else {
+            return .ask("The address of this link carries instructions for the site.")
+        }
+        guard (to.fragment ?? "").unicodeScalars.allSatisfy({ isWord($0) || $0 == "-" || $0 == "_" }) else {
+            return .ask("The address of this link carries instructions for the site.")
+        }
+        // A benign label cannot turn an arbitrary endpoint into navigation.
+        let numbered = path.count == 2 && ["page", "article", "articles", "post", "posts"].contains(path[0]) &&
+            (1...8).contains(path[1].count) && path[1].utf8.allSatisfy { (48...57).contains($0) }
+        let documentation = path.count == 2 && path[0] == "docs" &&
+            ["intro", "introduction", "overview", "getting-started", "reference"].contains(path[1])
+        let pagination = query.count == 1 && (path.isEmpty || path == ["news"] || path == ["list"])
+        guard to.percentEncodedPath == to.path, !to.path.contains("//"),
+              path.isEmpty || documentation || numbered || pagination else {
+            return .ask("This address may do more than open a page.")
+        }
+        let number = label.hasPrefix("page ") ? String(label.dropFirst(5)) : label
+        guard pageLinks.contains(label) || (1...4).contains(number.count) && number.allSatisfy(\.isNumber) else {
+            return .ask("Canopy cannot be sure what this link does.")
+        }
+        return .run
+    }
+
+    /// Looks like a token or key, so nobody can read what it stands for.
+    private static func opaque(_ part: String) -> Bool {
+        part.count > 80 || part.split { !$0.isLetter && !$0.isNumber }.contains { word in
+            word.count > 24 || word.count >= 6 && word.contains(where: \.isNumber) && word.contains(where: \.isLetter)
+        }
+    }
+
+    /// A point has no trustworthy name, so it never runs without a question.
+    /// The planner's description is only searched for danger.
+    static func pixel(_ target: RiskControl, described: String) -> Self {
+        guard !target.sensitiveWord else { return .refuse("Canopy does not click images of private content.") }
+        var known = target
+        known.hints.append(described)
+        return Self.ask(danger(in: described) ?? "Canopy cannot read what is at this point.").raised(to: press(known))
+    }
+
+    // MARK: - Text
+
+    private static let credentialFields = [
+        "password", "passcode", "passphrase", "pin", "otp", "cvv", "cvc", "card", "iban", "ssn", "aadhaar", "aadhar",
+        "upi", "secret", "token", "credential", "credentials", "username", "code", "codes", "digit", "digits",
+        "verification", "authentication", "security", "recovery", "seed", "mnemonic", "phrase", "account", "key", "pwd",
+        "passwort", "kennwort", "contraseña", "clave", "código", "passe", "senha", "wachtwoord", "parola", "hasło", "пароль",
+        "पासवर्ड", "पिन", "ओटीपी", "कार्ड", "आधार", "कोड", "खाता"
+    ].map(normalized)
+
+    /// Everything typed here can reach other people before it is submitted.
+    /// Canopy cannot tell whether one document is shared, so it asks for all.
+    private static let liveBundles = [
+        "com.apple.mail", "com.apple.addressbook", "com.apple.reminders", "com.apple.ical",
+        "com.apple.notes", "com.apple.mobilesms", "com.apple.iwork.", "com.microsoft.word", "com.microsoft.excel",
+        "com.microsoft.powerpoint", "com.microsoft.onenote", "com.microsoft.teams", "com.tinyspeck.slackmacgap", "notion.id",
+        "com.figma.desktop", "com.hnc.discord", "net.whatsapp.", "ru.keepcoder.telegram", "org.telegram.", "com.linear",
+        "com.facebook.archon", "org.whispersystems.signal"
+    ]
+    private static let liveSites = [
+        "docs.google.com", "notion.so", "notion.site", "figma.com", "office.com", "office365.com", "sharepoint.com",
+        "live.com", "slack.com", "discord.com", "whatsapp.com", "telegram.org", "messenger.com", "teams.microsoft.com",
+        "coda.io", "miro.com", "quip.com", "dropbox.com", "linear.app", "airtable.com", "etherpad.org", "hackmd.io"
+    ]
+
+    private static func live(_ field: RiskControl) -> Bool {
+        let id = field.bundle.lowercased()
+        if liveBundles.contains(where: id.hasPrefix) { return true }
+        guard let host = field.page.flatMap({ URLComponents(string: $0)?.host?.lowercased() }) else { return false }
+        return liveSites.contains { host == $0 || host.hasSuffix("." + $0) }
+    }
+
+    /// Typed characters stay editable until something submits them. `replaces`
+    /// means existing characters would be lost, which only the user can judge.
+    static func text(_ text: String, into field: RiskControl, replaces: Bool) -> Self {
+        let decision = textDecision(text, into: field, replaces: replaces)
+        let development = developmentWarning(field)
+        guard live(field) || development != nil else { return decision }
+        let reason: String
+        switch decision {
+        case .refuse: return decision
+        case .ask(let detail): reason = detail + " "
+        case .run: reason = ""
+        }
+        let warning = "Others may see this text as soon as it is typed."
+        return .ask(reason + (development.map { $0 + " " } ?? "") + warning +
+                    (replaces ? " This replaces existing text." : ""))
+    }
+
+    private static func textDecision(_ text: String, into field: RiskControl, replaces: Bool) -> Self {
+        guard !field.secure else { return .refuse("Canopy does not type into secure fields.") }
+        guard !protected(field.bundle) else { return .refuse("Canopy does not operate this app.") }
+        guard ["AXTextField", "AXTextArea", "AXComboBox"].contains(field.role) else {
+            return .refuse("Text needs an ordinary editable field.")
+        }
+        guard !text.isEmpty, text.utf16.count <= 8192 else { return .refuse("This text cannot be typed in one step.") }
+        let names = [field.label] + field.hints
+        guard !names.contains(where: AXControlPolicy.humanCheck) else {
+            return .refuse("Complete human verification yourself.")
+        }
+        for scalar in text.unicodeScalars where scalar.properties.generalCategory == .control {
+            guard ["\n", "\r", "\t"].contains(scalar) else { return .refuse("This text contains control characters.") }
+        }
+        // Direction overrides make text read differently from what is typed.
+        if text.unicodeScalars.contains(where: {
+            (0x202A...0x202E).contains($0.value) || (0x2066...0x2069).contains($0.value)
+        }) { return .refuse("This text contains hidden formatting.") }
+        if text.unicodeScalars.contains(where: { ["\n", "\r", "\t", "\u{2028}", "\u{2029}"].contains($0) }) {
+            return .ask("A line break or tab can submit what is typed.")
+        }
+        if names.contains(where: { words($0).contains(where: credentialFields.contains) }) ||
+            PromptInjectionFilter().redactSecrets(text).redactionCount > 0 {
+            return .ask("This looks like a password, code or payment detail.")
+        }
+        // A plain TextEdit document is the one ordinary editor without a name.
+        let document = field.bundle.lowercased() == "com.apple.textedit" && field.role == "AXTextArea" && !field.web
+        guard document || names.contains(where: { $0 != field.identifier && !words($0).isEmpty }) else {
+            return .ask("This field has no readable name.")
+        }
+        if field.web, field.page.flatMap({ URLComponents(string: $0)?.host }) == nil {
+            return .ask("Canopy cannot read which page this field belongs to.")
+        }
+        if settingsBundles.contains(field.bundle.lowercased()), field.subrole != "AXSearchField" {
+            return .ask("This changes a system setting.")
+        }
+        if text.utf16.count > 2048 { return .ask("This is a long piece of text.") }
+        if replaces, !live(field), developmentWarning(field) == nil, field.web || field.subrole != "AXSearchField" { return .ask("This replaces text that is already there.") }
+        return .run
+    }
+
+    // MARK: - Keys
+
+    /// A chord in one spelling, so "command+a" and "cmd+A" get one answer.
+    static func canonicalKeys(_ keys: String) -> String? {
+        guard keys.utf8.count <= 48, MacKeyMapper.parseChord(keys) != nil else { return nil }
+        let parts = keys.lowercased().split(separator: "+").map { $0.trimmingCharacters(in: .whitespaces) }
+        guard var key = parts.last else { return nil }
+        key = ["enter": "return", "esc": "escape", "delete": "backspace"][key] ?? key
+        let modifiers = Set(parts.dropLast().map {
+            ["command": "cmd", "meta": "cmd", "super": "cmd", "opt": "alt", "option": "alt", "control": "ctrl"][$0] ?? $0
+        })
+        return (["ctrl", "alt", "shift", "cmd"].filter(modifiers.contains) + [key]).joined(separator: "+")
+    }
+
+    private static let systemKeys: Set<String> = [
+        "cmd+tab", "shift+cmd+tab", "cmd+space", "alt+cmd+space", "ctrl+space", "ctrl+cmd+space", "ctrl+cmd+q",
+        "shift+cmd+3", "shift+cmd+4", "shift+cmd+5", "shift+cmd+6", "alt+cmd+escape", "shift+cmd+q", "alt+shift+cmd+q"
+    ]
+    private static let textEditors: Set<String> = [
+        "com.apple.textedit", "com.apple.notes", "com.apple.iwork.pages", "com.microsoft.word"
+    ]
+    private static let browsers: Set<String> = [
+        "com.apple.safari", "com.google.chrome", "com.microsoft.edgemac", "com.brave.browser", "org.mozilla.firefox",
+        "company.thebrowser.browser", "com.vivaldi.vivaldi", "com.operasoftware.opera"
+    ]
+
+    static func isBrowser(_ bundle: String) -> Bool {
+        let id = bundle.lowercased()
+        return browsers.contains { id == $0 || id.hasPrefix($0 + ".") } ||
+            ["com.apple.safari", "org.mozilla.", "org.chromium.", "com.duckduckgo.", "org.torproject.", "com.kagi.",
+             "app.zen-browser."].contains(where: id.hasPrefix)
+    }
+
+    static let menuShortcuts: Set<String> = [
+        "cmd+n", "cmd+t", "cmd+f", "cmd+c", "cmd+a", "cmd+g", "shift+cmd+g",
+        "cmd+=", "shift+cmd+=", "cmd+-", "cmd+0", "cmd+z", "shift+cmd+z", "cmd+b", "cmd+i", "cmd+u"
+    ]
+
+    /// `field` is the focused editor, when one is known. `inMenu` is an open
+    /// menu or popover, which Escape only closes.
+    static func shortcut(_ keys: String, bundle: String, field: RiskControl?, inMenu: Bool = false,
+                         inDialog: Bool = false, menuItem: RiskControl? = nil) -> Self {
+        guard let keys = canonicalKeys(keys) else { return .refuse("Unknown shortcut.") }
+        guard !protected(bundle) else { return .refuse("Canopy does not operate this app.") }
+        guard field?.secure != true else { return .refuse("Canopy does not type into secure fields.") }
+        guard !systemKeys.contains(keys) else { return .refuse("Canopy does not use system-wide shortcuts.") }
+        let id = bundle.lowercased()
+        switch keys {
+        case "return":
+            // Only a plain document or a native search box is known not to send.
+            if let field, !field.web, !inDialog {
+                if field.role == "AXTextArea", id == "com.apple.textedit" { return .run }
+                if field.subrole == "AXSearchField" { return .run }
+            }
+            return .ask("Return can send or submit.")
+        case "backspace", "forwarddelete": return .ask("This may delete or discard something.")
+        case "cmd+v": return .ask("Canopy cannot see what would be pasted.")
+        case "cmd+w", "cmd+q": return .ask("Closing this may discard unsaved changes.")
+        case "cmd+s": return .ask("Saving replaces the previous version.")
+        case "escape":
+            return inMenu ? .run : .ask("Escape may discard what is open.")
+        case _ where menuShortcuts.contains(keys):
+            if ["cmd+z", "shift+cmd+z"].contains(keys), field == nil { break }
+            if ["cmd+b", "cmd+i", "cmd+u"].contains(keys), field == nil || !textEditors.contains(id) { break }
+            guard !inMenu, !inDialog, !isBrowser(bundle), field?.web != true,
+                  let item = menuItem, item.bundle == bundle, !item.web, item.role == "AXMenuItem",
+                  item.surface == .menu, item.menuBar != nil else {
+                return .ask("Canopy cannot verify what this shortcut does here.")
+            }
+            return press(item)
+        case "tab", "shift+tab", "pageup", "pagedown", "home", "end":
+            guard !terminalBundles.contains(id) else { break }
+            return .run
+        case "cmd+l", "cmd+[", "cmd+]", "ctrl+tab", "ctrl+shift+tab":
+            if browsers.contains(id) { return .run }
+        default: break
+        }
+        return .ask("Canopy cannot be sure what this shortcut does here.")
+    }
+}
+
+extension ActionRisk {
+    enum Route {
+        case text, button, shortcut, menu, choice, pixel, navigation
+        case activate, newDocument, window, slider, reviewedGesture, visual, inspection
+    }
+
+    /// A peer can narrow the supported actions, never opt out of risk checks.
+    /// Fixed operations have their own native predicates. No generic key or
+    /// pointer fallback is available when a command fails its predicate.
+    static func route(_ action: DesktopAction, bundle: String, general: Bool, reviewedEdit: Bool = false) -> Route? {
+        guard !protected(bundle), action.args.review == nil ||
+              (general && action.args.review == "required") else { return nil }
+        switch action.kind {
+        case "type", "ax_set": return general || reviewedEdit ? .text : nil
+        case "click", "ax_press": return .button
+        case "menu": return .menu
+        case "press": return .shortcut
+        case "select": return .choice
+        case "focus", "scroll": return .navigation
+        case "pixel_click": return general ? .pixel : nil
+        default: break
+        }
+        guard action.args.review == nil else { return nil }
+        switch action.kind {
+        case "open": return .activate
+        case "new_document": return .newDocument
+        case "move_window", "minimize", "maximize": return .window
+        case "drag": return .slider
+        case "reviewed_click", "reviewed_drag": return .reviewedGesture
+        case "lesson_press", "visual_click": return .visual
+        case "inspect", "verify": return .inspection
+        default: return nil
+        }
+    }
+
+    static func focus(_ control: RiskControl) -> Self {
+        guard control.focusOnly, ["AXTextField", "AXTextArea", "AXComboBox"].contains(control.role),
+              press(control) == .run else { return .refuse("Focus requires an ordinary text field.") }
+        return .run
+    }
+
+    static func slider(_ control: RiskControl) -> Self {
+        guard control.role == "AXSlider", !control.web, !control.secure, !control.sensitiveWord,
+              !control.label.isEmpty, ([control.label] + control.hints).allSatisfy({
+                  danger(in: $0) == nil && !AXControlPolicy.humanCheck(in: $0)
+              }) else { return .refuse("Cannot verify this slider.") }
+        return .run
+    }
+}

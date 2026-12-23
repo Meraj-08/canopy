@@ -60,6 +60,18 @@ struct WindowCaptureScopeTests {
         #expect(scope.match([], filter: filter) == nil)
     }
 
+    @Test func movingNeighborAndOverlayNeverBecomeCaptureTargets() {
+        let filter = CapturePrivacyFilter()
+        for offset in [0.0, 100.0, -50.0] {
+            let neighbor = WindowCaptureScope.Candidate(pid: 12, bundle: "test.neighbor",
+                bounds: frame.offsetBy(dx: offset, dy: 0), layer: 0)
+            let overlay = WindowCaptureScope.Candidate(pid: 13, bundle: "test.overlay",
+                bounds: frame, layer: 8)
+            #expect(scope.match([neighbor, overlay, candidate], filter: filter) == 2)
+            #expect(scope.match([neighbor, overlay], filter: filter) == nil)
+        }
+    }
+
     @Test func targetAndExclusionRulesAreMandatory() {
         let wrongTarget = CapturePrivacyFilter(targetAppBundleID: "com.example.Reader")
         let excluded = CapturePrivacyFilter(excludedBundleIDs: ["COM.EXAMPLE.EDITOR"])

@@ -23,6 +23,7 @@ from typing import Any, AsyncIterator
 
 import httpx
 
+from .egress.catalog import DECISIONS_RATE, MODEL_CATALOG, UNAVAILABLE
 from .egress.policy import EgressPolicy, EgressViolation, LOCAL_VENDORS
 from .provider_routes import Billing, Capability, RouteRequest, select_route
 from . import subscription
@@ -57,20 +58,37 @@ DEFAULT_BASE_URLS: dict[str, str] = {
     "vllm": "http://127.0.0.1:8000/v1",
 }
 
-# Approximate per-1M-token USD pricing for live budget estimation (0.0 for local/fake)
-MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
-    "openai": (2.50, 10.00),
-    "anthropic": (3.00, 15.00),
-    "gemini": (0.15, 0.60),
-    # Standard text rates: https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash-lite#pricing
-    "gemini:gemini-3.5-flash-lite": (0.30, 2.50),
-    "openrouter": (1.50, 6.00),
-    "ollama": (0.0, 0.0),
-    "lmstudio": (0.0, 0.0),
-    "vllm": (0.0, 0.0),
-    "fake": (0.0, 0.0),
-    **dict.fromkeys(subscription.SUBSCRIPTION_ROUTES, (0.0, 0.0)),
-}
+# Endpoint-specific keys keep Decisions output pricing out of planner requests.
+# Never bill a mixed-media stream using a text-only rate.
+_RATES = {entry.spec: entry for entry in MODEL_CATALOG if not entry.realtime}
+_RATES["decisions:" + DECISIONS_RATE.spec] = DECISIONS_RATE
+MODEL_PRICING_PER_1M = {vendor: (0.0, 0.0) for vendor in LOCAL_VENDORS | {"fake"}}
+CACHE_RATES: dict[str, tuple[float, float | None]] = {}
+for _key, _entry in _RATES.items():
+    if _entry.input_usd_per_1m is not None and _entry.output_usd_per_1m is not None:
+        MODEL_PRICING_PER_1M[_key] = (_entry.input_usd_per_1m, _entry.output_usd_per_1m)
+        if _entry.cache_read is not None:
+            CACHE_RATES[_key] = (_entry.cache_read, _entry.cache_write)
+        if _entry.long_context:
+            _, _input, _output, _read, _write = _entry.long_context
+            MODEL_PRICING_PER_1M["long:" + _key] = (_input, _output)
+            CACHE_RATES["long:" + _key] = (_read, _write)
+
+
+def _tier(key: str, inputs: int) -> str:
+    entry = _RATES.get(key)
+    if entry and entry.long_context and inputs > entry.long_context[0]:
+        return "long:" + key
+    return key
+
+
+def _price_key(vendor: str, model: str, role: str = "planner", inputs: int = 0) -> str:
+    if vendor == "fake" or vendor in LOCAL_VENDORS or vendor in subscription.SUBSCRIPTION_ROUTES:
+        return vendor
+    key = f"{vendor}:{model}"
+    if role == "decider" and key == DECISIONS_RATE.spec:
+        key = "decisions:" + key
+    return _tier(key, inputs)
 
 
 def parse_provider_spec(spec: str, *, key_env: str | None = None, base_url: str | None = None) -> ProviderSpec:
@@ -91,6 +109,24 @@ def parse_provider_spec(spec: str, *, key_env: str | None = None, base_url: str 
 
 class BudgetExceededError(RuntimeError):
     pass
+
+
+class InterruptedPlannerReply(RuntimeError):
+    """Partial provider output cannot be retried on another route."""
+
+
+class ModelUnavailableError(BudgetExceededError):
+    code = "model_unavailable"
+
+    def __init__(self):
+        super().__init__("This model is no longer available. Choose a new model in Settings.")
+
+
+class PriceUnknownError(BudgetExceededError):
+    code = "price_unknown"
+
+    def __init__(self):
+        super().__init__("Model cost unknown. Choose a model with a known price.")
 
 
 class ImageRouteError(EgressViolation):
@@ -230,7 +266,7 @@ class BudgetReservation:
             "model": self.model,
             "role": self.role,
             "reserved_usd": round(self.reserved_usd, 6),
-            "actual_usd": round(self.actual_usd, 6),
+            "actual_usd": None if self.vendor in subscription.SUBSCRIPTION_ROUTES else round(self.actual_usd, 6),
             "status": self.status,
             "reason": self.reason,
         }
@@ -244,6 +280,8 @@ class BudgetGuard:
     max_tokens: int = 500_000
     strict_cap: bool = True
     input_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_creation_tokens: int = 0
     output_tokens: int = 0
     spent_usd: float = 0.0
     reserved_usd: float = 0.0
@@ -253,6 +291,9 @@ class BudgetGuard:
     provider_managed_attempts: int = 0
     reservations: list[BudgetReservation] = field(default_factory=list)
     _seq: int = 0
+    price_unknown: bool = False
+    subscription_plan: bool = False
+    provider_managed_plan: bool = False
 
     @staticmethod
     def validate_max_usd(value: float) -> float:
@@ -269,16 +310,21 @@ class BudgetGuard:
             raise ValueError("Token budget must be a nonnegative integer")
 
     def estimate_usd(self, vendor: str, in_tok: int, out_tok: int, *, strict_cap: bool | None = None) -> float:
-        strict = self.strict_cap if strict_cap is None else strict_cap
+        # Subscription quota is gated separately. No API dollars reserved.
+        if vendor in subscription.SUBSCRIPTION_ROUTES:
+            return 0.0
+        if vendor in UNAVAILABLE:
+            raise ModelUnavailableError()
+        vendor = _tier(vendor, in_tok)
         if vendor not in MODEL_PRICING_PER_1M:
-            if strict:
-                raise BudgetExceededError(
-                    f"Unpriceable paid route {vendor!r} blocked under strict budget cap"
-                )
-            in_rate, out_rate = (1.0, 4.0)
-        else:
-            in_rate, out_rate = MODEL_PRICING_PER_1M[vendor]
+            self.price_unknown = True
+            raise PriceUnknownError()
+        in_rate, out_rate = MODEL_PRICING_PER_1M[vendor]
         return (max(0, in_tok) * in_rate + max(0, out_tok) * out_rate) / 1_000_000.0
+
+    def check_api_price(self) -> None:
+        if self.price_unknown:
+            raise PriceUnknownError()
 
     def check_before_call(self) -> None:
         committed = self.spent_usd + self.reserved_usd
@@ -299,9 +345,13 @@ class BudgetGuard:
         model: str = "",
         role: str = "planner",
     ) -> BudgetReservation:
-        route = f"{vendor}:{model}"
-        pricing = route if route in MODEL_PRICING_PER_1M else vendor
+        if vendor not in LOCAL_VENDORS and vendor not in subscription.SUBSCRIPTION_ROUTES:
+            self.check_api_price()
+        pricing = _price_key(vendor, model, role, max_in_tok)
         est_usd = self.estimate_usd(pricing, max_in_tok, max_out_tok)
+        # Never count on a hit. Reserve up to the full input at the write rate.
+        if pricing in CACHE_RATES and (write := CACHE_RATES[pricing][1]) is not None:
+            est_usd += max(0, max_in_tok) * (write - MODEL_PRICING_PER_1M[pricing][0]) / 1_000_000
         est_tok = max(0, max_in_tok) + max(0, max_out_tok)
         committed_usd = self.spent_usd + self.reserved_usd
         if est_usd > 0 and (committed_usd + est_usd > self.max_usd + 1e-12):
@@ -334,14 +384,27 @@ class BudgetGuard:
         self.reservations.append(res)
         return res
 
-    def settle(self, res: BudgetReservation, in_tok: int, out_tok: int) -> None:
+    def settle(self, res: BudgetReservation, in_tok: int, out_tok: int,
+               cache_read: int = 0, cache_creation: int = 0) -> None:
         if res.status != "pending":
             return
+        if (type(cache_read) is not int or type(cache_creation) is not int
+                or min(cache_read, cache_creation) < 0 or cache_read + cache_creation > in_tok):
+            self.mark_usage_unknown(res)
+            return
+        pricing = _price_key(res.vendor, res.model, res.role, in_tok)
+        read_rate, write_rate = CACHE_RATES.get(pricing, (None, None))
+        if (cache_read and read_rate is None) or (cache_creation and write_rate is None):
+            self.price_unknown = True
+            self.mark_usage_unknown(res)
+            return
+        ordinary = in_tok - cache_read - cache_creation
+        actual = self.estimate_usd(pricing, ordinary, out_tok)
+        actual += (cache_read * (read_rate or 0) + cache_creation * (write_rate or 0)) / 1_000_000
+        self.cache_read_tokens += cache_read
+        self.cache_creation_tokens += cache_creation
         self.reserved_usd = max(0.0, self.reserved_usd - res.reserved_usd)
         self.reserved_tokens = max(0, self.reserved_tokens - res.reserved_tokens)
-        route = f"{res.vendor}:{res.model}"
-        pricing = route if route in MODEL_PRICING_PER_1M else res.vendor
-        actual = self.estimate_usd(pricing, in_tok, out_tok, strict_cap=False)
         self.calls += 1
         self.input_tokens += max(0, in_tok)
         self.output_tokens += max(0, out_tok)
@@ -373,27 +436,39 @@ class BudgetGuard:
         res.reason = "usage_unavailable"
 
     def record(self, vendor: str, in_tok: int, out_tok: int) -> None:
+        self.spent_usd += self.estimate_usd(vendor, in_tok, out_tok)
         self.calls += 1
         self.input_tokens += max(0, in_tok)
         self.output_tokens += max(0, out_tok)
-        in_rate, out_rate = MODEL_PRICING_PER_1M.get(vendor, (1.0, 4.0))
-        self.spent_usd += (in_tok * in_rate + out_tok * out_rate) / 1_000_000.0
 
     def report(self) -> dict[str, Any]:
+        # Preserve known API charges if a session also used a subscription.
+        plan_only = self.subscription_plan and not (self.spent_usd or self.reserved_usd)
+        basis = "estimate"
+        if self.price_unknown and not (plan_only and self.provider_managed_plan):
+            basis = "unknown"
+        elif self.provider_managed_plan or self.provider_managed_attempts:
+            basis = "plan, extra charges possible"
+        elif plan_only:
+            basis = "included in your plan"
         unknown = [r for r in self.reservations if r.status in {"failed_pending", "usage_pending"}]
         return {
             "calls": self.calls,
             "failed_attempts": self.failed_attempts,
             "provider_managed_attempts": self.provider_managed_attempts,
             "input_tokens": self.input_tokens,
+            "ordinary_input_tokens": self.input_tokens - self.cache_read_tokens - self.cache_creation_tokens,
+            "cache_read_input_tokens": self.cache_read_tokens,
+            "cache_creation_input_tokens": self.cache_creation_tokens,
             "output_tokens": self.output_tokens,
+            # ProtocolV2.BudgetReport requires a number. cost_basis describes its scope.
             "spent_usd": round(self.spent_usd, 6),
             "reserved_usd": round(self.reserved_usd, 6),
             "pending_reservations": len(unknown) + sum(r.status == "pending" for r in self.reservations),
             "unknown_usage_reservations": len(unknown),
             "unknown_usage_reserved_usd": round(sum(r.reserved_usd for r in unknown), 6),
             "unknown_usage_reserved_tokens": sum(r.reserved_tokens for r in unknown),
-            "cost_basis": "estimate",
+            "cost_basis": basis,
             "cost_scope": "Settled usage and pending reservations use approximate token counts and rates.",
             "billing_verified": False,
             "quota_verified": False,
@@ -589,7 +664,7 @@ class _SSEAdapter(BaseAdapter):
         system: str = CANOPY_PLANNER_SYSTEM_PROMPT,
         frame_jpeg: bytes | None = None,
         on_fragment: Callable[[str], None] | None = None,
-        on_usage: Callable[[int, int], None] | None = None,
+        on_usage: Callable[[int, int, int, int], None] | None = None,
         before_send: Callable[[], None] | None = None,
     ) -> AsyncGenerator[str, None]:
         url = self.endpoint_url()
@@ -647,9 +722,12 @@ class _SSEAdapter(BaseAdapter):
                 else:
                     raise ValueError("Planner disconnected before completion")
         inputs, outputs = usage.get("input"), usage.get("output")
+        read, creation = usage.get("read", 0), usage.get("creation", 0)
         if (on_usage and type(inputs) is int and inputs > 0
-                and type(outputs) is int and outputs > 0):
-            on_usage(inputs, outputs)
+                and type(outputs) is int and outputs > 0
+                and type(read) is int and type(creation) is int
+                and min(read, creation) >= 0 and read + creation <= inputs):
+            on_usage(inputs, outputs, read, creation)
         if tail.strip():
             _check_no_nested_tool_line(tail)
             yield tail.strip()
@@ -690,6 +768,9 @@ class OpenAICompatibleAdapter(_SSEAdapter):
         }
         if self.spec.vendor == "openai" and self.endpoint_url() == f"{DEFAULT_BASE_URLS['openai']}/chat/completions":
             payload["stream_options"] = {"include_usage": True}
+            if self.spec.full_name in _RATES:
+                payload.pop("temperature")
+                payload["max_completion_tokens"] = payload.pop("max_tokens")
         return headers, payload
 
     def _decode(self, chunk: dict) -> tuple[str, bool]:
@@ -714,7 +795,10 @@ class OpenAICompatibleAdapter(_SSEAdapter):
             ):
                 usage.clear()
             else:
-                usage.update(input=inputs, output=outputs)
+                details = reported.get("prompt_tokens_details") or {}
+                if isinstance(details, dict):
+                    usage.update(input=inputs, output=outputs, read=details.get("cached_tokens", 0),
+                                 creation=details.get("cache_write_tokens", 0))
 
 
 class AnthropicAdapter(_SSEAdapter):
@@ -732,7 +816,7 @@ class AnthropicAdapter(_SSEAdapter):
             "anthropic-version": "2023-06-01",
             "content-type": "application/json",
         }
-        content: list[dict[str, Any]] = []
+        content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
         if frame_jpeg:
             content.append(
                 {
@@ -744,13 +828,16 @@ class AnthropicAdapter(_SSEAdapter):
                     },
                 }
             )
-        content.append({"type": "text", "text": prompt})
+        # Only static system instructions, never the observation or request.
+        # https://platform.claude.com/docs/en/build-with-claude/prompt-caching
+        cacheable = (system and self.spec.full_name in CACHE_RATES
+                     and self.endpoint_url() == "https://api.anthropic.com/v1/messages")
         payload = {
             "model": self.spec.model,
             "max_tokens": _MAX_OUTPUT_TOKENS,
-            "temperature": 0.0,
             "stream": True,
-            "system": system,
+            "system": [{"type": "text", "text": system,
+                        "cache_control": {"type": "ephemeral", "ttl": "5m"}}] if cacheable else system,
             "messages": [{"role": "user", "content": content}],
         }
         return headers, payload
@@ -773,7 +860,10 @@ class AnthropicAdapter(_SSEAdapter):
                 counts = [reported.get("input_tokens"), reported.get("cache_creation_input_tokens", 0),
                           reported.get("cache_read_input_tokens", 0)]
                 if all(type(count) is int and count >= 0 for count in counts):
-                    usage["input"] = sum(counts)
+                    creation = reported.get("cache_creation") or {}
+                    if (isinstance(creation, dict) and not creation.get("ephemeral_1h_input_tokens")
+                            and creation.get("ephemeral_5m_input_tokens", counts[1]) == counts[1]):
+                        usage.update(input=sum(counts), creation=counts[1], read=counts[2])
         elif chunk.get("type") == "message_delta" and isinstance(reported := chunk.get("usage"), dict):
             usage["output"] = reported.get("output_tokens")
 
@@ -802,7 +892,7 @@ class GeminiAdapter(_SSEAdapter):
         payload = {
             "system_instruction": {"parts": [{"text": system}]},
             "contents": [{"role": "user", "parts": parts}],
-            "generationConfig": {"temperature": 0.0, "maxOutputTokens": _MAX_OUTPUT_TOKENS},
+            "generationConfig": {"maxOutputTokens": _MAX_OUTPUT_TOKENS},
         }
         return {"x-goog-api-key": key}, payload
 
@@ -823,7 +913,8 @@ class GeminiAdapter(_SSEAdapter):
         reported = chunk.get("usageMetadata")
         if isinstance(reported, dict):
             inputs, total = reported.get("promptTokenCount"), reported.get("totalTokenCount")
-            usage.update(input=inputs, output=total - inputs if type(inputs) is int and type(total) is int else None)
+            usage.update(input=inputs, read=reported.get("cachedContentTokenCount", 0),
+                         output=total - inputs if type(inputs) is int and type(total) is int else None)
 
 
 class SubscriptionPlannerAdapter(BaseAdapter):
@@ -846,7 +937,9 @@ class SubscriptionPlannerAdapter(BaseAdapter):
         readiness = select_route(request, evidence)
         if readiness.code == "quota_unavailable":
             code = "quota_exhausted" if evidence.quota_available is False else "quota_unknown"
-            raise subscription.SubscriptionError(code, readiness.detail)
+            raise subscription.SubscriptionError(
+                code, readiness.detail, reset_at=getattr(evidence, "reset_at", None)
+            )
         if not readiness.ready and readiness.acp_config is None:
             raise subscription.SubscriptionError(readiness.code, readiness.detail)
 
@@ -952,6 +1045,8 @@ class ModelRouter:
         self.subscription_audit = subscription_audit
         self._task_route: ContextVar[int | None] = ContextVar("task_route", default=None)
         self.budget = budget or BudgetGuard()
+        self.budget.subscription_plan = self.has_subscription
+        self.budget.provider_managed_plan = subscription_provider_billing is not None
         self.egress = egress if egress is not None else EgressPolicy(local_only_mode=local_only)
         if local_only:
             self.egress.local_only_mode = True
@@ -963,8 +1058,21 @@ class ModelRouter:
         self.before_planner_turn: Callable[[], Awaitable[None]] | None = None
         self.on_planner_success: Callable[[str], Awaitable[None]] | None = None
 
+    @property
+    def primary_unavailable(self) -> bool:
+        return bool(self.specs and self.specs[0].full_name in UNAVAILABLE)
+
+    @property
+    def primary_price_unknown(self) -> bool:
+        if not self.specs or self.has_subscription:
+            return False
+        primary = self.specs[0]
+        return _price_key(primary.vendor, primary.model) not in MODEL_PRICING_PER_1M
+
     def select_subscription(self, specs: list[ProviderSpec], *, managed_billing: bool = False) -> None:
         self.has_subscription = validate_subscription_chain(specs)
+        self.budget.subscription_plan = self.has_subscription
+        self.budget.provider_managed_plan = managed_billing
         self.specs = specs
         self.adapters = [build_adapter(spec, egress=self.egress) for spec in specs]
         self._circuits = {spec.full_name: _CircuitState() for spec in specs}
@@ -1055,6 +1163,9 @@ class ModelRouter:
         if self.before_planner_turn:
             async with asyncio.timeout_at(deadline):
                 await self.before_planner_turn()
+        # A retired choice requires reselection even if privacy or cooldown would skip it.
+        if self.primary_unavailable:
+            raise ModelUnavailableError()
         if frame_jpeg and self.adapters is not adapters:
             raise ImageRouteError()
         return self._prepared_lines(prompt, system, frame_jpeg, role, on_submit, deadline, snapshot, self.adapters)
@@ -1139,7 +1250,7 @@ class ModelRouter:
             submitted = False
             output_chars = 0
             count = 0
-            usage: tuple[int, int] | None = None
+            usage: tuple[int, int, int, int] | None = None
             managed_billing = index == 0 and self.subscription_provider_billing == adapter.spec.vendor
 
             def before_prompt() -> None:
@@ -1148,6 +1259,8 @@ class ModelRouter:
                 self._validate_adapter(adapter)
                 if self.subscription_snapshot and self.subscription_snapshot() != snapshot:
                     raise EgressViolation("The authorized observation changed during provider discovery.")
+                if not is_subscription and adapter.spec.vendor not in LOCAL_VENDORS:
+                    self.budget.check_api_price()
                 if is_subscription and self.subscription_audit:
                     self.subscription_audit(name, prompt, frame_jpeg is not None)
                 if not is_subscription and on_submit is not None:
@@ -1174,9 +1287,9 @@ class ModelRouter:
                 if output_chars > _MAX_OUTPUT_CHARS:
                     raise ValueError("Planner output too large")
 
-            def record_usage(inputs: int, outputs: int) -> None:
+            def record_usage(inputs: int, outputs: int, read: int, creation: int) -> None:
                 nonlocal usage
-                usage = inputs, outputs
+                usage = inputs, outputs, read, creation
 
             def account() -> None:
                 if usage is not None:
@@ -1280,7 +1393,9 @@ class ModelRouter:
                 # A rejected request can fail over. Never replay a text prefix
                 # or an ambiguous failure while reading a successful response.
                 rejected = isinstance(exc, (httpx.HTTPStatusError, httpx.ConnectError))
-                if count or output_chars or (is_sse and submitted and not rejected):
+                if count or output_chars:
+                    raise InterruptedPlannerReply("Planner failed after partial output") from None
+                if is_sse and submitted and not rejected:
                     raise RuntimeError(f"Planner failed ({type(exc).__name__})") from None
             finally:
                 timing["completed_ns"] = time.monotonic_ns()

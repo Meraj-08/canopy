@@ -24,7 +24,7 @@ final class LiveSessionController: ObservableObject {
     }
 
     func requestWrittenHint(_ question: String, request: UUID) async throws -> String {
-        guard writtenHintsAllowed, await processManager.isRunning,
+        guard allowRequest(question), writtenHintsAllowed, await processManager.isRunning,
               let plan = await processManager.activePlan, !plan.localOnly, plan.isLoopbackHost,
               let token = await processManager.ownerToken, plan.maxSpendUSD.isFinite, plan.maxSpendUSD > 0
         else { throw CancellationError() }
@@ -104,7 +104,7 @@ final class LiveSessionController: ObservableObject {
             case .propose(let kind, let notification, let language):
                 return .offer(kind, notification, language)
             case .clarify:
-                return .explain("Which visible export, build or download should I watch?")
+                return .explain("Which visible export, build, upload, render or download should I watch?")
             case nil: return nil
             }
         }
@@ -130,7 +130,7 @@ final class LiveSessionController: ObservableObject {
 
     @discardableResult
     func submitDraft() -> Bool {
-        guard canSubmitDraft else { return false }
+        guard canSubmitDraft, allowRequest(draft.text) else { return false }
         if reviewedWatchSubmission == nil, activeMode == .drive, reviewUnresolvedDriveIntent() { return false }
         if voiceDraftReview.stage == .editing {
             guard let command = VoiceDraftCommand(draft: draft.text),
@@ -185,14 +185,14 @@ final class LiveSessionController: ObservableObject {
     }
 
     func reviewAppNotes() -> AppNotes.Review? {
-        guard activeMode == .dryRun, !isRunning, canSubmitDraft, !liveEnabled,
+        guard activeMode == .dryRun, !isRunning, canSubmitDraft, allowRequest(draft.text), !liveEnabled,
               reviewedWatchSubmission == nil, !conversations.isPrivate else { return nil }
         return appNotes.review(target: foreground(), goal: draft.text, isPrivate: conversations.isPrivate)
     }
 
     @discardableResult
     func submitDraftWithAppNotes(_ review: AppNotes.Review, selected: Set<UUID>) -> Bool {
-        guard canSubmitDraft else { return false }
+        guard canSubmitDraft, allowRequest(draft.text) else { return false }
         if reviewedWatchSubmission != nil { return submitDraft() }
         guard submitCommand(draft.text, mode: activeMode, notes: (review, selected)) else { return false }
         clearSubmittedDraft()
@@ -233,6 +233,7 @@ final class LiveSessionController: ObservableObject {
 
     private func beginTurn(goal: String, target: DesktopTarget?, mode: BrainExecutionMode,
                            liveVoice: Bool = false, transientReply: Bool = false) -> Bool {
+        guard allowRequest(goal) else { return false }
         targetBundle = target?.bundle
         currentTurn = ConversationTurn(store: conversations, requestID: UUID(), goal: goal,
                                        target: targetBundle, mode: mode, liveVoice: liveVoice, transientReply: transientReply)
@@ -558,7 +559,7 @@ final class LiveSessionController: ObservableObject {
     ) -> ClaudeHandoffPackage? {
         let draftTrimmed = draftGoal.trimmingCharacters(in: .whitespacesAndNewlines)
         let goal = !draftTrimmed.isEmpty ? draftTrimmed : lastGoalText
-        guard !goal.isEmpty, !isRunning, !nativeActionPending, !liveEnabled else { return nil }
+        guard !goal.isEmpty, RequestGuard.allows(goal), !isRunning, !nativeActionPending, !liveEnabled else { return nil }
         let sameRun = goal == lastGoalText
         // Stable across sheet redraws, distinct for a new task or different draft.
         let id = SHA256.hash(data: Data((handoffRunID.uuidString + goal).utf8))
@@ -825,6 +826,7 @@ final class LiveSessionController: ObservableObject {
     @discardableResult
     func sendCommand(_ text: String, mode: BrainExecutionMode) -> Bool {
         if mode == activeMode, PhotoshopLesson.acceptsTypedHandoff(text, waitingForClick: canHandoffLesson) {
+            guard allowRequest(text) else { return false }
             requestLessonHandoff()
             return lessonHandoffRequested
         }
@@ -834,7 +836,10 @@ final class LiveSessionController: ObservableObject {
     private func submitCommand(_ text: String, mode: BrainExecutionMode,
                              notes: (AppNotes.Review, Set<UUID>)?, resuming: LessonSample? = nil,
                              requiredReviewTarget: DesktopTarget? = nil, confirmedResume: Bool = false) -> Bool {
+        guard allowRequest(text) else { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let continuation = trimmed.lowercased() == "resume"
+        if continuation, let pendingCorrection, !allowRequest(pendingCorrection) { return false }
         if notes == nil, resuming == nil, requiredReviewTarget == nil,
            let watch = WatchSubmission.classify(trimmed, mode: mode) {
             switch watch {
@@ -868,13 +873,13 @@ final class LiveSessionController: ObservableObject {
         }
         if let (review, selected) = notes {
             guard mode == .dryRun, !liveEnabled,
-                  appNotes.request(for: review, selected: selected, target: target,
-                                   goal: text, isPrivate: conversations.isPrivate) != nil else {
+                  let assembled = appNotes.request(for: review, selected: selected, target: target,
+                                                   goal: text, isPrivate: conversations.isPrivate) else {
                 draft.notice = "App notes were not sent. Review them again in the intended window."
                 return false
             }
+            guard allowRequest(assembled) else { return false }
         }
-        let continuation = trimmed.lowercased() == "resume"
         let correcting = trimmed.lowercased().hasPrefix("actually,") || trimmed.lowercased().hasPrefix("actually use ")
         let resumeID = showsTaskSteps ? pausedTask : nil
         if continuation || correcting {
@@ -1007,7 +1012,7 @@ final class LiveSessionController: ObservableObject {
                 guard hudVisible != false, boundTarget == target, target == nil || foreground() == target else {
                     throw BrainProtocolError.invalidEnvelope("Target changed before submission")
                 }
-                if localReview && (!voiceDraftPrivacyAllowed || executor?.hasSecureControl != false) {
+                if localReview && (!voiceDraftPrivacyAllowed || executor?.hasSensitiveContent != false) {
                     throw BrainProtocolError.invalidEnvelope("Voice suggestion context changed")
                 }
                 if lessonResume != nil {
@@ -1020,7 +1025,7 @@ final class LiveSessionController: ObservableObject {
                 }
                 let request: String
                 if let (review, selected) = notes {
-                    guard activeMode == .dryRun, !liveEnabled, let executor, !executor.hasSecureControl,
+                    guard activeMode == .dryRun, !liveEnabled, let executor, !executor.hasSensitiveContent,
                           executor.diagnosticObservation(background: false) == target,
                           let reviewedRequest = appNotes.request(for: review, selected: selected, target: foreground(),
                                                                  goal: review.goal, isPrivate: conversations.isPrivate) else {
@@ -1450,7 +1455,7 @@ final class LiveSessionController: ObservableObject {
             // In particular, do not submit the typed command after a failed pair.
             stream?.pause()
             let held = executor.holdCapture()
-            let reason: CaptureInvalidationReason = executor.hasSecureControl
+            let reason: CaptureInvalidationReason = executor.hasSensitiveContent
                 ? .secureControlDetected : .windowAmbiguousOrMissing
             if let voiceQuery {
                 try? await conn.replyToVoiceQuery(voiceQuery, observation: nil)
@@ -2208,7 +2213,7 @@ final class LiveSessionController: ObservableObject {
 
     private func lessonTargetCurrent(_ sample: LessonSample) -> Bool {
         guard let executor, targetIsCurrent, boundTarget?.bundle == sample.bundle, authority?.isActive == true,
-              executor.lessonDocumentID == sample.document, !executor.hasSecureControl,
+              executor.lessonDocumentID == sample.document, !executor.hasSensitiveContent,
               executor.currentCaptureBinding.windowID == sample.window,
               executor.captureGeneration == sample.generation,
               sample.liveControlsMatch({ executor.lessonGuidanceFrame(ref: $0) }),
@@ -2728,6 +2733,7 @@ final class LiveSessionController: ObservableObject {
             executor.gestureConsent = nil
         }
         let previousWrite = authority?.lastWriteTimestamp
+        pipWatch.beforeCommand(action.kind, destination: executor.observedTarget)
         let result = await executor.execute(action, sessionID: sid, mode: activeMode, grant: grant)
         let completed = Date().timeIntervalSince1970
         let lastWrite = gate?.lastWriteTimestamp
@@ -2862,3 +2868,15 @@ final class LiveSessionController: ObservableObject {
         return nil
     }
 }
+
+#if DEBUG
+extension LiveSessionController {
+    func seedPausedRequestForTesting(_ id: UUID, steps: [TaskStep], correction: String?) {
+        drivePause.hold(id)
+        progressConversation = conversations.selectedID
+        progressPrivate = conversations.isPrivate
+        taskSteps = steps
+        pendingCorrection = correction
+    }
+}
+#endif

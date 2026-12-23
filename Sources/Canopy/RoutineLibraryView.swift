@@ -1,10 +1,15 @@
+import CanopyBrainClient
 import AppKit
 import CanopyDesktop
 import SwiftUI
 
 @MainActor
-private final class PromptLibraryModel: ObservableObject {
-    private let prompts = RoutineLibrary(storage: .prompts)
+final class PromptLibraryModel: ObservableObject {
+    private let prompts: RoutineLibrary
+
+    init(prompts: RoutineLibrary = RoutineLibrary(storage: .prompts)) {
+        self.prompts = prompts
+    }
     @Published var saved = [Routine]()
     @Published var originals = [Routine]()
     @Published var unknownFile: Data?
@@ -23,6 +28,10 @@ private final class PromptLibraryModel: ObservableObject {
     }
 
     func save(_ text: String) {
+        guard RequestGuard.allows(name), RequestGuard.allows(text) else {
+            notice = RequestGuard.refusal
+            return
+        }
         do {
             try prompts.save(name: name, source: text)
             name = ""

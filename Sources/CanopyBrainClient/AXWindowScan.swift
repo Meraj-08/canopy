@@ -1,0 +1,218 @@
+import ApplicationServices
+import Foundation
+
+/// How a control that shares its label with others is told apart. The context
+/// is untrusted text for the panel and the planner. It never lowers a risk.
+public struct AXSameLabel: Codable, Sendable, Equatable {
+    /// Place in reading order, from the top. Nil when the frames do not say.
+    public let position: Int?
+    public let count: Int
+    /// The nearest name that belongs to this control and not to its twins.
+    public let context: String?
+    /// False means Canopy cannot tell it from another one, so it always asks.
+    public let distinct: Bool
+
+    var place: String {
+        let place = position.map { "Number \($0) of \(count) with this name, from the top" }
+            ?? "One of \(count) with this name"
+        return place + (context.map { ", in " + ActionConfirmation.quoted($0, limit: 80) } ?? "")
+    }
+}
+
+/// Reads of one Accessibility tree. The executor passes live reads and the
+/// fixtures pass a described window, so both run the same decisions.
+struct AXNodeReader<Node: Hashable> {
+    let text: (Node, String) -> String
+    let frame: (Node) -> CGRect?
+    let parent: (Node) -> Node?
+    let children: (Node, Int) -> (nodes: [Node], status: AXScanStatus)
+    /// The node takes typed text, whatever its role claims. True if unknown.
+    let acceptsText: (Node) -> Bool
+
+    func role(_ node: Node) -> String { text(node, kAXRoleAttribute) }
+
+    func rawLabel(_ node: Node) -> String {
+        let title = text(node, kAXTitleAttribute)
+        return title.isEmpty ? text(node, kAXDescriptionAttribute) : title
+    }
+
+    func path(_ node: Node, through ancestor: Node) -> [Node]? {
+        var current: Node? = node
+        var chain: [Node] = []
+        while let node = current, chain.count < 24, !chain.contains(node) {
+            chain.append(node)
+            if node == ancestor { return chain }
+            current = parent(node)
+        }
+        return nil
+    }
+}
+
+/// What a credential or privacy word on one node means for the window.
+enum AXSensitivity: Equatable {
+    case none
+    /// Only a word on a control that takes no text. That control always asks.
+    case word
+    /// A secure field, or anything that cannot be shown to be harmless.
+    case blocking
+
+    /// Private browsing is recognized by these words, not by a secure field.
+    private static let browsingWords = ["private", "incognito"]
+    /// Controls that can carry such a word without being the protected content.
+    private static let controls: Set<String> = AXTreeCrawler.interactiveRoles
+        .subtracting(["AXTextField", "AXTextArea", "AXComboBox", "AXToolbar"])
+
+    static func of(role: String, subrole: String, title: String, description: String,
+                   bundle: String, acceptsText: () -> Bool) -> Self {
+        let protected = AXTreeCrawler.isSecureField(role: role, subrole: subrole, title: title, descriptionText: description)
+        let names = PromptInjectionFilter().normalize(title + " " + description)
+        guard controls.contains(role) else { return protected ? .blocking : .none }
+        guard protected || AXTreeCrawler.sensitiveRoleHints.contains(where: names.contains) else { return .none }
+        guard title.utf8.count <= 8192, description.utf8.count <= 8192,
+              !AXTreeCrawler.isSecureField(role: role, subrole: subrole, title: "", descriptionText: ""),
+              !(ActionRisk.isBrowser(bundle) && browsingWords.contains(where: (title + " " + description).lowercased().contains)),
+              !acceptsText() else { return .blocking }
+        return .word
+    }
+}
+
+/// One pass over an observed window: what blocks it, which controls it has
+/// and which of them share a name.
+struct AXWindowScan<Node: Hashable> {
+    enum Finding {
+        case blocked(Node)
+        case human(Node)
+        case other(Node)
+        case control(Node)
+    }
+
+    struct Group: Equatable {
+        struct Member: Equatable {
+            let node: Node
+            let role: String
+            let frame: CGRect?
+            let context: String?
+        }
+
+        /// Whether every control was seen. An unseen one could share the name.
+        let complete: Bool
+        /// In tree order, so a changed order is a changed group.
+        let members: [Member]
+
+        func place(of node: Node) -> AXSameLabel? {
+            guard let member = members.first(where: { $0.node == node }), members.count > 1 else { return nil }
+            let others = members.filter { $0.node != node }
+            let frames = members.compactMap(\.frame).filter { !$0.isEmpty }
+            let readable = frames.count == members.count &&
+                !frames.indices.contains { index in frames[..<index].contains(frames[index]) }
+            let position = member.frame.map { mine in
+                1 + frames.filter { ($0.minY, $0.minX) < (mine.minY, mine.minX) }.count
+            }
+            func same(_ other: Member) -> Bool {
+                guard other.role == member.role else { return false }
+                guard let mine = member.context else { return true }
+                return other.context.map(ActionRisk.normalized) == ActionRisk.normalized(mine)
+            }
+            return AXSameLabel(position: readable ? position : nil, count: members.count, context: member.context,
+                               distinct: complete && readable && !others.contains(where: same))
+        }
+    }
+
+    /// In tree order, ending at a human check.
+    private(set) var findings: [Finding] = []
+    private(set) var controls: [Node] = []
+    /// Controls that carry a sensitive word but take no text.
+    private(set) var worded: Set<Node> = []
+    private(set) var groups: [String: Group] = [:]
+    private(set) var blocked = false
+    private(set) var human = false
+
+    /// `general` is false for sessions that keep the older, stricter policy.
+    init(_ traversal: AXTraversal<Node>, root: Node?, bundle: String, general: Bool, reader: AXNodeReader<Node>,
+         label: (Node) -> String, withinBudget: () -> Bool = { true }) {
+        guard let root else { return }
+        var chains: [Node: [Node]] = [:]
+        var visible: [Node] = []
+        for node in traversal.nodes {
+            guard let chain = reader.path(node, through: root) else { continue }
+            chains[node] = chain
+            visible.append(node)
+        }
+        var names: [String: [Node]] = [:]
+        for node in visible {
+            let role = reader.role(node)
+            let title = reader.text(node, kAXTitleAttribute), description = reader.text(node, kAXDescriptionAttribute)
+            let subrole = reader.text(node, kAXSubroleAttribute)
+            let sensitivity: AXSensitivity = general
+                ? .of(role: role, subrole: subrole, title: title, description: description, bundle: bundle,
+                      acceptsText: { reader.acceptsText(node) })
+                : AXTreeCrawler.isSecureField(role: role, subrole: subrole, title: title, descriptionText: description)
+                    ? .blocking : .none
+            guard sensitivity != .blocking else {
+                blocked = true
+                if !human { findings.append(.blocked(node)) }
+                continue
+            }
+            if !human, role == kAXStaticTextRole, AXControlPolicy.humanCheck(in: reader.text(node, kAXValueAttribute))
+                || AXControlPolicy.humanCheck(in: label(node)) {
+                human = true
+                findings.append(.human(node))
+            }
+            guard AXTreeCrawler.interactiveRoles.contains(role) || ["AXScrollArea", "AXScrollBar"].contains(role) else {
+                if !human { findings.append(.other(node)) }
+                continue
+            }
+            controls.append(node)
+            if sensitivity == .word { worded.insert(node) }
+            let name = label(node)
+            if !name.isEmpty { names[name, default: []].append(node) }
+            if !human { findings.append(.control(node)) }
+        }
+        // Secrets and injected instructions in any name still block the window.
+        if controls.contains(where: { !WindowCaptureScope.allowsText(label($0), words: !worded.contains($0)) }) {
+            blocked = true
+        }
+        let texts = visible.filter { reader.role($0) == kAXStaticTextRole }
+        for (name, nodes) in names where nodes.count > 1 {
+            groups[name] = Group(complete: traversal.status == .complete, members: nodes.map { node in
+                .init(node: node, role: reader.role(node), frame: reader.frame(node),
+                      context: general && withinBudget()
+                        ? Self.context(node, named: name, among: nodes, chains: chains, texts: texts, reader: reader) : nil)
+            })
+        }
+    }
+
+    /// Read the window again, for the check right before a press.
+    static func again(_ root: Node, bundle: String, limit: Int, reader: AXNodeReader<Node>, label: (Node) -> String,
+                      withinBudget: () -> Bool = { true }) -> Self {
+        let nodes = AXTraversal.scan([root], limit: limit, withinBudget: withinBudget, children: reader.children)
+        return Self(nodes, root: root, bundle: bundle, general: true, reader: reader, label: label, withinBudget: withinBudget)
+    }
+
+    /// The same controls carry this name, in the same order, places and surroundings.
+    func keeps(_ group: Group, named name: String) -> Bool {
+        !blocked && !human && groups[name] == group
+    }
+
+    /// The nearest usable name on a row, section or form that holds this
+    /// control and none of the others that share its label.
+    private static func context(_ node: Node, named name: String, among nodes: [Node], chains: [Node: [Node]],
+                                texts: [Node], reader: AXNodeReader<Node>) -> String? {
+        func usable(_ text: String) -> String? {
+            let line = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            guard !line.isEmpty, line.count <= 512, ActionRisk.normalized(line) != ActionRisk.normalized(name),
+                  !ActionRisk.words(line).isEmpty, !ActionRisk.disguised(line), !AXControlPolicy.humanCheck(in: line),
+                  WindowCaptureScope.allowsText(line) else { return nil }
+            return String(line.prefix(80))
+        }
+        for ancestor in (chains[node] ?? []).dropFirst() {
+            guard !nodes.contains(where: { $0 != node && chains[$0]?.contains(ancestor) == true }) else { return nil }
+            if let title = usable(reader.rawLabel(ancestor)) { return title }
+            for text in texts where chains[text]?.contains(ancestor) == true && chains[text]?.contains(node) != true {
+                let value = reader.text(text, kAXValueAttribute)
+                if let found = usable(value.isEmpty ? reader.rawLabel(text) : value) { return found }
+            }
+        }
+        return nil
+    }
+}

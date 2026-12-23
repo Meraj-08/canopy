@@ -1,0 +1,290 @@
+import Foundation
+import Testing
+@testable import CanopyBrainClient
+
+/// Fixture apps only. No Accessibility call or input event is made here.
+@MainActor
+struct GeneralActionTests {
+    private final class App {
+        var writes = 0
+        var asked: [String] = []
+        var answer = true
+        var current = true
+        var ready = true
+        var requireVerification = false
+        var risk = ActionRisk.run
+        var effect = GeneralAction.Effect.none
+        var delivery = GeneralAction.Delivery.delivered
+        var onReady: () -> Void = {}
+        var onAsk: () -> Void = {}
+        var onWrite: () -> Void = {}
+    }
+
+    private func action(kind: String = "ax_press", review: String? = nil, expires: Double = 60) throws -> DesktopAction {
+        var args: [String: Any] = [:]
+        if let review { args["review"] = review }
+        let now = Date().timeIntervalSince1970
+        let wire: [String: Any] = ["cmd_id": "c", "kind": kind, "element": 1, "args": args, "permit": [
+            "permit_id": "p", "session_id": "s", "cmd_id": "c", "target_app": "com.example.app",
+            "issued_at": now, "expires_at": now + expires, "frame_seq": 0, "signature": String(repeating: "0", count: 64)
+        ]]
+        return try JSONDecoder().decode(DesktopAction.self, from: JSONSerialization.data(withJSONObject: wire))
+    }
+
+    private func gate() throws -> LiveExecutionAuthority {
+        let gate = LiveExecutionAuthority(mode: .background)
+        try #require(gate.admit(detector: nil))
+        return gate
+    }
+
+    private func run(_ app: App, review: String? = nil, expires: Double = 60, approvals: Bool = true,
+                     gate: LiveExecutionAuthority? = nil) async throws -> DesktopResult {
+        let gate = try gate ?? self.gate()
+        let action = try action(review: review, expires: expires)
+        let revision = try #require(gate.activeRevision)
+        try #require(gate.beginCommand(revision: revision, expiresAt: Date().timeIntervalSince1970 + 60))
+        let result = await GeneralAction.perform(action, authority: gate, risk: app.risk,
+            confirm: approvals ? { app.asked.append($0); app.onAsk(); return app.answer } : nil,
+            current: { app.current }, recheck: { app.risk },
+            ready: { app.onReady(); return app.ready }, requireVerification: app.requireVerification,
+            write: { app.writes += 1; app.onWrite(); return app.delivery }, effect: { app.effect },
+            evidence: "Pressed.", timing: .init(settle: .milliseconds(60), interval: .milliseconds(10)))
+        return gate.endCommand(result)
+    }
+
+    @Test func targetChangesDuringLayerScan() async throws {
+        let app = App()
+        app.onReady = { [weak app] in app?.current = false }
+        let result = try await run(app)
+        #expect(result.retryable && result.message.contains("window changed"))
+        #expect(result.dispatchCertainty == .notSent && app.writes == 0)
+    }
+
+    @Test func riskChangesDuringLayerScan() async throws {
+        let app = App()
+        app.onReady = { [weak app] in app?.risk = .ask("Delete?") }
+        let result = try await run(app)
+        #expect(result.retryable && result.message.contains("window changed"))
+        #expect(result.dispatchCertainty == .notSent && app.writes == 0)
+    }
+
+    @Test func focusMovesDuringFinalMenuRead() async throws {
+        let app = App(), gate = try gate()
+        let revision = try #require(gate.activeRevision)
+        try #require(gate.beginCommand(revision: revision, expiresAt: Date().timeIntervalSince1970 + 60))
+        var reads = 0
+        let result = await GeneralAction.perform(try action(kind: "press"), authority: gate, risk: .run,
+            confirm: nil, current: { app.current }, recheck: {
+                reads += 1
+                if reads == 2 { app.current = false }
+                return .run
+            }, write: { app.writes += 1; return .delivered }, effect: { .none }, evidence: "Pressed.")
+        #expect(gate.endCommand(result).dispatchCertainty == .notSent)
+        #expect(app.writes == 0)
+    }
+
+    @Test func expiredEditLeaseCannotWriteAfterApproval() async throws {
+        let app = App()
+        app.risk = .ask("Replace text?")
+        app.onAsk = { [weak app] in app?.ready = false }
+        let result = try await run(app)
+        #expect(app.asked.count == 1 && app.writes == 0)
+        #expect(!result.ok && result.dispatchCertainty == .notSent)
+    }
+
+    @Test func reviewedEditRequiresExactReadback() async throws {
+        let app = App()
+        app.requireVerification = true
+        app.effect = .changed
+        let result = try await run(app)
+        #expect(app.writes == 1)
+        #expect(!result.ok && !result.verified)
+    }
+
+    @Test func reversiblePressRunsWithoutAskingAndNeverClaimsProof() async throws {
+        let app = App(), gate = try gate()
+        app.effect = .changed
+        let result = try await run(app, gate: gate)
+        #expect(app.asked.isEmpty)
+        #expect(app.writes == 1)
+        #expect(result.ok && !result.verified && result.changeObserved)
+        #expect(result.dispatchCertainty == .dispatched)
+        #expect(!gate.hasUnresolvedWrite) // The planner may look again and continue.
+        let wire = result.wire(id: "c")
+        #expect(wire["dispatch_certainty"] as? String == "dispatched")
+        #expect(wire["verified"] as? Bool == false)
+        #expect(wire["change_observed"] as? Bool == true)
+        #expect(DesktopResult.success("x").wire(id: "c")["change_observed"] == nil)
+    }
+
+    @Test func provenStateIsVerified() async throws {
+        let app = App()
+        app.effect = .verified("AX tab selected")
+        let result = try await run(app)
+        #expect(result.verified && result.evidence == "AX tab selected")
+        #expect(result.dispatchCertainty == .observedEffect)
+    }
+
+    @Test func silentReversiblePressIsReportedAsNoChange() async throws {
+        let app = App()
+        let result = try await run(app)
+        #expect(result.dispatchCertainty == .dispatched && !result.changeObserved && !result.verified)
+        #expect(app.writes == 1)
+    }
+
+    @Test func riskyPressAsksOnceAndRunsOnlyWhenAllowed() async throws {
+        let app = App()
+        app.risk = .ask("This may send or publish something.")
+        app.effect = .changed
+        #expect(try await run(app).dispatchCertainty == .dispatched)
+        #expect(app.asked == ["This may send or publish something."])
+        #expect(app.writes == 1)
+
+        app.answer = false
+        let declined = try await run(app)
+        #expect(declined.dispatchCertainty == .notSent && !declined.retryable)
+        #expect(app.writes == 1)
+
+        let silent = try await run(app, approvals: false)
+        #expect(silent.dispatchCertainty == .notSent && app.writes == 1 && app.asked.count == 2)
+    }
+
+    @Test func approvedInputWithNoVisibleChangeStopsAsUncertain() async throws {
+        let app = App(), gate = try gate()
+        app.risk = .ask("This may send or publish something.")
+        let result = try await run(app, gate: gate)
+        #expect(!result.ok && result.dispatchCertainty == .possiblySent)
+        #expect(gate.hasUnresolvedWrite)
+        // Nothing can be written again until a person has looked.
+        #expect(!gate.beginCommand(revision: try #require(gate.activeRevision),
+                                   expiresAt: Date().timeIntervalSince1970 + 60))
+    }
+
+    @Test func timedOutDeliveryIsUncertainUnlessItsOwnEffectIsProven() async throws {
+        let app = App()
+        app.delivery = .unknown
+        for effect in [GeneralAction.Effect.none, .changed] {
+            app.effect = effect
+            #expect(try await run(app).dispatchCertainty == .possiblySent)
+        }
+        app.effect = .verified("AX tab selected")
+        #expect(try await run(app).verified)
+        app.effect = .none
+        app.delivery = .abandoned("Opened and closed the menu.")
+        let closed = try await run(app)
+        #expect(closed.dispatchCertainty == .dispatched && closed.evidence == "Opened and closed the menu.")
+    }
+
+    @Test func refusalNeverAsksAndTheBrainCanOnlyRaiseRisk() async throws {
+        let app = App()
+        app.risk = .refuse("Canopy does not operate secure fields.")
+        for review in [nil, "required"] {
+            #expect(try await run(app, review: review).dispatchCertainty == .notSent)
+        }
+        #expect(app.asked.isEmpty && app.writes == 0)
+
+        app.risk = .run
+        app.effect = .changed
+        _ = try await run(app, review: "required")
+        #expect(app.asked.count == 1 && app.writes == 1)
+
+        app.risk = .ask("Unknown")
+        for value in ["none", "safe", "run", "approved", ""] {
+            #expect(try await run(app, review: value).dispatchCertainty == .notSent)
+        }
+        #expect(app.asked.count == 1 && app.writes == 1)
+    }
+
+    @Test func anythingThatChangesWhileAskingCancelsTheInput() async throws {
+        for change in 0..<4 {
+            let app = App(), gate = try gate()
+            app.risk = .ask("Unknown")
+            app.effect = .changed
+            app.onAsk = {
+                switch change {
+                case 0: app.current = false
+                case 1: app.risk = .ask("This may delete or discard something.")
+                case 2: app.risk = .run // Different is different, even when it looks safer.
+                default: gate.revoke()
+                }
+            }
+            let result = try await run(app, gate: gate)
+            #expect(app.writes == 0)
+            #expect(result.dispatchCertainty == .notSent && !result.retryable)
+        }
+    }
+
+    @Test func expiredPermitAndStopDuringTheInput() async throws {
+        let app = App()
+        app.effect = .changed
+        #expect(try await run(app, expires: -1).dispatchCertainty == .notSent)
+        #expect(app.writes == 0)
+        let gate = try gate()
+        app.onWrite = { gate.revoke() }
+        let stopped = try await run(app, gate: gate)
+        #expect(app.writes == 1 && !stopped.ok && stopped.dispatchCertainty == .possiblySent)
+    }
+
+    @Test func samePressAgainNeedsAnObservedChange() throws {
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let broker = try ExecutionBroker(directory: directory)
+        guard case .accepted(let grant) = try broker.admit(caller: "local", request: "1", body: "goal")
+        else { Issue.record("Expected a fresh grant"); return }
+        func command(_ id: String, kind: String = "ax_press", text: String? = nil) throws -> DesktopAction {
+            let args = text.map { ["text": $0] } ?? [:]
+            var wire: [String: Any] = ["cmd_id": id, "kind": kind, "args": args]
+            if text == nil { wire["element"] = 5 }
+            return try JSONDecoder().decode(DesktopAction.self, from: JSONSerialization.data(withJSONObject: wire))
+        }
+        func consume(_ action: DesktopAction) throws {
+            try broker.consumeDesktopAction(grant, action: action, sessionID: "s", sourceBundle: "com.example.app")
+        }
+        func settle(_ action: DesktopAction, _ result: DesktopResult) {
+            broker.returned(grant, result: result, opensStep: ExecutionBroker.opensStep(action, result))
+        }
+        let next = try command("1")
+        try consume(next)
+        settle(next, .dispatched("Pressed", changed: true))
+        #expect(throws: ExecutionBroker.Failure.self) { try consume(next) } // The same permit never runs twice.
+        let again = try command("2")
+        try consume(again)
+        settle(again, .dispatched("Pressed", changed: false))
+        #expect(throws: ExecutionBroker.Failure.revoked) { try consume(command("3")) }
+
+        let text = try command("4", kind: "type", text: "hello")
+        try consume(text)
+        settle(text, .dispatched("Typed", changed: true))
+        #expect(throws: ExecutionBroker.Failure.revoked) { try consume(command("5", kind: "type", text: "hello")) }
+
+        let other = try command("6", kind: "menu")
+        try consume(other)
+        settle(other, .failure("Unknown"))
+        #expect(broker.status(caller: "local", id: grant.id)?.state == .unresolved)
+        #expect(throws: ExecutionBroker.Failure.revoked) { try consume(command("7", kind: "focus")) }
+    }
+
+    @Test func reviewIsSignedAndAbsentReviewKeepsOldProofs() throws {
+        let plain = try action(), raised = try action(review: "required"), other = try action(review: "none")
+        let data = plain.signedContent(signature: "s")
+        #expect(raised.signedContent(signature: "s") == data + Data("8:required".utf8))
+        #expect(other.signedContent(signature: "s") != raised.signedContent(signature: "s"))
+    }
+
+    @Test func approvalTextCannotHideOrReorderALabel() {
+        #expect(ActionConfirmation.quoted("Safe\u{202E}eteleD\nSend") == "“SafeeteleD Send”")
+        #expect(ActionConfirmation.quoted("  ") == "(no name)")
+        #expect(ActionConfirmation.quoted("क्\u{200D}ष भेजें").contains("भेजें"))
+        #expect(ActionConfirmation.quoted(String(repeating: "a", count: 500)).count == 163)
+    }
+
+    @Test func keysMustMatchTheActiveLayout() {
+        #expect(KeyDelivery.matchesLayout("cmd+a", produced: "a", ascii: "a"))
+        #expect(!KeyDelivery.matchesLayout("cmd+a", produced: "q", ascii: "a")) // AZERTY would quit the app.
+        #expect(KeyDelivery.matchesLayout("cmd+c", produced: "म", ascii: "c"))
+        #expect(!KeyDelivery.matchesLayout("cmd+c", produced: "म", ascii: "j"))
+        #expect(!KeyDelivery.matchesLayout("c", produced: "म", ascii: "c"))
+        #expect(!KeyDelivery.matchesLayout("cmd+c", produced: nil, ascii: "c"))
+        #expect(KeyDelivery.matchesLayout("return", produced: nil, ascii: nil))
+    }
+}

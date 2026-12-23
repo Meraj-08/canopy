@@ -686,6 +686,33 @@ class CodexSubscriptionAdapterTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(caught.exception.code, expected_code)
                     self.assertNotIn(secret, caught.exception.detail)
 
+    def test_spend_control_suppresses_window_reset_across_buckets(self):
+        window = {"primary": {"usedPercent": 100, "resetsAt": 2_000_000_000}}
+        block = {"spendControlReached": True}
+        for primary, codex in ((window | block, {}), (window, block), (block, window)):
+            with self.subTest(primary=primary, codex=codex):
+                quota = mod.evaluate_rate_limits({
+                    "rateLimits": primary, "rateLimitsByLimitId": {"codex": codex},
+                })
+                self.assertIs(quota.quota_available, False)
+                self.assertIsNone(quota.reset_at)
+
+    async def test_exhausted_window_reset_reaches_completion_error_without_starting_turn(self):
+        handler, state = make_standard_handler(rate_limits={"rateLimits": {
+            "primary": {"usedPercent": 100, "resetsAt": 2_000_000_000},
+            "secondary": {"usedPercent": 20, "resetsAt": 2_100_000_000},
+        }})
+        async def spawn(b, e, c): return FakeCodexTransport(handler)
+        async with mod.make_adapter(binary_path="/bin/codex", transport_factory=spawn) as adapter:
+            with patch("canopy_brain.subscription.time.time", return_value=1_900_000_000), self.assertRaises(
+                mod.SubscriptionError
+            ) as caught:
+                await adapter.complete(model="gpt-5.4", system="sys", user="u", images=[],
+                                       allow_provider_managed_billing=True)
+            self.assertEqual(caught.exception.code, "quota_exhausted")
+            self.assertEqual(caught.exception.reset_at, 2_000_000_000)
+        self.assertEqual(state["thread_starts"], [])
+
     async def test_complete_refuses_when_paid_credits_enabled_or_quota_exhausted(self):
         # Paid overage credits enabled => billing_unverified before thread/start
         handler_paid, state_paid = make_standard_handler(

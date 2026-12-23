@@ -38,7 +38,12 @@ struct ExecutionBrokerTests {
             else { Issue.record("Not admitted"); return }
             grant = ticket
             if boundary > 0 { try first.consume(ticket, command: "one", body: Data()) }
-            if boundary == 2 { effects += 1 }
+            if boundary == 2 {
+                #expect(throws: ExecutionBroker.Failure.busy) {
+                    try first.admit(caller: "paired-B", request: "another", body: "overlap")
+                }
+                effects += 1
+            }
         }
         let second = try ExecutionBroker(directory: path)
         #expect(second.unresolved.map(\.id) == (boundary == 0 ? [] : [grant.id]))
@@ -217,6 +222,9 @@ struct ExecutionBrokerTests {
         #expect(try call(a, "availability") == ["status": "available"])
         #expect(try call("unpaired", "availability") == ["error": "Unpaired"])
         #expect(grants.isEmpty && cancelled.isEmpty)
+        #expect(try call(a, text: "my password is blue horse 42") == ["error": RequestGuard.refusal])
+        #expect(grants.isEmpty && cancelled.isEmpty)
+        #expect(try call(a, "availability") == ["status": "available"])
         let first = try call(a)
         #expect(try call(b, "availability") == ["status": "busy"])
         let id = try #require(first["task_id"])

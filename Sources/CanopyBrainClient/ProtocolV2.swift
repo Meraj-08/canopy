@@ -238,6 +238,13 @@ public struct AXElementSnapshot: Codable, Sendable, Equatable {
     public let secure: Bool
     public let value: String?
     public let ambiguous: Bool?
+    /// Set only in general sessions, next to `ambiguous`.
+    public var sameLabel: AXSameLabel?
+
+    enum CodingKeys: String, CodingKey {
+        case ref, role, label, frame, enabled, focused, secure, value, ambiguous
+        case sameLabel = "same_label"
+    }
 
     public init(
         ref: Int,
