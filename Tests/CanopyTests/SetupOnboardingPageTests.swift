@@ -22,7 +22,12 @@ struct SetupOnboardingPageTests {
 
     @Test func permissionButtonsDoNotPromptWhenAlreadyDecided() {
         #expect(SetupPermissionActions.button(permission: .accessibility, granted: true, microphone: .notDetermined, canPromptMicrophone: true) == nil)
-        #expect(SetupPermissionActions.button(permission: .accessibility, granted: false, microphone: .notDetermined, canPromptMicrophone: true) == .openSettings)
+        for permission in [CanopyPermission.accessibility, .inputMonitoring, .screenRecording] {
+            #expect(SetupPermissionActions.button(permission: permission, granted: false, microphone: .notDetermined, canPromptMicrophone: true) == .ask)
+            #expect(SetupPermissionActions.button(permission: permission, granted: false, asked: true, microphone: .notDetermined, canPromptMicrophone: true) == .openSettings)
+            #expect(SetupPermissionActions.button(permission: permission, granted: true, asked: true, microphone: .notDetermined, canPromptMicrophone: true) == nil)
+        }
+        #expect(SetupPermissionActions.button(permission: .camera, granted: false, microphone: .notDetermined, canPromptMicrophone: false) == .openSettings)
         #expect(SetupPermissionActions.button(permission: .microphone, granted: false, microphone: .notDetermined, canPromptMicrophone: true) == .allowMicrophone)
         #expect(SetupPermissionActions.button(permission: .microphone, granted: false, microphone: .notDetermined, canPromptMicrophone: false) == .openSettings)
         #expect(SetupPermissionActions.button(permission: .microphone, granted: false, microphone: .denied, canPromptMicrophone: true) == .openSettings)
@@ -173,7 +178,7 @@ struct SetupOnboardingPageTests {
         }
         #expect(permissions.contains("didBecomeActiveNotification"))
         #expect(permissions.contains("refreshPermissions()"))
-        #expect(permissions.contains("requestAccess"))
+        #expect(permissions.contains("PermissionManager.ask(for:"))
         #expect(!voice.contains("requestAccess"))
         #expect(!voice.contains("VoiceControls("))
         #expect(voice.contains("useTextOnly"))

@@ -226,6 +226,7 @@ class RouteEvidence:
     local_only: bool = False
     acp_session: AcpSession | None = None
     provider_managed_eligible: bool = False
+    reset_at: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
