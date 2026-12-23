@@ -93,6 +93,17 @@ class BudgetExceededError(RuntimeError):
     pass
 
 
+class InterruptedPlannerReply(RuntimeError):
+    """Partial provider output cannot be retried on another route."""
+
+
+class ModelUnavailableError(BudgetExceededError):
+    code = "model_unavailable"
+
+    def __init__(self):
+        super().__init__("This model is no longer available. Choose a new model in Settings.")
+
+
 class ImageRouteError(EgressViolation):
     """The selected planner could not handle the shared window image."""
 
@@ -846,7 +857,9 @@ class SubscriptionPlannerAdapter(BaseAdapter):
         readiness = select_route(request, evidence)
         if readiness.code == "quota_unavailable":
             code = "quota_exhausted" if evidence.quota_available is False else "quota_unknown"
-            raise subscription.SubscriptionError(code, readiness.detail)
+            raise subscription.SubscriptionError(
+                code, readiness.detail, reset_at=getattr(evidence, "reset_at", None)
+            )
         if not readiness.ready and readiness.acp_config is None:
             raise subscription.SubscriptionError(readiness.code, readiness.detail)
 
@@ -1280,7 +1293,9 @@ class ModelRouter:
                 # A rejected request can fail over. Never replay a text prefix
                 # or an ambiguous failure while reading a successful response.
                 rejected = isinstance(exc, (httpx.HTTPStatusError, httpx.ConnectError))
-                if count or output_chars or (is_sse and submitted and not rejected):
+                if count or output_chars:
+                    raise InterruptedPlannerReply("Planner failed after partial output") from None
+                if is_sse and submitted and not rejected:
                     raise RuntimeError(f"Planner failed ({type(exc).__name__})") from None
             finally:
                 timing["completed_ns"] = time.monotonic_ns()

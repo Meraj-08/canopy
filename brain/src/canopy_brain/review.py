@@ -83,7 +83,7 @@ def reviewable_editor(session: BrainSession, cmd: Command, target: str) -> AXEle
     value = cmd.args.get("value") if cmd.kind == CommandKind.AX_SET else cmd.args.get("text")
     if (not editor or editor.ambiguous or not isinstance(value, str) or not value or len(value) > 2048
             or session.active_app != target or session.review is not None
-            or session.privacy.scrub_text(value)[1] or "[REDACTED" in value
+            or session.privacy.scrub_area(value)[1] or "[REDACTED" in value
             or any(unicodedata.category(ch) in ("Cc", "Cf") for ch in value + editor.label)):
         return None
     return editor

@@ -23,6 +23,7 @@ from typing import Any
 from .commands import (Command, CommandKind, REVIEWED_GESTURES, SLIDER_PERCENT,
                        is_selection_shortcut, valid_gesture)
 from .goal_check import APP_NAMES
+from .secret_text import bare_prompt, label_has_value, mask_values, sensitive_lines, split_marker
 from .protocol import AXElement, ExecutionMode
 
 
@@ -134,7 +135,11 @@ class SafetyGate:
         drive_consent: bool = False,
         target_app: str | None = None,
         excluded_apps: set[str] | None = None,
+        general: bool = False,
     ) -> None:
+        # The authenticated Mac classifies each input itself (act.general.v1).
+        # This gate stays a second, stricter opinion and never approves for it.
+        self.general = general
         self.confirmations_enabled = confirmations_enabled
         self.drive_consent = drive_consent
         self.target_app = target_app
@@ -223,6 +228,11 @@ class SafetyGate:
                         or not _reviewable_gesture(cmd, active_app, elements or {})):
                     return RiskAssessment(SafetyDecision.DENY, "unsupported_visual_gesture")
                 return RiskAssessment(SafetyDecision.CONFIRM, "visual_review_required", countdown_s=30)
+            if cmd.kind == CommandKind.PIXEL_CLICK:
+                if (not self.general or mode != ExecutionMode.DRIVE or not self.confirmations_enabled
+                        or not active_app or any(e.secure for e in (elements or {}).values())):
+                    return RiskAssessment(SafetyDecision.DENY, "unsupported_pixel_click")
+                return RiskAssessment(SafetyDecision.CONFIRM, "pixel_target_unknown", risk_score=0.9, countdown_s=30)
             if cmd.kind == CommandKind.VISUAL_CLICK:
                 title = cmd.args.get("target")
                 matches = [e for e in (elements or {}).values() if e.label == title]
@@ -234,7 +244,11 @@ class SafetyGate:
                         or len(matches) != 1 or matches[0].role != "AXButton" or matches[0].secure
                         or not matches[0].enabled or matches[0].ambiguous):
                     return RiskAssessment(SafetyDecision.DENY, "unique_reversible_visual_button_required")
-            if cmd.kind == CommandKind.MENU:
+            if cmd.kind == CommandKind.MENU and self.general:
+                if self.confirmations_enabled and CONFIRM_ELEMENT_LABELS.search(cmd.args.get("value", "")):
+                    return RiskAssessment(SafetyDecision.CONFIRM, "confirm_high_impact_menu", risk_score=0.85,
+                                          countdown_s=30)
+            elif cmd.kind == CommandKind.MENU:
                 if cmd.args.get("target") != "View" or not _VIEW_COMMAND.fullmatch(cmd.args.get("value", "")):
                     return RiskAssessment(SafetyDecision.DENY, "unsupported_menu_action")
             if cmd.kind in (CommandKind.TYPE, CommandKind.PRESS) and elements:
@@ -245,7 +259,8 @@ class SafetyGate:
         if cmd.element_ref is not None and elements:
             el = elements.get(cmd.element_ref)
             if el is not None:
-                if el.ambiguous:
+                pressing = cmd.kind in (CommandKind.AX_PRESS, CommandKind.CLICK)
+                if el.ambiguous and not (self.general and pressing and el.same_label):
                     return RiskAssessment(SafetyDecision.DENY, "ambiguous_element")
                 if el.secure:
                     return RiskAssessment(
@@ -295,12 +310,17 @@ class SafetyGate:
                 editor = (elements or {}).get(cmd.element_ref)
                 if not editor or not editor.focused or editor.role not in {"AXTextField", "AXTextArea", "AXComboBox"}:
                     return RiskAssessment(SafetyDecision.DENY, "focused_editor_required")
-            if live and (not is_selection_shortcut(combo) or set(cmd.args) != {"keys"}):
+            if live and self.general and cmd.element_ref is None and set(cmd.args) == {"keys"}:
+                if mode != ExecutionMode.DRIVE and not is_selection_shortcut(combo):
+                    return RiskAssessment(SafetyDecision.DENY, "shortcut_requires_drive")
+            elif live and (not is_selection_shortcut(combo) or set(cmd.args) != {"keys"}):
                 return RiskAssessment(SafetyDecision.DENY, "unsupported_shortcut")
 
         # Label-based confirmation for sends/deletes/payments
         if cmd.element_ref is not None and elements and (el := elements.get(cmd.element_ref)):
-            if CONFIRM_ELEMENT_LABELS.search(el.label):
+            # Text in a field named "Send a message" stays editable until it is submitted.
+            typing = self.general and cmd.kind == CommandKind.AX_SET
+            if CONFIRM_ELEMENT_LABELS.search(el.label) and not typing:
                 if self.confirmations_enabled and mode != ExecutionMode.DRY_RUN:
                     return RiskAssessment(
                         SafetyDecision.CONFIRM,
@@ -311,6 +331,12 @@ class SafetyGate:
                     )
                 if live:
                     return RiskAssessment(SafetyDecision.DENY, "unsupported_high_impact_action")
+
+            if el.same_label and not el.same_label.distinct and mode != ExecutionMode.DRY_RUN:
+                if not self.confirmations_enabled:
+                    return RiskAssessment(SafetyDecision.DENY, "ambiguous_element")
+                return RiskAssessment(SafetyDecision.CONFIRM, "confirm_indistinct_control", risk_score=0.85,
+                                      countdown_s=30)
 
         if live and not active_app and cmd.kind != CommandKind.OPEN:
             return RiskAssessment(SafetyDecision.DENY, "missing_observation_target")
@@ -373,7 +399,65 @@ class PrivacyShield:
         self._audit: list[PrivacyAuditEntry] = []
         self._max_audit = max_audit_entries
 
+    REQUEST_BLOCKED = ("Your request seems to contain a password, code or card number, so Canopy stopped. "
+                       "Please type it into the app yourself.")
+
     def scrub_text(self, text: str) -> tuple[str, dict[str, int]]:
+        """Compatibility for unmigrated callers only. Use the source-specific APIs below."""
+        return self._scrub_identifiers(text)
+
+    def scrub_area(self, text: str, *, recipient: str = "online") -> tuple[str, dict[str, int]]:
+        """Withhold an entire area unless the caller has established a local recipient."""
+        lines = text.splitlines(keepends=True)
+        marked = sensitive_lines(lines)
+        counts = {}
+        for i, line in enumerate(lines):
+            _, found = self._scrub_identifiers(line)
+            if found:
+                marked.add(i)
+                for key, n in found.items():
+                    counts[key] = counts.get(key, 0) + n
+        if len(lines) > 1:
+            # AX may split a key across fragments. Without a trustworthy
+            # boundary for the credential, withhold even on a local route.
+            joined = "".join(text.splitlines())
+            _, merged = self._scrub_identifiers(joined)
+            if (any(n > counts.get(key, 0) for key, n in merged.items())
+                    or (not marked and split_marker(text.splitlines()))):
+                return "", {"split_secret": 1}
+        if not marked:
+            return text, {}
+        counts["secret_lines"] = len(marked)
+        if recipient != "local":
+            return "", counts
+        hidden = set()
+        for i in marked:
+            limit = i + 1 if bare_prompt(lines, i) else i + 6
+            for j in range(i, min(limit, len(lines))):
+                if not lines[j].strip():
+                    break
+                hidden.add(j)
+        return "".join(line for i, line in enumerate(lines) if i not in hidden), counts
+
+    def scrub_label(self, text: str) -> tuple[str, dict[str, int]]:
+        """One control name, never an entire window or arbitrary screen text."""
+        if len(text.splitlines()) > 1:
+            return self.scrub_area(text)
+        _, counts = self.scrub_request(text)
+        if not counts and label_has_value(text):
+            counts = {"secret_label": 1}
+        return ("" if counts else text), counts
+
+    def scrub_request(self, text: str) -> tuple[str, dict[str, int]]:
+        """Preserve unrelated request text. Callers must stop on any redaction."""
+        masked, hits = mask_values(text)
+        masked, counts = self._scrub_identifiers(masked)
+        if hits:
+            counts["secret_values"] = hits
+        return masked, counts
+
+    @staticmethod
+    def _scrub_identifiers(text: str) -> tuple[str, dict[str, int]]:
         counts: dict[str, int] = {}
         out = text
         for label, pat, repl in PII_PATTERNS:
@@ -506,6 +590,7 @@ class PermitIssuer:
         frame_seq: int,
         now: float | None = None,
         reviewed_gesture: bool = False,
+        native_question: bool = False,
         capture_generation: int | None = None,
         window_id: int | None = None,
         display_id: int | None = None,
@@ -513,8 +598,8 @@ class PermitIssuer:
     ) -> DispatchPermit:
         t = time.time() if now is None else now
         pid = secrets.token_hex(12)
-        # Only the native visual path holds a signed proposal across its 30s review.
-        exp = t + (35.0 if reviewed_gesture else self.ttl_s)
+        # Only a step the Mac may ask about holds its permit across a 30s question.
+        exp = t + (35.0 if reviewed_gesture or native_question else self.ttl_s)
         sig = self._sign(
             pid,
             session_id,
@@ -548,6 +633,9 @@ class PermitIssuer:
                   "x", "y", "dx", "dy", "count", "ms")
         values = [permit.signature, command["kind"], command.get("element")]
         values.extend(command["args"].get(field) for field in fields)
+        # Appended only when present, so older commands keep the same proof.
+        if "review" in command["args"]:
+            values.append(command["args"]["review"])
         payload = bytearray(b"canopy action\n")
         for value in values:
             if value is None:
