@@ -9,6 +9,8 @@ from itertools import islice
 from typing import TYPE_CHECKING
 
 from .commands import Command, CommandKind as K, CommandParseError, GENERAL_STEPS, REVIEWED_GESTURES, parse_command
+from .decider import direct_only
+from .instant import DirectRequest
 from .dispatch import DispatchCertainty
 from .goal_check import (advance_step, task_steps, layout_complete, activation_targets, activation_verdict, allows_textedit_creation,
                          document_insertion, document_readback_matches, goal_activation_requirement,
@@ -349,9 +351,139 @@ class _LiveTurn:
         await asyncio.gather(self.producer, return_exceptions=True)
 
 
+_SCROLL_PROOF = "AX scrollbar moved in requested direction"
+
+
+def _button(elements, label):
+    matches = [e for e in elements.values() if e.label == label]
+    if not matches:
+        return None, "The button is gone."
+    if len(matches) != 1 or matches[0].ambiguous or matches[0].same_label:
+        return None, "More than one control may match."
+    button = matches[0]
+    if button.role != "AXButton" or not button.enabled or button.secure:
+        return None, "The button is unavailable."
+    return button, ""
+
+
+def _content(elements):
+    # Ref churn and move-only redraws are not new content.
+    return tuple((e.role, e.label) for e in elements.values() if not e.secure and e.label)
+
+
+async def _direct(session, task, request):
+    """One signed command per fresh snapshot. No model or automatic retry."""
+    results = []
+    task.resumable = False
+    scrolling = request.label is None
+    count = request.count
+    sent = presses = 0
+
+    def finish(status, message):
+        if not scrolling and presses:
+            message = f"Pressed {presses} of {count} times. " + message
+        if sent:
+            message += " The result of the press is unverified."
+        task.status, task.summary = status, message.strip()
+        task.commands_blocked += int(status not in {"completed", "dispatched", "stopped"})
+        return dict(task=task.to_dict(), route="instant", provider="instant:local",
+                    inference_ms=0, results=results, turns=len(results))
+
+    def surface():
+        return (session.active_app, session.mode, session.scope_id, session.observed_window_id, session.target_app)
+
+    def safe_scan():
+        return not (not session.active_app or surface() != initial or session.observation_id != expected
+                or session.observation_invalidated.is_set() or session.capture_held or session.scope_revoked
+                or session.transient_layer or session.has_secure_control() or session.is_visual_turn_blocked()
+                or challenge_visible(session.elements) or session.scan_status != "complete")
+
+    initial = surface()
+    if not scrolling and (not 1 <= count <= 20 or not request.label.strip()):
+        return finish("blocked", "Use a button name and a count from 1 to 20.")
+    if not scrolling and not session.general_act:
+        return finish("blocked", "Pressing a named button requires Act.")
+    expected = session.observation_id
+    for index in range(count):
+        await asyncio.sleep(0)
+        if session.stopped:
+            return finish("stopped", "Stopped.")
+        if not safe_scan():
+            return finish("stale", "The window changed or could not be checked.")
+        if scrolling:
+            cmd = parse_command("scroll 640 400 0 -420")
+        else:
+            button, reason = _button(session.elements, request.label)
+            if reason:
+                return finish("blocked", reason)
+            before = _content(session.elements)
+            cmd = parse_command(f"ax_press #{button.ref}")
+            if index:
+                session.stream_guard.release(cmd)
+        task.attempts += 1
+        position = (index + 1, count) if not scrolling and count > 1 else None
+        result = await session.process_command(cmd, provider_name="instant:local", task=task,
+                                               repeated=not scrolling and index > 0, repeat_position=position)
+        results.append(result)
+        task.commands_dispatched += int(result.get("dispatched", False))
+        expected += 1
+        certainty = result.get("dispatch_certainty")
+        feedback = "\n".join(result[key] for key in ("reason", "evidence") if result.get(key))
+        if session.privacy.scrub_area(feedback)[1]:
+            result.pop("reason", None)
+            result.pop("evidence", None)
+            # A withheld readback never authorizes another press or proves success.
+            status = "unverified" if result["ok"] else result["status"]
+            if certainty == DispatchCertainty.DISPATCHED:
+                status = "dispatched"
+            return finish("stopped" if session.stopped else status, "Private feedback withheld. Check the app.")
+        if session.stopped:
+            return finish("stopped", "Stopped.")
+        if not result["ok"]:
+            if (scrolling and certainty == DispatchCertainty.NOT_SENT
+                    and result.get("reason") == "Already at the scroll boundary"):
+                if not safe_scan():
+                    return finish("stale", "Stopped scrolling. I could not verify the end in a fresh, safe window.")
+                return finish("completed", "Reached the end.")
+            return finish(result["status"], result.get("reason") or "The action failed.")
+        if not safe_scan():
+            return finish("stale", "The window changed or could not be checked.")
+        verified = result["status"] == "verified" and certainty == DispatchCertainty.OBSERVED_EFFECT
+        if scrolling:
+            if not verified or result.get("evidence") != _SCROLL_PROOF:
+                return finish("unverified", "Could not verify scrolling.")
+            task.commands_verified += 1
+            continue
+        if verified:
+            task.commands_verified += 1
+        elif result["status"] == "dispatched" and certainty == DispatchCertainty.DISPATCHED:
+            sent += 1
+        else:
+            return finish("unverified", "Could not verify the press.")
+        presses += 1
+        if presses == count:
+            return finish("dispatched" if sent else "completed", "")
+        after, reason = _button(session.elements, request.label)
+        if reason:
+            return finish("dispatched" if sent else "blocked", reason)
+        # A generic dispatch alone proves nothing. Require new content immediately
+        # before the same button, or a change to the target itself, and ask again.
+        current = _content(session.elements)
+        marker = ("AXButton", request.label)
+        old_index, new_index = before.index(marker), current.index(marker)
+        added = current[old_index:new_index]
+        grew = (bool(added) and current[:old_index] == before[:old_index]
+                and all(role == "AXStaticText" for role, _ in added))
+        if not verified and (not result.get("change_observed") or not (
+                grew or target_changed(button, session.elements))):
+            return finish("dispatched", "No change to the button or its content.")
+    return finish("completed", "Stopped after 30 scrolls. Say keep scrolling to go on.")
+
+
 async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, redactions: dict,
                         *, max_turns: int = 128, deadline: float = 1200,
-                        admission_ns: int | None = None, resuming: bool = False) -> dict:
+                        admission_ns: int | None = None, resuming: bool = False,
+                        request: DirectRequest | None = None) -> dict:
     # Cleanup may settle a completed stream or leave an interrupted call reserved.
     # Require command-tagged observations throughout the task, including batch
     # planners and inspections that outlive the producer.
@@ -359,7 +491,14 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
     tracked = session.tracked_observations
     session.tracked_observations = True
     try:
-        outcome = await _run_live_plan(session, task, goal, redactions, max_turns, deadline, admission_ns, resuming)
+        if request:
+            token = direct_only.set(True)
+            try:
+                outcome = await _direct(session, task, request)
+            finally:
+                direct_only.reset(token)
+        else:
+            outcome = await _run_live_plan(session, task, goal, redactions, max_turns, deadline, admission_ns, resuming)
     finally:
         task.active_seconds += asyncio.get_running_loop().time() - started
         session.tracked_observations = tracked
