@@ -70,6 +70,7 @@ public final class LocalGoalPort {
             guard let id = request.requestID, (1...128).contains(id.utf8.count),
                   let text = request.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             else { return ["error": "Invalid goal"] }
+            guard RequestGuard.allows(text) else { return ["error": RequestGuard.refusal] }
             do {
                 switch try owner.admit(caller: caller, request: id, body: text, available: available()) {
                 case .existing(let previous): receipt = previous

@@ -23,7 +23,7 @@ final class LiveSessionController: ObservableObject {
     }
 
     func requestWrittenHint(_ question: String, request: UUID) async throws -> String {
-        guard writtenHintsAllowed, await processManager.isRunning,
+        guard allowRequest(question), writtenHintsAllowed, await processManager.isRunning,
               let plan = await processManager.activePlan, !plan.localOnly, plan.isLoopbackHost,
               let token = await processManager.ownerToken, plan.maxSpendUSD.isFinite, plan.maxSpendUSD > 0
         else { throw CancellationError() }
@@ -129,7 +129,7 @@ final class LiveSessionController: ObservableObject {
 
     @discardableResult
     func submitDraft() -> Bool {
-        guard canSubmitDraft else { return false }
+        guard canSubmitDraft, allowRequest(draft.text) else { return false }
         if reviewedWatchSubmission == nil, activeMode == .drive, reviewUnresolvedDriveIntent() { return false }
         if voiceDraftReview.stage == .editing {
             guard let command = VoiceDraftCommand(draft: draft.text),
@@ -184,14 +184,14 @@ final class LiveSessionController: ObservableObject {
     }
 
     func reviewAppNotes() -> AppNotes.Review? {
-        guard activeMode == .dryRun, !isRunning, canSubmitDraft, !liveEnabled,
+        guard activeMode == .dryRun, !isRunning, canSubmitDraft, allowRequest(draft.text), !liveEnabled,
               reviewedWatchSubmission == nil, !conversations.isPrivate else { return nil }
         return appNotes.review(target: foreground(), goal: draft.text, isPrivate: conversations.isPrivate)
     }
 
     @discardableResult
     func submitDraftWithAppNotes(_ review: AppNotes.Review, selected: Set<UUID>) -> Bool {
-        guard canSubmitDraft else { return false }
+        guard canSubmitDraft, allowRequest(draft.text) else { return false }
         if reviewedWatchSubmission != nil { return submitDraft() }
         guard submitCommand(draft.text, mode: activeMode, notes: (review, selected)) else { return false }
         clearSubmittedDraft()
@@ -229,6 +229,7 @@ final class LiveSessionController: ObservableObject {
 
     private func beginTurn(goal: String, target: DesktopTarget?, mode: BrainExecutionMode,
                            liveVoice: Bool = false, transientReply: Bool = false) -> Bool {
+        guard allowRequest(goal) else { return false }
         targetBundle = target?.bundle
         currentTurn = ConversationTurn(store: conversations, requestID: UUID(), goal: goal,
                                        target: targetBundle, mode: mode, liveVoice: liveVoice, transientReply: transientReply)
@@ -521,7 +522,7 @@ final class LiveSessionController: ObservableObject {
     ) -> ClaudeHandoffPackage? {
         let draftTrimmed = draftGoal.trimmingCharacters(in: .whitespacesAndNewlines)
         let goal = !draftTrimmed.isEmpty ? draftTrimmed : lastGoalText
-        guard !goal.isEmpty, !isRunning, !nativeActionPending, !liveEnabled else { return nil }
+        guard !goal.isEmpty, RequestGuard.allows(goal), !isRunning, !nativeActionPending, !liveEnabled else { return nil }
         let sameRun = goal == lastGoalText
         // Stable across sheet redraws, distinct for a new task or different draft.
         let id = SHA256.hash(data: Data((handoffRunID.uuidString + goal).utf8))
@@ -787,6 +788,7 @@ final class LiveSessionController: ObservableObject {
     @discardableResult
     func sendCommand(_ text: String, mode: BrainExecutionMode) -> Bool {
         if mode == activeMode, PhotoshopLesson.acceptsTypedHandoff(text, waitingForClick: canHandoffLesson) {
+            guard allowRequest(text) else { return false }
             requestLessonHandoff()
             return lessonHandoffRequested
         }
@@ -796,6 +798,7 @@ final class LiveSessionController: ObservableObject {
     private func submitCommand(_ text: String, mode: BrainExecutionMode,
                              notes: (AppNotes.Review, Set<UUID>)?, resuming: LessonSample? = nil,
                              requiredReviewTarget: DesktopTarget? = nil) -> Bool {
+        guard allowRequest(text) else { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if notes == nil, resuming == nil, requiredReviewTarget == nil,
            let watch = WatchSubmission.classify(trimmed, mode: mode) {
@@ -830,11 +833,12 @@ final class LiveSessionController: ObservableObject {
         }
         if let (review, selected) = notes {
             guard mode == .dryRun, !liveEnabled,
-                  appNotes.request(for: review, selected: selected, target: target,
-                                   goal: text, isPrivate: conversations.isPrivate) != nil else {
+                  let assembled = appNotes.request(for: review, selected: selected, target: target,
+                                                   goal: text, isPrivate: conversations.isPrivate) else {
                 draft.notice = "App notes were not sent. Review them again in the intended window."
                 return false
             }
+            guard allowRequest(assembled) else { return false }
         }
         let textEditEntry = Self.isNewTextEditSubmission(trimmed)
         if textEditEntry {
