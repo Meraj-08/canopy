@@ -1,4 +1,5 @@
 """Task-local accounting. No command creation, permissions or model verdicts."""
+import re
 from collections import Counter
 
 from .commands import CommandKind as K
@@ -81,3 +82,41 @@ def repeats(identity, prior):
         if original == target or not {original, target} <= (old_peers & peers):
             return True
     return False
+
+
+def unconditional_sequence(goal, steps):
+    """Recognize the original request, not the lossy progress checklist."""
+    parts = re.split(r" (?:then|फिर|phir) ", goal, flags=re.I)
+    if len(parts) < 2 or parts != [step["request"] for step in steps]:
+        return False
+    for part in parts:
+        if requested_app(part) and re.fullmatch(r"(?:open .+|.+ (?:खोलो|kholo))", part, re.I):
+            continue
+        literal = r'"[^"]+"'
+        if not re.fullmatch(rf'(?:(?:press|type|likho|लिखो) {literal}|{literal} (?:दबाओ|dabao))',
+                            part, re.I):
+            return False
+    return True
+
+
+def navigation_step(steps, cursor, app, elements):
+    """Resolve only an explicit app or a unique tab in the just-opened app."""
+    if cursor >= len(steps):
+        return None
+    request = steps[cursor]["request"]
+    if name := requested_app(request):
+        return f'open "{name}"'
+    if not cursor or not (name := requested_app(steps[cursor - 1]["request"])):
+        return None
+    if APP_NAMES.get(app, "").casefold() != name.casefold():
+        return None
+    target = requested_input(request)
+    if not target or target[0] != "press" or not target[1].strip():
+        return None
+    matches = [e for e in elements.values() if e.label == target[1]]
+    if len(matches) != 1:
+        return None
+    tab = matches[0]
+    if tab.role == "AXTab" and tab.enabled and not (tab.secure or tab.ambiguous or tab.same_label):
+        return f"ax_press #{tab.ref}"
+    return None
