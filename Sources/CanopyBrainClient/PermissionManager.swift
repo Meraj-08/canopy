@@ -83,6 +83,8 @@ public struct MediaAuthorization: Codable, Sendable, Equatable {
 public struct PermissionSnapshot: Sendable, Equatable {
     public let screenRecording: Bool
     public let accessibility: Bool
+    /// Allowed, but only for the apps the user picked in System Settings (macOS 27.3 and later).
+    public let accessibilityChosenAppsOnly: Bool
     public let microphone: Bool
     public let camera: Bool
     public let inputMonitoring: Bool
@@ -92,8 +94,10 @@ public struct PermissionSnapshot: Sendable, Equatable {
         accessibility: Bool,
         microphone: Bool,
         inputMonitoring: Bool,
-        camera: Bool = false
+        camera: Bool = false,
+        accessibilityChosenAppsOnly: Bool = false
     ) {
+        self.accessibilityChosenAppsOnly = accessibilityChosenAppsOnly
         self.screenRecording = screenRecording
         self.accessibility = accessibility
         self.microphone = microphone
@@ -145,16 +149,17 @@ public struct PermissionSnapshot: Sendable, Equatable {
 public enum PermissionManager {
     public static func currentSnapshot() -> PermissionSnapshot {
         let screen = CGPreflightScreenCaptureAccess()
-        let ax = AXIsProcessTrusted()
+        let reach = accessibilityReach
         let mic = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         let cam = AVCaptureDevice.authorizationStatus(for: .video) == .authorized
         let listen = CGPreflightListenEventAccess()
         return PermissionSnapshot(
             screenRecording: screen,
-            accessibility: ax,
+            accessibility: reach != .none,
             microphone: mic,
             inputMonitoring: listen,
-            camera: cam
+            camera: cam,
+            accessibilityChosenAppsOnly: reach == .chosenApps
         )
     }
 }

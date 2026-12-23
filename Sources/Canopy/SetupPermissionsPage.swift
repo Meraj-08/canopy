@@ -11,7 +11,9 @@ public struct SetupPermissionsPage: View {
     @ObservedObject public var model: FirstRunSetupModel
     private let openSettings: (URL) -> Void
     private let microphoneAccessOverride: SetupMicrophoneAccess?
-    private let requestMicrophone: () async -> Bool
+    private let ask: (CanopyPermission) async -> Void
+    @SetupState private var asked: Set<CanopyPermission> = []
+    private let history = PermissionGrantHistory()
 
     public init(model: FirstRunSetupModel) {
         self.init(
@@ -20,9 +22,7 @@ public struct SetupPermissionsPage: View {
                 _ = NSWorkspace.shared.open(url)
             },
             microphoneAccess: nil,
-            requestMicrophone: {
-                await AVCaptureDevice.requestAccess(for: .audio)
-            }
+            ask: { await PermissionManager.ask(for: $0) }
         )
     }
 
@@ -30,12 +30,12 @@ public struct SetupPermissionsPage: View {
         model: FirstRunSetupModel,
         openSettings: @escaping (URL) -> Void,
         microphoneAccess: SetupMicrophoneAccess?,
-        requestMicrophone: @escaping () async -> Bool
+        ask: @escaping (CanopyPermission) async -> Void
     ) {
         self.model = model
         self.openSettings = openSettings
         self.microphoneAccessOverride = microphoneAccess
-        self.requestMicrophone = requestMicrophone
+        self.ask = ask
     }
 
     public var body: some View {
@@ -78,6 +78,14 @@ public struct SetupPermissionsPage: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             model.refreshPermissions()
         }
+        .onChange(of: model.permissions, initial: true) { _, now in history.record(now) }
+        .task {
+            // The user can change access while System Settings is in front.
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                model.updatePermissionsIfChanged()
+            }
+        }
     }
 
     private var microphoneAccess: SetupMicrophoneAccess {
@@ -98,27 +106,29 @@ public struct SetupPermissionsPage: View {
     }
 
     private func foldedRow(_ permission: CanopyPermission) -> some View {
-        SetupRowCard(granted: true) {
+        let limited = permission == .accessibility && model.permissions.accessibilityChosenAppsOnly
+        return SetupRowCard(granted: true) {
             HStack(spacing: 10) {
                 Image(systemName: icon(permission))
                     .frame(width: 22)
                     .accessibilityHidden(true)
-                Text(permission.rawValue)
+                Text(permission.settingsName)
                     .font(.body.weight(.semibold))
                 Spacer()
-                Text("Allowed")
+                Text(limited ? "Only apps you chose" : "Allowed")
                     .font(.callout.weight(.semibold))
                     .foregroundStyle(.green)
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(permission.rawValue): allowed")
+        .accessibilityLabel("\(permission.settingsName): \(limited ? "allowed only for apps you chose" : "allowed")")
     }
 
     private func openRow(_ permission: CanopyPermission, access: SetupMicrophoneAccess) -> some View {
         let action = SetupPermissionActions.button(
             permission: permission,
             granted: false,
+            asked: asked.contains(permission),
             microphone: access,
             canPromptMicrophone: Bundle.main.object(forInfoDictionaryKey: "NSMicrophoneUsageDescription") != nil
         )
@@ -130,12 +140,19 @@ public struct SetupPermissionsPage: View {
                     .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.06)))
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(permission.rawValue)
+                    Text(permission.settingsName)
                         .font(.body.weight(.semibold))
                     Text(why(permission))
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                    if history.belongsToOlderBuild(permission, in: model.permissions) {
+                        Text("An older Canopy build had access. Check this build in \(permission.settingsName).")
+                            .font(.callout).fixedSize(horizontal: false, vertical: true)
+                    }
+                    if asked.contains(permission), permission != .microphone {
+                        Text(permission.allowStep).font(.callout).fixedSize(horizontal: false, vertical: true)
+                    }
                     if permission == .microphone, let note = SetupPermissionActions.microphoneNote(granted: false, access: access) {
                         Text(note)
                             .font(.callout.weight(.semibold))
@@ -205,20 +222,24 @@ public struct SetupPermissionsPage: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(granted ? .green : .secondary)
             Spacer()
-            if !granted {
-                Button("Open Settings") {
-                    openSettings(permission.systemSettingsURL)
+            if let action = SetupPermissionActions.button(
+                permission: permission, granted: granted, asked: asked.contains(permission),
+                microphone: microphoneAccess, canPromptMicrophone: false
+            ) {
+                Button(SetupPermissionActions.title(for: action)) {
+                    perform(action, permission: permission)
                 }
-                .accessibilityHint(SetupPermissionActions.hint(for: .openSettings, permission: permission))
+                .accessibilityHint(SetupPermissionActions.hint(for: action, permission: permission))
             }
         }
     }
 
     private func perform(_ action: SetupPermissionButton, permission: CanopyPermission) {
         switch action {
-        case .allowMicrophone:
+        case .ask, .allowMicrophone:
             Task { @MainActor in
-                _ = await requestMicrophone()
+                await ask(permission)
+                asked.insert(permission)
                 model.refreshPermissions()
             }
         case .recheck:

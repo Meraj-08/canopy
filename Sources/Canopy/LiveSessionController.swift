@@ -103,7 +103,7 @@ final class LiveSessionController: ObservableObject {
             case .propose(let kind, let notification, let language):
                 return .offer(kind, notification, language)
             case .clarify:
-                return .explain("Which visible export, build or download should I watch?")
+                return .explain("Which visible export, build, upload, render or download should I watch?")
             case nil: return nil
             }
         }
@@ -2629,6 +2629,7 @@ final class LiveSessionController: ObservableObject {
             executor.gestureConsent = nil
         }
         let previousWrite = authority?.lastWriteTimestamp
+        pipWatch.beforeCommand(action.kind, destination: executor.observedTarget)
         let result = await executor.execute(action, sessionID: sid, mode: activeMode, grant: grant)
         let completed = Date().timeIntervalSince1970
         let lastWrite = gate?.lastWriteTimestamp

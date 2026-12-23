@@ -16,7 +16,7 @@ from .storage.journal import ActionJournal, _ROUTES, _metric
 class ConsoleSnapshot:
     session_id: str = "idle"
     mode: str = "dry-run"
-    provider_chain: str = "gemini:gemini-2.5-flash,ollama:qwen2.5-vl"
+    provider_chain: str = ""
     spent_usd: float = 0.0
     max_usd: float = 2.0
     redactions: int = 0
