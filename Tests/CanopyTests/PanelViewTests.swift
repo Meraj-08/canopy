@@ -462,9 +462,9 @@ struct PanelViewTests {
         case ("unknown", "company"), ("blank", "company"):
             "A task may go to a model whose company Canopy can't tell, and to Anthropic."
         case ("mac", "unknown"), ("mac", "blank"):
-            "Tasks may stay on this Mac, and a backup model's company Canopy can't tell."
+            "A task may stay on this Mac, or go to a backup model whose company Canopy can't tell."
         case ("unknown", "mac"), ("blank", "mac"):
-            "A model's company Canopy can't tell, and tasks may stay on this Mac."
+            "A task may go to a model whose company Canopy can't tell, or stay on this Mac."
         case ("none", "unknown"), ("none", "blank"):
             "A task may go to a backup model whose company Canopy can't tell."
         case ("unknown", "none"), ("blank", "none"):

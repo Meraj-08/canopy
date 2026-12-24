@@ -167,7 +167,7 @@ struct RecipientLine: Equatable {
                 return "A task may go to \(named), and to a backup model whose company Canopy can't tell."
             }
             if mainLocal {
-                return "Tasks may stay on this Mac, and a backup model's company Canopy can't tell."
+                return "A task may stay on this Mac, or go to a backup model whose company Canopy can't tell."
             }
             return "A task may go to a backup model whose company Canopy can't tell."
         }
@@ -176,7 +176,7 @@ struct RecipientLine: Equatable {
                 return "A task may go to a model whose company Canopy can't tell, and to \(named)."
             }
             if backupLocal {
-                return "A model's company Canopy can't tell, and tasks may stay on this Mac."
+                return "A task may go to a model whose company Canopy can't tell, or stay on this Mac."
             }
             return "A task may go to a model whose company Canopy can't tell."
         }
