@@ -60,7 +60,8 @@ struct GeneralActionTests {
             return DesktopActionExecutor.requiresEditDestination(command)
         }
         for keys in ["return", "enter", "delete", "backspace", "forwarddelete", "option+delete",
-                     "cmd+v", "command+shift+v", "cmd+x", "cmd+z", "shift+cmd+z", "cmd+y"] {
+                     "cmd+v", "command+shift+v", "cmd+x", "cmd+z", "shift+cmd+z", "cmd+y",
+                     "cmd+b", "cmd+i", "cmd+u", "command+shift+b"] {
             #expect(try bound("press", ["keys": keys]))
         }
         for item in ["Paste", "Paste and Match Style", "Undo Typing", "Delete", "Coller"] {

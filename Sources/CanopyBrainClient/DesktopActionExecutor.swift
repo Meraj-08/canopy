@@ -1094,7 +1094,7 @@ public final class DesktopActionExecutor {
         let parts = keys.split(separator: "+").map(String.init)
         guard let key = parts.last else { return false }
         if ["return", "backspace", "forwarddelete"].contains(key) { return true }
-        return parts.contains("cmd") && ["v", "x", "z", "y"].contains(key)
+        return parts.contains("cmd") && ["v", "x", "z", "y", "b", "i", "u"].contains(key)
     }
     package var generalConsent: (@MainActor () -> Bool)?
     package static let generalRiskReady: Bool = {
