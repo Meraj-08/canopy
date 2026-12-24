@@ -109,7 +109,7 @@ final class EditReviewPanel {
         }
     }
 
-    static let agentReadNotice = "This agent may have read your screen, so a page could have shaped this request. Pip will ask before typing on web pages or opening links."
+    static let agentReadNotice = "This agent may have read your screen, so a page could have shaped this request."
 
     func presentGoal(_ text: String, mode: BrainExecutionMode, agentMayHaveRead: Bool,
                      reply: @escaping @MainActor (Bool) -> Void) {
