@@ -14,7 +14,7 @@ final class ApprovalPointer: ApprovalWait {
     private let detector: HumanTakeoverDetector
     private let id: UUID
     private let showWait: @MainActor () -> Void
-    private var waiter: Task<Void, Never>?
+    private(set) var waiter: Task<Void, Never>?
     private var closed = false
 
     init(detector: HumanTakeoverDetector, window: Int?, overlay: UInt32?,

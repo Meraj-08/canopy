@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import Testing
+import os
 @testable import CanopyBrainClient
 
 @MainActor
@@ -140,6 +141,54 @@ struct PointerTakeoverTests {
         #expect(gate.commitWrite())
         #expect(detector.observeMouseMove(to: CGPoint(x: 312, y: 0), nowMs: 1591) != nil)
         #expect(!gate.commitWrite())
+    }
+
+    @Test(arguments: [UInt64(6000), 8700])
+    func lateFirstPollCannotApprove(now: UInt64) throws {
+        let (gate, detector) = try session()
+        let id = detector.openReview(window: 42, overlay: nil)
+        try #require(detector.beginSettling(for: id, nowMs: 1000))
+        #expect(detector.settlement(id, nowMs: now) == .stopped)
+        #expect(detector.takeoverCount == 1)
+        #expect(!gate.isActive && !gate.commitWrite())
+    }
+
+    @Test func delayedMotionUsesEventGapButRestUsesDelivery() throws {
+        let (gate, detector) = try session()
+        let event = try #require(CGEvent(source: nil))
+        func deliver(x: Int, at stamp: UInt64, received: UInt64) {
+            event.location = CGPoint(x: x, y: 0)
+            event.timestamp = stamp * 1_000_000
+            detector.receive(.mouseMoved, event, deliveredMs: received)
+        }
+        let id = detector.openReview(window: 42, overlay: nil)
+        try #require(detector.beginSettling(for: id, nowMs: 1000))
+        deliver(x: 40, at: 1050, received: 1290)
+        #expect(detector.settlement(id, nowMs: 1589) == .waiting)
+        #expect(!gate.commitWrite())
+        #expect(detector.settlement(id, nowMs: 1590) == .ready)
+        // A real 750 ms pause resets displacement even with bunched callbacks.
+        deliver(x: 46, at: 1600, received: 1800)
+        deliver(x: 52, at: 2350, received: 2350)
+        #expect(detector.isArmed)
+        // A delivery gap above 750 ms must not erase continuous travel.
+        deliver(x: 58, at: 3050, received: 3200)
+        #expect(detector.takeoverCount == 1)
+        #expect(!gate.commitWrite())
+    }
+
+    @Test func staleMonitorBlocksWriteEvenWithEnabledTap() throws {
+        let gate = LiveExecutionAuthority(mode: .drive)
+        let start = ContinuousClock.now
+        let pulse = HumanTakeoverDetector.Heartbeat(last: start)
+        let elapsed = OSAllocatedUnfairLock(initialState: 299)
+        let admitted = gate.admit(startMonitor: {
+            { pulse.fresh(at: start + .milliseconds(elapsed.withLock { $0 })) }
+        })
+        try #require(admitted)
+        elapsed.withLock { $0 = 300 }
+        #expect(!gate.commitWrite())
+        #expect(gate.isRevoked)
     }
 
     @Test func continuedMotionStopsAfterFiveSeconds() throws {

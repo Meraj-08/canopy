@@ -81,7 +81,6 @@ struct ApprovalPointerTests {
         try #require(admitted)
         let revision = try #require(gate.activeRevision)
         var admission = EditReviewAdmission()
-        let deadline = ContinuousClock.now + (decision == .expired ? .milliseconds(30) : .seconds(3))
         let json = #"""
         {"review_id":"0123456789abcdef0123456789abcdef","task_id":"task-1",
          "mode":"drive","target_app":"com.apple.TextEdit","editor_ref":1,
@@ -92,6 +91,7 @@ struct ApprovalPointerTests {
         let review = try JSONDecoder().decode(EditReview.self, from: Data(json.utf8))
         let editor = AXEditorIdentity(pid: 101, scope: UUID(), window: 1, field: 2, focus: 2,
                                       selection: NSRange(location: 0, length: 0), text: "", writeAttribute: "AXValue")
+        let deadline = ContinuousClock.now + (decision == .expired ? .milliseconds(150) : .seconds(30))
         var lease = AXEditLease(review: review, identity: editor, expires: deadline)
         let ticket = EditReviewAdmission.Ticket(reviewID: review.reviewID, taskID: review.taskID, generation: 1,
                                                 revision: revision, deadline: deadline)
@@ -108,10 +108,9 @@ struct ApprovalPointerTests {
             }
             #expect(detector.reviewPending)
             #expect(!gate.commitWrite())
-            while outcome == nil && ContinuousClock.now < deadline + .seconds(1) {
-                try await Task.sleep(for: .milliseconds(10))
-            }
+            await pointer.waiter?.value
         }
+        withExtendedLifetime(pointer) {}
         #expect(outcome == decision)
         #expect(!detector.reviewPending)
         if outcome == .approve {
@@ -135,7 +134,7 @@ struct ApprovalPointerTests {
         let revision = try #require(gate.activeRevision)
         var admission = EditReviewAdmission()
         let ticket = EditReviewAdmission.Ticket(reviewID: "review", taskID: "task", generation: 1,
-                                                revision: revision, deadline: .now + .seconds(3))
+                                                revision: revision, deadline: .now + .seconds(30))
         let offered = admission.offer(ticket)
         try #require(offered)
         var shown = 0, replies = 0, writes = 0
@@ -152,13 +151,12 @@ struct ApprovalPointerTests {
         }
         pointer.allow(deadline: ticket.deadline) { _ in Issue.record("Duplicate reply") }
         #expect(!gate.commitWrite())
-        try await Task.sleep(for: .milliseconds(50))
+        // Deliver motion and any target replacement before the waiter can resume.
         detector.observeMouseMove(to: CGPoint(x: 200, y: 20))
         if targetChanged { target.generation += 1 }
         #expect(!gate.commitWrite())
-        while replies == 0 && ContinuousClock.now < ticket.deadline {
-            try await Task.sleep(for: .milliseconds(15))
-        }
+        await pointer.waiter?.value
+        withExtendedLifetime(pointer) {}
         #expect(shown == 1 && replies == 1)
         #expect(writes == (targetChanged ? 0 : 1))
     }
@@ -170,9 +168,13 @@ struct ApprovalPointerTests {
         let pointer = ApprovalPointer(detector: detector, window: 84, overlay: nil) {}
         detector.observeMouseMove(to: CGPoint(x: 55, y: 22))
         var replies: [Bool] = []
-        pointer.allow(deadline: .now + .milliseconds(40)) { replies.append($0) }
+        let deadline = ContinuousClock.now + (cancel ? .seconds(30) : .milliseconds(150))
+        pointer.allow(deadline: deadline) { replies.append($0) }
+        #expect(detector.reviewPending)
         if cancel { pointer.cancel() }
-        try await Task.sleep(for: .milliseconds(150))
+        await pointer.waiter?.value
+        #expect(!detector.reviewPending)
+        withExtendedLifetime(pointer) {}
         #expect(replies == (cancel ? [] : [false]))
     }
 }

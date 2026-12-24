@@ -93,10 +93,10 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
 
         mutating func displacement(dx: Double, dy: Double, nowMs: UInt64) -> Double {
             // Very slow or stop-start samples 750 ms apart do not accumulate.
-            if let lastMovementMs, nowMs < lastMovementMs || nowMs - lastMovementMs >= 750 {
+            if let lastMovementMs, nowMs >= lastMovementMs, nowMs - lastMovementMs >= 750 {
                 resetMotion()
             }
-            if dx != 0 || dy != 0 { lastMovementMs = nowMs }
+            if dx != 0 || dy != 0 { lastMovementMs = max(lastMovementMs ?? 0, nowMs) }
             movement.dx += dx
             movement.dy += dy
             return hypot(movement.dx, movement.dy)
@@ -108,6 +108,7 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
         var overlayID: UInt32?
         var settling: UUID?
         var settlingStart: UInt64 = 0
+        var settlingDeadline: ContinuousClock.Instant?
         var reviewMovement: UInt64?
         var reviewing: Bool { reviewID != nil }
         var observesInput: Bool { armed && (!lessonWaiting || reviewing) }
@@ -117,6 +118,7 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
             reviewID = nil
             overlayID = nil
             settling = nil
+            settlingDeadline = nil
             reviewMovement = nil
             resetMotion()
             authority?.setReviewWaiting(false)
@@ -165,6 +167,7 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
             guard state.armed, state.reviewID == id, state.reviewWindow != nil else { return false }
             state.settling = id
             state.settlingStart = nowMs
+            state.settlingDeadline = .now + .seconds(5)
             // Rest on the button before Allow cannot cover the hand leaving it.
             state.reviewMovement = nowMs
             state.reviewWindow = nil
@@ -179,21 +182,20 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
             guard state.armed, state.settling == id, state.authority?.isRevoked != true else {
                 return (.stopped, nil)
             }
-            if let last = state.reviewMovement {
-                let rest = nowMs >= last ? nowMs - last : 0
-                let elapsed = nowMs >= state.settlingStart ? nowMs - state.settlingStart : 0
-                // A delayed poll must not accept a rest that began too late.
-                let tooLate = last > state.settlingStart && last - state.settlingStart > 5000 - 300
-                if rest < 300 || tooLate {
-                    guard elapsed >= 5000 else { return (.waiting, nil) }
-                    state.armed = false
-                    let event = TakeoverEvent(kind: .mouseDisplacement, timestampMs: nowMs,
-                                              detail: "Pointer still moving after approval")
-                    state.totalTakeovers += 1
-                    state.recentEvents.append(event)
-                    if state.recentEvents.count > 50 { state.recentEvents.removeFirst() }
-                    return (.stopped, event)
-                }
+            // Never infer approval from a missed timer. ContinuousClock also
+            // counts time asleep, unlike the input event uptime clock.
+            guard let deadline = state.settlingDeadline, .now < deadline,
+                  nowMs >= state.settlingStart, nowMs - state.settlingStart < 5000 else {
+                state.armed = false
+                let event = TakeoverEvent(kind: .mouseDisplacement, timestampMs: nowMs,
+                                          detail: "The wait after approval timed out.")
+                state.totalTakeovers += 1
+                state.recentEvents.append(event)
+                if state.recentEvents.count > 50 { state.recentEvents.removeFirst() }
+                return (.stopped, event)
+            }
+            guard let last = state.reviewMovement, nowMs >= last, nowMs - last >= 300 else {
+                return (.waiting, nil)
             }
             state.closeReview()
             return (.ready, nil)
@@ -202,7 +204,8 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
         return result
     }
 
-    package func waitForRest(_ id: UUID, deadline: ContinuousClock.Instant) async -> Bool {
+    // Keep the gate closed until the actor delivering the decision can run.
+    @MainActor package func waitForRest(_ id: UUID, deadline: ContinuousClock.Instant) async -> Bool {
         let authority = lock.withLock { $0.authority }
         while !Task.isCancelled && .now < deadline && authority?.isActive != false {
             switch settlement(id, nowMs: Self.monotonicMs()) {
@@ -292,25 +295,31 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
         userDataTag: Int64 = 0,
         nowMs: UInt64 = HumanTakeoverDetector.monotonicMs()
     ) -> TakeoverEvent? {
+        observeMotion(to: point, userDataTag: userDataTag, eventMs: nowMs, deliveredMs: nowMs)
+    }
+
+    @discardableResult
+    private func observeMotion(to point: CGPoint, userDataTag: Int64, eventMs: UInt64,
+                               deliveredMs: UInt64) -> TakeoverEvent? {
         let triggered: TakeoverEvent? = lock.withLock { state in
             defer { state.lastCursorPoint = point }
             guard state.observesInput, userDataTag != state.config.injectedEventMagicTag else { return nil }
             if state.reviewing {
-                state.reviewMovement = max(state.reviewMovement ?? 0, nowMs)
+                state.reviewMovement = max(state.reviewMovement ?? 0, deliveredMs)
                 return nil
             }
             guard let previous = state.lastCursorPoint else { return nil }
             let dx = Double(point.x - previous.x)
             let dy = Double(point.y - previous.y)
             let step = hypot(dx, dy)
-            let travel = state.displacement(dx: dx, dy: dy, nowMs: nowMs)
+            let travel = state.displacement(dx: dx, dy: dy, nowMs: eventMs)
             let cutoff = state.config.mouseDisplacementThresholdPx
             let drift = state.config.pointerTolerance == .assistive ? cutoff : cutoff / 2
             guard step >= cutoff || travel >= drift else { return nil }
             let dist = max(step, travel)
             let event = TakeoverEvent(
                 kind: .mouseDisplacement,
-                timestampMs: nowMs,
+                timestampMs: eventMs,
                 displacementPx: dist,
                 detail: String(format: "Physical mouse moved %.1fpx during Drive mode", dist)
             )
@@ -473,13 +482,19 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
         return Self.frontWindow(at: point, rows: rows, overlay: lock.withLock { $0.overlayID })
     }
 
-    func receive(_ type: CGEventType, _ event: CGEvent, hitTest: ((CGPoint) -> Int64?)? = nil) {
+    func receive(_ type: CGEventType, _ event: CGEvent,
+                 deliveredMs: UInt64 = HumanTakeoverDetector.monotonicMs(), hitTest: ((CGPoint) -> Int64?)? = nil) {
         let tag = event.getIntegerValueField(.eventSourceUserData)
         switch type {
         case .tapDisabledByTimeout, .tapDisabledByUserInput:
             monitorFailed()
         case .mouseMoved:
-            observeMouseMove(to: event.location, userDataTag: tag)
+            // Measure gaps in the input stream, not scheduler gaps. During
+            // approval, count rest only from delivery of the latest motion.
+            let stamp = event.timestamp / 1_000_000
+            observeMotion(to: event.location, userDataTag: tag,
+                          eventMs: stamp == 0 ? deliveredMs : min(stamp, deliveredMs),
+                          deliveredMs: deliveredMs)
         case .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel,
              .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
             let panelInteraction = type == .leftMouseDown || type == .scrollWheel || type == .leftMouseDragged
@@ -497,11 +512,21 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
         }
     }
 
+    // An enabled tap can still have a stalled run loop. A stale heartbeat
+    // fails the same health check used before each native write.
+    struct Heartbeat {
+        var last: ContinuousClock.Instant
+        func fresh(at now: ContinuousClock.Instant) -> Bool {
+            now >= last && now - last < .milliseconds(300)
+        }
+    }
+
     private final class Monitor: @unchecked Sendable {
         weak var detector: HumanTakeoverDetector?
         let ready = DispatchSemaphore(value: 0)
         private let lock = NSLock()
         private var stopped = false
+        private var heartbeat: Heartbeat?
         private var loop: CFRunLoop?
         private var port: CFMachPort?
 
@@ -509,7 +534,7 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
 
         var healthy: Bool {
             lock.withLock {
-                guard !stopped, let port else { return false }
+                guard !stopped, let port, heartbeat?.fresh(at: .now) == true else { return false }
                 return CFMachPortIsValid(port) && CGEvent.tapIsEnabled(tap: port)
             }
         }
@@ -551,9 +576,26 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
             guard lock.withLock({
                 guard !stopped else { return false }
                 loop = current
+                heartbeat = Heartbeat(last: .now)
                 port = tap
                 return true
             }) else { return }
+            let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+                guard let self else { return }
+                let stalled = self.lock.withLock {
+                    guard !self.stopped else { return false }
+                    let now = ContinuousClock.now
+                    guard self.heartbeat?.fresh(at: now) == true else { return true }
+                    self.heartbeat = Heartbeat(last: now)
+                    return false
+                }
+                if stalled {
+                    self.detector?.monitorFailed()
+                    self.stop()
+                }
+            }
+            RunLoop.current.add(timer, forMode: .default)
+            defer { timer.invalidate() }
             CFRunLoopPerformBlock(current, CFRunLoopMode.defaultMode.rawValue) { self.ready.signal() }
             CFRunLoopRun()
             let failed = lock.withLock {
