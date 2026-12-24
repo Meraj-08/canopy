@@ -134,12 +134,15 @@ class VoiceQualifyKitTests(unittest.TestCase):
             # Unrelated file placed by speaker in staging/ must survive delete.
             unrelated_src = store / "staging" / "speaker-source.wav"
             _write_wav(unrelated_src)
-            # Pending clip registered before crash in clips/ must be removed by delete.
+            # Pending clip registered before crash in clips/ must be excluded from status and removed by delete.
             orphan_clip = self.mod._clip_destination(store, "speaker-a", "reviewed", "quiet", "vt-en-001")
             _write_wav(orphan_clip)
-            row = self.mod._load_corpus(self.mod.DEFAULT_CORPUS)["vt-en-001"]
-            ns = type("Args", (), {"speaker": "speaker-a", "mode": "reviewed", "condition": "quiet", "request_id": "vt-en-001"})()
-            self.mod._register_clip(store, row, ns, orphan_clip, 0.1, pending=True)
+            self.mod._register_pending_clip(store, orphan_clip)
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(self.mod.main(["status", "--store-dir", str(store), "--format", "json"]), 0)
+            self.assertEqual(json.loads(buf.getvalue())["total_clips"], 0)
 
             rc = self.mod.main(["delete", "--yes", "--store-dir", str(store)])
             self.assertEqual(rc, 2)
@@ -147,6 +150,43 @@ class VoiceQualifyKitTests(unittest.TestCase):
             self.assertTrue(unrelated_src.exists())
             unrelated_src.unlink()
             self.assertEqual(self.mod.main(["delete", "--yes", "--store-dir", str(store)]), 0)
+            self.assertFalse(store.exists())
+
+    def test_failed_rerecord_preserves_previous_clip_and_manifest_entry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "voice-qual"
+            wav_src = Path(tmp) / "sample.wav"
+            _write_wav(wav_src)
+            self.assertEqual(self.mod.main([
+                "consent", "--speaker", "speaker-a", "--agree", "--store-dir", str(store),
+            ]), 0)
+            self.assertEqual(self.mod.main([
+                "import-clip", "--speaker", "speaker-a", "--request-id", "vt-en-001",
+                "--condition", "quiet", "--wav", str(wav_src), "--store-dir", str(store),
+            ]), 0)
+            orig_clip = self.mod._clip_destination(store, "speaker-a", "reviewed", "quiet", "vt-en-001")
+            self.assertTrue(orig_clip.exists())
+
+            orig_record = self.mod._record_audio
+            def failing_record(dest: Path, duration_s: int) -> None:
+                raise RuntimeError("recorder failed")
+            self.mod._record_audio = failing_record
+            try:
+                self.assertEqual(self.mod.main([
+                    "record", "--speaker", "speaker-a", "--request-id", "vt-en-001",
+                    "--condition", "quiet", "--store-dir", str(store),
+                ]), 2)
+            finally:
+                self.mod._record_audio = orig_record
+
+            # Original clip and manifest entry must both survive the failed retry.
+            self.assertTrue(orig_clip.exists())
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(self.mod.main(["status", "--store-dir", str(store), "--format", "json"]), 0)
+            self.assertEqual(json.loads(buf.getvalue())["total_clips"], 1)
+            self.assertEqual(self.mod.main(["delete", "--yes", "--store-dir", str(store)]), 0)
+            self.assertFalse(orig_clip.exists())
             self.assertFalse(store.exists())
 
     def test_interrupted_record_stages_and_cleans_up_without_orphans(self) -> None:

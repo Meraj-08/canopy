@@ -232,6 +232,7 @@ class VoiceIntentSafetyTests(unittest.TestCase):
             "Band karo aur Safari kholo",
             "Stop, I said, is the word to type.",
             "Stop, unlike save, is a short word.",
+            "Stop, open and close are the three labels.",
         ):
             with self.subTest(stop_near_miss=near_miss):
                 self.assertNotEqual(classify_utterance(near_miss, PUSH).kind, Intent.URGENT_STOP)

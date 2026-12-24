@@ -147,8 +147,17 @@ enum SpokenInterrupt {
     private static func isExplicitCommandSuffix(_ tail: String) -> Bool {
         let cleaned = tail.trimmingCharacters(in: CharacterSet(charactersIn: " .,!?:।"))
         guard !cleaned.isEmpty else { return false }
-        return cleaned.wholeMatch(of: /^(?:open|launch|start)\s+\S.+/) != nil
-            || cleaned.wholeMatch(of: /^\S.+\s+(?:kholo|khol do|chalu karo|खोलो)$/) != nil
+        let target: String?
+        if let m = cleaned.wholeMatch(of: /^(?:open|launch|start)\s+([A-Za-z0-9.\-\p{Devanagari}]+(?:\s+[A-Za-z0-9.\-\p{Devanagari}]+)?)$/) {
+            target = String(m.1)
+        } else if let m = cleaned.wholeMatch(of: /^([A-Za-z0-9.\-\p{Devanagari}]+(?:\s+[A-Za-z0-9.\-\p{Devanagari}]+)?)\s+(?:kholo|khol do|chalu karo|खोलो)$/) {
+            target = String(m.1)
+        } else {
+            return false
+        }
+        guard let target else { return false }
+        let blocked: Set<String> = ["and", "or", "then", "is", "are", "was", "were", "the", "aur", "phir", "ya", "और", "या", "फिर"]
+        return target.split(whereSeparator: \.isWhitespace).allSatisfy { !blocked.contains($0.lowercased()) }
     }
 
     static func matches(_ transcript: String, isFinal: Bool = true) -> Bool {

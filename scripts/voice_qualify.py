@@ -236,7 +236,7 @@ def _record_audio(dest: Path, duration_s: int) -> None:
 
 
 def _register_staging(store_dir: Path, staged: Path) -> None:
-    manifest = _load_json_dict(_manifest_path(store_dir), {"clips": [], "staging": []})
+    manifest = _load_json_dict(_manifest_path(store_dir), {"clips": [], "staging": [], "pending_clips": []})
     staging = [p for p in manifest.get("staging", []) if p != str(staged)]
     staging.append(str(staged))
     manifest["staging"] = staging
@@ -244,13 +244,27 @@ def _register_staging(store_dir: Path, staged: Path) -> None:
 
 
 def _unregister_staging(store_dir: Path, staged: Path) -> None:
-    manifest = _load_json_dict(_manifest_path(store_dir), {"clips": [], "staging": []})
+    manifest = _load_json_dict(_manifest_path(store_dir), {"clips": [], "staging": [], "pending_clips": []})
     manifest["staging"] = [p for p in manifest.get("staging", []) if p != str(staged)]
     _write_json(_manifest_path(store_dir), manifest)
 
 
-def _register_clip(store_dir: Path, row: dict, args: argparse.Namespace, dest: Path, duration_s: float | None, *, pending: bool = False) -> None:
-    manifest = _load_json_dict(_manifest_path(store_dir), {"clips": [], "staging": []})
+def _register_pending_clip(store_dir: Path, dest: Path) -> None:
+    manifest = _load_json_dict(_manifest_path(store_dir), {"clips": [], "staging": [], "pending_clips": []})
+    pending = [p for p in manifest.get("pending_clips", []) if p != str(dest)]
+    pending.append(str(dest))
+    manifest["pending_clips"] = pending
+    _write_json(_manifest_path(store_dir), manifest)
+
+
+def _unregister_pending_clip(store_dir: Path, dest: Path) -> None:
+    manifest = _load_json_dict(_manifest_path(store_dir), {"clips": [], "staging": [], "pending_clips": []})
+    manifest["pending_clips"] = [p for p in manifest.get("pending_clips", []) if p != str(dest)]
+    _write_json(_manifest_path(store_dir), manifest)
+
+
+def _register_clip(store_dir: Path, row: dict, args: argparse.Namespace, dest: Path, duration_s: float) -> None:
+    manifest = _load_json_dict(_manifest_path(store_dir), {"clips": [], "staging": [], "pending_clips": []})
     clips = [
         clip for clip in manifest.get("clips", [])
         if not (
@@ -269,16 +283,10 @@ def _register_clip(store_dir: Path, row: dict, args: argparse.Namespace, dest: P
         "acoustic_condition": args.condition,
         "duration_s": duration_s,
         "path": str(dest),
-        "status": "pending" if pending else "recorded",
         "recorded_at_utc": datetime.now(timezone.utc).isoformat(),
     })
     manifest["clips"] = clips
-    _write_json(_manifest_path(store_dir), manifest)
-
-
-def _unregister_clip(store_dir: Path, dest: Path) -> None:
-    manifest = _load_json_dict(_manifest_path(store_dir), {"clips": [], "staging": []})
-    manifest["clips"] = [clip for clip in manifest.get("clips", []) if clip.get("path") != str(dest)]
+    manifest["pending_clips"] = [p for p in manifest.get("pending_clips", []) if p != str(dest)]
     _write_json(_manifest_path(store_dir), manifest)
 
 
@@ -294,7 +302,6 @@ def cmd_record(args: argparse.Namespace) -> int:
     print(f"Prompt [{row['language']} / {row['kind']} / {args.condition}]: {row['utterance']}")
     staged = _staging_destination(store_dir, speaker, args.mode, args.condition, request_id)
     dest = _clip_destination(store_dir, speaker, args.mode, args.condition, request_id)
-    published = False
     _register_staging(store_dir, staged)
     try:
         _record_audio(staged, args.duration)
@@ -303,19 +310,16 @@ def cmd_record(args: argparse.Namespace) -> int:
         for rel_parent in (dest.parent, dest.parent.parent, dest.parent.parent.parent, store_dir / "clips"):
             if rel_parent.exists():
                 os.chmod(rel_parent, 0o700)
-        _register_clip(store_dir, row, args, dest, duration_s, pending=True)
+        _register_pending_clip(store_dir, dest)
         os.replace(staged, dest)
-        published = True
         os.chmod(dest, 0o600)
-        _register_clip(store_dir, row, args, dest, duration_s, pending=False)
-    except Exception:
-        if not published:
-            _unregister_clip(store_dir, dest)
-        raise
+        _register_clip(store_dir, row, args, dest, duration_s)
     finally:
         if staged.exists() and not staged.is_symlink():
             staged.unlink()
         _unregister_staging(store_dir, staged)
+        if not dest.exists():
+            _unregister_pending_clip(store_dir, dest)
     print(f"Saved {dest} ({duration_s}s)")
     return 0
 
@@ -335,15 +339,14 @@ def cmd_import_clip(args: argparse.Namespace) -> int:
     for rel_parent in (dest.parent, dest.parent.parent, dest.parent.parent.parent, store_dir / "clips"):
         if rel_parent.exists():
             os.chmod(rel_parent, 0o700)
-    _register_clip(store_dir, corpus[request_id], args, dest, duration_s, pending=True)
+    _register_pending_clip(store_dir, dest)
     try:
         shutil.copy2(src, dest)
         os.chmod(dest, 0o600)
-        _register_clip(store_dir, corpus[request_id], args, dest, duration_s, pending=False)
-    except Exception:
+        _register_clip(store_dir, corpus[request_id], args, dest, duration_s)
+    finally:
         if not dest.exists():
-            _unregister_clip(store_dir, dest)
-        raise
+            _unregister_pending_clip(store_dir, dest)
     print(f"Imported {dest} ({duration_s}s)")
     return 0
 
@@ -421,6 +424,19 @@ def cmd_delete(args: argparse.Namespace) -> int:
             continue
         if resolved_clip.is_file():
             resolved_clip.unlink()
+
+    for raw_pending in manifest.get("pending_clips", []):
+        if not isinstance(raw_pending, str):
+            continue
+        pending_path = Path(raw_pending)
+        if pending_path.is_symlink():
+            raise ValueError(f"Refusing symlink pending clip path: {pending_path}")
+        resolved_pending = pending_path.resolve()
+        if store_dir not in resolved_pending.parents:
+            unremoved_clips.append(raw_pending)
+            continue
+        if resolved_pending.is_file():
+            resolved_pending.unlink()
 
     for raw_staged in manifest.get("staging", []):
         if not isinstance(raw_staged, str):

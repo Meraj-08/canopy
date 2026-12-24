@@ -67,11 +67,21 @@ def split_wake_prefix(text: str) -> tuple[str, bool]:
     return command, bool(count)
 
 
+_BOUNDED_COMMAND_SUFFIX = re.compile(
+    r"^(?:(?:open|launch|start)\s+(?P<en>[A-Za-z0-9\u0900-\u097F.-]+(?:\s+[A-Za-z0-9\u0900-\u097F.-]+)?)"
+    r"|(?P<hi>[A-Za-z0-9\u0900-\u097F.-]+(?:\s+[A-Za-z0-9\u0900-\u097F.-]+)?)\s+(?:kholo|khol do|chalu karo|खोलो))$",
+    re.I,
+)
+_SUFFIX_NON_APP_WORDS = frozenset({"and", "or", "then", "is", "are", "was", "were", "the", "aur", "phir", "ya", "और", "या", "फिर"})
+
+
 def _is_explicit_command_suffix(tail: str) -> bool:
     cleaned = " ".join(tail.strip().split()).rstrip(" .,!?:।")
-    if not cleaned:
+    match = _BOUNDED_COMMAND_SUFFIX.fullmatch(cleaned)
+    if not match:
         return False
-    return any(pat.fullmatch(cleaned) for pat in OPEN_APP_PATTERNS)
+    target = (match.group("en") or match.group("hi") or "").casefold()
+    return not (set(target.split()) & _SUFFIX_NON_APP_WORDS)
 
 
 def is_urgent_stop(text: str, *, is_final: bool = True) -> bool:
