@@ -61,6 +61,9 @@ struct SettingsContent {
     var localOnly = true
     var shareText: Set<String> = []
     var sharePictures: Set<String> = []
+    var shareNotes: Set<String> = []
+    var plannerCompanies: [String] = []
+    var checker: String?
     /// ModelRow IDs whose company tool Canopy cannot yet confirm has its own tools off.
     var toolsUnverified: Set<String> = []
     /// Why a row can't be used, in words, by ModelRow ID.
@@ -100,13 +103,24 @@ struct SettingsContent {
                                  pictures: sharePictures.contains(company))
     }
 
-    /// Companies that may receive tasks: the chosen model's and its backup's, from saved facts only.
-    var recipients: [String] {
+    var plannerRecipients: [String] {
         guard !localOnly else { return [] }
         var companies: [String] = []
         if let company = active?.company { companies.append(company) }
         if case .company(let company)? = alternative?.recipient, !companies.contains(company) { companies.append(company) }
+        for name in plannerCompanies where !companies.contains(name) { companies.append(name) }
         return companies
+    }
+
+    var recipients: [String] {
+        let planners = plannerRecipients
+        guard !localOnly, let checker, !planners.contains(checker) else { return planners }
+        return planners + [checker]
+    }
+
+    /// A disconnected company is not an active recipient. Keep its grants revocable.
+    var savedOnly: [String] {
+        shareText.union(sharePictures).union(shareNotes).subtracting(recipients).sorted()
     }
 
     /// What the backup picker shows as selected.

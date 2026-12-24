@@ -118,7 +118,7 @@ final class SettingsHost: ObservableObject {
         next.checkingUpdate = updates.state == .checking
         if case .updateAvailable = updates.state { next.updateReady = true } else { next.updateReady = false }
         readModels(into: &next, saved: saved)
-        next.readSharing(session.sharingChoices)
+        next.readSharing(session.sharingChoices, planners: session.sharingPlannerCompanies, checker: session.checkerCompany)
         content = next
     }
 
@@ -486,7 +486,10 @@ struct AboutSheet: View {
 }
 
 extension SettingsContent {
-    mutating func readSharing(_ choices: SharingChoices) {
+    mutating func readSharing(_ choices: SharingChoices, planners: [String] = [], checker: SharingCompany? = nil) {
+        plannerCompanies = planners
+        self.checker = checker?.name
+        shareNotes = Set(SharingCompany.allCases.filter { choices.allows(.notes, $0) }.map(\.name))
         sharingSwitches = true
         shareText = Set(SharingCompany.allCases.filter { choices.allows(.text, $0) }.map(\.name))
         sharePictures = Set(SharingCompany.allCases.filter { choices.allows(.pictures, $0) }.map(\.name))
@@ -495,11 +498,16 @@ extension SettingsContent {
     @MainActor
     func saveSharing(changedFrom old: Self, session: LiveSessionController) -> String? {
         var failure: String?
-        for company in old.recipients where SharingCompany(name: company) != nil {
+        for company in old.recipients + old.savedOnly where SharingCompany(name: company) != nil {
             for (kind, before, after) in [(SharingKind.text, old.shareText, shareText),
-                                          (SharingKind.pictures, old.sharePictures, sharePictures)] {
+                                          (SharingKind.pictures, old.sharePictures, sharePictures),
+                                          (SharingKind.notes, old.shareNotes, shareNotes)] {
                 let enabled = after.contains(company)
                 guard enabled != before.contains(company) else { continue }
+                if enabled {
+                    guard kind != .notes, old.plannerRecipients.contains(company)
+                        || (kind == .text && old.recipients.contains(company)) else { continue }
+                }
                 if !session.setSharing(kind, company: company, enabled: enabled) {
                     failure = enabled
                         ? "Canopy couldn’t save this choice for \(company). It stays off."

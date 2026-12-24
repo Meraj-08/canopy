@@ -374,7 +374,8 @@ final class LiveSessionController: ObservableObject {
     @Published private(set) var connectedProviders: [String] = []
 
     private(set) var imageProvider: String?
-    var checkerCompany: SharingCompany?
+    @Published var checkerCompany: SharingCompany?
+    var disclosedChecker: SharingCompany?
 
     func recordConnectedProviders(_ providers: [String]) {
         imageProvider = providers.first

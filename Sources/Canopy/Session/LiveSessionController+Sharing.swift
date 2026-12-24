@@ -40,6 +40,45 @@ extension LiveSessionController {
     /// Read again each time. Settings that are damaged, or changed by something else, count as off.
     private var savedSharing: SharingChoices { preferences.effective.sharing ?? SharingChoices() }
 
+    /// The checker is known only after the handshake. A saved grant may predate
+    /// its use as a checker. Name a separate recipient before the first observation.
+    func discloseChecker(_ checker: SharingCompany?, providers: [String]) -> Bool {
+        guard let checker, !providers.contains(where: { SharingCompany(providerSpec: $0) == checker }) else {
+            disclosedChecker = nil
+            return true
+        }
+        guard sharingChoices.allows(.text, checker) else {
+            disclosedChecker = nil
+            return true
+        }
+        guard disclosedChecker != checker else { return true }
+        let reason = "Pip stopped before sending. \(checker.name) can check steps using text on screen. "
+            + "Turn this off in Settings under Privacy, or try again to continue."
+        emergencyStop(reason: reason)
+        // The panel's generic stopped state shows a step count instead of the reason.
+        guard taskView.state != .ended(.mayHaveChanged) else { return false }
+        taskView.blocker = nil
+        taskView.state = .ended(.notPossible(reason))
+        disclosedChecker = checker
+        return false
+    }
+
+    /// A stopped first attempt has no connection. Keep the checker visible for retry.
+    var checkerRecipient: SharingCompany? {
+        guard !plannerLocalOnly, let company = checkerCompany ?? disclosedChecker,
+              sharingChoices.allows(.text, company) else { return nil }
+        return company
+    }
+
+    /// Include paired and connected routes even when the model picker shows another route.
+    var sharingPlannerCompanies: [String] {
+        var names: [String] = []
+        for provider in plannerRoutes.providers + connectedProviders {
+            if let name = SharingCompany(providerSpec: provider)?.name, !names.contains(name) { names.append(name) }
+        }
+        return names
+    }
+
     /// The user's current choices, for Settings.
     var sharingChoices: SharingChoices { sharingGate.choices(saved: savedSharing) }
 
