@@ -155,7 +155,7 @@ extension LiveSessionController {
                     guidanceRevision: revision,
                     binding: axBinding,
                     micAuthorized: micEnabled,
-                    screenAuthorized: sharesText, sharing: taskSharing, lesson: try evidence()
+                    screenAuthorized: sharesText, sharing: sharingForBrain(), lesson: try evidence()
                 )
             } else {
                 try await conn.sendAXElements(
@@ -165,7 +165,7 @@ extension LiveSessionController {
                     guidanceRevision: revision,
                     binding: axBinding,
                     micAuthorized: micEnabled,
-                    screenAuthorized: sharesText, sharing: taskSharing,
+                    screenAuthorized: sharesText, sharing: sharingForBrain(),
                     observation: observation, lesson: try evidence()
                 )
             }
@@ -194,7 +194,7 @@ extension LiveSessionController {
                     guidanceRevision: revision,
                     binding: binding,
                     micAuthorized: micEnabled,
-                    screenAuthorized: true, sharing: taskSharing, lesson: try evidence()
+                    screenAuthorized: true, sharing: sharingForBrain(), lesson: try evidence()
                 )
             } else {
                 try await conn.sendAXElements(
@@ -204,7 +204,7 @@ extension LiveSessionController {
                     guidanceRevision: revision,
                     binding: binding,
                     micAuthorized: micEnabled,
-                    screenAuthorized: true, sharing: taskSharing,
+                    screenAuthorized: true, sharing: sharingForBrain(),
                     observation: observation, lesson: try evidence()
                 )
             }

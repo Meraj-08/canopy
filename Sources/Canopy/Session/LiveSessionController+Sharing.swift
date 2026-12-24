@@ -7,11 +7,20 @@ struct SharingGate {
     private var atTaskStart = SharingChoices()
     private var withdrawn = SharingChoices()
     private var reported = SharingChoices()
+    private var given = SharingChoices()
 
     mutating func beginTask(saved: SharingChoices) {
         atTaskStart = choices(saved: saved)
         reported = SharingChoices()
+        given = SharingChoices()
     }
+
+    /// The brain uses these choices until it gets another observation.
+    mutating func give(saved: SharingChoices) -> SharingChoices {
+        given = duringTask(saved: saved)
+        return given
+    }
+    func withdrawnSinceGiven(saved: SharingChoices) -> SharingChoices { given.subtracting(duringTask(saved: saved)) }
 
     mutating func turn(_ kind: SharingKind, _ company: SharingCompany, on: Bool) {
         withdrawn.set(kind, company, !on)
@@ -70,6 +79,17 @@ extension LiveSessionController {
     /// An observation that is about to be sent carries the current choices, so it needs no refresh.
     func stopIfSharingWithdrawn(refresh: Bool = false) -> Bool {
         sharingTurnedOff(sharingGate.newlyLost(saved: savedSharing).companies, refresh: refresh)
+    }
+
+    func sharingForBrain() -> SharingChoices { sharingGate.give(saved: savedSharing) }
+
+    /// A paid request may be waiting for this Mac's confirmation. The brain prepared it with the choices
+    /// it was last given, for any company, including one that only checks steps. All must still be on.
+    func stopIfBrainHasWithdrawnSharing() -> Bool {
+        let companies = sharingGate.withdrawnSinceGiven(saved: savedSharing).companies
+        guard let company = SharingCompany.allCases.first(where: companies.contains) else { return false }
+        emergencyStop(reason: "Pip stopped because sharing with \(company.name) was turned off", interrupted: true)
+        return true
     }
 
     /// True when the task or connection was ended.

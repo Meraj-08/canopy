@@ -13,6 +13,7 @@ extension LiveSessionController {
         // The helper waits for this acknowledgement before sending any paid prompt.
         // Record first, so even a Stop during the send retains the full liability.
         if case .budgetReservation(let id, let amount) = event {
+            guard !stopIfBrainHasWithdrawnSharing() else { return }
             guard let amount, amount.isFinite, amount > 0,
                   previousSpendUSD + amount + hintReservationsUSD <= min(maxUSD, preferences.effective.maxSpendUSD) else {
                 let message = "Pip couldn’t confirm the cost. No new paid request was sent."
