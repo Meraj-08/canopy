@@ -134,7 +134,7 @@ extension LiveSessionController {
                 localOnly: localOnly,
                 pythonExecutable: pythonExecutable,
                 subscriptionAllowCloud: subscription,
-                subscriptionAllowFallback: fallback != nil,
+                subscriptionAllowFallback: subscription && fallback != nil,
                 subscriptionProviderBilling: subscription && preferred?.providerSpec ==
                     defaults.string(forKey: "canopy.providerManagedPlannerModel")
                     ? preferred?.routeID : nil
