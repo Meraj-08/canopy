@@ -230,6 +230,18 @@ class AppNotesTests(unittest.IsolatedAsyncioTestCase):
                         while event.type != "task.updated":
                             event = await peer.read()
                         self.assertNotIn("app_notes", self.prompt(-1)[0])
+
+                        reviewed = dict(self.payload, reviewed=True)
+                        goal = "type Hello"
+                        peer.post("input.text.append", {"text": goal, "app_notes": reviewed}, ack.session)
+                        event = await peer.read()
+                        while event.type != "task.updated":
+                            self.assertNotEqual(event.type, "task.app_notes.bypassed")
+                            event = await peer.read()
+                        self.assertEqual(event.data["route"], "planner")
+                        self.assertEqual(self.prompt(-1)[0]["goal"], goal)
+                        self.assertEqual(self.prompt(-1)[0]["app_notes"], HINDI)
+                        self.assertFalse(self.session.tasks[event.data["task"]["task_id"]].resumable)
                 finally:
                     peer.incoming.put_nowait(None)
                     await asyncio.wait_for(handler, 1)

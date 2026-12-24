@@ -227,13 +227,14 @@ final class AppNotes: ObservableObject {
             return try await sendWithoutNotes()
         }
         let supportsNotes = await connection.supportsAppNotes
-        guard isRunning(), currentTarget() == target else { throw CancellationError() }
+        guard isRunning() else { throw CancellationError() }
         guard supportsNotes,
               let context = taskContext(target: target, currentTarget: target, isPrivate: isPrivate(),
                                         revision: expectedRevision, providers: providers, selection: selection,
                                         allowedCompany: onlineAllowed) else {
             return try await sendWithoutNotes()
         }
+        guard currentTarget() == target else { throw CancellationError() }
         let onlineProviders = context.company.map { company in
             providers.filter { $0.hasPrefix(company + ":") }
         } ?? []
@@ -243,7 +244,8 @@ final class AppNotes: ObservableObject {
         let id = trackTask(context, isRunning: isRunning, isCurrent: current, revoke: revoke)
         do {
             try await connection.sendTextRequest(goal, appNotesBundle: context.target.bundle,
-                                                 appNotes: context.texts, appNotesCompany: context.company) {
+                                                 appNotes: context.texts, appNotesCompany: context.company,
+                                                 reviewedAppNotes: selection != nil) {
                 guard isRunning(), self.revision == context.revision, current() else { return false }
                 willAttach(context.appName)
                 return true

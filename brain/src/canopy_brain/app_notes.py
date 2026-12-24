@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from .egress.policy import EgressViolation, LOCAL_VENDORS
+from .protocol import ExecutionMode
 from .providers import ModelRouter
 
 if TYPE_CHECKING:
@@ -40,6 +41,7 @@ class AppNotes:
     scope: str
     texts: tuple[str, ...]
     company: str | None
+    reviewed: bool
     on_bypass: Callable[[], Awaitable[None]] | None = None
 
     def valid(self) -> bool:
@@ -62,7 +64,9 @@ def read_app_notes(data: object, session: "BrainSession", *,
     if not isinstance(data, dict) or not session.scope_id:
         return None
     bundle, texts, company = data.get("bundle"), data.get("notes"), data.get("company")
+    reviewed = data.get("reviewed", False)
     if (not isinstance(bundle, str) or bundle != session.active_app
+            or not isinstance(reviewed, bool) or (reviewed and session.mode != ExecutionMode.DRY_RUN)
             or (company is not None and (not isinstance(company, str) or company not in _COMPANY_HOSTS))
             or not isinstance(texts, list) or not 1 <= len(texts) <= 5
             or any(not isinstance(text, str) or not text.strip() or len(text) > 16_000
@@ -72,7 +76,7 @@ def read_app_notes(data: object, session: "BrainSession", *,
     # Check the raw notes individually and together, before any formatting.
     if any(session.privacy.scrub_request(text)[1] for text in (*texts, "\n".join(texts))):
         return None
-    notes = AppNotes(session, bundle, session.scope_id, tuple(texts), company, on_bypass)
+    notes = AppNotes(session, bundle, session.scope_id, tuple(texts), company, reviewed, on_bypass)
     return notes if notes.valid() else None
 
 

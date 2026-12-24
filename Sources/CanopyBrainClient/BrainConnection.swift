@@ -629,7 +629,7 @@ public actor BrainConnection {
     }
 
     package func sendTextRequest(_ text: String, appNotesBundle: String, appNotes: [String],
-                                 appNotesCompany: String?,
+                                 appNotesCompany: String?, reviewedAppNotes: Bool,
                                  authorized: @MainActor @Sendable () -> Bool) async throws {
         guard supportsAppNotes, state == .connected, let id = sessionID,
               ownerToken?.isEmpty == false, authority?.isActive == true,
@@ -639,6 +639,7 @@ public actor BrainConnection {
         }
         var notes: [String: Any] = ["bundle": appNotesBundle, "notes": appNotes]
         if let appNotesCompany { notes["company"] = appNotesCompany }
+        if reviewedAppNotes { notes["reviewed"] = true }
         try await sendEnvelope(type: "input.text.append", data: ["text": text, "app_notes": notes])
     }
 

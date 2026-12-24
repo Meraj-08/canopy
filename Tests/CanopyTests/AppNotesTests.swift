@@ -400,19 +400,20 @@ struct AppNotesTests {
         #expect(session.taskState == .ended(.notPossible(restart)))
     }
 
-    @Test func omittedNotesSetATaskNoticeWithoutAttaching() async throws {
+    @Test(arguments: [true, false]) func omittedNotesSetATaskNoticeWithoutAttaching(_ hasWindow: Bool) async throws {
         let notes = AppNotes(storage: InMemorySecretStore())
         try populate(notes)
         try notes.setNormalTasksEnabled(true)
-        let editor = try target()
+        let editor = DesktopTarget(pid: 100_001, bundle: bundle, window: hasWindow ? window : nil)
         var attached = false
         do {
             try await notes.sendTask(goal, on: BrainConnection(), target: editor, revision: notes.revision,
                                      providers: ["openai:fixture"], selection: nil, onlineAllowed: { _ in false },
-                                     isRunning: { true }, currentTarget: { editor }, isPrivate: { false },
+                                     isRunning: { true }, currentTarget: { hasWindow ? editor : nil }, isPrivate: { false },
                                      willAttach: { _ in attached = true }, revoke: {})
             Issue.record("An offline connection accepted the goal.")
         } catch {
+            #expect(error is BrainProtocolError)
             #expect(!attached)
             #expect(notes.taskNotice == "Your notes were not used for this task.")
         }

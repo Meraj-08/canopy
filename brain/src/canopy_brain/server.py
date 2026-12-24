@@ -1290,15 +1290,19 @@ class BrainSession:
         if any(e.role == "CanopyPrivateWindow" for e in self.elements.values()):
             return dict(task=dict(status="blocked", resumable=False, summary=PRIVATE_WINDOW), results=[])
 
-        # 2. Try 0ms multilingual instant fast-path
-        instant = match_instant_command(
-            scrubbed_text, last_app=self.last_app,
-            elements=self.elements if self.scan_status == "complete" else None,
-            followup=self.scroll_memory.receipt,
-            followup_context=ScrollFollowupContext(self.session_id, self.mode.value,
-                                                   self._scroll_target(), time.monotonic(), self.scope_id),
-        )
-        routine = None if instant else self.routines.get(scrubbed_text)
+        notes = current_app_notes.get()
+        instant = routine = None
+        # A reviewed preview explicitly asks the planner to consider the selected notes.
+        if notes is None or not notes.reviewed:
+            instant = match_instant_command(
+                scrubbed_text, last_app=self.last_app,
+                elements=self.elements if self.scan_status == "complete" else None,
+                followup=self.scroll_memory.receipt,
+                followup_context=ScrollFollowupContext(self.session_id, self.mode.value,
+                                                       self._scroll_target(), time.monotonic(), self.scope_id),
+            )
+            if instant is None:
+                routine = self.routines.get(scrubbed_text)
         if routine:
             for template in (routine.request_template, *(step.text for step in routine.steps)):
                 if self.privacy.scrub_request(template.replace(PLACEHOLDER, routine_param))[1]:
