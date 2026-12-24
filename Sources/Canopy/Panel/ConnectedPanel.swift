@@ -121,10 +121,11 @@ struct ConnectedCommandPanel: View {
     var body: some View {
         let link = connection
         CommandPanel(state: link.state, mode: $mode, text: link.draftText,
+                     notesLine: PanelNotesLine.sentence(session.appNotes.activeTaskAppName),
+                     notesNotice: PanelNotesLine.notice(session.appNotes.taskNotice),
                      width: min(link.state.task.state == .asking ? link.state.approvalWidth : Theme.Size.panelWidth,
                                 availableWidth),
-                     notesLine: PanelNotesLine.sentence(session.appNotes.activeTaskAppName),
-                     notesNotice: PanelNotesLine.notice(session.appNotes.taskNotice), perform: apply) {
+                     perform: apply) {
             ApprovalArea(session: session)
         }
         .onChange(of: session.taskView.state) { _, _ in clearStopIfIdle() }
