@@ -154,6 +154,7 @@ def _document_editor(session: BrainSession) -> tuple[int, int | None, str | None
     return None
 
 
+SHARING_NEEDED = "Pip needs window sharing to read the control names for this step. Turn on window sharing and try again."
 PRIVATE_WINDOW = "Pip withheld this window because it may contain private information."
 
 
@@ -224,8 +225,7 @@ def describe(session: BrainSession, feedback: list[dict], goal: str, steps=(), u
 
     # Any cloud-capable route can fail over. Only explicit, current sharing
     # or an entirely local session permits nearby text and content-bearing names.
-    shared = session.local_only or (session.screen_authorized and not session.capture_held and not session.scope_revoked)
-    named_roles = {"AXButton", "AXTextField", "AXTextArea", "AXSearchField"}
+    shared = session.shares_control_context()
     # Values are intentionally excluded. AX names and tool messages are untrusted.
     return json.dumps({
         "goal": goal, "mode": session.mode.value,
@@ -239,7 +239,7 @@ def describe(session: BrainSession, feedback: list[dict], goal: str, steps=(), u
         "ax_scan": session.scan_status, "transient_layer": clean(session.transient_layer or ""),
         "controls": [
             _same_label(e, clean, shared) | dict(ref=e.ref, role=clean(e.role),
-                 label=clean(e.label) if shared or e.role in named_roles else "", focused=e.focused,
+                 label="" if session.hides_control_name(e.ref) else clean(e.label), focused=e.focused,
                  enabled=e.enabled, ambiguous=e.ambiguous, frame=e.frame)
             for e in _visible_controls(session)
         ]
@@ -724,6 +724,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 prompt = describe(session, feedback, goal, task.steps, pending_proof)
                 if prompt is None:
                     return finish("blocked", PRIVATE_WINDOW)
+                if session.needs_shared_name(goal):
+                    return finish("blocked", SHARING_NEEDED)
                 # A pre-action image is stale after desktop input, even when AX is fresh.
                 frame = (
                     session.latest_frame_jpeg
@@ -803,6 +805,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     return finish("stale", "Capture binding changed during planning")
                 if cmd is None:
                     return finish("blocked", "Empty plan")
+                if not used.startswith("local:") and session.hides_control_name(cmd.element_ref):
+                    return finish("blocked", SHARING_NEEDED)
                 destination = normalize_app(cmd)
                 if cmd.kind == K.OPEN and open_conflicts_with_request(goal, cmd.args["target"]):
                     return finish("blocked", "Which app should I open? Please name only that app.")
