@@ -63,6 +63,8 @@ class StandaloneClaudeMCPTests(unittest.IsolatedAsyncioTestCase):
                 reply = {"error": "Unpaired"}
             elif req["operation"] == "availability":
                 reply = {"status": "available"}
+            elif req["operation"] == "describe_window":
+                reply = {"error": "Unsupported"}
             else:
                 status = "stopped" if req["operation"] == "cancel" else "admitted"
                 reply = {"task_id": "opaque", "status": status, "private": "hidden"}
@@ -82,17 +84,20 @@ class StandaloneClaudeMCPTests(unittest.IsolatedAsyncioTestCase):
                 ("canopy_run_task", {"text": "fixture", "request_id": "one"}),
                 ("canopy_task_status", {"task_id": "opaque"}),
                 ("canopy_stop", {"task_id": "opaque"}),
+                ("canopy_observe", {"task_id": "opaque", "view": "window"}),
             ]:
                 messages.append({"jsonrpc": "2.0", "method": "tools/call", "id": len(messages),
                                  "params": {"name": name, "arguments": args}})
             output = await self.launch(messages=messages)
             replies = [json.loads(line) for line in output.splitlines()]
-            self.assertEqual([reply["id"] for reply in replies], [1, 2, 3, 4, 5])
+            self.assertEqual([reply["id"] for reply in replies], [1, 2, 3, 4, 5, 6])
             self.assertEqual({t["name"] for t in replies[1]["result"]["tools"]},
-                             {"canopy_run_task", "canopy_task_status", "canopy_stop"})
+                             {"canopy_run_task", "canopy_task_status", "canopy_stop", "canopy_observe"})
             self.assertNotIn("hidden", output)
-            self.assertEqual(operations, ["availability", "submit", "status", "cancel"])
+            self.assertEqual(operations, ["availability", "submit", "status", "cancel", "describe_window"])
             results = [json.loads(r["result"]["content"][0]["text"]) for r in replies[2:]]
-            self.assertEqual([row["status"] for row in results], ["admitted", "admitted", "stopped"])
+            self.assertEqual([row["status"] for row in results[:3]], ["admitted", "admitted", "stopped"])
+            self.assertTrue(replies[-1]["result"]["isError"])
+            self.assertEqual(results[-1]["code"], "not_allowed")
             paired = False
             self.assertEqual(json.loads(await self.launch("--status", expected=1))["native"], "unpaired")

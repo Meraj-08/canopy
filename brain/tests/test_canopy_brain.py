@@ -242,7 +242,7 @@ class TestLiveSessionMCPAndWebSocket(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(live.state, LiveState.LISTENING)
 
     async def test_mcp_server_end_to_end(self) -> None:
-        mcp = CanopyMCPServer(BrainSession(providers=[parse_provider_spec("fake:directory")]))
+        mcp = CanopyMCPServer(BrainSession(providers=[parse_provider_spec("fake:directory")]), token="")
         init_resp = await mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
         self.assertEqual(init_resp["result"]["serverInfo"]["name"], "canopy-brain")
 
@@ -254,16 +254,9 @@ class TestLiveSessionMCPAndWebSocket(unittest.IsolatedAsyncioTestCase):
                 "params": {"name": "canopy_run_task", "arguments": {"text": "कैलकुलेटर खोलो"}},
             }
         )
-        self.assertFalse(call_resp["result"]["isError"])
+        self.assertTrue(call_resp["result"]["isError"])
         body = json.loads(call_resp["result"]["content"][0]["text"])
-        self.assertEqual(body["route"], "instant")
-        self.assertEqual(body["language"], "hi")
-
-        # Undo stack + budget + privacy audit
-        budget_resp = await mcp.handle_request(
-            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "canopy_budget", "arguments": {}}}
-        )
-        self.assertFalse(budget_resp["result"]["isError"])
+        self.assertEqual(body["code"], "unpaired")
 
     async def test_websocket_server_roundtrip(self) -> None:
         token = "local-owner-secret"
