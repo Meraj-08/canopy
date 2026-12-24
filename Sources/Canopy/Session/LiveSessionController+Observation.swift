@@ -226,6 +226,7 @@ extension LiveSessionController {
                 }
                 throw CancellationError()
             }
+            readGate.pictureSent()
             try await conn.sendScreenFrame(jpeg: frame.jpeg, seq: frame.seq, timestamp: frame.timestamp)
         } else {
             guard captureIsCurrent() else { throw CancellationError() }

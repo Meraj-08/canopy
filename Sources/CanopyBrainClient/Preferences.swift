@@ -53,9 +53,9 @@ public final class Preferences: ObservableObject {
         public var plannerFallback: String?
         public var providerManagedPlannerModel: String?
         public var savedRouteDigest: String?
+        public var pairedRouteDigest: String?
         /// What each company may receive. Missing, damaged or older values mean nothing.
         public var sharing: SharingChoices?
-        public var pairedRouteDigest: String?
         public init() {}
     }
 

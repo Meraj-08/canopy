@@ -246,10 +246,12 @@ struct SettingsViewTests {
         let jump = ScrollViewReader { proxy in
             screen.onAppear { SettingsScreen.showAPIKeys(proxy) }
         }
-        let before = try RenderSupport.image(of: screen, size: Theme.Size.settings)
-        let after = try RenderSupport.image(of: jump, size: Theme.Size.settings, settle: 0.15)
-        #expect(before.tiffRepresentation != after.tiffRepresentation)
-        try RenderSupport.save(after, "settings-api-keys-jump")
+        for look in RenderSupport.Look.both {
+            let before = try RenderSupport.image(of: screen, size: Theme.Size.settings, look: look)
+            let after = try RenderSupport.image(of: jump, size: Theme.Size.settings, look: look, settle: 0.15)
+            #expect(before.tiffRepresentation != after.tiffRepresentation)
+            try RenderSupport.save(after, "settings-api-keys-jump-\(look.name)")
+        }
     }
 
     @Test func modelPageScrolledToEnd() throws {
@@ -273,14 +275,14 @@ struct SettingsViewTests {
         var data = settings
         data.active = nil
         data.discovery = .looking
-        try render(data, .model, "looking", .light)
+        for look in RenderSupport.Look.both { try render(data, .model, "looking", look) }
         data.discovery = .failed
-        try render(data, .model, "failed", .dark)
+        for look in RenderSupport.Look.both { try render(data, .model, "failed", look) }
         var signedOut = plan
         signedOut.state = .signedOut
         let exhausted = ModelRow(id: "gemini", name: "Gemini plan", company: "Google", state: .blocked(.planUsedUp(resets: nil)))
         data.discovery = .results([signedOut, exhausted])
-        try render(data, .model, "repair", .light)
+        for look in RenderSupport.Look.both { try render(data, .model, "repair", look) }
         var hindi = settings
         hindi.localOnly = false
         hindi.active = plan
@@ -302,6 +304,7 @@ struct SettingsViewTests {
             try render(unknown, .privacy, "privacy-backup-unknown", look)
         }
         data.permissions[.accessibility] = .waiting("सिस्टम सेटिंग्स खोलें और कैनोपी को इस कंप्यूटर के ऐप्स इस्तेमाल करने की अनुमति दें।")
+        for look in RenderSupport.Look.both { try render(data, .general, "waiting", look) }
         try render(data, .general, "waiting", .init(dark: true, highContrast: true, reduceTransparency: true))
     }
 

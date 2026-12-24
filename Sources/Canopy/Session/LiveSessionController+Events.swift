@@ -15,7 +15,7 @@ extension LiveSessionController {
         if case .budgetReservation(let id, let amount) = event {
             guard !stopIfBrainHasWithdrawnSharing() else { return }
             guard let amount, amount.isFinite, amount > 0,
-                  previousSpendUSD + amount + hintReservationsUSD <= min(maxUSD, preferences.effective.maxSpendUSD) else {
+                  previousSpendUSD + amount + outsideTaskUSD <= min(maxUSD, preferences.effective.maxSpendUSD) else {
                 let message = "Pip couldn’t confirm the cost. No new paid request was sent."
                 emergencyStop(reason: message, interrupted: true)
                 taskView.blocker = .chargesUnclear(canAccept: false)
@@ -277,7 +277,7 @@ extension LiveSessionController {
             unreportedReservation = false
             spentUSD = previousSpendUSD + report.spentUSD
             committedUSD = previousSpendUSD + max(report.spentUSD, report.maxUSD - report.remainingUSD)
-            maxUSD = min(preferences.effective.maxSpendUSD, previousSpendUSD + report.maxUSD)
+            maxUSD = min(preferences.effective.maxSpendUSD, previousSpendUSD + connectionOffsetUSD + report.maxUSD)
             if report.remainingUSD <= 0 {
                 emergencyStop(reason: "You reached your spending limit.")
                 taskView.blocker = .spendingLimit(Decimal(maxUSD))

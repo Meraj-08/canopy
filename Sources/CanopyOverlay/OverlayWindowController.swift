@@ -286,7 +286,13 @@ public final class OverlayWindowController {
                      MainActor.assumeIsolated { scroll() }
                      return event
                  }
+                 let workspace = NSWorkspace.shared.notificationCenter
+                 let activation = workspace.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
+                                                         object: nil, queue: .main) { _ in
+                     MainActor.assumeIsolated { tick() }
+                 }
                  defer {
+                     workspace.removeObserver(activation)
                      if let global { NSEvent.removeMonitor(global) }
                      if let local { NSEvent.removeMonitor(local) }
                  }
@@ -321,6 +327,11 @@ public final class OverlayWindowController {
     public var showsCompanion: Bool {
         get { state.showsCompanion }
         set { state.showsCompanion = newValue }
+    }
+
+    public var guideOutline: ((CGRect, String, CGSize) -> AnyView)? {
+        get { state.guideOutline }
+        set { state.guideOutline = newValue }
     }
 
     public var activeDisplayID: UInt32? {
@@ -1016,6 +1027,7 @@ final class OverlayRenderState: ObservableObject {
     @Published var spotlights: [GuidanceSpotlight] = []
     @Published var stepBadges: [GuidanceStepBadge] = []
     @Published private(set) var guidePip: GuidePipCue?
+    var guideOutline: ((CGRect, String, CGSize) -> AnyView)?
     var guidePipPortrait: ((GuidePipPhase) -> AnyView)?
     @Published var pointer: ClickThroughPointer?
     @Published var topInset: CGFloat = 0
@@ -1040,7 +1052,13 @@ struct OverlayRootView: View {
                 showAccessibleCaptionBanner: state.showAccessibleCaptionBanner
             )
             if let cue = state.guidePip {
-                GuidePipView(cue: cue, portrait: state.guidePipPortrait)
+                if let outline = state.guideOutline, cue.phase == .waitingForClick {
+                    GeometryReader { geometry in
+                        outline(cue.target, cue.text, geometry.size)
+                    }
+                } else {
+                    GuidePipView(cue: cue, portrait: state.guidePipPortrait)
+                }
             }
             if state.showsCompanion && state.guidePip == nil {
                 CompanionBuddyView(model: state.companion)

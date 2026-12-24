@@ -2,7 +2,9 @@
 
 pub mod backend;
 pub mod frame_gate;
+pub mod live;
 pub mod recipients;
+pub mod request_secrets;
 pub mod runner;
 pub mod safety;
 pub mod ws_client;
