@@ -17,6 +17,7 @@ public final class LocalGoalPort {
     private let available: () -> Bool
     private let submit: (ExecutionBroker.Grant, String) -> Void
     private let cancel: (UUID) -> Void
+    let agentReads = AgentReads()
 
     public init(owner: ExecutionBroker, pairs: Set<String> = [],
                 available: @escaping () -> Bool = { true },
@@ -48,12 +49,21 @@ public final class LocalGoalPort {
             return false
         }
         let caller = Self.tokenHash(trimmed)
-        return !pairs.contains(caller) && scopedPairs.insert(caller).inserted
+        guard !pairs.contains(caller), scopedPairs.insert(caller).inserted else { return false }
+        agentReads.paired(caller)
+        return true
     }
+
+    /// The agent holding this token is about to be sent text that may come from the screen.
+    package func screenTextShown(toToken token: String) { agentReads.shown(to: Self.tokenHash(token)) }
+
+    /// Whether the agent behind this task may have read the screen. Unknown means yes.
+    package func agentMayHaveRead(_ task: UUID) -> Bool { agentReads.mayHaveRead(task) }
 
     public func revokeScopedToken(_ token: String) {
         let caller = Self.tokenHash(token)
         guard scopedPairs.remove(caller) != nil else { return }
+        agentReads.unpaired(caller)
         if let id = owner.activeTaskID(caller: caller) { cancel(id) }
     }
 
@@ -75,6 +85,7 @@ public final class LocalGoalPort {
                 switch try owner.admit(caller: caller, request: id, body: text, available: available()) {
                 case .existing(let previous): receipt = previous
                 case .accepted(let grant):
+                    agentReads.submitted(grant.id, by: caller)
                     submit(grant, text)
                     guard let created = owner.status(caller: caller, id: grant.id) else { return ["error": "Read-only"] }
                     receipt = created

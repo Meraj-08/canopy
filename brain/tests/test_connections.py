@@ -1,4 +1,5 @@
 """Offline connection discovery with synthetic CLI and loopback responses."""
+import asyncio
 import io
 import json
 import os
@@ -17,6 +18,18 @@ import httpx
 
 from canopy_brain import connections as c
 from canopy_brain.provider_routes import AcpSession, Capability, ModelOffer, RouteEvidence
+
+
+async def fixture_process(argv, cwd, env):
+    return await asyncio.create_subprocess_exec(
+        *argv, cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+
+
+async def fixture_usage(argv, env, timeout):
+    output = await c._command(argv[0], tuple(argv[1:]), env)
+    return 0, output.decode(), ""
 
 
 class Connections(unittest.IsolatedAsyncioTestCase):
@@ -61,7 +74,7 @@ class Connections(unittest.IsolatedAsyncioTestCase):
             report, rows = await self.scan(stored_keys={"anthropic-api": True, "gemini-api": False})
             adapter.assert_not_called()
         self.assertIsNone(report.recommended)
-        self.assertEqual(rows["codex-app-server"].code, "consent_required")
+        self.assertEqual(rows["codex-app-server"].code, "tools_unverified")
         self.assertNotIn("codex-acp", rows)
         self.assertTrue(rows["claude-code"].installed)
         self.assertIsNone(rows["claude-code"].signed_in)
@@ -82,7 +95,7 @@ class Connections(unittest.IsolatedAsyncioTestCase):
         launched.assert_not_called()
         self.settings.assert_not_called()
         for route in ("antigravity-acp", "grok-acp", "codex-app-server"):
-            self.assertEqual(rows[route].code, "consent_required")
+            self.assertEqual(rows[route].code, "tools_unverified")
             self.assertIsNone(rows[route].signed_in)
         self.assertEqual(set(self.calls), {f"http://127.0.0.1:{p}/v1/models" for p in (11434, 1234, 8000)})
         self.assertIsNone(report.recommended)
@@ -157,6 +170,33 @@ class Connections(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report.recommended, "ollama-local")
         self.assertEqual(rows["ollama-local"].provider_spec, "ollama:z:7b")
 
+    async def test_unverified_plans_never_launch_an_account_probe(self):
+        for tool in ("agy", "grok", "codex"):
+            self.executable(tool, "exit 99")
+        with patch("asyncio.create_subprocess_exec") as launched:
+            for route in ("codex-app-server", "grok-acp", "antigravity-acp"):
+                report, rows = await self.scan(check_online=route, managed_billing=True,
+                                               stored_keys={"openai-api": True})
+                row = rows[route]
+                self.assertEqual(row.code, "tools_unverified")
+                self.assertEqual(row.detail, f"Canopy can't yet confirm that {row.name}'s own tools are off")
+                self.assertIsNone(row.signed_in)
+                self.assertIsNone(report.recommended)
+            launched.assert_not_called()
+            self.settings.assert_not_called()
+
+    @patch.object(c.subscription, "plan_isolation_verified", lambda _: True, create=True)
+    async def test_timeout_is_retryable_and_distinct_from_offline(self):
+        self.assertGreaterEqual(c._CHECK_TIMEOUT, 30)
+        with patch.object(c, "_plan", side_effect=TimeoutError):
+            _, rows = await self.scan(check_online="codex-app-server")
+        row = rows["codex-app-server"]
+        self.assertEqual(row.code, "timeout")
+        self.assertIn("Try again", row.detail)
+        self.assertFalse(row.usable)
+
+    # Exercise the protocol with synthetic, isolated transports only.
+    @patch.object(c.subscription, "plan_isolation_verified", lambda _: True, create=True)
     async def test_agy_api_key_mode_blocks_account_probes(self):
         self.executable("agy", "exit 99")
         self.settings.return_value.api_key_mode = True
@@ -169,6 +209,7 @@ class Connections(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(row.signed_in)
         self.assertFalse(row.usable)
 
+    @patch.object(c.subscription, "plan_isolation_verified", lambda _: True, create=True)
     async def test_agy_status_and_usage(self):
         for rc, code in [(1, "signed_out"), (2, "wrong_version"), (9, "offline"), (0, "limit_reached")]:
             self.executable("agy", f"""
@@ -181,6 +222,7 @@ esac""")
             self.assertEqual(rows["antigravity-acp"].code, code)
             self.assertNotIn("private-output", str(report))
 
+    @patch.object(c.subscription, "plan_isolation_verified", lambda _: True, create=True)
     async def test_grok_fallback_matches_runtime(self):
         for folder in (".grok/bin", ".local/bin"):
             (self.directory / folder).mkdir(parents=True)
@@ -194,6 +236,9 @@ esac""")
         self.assertEqual(expected, str((self.directory / ".grok/bin/grok").resolve()))
         self.assertEqual(make.call_args.kwargs["binary"], expected)
 
+    @patch.object(c.subscription, "plan_isolation_verified", lambda _: True, create=True)
+    @patch.object(c.grok, "make_adapter", lambda **kwargs: c.grok.GrokSubscriptionAdapter(
+        **kwargs, process_factory=fixture_process, command_runner=fixture_usage))
     async def test_grok_status_without_config(self):
         binary = self.directory / "grok"
         binary.write_text("#!" + sys.executable + """
@@ -201,7 +246,7 @@ import json, sys
 if sys.argv[1:] == ["usage", "--json"]:
     print(json.dumps({"weeklyPool": {"remainingPercent": 70}}))
     sys.exit()
-assert sys.argv[1:] == ["agent", "--no-leader", "stdio"]
+assert sys.argv[-3:] == ["agent", "--no-leader", "stdio"]
 for line in sys.stdin:
     msg = json.loads(line)
     if msg["method"] == "initialize":
@@ -224,6 +269,9 @@ for line in sys.stdin:
                 self.assertTrue(rows["grok-acp"].signed_in)
                 self.assertEqual(rows["grok-acp"].code, "ready" if managed else "billing_unverified")
 
+    @patch.object(c.subscription, "plan_isolation_verified", lambda _: True, create=True)
+    @patch.object(c.grok, "make_adapter", lambda **kwargs: c.grok.GrokSubscriptionAdapter(
+        **kwargs, process_factory=fixture_process, command_runner=fixture_usage))
     async def test_grok_custom_settings_never_opened(self):
         self.executable("grok", "exit 99")
         config = self.directory / "config.toml"
@@ -234,6 +282,7 @@ for line in sys.stdin:
         self.assertEqual(rows["grok-acp"].code, "model_unverified")
         self.assertIsNone(report.recommended)
 
+    @patch.object(c.subscription, "plan_isolation_verified", lambda _: True, create=True)
     async def test_managed_plan_requires_exact_acp_and_positive_quota(self):
         for route, module, command in [("grok-acp", c.grok, "grok"), ("antigravity-acp", c.agy, "agy")]:
             self.executable(command, """echo '{"quotas":[{"group":"Gemini","remainingPercent":50}]}'""")
@@ -264,6 +313,22 @@ for line in sys.stdin:
                     self.assertEqual(report.recommended, route if expected == "ready" else None)
                 adapter.complete.assert_not_called()
 
+    @patch.object(c.subscription, "plan_isolation_verified", lambda _: True, create=True)
+    async def test_included_usage_is_not_an_agreement(self):
+        route = "codex-app-server"
+        adapter = AsyncMock()
+        adapter.discover.return_value = RouteEvidence(
+            route, (ModelOffer("chat", frozenset({Capability.TEXT}), exact_model=True),),
+            available=True, identity=c.Identity.SUBSCRIPTION, billing=c.Billing.INCLUDED,
+            quota_available=True, no_paid_fallback=True, exact_routing=True)
+        with patch.object(c.codex, "make_adapter", return_value=adapter):
+            report, rows = await self.scan(check_online=route, stored_keys={"openai-api": True})
+        self.assertIsNone(report.recommended)
+        self.assertEqual(rows[route].code, "billing_unverified")
+        self.assertIsNone(rows[route].provider_spec)
+        adapter.complete.assert_not_called()
+
+    @patch.object(c.subscription, "plan_isolation_verified", lambda _: True, create=True)
     async def test_codex_managed_billing_and_quota(self):
         route = "codex-app-server"
         evidence = RouteEvidence(route, (ModelOffer("chat", frozenset({Capability.TEXT}), exact_model=True),),
@@ -303,6 +368,20 @@ from canopy_brain import connections as c
 async def offline(route, *_):
     return c.Connection(route.id, route.provider, "This Mac", True)
 c._local = offline
+import asyncio
+
+async def fixture_process(argv, cwd, env):
+    return await asyncio.create_subprocess_exec(
+        *argv, cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+
+async def fixture_transport(binary, env, cwd):
+    return c.codex.SubprocessCodexTransport(await fixture_process([binary], cwd, env))
+c.codex.make_adapter = lambda *args, **kw: c.codex.CodexSubscriptionAdapter(
+    *args, **kw, transport_factory=fixture_transport)
+c.grok.make_adapter = lambda **kw: c.grok.GrokSubscriptionAdapter(**kw, process_factory=fixture_process)
+c.subscription.plan_isolation_verified = lambda _: True
 raise SystemExit(c.main())
 """
         for route, tool in [("antigravity-acp", "agy"), ("codex-app-server", "codex"), ("grok-acp", "grok")]:

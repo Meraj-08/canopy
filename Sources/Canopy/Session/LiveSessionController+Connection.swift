@@ -203,7 +203,8 @@ extension LiveSessionController {
         if !drivePause.isResuming {
             previousSpendUSD = max(previousSpendUSD, spentUSD, committedUSD)
         }
-        let maxSpendUSD = savedCap - previousSpendUSD
+        let offset = outsideTaskUSD
+        let maxSpendUSD = savedCap - previousSpendUSD - offset
         guard maxSpendUSD > 0 else {
             taskView.blocker = .spendingLimit(Decimal(savedCap))
             throw BrainProtocolError.invalidEnvelope("You reached your spending limit.")
@@ -272,7 +273,7 @@ extension LiveSessionController {
                 localOnly: localOnly,
                 pythonExecutable: pythonExecutable,
                 subscriptionAllowCloud: subscription,
-                subscriptionAllowFallback: fallback != nil,
+                subscriptionAllowFallback: subscription && fallback != nil,
                 subscriptionProviderBilling: subscription && preferred?.providerSpec ==
                     preferences.effective.providerManagedPlannerModel
                     ? preferred?.routeID : nil
@@ -370,7 +371,8 @@ extension LiveSessionController {
                 continue
             }
             recordConnectedProviders(handshake?.providers ?? [])
-            self.maxUSD = min(savedCap, previousSpendUSD + (handshake?.maxSpendUSD ?? maxSpendUSD))
+            connectionOffsetUSD = offset
+            self.maxUSD = min(savedCap, previousSpendUSD + offset + (handshake?.maxSpendUSD ?? maxSpendUSD))
             if mode == .drive && !native.generalActions { explainLimitedDrive(mediaFirst: negotiation.mediaFirst) }
             executor = native
             connectedMode = mode

@@ -3,37 +3,10 @@ import CanopyEngine
 import SwiftUI
 
 extension RunReceipt {
-    /// "Today, 9:41 AM", "Yesterday, 21:05", or the date for older tasks. Follows the Mac's
-    /// language, time zone and 12 or 24 hour setting. Nil when the receipt has no time.
+    /// "Today, 9:41 AM", "Yesterday, 21:05", or the date for older tasks. Nil when the receipt has no time.
     func whenText(now: Date = Date(), calendar: Calendar = .current,
                   locale: Locale = .current) -> String? {
-        guard let recordedAt else { return nil }
-        var calendar = calendar
-        calendar.locale = locale
-        let time = DateFormatter()
-        time.locale = locale
-        time.calendar = calendar
-        time.timeZone = calendar.timeZone
-        time.dateStyle = .none
-        time.timeStyle = .short
-        let clock = time.string(from: recordedAt)
-        let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: recordedAt),
-                                           to: calendar.startOfDay(for: now)).day ?? 99
-        if days == 0 || days == 1 {
-            let words = RelativeDateTimeFormatter()
-            words.locale = locale
-            words.calendar = calendar
-            words.dateTimeStyle = .named
-            words.formattingContext = .beginningOfSentence
-            return "\(words.localizedString(from: DateComponents(day: -days))), \(clock)"
-        }
-        let date = DateFormatter()
-        date.locale = locale
-        date.calendar = calendar
-        date.timeZone = calendar.timeZone
-        date.dateStyle = .medium
-        date.timeStyle = .none
-        return "\(date.string(from: recordedAt)), \(clock)"
+        recordedAt.map { ActivityClock.text(for: $0, now: now, calendar: calendar, locale: locale) }
     }
 
     var outcomeText: String {
@@ -112,6 +85,39 @@ extension RunReceipt {
         let actionWord = actions == 1 ? "action" : "actions"
         let observationWord = observations == 1 ? "look at the screen" : "looks at the screen"
         return "\(actions) \(actionWord), \(observations) \(observationWord)"
+    }
+}
+
+/// Plain day-and-time wording that follows the Mac's language, time zone and 12 or 24 hour setting.
+enum ActivityClock {
+    static func text(for date: Date, now: Date = Date(), calendar: Calendar = .current,
+                     locale: Locale = .current) -> String {
+        var calendar = calendar
+        calendar.locale = locale
+        let time = DateFormatter()
+        time.locale = locale
+        time.calendar = calendar
+        time.timeZone = calendar.timeZone
+        time.dateStyle = .none
+        time.timeStyle = .short
+        let clock = time.string(from: date)
+        let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: date),
+                                           to: calendar.startOfDay(for: now)).day ?? 99
+        if days == 0 || days == 1 {
+            let words = RelativeDateTimeFormatter()
+            words.locale = locale
+            words.calendar = calendar
+            words.dateTimeStyle = .named
+            words.formattingContext = .beginningOfSentence
+            return "\(words.localizedString(from: DateComponents(day: -days))), \(clock)"
+        }
+        let day = DateFormatter()
+        day.locale = locale
+        day.calendar = calendar
+        day.timeZone = calendar.timeZone
+        day.dateStyle = .medium
+        day.timeStyle = .none
+        return "\(day.string(from: date)), \(clock)"
     }
 }
 

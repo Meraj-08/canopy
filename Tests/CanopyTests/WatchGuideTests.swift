@@ -75,6 +75,29 @@ struct WatchGuideStateTests {
         #expect(state.pipExpression == .blocked)
     }
 
+    @MainActor @Test func writtenHintCancelClearsQuestionAndState() {
+        let hints = WrittenHintController()
+        hints.presented = true
+        hints.question = "Where is the control?"
+        #expect(hints.screen.phase == .composing(question: hints.question))
+        hints.cancel()
+        #expect(hints.screen.phase == .collapsed)
+        #expect(hints.question.isEmpty && hints.result == nil && hints.request == nil)
+    }
+
+    @Test func writtenHintUsesInheritedOrStoredConfiguration() {
+        let name = "GEMINI_API_KEY"
+        let inherited = WrittenHintConfiguration.available(environment: [name: "fixture"]) { _ in
+            Issue.record("Inherited configuration should avoid a Keychain lookup")
+            return false
+        }
+        #expect(inherited)
+        #expect(WrittenHintConfiguration.available(environment: [:], stored: { $0 == name }))
+        #expect(!WrittenHintConfiguration.available(environment: [name: ""], stored: { _ in false }))
+        #expect(!WrittenHintConfiguration.available(environment: [:], stored: { _ in false }))
+        #expect(!GuideWrittenHintState(localOnly: true, hasKey: inherited).isAvailable)
+    }
+
     @Test func writtenHintIsHiddenWhenLocalOnlyOrUnset() {
         #expect(!GuideWrittenHintState().isAvailable)
         #expect(!GuideWrittenHintState(localOnly: nil, hasKey: true).isAvailable)
@@ -107,13 +130,49 @@ struct WatchGuideStateTests {
         #expect(WatchGuideFormatting.duration(134) == "2m 14s")
     }
 
+    @Test func onlyActiveWatchNeedsAnElapsedTimer() {
+        let window = WatchWindowCandidate(appName: "Preview")
+        let result = WatchOutcome(kind: .export, window: window)
+        let idle: [WatchPhase] = [
+            .choosingWindow(nil), .choosingWindow(window), .checking(kind: .export, window: window, failureOnly: false),
+            .finished(result), .failed(result), .lost(kind: .export, window: window),
+            .timedOut(kind: .export, window: window, elapsedSeconds: 600), .nothingRunning(kind: .export, window: window)
+        ]
+        for phase in idle { #expect(!WatchScreenState(phase: phase).needsElapsedTimer) }
+        var state = WatchScreenState(phase: .watching(.init(kind: .export, window: window)))
+        #expect(state.needsElapsedTimer)
+        state.notificationNote = "Notifications unavailable"
+        #expect(state.needsElapsedTimer)
+    }
+
     @Test func watchKindMessagesMatchKindAndDoNotAssumeFilesForUploadsOrBuilds() {
         #expect(WatchKind.export.finishedHeadline == "The window says the export finished. Open the file to check it.")
-        #expect(WatchKind.export.failedHeadline == "The window says the export failed. Check the space on your disk.")
+        #expect(WatchKind.export.failedHeadline == "The window says the export failed. Check the message there.")
         #expect(!WatchKind.upload.finishedHeadline.contains("Open the file"))
         #expect(!WatchKind.build.finishedHeadline.contains("Open the file"))
         #expect(!WatchKind.upload.failedHeadline.contains("disk"))
         #expect(!WatchKind.build.failedHeadline.contains("disk"))
+    }
+
+    @Test func liveWatchAndGuideAdaptersHaveNoInputOrLaunchDependencies() throws {
+        let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Sources")
+        let manager = FileManager.default
+        let app = try manager.contentsOfDirectory(at: sources.appendingPathComponent("Canopy"),
+                                                  includingPropertiesForKeys: nil)
+        let overlay = try manager.contentsOfDirectory(at: sources.appendingPathComponent("CanopyOverlay"),
+                                                      includingPropertiesForKeys: nil)
+        let adapters = app.filter { $0.lastPathComponent.hasPrefix("PipWatch") ||
+                                    $0.lastPathComponent == "WrittenHintPanel.swift" }
+        #expect(adapters.count >= 5)
+        for file in (adapters + overlay) where file.pathExtension == "swift" {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            for api in ["DesktopActionExecutor", "NativeInputDriver", "LiveCGEventDriver", "CGEvent(",
+                        "AXUIElementPerformAction", "AXUIElementSetAttributeValue", "NSWorkspace.shared.open",
+                        ".submitCommand(", ".execute(", ".handoffLesson(", ".startLive", ".post(tap:"] {
+                #expect(!text.contains(api), "Unexpected input dependency in \(file.lastPathComponent): \(api)")
+            }
+        }
     }
 
     @Test func watchGuideSourceContainsNoBannedWordsOrInputAPIs() throws {
@@ -178,18 +237,45 @@ struct WatchGuidePictureTests {
 
     // MARK: - Watch States (SPEC 3.6)
 
+    @Test func embeddedPicker() throws {
+        let picker = WatchScreenState(phase: .choosingWindow(.init(appName: "Preview")), failureOnly: true)
+        let view = WatchPanelCard(state: picker, verbCheck: .constant(true), hints: .constant(false)) { _ in }
+        for image in try RenderSupport.pictures("wg-embedded-picker", of: view.padding(24).background(.canopyCanvas),
+                                                looks: RenderSupport.Look.both) {
+            #expect(RenderSupport.colourCount(image) > 20)
+        }
+    }
+
+    @Test func embeddedGuide() throws {
+        let preview = GuidePanelCard(state: .init(appName: "Finder", instruction: "Click File"),
+                                     previewOnly: true) { _ in }
+        for image in try RenderSupport.pictures("wg-embedded-preview", of: preview.padding(24).background(.canopyCanvas),
+                                                looks: RenderSupport.Look.both) {
+            #expect(RenderSupport.colourCount(image) > 20)
+        }
+        let card = GuidePanelCard(state: .init(appName: "Finder", instruction: "Click Show Sidebar. I’ll check the change.")) { _ in }
+        for image in try RenderSupport.pictures("wg-embedded-guide", of: card.padding(24).background(.canopyCanvas),
+                                                looks: RenderSupport.Look.both) {
+            #expect(RenderSupport.colourCount(image) > 20)
+        }
+    }
+
     @Test func watchChoosingWindowStates() throws {
         let fcp = WatchWindowCandidate(appName: "Final Cut Pro", windowTitle: "4K_Launch_Cut.fcpxml")
         try renderWatch("wg-watch-choosing", WatchScreenState(phase: .choosingWindow(fcp), selectedKind: .export))
         try renderWatch("wg-watch-choosing-no-window", WatchScreenState(phase: .choosingWindow(nil), selectedKind: .export))
     }
 
-    @Test func watchActiveStates() throws {
+    @Test func watchCheckingState() throws {
         let xcode = WatchWindowCandidate(appName: "Xcode", windowTitle: "Canopy.xcodeproj")
         try renderWatch("wg-watch-checking", WatchScreenState(
             phase: .checking(kind: .build, window: xcode, failureOnly: false),
             selectedKind: .build
         ))
+    }
+
+    @Test func watchActiveStates() throws {
+        let xcode = WatchWindowCandidate(appName: "Xcode", windowTitle: "Canopy.xcodeproj")
         try renderWatch("wg-watch-watching", WatchScreenState(
             phase: .watching(.init(
                 kind: .build,
@@ -219,6 +305,34 @@ struct WatchGuidePictureTests {
         ))
     }
 
+    @Test func watchFailureCards() throws {
+        let window = WatchWindowCandidate(appName: "Final Cut Pro")
+        for (name, hints, diskFull) in [("wg-watch-failed", true, false), ("wg-watch-disk-full", true, true),
+                                       ("wg-watch-no-hints", false, true)] {
+            let message = WatchKind.export.result(.failed, hints: hints, diskFull: diskFull)
+            let result = WatchOutcome(kind: .export, window: window, elapsedSeconds: 72, headline: message)
+            try renderWatch(name, WatchScreenState(phase: .failed(result)))
+        }
+    }
+
+    @Test func localizedWatchNotices() throws {
+        let window = WatchWindowCandidate(appName: "Preview")
+        let cases: [(String, WatchPhase, String, String)] = [
+            ("lost", .lost(kind: .export, window: window),
+             "निगरानी बंद हुई। चुने गए काम या विंडो की स्थिति की पुष्टि नहीं हो सकी।",
+             "Watch band ho gaya. Pip selected job ya window ko track nahi kar saka."),
+            ("timeout", .timedOut(kind: .export, window: window, elapsedSeconds: 600),
+             "निगरानी 10 मिनट बाद समाप्त हुई।", "Watch 10 minute baad khatam ho gaya."),
+            ("missing", .nothingRunning(kind: .export, window: window),
+             "कोई काम जारी नहीं मिला। काम शुरू होने के बाद निगरानी चालू करें।",
+             "Koi running job nahi mila. Jab job chal raha ho tab Watch start karein.")
+        ]
+        for (name, phase, hindi, hinglish) in cases {
+            try renderWatch("wg-\(name)-hi", .init(phase: phase, localizedNotice: hindi))
+            try renderWatch("wg-\(name)-hinglish", .init(phase: phase, localizedNotice: hinglish))
+        }
+    }
+
     @Test func watchTerminalStates() throws {
         let fcp = WatchWindowCandidate(appName: "Final Cut Pro", windowTitle: "4K_Launch_Cut.fcpxml")
         try renderWatch("wg-watch-finished", WatchScreenState(
@@ -227,15 +341,6 @@ struct WatchGuidePictureTests {
                 window: fcp,
                 detail: "4K_Launch_Cut.mp4 completed at 19:48.",
                 elapsedSeconds: 134
-            )),
-            selectedKind: .export
-        ))
-        try renderWatch("wg-watch-failed", WatchScreenState(
-            phase: .failed(.init(
-                kind: .export,
-                window: fcp,
-                detail: "The window reported an export error after 1m 12s.",
-                elapsedSeconds: 72
             )),
             selectedKind: .export
         ))

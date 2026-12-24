@@ -17,6 +17,20 @@ struct WindowExecutionTests {
         WindowDisplay.destination(value, window: initial, displays: [main, aboveLeft])
     }
 
+    @Test func picksUsableAlternativeBeforeFallingBackToSource() {
+        let narrow = WindowDisplay(
+            cocoaBounds: CGRect(x: 1440, y: 0, width: 800, height: 900),
+            visible: CGRect(x: 1520, y: 0, width: 720, height: 865), primaryTop: 900)
+        let short = WindowDisplay(
+            cocoaBounds: CGRect(x: 2240, y: 0, width: 960, height: 540),
+            visible: CGRect(x: 2240, y: 0, width: 960, height: 519), primaryTop: 900)
+        let minimum = CGSize(width: 740, height: 520)
+        let layout = [main, narrow, short, aboveLeft]
+        #expect(main.workAreaPreferringAnotherDisplay(in: layout, minimum: minimum) == aboveLeft.workArea)
+        #expect(main.workAreaPreferringAnotherDisplay(in: [main, narrow, short], minimum: minimum) == main.workArea)
+        #expect(narrow.workAreaPreferringAnotherDisplay(in: [narrow, short], minimum: minimum) == nil)
+    }
+
     @Test func namedDisplayUsesItsOwnDockAndMenuBar() {
         #expect(main.workArea == CGRect(x: 0, y: 25, width: 1440, height: 825))
         #expect(aboveLeft.workArea == CGRect(x: -1860, y: -340, width: 1860, height: 1040))

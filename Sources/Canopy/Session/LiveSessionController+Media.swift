@@ -21,6 +21,9 @@ extension LiveSessionController {
         guard canStart(activeMode, target: target) else { return }
         discardPausedTask()
         prepareForTeaching(startingMedia: .microphone)
+        // The brain announces each voice turn, so a turn must not clear the gate.
+        // Everything said until the microphone stops counts as one task here.
+        readGate.beginTask()
         requestedVoice = route
         micEnabled = true
         statusLine = "Confirming local \(route.modelTitle)…"

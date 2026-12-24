@@ -28,15 +28,15 @@ enum WindowSmoke {
                   url.resolvingSymlinksInPath().path == file.resolvingSymlinksInPath().path else { return nil }
             return window
         }
+        let layout = WindowDisplay.current()
         guard let window = draftWindow(), let original = frame(window), !original.isEmpty,
-              let top = NSScreen.screens.first?.frame.maxY,
-              let screen = NSScreen.screens.first(where: {
-                  $0.frame.contains(CGPoint(x: original.midX, y: top - original.midY))
-              }) else { throw Failure("No validated temporary TextEdit window") }
-
-        let visible = screen.visibleFrame
-        let area = CGRect(x: visible.minX, y: top - visible.maxY, width: visible.width, height: visible.height)
-        guard area.width >= 740, area.height >= 520, original.minY >= area.minY - 2 else {
+              let source = WindowDisplay.resolveDisplay(containing: original, in: layout).display else {
+            throw Failure("No validated temporary TextEdit window")
+        }
+        guard source.workArea.contains(original),
+              let area = source.workAreaPreferringAnotherDisplay(
+                  in: layout, minimum: CGSize(width: 740, height: 520)
+              ) else {
             throw Failure("Insufficient safe display area for window test")
         }
         let width = abs(original.width - 640) > 8 ? 640 : 680
@@ -45,20 +45,28 @@ enum WindowSmoke {
         let y = Int((area.minY + 16).rounded())
         let goal = CGRect(x: x, y: y, width: width, height: height)
         let history = WindowHistory()
+        let draftID = UUID()
         func apply(_ request: String) async throws -> DesktopResult {
+            guard WindowDisplay.current() == layout else {
+                throw Failure("The display setup changed. Check the temporary draft.")
+            }
             guard let current = draftWindow(), CFEqual(current, window) else {
                 throw Failure("Temporary draft lost focus. No other window will be modified.")
             }
-            let json = #"{"cmd_id":"smoke","kind":"move_window","args":{"app":"TextEdit","position":"\#(request)"}}"#
-            let action = try JSONDecoder().decode(DesktopAction.self, from: Data(json.utf8))
-            return await WindowPlacement.apply(action, to: current, bundle: bundle, history: history, authority: authority)
+            var args = ["app": "TextEdit", "position": request]
+            if request == "undo" { args["value"] = "smoke-move" }
+            let command: [String: Any] = ["cmd_id": request == "undo" ? "smoke-undo" : "smoke-move",
+                                          "kind": "move_window", "args": args]
+            let action = try JSONDecoder().decode(DesktopAction.self, from: JSONSerialization.data(withJSONObject: command))
+            return await WindowPlacement.applyToTemporaryDraft(action, window: current, history: history,
+                                                               authority: authority, draftID: draftID)
         }
 
         let moved = try await apply("frame \(x) \(y) \(width) \(height)")
         guard moved.verified else { throw Failure("Placement failed: \(moved.message)") }
         let movedFrame = frame(window)
         let undo = try await apply("undo")
-        guard undo.verified, let restored = frame(window), close(restored, original) else {
+        guard undo.verified, frame(window) == original, !history.hasRecordedPlacement else {
             throw Failure("Original TextEdit geometry was not restored. \(undo.message)")
         }
         guard let movedFrame, close(movedFrame, goal), !close(movedFrame, original) else {

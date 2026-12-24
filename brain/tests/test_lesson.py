@@ -140,10 +140,42 @@ class TestLesson(VoiceSessionFixture):
         await self.outcome("blocked")
         self.assertEqual(self.session._cmd_counter, 0)
 
+    async def test_guide_handoff_only_requests_a_mode_switch(self):
+        self.session.set_mode(ExecutionMode.GUIDE, drive_consent=False)
+        await self.teach(1)
+        await self.begin(HANDOFF, 1)
+        self.assertTrue((await self.outcome("blocked"))["switch_required"])
+        self.assertIsNone(self.session.review)
+        self.assertEqual(self.session._cmd_counter, 0)
+
+    async def test_stale_guide_cannot_even_request_a_switch(self):
+        self.session.set_mode(ExecutionMode.GUIDE, drive_consent=False)
+        await self.teach(1)
+        control = self.snapshot(1)["elements"][0]
+        for change in (dict(window_id=6), dict(active_app="wrong"), dict(elements=[]),
+                       dict(elements=[control | {"frame": [6, 10, 100, 35]}]),
+                       dict(elements=[control | {"label": "Other"}])):
+            await self.begin(HANDOFF, 1, **change)
+            self.assertFalse((await self.outcome("blocked")).get("switch_required"))
+            self.assertIsNone(self.session.review)
+            self.assertEqual(self.session._cmd_counter, 0)
+
     async def test_guide_cannot_resume_as_drive(self):
         self.session.set_mode(ExecutionMode.GUIDE, drive_consent=False)
         self.submit("lesson.resume")
         await self.read("error")
+        self.assertEqual(self.session._cmd_counter, 0)
+
+    async def test_reverting_to_guide_during_recheck_blocks_dispatch(self):
+        await self.teach(1)
+        await self.begin(HANDOFF, 1)
+        approval = (await self.read("lesson.approval")).data
+        self.submit("confirm.reply", review_id=approval["review_id"], approved=True)
+        query = (await self.read("ax.query")).data
+        self.assertTrue(query["revalidate"])
+        self.session.set_mode(ExecutionMode.GUIDE, drive_consent=False)
+        self.submit("ax.result", request_id=query["request_id"], **self.snapshot(1))
+        await self.outcome("blocked")
         self.assertEqual(self.session._cmd_counter, 0)
 
     async def test_handoff_cannot_change_target(self):

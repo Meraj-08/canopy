@@ -124,10 +124,12 @@ struct LiveWorkflowTests {
                           "handlesExternalEvents", "kAEGetURL"] {
             #expect(!all.contains(forbidden), "Retired entry point: \(forbidden)")
         }
-        #expect(all.components(separatedBy: "LiveSessionController(preferences: preferences)").count == 2)
+        #expect(all.components(separatedBy: "LiveSessionController(").count == 2)
+        #expect(all.contains("LiveSessionController(preferences: preferences, modelExists: RetiredModels.exists)"))
         #expect(!all.contains(".sendCommand("))
-        #expect(all.components(separatedBy: ".submitDraft(").count == 4)
-        for file in ["CanopyApp.swift", "WorkspaceView.swift", "CanopyHUD.swift"] {
+        let submitters = ["CanopyApp.swift", "WorkspaceView.swift", "CanopyHUD.swift", "Onboarding/OnboardingHost.swift"]
+        #expect(all.components(separatedBy: ".submitDraft(").count == submitters.count + 1)
+        for file in submitters {
             #expect(sources[file]?.components(separatedBy: ".submitDraft(").count == 2)
         }
         let controller = try #require(sources["LiveSessionController.swift"])
