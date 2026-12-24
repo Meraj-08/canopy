@@ -63,6 +63,10 @@ extension LiveSessionController {
 
     func presentReview(_ review: EditReview) {
         guard let executor, let conn = connection, let gate = authority, let turn = gate.activeRevision else { return }
+        let detector = takeoverDetector
+        guard activeMode != .drive || detector?.isMonitoring == true else {
+            return emergencyStop(reason: "Drive stopped because input monitoring failed")
+        }
         let ticket = EditReviewAdmission.Ticket(reviewID: review.reviewID, taskID: review.taskID,
             generation: generation, revision: turn, deadline: .now + .seconds(30))
         guard editReviews.offer(ticket) else { return }
@@ -123,7 +127,7 @@ extension LiveSessionController {
         companion.transition(to: .confirming, text: statusLine)
         isRunning = true
         reviewPanel.present(review, deadline: ticket.deadline, pointer: { window in
-            self.takeoverDetector.map { self.approvalPointer($0, window: window) }
+            detector.map { self.approvalPointer($0, window: window) }
         }, reply: reply)
     }
 }

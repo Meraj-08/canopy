@@ -294,6 +294,7 @@ extension LiveSessionController {
 
         case .approval(let review):
             guard taskStarted, lessonTurn?.handoff == true, activeMode == .drive, grant != nil,
+                  let detector = takeoverDetector, detector.isMonitoring,
                   driveLessonEnabled, lesson?.offer(review) == true, let sample = lesson?.sample,
                   let effect = sample.expectedEffect,
                   lessonTargetCurrent(sample), validateVisualPlan(),
@@ -316,7 +317,7 @@ extension LiveSessionController {
             overlayController.clearGuidance()
             reviewPanel.presentLesson(document: location, step: sample.control.label, effect: effect,
                                       switchMode: false, appName: appName, pointer: { window in
-                self.takeoverDetector.map { self.approvalPointer($0, window: window) }
+                self.approvalPointer(detector, window: window)
             }) {
                 [weak self] approved in
                 guard let self, self.connection === conn, self.lesson?.review == review else { return }
