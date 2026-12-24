@@ -589,7 +589,7 @@ struct StartupTests {
     @Test func historyDeletedWhileNothingIsSavedNeverComesBack() async throws {
         await mac { mac in
             let run = mac.launch(), store = run.session.conversations
-            if let entry = store.begin(goal: "Open Notes", mode: "guide") { store.finish(entry, status: .completed, reply: "Done") }
+            if let entry = store.begin(goal: "Open Notes", mode: "guide") { store.finish(entry, status: .completed) }
             var next = run.settings.content
             next.saveHistory = false
             run.settings.apply(next)
