@@ -648,6 +648,7 @@ public actor BrainConnection {
                                binding: CaptureGrantBinding? = nil,
                                micAuthorized: Bool? = nil,
                                screenAuthorized: Bool? = nil,
+                               windowShared: Bool = false,
                                sharing: SharingChoices = SharingChoices(),
                                observation: DesktopObservation? = nil,
                                lesson: LessonEvidence? = nil) async throws {
@@ -659,6 +660,7 @@ public actor BrainConnection {
         if let guidanceRevision { data["guidance_revision"] = guidanceRevision.uuidString }
         if let micAuthorized { data["mic_authorized"] = micAuthorized }
         if let screenAuthorized { data["screen_authorized"] = screenAuthorized }
+        data["window_shared"] = windowShared
         data["sharing"] = sharing.wire
         if let binding {
             data["capture_generation"] = binding.captureGeneration
@@ -709,11 +711,13 @@ public actor BrainConnection {
                                   binding: CaptureGrantBinding? = nil,
                                   micAuthorized: Bool? = nil,
                                   screenAuthorized: Bool? = nil,
+                                  windowShared: Bool = false,
                                   sharing: SharingChoices = SharingChoices(),
                                   lesson: LessonEvidence? = nil) async throws {
         var data: [String: Any] = ["request_id": id]
         if let micAuthorized { data["mic_authorized"] = micAuthorized }
         if let screenAuthorized { data["screen_authorized"] = screenAuthorized }
+        data["window_shared"] = windowShared
         data["sharing"] = sharing.wire
         if let binding {
             data["capture_generation"] = binding.captureGeneration

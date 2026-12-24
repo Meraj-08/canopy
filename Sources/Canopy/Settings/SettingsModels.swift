@@ -226,6 +226,7 @@ struct ModelAgreement: View {
     let notice: String?
     var asBackup = false
     var endsLocalOnly = false
+    var sharing: SettingsContent? = nil
     let approve: (Bool, String?) -> Void
     @Environment(\.dismiss) private var dismiss
 
@@ -233,7 +234,7 @@ struct ModelAgreement: View {
         if let company = row.company {
             VStack(alignment: .leading, spacing: 16) {
                 Text(asBackup ? "Use \(row.name) as a backup?" : "Use \(row.name)?").font(.canopyTitle)
-                MessageCard("What \(company) receives", message: OnlineSharing.defaultDisclosure(company),
+                MessageCard("What \(company) receives", message: sharing?.sharingDisclosure(company) ?? OnlineSharing.defaultDisclosure(company),
                             symbol: "hand.raised.fill")
                 if endsLocalOnly {
                     Text("This turns off “Keep everything on this Mac”.").foregroundStyle(.canopyTextSecondary)
@@ -252,6 +253,7 @@ struct ModelAgreement: View {
 /// Before saved online models are used again.
 struct OnlineAgreement: View {
     let companies: [String]
+    var sharing: SettingsContent? = nil
     let approve: () -> Void
     @Environment(\.dismiss) private var dismiss
 
@@ -259,7 +261,7 @@ struct OnlineAgreement: View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Go online again?").font(.canopyTitle)
             ForEach(companies, id: \.self) { company in
-                MessageCard("What \(company) receives", message: OnlineSharing.defaultDisclosure(company), symbol: "hand.raised.fill")
+                MessageCard("What \(company) receives", message: sharing?.sharingDisclosure(company) ?? OnlineSharing.defaultDisclosure(company), symbol: "hand.raised.fill")
             }
             Text("This turns off “Keep everything on this Mac”.").foregroundStyle(.canopyTextSecondary)
             HStack {

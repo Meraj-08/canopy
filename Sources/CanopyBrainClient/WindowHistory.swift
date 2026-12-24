@@ -103,21 +103,35 @@ import ApplicationServices
 
     private let capacity: Int
     private let capture: @MainActor () -> Context
+    private let readDisplays: @MainActor () -> [WindowDisplay]
     private var start: Context?
+    var initialDisplays: [WindowDisplay] { start?.displays ?? [] }
+    private(set) var displayChanged = false
     private var changes: [Change] = []
     private var selected = false
     private(set) var busy = false
     var hasRecordedPlacement: Bool { !changes.isEmpty }
 
-    init(capacity: Int = 32, capture: @escaping @MainActor () -> Context = Context.current) {
+    init(capacity: Int = 32, capture: (@MainActor () -> Context)? = nil) {
         self.capacity = max(1, min(capacity, 32))
-        self.capture = capture
+        self.capture = capture ?? Context.current
+        // Do not query the focused AX window between individual frame writes.
+        if let capture {
+            readDisplays = { capture().displays }
+        } else {
+            readDisplays = {
+                let displays = WindowDisplay.current()
+                // AppKit may still list a screen until its next notification.
+                return displays.allSatisfy { $0.id != 0 && CGDisplayIsActive($0.id) != 0 } ? displays : []
+            }
+        }
     }
 
     func begin() -> Bool {
         guard !busy else { return false }
         busy = true
         selected = false
+        displayChanged = false
         start = capture()
         return true
     }
@@ -136,7 +150,7 @@ import ApplicationServices
               before.frame != after.frame else { return false }
         if let start {
             let end = capture()
-            guard start.hasDisplays(end), start.display(for: before.frame) != nil,
+            guard checkDisplays(end.displays), start.display(for: before.frame) != nil,
                   end.display(for: after.frame) != nil,
                   WindowDisplay.canRestore(before.frame, displays: start.displays) else { return false }
             changes.append(Change(originID: change.originID, sessionID: change.sessionID, before: before.sampled(in: start),
@@ -172,8 +186,17 @@ import ApplicationServices
     }
 
     func displaysUnchanged() -> Bool {
-        guard let start else { return false }
-        return start.hasDisplays(capture())
+        checkDisplays(readDisplays())
+    }
+
+    private func checkDisplays(_ current: [WindowDisplay]) -> Bool {
+        guard let start, !displayChanged else { return false }
+        guard !current.isEmpty, start.hasDisplays(Context(displays: current, focusedWindow: nil)) else {
+            displayChanged = true
+            invalidate()
+            return false
+        }
+        return true
     }
 
     // Called only after WindowPlacement verifies the original frame by AX read-back.

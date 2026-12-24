@@ -88,3 +88,44 @@ an earlier incomplete sample and every inverse button visible together.
 request. “Resume lesson” starts a fresh turn with the same ID and origin
 `resume`. A completed-looking resume sample cannot prove a transition.
 Stop the current lesson before choosing another workflow.
+
+## Checking a saved Canopy poster offline
+
+The poster exporter creates a project folder with PNG artwork and
+`Create Poster.jsx`. The editable text is stored as Photoshop instructions.
+A flattened PNG alone cannot establish the layer order or editable type.
+
+Before exporting, save the intended layout as a separate JSON file. Keep it
+outside the project folder. The plan has two arrays in drawing order.
+
+| Array | Fields for each entry |
+| --- | --- |
+| `rasters` | `name` without the extension and `sha256` of the intended PNG bytes, in lowercase hexadecimal |
+| `captions` | `text`, PostScript font name in `font`, `baseline` in pixels from the top, `size` in points and integer `tracking` in thousandths of an em |
+
+Start with Artwork, followed by Subject and Lighting when used. Include the
+top line, one or two title lines and the bottom line. Use the actual fitted
+size and capitalized title. Derive the plan from the intended artwork and
+layout before saving. Copying values from the reopened files would hide
+export mistakes.
+
+Run the checker with Python 3.11 or newer.
+
+```sh
+python3 scripts/check-poster.py "$PROJECT_FOLDER" "$PLAN_JSON"
+```
+
+The checker reads the saved project without executing scripts or opening an
+app. It checks the 1200 × 1800 PNGs against the original artwork, the 72 dpi
+canvas, placement order, centered editable type, font requests, tracking and
+baseline positions. A mismatch exits with a nonzero status. The generated
+round trip in `PosterTests.reopenGeneratedPosterAgainstSavedPlan` shows how to
+save a plan and checks that altered or missing layers fail.
+
+For a live check, use a new disposable document with the user's agreement.
+Open the trusted export in Photoshop. Inspect the placed artwork and type
+layers, look for font substitution or clipping, and compare the line spacing
+with the plan. Save a new layered PSD, export a separate PNG, close and
+reopen both, and confirm the PSD still has editable type and the PNG matches
+the intended composition and dimensions. The offline check cannot confirm
+Photoshop's rendered output or a PSD round trip.

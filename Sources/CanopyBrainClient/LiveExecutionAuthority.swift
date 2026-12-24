@@ -20,6 +20,8 @@ public final class LiveExecutionAuthority: Sendable {
         var active: Bool { admitted && !revoked && interruptions == 0 }
         var monitorHealthy: (@Sendable () -> Bool)?
         var lessonWaiting = false
+        var reviewWaiting = false
+        var inputAllowed: Bool { active && !lessonWaiting && !reviewWaiting }
         var unresolved = false
         var lastWrite: Double?
         var command: Command?
@@ -143,18 +145,22 @@ public final class LiveExecutionAuthority: Sendable {
         if !waiting { state.withLock { $0.lessonWaiting = false } }
     }
 
+    func setReviewWaiting(_ waiting: Bool) {
+        state.withLock { $0.reviewWaiting = waiting }
+    }
+
     /// Only the local permit replay-cache mutation belongs inside this closure.
     func consume(_ body: () -> Bool) -> Bool {
         checkMonitor()
         return state.withLockUnchecked {
-            $0.active && !$0.lessonWaiting && body()
+            $0.inputAllowed && body()
         }
     }
 
     func beginCommand(revision: UInt64, expiresAt: Double) -> Bool {
         checkMonitor()
         return state.withLock {
-            guard $0.active, $0.revision == revision, !$0.lessonWaiting, !$0.unresolved,
+            guard $0.inputAllowed, $0.revision == revision, !$0.unresolved,
                   $0.command == nil, expiresAt > Date().timeIntervalSince1970,
                   !Task.isCancelled else { return false }
             $0.command = Command(revision: revision, expiresAt: expiresAt)
@@ -196,7 +202,7 @@ public final class LiveExecutionAuthority: Sendable {
         checkMonitor()
         return state.withLock {
             let now = Date().timeIntervalSince1970
-            guard $0.active, !$0.lessonWaiting, !Task.isCancelled else { return false }
+            guard $0.inputAllowed, !Task.isCancelled else { return false }
             if let command = $0.command {
                 guard command.revision == $0.revision, command.expiresAt > now else { return false }
                 $0.command?.committed = true
