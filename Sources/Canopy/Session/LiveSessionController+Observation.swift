@@ -74,9 +74,11 @@ extension LiveSessionController {
         }
         guard gate.activeRevision == turn else { throw CancellationError() }
         boundTarget = observed
-        if !external, activeMode == .drive, actionID == nil, voiceQuery == nil,
+        // A voice query can be the initial observation for dictation. Its
+        // entry is created before the helper announces that the task started.
+        if !external, activeMode == .drive, actionID == nil,
            !taskStarted, let entry = currentTurn?.entryID {
-            editReviews.document.begin(entry: entry, resuming: drivePause.isResuming,
+            editReviews.document.begin(entry: entry, resuming: drivePause.isResuming, voiceQuery: voiceQuery,
                                        observed: executor.editDestination)
         }
         let revision: UUID?

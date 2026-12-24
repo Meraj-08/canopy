@@ -509,6 +509,9 @@ public actor BrainConnection {
                       handshake.localOnly == false, handshake.maxSpendUSD != nil
                 else { throw BrainProtocolError.invalidEnvelope("Written hints unavailable") }
             }
+            guard requestGeneral || !capabilities.contains("act.general.v1") else {
+                throw BrainProtocolError.invalidEnvelope("The helper enabled unrequested general actions.")
+            }
             self.routeHandshake = handshake
             supportsPlannerSwitch = capabilities.contains("planner.model.switch")
             supportsGeneralActions = Self.negotiatedGeneralActions(
@@ -785,6 +788,15 @@ public actor BrainConnection {
 
     public func sendUndoRequest() async throws {
         try await sendEnvelope(type: "undo.request", data: [:])
+    }
+
+    /// Discard a candidate before installation. The replacement handshake
+    /// uses the same live authority, so Stop remains effective between sockets.
+    package func discardGeneralHandshake() throws {
+        guard state == .connected, receiveLoopTask == nil, let task else { throw CancellationError() }
+        task.cancel(with: .normalClosure, reason: nil)
+        self.task = nil
+        state = .stopped
     }
 
     public func stopAndDisconnect(preservingTask: Bool = false) async {

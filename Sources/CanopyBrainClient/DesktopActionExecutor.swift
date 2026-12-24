@@ -9,12 +9,17 @@ package struct EditDestination<Window: Equatable>: Equatable {
     package let window: Window
     package let title: String
     package let document: String
+    private let webArea: Window?
+    private let url: String
 
-    package init(pid: pid_t, window: Window, title: String, document: String) {
+    package init(pid: pid_t, window: Window, title: String, document: String,
+                 webArea: Window? = nil, url: String = "") {
         self.pid = pid
         self.window = window
         self.title = title
         self.document = document
+        self.webArea = webArea
+        self.url = url
     }
 
     package var name: String? {
@@ -26,7 +31,8 @@ package struct EditDestination<Window: Equatable>: Equatable {
 
     package static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.pid == rhs.pid && lhs.window == rhs.window &&
-            lhs.title.utf8.elementsEqual(rhs.title.utf8) && lhs.document.utf8.elementsEqual(rhs.document.utf8)
+            lhs.title.utf8.elementsEqual(rhs.title.utf8) && lhs.document.utf8.elementsEqual(rhs.document.utf8) &&
+            lhs.webArea == rhs.webArea && lhs.url.utf8.elementsEqual(rhs.url.utf8)
     }
 }
 
@@ -194,7 +200,8 @@ public final class DesktopActionExecutor {
         let title = window.string(kAXTitleAttribute)
         let document = window.documentReference
         guard surface.document == document, surface.profile.last == title else { return nil }
-        return EditDestination(pid: app.processIdentifier, window: window, title: title, document: document)
+        return EditDestination(pid: app.processIdentifier, window: window, title: title, document: document,
+                               webArea: surface.webArea, url: surface.url)
     }
 
     package var observedDocument: String? {

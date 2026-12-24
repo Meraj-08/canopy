@@ -39,6 +39,25 @@ struct EditReviewAdmissionTests {
         #expect(!task.matches(entry: resumed, current: original))
     }
 
+    @Test func voiceDictationBindsItsOwnObservationAndRejectsSameTitleNavigation() {
+        let typed = UUID(), voice = UUID()
+        var task = TaskDocument<Int>()
+        let previous = EditDestination(pid: 1, window: 1, title: "Draft", document: "")
+        func page(_ area: Int?, _ path: String) -> EditDestination<Int> {
+            EditDestination(pid: 2, window: 2, title: "Draft", document: "",
+                            webArea: area, url: "https://example.org/" + path)
+        }
+        task.begin(entry: typed, resuming: false, observed: previous)
+        task.begin(entry: voice, resuming: false, voiceQuery: "dictation", observed: page(3, "one"))
+        #expect(task.matches(entry: voice, current: page(3, "one")))
+        #expect(!task.matches(entry: voice, current: previous))
+        #expect(!task.matches(entry: voice, current: page(3, "two")))
+        #expect(!task.matches(entry: voice, current: page(4, "one")))
+        #expect(!task.matches(entry: voice, current: page(nil, "one")))
+        task.begin(entry: voice, resuming: false, observed: page(3, "two"))
+        #expect(!task.matches(entry: voice, current: page(3, "two")))
+    }
+
     @Test func missingOriginalCannotBeRecoveredFromTheFrontWindow() {
         let entry = UUID()
         let current = EditDestination(pid: 12, window: 2, title: "Draft", document: "")

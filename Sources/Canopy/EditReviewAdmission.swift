@@ -8,10 +8,10 @@ struct TaskDocument<Window: Equatable> {
     private var entry: UUID?
     private var original: EditDestination<Window>?
 
-    mutating func begin(entry: UUID, resuming: Bool, observed: EditDestination<Window>?) {
+    mutating func begin(entry: UUID, resuming: Bool, voiceQuery: String? = nil, observed: EditDestination<Window>?) {
         guard self.entry != entry else { return }
         self.entry = entry
-        if !resuming { original = observed }
+        if !resuming || voiceQuery != nil { original = observed }
     }
 
     mutating func created(entry: UUID, verified: EditDestination<Window>?) {

@@ -97,6 +97,23 @@ struct GeneralActionAccessTests {
         #expect(card.warnings.contains(ApprovalCard.othersMaySee))
     }
 
+    @Test func partialEchoOrNativeVetoRequiresOneLimitedHandshake() {
+        let echo = ["act.general.v1", "task.progress", "task.started", "permits.hmac", "action.execute"]
+        for native in [true, false] {
+            var negotiation = GeneralActionNegotiation()
+            let capabilities = native ? echo : echo + ["act.repeat.v1"]
+            let granted = BrainConnection.negotiatedGeneralActions(requested: true,
+                capabilities: capabilities, synchronized: true)
+            let retry = negotiation.retryLimited(requested: true, admitted: native && granted)
+            #expect(retry && negotiation.limited)
+            let again = negotiation.retryLimited(requested: false, admitted: false)
+            #expect(!again && negotiation.limited)
+        }
+        var negotiation = GeneralActionNegotiation()
+        let success = negotiation.retryLimited(requested: true, admitted: true)
+        #expect(!success && !negotiation.limited)
+    }
+
     @Test func bothEndsMustAgreeAndPairingAlwaysVetoes() {
         for requested in [true, false] {
             for granted in [true, false] {
