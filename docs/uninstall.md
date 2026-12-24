@@ -18,7 +18,8 @@ All Canopy support files live under `~/Library/Application Support/Canopy/`, `~/
 | Path | What it stores |
 | --- | --- |
 | `~/Library/Application Support/Canopy/Conversations/history.json` | Saved task and conversation history (plus temporary `.history.*` staging files) |
-| `~/Library/Application Support/Canopy/RunHistory/receipts.json` | Saved run timings, unresolved effect records, `receipts.quarantine`, and `.lock` |
+| `~/Library/Application Support/Canopy/RunHistory/receipts.json` | Saved run timings, unresolved effect records, `receipts.quarantine`, `.lock`, `.owner` (stays while Canopy is installed), and `.clear-original` |
+| `~/Library/Application Support/Canopy/RunHistory/Previous History/` | Older history files that Canopy set aside. Only you can read them |
 | `~/Library/Application Support/Canopy/Writer/` | Action lock (`owner.lock`), `receipts.json`, `comparison.key`, and `goals.sock` |
 | `~/Library/Application Support/Canopy/Drafts/` | Temporary TextEdit drafts (`Draft-*.txt`) |
 | `~/Library/Application Support/Canopy/Exports/` | Temporary PDF exports |
