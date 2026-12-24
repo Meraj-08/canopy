@@ -137,7 +137,7 @@ extension LiveSessionController {
         lessonResume = resuming
         let correction = continuation ? pendingCorrection : nil
         pendingCorrection = nil
-        if continuation { drivePause.beginResume() } else { drivePause.stop() }
+        enterTask(resuming: continuation, lessonHandoff: resuming != nil)
         pauseExpiry?.cancel()
         progressID = nil
         taskSteps = []

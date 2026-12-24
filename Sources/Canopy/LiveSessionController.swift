@@ -408,6 +408,8 @@ final class LiveSessionController: ObservableObject {
         return false
     }
     var executor: DesktopActionExecutor?
+    /// Outlives every executor and connection. See ReadContentGate.
+    let readGate = ReadContentGate()
     var authority: LiveExecutionAuthority?
     var takeoverDetector: HumanTakeoverDetector?
     @Published var boundTarget: DesktopTarget?

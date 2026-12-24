@@ -1,0 +1,17 @@
+import CanopyBrainClient
+import Foundation
+
+extension LiveSessionController {
+    /// A new request drops the paused task and starts with an open read gate.
+    /// Resume, with or without a correction, and a lesson handed over to Drive
+    /// are still the same task. A blocked request never gets here, so it cannot
+    /// clear the gate of a task that is still paused.
+    func enterTask(resuming: Bool, lessonHandoff: Bool = false) {
+        if resuming {
+            drivePause.beginResume()
+            return
+        }
+        drivePause.stop()
+        if !lessonHandoff { readGate.beginTask() }
+    }
+}

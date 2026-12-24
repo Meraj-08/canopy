@@ -94,6 +94,7 @@ extension LiveSessionController {
             guard approved else { self.declineExternal(); return }
             self.detachSession()
             self.external = true
+            self.readGate.beginTask()
             let target = self.foreground()
             self.targetBundle = target?.bundle
             guard self.canStart(self.activeMode, target: target) else { self.declineExternal(); return }
