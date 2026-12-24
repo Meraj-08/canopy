@@ -977,6 +977,92 @@ class CodexSubscriptionAdapterTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(proxy.active)
                 self.assertFalse(proxy.refused)
 
+    @unittest.skipUnless(sys.platform == "darwin" and shutil.which("codex"), "requires macOS and Codex")
+    async def test_codex_local_request_body(self):
+        from websockets.server import ServerProtocol
+
+        binary = shutil.which("codex")
+        if not mod.checked_binary(binary):
+            self.skipTest("requires the pinned Codex and macOS")
+        handler, _ = make_standard_handler()
+
+        async def fixture(*_):
+            return FakeCodexTransport(handler)
+
+        async with mod.make_adapter(binary_path="/bin/codex", transport_factory=fixture) as fake:
+            evidence = await fake.discover()
+
+        # Substitute discovery only. The real client verifies the thread and
+        # generates its own wire requests without any sign-in or credentials.
+        bodies = []
+
+        class LocalOnly(mod.PlanProxy):
+            # Same one-port sandbox and process lifetime. No CONNECT or upstream.
+            async def _serve(self, reader, writer):
+                header = await reader.readuntil(b"\r\n\r\n")
+                line, *fields = header.split(b"\r\n")
+                if line.startswith(b"GET /v1/responses ") and not bodies:
+                    ws = ServerProtocol()
+                    ws.receive_data(header)
+                    request, = ws.events_received()
+                    ws.send_response(ws.accept(request))
+                    writer.writelines(ws.data_to_send())
+                    await writer.drain()
+                    while chunk := await reader.read(65536):
+                        ws.receive_data(chunk)
+                        for frame in ws.events_received():
+                            body = json.loads(frame.data)
+                            bodies.append(("ws", body))
+                            if body.get("generate") is not False:
+                                return
+                            # Acknowledge only the generate=false warm-up.
+                            ws.send_text(
+                                b'{"type":"response.completed","response":'
+                                b'{"id":"fixture","status":"completed","output":[]}}'
+                            )
+                            writer.writelines(ws.data_to_send())
+                            await writer.drain()
+                    return
+                if line.startswith(b"POST /v1/responses "):
+                    headers = {k.lower(): v.strip() for k, _, v in (f.partition(b":") for f in fields)}
+                    size = int(headers[b"content-length"])
+                    if 0 < size <= 1_048_576:
+                        bodies.append(("http", json.loads(await reader.readexactly(size))))
+                # Decline subsequent upgrades to exercise HTTP fallback too.
+                status = b"426 Upgrade Required" if line.startswith(b"GET ") else b"400 Bad Request"
+                writer.write(b"HTTP/1.1 " + status + b"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                await writer.drain()
+
+        async with LocalOnly() as listener:
+            async def spawn(path, env, cwd):
+                (Path(env["CODEX_HOME"]) / "config.toml").write_text(
+                    f'openai_base_url = "http://127.0.0.1:{listener.port}/v1"\n'
+                )
+                return await mod.SubprocessCodexTransport.spawn(path, env, cwd, proxy=listener)
+
+            async with mod.make_adapter(binary_path=binary, transport_factory=spawn) as adapter:
+                adapter._last_evidence = evidence
+                with self.assertRaises(mod.SubscriptionError) as error:
+                    await asyncio.wait_for(adapter.complete(
+                        model="gpt-5.4", system="Synthetic test.", user="Synthetic blue circle.",
+                        images=[], allow_provider_managed_billing=True,
+                    ), 15)
+                self.assertEqual(error.exception.code, "inference_failed")
+        turns = set()
+        for transport, body in bodies:
+            self.assertEqual(body["model"], "gpt-5.4")
+            self.assertEqual(body["tool_choice"], "auto")
+            # These four functions ARE offered. Record the exact inventory,
+            # including warm-up, so any added tool or namespace fails the test.
+            self.assertCountEqual(
+                [(tool["type"], tool.get("name")) for tool in body["tools"]],
+                [("function", name) for name in ("request_user_input", "get_goal", "create_goal", "update_goal")],
+            )
+            if body.get("generate") is not False:
+                self.assertIn("Synthetic blue circle.", json.dumps(body["input"]))
+                turns.add(transport)
+        self.assertEqual(turns, {"ws", "http"})
+
     def test_unverified_macos_refused(self):
         with patch.object(mod.platform, "mac_ver", return_value=("27.4", (), "")), \
                 self.assertRaises(mod.SubscriptionError) as error:
