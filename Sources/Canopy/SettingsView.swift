@@ -138,6 +138,13 @@ public struct CanopySettingsView: View {
                                 Text("Pip can’t identify every company that could receive your requests. Choose a different model first.")
                             }
                         }
+                        .onChange(of: store.value) { old, new in
+                            if !old.localOnly && new.localOnly, old.plannerRoutes.providers != new.plannerRoutes.providers,
+                               let route = liveSession.onlineConfirmation {
+                                keyEditor.shownRoute = route
+                                keyEditor.confirmOnline = true
+                            }
+                        }
                         .onChange(of: localOnly) { _, _ in
                             liveSession.plannerPrivacyChanged()
                         }
@@ -147,7 +154,7 @@ public struct CanopySettingsView: View {
                             Text("Approved Route Digest")
                             Spacer()
                             Text(String(savedRouteDigest.prefix(12))).font(.caption.monospaced()).foregroundStyle(.secondary)
-                            Button("Clear") { store.update { $0.savedRouteDigest = nil } }.controlSize(.small)
+                            Button("Clear") { store.update { $0.savedRouteDigest = nil; $0.pairedRouteDigest = nil } }.controlSize(.small)
                         }
                     }
                 }

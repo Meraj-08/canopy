@@ -9,6 +9,7 @@ struct DrivePause {
     private(set) var revoked: Set<UUID> = []
     private var started: ContinuousClock.Instant?
     private var resuming: UUID?
+    var isResuming: Bool { resuming != nil }
 
     mutating func stop() {
         if let id { revoked.insert(id) }

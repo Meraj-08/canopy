@@ -62,7 +62,11 @@ extension LiveSessionController {
             ? reason + ". A desktop change may have occurred. Check the target." : reason
         finishTurn(interrupted ? .interrupted : .stopped, summary: reason, unresolved: unresolved)
         taskView.canUndo = false
-        if takeover && !unresolved && taskState != .idle { taskView.state = .ended(.takenOver) }
+        if takeover && !unresolved && (taskStarted || isRunning) {
+            taskView.state = .ended(pausedTask != nil ? .takenOver : .stopped)
+        } else if taskState == .ended(.takenOver) && pausedTask == nil {
+            taskView.state = .ended(.stopped)
+        }
         settleCorrection(accepted: false)
         if reviewedVoice.isActive { reviewedVoice.stop() }
         inputMonitor.stop()
