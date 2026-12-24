@@ -107,6 +107,15 @@ struct WatchGuideStateTests {
         #expect(WatchGuideFormatting.duration(134) == "2m 14s")
     }
 
+    @Test func watchKindMessagesMatchKindAndDoNotAssumeFilesForUploadsOrBuilds() {
+        #expect(WatchKind.export.finishedHeadline == "The window says the export finished. Open the file to check it.")
+        #expect(WatchKind.export.failedHeadline == "The window says the export failed. Check the space on your disk.")
+        #expect(!WatchKind.upload.finishedHeadline.contains("Open the file"))
+        #expect(!WatchKind.build.finishedHeadline.contains("Open the file"))
+        #expect(!WatchKind.upload.failedHeadline.contains("disk"))
+        #expect(!WatchKind.build.failedHeadline.contains("disk"))
+    }
+
     @Test func watchGuideSourceContainsNoBannedWordsOrInputAPIs() throws {
         let root = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent() // CanopyTests
@@ -311,6 +320,7 @@ struct WatchGuidePictureTests {
 
         try renderGuide("wg-guide-hint-composing", hintState(.composing(question: "Where do I set PDF quality?")))
         try renderGuide("wg-guide-hint-hindi", hintState(.composing(question: "पीडीएफ की क्वालिटी कहाँ से कम करें?")))
+        try renderGuide("wg-guide-hint-hindi-too-long", hintState(.composing(question: String(repeating: "क", count: 171))))
         try renderGuide("wg-guide-hint-secret", hintState(.composing(question: "My OTP is 482910", secretBlocked: true)))
         try renderGuide("wg-guide-hint-sending", hintState(.sending(question: "Where do I set PDF quality?")))
         try renderGuide("wg-guide-hint-answered", hintState(.answered(

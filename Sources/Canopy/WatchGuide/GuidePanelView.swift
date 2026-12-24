@@ -135,7 +135,7 @@ struct GuidePanelCard: View {
             case .stopped:
                 MessageCard(
                     "Guide stopped",
-                    message: "Nothing was clicked or typed.",
+                    message: "Pip did not click or type anything.",
                     tone: .neutral,
                     symbol: "stop.circle.fill"
                 )
@@ -277,16 +277,17 @@ struct GuideWrittenHintView: View {
 
             if !allowedBySecrets {
                 MessageCard(message: RequestGuard.refusal, tone: .danger)
+            } else if question.utf8.count > 512 {
+                Text("Your question is too long. Shorten it to send.")
+                    .font(.canopyCaption)
+                    .foregroundStyle(.canopyCaution)
             } else if !trimmed.isEmpty && !valid {
-                Text("One line, up to 512 characters.")
+                Text("Keep your question on one line.")
                     .font(.canopyCaption)
                     .foregroundStyle(.canopyCaution)
             }
 
             HStack(spacing: Theme.Space.s) {
-                Text("\(question.count) / 512")
-                    .font(.canopyCaption)
-                    .foregroundStyle(.canopyTextTertiary)
                 Spacer()
                 Button("Cancel") { send(.cancelHint) }
                     .buttonStyle(.canopyQuiet)

@@ -25,6 +25,28 @@ enum WatchKind: String, CaseIterable, Sendable, Identifiable {
         case .build: "hammer"
         }
     }
+
+    var finishedHeadline: String {
+        switch self {
+        case .export, .download, .render:
+            "The window says the \(noun) finished. Open the file to check it."
+        case .upload:
+            "The window says the upload finished. Check the destination."
+        case .build:
+            "The window says the build finished. Check the build output."
+        }
+    }
+
+    var failedHeadline: String {
+        switch self {
+        case .export, .download, .render:
+            "The window says the \(noun) failed. Check the space on your disk."
+        case .upload:
+            "The window says the upload failed. Check your connection and destination."
+        case .build:
+            "The window says the build failed. Check the build log."
+        }
+    }
 }
 
 /// Display-only identity of the window being watched. Never holds raw bundle IDs or PIDs.

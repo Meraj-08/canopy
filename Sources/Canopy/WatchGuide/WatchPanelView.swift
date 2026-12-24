@@ -139,14 +139,14 @@ struct WatchPanelCard: View {
             watchingBody(progress, isChecking: false)
         case .finished(let outcome):
             outcomeCard(
-                title: "The window says the \(outcome.kind.noun) finished. Open the file to check it.",
+                title: outcome.kind.finishedHeadline,
                 detail: outcome.detail,
                 tone: .success,
                 symbol: "checkmark.circle.fill"
             )
         case .failed(let outcome):
             outcomeCard(
-                title: "The window says the \(outcome.kind.noun) failed. Check the space on your disk.",
+                title: outcome.kind.failedHeadline,
                 detail: outcome.detail,
                 tone: .danger,
                 symbol: "exclamationmark.octagon.fill"
