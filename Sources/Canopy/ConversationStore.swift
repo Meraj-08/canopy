@@ -103,7 +103,8 @@ final class ConversationStore: ObservableObject {
 
     private var ownership: ReceiptArchive.Ownership?
     private var loadedRevision: Data?
-    private(set) var unsavedFinish = false
+    private var pendingResults = Set<UUID>()
+    var unsavedFinish: Bool { !pendingResults.isEmpty }
     var ownsHistory: Bool { file == nil || ownership != nil }
     var recoveryFolder: URL? { recoveryArchive?.directoryURL }
 
@@ -127,7 +128,7 @@ final class ConversationStore: ObservableObject {
         loadedRevision = nil
         active.removeAll()
         saved = History()
-        unsavedFinish = false
+        pendingResults.removeAll()
         unreadable = true
         failure = .inUse
     }
@@ -153,7 +154,7 @@ final class ConversationStore: ObservableObject {
         try recoveryArchive.startFresh(tasks: file.read(), unsaved: pending) {
             try file.write(JSONEncoder().encode(History()))
         }
-        unsavedFinish = false
+        pendingResults.removeAll()
         reload()
         onSelectionChange?()
     }
@@ -188,7 +189,15 @@ final class ConversationStore: ObservableObject {
         do {
             unreadable = false
             if unsavedFinish {
-                guard save(saved) else { return }
+                if let file, let recoveryArchive, Self.revision(try file.read()) != loadedRevision {
+                    // Only retain pending outcomes. The stale snapshot may include
+                    // tasks that were deliberately removed by the newer writer.
+                    let results = saved.conversations.flatMap(\.entries).filter { pendingResults.contains($0.id) }
+                    try recoveryArchive.preserveUnsavedResults(JSONEncoder().encode(results))
+                    pendingResults.removeAll()
+                } else {
+                    guard save(saved) else { return }
+                }
             }
             failure = nil
             let bytes = try file?.read()
@@ -202,7 +211,11 @@ final class ConversationStore: ObservableObject {
             saved = loaded
             var recovered = loaded
             if interruptRunning(in: &recovered) {
-                if !save(recovered) { unsavedFinish = true }
+                if !save(recovered) {
+                    for entry in loaded.conversations.flatMap(\.entries) where entry.status == .running {
+                        pendingResults.insert(entry.id)
+                    }
+                }
                 saved = recovered
             }
         } catch {
@@ -275,7 +288,7 @@ final class ConversationStore: ObservableObject {
                 _ = try taskRevision()
                 try file?.remove()
                 loadedRevision = Self.revision(nil)
-                unsavedFinish = false
+                pendingResults.removeAll()
                 saved = History()
                 unreadable = false
                 failure = nil
@@ -295,7 +308,7 @@ final class ConversationStore: ObservableObject {
         do {
             guard try file?.read() == nil else { return }
             loadedRevision = Self.revision(nil)
-            unsavedFinish = false
+            pendingResults.removeAll()
             saved = History()
             unreadable = false
             failure = nil
@@ -429,7 +442,7 @@ final class ConversationStore: ObservableObject {
             guard terminal, !isPrivate else { return false }
             // The live session has ended even if the last disk write failed.
             saved = next
-            unsavedFinish = true
+            pendingResults.insert(id)
             return true
         }
         return false
@@ -499,7 +512,7 @@ final class ConversationStore: ObservableObject {
                 try file.write(data)
                 loadedRevision = Self.revision(data)
             }
-            unsavedFinish = false
+            pendingResults.removeAll()
             saved = next
             failure = nil
             return true
