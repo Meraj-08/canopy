@@ -364,6 +364,35 @@ struct TelemetryDashboardTests {
         #expect(older?.hasPrefix("Mar 10, 2024") == true)
     }
 
+    @Test func summaryNeverOverclaimsChecksOrSending() {
+        let base = finished()
+        func make(_ phase: Phase, _ certainty: DispatchCertainty?) -> RunReceipt {
+            RunReceipt(id: UUID(), phase: phase, actions: 3, observations: 2, timeline: base.timeline,
+                       dispatchCertainty: certainty)
+        }
+        #expect(make(.complete, .observedEffect).summaryText == "Made 3 changes and checked the result.")
+        #expect(make(.uncertain, .observedEffect).summaryText == "Tried 3 changes. Some were checked, but the task did not finish.")
+        #expect(make(.complete, nil).summaryText == "Tried 3 changes. Whether they worked was not recorded.")
+        #expect(!make(.complete, nil).summaryText.contains("Nothing was sent"))
+        let tiny = RunReceipt(id: UUID(), phase: .complete, actions: 0, observations: 0, timeline: base.timeline,
+                              cost: CostMetadata(microUSD: 7, estimated: true, basis: .estimate))
+        #expect(tiny.costText == "Less than $0.0001")
+    }
+
+    @Test func lateSaveNeverReplacesACostAnotherProcessStored() throws {
+        let directory = directory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let base = finished()
+        let archive = ReceiptArchive(directory: directory)
+        let withCost = RunReceipt(id: base.id, phase: base.phase, actions: base.actions, observations: base.observations,
+                                  timeline: base.timeline, dispatchCertainty: base.dispatchCertainty,
+                                  cost: CostMetadata(microUSD: 1_200, estimated: false))
+        try archive.append(withCost)
+        #expect(try archive.appendIfAbsent(base) == false)
+        #expect(ActivityRecorder(archive: archive).submit(base) == .duplicate)
+        #expect(try archive.list().first?.cost?.microUSD == 1_200)
+    }
+
     private func hold(_ directory: URL) -> Int32 {
         let fd = open(directory.appendingPathComponent(".lock").path, O_RDWR)
         _ = flock(fd, LOCK_EX | LOCK_NB)

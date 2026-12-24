@@ -99,8 +99,7 @@ final class ActivityRecorder {
 
     private func write(_ item: RunReceipt) -> Write {
         do {
-            if try archive.list().contains(where: { $0.id == item.id }) { return .duplicate }
-            try archive.append(item)
+            guard try archive.appendIfAbsent(item) else { return .duplicate }
             saveProblem = nil
             return .saved
         } catch ReceiptArchive.Failure.busy {

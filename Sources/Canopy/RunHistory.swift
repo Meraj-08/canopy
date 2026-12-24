@@ -68,6 +68,7 @@ extension RunReceipt {
         case .unknown: return "Cost unknown"
         case .estimate, nil:
             guard let cost, cost.microUSD > 0 else { return "Cost unknown" }
+            if cost.microUSD < 100 { return "Less than $0.0001" }
             let amount = String(format: "$%.4f", Double(cost.microUSD) / 1_000_000)
             return cost.estimated || cost.basis == .estimate ? "About \(amount)" : amount
         }
@@ -94,10 +95,13 @@ extension RunReceipt {
         let changes = actions == 1 ? "1 change" : "\(actions) changes"
         var sentence: String
         switch dispatchCertainty {
-        case .observedEffect: sentence = "Made \(changes) and checked the result."
+        case .observedEffect where phase == .complete:
+            sentence = "Made \(changes) and checked the result."
+        case .observedEffect:
+            sentence = "Tried \(changes). Some were checked, but the task did not finish."
         case .possiblySent: sentence = "Tried \(changes) but could not confirm the result."
         default:
-            if actions > 0 { sentence = "Nothing was sent to your Mac." }
+            if actions > 0 { sentence = "Tried \(changes). Whether they worked was not recorded." }
             else { sentence = observations > 0 ? "Looked at your screen and changed nothing." : "No changes were made." }
         }
         if let reason = issue?.plainReason { sentence += " " + reason }
