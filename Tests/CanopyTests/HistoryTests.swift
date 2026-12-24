@@ -754,6 +754,36 @@ struct HistoryTests {
         #expect(other.begin(goal: "Ready", mode: "Ask") != nil)
     }
 
+    @Test func replacedTasksPermitReceiptUndoButBlockForwardClear() throws {
+        for stage: ReceiptArchive.ClearStage in [.restoring, .restored, .marked, .archiveCleared] {
+            let kit = kit()
+            defer { try? FileManager.default.removeItem(at: kit.folder) }
+            try interruptedClear(kit, at: stage)
+            let marker = kit.archiveFolder.appendingPathComponent(".lock")
+            let backup = kit.archiveFolder.appendingPathComponent(".clear-original")
+            let receipts = kit.archiveFolder.appendingPathComponent("receipts.json")
+            let intent = try Data(contentsOf: marker)
+            let original = try Data(contentsOf: backup)
+            let current = try Data(contentsOf: receipts)
+            kit.store.close()
+            let replacement = Data(#"{"version":1,"conversations":[]}"#.utf8)
+            try ConversationHistoryFile(url: kit.file).write(replacement)
+            let reopened = ConversationStore(fileURL: kit.file, archive: kit.archive)
+            #expect(try Data(contentsOf: kit.file) == replacement)
+            if stage == .restoring || stage == .restored {
+                #expect(reopened.failure == nil && reopened.loadState == .empty)
+                #expect(try Data(contentsOf: receipts) == original)
+                #expect(try Data(contentsOf: marker).isEmpty)
+                #expect(!FileManager.default.fileExists(atPath: backup.path))
+            } else {
+                #expect(reopened.failure == .recovery)
+                #expect(try Data(contentsOf: receipts) == current)
+                #expect(try Data(contentsOf: marker) == intent)
+                #expect(try Data(contentsOf: backup) == original)
+            }
+        }
+    }
+
     @Test func damagedMarkerAndChangedFileNeverAuthorizeDeletion() throws {
         for damage in [true, false] {
             let kit = kit()

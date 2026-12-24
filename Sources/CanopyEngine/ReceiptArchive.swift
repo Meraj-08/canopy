@@ -330,8 +330,6 @@ public final class ReceiptArchive {
             guard size == 132, let data = try handle.read(upToCount: 132), data.count == 132,
                   data.prefix(4) == Data("CH01".utf8) || data.prefix(4) == Data("UNDO".utf8),
                   data.suffix(32) == Self.revision(data.prefix(100)) else { throw Failure.corrupt }
-            let tasks = try taskRevision()
-            guard tasks == nil || tasks == data[4..<36] else { throw Failure.busy }
             let raw = try Self.readRaw(dir)
             let current = Self.revision(raw?.data)
             guard let backup = try Self.readRaw(dir, name: Self.originalFile),
@@ -344,6 +342,9 @@ public final class ReceiptArchive {
                 try Self.finishClear(handle, dir)
                 return
             }
+            // Only forward clear can delete tasks. Undo restores receipts alone.
+            let tasks = try taskRevision()
+            guard tasks == nil || tasks == data[4..<36] else { throw Failure.busy }
             if current == data[36..<68], let raw {
                 let loaded = try Self.interpret(raw.data)
                 let kept = Loaded(effects: loaded.effects.filter { !$0.reconciled }, original: raw.info)
