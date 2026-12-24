@@ -37,6 +37,7 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private(set) lazy var assistant = AssistantPanelController(
         liveSession: liveSession,
         openWorkspace: { [weak self] in self?.openWorkspace() },
+        openHistory: { [weak self] in self?.openHistory() },
         openSetup: { [weak self] in self?.openSetup() },
         openSettings: { [weak self] in self?.openSettings() }
     )

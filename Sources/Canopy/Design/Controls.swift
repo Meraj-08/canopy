@@ -96,9 +96,9 @@ struct SegmentPicker<Value: Hashable>: View {
 
 extension SegmentPicker where Value == PipMode {
     /// Act, Guide and Watch.
-    static func modes(_ selection: Binding<PipMode>) -> Self {
+    static func modes(_ selection: Binding<PipMode>, act: String = "Act") -> Self {
         Self("Mode", selection: selection, options: [
-            Option(.act, "Act", symbol: "bolt.fill"), Option(.guide, "Guide", symbol: "hand.point.up.left.fill"),
+            Option(.act, act, symbol: "bolt.fill"), Option(.guide, "Guide", symbol: "hand.point.up.left.fill"),
             Option(.watch, "Watch", symbol: "eye.fill")
         ])
     }

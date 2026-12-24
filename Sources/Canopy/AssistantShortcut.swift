@@ -119,7 +119,8 @@ final class AssistantShortcutController: NSObject, ObservableObject {
     @Published private(set) var status = ""
 
     private static let holdKey = "canopy.holdToTalk"
-    @Published private(set) var holdEnabled = UserDefaults.standard.bool(forKey: holdKey)
+    @Published private(set) var holdEnabled: Bool
+    private let defaults: UserDefaults
     private let assistant: AssistantPanelController
     private let session: LiveSessionController
     private var gesture = ShortcutGesture()
@@ -130,9 +131,11 @@ final class AssistantShortcutController: NSObject, ObservableObject {
     private var handler: EventHandlerRef?
     private var hotKey: EventHotKeyRef?
 
-    init(assistant: AssistantPanelController, session: LiveSessionController) {
-        preferred = UserDefaults.standard.string(forKey: Self.defaultsKey)
+    init(assistant: AssistantPanelController, session: LiveSessionController, defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        preferred = defaults.string(forKey: Self.defaultsKey)
             .flatMap(AssistantShortcut.init(rawValue:)) ?? .controlSpace
+        holdEnabled = defaults.bool(forKey: Self.holdKey)
         self.assistant = assistant
         self.session = session
     }
@@ -140,7 +143,7 @@ final class AssistantShortcutController: NSObject, ObservableObject {
     func setHoldEnabled(_ enabled: Bool) {
         revoke()
         holdEnabled = enabled
-        UserDefaults.standard.set(enabled, forKey: Self.holdKey)
+        defaults.set(enabled, forKey: Self.holdKey)
     }
 
     private var available: Bool {
@@ -253,7 +256,7 @@ final class AssistantShortcutController: NSObject, ObservableObject {
 
     func select(_ shortcut: AssistantShortcut) {
         preferred = shortcut
-        UserDefaults.standard.set(shortcut.rawValue, forKey: Self.defaultsKey)
+        defaults.set(shortcut.rawValue, forKey: Self.defaultsKey)
         refresh()
     }
 
