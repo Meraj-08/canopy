@@ -167,6 +167,8 @@ def private_window(session: BrainSession, feedback=()) -> bool:
     privacy = session.privacy
     labels, area, contexts, combined = [], [], [], []
     for e in session.elements.values():
+        if e.role == "CanopyPrivateWindow":
+            return True
         if e.secure:
             continue  # Never projected. Secure windows cannot include an image.
         if e.label:

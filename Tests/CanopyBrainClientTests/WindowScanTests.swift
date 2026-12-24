@@ -55,7 +55,7 @@ struct WindowScanTests {
         return facts
     }
 
-    @Test func entireNameIsCheckedBeforeClipping() {
+    @Test func entireNameIsCheckedBeforeClipping() throws {
         let prefix = "Acme Cloud notification centre: hello there, we noticed a new sign-in attempt from Pune. "
         for size in [prefix.count, 93, 96, 100, 160] {
             let name = prefix.padding(toLength: size, withPad: " ", startingAt: 0) + "482193 is your verification code"
@@ -65,8 +65,17 @@ struct WindowScanTests {
                 let result = Scan(nodes, root: root, bundle: "com.example.app", general: general, reader: Self.reader,
                                   label: { String(Self.reader.rawLabel($0).prefix(96)) })
                 #expect(result.blocked)
+                let outgoing = try #require(result.privateWindow)
+                let payload = String(decoding: try JSONEncoder().encode(outgoing.elements), as: UTF8.self)
+                #expect(payload.contains("CanopyPrivateWindow"))
+                #expect(!payload.contains("482") && !payload.contains("Acme"))
             }
         }
+    }
+
+    @Test func passwordFieldAloneDoesNotWithholdOtherControls() {
+        let result = scan(window(Node("AXTextField", "Password", subrole: "AXSecureTextField"), Node("AXButton", "Next")))
+        #expect(result.blocked && result.privateWindow == nil)
     }
 
     // MARK: - Same label

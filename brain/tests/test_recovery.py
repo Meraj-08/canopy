@@ -27,6 +27,19 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.prompts = []
         self.s.desktop = AsyncMock()
 
+    async def test_mac_withheld_observation_never_plans(self):
+        from canopy_brain.recovery import describe
+        for mode in ExecutionMode:
+            self.s.mode = mode
+            self.s.router.stream_plan = AsyncMock()
+            self.s.update_elements([AXElement(1, "CanopyPrivateWindow", "", (0, 0, 0, 0), enabled=False, secure=True)])
+            self.assertIsNone(describe(self.s, [], "inspect"))
+            result = await self.s.run_task("Inspect this page")
+            self.assertEqual(result["task"]["status"], "blocked")
+            self.s.router.stream_plan.assert_not_called()
+            self.s.update_elements([field(secure=True), field(2)])
+            self.assertIsNotNone(describe(self.s, [], "inspect"))
+
     def test_check_full_name_before_prompt_limit(self):
         from canopy_brain.recovery import describe
         prefix = "Acme Cloud notification centre: hello there, we noticed a new sign-in attempt from Pune. "

@@ -1213,6 +1213,9 @@ class BrainSession:
         if redactions or self.privacy.scrub_request(routine_param)[1]:
             return self.private_request_stop()
 
+        if any(e.role == "CanopyPrivateWindow" for e in self.elements.values()):
+            return dict(task=dict(status="blocked", resumable=False, summary=PRIVATE_WINDOW), results=[])
+
         # 2. Try 0ms multilingual instant fast-path
         instant = match_instant_command(
             scrubbed_text, last_app=self.last_app,
