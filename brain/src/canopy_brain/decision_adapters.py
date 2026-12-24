@@ -191,7 +191,7 @@ async def ask(config: DecisionConfig, q: Question, data: str, *, budget: BudgetG
     # Reserve serialized bytes plus protocol overhead, at the shared vendor
     # rates. Decisions has no free-form generation. vLLM has max_tokens above.
     max_input, max_output = len(body) + 512, 96
-    reservation = budget.reserve(vendor, max_input, max_output, model=model, role="decider")
+    reservation = await budget.reserve_recorded(vendor, max_input, max_output, model=model, role="decider")
     try:
         async with asyncio.timeout(config.timeout_s) as deadline:
             async with httpx.AsyncClient(transport=transport, trust_env=False, follow_redirects=False,
