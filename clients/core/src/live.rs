@@ -71,6 +71,8 @@ pub struct LiveNotice {
     pub text: String,
     /// The text request is finished. Later messages are not required.
     pub finishes_request: bool,
+    /// A final task state is often followed at once by `budget.update`.
+    pub awaits_budget: bool,
 }
 
 pub struct LiveSession {
@@ -304,19 +306,33 @@ impl LiveSession {
             return Ok(Some(notice(LiveKind::Refused, PASSWORD_FIELD)));
         }
         match kind {
-            "assistant.text" => Ok(Some(notice(
-                LiveKind::Written,
-                text_field(data).unwrap_or_else(|| "Canopy replied, with no words to show.".into()),
-            ))),
+            "assistant.text" => Ok(Some(LiveNotice {
+                kind: LiveKind::Written,
+                text: text_field(data).unwrap_or_else(|| "Canopy replied, with no words to show.".into()),
+                // Words can arrive before the task is finished.
+                finishes_request: false,
+                awaits_budget: false,
+            })),
             "status" | "task.status" => Ok(Some(notice(
                 LiveKind::Status,
                 text_field(data).unwrap_or_else(|| "Status updated.".into()),
             ))),
-            "task.updated" => Ok(Some(notice(LiveKind::Status, task_summary(data)))),
+            "task.updated" => {
+                let final_state = task_status_is_final(data);
+                Ok(Some(LiveNotice {
+                    kind: LiveKind::Status,
+                    text: task_summary(data),
+                    finishes_request: final_state,
+                    awaits_budget: final_state,
+                }))
+            }
+            // Spend can be reported before a paid call and again after the task.
+            // It never ends the wait by itself.
             "budget.update" => Ok(Some(LiveNotice {
                 kind: LiveKind::Status,
                 text: budget_line(data),
-                finishes_request: true,
+                finishes_request: false,
+                awaits_budget: false,
             })),
             "error" => {
                 let message = data
@@ -325,12 +341,27 @@ impl LiveSession {
                     .unwrap_or("The brain reported an error.");
                 Ok(Some(notice(LiveKind::Refused, message.to_string())))
             }
-            "action.execute" | "confirm.request" | "ax.query" | "overlay.draw" | "draw"
+            "confirm.request" => Ok(Some(LiveNotice {
+                kind: LiveKind::Status,
+                text: "The brain is waiting for an answer. This client cannot confirm it yet.".into(),
+                // Same as waiting_confirm: the task is still open.
+                finishes_request: false,
+                awaits_budget: false,
+            })),
+            "action.execute" | "ax.query" | "overlay.draw" | "draw"
             | "overlay.clear" | "draw.clear" => {
-                if !self.config.control_consent && !self.config.screen_consent {
-                    return Ok(Some(notice(LiveKind::Refused, format!("{NO_CONSENT} {ACTION_UNAVAILABLE}"))));
-                }
-                Ok(Some(notice(LiveKind::Refused, ACTION_UNAVAILABLE.to_string())))
+                let text = if !self.config.control_consent && !self.config.screen_consent {
+                    format!("{NO_CONSENT} {ACTION_UNAVAILABLE}")
+                } else {
+                    ACTION_UNAVAILABLE.to_string()
+                };
+                // The brain may still finish the task after an action this client will not run.
+                Ok(Some(LiveNotice {
+                    kind: LiveKind::Refused,
+                    text,
+                    finishes_request: false,
+                    awaits_budget: false,
+                }))
             }
             other if KNOWN_TYPES.contains(&other) => Ok(None),
             _ => Ok(Some(notice(LiveKind::Refused, UNKNOWN_MESSAGE))),
@@ -339,19 +370,41 @@ impl LiveSession {
 }
 
 fn notice(kind: LiveKind, text: impl Into<String>) -> LiveNotice {
-    let finishes_request = matches!(kind, LiveKind::Written | LiveKind::Refused | LiveKind::Stopped);
+    let finishes_request = matches!(kind, LiveKind::Refused | LiveKind::Stopped);
     LiveNotice {
         kind,
         text: text.into(),
         finishes_request,
+        awaits_budget: false,
     }
 }
 
 fn budget_line(data: Option<&JsonValue>) -> String {
     match data.and_then(|item| item.get("spent_usd")).and_then(|value| value.as_f64()) {
-        Some(spent) => format!("The request is finished. Spent ${spent:.4}."),
-        None => "The request is finished.".into(),
+        Some(spent) => format!("Spent ${spent:.4}."),
+        None => "Budget updated.".into(),
     }
+}
+
+/// Statuses that end a task in server.py. Paused and needs-answer states stay open.
+fn task_status_is_final(data: Option<&JsonValue>) -> bool {
+    let Some(status) = data
+        .and_then(|item| item.get("task"))
+        .and_then(|task| task.get("status"))
+        .and_then(|value| value.as_str())
+    else {
+        return false;
+    };
+    !matches!(
+        status,
+        "running"
+            | "waiting_confirm"
+            | "waiting_user"
+            | "paused"
+            | "needs-answer"
+            | "needs_answer"
+            | "adaptive"
+    )
 }
 
 fn text_field(data: Option<&JsonValue>) -> Option<String> {
@@ -534,25 +587,36 @@ pub fn run_text_session_with(
         } else {
             session.set_read_timeout(Duration::from_millis(200))?;
             let started = std::time::Instant::now();
+            let mut trailing_budget = false;
             loop {
                 if stop_input() {
                     lines.push(session.stop()?.text);
                     drain(&mut session, &mut lines, 4);
                     break;
                 }
-                if started.elapsed() >= deadline {
+                if !trailing_budget && started.elapsed() >= deadline {
                     session.disconnect();
                     return Err("The brain did not answer in time. The request was stopped.".into());
                 }
                 match session.poll() {
                     Ok(Some(notice)) => {
                         let done = notice.finishes_request;
+                        let await_budget = notice.awaits_budget;
                         lines.push(notice.text);
-                        if done {
+                        if await_budget {
+                            // The server sends budget.update immediately after a final state.
+                            trailing_budget = true;
+                            continue;
+                        }
+                        if done || trailing_budget {
                             break;
                         }
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        if trailing_budget {
+                            break;
+                        }
+                    }
                     Err(err) => {
                         session.disconnect();
                         return Err(err);

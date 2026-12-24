@@ -313,8 +313,135 @@ fn budget_update_finishes_a_normal_reply() {
         run_text_session_with(text_run(url, "rename the note"), Duration::from_secs(2), || false).unwrap();
     let joined = lines.join("\n");
     assert!(joined.contains("Nothing needed changing."), "{joined}");
-    assert!(joined.contains("The request is finished."), "{joined}");
+    assert!(joined.contains("Spent $0.0000."), "{joined}");
     assert!(!joined.contains(UNKNOWN_MESSAGE), "{joined}");
+}
+
+#[test]
+fn early_budget_updates_do_not_hide_the_reply() {
+    let url = serve(|mut stream| {
+        accept_session(&mut stream, TOKEN);
+        let _ = recv_text(&mut stream);
+        send_text(
+            &mut stream,
+            r#"{"type":"budget.update","id":"b1","session":"sess-local-1","ts":2,"data":{"spent_usd":0.01}}"#,
+        );
+        send_text(
+            &mut stream,
+            r#"{"type":"assistant.text","id":"a","session":"sess-local-1","ts":3,"data":{"text":"Here is the whole note."}}"#,
+        );
+        send_text(
+            &mut stream,
+            r#"{"type":"task.updated","id":"t","session":"sess-local-1","ts":4,"data":{"task":{"status":"completed","summary":"Renamed the note."}}}"#,
+        );
+        send_text(
+            &mut stream,
+            r#"{"type":"budget.update","id":"b2","session":"sess-local-1","ts":5,"data":{"spent_usd":0.02}}"#,
+        );
+        let close = read_frame(&mut stream).unwrap();
+        assert!(matches!(close, WsMessage::Close), "{close:?}");
+    });
+    let lines = run_text_session_with(text_run(url, "rename the note"), Duration::from_secs(2), || false).unwrap();
+    let joined = lines.join("\n");
+    assert!(joined.contains("Spent $0.0100."), "{joined}");
+    assert!(joined.contains("Here is the whole note."), "{joined}");
+    assert!(joined.contains("Renamed the note."), "{joined}");
+    assert!(joined.contains("Spent $0.0200."), "{joined}");
+    let reply_at = joined.find("Here is the whole note.").unwrap();
+    let done_at = joined.find("Renamed the note.").unwrap();
+    assert!(reply_at < done_at, "{joined}");
+}
+
+#[test]
+fn two_early_budget_updates_keep_the_session_open() {
+    let url = serve(|mut stream| {
+        accept_session(&mut stream, TOKEN);
+        let _ = recv_text(&mut stream);
+        send_text(
+            &mut stream,
+            r#"{"type":"budget.update","id":"b1","session":"sess-local-1","ts":2,"data":{"spent_usd":0.1}}"#,
+        );
+        send_text(
+            &mut stream,
+            r#"{"type":"budget.update","id":"b2","session":"sess-local-1","ts":3,"data":{"spent_usd":0.2}}"#,
+        );
+        send_text(
+            &mut stream,
+            r#"{"type":"task.updated","id":"t","session":"sess-local-1","ts":4,"data":{"task":{"status":"completed","summary":"Both charges were early."}}}"#,
+        );
+        send_text(
+            &mut stream,
+            r#"{"type":"budget.update","id":"b3","session":"sess-local-1","ts":5,"data":{"spent_usd":0.3}}"#,
+        );
+        let close = read_frame(&mut stream).unwrap();
+        assert!(matches!(close, WsMessage::Close), "{close:?}");
+    });
+    let lines = run_text_session_with(text_run(url, "rename the note"), Duration::from_secs(2), || false).unwrap();
+    let joined = lines.join("\n");
+    assert!(joined.contains("Spent $0.1000."), "{joined}");
+    assert!(joined.contains("Spent $0.2000."), "{joined}");
+    assert!(joined.contains("Both charges were early."), "{joined}");
+    assert!(joined.contains("Spent $0.3000."), "{joined}");
+}
+
+#[test]
+fn early_budget_then_silence_hits_the_deadline() {
+    let url = serve(|mut stream| {
+        accept_session(&mut stream, TOKEN);
+        let _ = recv_text(&mut stream);
+        send_text(
+            &mut stream,
+            r#"{"type":"budget.update","id":"b","session":"sess-local-1","ts":2,"data":{"spent_usd":0.05}}"#,
+        );
+        thread::sleep(Duration::from_millis(400));
+        let _ = read_frame(&mut stream);
+    });
+    let err = match run_text_session_with(text_run(url, "rename the note"), Duration::from_millis(150), || false) {
+        Err(err) => err,
+        Ok(lines) => panic!("silence after budget.update looked finished: {lines:?}"),
+    };
+    assert!(err.contains("did not answer in time"), "{err}");
+}
+
+#[test]
+fn paused_and_needs_answer_stay_open_until_a_final_state() {
+    let url = serve(|mut stream| {
+        accept_session(&mut stream, TOKEN);
+        let _ = recv_text(&mut stream);
+        send_text(
+            &mut stream,
+            r#"{"type":"task.updated","id":"p","session":"sess-local-1","ts":2,"data":{"task":{"status":"paused","summary":"Lesson paused."}}}"#,
+        );
+        send_text(
+            &mut stream,
+            r#"{"type":"task.updated","id":"n","session":"sess-local-1","ts":3,"data":{"task":{"status":"needs-answer","summary":"Which note should be renamed?"}}}"#,
+        );
+        send_text(
+            &mut stream,
+            r#"{"type":"task.updated","id":"w","session":"sess-local-1","ts":4,"data":{"task":{"status":"waiting_confirm","summary":"Waiting for confirmation."}}}"#,
+        );
+        send_text(
+            &mut stream,
+            r#"{"type":"task.updated","id":"t","session":"sess-local-1","ts":5,"data":{"task":{"status":"completed","summary":"Renamed after the answer."}}}"#,
+        );
+        send_text(
+            &mut stream,
+            r#"{"type":"budget.update","id":"b","session":"sess-local-1","ts":6,"data":{"spent_usd":0}}"#,
+        );
+        let close = read_frame(&mut stream).unwrap();
+        assert!(matches!(close, WsMessage::Close), "{close:?}");
+    });
+    let lines = run_text_session_with(text_run(url, "rename the note"), Duration::from_secs(2), || false).unwrap();
+    let joined = lines.join("\n");
+    assert!(joined.contains("Lesson paused."), "{joined}");
+    assert!(joined.contains("Which note should be renamed?"), "{joined}");
+    assert!(joined.contains("Waiting for confirmation."), "{joined}");
+    assert!(joined.contains("Renamed after the answer."), "{joined}");
+    assert!(joined.contains("Spent $0.0000."), "{joined}");
+    let paused_at = joined.find("Lesson paused.").unwrap();
+    let answer_at = joined.find("Which note should be renamed?").unwrap();
+    let done_at = joined.find("Renamed after the answer.").unwrap();
+    assert!(paused_at < answer_at && answer_at < done_at, "{joined}");
 }
 
 #[test]
@@ -474,10 +601,15 @@ fn real_python_brain_budget_stop_and_wrong_token() {
             match session.poll() {
                 Ok(Some(notice)) => {
                     seen.push(notice.text.clone());
-                    if notice.text.contains("The request is finished") {
+                    if notice.text.starts_with("Spent $") || notice.text == "Budget updated." {
                         saw_budget = true;
                     }
-                    if !notice.text.contains("The request is finished") && !notice.text.starts_with("Connected.") {
+                    if notice.text.contains("preview")
+                        || notice.text.contains("completed")
+                        || notice.text.contains("failed")
+                        || notice.text.contains("blocked")
+                        || notice.text.contains("Planning")
+                    {
                         saw_reply = true;
                     }
                     if saw_budget && saw_reply {
