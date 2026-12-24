@@ -96,12 +96,29 @@ struct PointerTakeoverTests {
         try assertPaused(gate)
         try #require(detector.beginSettling(for: id, nowMs: 1000))
         try assertPaused(gate)
-        #expect(detector.settlement(id, nowMs: 1000) == .ready)
+        #expect(detector.settlement(id, nowMs: 1000) == .waiting)
+        #expect(detector.settlement(id, nowMs: 1299) == .waiting)
+        try assertPaused(gate)
+        #expect(detector.settlement(id, nowMs: 1300) == .ready)
         if !releaseLessonFirst {
             try assertPaused(gate)
             gate.setLessonWaiting(false, detector: detector)
         }
         #expect(gate.consume { true })
+        #expect(gate.commitWrite())
+    }
+
+    @Test func restingBeforeAllowDoesNotShortenWait() throws {
+        let (gate, detector) = try session()
+        let id = detector.openReview(window: 42, overlay: nil)
+        detector.observeMouseMove(to: CGPoint(x: 45, y: 20), nowMs: 600)
+        try #require(detector.beginSettling(for: id, nowMs: 1000))
+        #expect(detector.settlement(id, nowMs: 1000) == .waiting)
+        detector.observeMouseMove(to: CGPoint(x: 80, y: 20), nowMs: 1040)
+        #expect(detector.settlement(id, nowMs: 1339) == .waiting)
+        try assertPaused(gate)
+        #expect(detector.settlement(id, nowMs: 1340) == .ready)
+        #expect(!detector.reviewPending)
         #expect(gate.commitWrite())
     }
 

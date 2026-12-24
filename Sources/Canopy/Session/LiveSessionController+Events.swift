@@ -153,13 +153,15 @@ extension LiveSessionController {
             presentReview(review)
 
         case .execute(let action):
+            guard takeoverDetector?.reviewPending != true else {
+                return emergencyStop(reason: "Pip stopped because an action arrived before approval was complete.")
+            }
             guard authority?.isActive == true else { return }
             guard taskStarted, boundTarget != nil, targetIsCurrent else {
                 noteTextEditFailure("dispatch.original_target")
                 emergencyStop(reason: "Desktop action target unavailable or changed")
                 return
             }
-            takeoverDetector?.setReviewWindow(nil)
             editReviews.invalidate()
             reviewPanel.dismiss()
             await executeServerAction(action)

@@ -131,6 +131,8 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
     private let onTakeover: @Sendable (TakeoverEvent) -> Void
 
     private let monitor = OSAllocatedUnfairLock<Monitor?>(initialState: nil)
+    package var reviewPending: Bool { lock.withLock { $0.reviewing } }
+
     public func setReviewWindow(_ number: Int?) {
         if let number, number > 0 {
             _ = openReview(window: number, overlay: nil)
@@ -163,6 +165,8 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
             guard state.armed, state.reviewID == id, state.reviewWindow != nil else { return false }
             state.settling = id
             state.settlingStart = nowMs
+            // Rest on the button before Allow cannot cover the hand leaving it.
+            state.reviewMovement = nowMs
             state.reviewWindow = nil
             return true
         }
@@ -292,7 +296,7 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
             defer { state.lastCursorPoint = point }
             guard state.observesInput, userDataTag != state.config.injectedEventMagicTag else { return nil }
             if state.reviewing {
-                state.reviewMovement = nowMs
+                state.reviewMovement = max(state.reviewMovement ?? 0, nowMs)
                 return nil
             }
             guard let previous = state.lastCursorPoint else { return nil }
