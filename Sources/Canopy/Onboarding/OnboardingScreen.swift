@@ -38,7 +38,11 @@ struct OnboardingChoice: Identifiable, Equatable {
         switch (kind, row.company) {
         case (.plan, _): return "Uses the plan you already pay for"
         case (.local, _): return "Stays on this Mac. Free."
-        case (.key, let company?): return "Needs an API key from \(company)"
+        case (.key, let company?):
+            switch row.state {
+            case .keySaved, .checking, .working: return "Uses your API key from \(company)"
+            default: return "Needs an API key from \(company)"
+            }
         case (.key, nil): return "OpenAI, Anthropic, Google or OpenRouter. You pay them per use."
         }
     }
@@ -68,7 +72,6 @@ struct OnboardingModels: Equatable {
             var key = choice
             key.row.recommended = nil
             switch key.row.state {
-            case .working: key.row.state = .keySaved
             case .signedIn, .signedOut: key.row.state = .found
             default: break
             }
@@ -85,6 +88,8 @@ struct OnboardingModels: Equatable {
     var askingChoice: OnboardingChoice? { choices.first { $0.id == asking } }
     var checking: OnboardingChoice? { choices.first { $0.row.state == .checking } }
     var working: OnboardingChoice? { choices.first { $0.row.state == .working } }
+
+    var continueTitle: String { working == nil ? "Continue without a model" : "Continue" }
 
     var problem: OnboardingProblem? {
         guard let choice = choices.first(where: { $0.id == failed }), case .blocked(let blocker) = choice.row.state else { return nil }

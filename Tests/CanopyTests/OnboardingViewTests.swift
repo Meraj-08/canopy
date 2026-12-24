@@ -120,16 +120,26 @@ struct OnboardingWordsTests {
         #expect(!task.isRunning)
     }
 
-    @Test func claudeRequiresAKeyAndIsNeverRecommended() {
+    @Test func claudePlanIsNeverOffered() {
         let plan = Example.plan("claude-code", "Claude", "Anthropic", .signedIn)
-        let key = OnboardingChoice(row: ModelRow(id: "anthropic-api", name: "Claude", company: "Anthropic",
-                                                state: .working, recommended: "Saved"), kind: .key)
+        let key = Example.claudeKey(.keySaved)
         let models = OnboardingModels(search: .found([plan, key]), asking: plan.id)
         #expect(models.choices.map(\.id) == [key.id])
-        #expect(models.choices.first?.row.recommended == nil)
         #expect(models.askingChoice == nil)
         #expect(OnboardingModels(search: .found([plan])).visibleSearch == .nothingFound)
-        #expect(models.working == nil)
+    }
+
+    @Test func claudeKeyEnablesContinueOnlyAfterReplyAndIsNeverRecommended() {
+        var models = OnboardingModels()
+        for state in [ModelState.keySaved, .checking, .working] {
+            let key = Example.claudeKey(state)
+            models.search = .found([key])
+            #expect(models.choices.first?.row.state == state)
+            #expect(models.choices.first?.row.recommended == nil)
+            #expect(models.checking?.id == (state == .checking ? key.id : nil))
+            #expect(models.working?.id == (state == .working ? key.id : nil))
+            #expect(models.continueTitle == (state == .working ? "Continue" : "Continue without a model"))
+        }
     }
 
     @Test func onlyACheckedResultSaysDone() {
@@ -210,6 +220,7 @@ struct OnboardingPictureTests {
         try picture("2-model-could-not-look", model(.init(search: .couldNotLook)))
         try picture("2-model-checking", model(.init(search: .found(Example.choices(codex: .checking)))))
         try picture("2-model-working", model(.init(search: .found(Example.choices(codex: .working)))))
+        try picture("2-claude-key-working", model(.init(search: .found([Example.claudeKey(.working)]))))
         try picture("2-model-failed", model(.init(search: .found(Example.choices(codex: .blocked(.offline))), failed: "codex")))
     }
 
@@ -285,6 +296,11 @@ private enum Example {
     static func plan(_ id: String, _ name: String, _ company: String, _ state: ModelState, recommended: String? = nil,
                      model: String? = nil) -> OnboardingChoice {
         .init(row: ModelRow(id: id, name: name, company: company, state: state, recommended: recommended), kind: .plan, model: model)
+    }
+
+    static func claudeKey(_ state: ModelState) -> OnboardingChoice {
+        .init(row: ModelRow(id: "anthropic-api", name: "Claude", company: "Anthropic",
+                            state: state, recommended: "Saved"), kind: .key)
     }
 
     static func choices(codex: ModelState) -> [OnboardingChoice] {

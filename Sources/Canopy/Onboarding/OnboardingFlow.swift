@@ -187,9 +187,9 @@ struct OnboardingFooter: View {
         case .welcome: primary("Get started", .next)
         case .model:
             if screen.models.working != nil {
-                primary("Continue", .next)
+                primary(screen.models.continueTitle, .next)
             } else {
-                Button("Continue without a model") { send(.next) }.buttonStyle(.canopySecondary)
+                Button(screen.models.continueTitle) { send(.next) }.buttonStyle(.canopySecondary)
                     .help("Without a model, Pip can still follow direct commands, like “open Safari”.")
             }
         case .permissions:
