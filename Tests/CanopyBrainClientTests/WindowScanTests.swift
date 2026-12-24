@@ -55,6 +55,14 @@ struct WindowScanTests {
         return facts
     }
 
+    @Test func sensitiveButtonNamesWithGeneralActionsOff() {
+        for name in ["OTP", "Copy API key"] {
+            let result = scan(window(Node("AXButton", name), Node("AXButton", "Next")), general: false)
+            #expect(result.privateWindow?.elements.map(\.role) == ["CanopyPrivateWindow"], "\(name)")
+            #expect(WindowCaptureScope.allowsText(name, words: false))
+        }
+    }
+
     @Test func entireNameIsCheckedBeforeClipping() throws {
         let prefix = "Acme Cloud notification centre: hello there, we noticed a new sign-in attempt from Pune. "
         for size in [prefix.count, 93, 96, 100, 160] {
