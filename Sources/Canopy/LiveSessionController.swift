@@ -353,7 +353,7 @@ final class LiveSessionController: ObservableObject {
     @Published var connectionState: BrainConnectionState = .disconnected
 
     let plannerCatalog = PlannerModelCatalog()
-    let claudeExternalAgent = ClaudeExternalAgentController()
+    let claudeExternalAgent: ClaudeExternalAgentController
     @Published var lastGoalText: String = ""
     @Published var verifiedActions: [ClaudeHandoffActionRecord] = []
     @Published var unresolvedActions: [ClaudeHandoffActionRecord] = []
@@ -529,6 +529,7 @@ final class LiveSessionController: ObservableObject {
             ? KeychainStore(service: "com.canopy.app-notes")
             : InMemorySecretStore())
         self.defaults = defaults
+        self.claudeExternalAgent = ClaudeExternalAgentController(defaults: defaults)
         voiceChoice = VoiceChoice(defaults: defaults)
         self.foreground = foreground
         self.processManager = processManager

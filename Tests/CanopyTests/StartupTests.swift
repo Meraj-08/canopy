@@ -93,9 +93,14 @@ final class TestMac {
         let introduction: OnboardingHost?
     }
 
+    private weak var previousStore: ConversationStore?
+
     func launch(signature: String = "one") -> Run {
         let preferences = Preferences(defaults: UserDefaults(suiteName: suite)!, modelExists: RetiredModels.exists)
-        let conversations = ConversationStore(fileURL: folder.appendingPathComponent("history.json"))
+        previousStore?.close()
+        let directory = folder.appendingPathComponent("Conversations")
+        let conversations = ConversationStore(fileURL: directory.appendingPathComponent("history.json"))
+        previousStore = conversations
         let session = LiveSessionController(defaults: defaults, foreground: { nil }, conversations: conversations, preferences: preferences)
         let connections = ModelConnections(session: session, checks: checks)
         let permissions = PermissionWatcher(history: PermissionGrantHistory(defaults: defaults, signature: signature), read: { [unowned self] in
@@ -108,7 +113,7 @@ final class TestMac {
         let introduction = place.map {
             OnboardingHost(session: session, connections: connections, permissions: permissions, store: store, runner: runner, startingAt: $0)
         }
-        let removal = DataRemovalService(store: DataRemovalStore(anchorDirectory: folder, conversationsDirectory: folder,
+        let removal = DataRemovalService(store: DataRemovalStore(anchorDirectory: folder, conversationsDirectory: directory,
             runHistoryDirectory: folder.appendingPathComponent("RunHistory"), notesStore: InMemorySecretStore(), apiKeysStore: session.keychain),
             notificationCenter: NotificationCenter())
         let settings = SettingsHost(session: session, shortcut: nil, connections: connections, permissions: permissions, choices: choices,
@@ -237,8 +242,12 @@ struct StartupTests {
             #expect(run.session.preferredPlannerModel == nil && run.session.plannerLocalOnly)
             #expect(host.screen.models.problem?.title == "Google didn’t accept your key")
 
+            #expect(!run.connections.canRetry(id))
+            #expect(run.connections.saveKey("replacement", for: "Google"))
+            try #require(await until { run.connections.entry(id)?.canUse == true })
             mac.checks.answer = .success(0.01)
-            await run.connections.use(id, agreed: true)?.value
+            let retry = try #require(run.connections.use(id, agreed: true))
+            await retry.value
             await settle()
             #expect(host.screen.models.working?.id == id)
             #expect(run.session.preferredPlannerModel?.providerSpec == id && !run.session.plannerLocalOnly)
@@ -330,33 +339,34 @@ struct StartupTests {
     @Test func everyRowSurvivesARestart() async {
         await mac { mac in
             var run = mac.launch()
-            @MainActor func change(_ edit: (inout SettingsContent) -> Void) {
+            @MainActor func check<Value: Equatable>(_ field: WritableKeyPath<SettingsContent, Value>, _ value: Value) {
                 var next = run.settings.content
-                edit(&next)
+                #expect(next[keyPath: field] != value)
+                next[keyPath: field] = value
                 run.settings.apply(next)
-            }
-            @MainActor func check(_ name: String, _ edit: (inout SettingsContent) -> Void, _ read: (SettingsContent) -> Bool) {
-                #expect(!read(run.settings.content), Comment(rawValue: name + " before"))
-                change(edit)
-                #expect(read(run.settings.content), Comment(rawValue: name + " now"))
+                #expect(run.settings.content[keyPath: field] == value)
                 run = mac.launch()
-                #expect(read(run.settings.content), Comment(rawValue: name + " after a restart"))
+                #expect(run.settings.content[keyPath: field] == value)
             }
-            check("login", { $0.login = true }, { $0.login })
-            check("Pip", { $0.showPip = false }, { !$0.showPip })
-            check("history", { $0.saveHistory = false }, { !$0.saveHistory })
+            check(\.login, true)
+            check(\.showPip, false)
+            check(\.saveHistory, false)
             #expect(run.session.conversations.isPrivate)
-            check("history on", { $0.saveHistory = true }, { $0.saveHistory })
+            check(\.saveHistory, true)
             #expect(!run.session.conversations.isPrivate)
-            check("pointer", { $0.pointer = true }, { $0.pointer })
-            check("speed", { $0.speed = .fast }, { $0.speed == .fast })
-            check("steady", { $0.steady = true }, { $0.steady })
-            check("limit", { $0.limit = 4.5 }, { $0.limit == 4.5 })
-            check("language", { $0.language = .us }, { $0.language == .us })
-            check("other tools", { $0.externalTools = true }, { $0.externalTools })
+            check(\.pointer, true)
+            check(\.speed, .fast)
+            check(\.steady, true)
+            check(\.limit, 4.5)
+            check(\.language, .us)
+            check(\.externalTools, true)
+            #expect(mac.defaults.bool(forKey: ClaudeExternalAgentController.optInDefaultsKey))
+            let other = TestMac()
+            defer { other.erase() }
+            #expect(!other.launch().settings.content.externalTools)
             run.settings.send(.localOnly(false))
             run = mac.launch()
-            #expect(!run.settings.content.localOnly)
+            #expect(run.settings.content.localOnly == false)
         }
     }
 
@@ -592,9 +602,11 @@ struct StartupTests {
     // MARK: Deleting
 
     @Test func deletingHistoryEmptiesTheOpenWindowsToo() async throws {
-        await mac { mac in
+        try await mac { mac in
             let run = mac.launch()
-            _ = run.session.conversations.begin(goal: "Open Notes", mode: "guide")
+            let store = run.session.conversations
+            let entry = try #require(store.begin(goal: "Open Notes", mode: "guide"))
+            store.finish(entry, status: .completed)
             #expect(!run.session.conversations.conversations.isEmpty)
             run.settings.send(.clearHistory)
             #expect(run.session.conversations.conversations.isEmpty)
@@ -603,9 +615,10 @@ struct StartupTests {
     }
 
     @Test func historyDeletedWhileNothingIsSavedNeverComesBack() async throws {
-        await mac { mac in
+        try await mac { mac in
             let run = mac.launch(), store = run.session.conversations
-            if let entry = store.begin(goal: "Open Notes", mode: "guide") { store.finish(entry, status: .completed) }
+            let entry = try #require(store.begin(goal: "Open Notes", mode: "guide"))
+            store.finish(entry, status: .completed)
             var next = run.settings.content
             next.saveHistory = false
             run.settings.apply(next)
