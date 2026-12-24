@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
-from canopy_brain import plan_proxy, subscription_codex as mod
+from canopy_brain import codex_inventory, plan_proxy, subscription_codex as mod
 from canopy_brain.provider_routes import Billing, Capability, Identity
 
 PNG_FIXTURE = mod.PNG_SIGNATURE + b"\x00\x00\x00\rIHDRfake-png-bytes"
@@ -973,8 +973,7 @@ class CodexSubscriptionAdapterTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(await adapter._verify_thread_settings(client, thread["thread"]["id"], cwd, names))
                     await client.request("model/list", {"limit": 1}, timeout_s=6)
                     await asyncio.wait_for(tls_started.wait(), 5)
-                    self.assertFalse(mod.plan_isolation_verified(adapter.route_id))
-                self.assertFalse(mod._verified_inventory(thread))
+                    self.assertEqual(mod.plan_isolation_verified(adapter.route_id), mod.checked_binary(shutil.which("codex")))
                 self.assertFalse(proxy.active)
                 self.assertFalse(proxy.refused)
 
@@ -988,11 +987,14 @@ class CodexSubscriptionAdapterTests(unittest.IsolatedAsyncioTestCase):
                 "get_goal": {},
                 "create_goal": {"objective": "Fixture goal"},
                 "update_goal": {"status": "complete"},
+                "unknown_fixture": {},
             }.items():
-                with self.subTest(protocol=protocol, name=name):
-                    await self._exercise_call(protocol, name, arguments)
+                modes = ("single", "mixed", "double") if name == "request_user_input" else ("single",)
+                for mode in modes:
+                    with self.subTest(protocol=protocol, name=name, mode=mode):
+                        await self._exercise_call(protocol, name, arguments, mode)
 
-    async def _exercise_call(self, protocol, name, arguments):
+    async def _exercise_call(self, protocol, name, arguments, mode):
         from websockets.server import ServerProtocol
 
         binary = shutil.which("codex")
@@ -1011,18 +1013,38 @@ class CodexSubscriptionAdapterTests(unittest.IsolatedAsyncioTestCase):
         bodies = []
         item = {"type": "function_call", "name": name, "arguments": json.dumps(arguments),
                 "call_id": "call_fixture", "id": "fc_fixture", "status": "completed"}
-        events = [
-            {"type": "response.created", "response": {"id": "resp_fixture", "status": "in_progress"}},
-            {"type": "response.output_item.added", "output_index": 0, "item": dict(item, arguments="", status="in_progress")},
-            {"type": "response.function_call_arguments.delta", "item_id": item["id"],
-             "output_index": 0, "delta": item["arguments"]},
-            {"type": "response.output_item.done", "output_index": 0, "item": item},
-            {"type": "response.completed", "response": {"id": "resp_fixture", "status": "completed", "output": [item]}},
-        ]
         sent = []
+        items = [item]
+        if mode == "double":
+            items.append(dict(item, call_id="call_second",id="fc_second"))
+        if mode == "mixed":
+            items.insert(0, {"type":"message","role":"assistant","id":"msg_example","status":"completed",
+                             "content":[{"type":"output_text","text":"Example only."}]})
+        events = [{"type": "response.created", "response": {"id": "resp_fixture", "status": "in_progress"}}]
+        for idx, entry in enumerate(items):
+            events.append({"type":"response.output_item.added","output_index":idx,
+                           "item":dict(entry,arguments="",status="in_progress") if entry["type"]=="function_call" else dict(entry,content=[])})
+            if entry["type"]=="function_call":
+                events.append({"type":"response.function_call_arguments.delta","item_id":entry["id"],
+                               "output_index":idx,"delta":entry["arguments"]})
+            else:
+                events.append({"type":"response.output_text.delta","output_index":idx,"content_index":0,"item_id":entry["id"],"delta":"Example only."})
+            events.append({"type":"response.output_item.done","output_index":idx,"item":entry})
+        events.append({"type":"response.completed","response":{"id":"resp_fixture","status":"completed","output":items}})
+        handlers = []
 
         class LocalOnly(mod.PlanProxy):
             # Same one-port sandbox and process lifetime. No CONNECT or upstream.
+            def _accept(self, reader, writer):
+                async def observe():
+                    try:
+                        await self._serve(reader, writer)
+                    except (ConnectionError,asyncio.IncompleteReadError):
+                        pass
+                    finally:
+                        writer.close()
+                handlers.append(asyncio.create_task(observe()))
+
             async def _serve(self, reader, writer):
                 header = await reader.readuntil(b"\r\n\r\n")
                 line, *fields = header.split(b"\r\n")
@@ -1039,7 +1061,7 @@ class CodexSubscriptionAdapterTests(unittest.IsolatedAsyncioTestCase):
                             body = json.loads(frame.data)
                             bodies.append(("ws", body))
                             if body.get("generate") is not False:
-                                if sent:
+                                if len(sent)>=6:
                                     return
                                 for event in events:
                                     ws.send_text(json.dumps(event).encode())
@@ -1060,7 +1082,7 @@ class CodexSubscriptionAdapterTests(unittest.IsolatedAsyncioTestCase):
                     size = int(headers[b"content-length"])
                     if 0 < size <= 1_048_576:
                         bodies.append(("http", json.loads(await reader.readexactly(size))))
-                        if not sent and protocol == "http":
+                        if len(sent)<6 and protocol == "http":
                             data = b"".join(b"data: " + json.dumps(event).encode() + b"\n\n" for event in events)
                             writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
                                          b"Connection: close\r\nContent-Length: " + str(len(data)).encode() + b"\r\n\r\n" + data)
@@ -1089,6 +1111,7 @@ class CodexSubscriptionAdapterTests(unittest.IsolatedAsyncioTestCase):
                         model="gpt-5.4", system="Synthetic test.", user="Synthetic blue circle.",
                         images=[], allow_provider_managed_billing=True,
                     ), 15)
+                await asyncio.wait_for(asyncio.gather(*handlers),3)
                 self.assertEqual(error.exception.code, "unexpected_tool_call")
                 self.assertNotIn("Fixture question", str(error.exception))
                 self.assertTrue(adapter._closed)
@@ -1100,25 +1123,22 @@ class CodexSubscriptionAdapterTests(unittest.IsolatedAsyncioTestCase):
         for transport, body in bodies:
             self.assertEqual(body["model"], "gpt-5.4")
             self.assertEqual(body["tool_choice"], "auto")
-            self.assertFalse(mod._verified_inventory(body))
+            self.assertTrue(codex_inventory.verified_inventory(body))
             self.assertEqual([(tool["type"], tool.get("name")) for tool in body["tools"]],
                              [("function", "request_user_input")])
             if body.get("generate") is not False:
                 turns.append(body)
         self.assertTrue(turns)
         self.assertIn("Synthetic blue circle.", json.dumps(turns[0]["input"]))
-        # Even after refusal, Codex can race the interrupt. A follow-up with
-        # function_call_output is the reason this version must stay blocked.
-        for followup in turns[1:]:
-            self.assertIn("function_call_output", json.dumps(followup["input"]))
-        self.assertFalse(mod.plan_isolation_verified(mod.ROUTE_ID))
+        self.assertEqual(len(turns), 1)
 
-    def test_exact_empty_inventory_required(self):
-        self.assertTrue(mod._verified_inventory({"tools": []}))
-        for tools in (None, False, {}, ["shell"], [{"type": "function", "name": "request_user_input"}],
-                      [{"type": "function", "name": "new_tool"}]):
-            self.assertFalse(mod._verified_inventory({"tools": tools}))
-        self.assertFalse(mod._verified_inventory({}))
+    def test_only_input_request_is_expected_locally(self):
+        allowed = {"type": "function", "name": "request_user_input"}
+        self.assertTrue(codex_inventory.verified_inventory({"tools": [allowed], "tool_choice": "auto"}))
+        for tools in (None, False, {}, [], ["shell"], [allowed, allowed], [dict(allowed, namespace="x")],
+                      [dict(allowed, type="other")], [dict(allowed, name="new_tool")]):
+            self.assertFalse(codex_inventory.verified_inventory({"tools": tools, "tool_choice": "auto"}))
+        self.assertFalse(codex_inventory.verified_inventory({}))
 
     def test_unverified_macos_refused(self):
         with patch.object(mod.platform, "mac_ver", return_value=("27.4", (), "")), \
@@ -1256,8 +1276,7 @@ class CodexSubscriptionAdapterTests(unittest.IsolatedAsyncioTestCase):
                     "approvalPolicy": "on-request", "config": mod._thread_config(names),
                 }, timeout_s=10)
                 self.assertTrue(await adapter._verify_thread_settings(client, thread["thread"]["id"], cwd, names))
-                self.assertFalse(mod.plan_isolation_verified(adapter.route_id))
-                self.assertFalse(mod._verified_inventory(thread))
+                self.assertEqual(mod.plan_isolation_verified(adapter.route_id), mod.checked_binary(shutil.which("codex")))
                 await asyncio.sleep(0.3)
                 self.assertFalse((Path(cwd) / "home" / ".codex" / "started").exists())
             self.assertFalse(marker.exists())

@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import urlparse
 
+from . import codex_inventory
 from .plan_proxy import PlanProxy
 from .provider_routes import Billing, Capability, Identity, ModelOffer, RouteEvidence
 
@@ -578,7 +579,7 @@ def _build_planner_developer_instructions(system: str) -> str:
 
 
 _DISABLED_FEATURES = (
-    "default_mode_request_user_input", "goals", "apps", "plugins", "remote_plugin", "hooks", "browser_use", "browser_use_external",
+    "goals", "apps", "plugins", "remote_plugin", "hooks", "browser_use", "browser_use_external",
     "browser_use_full_cdp_access", "in_app_browser", "computer_use", "image_generation",
     "shell_tool", "shell_snapshot", "unified_exec", "view_image", "multi_agent", "memories",
     "skill_mcp_dependency_install", "skill_search", "code_mode_host", "tool_suggest",
@@ -590,6 +591,7 @@ _DISABLED_FEATURES = (
 # Exact 0.164.0 config/read values outside the per-thread feature overrides.
 _EXPECTED_FEATURES = {
     **dict.fromkeys(_DISABLED_FEATURES, False),
+    "default_mode_request_user_input": True,
     "network_proxy": None,
     "api_key_cyber_access_programs": True,
     "api_key_model_discovery": True,
@@ -645,20 +647,39 @@ def _sandbox_command(binary: str, private: str, *, proxy_port: int | None = None
             f"PRIVATE={Path(private).resolve()}", "-p", profile, program)
 
 
-def _verified_inventory(response: Mapping[str, Any]) -> bool:
-    # No functions are safe to permit. A missing list (including 0.164.0's
-    # thread/start result) or MCP-only status cannot attest the offered tools.
-    tools = response.get("tools")
-    return type(tools) is list and tools == []
-
-
 def _thread_config(servers: frozenset[str]) -> dict[str, Any]:
     # An empty table merges with inherited configuration. Disable each exact
     # key in the thread itself, never interpolate a server name into TOML.
     return {
-        "features": dict.fromkeys(_DISABLED_FEATURES, False),
+        "features": {**dict.fromkeys(_DISABLED_FEATURES, False), "default_mode_request_user_input": True},
         "mcp_servers": {name: {"enabled": False} for name in servers},
         "web_search": "disabled",
+    }
+
+
+def _planner_thread(cwd, model, system, servers):
+    return {
+        "cwd": cwd,
+        "model": model,
+        "modelProvider": "openai",
+        "ephemeral": True,
+        "approvalPolicy": "on-request",
+        "approvalsReviewer": "user",
+        "sandbox": "read-only",
+        "experimentalRawEvents": True, "environments": [], "allowProviderModelFallback": False,
+        "developerInstructions": _build_planner_developer_instructions(system),
+        "config": _thread_config(servers),
+    }
+
+
+def _planner_turn(thread_id, model, input_items):
+    return {
+        "threadId": thread_id,
+        "model": model,
+        "approvalPolicy": "on-request",
+        "approvalsReviewer": "user",
+        "sandboxPolicy": {"type": "readOnly"},
+        "input": input_items,
     }
 
 
@@ -704,6 +725,7 @@ class SubprocessCodexTransport:
             "--strict-config",
             "-c",
             'model_provider="openai"',
+            "-c", "features.default_mode_request_user_input=true",
             "-c", 'web_search="disabled"',
             "-c", 'cli_auth_credentials_store="file"',
             "-c", "allow_login_shell=false",
@@ -729,6 +751,13 @@ class SubprocessCodexTransport:
                 "Could not start the Codex app-server executable.",
             ) from exc
         return cls(proc, proxy)
+
+    def kill(self) -> None:
+        if self._proc.returncode is None:
+            try:
+                self._proc.kill()
+            except ProcessLookupError:
+                pass
 
     async def send_line(self, line: str) -> None:
         if self._proxy is not None and not self._proxy.active:
@@ -872,6 +901,13 @@ class CodexAppServerClient:
         except asyncio.TimeoutError as exc:
             raise SubscriptionError("timeout", "Codex app-server timed out waiting for event.") from exc
 
+    def _stop_on_tool(self) -> bool:
+        self.tool_event_seen = True
+        if isinstance(self._transport, SubprocessCodexTransport):
+            self._transport.kill()
+            return True
+        return False
+
     async def _reject_server_request(self, req_id: Any, method: str) -> None:
         self._server_requests.append((req_id, method))
         reply = {
@@ -909,7 +945,9 @@ class CodexAppServerClient:
 
                 if has_id and isinstance(method, str) and method:
                     # Server->client request (e.g., command/file/MCP approval or tool call).
-                    self.tool_event_seen = True
+                    if self._stop_on_tool():
+                        await self._notifications.put(("__canopy_server_request__", {}))
+                        break
                     await self._reject_server_request(frame["id"], method)
                     continue
 
@@ -930,7 +968,7 @@ class CodexAppServerClient:
                 if isinstance(method, str) and method:
                     raw_params = frame.get("params")
                     params = raw_params if isinstance(raw_params, dict) else {}
-                    if method.startswith("thread/goal/"):
+                    if method == "model/rerouted" or method.startswith("thread/goal/"):
                         self.tool_event_seen = True
                     elif method == "rawResponseItem/completed":
                         item = params.get("item")
@@ -944,6 +982,9 @@ class CodexAppServerClient:
                         "item/agentMessage/delta", "item/reasoning/textDelta", "item/reasoning/summaryTextDelta",
                     }:
                         self.tool_event_seen = True
+                    if self.tool_event_seen and self._stop_on_tool():
+                        await self._notifications.put(("__canopy_server_request__", {}))
+                        break
                     await self._notifications.put((method, params))
         except asyncio.CancelledError:
             raise
@@ -1043,8 +1084,10 @@ class CodexSubscriptionAdapter:
         if live and not plan_isolation_verified(self.route_id):
             raise tools_unverified(self.route_id)
         binary = str(Path(self._resolve_binary()).resolve())
-        if live and not checked_binary(binary):
-            raise tools_unverified(self.route_id)
+        if live:
+            await codex_inventory.check_local(binary, "gpt-5.4")
+            if not checked_binary(binary):
+                raise tools_unverified(self.route_id)
         workdir = Profile() if live else tempfile.TemporaryDirectory(prefix="canopy-codex-session-")
         try:
             home = Path(workdir.name) / "home"
@@ -1104,8 +1147,6 @@ class CodexSubscriptionAdapter:
             "cwd": cwd, "ephemeral": True, "sandbox": "read-only", "approvalPolicy": "on-request",
             "config": _thread_config(names),
         }, timeout_s=8)
-        if not _verified_inventory(reply):
-            raise tools_unverified(self.route_id)
         if not await self._verify_thread_settings(client, reply["thread"]["id"], cwd, names):
             raise tools_unverified(self.route_id)
 
@@ -1134,6 +1175,10 @@ class CodexSubscriptionAdapter:
     async def _verify_thread_settings(
         self, client: CodexAppServerClient, thread_id: str, cwd: str, expected: frozenset[str],
     ) -> bool:
+        if self._transport_factory is None and (
+            expected or not await codex_inventory.settings_match(client, cwd, codex_inventory.LIVE_ENDPOINT, thread_id)
+        ):
+            return False
         if await self._server_names(client, cwd) != expected:
             return False
         status = await client.request("mcpServerStatus/list", {"threadId": thread_id, "detail": "full"},
@@ -1479,19 +1524,10 @@ class CodexSubscriptionAdapter:
         turn_id: str | None = None
 
         try:
+            if self._transport_factory is None:
+                await codex_inventory.check_local(str(Path(self._resolve_binary()).resolve()), model)
             servers = await self._server_names(client, turn_dir.name)
-            thread_params: dict[str, Any] = {
-                "cwd": turn_dir.name,
-                "model": model,
-                "modelProvider": "openai",
-                "ephemeral": True,
-                "approvalPolicy": "on-request",
-                "approvalsReviewer": "user",
-                "sandbox": "read-only",
-                "experimentalRawEvents": True, "environments": [],
-                "developerInstructions": _build_planner_developer_instructions(system),
-                "config": _thread_config(servers),
-            }
+            thread_params = _planner_thread(turn_dir.name, model, system, servers)
             try:
                 thread_resp = await client.request(
                     "thread/start",
@@ -1520,9 +1556,7 @@ class CodexSubscriptionAdapter:
                 verified = await self._verify_thread_settings(client, thread_id, turn_dir.name, servers)
             except Exception:
                 verified = False
-            if not verified or (not client.offline_fixture and (
-                not _verified_inventory(thread_resp) or not plan_isolation_verified(self.route_id)
-            )):
+            if not verified or (not client.offline_fixture and not plan_isolation_verified(self.route_id)):
                 raise tools_unverified(self.route_id)
 
             input_items: list[dict[str, Any]] = [{"type": "text", "text": user}]
@@ -1534,14 +1568,7 @@ class CodexSubscriptionAdapter:
                 os.chmod(img_path, 0o600)
                 input_items.append({"type": "localImage", "path": str(img_path)})
 
-            turn_params: dict[str, Any] = {
-                "threadId": thread_id,
-                "model": model,
-                "approvalPolicy": "on-request",
-                "approvalsReviewer": "user",
-                "sandboxPolicy": {"type": "readOnly"},
-                "input": input_items,
-            }
+            turn_params = _planner_turn(thread_id, model, input_items)
             try:
                 turn_resp = await client.request(
                     "turn/start",
@@ -1574,7 +1601,7 @@ class CodexSubscriptionAdapter:
         thread_id: str,
         turn_id: str | None,
     ) -> None:
-        if not turn_id:
+        if not turn_id or (client.tool_event_seen and isinstance(client._transport, SubprocessCodexTransport)):
             return
         try:
             await client.request(

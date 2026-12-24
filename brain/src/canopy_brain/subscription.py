@@ -32,14 +32,13 @@ class SubscriptionError(RuntimeError):
 
 def tools_unverified(route_id: str) -> SubscriptionError:
     if route_id in {"codex-app-server", "codex-acp"}:
-        return SubscriptionError("tools_unverified", "Codex is unavailable because it can send extra requests before Canopy can stop it.")
+        return SubscriptionError("tools_unverified", "Canopy could not verify Codex on this Mac.")
     name = {"grok-acp": "Grok", "antigravity-acp": "Gemini via Antigravity"}.get(route_id, "Codex")
     return SubscriptionError("tools_unverified", f"Canopy can't yet confirm that {name}'s own tools are off")
 
 
 def plan_isolation_verified(route_id: str) -> bool:
-    # Codex 0.164.0 exposes no complete live inventory. Even with goals
-    # disabled, it can continue a function call before the client interrupts.
+    # A persistent encrypted connection does not give us a request count.
     return False
 
 
