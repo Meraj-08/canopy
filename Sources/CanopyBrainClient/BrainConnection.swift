@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 
-public enum BrainIntegrationMode: String, Sendable, CaseIterable, Equatable {
+public enum BrainIntegrationMode: String, Codable, Sendable, CaseIterable, Equatable {
     case canopyUsesPlanner = "canopy_uses_planner"
     case externalAgentUsesCanopy = "external_agent_uses_canopy"
 

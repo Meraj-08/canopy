@@ -74,9 +74,9 @@ extension LiveSessionController {
                   let decision = self.editReviews.resolve(ticket, allow: approved, generation: self.generation,
                                                          revision: gate.activeRevision) else { return }
             self.pendingApproval = nil
-            let enabled = self.defaults.object(forKey: "canopy.confirmations") as? Bool ?? true
+            let enabled = self.preferences.effective.confirmations
             let safe = self.windowStream?.consentIsCurrent ?? true
-            let driveAllowed = self.activeMode != .drive || self.defaults.bool(forKey: "canopy.driveConsent")
+            let driveAllowed = self.activeMode != .drive || self.preferences.effective.driveConsent
             let fresh = decision == .approve && enabled && safe && driveAllowed
                 ? executor.approveReview(review, mode: self.activeMode) : nil
             if fresh == nil {

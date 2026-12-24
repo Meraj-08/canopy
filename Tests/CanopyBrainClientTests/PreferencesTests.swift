@@ -233,4 +233,65 @@ struct PreferencesTests {
             }
         }
     }
+
+    @Test func interruptionAtEveryMirrorBoundaryKeepsStricterChoices() throws {
+        let keys = [Preferences.key, "canopy.setup.completed", "canopy.autoStartBrain", "canopy.cursorSpeed",
+                    "canopy.inputPreferencesJSON", "canopy.roleRoutesJSON", "canopy.localOnly",
+                    "canopy.driveConsent", "canopy.confirmations", "canopy.subscriptionAllowCloud",
+                    "canopy.integrationMode", "canopy.maxSpendUSD", "canopy.providerChain",
+                    "canopy.preferredPlannerModel", "canopy.plannerFallback",
+                    "canopy.providerManagedPlannerModel", "canopy.savedRouteDigest"]
+        for grant in [false, true] {
+            try isolated { source in
+                let store = Preferences(defaults: source)
+                @MainActor func set(_ enabled: Bool) {
+                    #expect(store.update {
+                        $0.localOnly = !enabled
+                        $0.driveConsent = enabled
+                        $0.confirmations = enabled
+                        $0.subscriptionAllowCloud = enabled
+                        $0.maxSpendUSD = enabled ? 2 : 0.25
+                    })
+                }
+                set(!grant)
+                let before = source.dictionaryRepresentation()
+                set(grant)
+                let after = source.dictionaryRepresentation()
+                for cut in 1...keys.count {
+                    try isolated { defaults in
+                        for (index, key) in keys.enumerated() {
+                            defaults.set((index < cut ? after : before)[key], forKey: key)
+                        }
+                        let local = !grant || Preferences.localOnly(defaults)
+                        let drive = grant && defaults.bool(forKey: "canopy.driveConsent")
+                        let edits = grant && defaults.bool(forKey: "canopy.confirmations")
+                        let subscription = !local && grant && defaults.bool(forKey: "canopy.subscriptionAllowCloud")
+                        let cap = min(store.value.maxSpendUSD, defaults.double(forKey: "canopy.maxSpendUSD"))
+                        let restored = Preferences(defaults: defaults)
+                        #expect(!restored.unreadable)
+                        #expect(restored.effective.localOnly == local && Preferences.localOnly(defaults) == local)
+                        #expect(restored.effective.driveConsent == drive && defaults.bool(forKey: "canopy.driveConsent") == drive)
+                        #expect(restored.effective.confirmations == edits && defaults.bool(forKey: "canopy.confirmations") == edits)
+                        #expect(restored.effective.subscriptionAllowCloud == subscription)
+                        #expect(defaults.bool(forKey: "canopy.subscriptionAllowCloud") == subscription)
+                        #expect(restored.effective.maxSpendUSD == cap && defaults.double(forKey: "canopy.maxSpendUSD") == cap)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test func downgradeLowersCapAndConflictingRoutesRequireReselection() throws {
+        try isolated { defaults in
+            let store = Preferences(defaults: defaults)
+            #expect(store.update { $0.localOnly = false; $0.providerChain = "openai:old" })
+            defaults.set(0.25, forKey: "canopy.maxSpendUSD")
+            defaults.set("gemini:new", forKey: "canopy.providerChain")
+            #expect(store.effective.localOnly && store.effective.providerChain.isEmpty)
+            #expect(store.update { $0.cursorSpeed = "slow" })
+            let loaded = Preferences(defaults: defaults)
+            #expect(loaded.value.maxSpendUSD == 0.25 && loaded.value.localOnly)
+            #expect(loaded.value.providerChain.isEmpty && loaded.value.preferredPlannerModel == nil)
+        }
+    }
 }

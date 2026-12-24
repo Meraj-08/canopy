@@ -185,6 +185,7 @@ extension LiveSessionController {
         case .taskProgress(let id, let steps):
             guard taskStarted, isRunning, activeMode == .drive, !external else { return }
             drivePause.resumed()
+            settleCorrection(accepted: true)
             progressID = id
             taskSteps = steps
             taskView.steps = Self.visibleSteps(steps, running: true)
@@ -228,6 +229,7 @@ extension LiveSessionController {
             finishTurn(outcome, summary: message, unresolved: unresolved)
             applyResult(event, status: status, summary: message, unresolved: unresolved,
                         hasPendingSteps: finalSteps.contains { !$0.done && $0.state != "verified" })
+            settleCorrection(accepted: ["completed", "verified", "response", "dispatched", "sent", "partial"].contains(status))
             release(stopped: status == "stopped")
             // A completed Guide preview is the marker's display interval.
             // Keep the original expiry and revision. Late draws still require taskStarted.
@@ -248,11 +250,12 @@ extension LiveSessionController {
             overlayController.update(annotations: annotationStore.items, companion: companion)
 
         case .budgetUpdate(let report):
-            spentUSD = report.spentUSD
-            maxUSD = report.maxUSD
+            spentUSD = previousSpendUSD + report.spentUSD
+            committedUSD = previousSpendUSD + max(report.spentUSD, report.maxUSD - report.remainingUSD)
+            maxUSD = min(preferences.effective.maxSpendUSD, previousSpendUSD + report.maxUSD)
             if report.remainingUSD <= 0 {
                 emergencyStop(reason: "You reached your spending limit.")
-                taskView.blocker = .spendingLimit(Decimal(report.maxUSD))
+                taskView.blocker = .spendingLimit(Decimal(maxUSD))
             }
 
         case .privacyRedacted(let count):
@@ -300,9 +303,13 @@ extension LiveSessionController {
                 self.currentVoiceDraftBinding()?.recording == recording
             }
 
-        case .error(let msg):
+        case .error:
+            if awaitingCorrection {
+                emergencyStop(reason: "Pip couldn’t resume this task.", interrupted: true)
+                return
+            }
             overlayController.clearGuidance()
-            statusLine = "Error: \(msg)"
+            statusLine = "Pip couldn’t finish this request. Please try again."
             companion.finishTask(status: "failed", text: statusLine, listening: isLiveStreaming)
             // A rejected second command or bad packet does not finish the worker.
             isRunning = taskStarted

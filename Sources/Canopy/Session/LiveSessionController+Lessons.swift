@@ -31,8 +31,8 @@ extension LiveSessionController {
     }
 
     var driveLessonEnabled: Bool {
-        defaults.bool(forKey: "canopy.driveConsent") &&
-            (defaults.object(forKey: "canopy.confirmations") as? Bool ?? true)
+        preferences.effective.driveConsent &&
+            (preferences.effective.confirmations)
     }
 
     private func stopWaitingForClick() {

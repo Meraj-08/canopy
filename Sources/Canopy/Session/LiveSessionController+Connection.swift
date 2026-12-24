@@ -20,17 +20,17 @@ struct GeneralActionAccess {
 
 extension LiveSessionController {
     func generalAccess(localOwner: Bool? = nil, reviewing: Bool = false) -> GeneralActionAccess {
-        let integration = defaults.string(forKey: "canopy.integrationMode") ?? BrainIntegrationMode.canopyUsesPlanner.rawValue
+        let effective = preferences.effective
         return GeneralActionAccess(
-            drive: activeMode == .drive, consent: !preferences.unreadable && defaults.bool(forKey: "canopy.driveConsent"),
+            drive: activeMode == .drive, consent: !preferences.unreadable && effective.driveConsent,
             // On reuse only an executor enabled after the authenticated reply qualifies.
             localOwner: localOwner ?? (connection != nil && executor?.generalActions == true),
             localTurn: !external && currentTurn != nil && grant != nil,
-            localPlanner: integration == BrainIntegrationMode.canopyUsesPlanner.rawValue,
+            localPlanner: effective.integration == BrainIntegrationMode.canopyUsesPlanner.rawValue,
             unpaired: staticMCPPairs.isEmpty && goalPort?.hasActivePairs != true,
             monitor: authority?.isActive == true && takeoverDetector?.isMonitoring == true && takeoverDetector?.isArmed == true,
             risk: DesktopActionExecutor.generalRiskReady,
-            approvals: defaults.object(forKey: "canopy.confirmations") as? Bool != false &&
+            approvals: effective.confirmations &&
                 (reviewing ? !NSScreen.screens.isEmpty : reviewPanel.canPresentAction),
             outsideLesson: lesson == nil && lessonResume == nil, outsideWatch: pipWatch.phase == .closed)
     }
@@ -75,9 +75,27 @@ extension LiveSessionController {
         Task { await old?.stopAndDisconnect() }
     }
 
+    private var grantsStillCurrent: Bool {
+        let saved = preferences.value
+        let effective = preferences.effective
+        return saved.localOnly == effective.localOnly && saved.driveConsent == effective.driveConsent &&
+            saved.confirmations == effective.confirmations && saved.subscriptionAllowCloud == effective.subscriptionAllowCloud &&
+            saved.providerManagedPlannerModel == effective.providerManagedPlannerModel &&
+            saved.providerChain == effective.providerChain && saved.preferredPlannerModel == effective.preferredPlannerModel
+    }
+
     func ensureConnected(mode: BrainExecutionMode) async throws {
+        if !grantsStillCurrent {
+            if connection != nil || connectionAttempt != nil { plannerPrivacyChanged() }
+            _ = preferences.update { _ in }
+            throw CancellationError()
+        }
+        if connection != nil, preferences.effective.maxSpendUSD < maxUSD {
+            lowerLimit(to: preferences.effective.maxSpendUSD)
+            throw CancellationError()
+        }
         if let conn = connection, connectedMode == mode {
-            guard await conn.state == .connected, connection === conn, authority?.isActive == true else {
+            guard await conn.state == .connected, connection === conn, authority?.isActive == true, grantsStillCurrent else {
                 if connection === conn { emergencyStop(reason: "Session no longer active", interrupted: true) }
                 throw CancellationError()
             }
@@ -102,19 +120,27 @@ extension LiveSessionController {
         try await pending.value
     }
 
+    func canInstallConnection(_ gate: LiveExecutionAuthority) -> Bool {
+        authority === gate && gate.isActive && !Task.isCancelled && grantsStillCurrent
+    }
+
     private func connect(mode: BrainExecutionMode) async throws {
         try Task.checkCancellation()
         let autoStart = defaults.object(forKey: "canopy.autoStartBrain") as? Bool ?? true
         guard !preferences.unreadable else {
             throw BrainProtocolError.invalidEnvelope("Pip couldn’t read your saved settings. Your choices were not changed.")
         }
-        let legacyChain = preferences.value.providerChain
-        let savedCap = defaults.double(forKey: "canopy.maxSpendUSD")
-        let maxSpendUSD = savedCap > 0 ? savedCap : self.maxUSD
+        let legacyChain = preferences.effective.providerChain
+        let savedCap = preferences.effective.maxSpendUSD
+        let maxSpendUSD = savedCap - previousSpendUSD
+        guard maxSpendUSD > 0 else {
+            taskView.blocker = .spendingLimit(Decimal(savedCap))
+            throw BrainProtocolError.invalidEnvelope("You reached your spending limit.")
+        }
         let localOnly = plannerLocalOnly
-        let integrationRaw = defaults.string(forKey: "canopy.integrationMode") ?? ""
+        let integrationRaw = preferences.effective.integration
         let integrationMode = BrainIntegrationMode(rawValue: integrationRaw) ?? .canopyUsesPlanner
-        let savedRouteDigest = defaults.string(forKey: "canopy.savedRouteDigest")
+        let savedRouteDigest = preferences.effective.savedRouteDigest
         let selection = integrationMode == .canopyUsesPlanner && !external ? preferredPlannerModel : nil
         let preferred = selection.flatMap { permittedChain($0.providerSpec).isEmpty ? nil : $0 }
         let subscription = preferred.map(isSubscriptionModel) ?? false
@@ -128,10 +154,10 @@ extension LiveSessionController {
         let selectedProviders = preferred.map { [$0.providerSpec, fallback?.providerSpec].compactMap { $0 } }
         let requested = selectedProviders?.joined(separator: ",") ?? selection?.providerSpec ?? legacyChain
         let providerChain = permittedChain(requested)
-        let expectedDigest = !providerChain.isEmpty && providerChain == requested && savedRouteDigest?.isEmpty == false
+        let expectedDigest = savedCap == maxSpendUSD && !providerChain.isEmpty && providerChain == requested && savedRouteDigest?.isEmpty == false
             ? savedRouteDigest : nil
-        let driveConsent = defaults.bool(forKey: "canopy.driveConsent")
-        let confirmations = defaults.object(forKey: "canopy.confirmations") as? Bool ?? true
+        let driveConsent = preferences.effective.driveConsent
+        let confirmations = preferences.effective.confirmations
 
         if mode == .drive && !driveConsent {
             throw BrainProtocolError.invalidEnvelope("Drive consent is required")
@@ -177,7 +203,7 @@ extension LiveSessionController {
                 subscriptionAllowCloud: subscription,
                 subscriptionAllowFallback: fallback != nil,
                 subscriptionProviderBilling: subscription && preferred?.providerSpec ==
-                    defaults.string(forKey: "canopy.providerManagedPlannerModel")
+                    preferences.effective.providerManagedPlannerModel
                     ? preferred?.routeID : nil
             )
             let brainAlreadyRunning = await processManager.isRunning
@@ -243,15 +269,17 @@ extension LiveSessionController {
             await conn.stopAndDisconnect()
             throw CancellationError()
         }
-        if let handshake {
-            recordConnectedProviders(handshake.providers)
-            if let echoedCap = handshake.maxSpendUSD, echoedCap > 0 {
-                self.maxUSD = echoedCap
-            }
-            if expectedDigest == nil, let digest = handshake.routeDigest, !digest.isEmpty {
-                if !providerChain.isEmpty { preferences.update { $0.savedRouteDigest = digest } }
-            }
+        if maxSpendUSD == savedCap, expectedDigest == nil, !providerChain.isEmpty,
+           let digest = handshake?.routeDigest, !digest.isEmpty {
+            preferences.update { $0.savedRouteDigest = digest }
         }
+        // A synchronous preferences observer can stop this connection during digest persistence.
+        guard canInstallConnection(gate), preferences.effective.maxSpendUSD >= savedCap else {
+            await conn.stopAndDisconnect()
+            throw CancellationError()
+        }
+        recordConnectedProviders(handshake?.providers ?? [])
+        self.maxUSD = min(savedCap, previousSpendUSD + (handshake?.maxSpendUSD ?? maxSpendUSD))
         let native = DesktopActionExecutor(ownerToken: ownerToken, authority: gate)
         native.generalActions = DesktopActionExecutor.allowsGeneralActions(
             requested: general && generalAccess(localOwner: localOwner).allowed, granted: granted,

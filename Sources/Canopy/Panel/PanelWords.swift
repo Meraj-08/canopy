@@ -23,6 +23,8 @@ extension PanelMessage {
     init(end: TaskEnd, task: TaskView) {
         let app = task.app
         switch end {
+        case .reply(let text):
+            self.init(title: "Pip’s reply", line: text, tone: .neutral, symbol: "text.bubble")
         case .checked(let result):
             let place = task.usedModel ? nil : "Done on this Mac, no model used."
             self.init(title: "Done", line: Self.join(result, place), tone: .success, symbol: "checkmark.circle.fill")

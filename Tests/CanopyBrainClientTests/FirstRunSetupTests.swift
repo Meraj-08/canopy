@@ -439,6 +439,11 @@ struct FirstRunSetupTests {
         let model = Self.makeModel(defaults: defaults)
         model.beginSetup(autoResume: true)
         #expect(defaults.data(forKey: Preferences.key) != nil)
+        let allowed = Set([Preferences.key, "canopy.localOnly", "canopy.driveConsent", "canopy.confirmations",
+                           "canopy.subscriptionAllowCloud", "canopy.integrationMode", "canopy.maxSpendUSD",
+                           "canopy.providerChain"])
+        #expect(Set(defaults.persistentDomain(forName: suite)?.keys.map { $0 } ?? []) == allowed)
+        #expect(!defaults.bool(forKey: "canopy.driveConsent") && !defaults.bool(forKey: "canopy.subscriptionAllowCloud"))
         model.applyPreset(.localOllama)
         model.apiKeyInput = "unsaved-draft-marker"
         model.advance(skipping: true)
@@ -547,5 +552,36 @@ struct FirstRunSetupTests {
         #expect(model.roleRoutes[.planning]?.readiness.reason.contains("not checked") == true)
         let report = model.runPreflightChecks()
         #expect(report.items.first { $0.category == .brokerOwnership }?.status == .warning)
+    }
+
+    @Test @MainActor func newerLegacyDraftRestoresExactProposalWithoutGrants() throws {
+        struct Draft: Encodable {
+            let autoResume = true
+            let page: SetupPage
+            let mode = BrainIntegrationMode.externalAgentUsesCanopy
+            let localOnly = false
+            let cap = 4.0
+            var routes = RouteCatalog.defaultRoutes()
+            let inputs = InputModalityPreferences(inputAuthorityOptIn: true)
+        }
+        let (defaults, suite) = Self.makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        _ = Preferences(defaults: defaults)
+        for page in SetupPage.allCases {
+            var old = Draft(page: page)
+            old.routes[.vision] = RouteCatalog.geminiFlash(for: .vision)
+            old.routes[.planning] = RouteCatalog.ollamaQwenVL(for: .planning)
+            let json = String(decoding: try JSONEncoder().encode(old), as: UTF8.self)
+                .replacingOccurrences(of: "qwen2.5-vl", with: "custom-local")
+            defaults.set(Data(json.utf8), forKey: "canopy.setup.draft.v1")
+            let store = Preferences(defaults: defaults)
+            let model = Self.makeModel(defaults: defaults)
+            model.beginSetup(preferences: store)
+            #expect(model.page == page && model.integrationMode == old.mode)
+            #expect(model.roleRoutes[.planning]?.providerSpec == "ollama:custom-local")
+            #expect(model.roleRoutes[.vision]?.providerSpec == old.routes[.vision]?.providerSpec)
+            #expect(!model.disclosureCovered && !model.finishSetup())
+            #expect(store.value.localOnly && !store.value.driveConsent && store.value.providerChain.isEmpty)
+        }
     }
 }
