@@ -265,6 +265,11 @@ package final class VoiceSession: ObservableObject {
         return token
     }
 
+    /// An explicit click. A nil hold check asks for microphone and speech permission.
+    package func beginClick(_ deliver: @escaping @MainActor (String) -> Void) -> UUID? {
+        start(requiresWake: false, stillHeld: nil, deliver)
+    }
+
     package func ownsShortcut(_ token: UUID) -> Bool { state.id == token }
 
     package func endShortcut(_ token: UUID, review: Bool) {

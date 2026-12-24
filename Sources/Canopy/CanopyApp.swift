@@ -64,6 +64,16 @@ private struct MenuBarHost: View {
                 openHistory: openWorkspace,
                 openSettings: openSettings
             )
+            Toggle("Live microphone", isOn: Binding(
+                get: { liveSession.micEnabled },
+                set: { liveSession.setMicrophoneEnabled($0) }
+            ))
+            .padding(.horizontal, 14)
+            Toggle("Share window", isOn: Binding(
+                get: { liveSession.screenCaptureEnabled },
+                set: { liveSession.setScreenCaptureEnabled($0) }
+            ))
+            .padding(.horizontal, 14)
             if presentation.choosingVoice {
                 VoiceOptions(choice: liveSession.voiceChoice, compact: true, continuous: true) {
                     presentation.choosingVoice = false

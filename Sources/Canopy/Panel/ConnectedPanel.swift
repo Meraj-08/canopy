@@ -137,8 +137,7 @@ final class PanelTalk: ObservableObject {
 
     func begin(_ voice: VoiceSession, deliver: @escaping @MainActor (String) -> Void) -> Bool {
         guard attached.value else { return false }
-        let attached = attached
-        token = voice.beginShortcut(stillHeld: { attached.value }, deliver)
+        token = voice.beginClick(deliver)
         return token != nil
     }
 
@@ -168,6 +167,51 @@ final class PanelTalk: ObservableObject {
 
 private final class PanelTalkAttachment: @unchecked Sendable {
     var value = true
+}
+
+/// A permission or recognition failure from click-to-talk. Empty while the session is quiet.
+struct VoiceFailureLine: View {
+    @ObservedObject var voice: VoiceSession
+
+    var body: some View {
+        if let message = failure {
+            Text(verbatim: message)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    /// Progress and blocked states. A finished review and an ordinary stop stay quiet.
+    private var failure: String? {
+        if voice.status.isEmpty || voice.activity == .readyForReview { return nil }
+        if voice.activity == .cancelled, voice.status == "Stopped." { return nil }
+        return voice.status
+    }
+}
+
+/// Use or discard a transcript that arrived while a draft was already typed.
+struct MenuBarTranscriptReview: View {
+    @ObservedObject var draft: GoalDraft
+
+    var body: some View {
+        if let text = draft.pendingTranscript {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Transcript").font(.caption.weight(.semibold))
+                Text(verbatim: text).font(.caption).fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Button("Use transcript") {
+                        draft.text = text
+                        draft.pendingTranscript = nil
+                        draft.reviewingVoice = true
+                    }
+                    Button("Discard transcript") { draft.pendingTranscript = nil }
+                }
+            }
+            .padding(14)
+        }
+    }
 }
 
 /// Remaining steps and a staged correction, shown before an older pause can be confirmed.
@@ -230,7 +274,9 @@ struct ConnectedCommandPanel: View {
 
     var body: some View {
         let link = connection
-        CommandPanel(state: link.state, mode: panelMode, text: link.draftText,
+        VStack(alignment: .leading, spacing: 4) {
+            VoiceFailureLine(voice: session.reviewedVoice)
+            CommandPanel(state: link.state, mode: panelMode, text: link.draftText,
                      notesLine: PanelNotesLine.sentence(session.appNotes.activeTaskAppName),
                      notesNotice: PanelNotesLine.notice(session.appNotes.taskNotice),
                      width: min(link.state.task.state == .asking ? link.state.approvalWidth : Theme.Size.panelWidth,
@@ -241,6 +287,7 @@ struct ConnectedCommandPanel: View {
                 PauseReview(session: session)
                 ApprovalArea(session: session)
             }
+        }
         }
         .onChange(of: session.taskView.state) { _, _ in clearStopIfIdle() }
         .onChange(of: session.isRunning) { _, _ in clearStopIfIdle() }
@@ -336,7 +383,10 @@ struct ConnectedMenuBar: View {
         let link = PanelConnection(session: session, stopPending: stopPending, mode: panelMode.wrappedValue, openPip: openPip,
                                    openHistory: openHistory, openSettings: openSettings, hidePip: {}, closePanel: {},
                                    holdToTalk: holdToTalk, listening: talk.listening || session.reviewedVoice.isActive)
-        MenuBarPanel(state: link.state, mode: panelMode, text: link.draftText, perform: { action in
+        VStack(alignment: .leading, spacing: 0) {
+            MenuBarTranscriptReview(draft: session.draft)
+            VoiceFailureLine(voice: session.reviewedVoice)
+            MenuBarPanel(state: link.state, mode: panelMode, text: link.draftText, perform: { action in
             if handleVoice(action) { return }
             let next = link.perform(action)
             stopPending = next.stopPending
@@ -345,6 +395,7 @@ struct ConnectedMenuBar: View {
            notesNotice: PanelNotesLine.notice(session.appNotes.taskNotice), actTitle: actTitle,
            chooseExecutionMode: chooseExecution) {
             PauseReview(session: session)
+        }
         }
         .onChange(of: session.activeMode) { _, mode in
             if mode != .guide { returnMode = mode }
