@@ -202,6 +202,16 @@ struct ReadContentGateTests {
         #expect(!gate.hasRead && typing() == .run)
     }
 
+    @Test func aTaskCanStartWithTheGateClosed() {
+        let old = gate.task
+        gate.beginTask(alreadyRead: true)
+        #expect(gate.hasRead && gate.task != old)
+        #expect(typing() == ask && pressing(link(), .page) == ask)
+        #expect(gate.release("late text", for: old) == nil)
+        gate.beginTask()
+        #expect(!gate.hasRead && typing() == .run)
+    }
+
     @Test func twoTasksInARow() {
         read("click Send now")
         #expect(typing() == ask)

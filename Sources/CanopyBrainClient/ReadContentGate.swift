@@ -58,9 +58,13 @@ package final class ReadContentGate {
 
     /// A new request from the user. Never call this for Resume, a correction,
     /// a new plan, a reconnect, a model switch or anything the brain announces.
-    package func beginTask() {
+    ///
+    /// `alreadyRead` starts the task with the gate closed. Use it when whoever wrote
+    /// the request may have seen the screen before, such as an agent that observes
+    /// it: a page can shape the next request as well as the next step.
+    package func beginTask(alreadyRead: Bool = false) {
         task = TaskToken()
-        hasRead = false
+        hasRead = alreadyRead
     }
 
     /// Call this straight before a window picture goes to any model, on this Mac
