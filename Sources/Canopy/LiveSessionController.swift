@@ -814,6 +814,7 @@ final class LiveSessionController: ObservableObject {
 
     // A live model switch can leave a child on a different provider even when
     // its original launch arguments match. Recreate it only on the next request.
+    var hostedApproval: HostedLaunchApproval?
     var requiresFreshSetupPlan = false
 
     var pendingProviderManagedBilling = false

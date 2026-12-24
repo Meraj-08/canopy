@@ -163,11 +163,11 @@ extension SettingsScreen {
                 case .blocked(.chargesUnclear(canAccept: false)), .blocked(.modelRetired), .blocked(.priceUnknown), .blocked(.noModel):
                     Tag("Unavailable", tone: .caution)
                 case .blocked(.chargesUnclear(canAccept: true)), .signedIn, .keySaved, .found, .working:
-                    if content.active?.id == row.id && !content.onlinePaused {
+                    if content.active?.id == row.id && !content.onlinePaused && !content.needsHostedApproval {
                         Tag("Selected", tone: .accent, symbol: "checkmark")
                     } else if content.canChoose(row) {
                         Button("Use") {
-                            if content.onlinePaused, row.id == content.active?.id, let shown = content.online, shown.companies != nil {
+                            if content.onlinePaused, !content.needsHostedApproval, row.id == content.active?.id, let shown = content.online, shown.companies != nil {
                                 onlineDecision = shown
                             } else if row.company != nil { decision = row }
                             else { send(.use(row, shareText: false, creditNotice: nil)) }

@@ -57,6 +57,7 @@ struct SettingsContent {
     var language: Language
     var whisperSize: String
     var keyCompanies: [String]
+    var needsHostedApproval = false
     var permissions: [CanopyPermission: Access] = [:]
     /// Listed only while Act is held up by it.
     var needsInputMonitoring: Bool {
@@ -227,9 +228,10 @@ struct SettingsContent {
     }
 
     var alternatives: [ModelRow] {
-        guard let active else { return [] }
+        func hosted(_ id: String) -> Bool { id.hasPrefix("deepseek:") || id.hasPrefix("compatible:") }
+        guard let active, !hosted(active.id) else { return [] }
         return rows.filter {
-            $0.id != active.id && eligible.contains($0.id) && connected.contains($0.id)
+            !hosted($0.id) && $0.id != active.id && eligible.contains($0.id) && connected.contains($0.id)
                 && !toolsUnverified.contains($0.id)
                 && ($0.company == nil || (!localOnly && active.company != nil && (!plans.contains(active.id) || plans.contains($0.id))))
                 && ($0.state == .working || $0.state == .signedIn || $0.state == .keySaved || $0.state == .found)
@@ -262,6 +264,7 @@ struct SettingsScreen: View {
     @Binding var content: SettingsContent
     let send: (SettingsRequest) -> Void
     let saveKey: (String, String) -> Void
+    let saveServer: (CompatibleServer, String) -> Bool
     @KitState var page: Page? = .general
     @KitState var keyCompany: String?
     @KitState var backupDecision: ModelRow?
@@ -291,11 +294,13 @@ struct SettingsScreen: View {
     @Environment(\.accessibilityReduceTransparency) private var solid
 
     init(content: Binding<SettingsContent>, page: Page = .general,
-         send: @escaping (SettingsRequest) -> Void, saveKey: @escaping (String, String) -> Void) {
+         send: @escaping (SettingsRequest) -> Void, saveKey: @escaping (String, String) -> Void,
+         saveServer: @escaping (CompatibleServer, String) -> Bool = { _, _ in false }) {
         _content = content
         _page = State(initialValue: page)
         self.send = send
         self.saveKey = saveKey
+        self.saveServer = saveServer
     }
 
     var body: some View {
@@ -388,7 +393,9 @@ struct SettingsScreen: View {
             }
         }
         .sheet(isPresented: Binding(get: { keyCompany != nil }, set: { if !$0 { keyCompany = nil } })) {
-            if let keyCompany { SettingsKeyEntry(company: keyCompany, save: saveKey) }
+            if keyCompany == CompatibleServerForm.label {
+                CompatibleServerForm(save: saveServer)
+            } else if let keyCompany { SettingsKeyEntry(company: keyCompany, save: saveKey) }
         }
         .confirmationDialog("Delete saved \(deletion?.title ?? "") from this Mac? This can’t be undone.",
                             isPresented: Binding(get: { deletion != nil }, set: { if !$0 { deletion = nil } }),

@@ -137,7 +137,7 @@ final class ModelConnections: ObservableObject {
             switch result {
             case .success(let findings):
                 self.readKeys()
-                self.entries = Self.entries(from: findings)
+                self.entries = Self.entries(from: findings, server: server)
                 if self.entry(ModelAccountCheck.codex.rawValue)?.note == CodexDevice.unsupportedAddress {
                     self.codexMessage = CodexDevice.unsupportedAddress
                 } else if self.codexMessage == CodexDevice.unsupportedAddress {
@@ -160,7 +160,7 @@ final class ModelConnections: ObservableObject {
         }
     }
 
-    static func entries(from findings: ModelFindings) -> [Entry] {
+    static func entries(from findings: ModelFindings, server: CompatibleServer? = nil) -> [Entry] {
         func reason(_ connection: ModelConnection, _ model: String?) -> String? {
             guard findings.recommended?.id == connection.id, connection.id != "anthropic-api" else { return nil }
             if let spec = connection.selection, spec.modelID != model { return nil }
@@ -189,10 +189,21 @@ final class ModelConnections: ObservableObject {
             if let plan = ModelAccountCheck(rawValue: connection.id) { return [Self.entry(connection, plan, reason(connection, connection.models.first))] }
             guard let route = connection.id.hasSuffix("-api") ? String(connection.id.dropLast(4)) : nil,
                   let account = ModelReplyAccount(provider: route) else { return [] }
-            // These routes need address/key setup and hosted launch approval before Use can work.
-            switch account {
-            case .deepseek, .compatible: return []
-            case .openai, .anthropic, .gemini: break
+            if account == .deepseek || account == .compatible {
+                let models = connection.models.compactMap {
+                    HostedModel(selection: .init(routeID: route, modelID: $0), server: server)
+                }
+                guard let first = models.first, first.recipient == connection.recipient else { return [] }
+                guard connection.keyStored == true else {
+                    return [Entry(row: ModelRow(id: connection.id, name: connection.name,
+                                                company: first.recipient, state: .found), kind: .key)]
+                }
+                return models.map { hosted in
+                    let model = hosted.selection
+                    let id = account == .compatible ? model.providerSpec + "@" + hosted.keychainAccount : model.providerSpec
+                    return Entry(row: ModelRow(id: id, name: ModelIdentity(model).name, company: hosted.recipient,
+                                               state: .keySaved), kind: .key, selection: model, charge: hosted.disclosure)
+                }
             }
             let company = ModelIdentity(PlannerModelSelection(routeID: route, modelID: "x")).company ?? connection.recipient
             guard connection.keyStored == true, !connection.models.isEmpty else {
@@ -273,6 +284,14 @@ final class ModelConnections: ObservableObject {
         if model.routeID == "compatible" {
             guard let server, server.selection == model, server.recipient == entry.company, server.priceKnown else { return nil }
         }
+        if purpose == .backup {
+            guard let main = session.preferredPlannerModel, LiveSessionController.canBackUp(main, with: model) else { return nil }
+        }
+        let hosted = HostedModel(selection: model, server: server)
+        let approval = hosted.flatMap { HostedLaunchApproval(model: $0, secrets: session.keychain) }
+        if LiveSessionController.isHosted(model) {
+            guard let hosted, hosted.recipient == entry.company, approval != nil else { return nil }
+        }
         if entry.company != nil {
             guard now || agreed.contains(id) else { return nil }
             agreed.insert(id)
@@ -314,7 +333,7 @@ final class ModelConnections: ObservableObject {
             switch result {
             case .success:
                 let backup = self.session.plannerFallback
-                let saved = purpose == .main ? self.session.saveChosenModel(model) : self.session.saveBackupModel(model)
+                let saved = purpose == .main ? self.session.saveChosenModel(model, approval: approval) : self.session.saveBackupModel(model)
                 self.states[id] = saved ? .working : before
                 if !saved { self.states[id] = .blocked(.busy); self.failed = id }
                 if saved, purpose == .main {
@@ -505,12 +524,23 @@ final class ModelConnections: ObservableObject {
 
     private func keysChanged(_ companies: Set<String>) {
         if let row = check?.row, companies.contains(entry(row)?.company ?? "") { stopCheck() }
-        for entry in entries where entry.kind == .key && companies.contains(entry.company ?? "") {
+        readKeys()
+        for index in entries.indices {
+            let entry = entries[index]
+            guard entry.kind == .key, let company = entry.company, companies.contains(company) else { continue }
             states[entry.id] = nil
             agreed.remove(entry.id)
+            if savedKeys.contains(company), entry.selection != nil {
+                entries[index].row.state = .keySaved
+            } else {
+                entries[index].row.state = .found
+                entries[index].selection = nil
+            }
         }
         failed = nil
-        readKeys()
+        if let approval = session.hostedApproval, companies.contains(approval.model.recipient) {
+            session.hostedApproval = nil
+        }
         // A running helper still holds the old key.
         session.requiresFreshSetupPlan = true
         session.applyModelChangeWhenIdle()

@@ -31,7 +31,7 @@ final class OnboardingHost: ObservableObject {
     var openURL: (URL) -> Void = { NSWorkspace.shared.open($0) }
 
     private let session: LiveSessionController
-    private let connections: ModelConnections
+    fileprivate let connections: ModelConnections
     let permissions: PermissionWatcher
     private let store: OnboardingStore
     private let runner: any FirstTaskRunning
@@ -313,7 +313,7 @@ struct OnboardingHostView: View {
 
     var body: some View {
         OnboardingFlow(screen: host.screen, send: host.send)
-            .sheet(item: $host.keyRequest) { KeySheet(company: $0.company, save: host.saveKey) }
+            .sheet(item: $host.keyRequest) { KeySheet(company: $0.company, server: host.connections.server, saveServer: host.connections.saveServer, save: host.saveKey) }
             .alert("Something wasn’t saved", isPresented: Binding(get: { host.problem != nil }, set: { if !$0 { host.problem = nil } })) {
                 Button("OK") {}
             } message: { Text(host.problem ?? "") }
@@ -324,13 +324,21 @@ struct OnboardingHostView: View {
 
 /// Picks the company first when the user only said "a key".
 struct KeySheet: View {
-    static let companies = ["OpenAI", "Anthropic", "Google"]
+    static func companies(server: CompatibleServer?) -> [String] {
+        ["OpenAI", "Anthropic", "Google", "DeepSeek", server?.recipient ?? CompatibleServerForm.label]
+    }
+    private let options: [String]
+    let saveServer: (CompatibleServer, String) -> Bool
     @KitState private var chosen: String
     private let fixed: Bool
     let save: (String, String) -> Void
 
-    init(company: String?, save: @escaping (String, String) -> Void) {
-        _chosen = .init(initialValue: company ?? Self.companies[0])
+    init(company: String?, server: CompatibleServer? = nil,
+         saveServer: @escaping (CompatibleServer, String) -> Bool = { _, _ in false },
+         save: @escaping (String, String) -> Void) {
+        options = Self.companies(server: server)
+        self.saveServer = saveServer
+        _chosen = .init(initialValue: company ?? "OpenAI")
         fixed = company != nil
         self.save = save
     }
@@ -338,11 +346,17 @@ struct KeySheet: View {
     var body: some View {
         VStack(spacing: 0) {
             if !fixed {
-                SegmentPicker("Company", selection: $chosen, options: Self.companies.map { .init($0, $0) })
+                Picker("Company or server", selection: $chosen) {
+                    ForEach(options, id: \.self) { Text(verbatim: $0).tag($0) }
+                }
                     .padding([.horizontal, .top], 24)
             }
             // A new field for each company, so a half-typed key never goes to the wrong one.
-            SettingsKeyEntry(company: chosen, save: save).id(chosen)
+            if chosen == CompatibleServerForm.label {
+                CompatibleServerForm(save: saveServer)
+            } else {
+                SettingsKeyEntry(company: chosen, save: save).id(chosen)
+            }
         }
         .frame(width: 400)
         .background(.canopyCanvas)
