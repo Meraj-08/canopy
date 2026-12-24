@@ -167,6 +167,12 @@ async def ask(config: DecisionConfig, q: Question, data: str, *, budget: BudgetG
     An online model also needs `allowed`, the user's current choice for its company.
     """
     cloud = config.backend == OPENAI
+
+    def check_sharing() -> None:
+        if cloud and (allowed is None or not allowed()):
+            raise SharingOffError("Sharing is off for this company")
+
+    check_sharing()  # Do not have the app count a cost for a request that cannot be sent.
     if not config.allow_text or (cloud and not config.allow_paid):
         raise PermissionError("Decision consent missing")
     if cloud:
@@ -197,9 +203,11 @@ async def ask(config: DecisionConfig, q: Question, data: str, *, budget: BudgetG
             async with httpx.AsyncClient(transport=transport, trust_env=False, follow_redirects=False,
                                          timeout=config.timeout_s) as client:
                 # Last check before any bytes leave. The choice may have changed since the question was built.
-                if cloud and (allowed is None or not allowed()):
+                try:
+                    check_sharing()
+                except SharingOffError:
                     budget.release(reservation, "sharing_off")
-                    raise SharingOffError("Sharing is off for this company")
+                    raise
                 privacy.record_egress(provider=config.backend, redactions={}, frame_included=False,
                                       target_app=None, char_count=len(data))
                 async with client.stream("POST", url, headers=headers, content=body) as response:

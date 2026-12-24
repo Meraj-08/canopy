@@ -322,22 +322,23 @@ class Decisions(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.budget.reservations, [])
 
     async def test_choice_is_asked_again_right_before_sending(self):
-        asked = []
+        on, recorded = [True], []
 
-        def turned_off():
-            asked.append(self.budget.reservations[-1].status)  # Asked after the price was reserved.
-            return False
+        async def record(committed):
+            recorded.append(committed)
+            on[0] = False  # Turned off while the app counts the cost.
 
-        for sharing in (turned_off, None):
+        self.budget.record_spend = record
+        for sharing in (lambda: on[0], lambda: on[0], None):  # Then already off, then no choice at all.
             decision = await self.engine(sharing=sharing).decide(K.IS_RISKY, ACTION)
             self.assertEqual((decision.answer, decision.reason, decision.backend), (True, "sharing_off", "local"))
-        self.assertEqual(asked, ["pending"])
+            self.assertEqual(len(recorded), 1)
         self.assertEqual(self.requests, [])
         self.assertEqual({r.status for r in self.budget.reservations}, {"released"})
         self.assertEqual((self.budget.reserved_usd, self.budget.calls), (0, 0))
         # A model on this Mac does not need a company choice.
         self.response = structured('{"answer":"routine","confidence":0.9}')
-        await self.engine(STRUCTURED, sharing=turned_off).decide(K.IS_RISKY, ACTION)
+        await self.engine(STRUCTURED, sharing=lambda: False).decide(K.IS_RISKY, ACTION)
         self.assertEqual(len(self.requests), 1)
 
     async def test_transport_cannot_suppress_caller_cancellation(self):

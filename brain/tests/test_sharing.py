@@ -195,7 +195,7 @@ class RecordedRequests(SharingFixture):
                     held.append(s.budget.reservations[-1].status)
                     s.sharing = SharingChoices()
 
-                s.router.record_spend = record
+                s.budget.record_spend = record
                 task = (await s.run_task("Describe this layout"))["task"]
                 self.assertEqual(held, ["pending"])  # Reserved, recorded, then checked again.
                 self.assertEqual(self.requests, [])
