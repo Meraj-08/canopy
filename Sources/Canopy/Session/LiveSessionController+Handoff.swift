@@ -141,7 +141,10 @@ extension LiveSessionController {
 
     func release(stopped: Bool) {
         stopPairedObservationWindow()
-        if let grant { ExecutionBroker.shared?.finish(grant, stopped: stopped) }
+        if let grant {
+            goalPort?.cancelObservationReplies(task: grant.id)
+            ExecutionBroker.shared?.finish(grant, stopped: stopped)
+        }
         grant = nil
         pairedObservationSteps = []
         if external { external = false; detachSession() }

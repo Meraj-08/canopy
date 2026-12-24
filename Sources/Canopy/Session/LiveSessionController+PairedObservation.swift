@@ -2,6 +2,8 @@ import CanopyBrainClient
 import Foundation
 
 extension LiveSessionController {
+    private var pairedWindowAfterReadGateAvailable: Bool { false }
+
     func preparePairedObservation(id: UUID, rawID: String,
                                   view: PairedObservationView) async throws -> PreparedPairedObservation {
         guard pairedObservationTaskIsCurrent(id) else { throw PairedObservationRefusal.taskUnavailable }
@@ -41,14 +43,16 @@ extension LiveSessionController {
 
     func setPairedObservationAllowed(_ allowed: Bool, for agent: UUID) {
         pairedObservationConsent.setAllowed(allowed, for: agent)
-        if !allowed && pairedObservationWindow?.offer.agent.id == agent {
-            stopPairedObservationWindow()
+        if !allowed {
+            goalPort?.cancelObservationReplies(agent: agent)
+            if pairedObservationWindow?.offer.agent.id == agent { stopPairedObservationWindow() }
         }
     }
 
     /// Called by the app when presenting the local confirmation for a named window.
     func pairedObservationWindowOffer() -> PairedObservationWindowOffer? {
-        guard let id = grant?.id, let agent = pairedObservationAgent, let target = boundTarget,
+        guard pairedWindowAfterReadGateAvailable, let id = grant?.id,
+              let agent = pairedObservationAgent, let target = boundTarget,
               let consent = pairedObservationConsent.revision(for: agent.id),
               let snapshot = WindowCaptureScope.pairedSnapshot(target) else { return nil }
         return PairedObservationWindowOffer(task: id, agent: agent, target: target,
@@ -71,11 +75,16 @@ extension LiveSessionController {
     }
 
     func stopPairedObservationWindow() {
+        if let task = pairedObservationWindow?.offer.task {
+            goalPort?.cancelObservationReplies(task: task, view: .window)
+        }
         pairedObservationWindow?.stop()
         pairedObservationWindow = nil
     }
 
     private func preparePairedWindow(id: UUID, rawID: String) async throws -> PreparedPairedObservation {
+        // The after-read gate must be wired before a window can leave the app.
+        guard pairedWindowAfterReadGateAvailable else { throw PairedObservationRefusal.notAllowed }
         guard let share = pairedObservationWindow, share.offer.task == id,
               pairedWindowIsCurrent(share) else { throw PairedObservationRefusal.windowNotShared }
         guard let snapshot = WindowCaptureScope.pairedSnapshot(share.offer.target),
@@ -131,7 +140,7 @@ extension LiveSessionController {
             default: result = "Sent without a confirmed result"
             }
         }
-        if pairedObservationSteps.count == 24 { pairedObservationSteps.removeFirst() }
+        if pairedObservationSteps.count == 18 { pairedObservationSteps.removeFirst() }
         pairedObservationSteps.append(.init(summary: summary, result: result))
     }
 }

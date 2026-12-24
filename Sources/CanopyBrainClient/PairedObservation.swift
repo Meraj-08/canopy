@@ -127,6 +127,7 @@ package final class PairedObservationConsent: ObservableObject {
         let caller: String
         let peer: PairedObservationPeer
         let permission: UUID
+        let agentID: UUID
         let agentNumber: Int
     }
 
@@ -160,7 +161,8 @@ package final class PairedObservationConsent: ObservableObject {
         guard let pair = pairs[caller], pair.peer == peer, let permission = pair.permission,
               pair.nextRead.map({ now >= $0 }) ?? true else { return nil }
         pairs[caller]?.nextRead = now + .seconds(1)
-        return Permit(caller: caller, peer: peer, permission: permission, agentNumber: pair.number)
+        return Permit(caller: caller, peer: peer, permission: permission,
+                      agentID: pair.id, agentNumber: pair.number)
     }
 
     func isCurrent(_ permit: Permit) -> Bool {

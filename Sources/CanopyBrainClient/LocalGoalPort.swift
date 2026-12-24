@@ -21,6 +21,14 @@ public final class LocalGoalPort {
     package var observationConsent = PairedObservationConsent()
     package var prepareObservation: ((UUID, String, PairedObservationView) async throws -> PreparedPairedObservation)?
     private var observationTask: (id: UUID, peer: PairedObservationPeer, caller: String)?
+    private var observationReplies: [UUID: (Delivery, LocalGoalReply)] = [:]
+
+    struct Delivery {
+        let task: UUID
+        let caller: String
+        let agent: UUID
+        let view: PairedObservationView
+    }
 
     package func observationAgent(for task: UUID) -> PairedObservationConsent.Agent? {
         guard let binding = observationTask, binding.id == task,
@@ -74,7 +82,20 @@ public final class LocalGoalPort {
         guard scopedPairs.remove(caller) != nil else { return }
         agentReads.unpaired(caller)
         observationConsent.remove(caller: caller)
+        cancelReplies { $0.caller == caller }
         if let id = owner.activeTaskID(caller: caller) { cancel(id) }
+    }
+
+    package func cancelObservationReplies(task: UUID, view: PairedObservationView? = nil) {
+        cancelReplies { $0.task == task && (view == nil || view == $0.view) }
+    }
+
+    package func cancelObservationReplies(agent: UUID) {
+        cancelReplies { $0.agent == agent }
+    }
+
+    private func cancelReplies(where matches: (Delivery) -> Bool) {
+        for (metadata, reply) in observationReplies.values where matches(metadata) { reply.cancel() }
     }
 
     private func isPaired(_ caller: String) -> Bool {
@@ -120,14 +141,14 @@ public final class LocalGoalPort {
         return ["task_id": receipt.id.uuidString, "status": receipt.state.rawValue]
     }
 
-    func respond(to data: Data, peer: PairedObservationPeer?, send: (Data, Bool) -> Void) async {
-        guard let request = try? JSONDecoder().decode(Request.self, from: data),
-              request.token.utf8.count >= 32 else {
-            if let bytes = try? JSONEncoder().encode(["error": "Unpaired"]) { send(bytes + Data([10]), false) }
+    func respond(to data: Data, peer: PairedObservationPeer?, send: (Data, Delivery?) -> Void) async {
+        guard let request = try? JSONDecoder().decode(Request.self, from: data) else {
+            if let bytes = try? JSONEncoder().encode(["error": "Unpaired"]) { send(bytes + Data([10]), nil) }
             return
         }
         let caller = Self.tokenHash(request.token)
-        if let peer, isPaired(caller), ["submit", "observe_task", "describe_window"].contains(request.operation) {
+        let paired = request.token.utf8.count >= 32 && isPaired(caller)
+        if let peer, paired, ["submit", "observe_task", "describe_window"].contains(request.operation) {
             observationConsent.registerPeer(peer, caller: caller)
         }
         let view: PairedObservationView
@@ -135,12 +156,11 @@ public final class LocalGoalPort {
         case "observe_task": view = .task
         case "describe_window": view = .window
         default:
-            if let bytes = try? JSONEncoder().encode(handle(data, peer: peer)) { send(bytes + Data([10]), false) }
+            if let bytes = try? JSONEncoder().encode(handle(data, peer: peer)) { send(bytes + Data([10]), nil) }
             return
         }
         do {
-            guard isPaired(caller) else { throw PairedObservationRefusal.unpaired }
-            guard let peer, let prepareObservation,
+            guard paired, let peer, let prepareObservation,
                   let permit = observationConsent.begin(caller: caller, peer: peer, now: .now) else {
                 throw PairedObservationRefusal.notAllowed
             }
@@ -163,14 +183,14 @@ public final class LocalGoalPort {
                 throw view == .task ? PairedObservationRefusal.sensitiveTask : .secretOnScreen
             }
             let bytes = try JSONEncoder().encode(prepared.payload) + Data([10])
-            guard bytes.count <= 16_384, prepared.record(permit.agentNumber),
+            guard bytes.count <= 2_048, prepared.record(permit.agentNumber),
                   observationConsent.isCurrent(permit), owner.activeTaskID(caller: caller) == id,
                   prepared.isCurrent() else { throw PairedObservationRefusal.notAllowed }
-            send(bytes, true)
+            send(bytes, Delivery(task: id, caller: caller, agent: permit.agentID, view: view))
         } catch {
             let refusal = error as? PairedObservationRefusal ?? .notAllowed
             let reply = ObservationError(errorCode: refusal.rawValue)
-            if let bytes = try? JSONEncoder().encode(reply) { send(bytes + Data([10]), true) }
+            if let bytes = try? JSONEncoder().encode(reply) { send(bytes + Data([10]), nil) }
         }
     }
 
@@ -181,6 +201,15 @@ public final class LocalGoalPort {
         enum CodingKeys: String, CodingKey {
             case observationVersion = "observation_version"
             case errorCode = "error_code"
+        }
+    }
+
+    private func deliver(_ bytes: Data, metadata: Delivery?, to reply: LocalGoalReply) {
+        guard let metadata else { reply.send(bytes); return }
+        let deliveryID = UUID()
+        observationReplies[deliveryID] = (metadata, reply)
+        reply.send(bytes) { [weak self] in
+            Task { @MainActor in self?.observationReplies[deliveryID] = nil }
         }
     }
 
@@ -228,19 +257,11 @@ public final class LocalGoalPort {
                 }
                 guard buffer.last == 10 else { try? client.close(); continue }
                 let peer = PairedObservationPeer(socket: fd)
+                let reply = LocalGoalReply(client)
                 Task { @MainActor [data = buffer] in
-                    await respond(to: data, peer: peer) { bytes, observation in
-                        if observation {
-                            var frameSize: Int32 = 16_384
-                            setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &frameSize, socklen_t(MemoryLayout.size(ofValue: frameSize)))
-                            bytes.withUnsafeBytes { buffer in
-                                _ = Darwin.send(fd, buffer.baseAddress, buffer.count, MSG_DONTWAIT)
-                            }
-                        } else {
-                            try? client.write(contentsOf: bytes)
-                        }
+                    await respond(to: data, peer: peer) { bytes, metadata in
+                        deliver(bytes, metadata: metadata, to: reply)
                     }
-                    try? client.close()
                 }
             }
         }

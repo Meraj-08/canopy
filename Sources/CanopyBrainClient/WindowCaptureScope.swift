@@ -256,8 +256,9 @@ public struct WindowCaptureScope: Sendable, Equatable {
             safeTree(root) { element, role, fields in
                 fragments.append(contentsOf: fields.compactMap { $0 })
                 if CFEqual(element, root) { title = fields[0] ?? "" }
-                if AXTreeCrawler.interactiveRoles.contains(role), controls.count < 24,
-                   let label = fields[0] ?? fields[1], !label.isEmpty, label.utf8.count <= 160 {
+                if AXTreeCrawler.interactiveRoles.contains(role), controls.count < 12,
+                   let label = fields.prefix(2).compactMap({ $0 }).first(where: { !$0.isEmpty }),
+                   label.utf8.count <= 120 {
                     controls.append((element, role, label))
                 }
             }

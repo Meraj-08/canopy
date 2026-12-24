@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 @testable import CanopyBrainClient
@@ -52,7 +53,7 @@ struct PairedObservationTests {
             return .init(payload: .init(taskID: rawID, steps: []), isCurrent: { true }, record: { _ in true })
         }
         let unpaired = try await fixture.observe(task, token: String(repeating: "q", count: 32))
-        #expect(unpaired["error_code"] as? String == "unpaired")
+        #expect(unpaired["error_code"] as? String == "not_allowed")
         let denied = try await fixture.observe(task)
         #expect(denied["error_code"] as? String == "not_allowed")
         _ = try await fixture.allow()
@@ -160,5 +161,38 @@ struct PairedObservationTests {
         let outcome = try await fixture.observe(task, operation: "describe_window")
         #expect(outcome["error_code"] as? String == (privateWindow ? "private_window" : "task_unavailable"))
         #expect(outcome["description"] == nil)
+    }
+
+    @Test func oversizedReplyIsRefusedBeforeAudit() async throws {
+        let fixture = try Fixture()
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let task = try fixture.submit()
+        _ = try await fixture.allow()
+        fixture.port.prepareObservation = { _, rawID, _ in
+            .init(payload: .init(taskID: rawID, description: String(repeating: "control ", count: 300)),
+                  isCurrent: { true }, record: { _ in Issue.record("Unexpected audit"); return true })
+        }
+        let outcome = try await fixture.observe(task, operation: "describe_window")
+        #expect(outcome["error_code"] as? String == "not_allowed")
+        #expect(outcome["description"] == nil)
+    }
+
+    @Test func nonReadingSocketCannotBlockOwnerAndHasABoundedWrite() async throws {
+        var descriptors = [Int32](repeating: -1, count: 2)
+        let pair = descriptors.withUnsafeMutableBufferPointer { socketpair(AF_UNIX, SOCK_STREAM, 0, $0.baseAddress) }
+        try #require(pair == 0)
+        defer { close(descriptors[1]) }
+        var buffer: Int32 = 1024
+        setsockopt(descriptors[0], SOL_SOCKET, SO_SNDBUF, &buffer, socklen_t(MemoryLayout.size(ofValue: buffer)))
+        let reply = LocalGoalReply(FileHandle(fileDescriptor: descriptors[0], closeOnDealloc: true))
+        let started = ContinuousClock.now
+        await withCheckedContinuation { continuation in
+            reply.send(Data(repeating: 65, count: 1_048_576)) {
+                #expect(!Thread.isMainThread)
+                continuation.resume()
+            }
+            #expect(started.duration(to: .now) < .milliseconds(400))
+        }
+        #expect(started.duration(to: .now) < .seconds(2))
     }
 }
