@@ -131,7 +131,7 @@ final class OnboardingHost: ObservableObject {
         case .showProblem(let id): connections.failed = id
         case .tryAgain(let id):
             connections.failed = nil
-            if connections.canRetry(id) { connections.use(id, agreed: false) }
+            if connections.canRetry(id) { connections.retry(id) }
             else if ModelAccountCheck(rawValue: id) != nil, connections.entry(id)?.toolsUnverified == false { connections.look(askAbout: id) }
             else { connections.look() }
         case .keepWaiting: break
@@ -285,15 +285,15 @@ struct PanelTaskRunner: FirstTaskRunning {
             do { try await Task.sleep(for: .milliseconds(100)) }
             catch { return false }
         }
+        return submit(request)
+    }
+
+    func submit(_ request: OnboardingRequest) -> Bool {
         guard !Task.isCancelled, !session.isRunning else { return false }
         let typed = session.draft.text
+        defer { session.draft.text = typed }
         session.draft.text = request.text
-        if session.draft.readyToSubmit(isPrivate: session.conversations.isPrivate), session.submitDraft() {
-            // Give back what the user was writing in the panel.
-            if !typed.isEmpty, session.draft.text.isEmpty { session.draft.text = typed }
-            return true
-        }
-        return false
+        return session.draft.readyToSubmit(isPrivate: session.conversations.isPrivate) && session.submitDraft()
     }
 
     func stop() { session.emergencyStop(reason: "Stopped") }

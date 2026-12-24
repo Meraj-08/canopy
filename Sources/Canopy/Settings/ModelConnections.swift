@@ -214,12 +214,20 @@ final class ModelConnections: ObservableObject {
         failed = nil
         states[id] = .checking
         show()
-        let left = session.remainingAllowance
-        let hold = entry.kind == .key ? left : 0
-        session.replyReservationsUSD += hold
         // Pressing Use on the sheet is the choice to go online for this check.
         let localOnly = entry.company == nil && session.plannerLocalOnly
         let task = Task { [weak self, checks, session] in
+            // The helper prices the check. Never hold the current task's
+            // allowance while waiting for that price.
+            if entry.kind == .key, session.isRunning {
+                for await running in session.$isRunning.values {
+                    if !running && !session.isRunning { break }
+                }
+            }
+            guard !Task.isCancelled, self?.check?.id == token else { return }
+            let left = session.remainingAllowance
+            let hold = entry.kind == .key ? left : 0
+            session.replyReservationsUSD += hold
             let result: Result<Double, Error>
             do {
                 try Task.checkCancellation()

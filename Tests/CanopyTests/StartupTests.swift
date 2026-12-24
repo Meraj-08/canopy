@@ -325,6 +325,17 @@ struct StartupTests {
         }
     }
 
+    @Test func rejectedFirstTaskRestoresPanelDraft() async {
+        await mac { mac in
+            let session = mac.launch().session
+            let runner = PanelTaskRunner(session: session, showPanel: {}, lastApp: { nil })
+            session.draft.text = "My unsent draft"
+            #expect(!runner.submit(.init(text: "resume", mode: .act)))
+            #expect(session.draft.text == "My unsent draft")
+            #expect(!session.isRunning)
+        }
+    }
+
     @Test func stopWhileWaitingForFocusCancelsSubmission() async throws {
         try await mac { mac in
             mac.granted = [.accessibility]
@@ -513,6 +524,56 @@ struct StartupTests {
             #expect(!run.connections.canRetry(id))
             #expect(run.session.remainingAllowance == 1)
             #expect(mac.launch().session.plannerLocalOnly)
+        }
+    }
+
+    @Test func paidCheckWaitsForCurrentTaskAndUsesItsFinalAllowance() async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            await run.connections.look().value
+            run.session.isRunning = true
+            let check = try #require(run.connections.use("openai:gpt-6-luna", agreed: true))
+            await settle()
+            #expect(mac.checks.asked.isEmpty && run.session.replyReservationsUSD == 0)
+            await run.session.handleServerEvent(.budgetReservation(UUID(), committedUSD: 0.75))
+            #expect(run.session.isRunning && run.session.committedUSD == 0.75)
+            run.session.isRunning = false
+            await check.value
+            #expect(mac.checks.budgets == [1.25])
+        }
+    }
+
+    @Test func localOnlyCancelsDeferredCheck() async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            await run.connections.look().value
+            run.session.isRunning = true
+            let check = try #require(run.connections.use("openai:gpt-6-luna", agreed: true))
+            await settle()
+            run.settings.send(.localOnly(true))
+            run.session.isRunning = false
+            await check.value
+            #expect(mac.checks.asked.isEmpty && !run.connections.isChecking)
+            #expect(run.session.replyReservationsUSD == 0)
+        }
+    }
+
+    @Test func introductionRetriesBackupChosenInSettings() async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            let host = try #require(run.introduction)
+            await run.connections.look().value
+            let main = "gemini:gemini-4-carbon", backup = "openai:gpt-6-luna"
+            await run.connections.use(main, agreed: true)?.value
+            mac.checks.answer = .failure(ModelReplyCheckError.rejected("timeout"))
+            let row = try #require(run.connections.entry(backup)?.row)
+            run.settings.send(.alternative(row))
+            try #require(await until { run.connections.failed == backup })
+            mac.checks.answer = .success(0)
+            host.send(.tryAgain(backup))
+            #expect(await until { !run.connections.isChecking })
+            #expect(run.session.preferredPlannerModel?.providerSpec == main)
+            #expect(run.session.plannerFallback?.providerSpec == backup)
         }
     }
 
