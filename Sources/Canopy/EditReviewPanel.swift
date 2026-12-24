@@ -4,20 +4,30 @@ import CanopyBrainClient
 #endif
 import SwiftUI
 
+@MainActor
+protocol ApprovalWait: AnyObject {
+    var waiting: Bool { get }
+    func allow(deadline: ContinuousClock.Instant, reply: @escaping @MainActor (Bool) -> Void)
+    func cancel()
+}
+
 /// Keep keyboard focus on the editor. A modal alert could change the very
 /// selection the user is being asked to approve.
 @MainActor
 final class EditReviewPanel {
     private var panel: NSPanel?
     var windowNumber: Int? { panel?.windowNumber }
+    private var pointer: (any ApprovalWait)?
     private var expiry: Task<Void, Never>?
 
     func reveal() {
         // Redisplay the same review without renewing its deadline or moving focus.
-        panel?.orderFrontRegardless()
+        if pointer?.waiting != true { panel?.orderFrontRegardless() }
     }
 
     func dismiss() {
+        pointer?.cancel()
+        pointer = nil
         expiry?.cancel()
         expiry = nil
         panel?.orderOut(nil)
@@ -25,17 +35,19 @@ final class EditReviewPanel {
     }
 
     func present(_ request: EditReview, deadline: ContinuousClock.Instant,
+                 pointer: @MainActor (Int?) -> (any ApprovalWait)? = { _ in nil },
                  reply: @escaping @MainActor (Bool) -> Void) {
-        present(title: "Canopy · Review an edit", deadline: deadline, reply: reply) { finish in
+        present(title: "Canopy · Review an edit", deadline: deadline, pointer: pointer, reply: reply) { finish in
             EditReviewView(request: request, finish: finish)
         }
     }
 
-    func confirmGesture(_ preview: GesturePreview, detector: HumanTakeoverDetector,
+    func confirmGesture(_ preview: GesturePreview, pointer makePointer: @MainActor (Int?) -> any ApprovalWait,
                         current: @MainActor () -> Bool) async -> Bool {
         guard panel == nil, let image = NSImage(data: preview.frame.jpeg), current() else { return false }
         var answer: Bool?
-        present(title: "Canopy · Review visual action", size: CGSize(width: 540, height: 510), reply: { answer = $0 }) { finish in
+        present(title: "Canopy · Review visual action", size: CGSize(width: 540, height: 510),
+                pointer: makePointer, reply: { answer = $0 }) { finish in
             VStack(alignment: .leading, spacing: 8) {
                 Text(verbatim: preview.frame.scope.bundle + " · window " + String(preview.frame.scope.windowID))
                     .font(.caption)
@@ -76,10 +88,8 @@ final class EditReviewPanel {
             }.padding(14).frame(width: 540, height: 510)
         }
         let original = panel
-        detector.setReviewWindow(windowNumber)
         defer {
             if panel === original { dismiss() }
-            if panel == nil { detector.setReviewWindow(nil) }
         }
         while panel === original && answer == nil && !Task.isCancelled && current() {
             try? await Task.sleep(for: .milliseconds(40))
@@ -88,8 +98,9 @@ final class EditReviewPanel {
     }
 
     func presentLesson(document: String, step: String, effect: String, switchMode: Bool,
-                       appName: String = "Photoshop", reply: @escaping @MainActor (Bool) -> Void) {
-        present(title: "Canopy · " + appName, reply: reply) { finish in
+                       appName: String = "Photoshop", pointer: @MainActor (Int?) -> (any ApprovalWait)? = { _ in nil },
+                       reply: @escaping @MainActor (Bool) -> Void) {
+        present(title: "Canopy · " + appName, pointer: pointer, reply: reply) { finish in
             VStack(alignment: .leading, spacing: 14) {
                 Text(switchMode ? "Switch from Guide to Drive?" : "Press “\(step)” in \(appName)?")
                     .font(.title3.bold())
@@ -135,6 +146,7 @@ final class EditReviewPanel {
 
     private func present<Content: View>(title: String, size: CGSize = CGSize(width: 460, height: 335),
                                        deadline: ContinuousClock.Instant = .now + .seconds(30),
+                                       pointer makePointer: @MainActor (Int?) -> (any ApprovalWait)? = { _ in nil },
                                        reply: @escaping @MainActor (Bool) -> Void,
                                        content: (@escaping @MainActor (Bool) -> Void) -> Content) {
         dismiss()
@@ -148,14 +160,21 @@ final class EditReviewPanel {
         panel.level = .floating
         panel.sharingType = .none
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        let finish: @MainActor (Bool) -> Void = { [weak self, weak panel] approved in
+        let complete: @MainActor (Bool) -> Void = { [weak self, weak panel] approved in
             guard let self, let panel, self.panel === panel else { return }
             self.dismiss()
             reply(approved && .now < deadline)
         }
+        let finish: @MainActor (Bool) -> Void = { [weak self, weak panel] approved in
+            guard let self, let panel, self.panel === panel else { return }
+            guard approved, let pointer = self.pointer else { return complete(approved) }
+            pointer.allow(deadline: deadline, reply: complete)
+            panel.orderOut(nil)
+        }
         panel.contentView = NSHostingView(rootView: content(finish))
         self.panel = panel
         panel.center()
+        pointer = makePointer(windowNumber)
         panel.orderFrontRegardless()
         expiry = Task {
             do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }

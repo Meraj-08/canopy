@@ -218,8 +218,9 @@ public enum DisplayCoordinateTransform {
         func snap(_ v: CGFloat) -> CGFloat { (v * s).rounded() / s }
         let localX = snap(axRect.minX - displayBounds.minX)
         let localY = snap(axRect.minY - displayBounds.minY)
-        let w = snap(axRect.width)
-        let h = snap(axRect.height)
+        // Adjacent tiles must share the same rounded edge on odd-sized work areas.
+        let w = snap(axRect.maxX - displayBounds.minX) - localX
+        let h = snap(axRect.maxY - displayBounds.minY) - localY
         return CGRect(x: displayBounds.minX + localX, y: displayBounds.minY + localY, width: w, height: h)
     }
 
@@ -419,6 +420,17 @@ public struct WindowDisplay: Equatable, Sendable {
                 originY: Double(axY)
             )
         }
+    }
+
+    /// For an unconstrained move, prefer another usable display. Explicit
+    /// display selectors must still resolve exactly, without fallback.
+    func workAreaPreferringAnotherDisplay(in displays: [Self], minimum: CGSize) -> CGRect? {
+        func fits(_ display: Self) -> Bool {
+            display.activeSpace?.isFullScreenSpace != true &&
+                display.workArea.width >= minimum.width && display.workArea.height >= minimum.height
+        }
+        if let other = displays.first(where: { $0 != self && fits($0) }) { return other.workArea }
+        return displays.contains(self) && fits(self) ? workArea : nil
     }
 
     /// Resolves the single unambiguous display containing a window frame, never falling back to primary.

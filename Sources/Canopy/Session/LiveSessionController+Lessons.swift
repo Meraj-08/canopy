@@ -294,6 +294,7 @@ extension LiveSessionController {
 
         case .approval(let review):
             guard taskStarted, lessonTurn?.handoff == true, activeMode == .drive, grant != nil,
+                  let detector = takeoverDetector, detector.isMonitoring,
                   driveLessonEnabled, lesson?.offer(review) == true, let sample = lesson?.sample,
                   let effect = sample.expectedEffect,
                   lessonTargetCurrent(sample), validateVisualPlan(),
@@ -315,11 +316,12 @@ extension LiveSessionController {
             companion.transition(to: .confirming, text: statusLine)
             overlayController.clearGuidance()
             reviewPanel.presentLesson(document: location, step: sample.control.label, effect: effect,
-                                      switchMode: false, appName: appName) {
+                                      switchMode: false, appName: appName, pointer: { window in
+                self.approvalPointer(detector, window: window)
+            }) {
                 [weak self] approved in
                 guard let self, self.connection === conn, self.lesson?.review == review else { return }
                 self.pendingApproval = nil
-                self.takeoverDetector?.setReviewWindow(nil)
                 let allowed = approved && self.driveLessonEnabled && self.lessonTargetCurrent(sample) &&
                     self.guidanceObservationIsCurrent() &&
                     (sample.workflow == .photoshop || executor.nativeLessonControl(ref: sample.control.ref)) &&
@@ -332,7 +334,6 @@ extension LiveSessionController {
                     catch { if self.connection === conn { self.emergencyStop(reason: "Review delivery failed") } }
                 }
             }
-            takeoverDetector?.setReviewWindow(reviewPanel.windowNumber)
 
         case .updated(let update):
             if update.status == "paused" {
