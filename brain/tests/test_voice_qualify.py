@@ -317,6 +317,17 @@ class VoiceQualifyKitTests(unittest.TestCase):
                 else:
                     os.environ["TMPDIR"] = old_tmp
 
+    def test_consent_creates_missing_lock_parent_hierarchy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "missing" / "nested-parent" / "voice-qual"
+            self.assertFalse(store.parent.exists())
+            self.assertEqual(self.mod.main([
+                "consent", "--speaker", "speaker-a", "--agree", "--store-dir", str(store),
+            ]), 0)
+            self.assertTrue((store / "consent.json").is_file())
+            self.assertEqual(self.mod.main(["delete", "--yes", "--store-dir", str(store)]), 0)
+            self.assertFalse(store.exists())
+
     def test_cross_process_mocked_capture_vs_delete_both_orders_and_fresh_consent(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = Path(tmp) / "voice-qual"

@@ -166,6 +166,7 @@ def _store_lock(store_dir: Path):
     fd = None
     try:
         if depth == 0:
+            lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
             fcntl.flock(fd, fcntl.LOCK_EX)
         depths[lock_path] = depth + 1
