@@ -7,6 +7,14 @@ import Foundation
 /// What kind of long-running job Pip can watch locally in a window (SPEC 3.6).
 typealias WatchKind = PipWatchKind
 
+enum WatchWords {
+    static let keepOpen = "Keep the window open and don’t minimize it. If another job starts in the same window, Pip may not notice."
+    static let closerLook = "Look closer once if the status is unclear"
+    static let closerHelp = "Pip checks one changed status on this Mac, such as “Upload has finished”."
+    static let nextStep = "Suggest what to do next"
+    static let localReading = "Pip reads this window on this Mac only"
+}
+
 extension PipWatchKind: Identifiable {
     var id: String { rawValue }
     var title: String { rawValue }
@@ -33,10 +41,14 @@ extension PipWatchKind: Identifiable {
         }
     }
 
-    var failedHeadline: String {
+    var failedHeadline: String { failureMessage(diskFull: false) }
+
+    func failureMessage(diskFull: Bool) -> String {
         switch self {
+        case .export where diskFull:
+            "The window says the export failed. Check the space on your disk."
         case .export, .download, .render:
-            "The window says the \(noun) failed. Check the space on your disk."
+            "The window says the \(noun) failed. Check the message there."
         case .upload:
             "The window says the upload failed. Check your connection and destination."
         case .build:
@@ -127,6 +139,11 @@ struct WatchScreenState: Equatable, Sendable {
     var failureOnly: Bool
     /// Shown once on the first Watch if macOS notifications have not been decided yet.
     var notificationNote: String?
+
+    var needsElapsedTimer: Bool {
+        if case .watching = phase { return true }
+        return false
+    }
 
     init(phase: WatchPhase, selectedKind: WatchKind = .export,
          failureOnly: Bool = false, notificationNote: String? = nil) {

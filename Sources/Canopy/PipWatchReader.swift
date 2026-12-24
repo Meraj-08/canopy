@@ -43,6 +43,7 @@ struct PipWatchReading: Sendable {
     var windowID: CGWindowID?
     var document: String?
     var verb: PipWatchKind.Verb?
+    var diskFull = false
 
     func continues(_ previous: Self?) -> Bool {
         guard let previous else { return true }
@@ -371,7 +372,8 @@ struct PipWatchReader: Sendable {
                     handle: .init(node, progress: linked, lineage: lineage, progressLineage: linkedLineage),
                     signal: signal, percent: percents.first, fraction: measured,
                     reportsStart: labels.contains(where: kind.reportsStart),
-                    verb: labels.compactMap(kind.extendedVerb).first
+                    verb: labels.compactMap(kind.extendedVerb).first,
+                    diskFull: labels.contains(where: kind.reportsFullDisk)
                 )
             }
             return

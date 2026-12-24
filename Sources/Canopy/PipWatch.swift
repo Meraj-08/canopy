@@ -35,7 +35,12 @@ enum PipWatchKind: String, CaseIterable, Sendable {
         if ["complete", "completed", "finished", "succeeded"].contains(where: { text == noun + " " + $0 }) {
             return .completed
         }
-        return text == noun + " failed" ? .failed : nil
+        return text == noun + " failed" || reportsFullDisk(label) ? .failed : nil
+    }
+
+    func reportsFullDisk(_ label: String) -> Bool {
+        guard self == .export, let text = normalizedLabel(label) else { return false }
+        return ["export failed: disk full", "export failed: not enough disk space"].contains(text)
     }
 
     // Only these complete auxiliary-verb constructions qualify for optional analysis.
@@ -90,7 +95,7 @@ enum PipWatchKind: String, CaseIterable, Sendable {
         return number
     }
 
-    func result(_ signal: Signal, hints: Bool, language: PipWatchLanguage = .english) -> String {
+    func result(_ signal: Signal, hints: Bool, language: PipWatchLanguage = .english, diskFull: Bool = false) -> String {
         if language != .english {
             let noun = switch self {
             case .export: "एक्सपोर्ट"
@@ -107,17 +112,8 @@ enum PipWatchKind: String, CaseIterable, Sendable {
         let status = signal == .failed ? "failure" : "completion"
         let message = "The window reports \(rawValue.lowercased()) \(status)."
         guard hints else { return message }
-        let hint = switch (self, signal) {
-        case (.upload, _): "Check the destination."
-        case (.render, _): "Preview the output."
-        case (.build, .failed): "Check the first error in the build log."
-        case (.build, _): "Check the test results separately."
-        case (.download, .failed): "Check your connection and available space."
-        case (.download, _): "Check the file and its source before opening it."
-        case (.export, .failed): "Check the destination and available space."
-        case (.export, _): "Preview the exported file before sharing it."
-        }
-        return message + " " + hint
+        if signal == .failed { return failureMessage(diskFull: diskFull) }
+        return finishedHeadline
     }
 }
 
@@ -303,7 +299,9 @@ final class PipWatchController: ObservableObject {
                         self?.unavailable()
                         return
                     }
+                    let confirmedFullDisk = reading.diskFull && latest.diskFull
                     reading = latest
+                    reading.diskFull = confirmedFullDisk
                 }
                 guard let next = self?.accept(reading, anchor: anchor, kind: kind, token: token,
                                               started: started, end: end, hints: hints, target: target,
@@ -431,10 +429,10 @@ final class PipWatchController: ObservableObject {
         if notification == .failureOnly && reading.signal == .completed {
             close(as: .ended(language.choose("Watch ended.", "निगरानी समाप्त हुई।", "Watch khatam ho gaya.")))
         } else {
-            let message = kind.result(reading.signal, hints: hints, language: language)
+            let message = kind.result(reading.signal, hints: hints, language: language, diskFull: reading.diskFull)
             let result = candidate.map { window -> WatchPhase in
                 let outcome = WatchOutcome(kind: selectedKind, window: window, elapsedSeconds: elapsed,
-                                           headline: language == .english && !hints ? nil : message)
+                                           headline: message)
                 return reading.signal == .failed ? .failed(outcome) : .finished(outcome)
             }
             close(as: .notice(message), result: result)
@@ -501,16 +499,22 @@ struct PipWatchPanel: View {
     @AppStorage("canopy.pip.watchHints") private var hints = false
 
     var body: some View {
-        if watch.screen != nil {
-            TimelineView(.periodic(from: .now, by: 1)) { _ in
-                if let state = watch.screen {
-                    WatchPanelCard(state: state, verbCheck: Binding(
-                        get: { watch.assistsWithVerbs }, set: { watch.allowVerbCheck($0) }
-                    ), hints: $hints) { action in
-                        watch.receive(action, hints: hints, current: current, allowed: allowed)
-                    }
+        if let state = watch.screen {
+            if state.needsElapsedTimer {
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    if let currentState = watch.screen { card(currentState) }
                 }
+            } else {
+                card(state)
             }
+        }
+    }
+
+    private func card(_ state: WatchScreenState) -> some View {
+        WatchPanelCard(state: state, verbCheck: Binding(
+            get: { watch.assistsWithVerbs }, set: { watch.allowVerbCheck($0) }
+        ), hints: $hints) { action in
+            watch.receive(action, hints: hints, current: current, allowed: allowed)
         }
     }
 }

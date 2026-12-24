@@ -134,7 +134,8 @@ struct PipWatchTests {
         #expect(PipWatchKind.render.result(.failed, hints: false) == "The window reports render failure.")
     }
 
-    @Test func explicitStartAndWrittenOutcomeOnly() async throws {
+    @Test(arguments: [false, true])
+    func explicitStartAndWrittenOutcomeOnly(hints: Bool) async throws {
         let window = try target()
         let handle = PipWatchHandle(AXUIElementCreateApplication(100_004))
         for kind in PipWatchKind.allCases {
@@ -147,14 +148,47 @@ struct PipWatchTests {
                 #expect(watch.start(kind, hints: false) { window } == nil)
                 watch.prepare(window)
                 #expect(reads == 0)
-                let hints = outcome == .failed
                 let task = try #require(watch.start(kind, hints: hints) { window })
                 await task.value
                 #expect(reads == 3)
-                #expect(watch.phase == .notice(kind.result(outcome, hints: hints)))
+                let expected = kind.result(outcome, hints: hints)
+                #expect(watch.phase == .notice(expected))
+                switch watch.screen?.phase {
+                case .failed(let result), .finished(let result):
+                    #expect(result.headline == expected)
+                    #expect(result.kind == kind)
+                default: Issue.record("Missing result card")
+                }
                 #expect(kind.result(outcome, hints: true).count > kind.result(outcome, hints: false).count)
                 #expect(watch.start(kind, hints: false) { window } == nil)
             }
+        }
+    }
+
+    @Test func exportAdviceRequiresConfirmedDiskFailure() async throws {
+        let window = try target()
+        let handle = PipWatchHandle(AXUIElementCreateApplication(100_004))
+        let kind = PipWatchKind.export
+        let full = "Export failed: Not enough disk space."
+        #expect(kind.signal(full) == .failed)
+        #expect(kind.signal("Earlier export failed: disk full") == nil)
+        #expect(!kind.result(.failed, hints: false, diskFull: true).contains("disk"))
+        for labels in [["Export failed", "Export failed"], [full, "Export failed"], ["Export failed", full], [full, full]] {
+            var readings = ["Exporting"] + labels
+            let watch = PipWatchController(wait: {}, observeFocus: { _, _ in {} }, bind: { _ in { true } }, read: { _, _ in
+                guard !readings.isEmpty else { return nil }
+                let label = readings.removeFirst()
+                guard let signal = kind.signal(label) else { return nil }
+                return PipWatchReading(handle: handle, signal: signal, diskFull: kind.reportsFullDisk(label))
+            })
+            watch.prepare(window)
+            let task = try #require(watch.start(kind, hints: true) { window })
+            await task.value
+            let expected = labels == [full, full] ? "The window says the export failed. Check the space on your disk."
+                : "The window says the export failed. Check the message there."
+            #expect(watch.phase == .notice(expected))
+            guard case .failed(let result) = watch.screen?.phase else { Issue.record("Missing failure card"); return }
+            #expect(result.headline == expected)
         }
     }
 

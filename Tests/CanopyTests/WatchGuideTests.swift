@@ -117,9 +117,24 @@ struct WatchGuideStateTests {
         #expect(WatchGuideFormatting.duration(134) == "2m 14s")
     }
 
+    @Test func onlyActiveWatchNeedsAnElapsedTimer() {
+        let window = WatchWindowCandidate(appName: "Preview")
+        let result = WatchOutcome(kind: .export, window: window)
+        let idle: [WatchPhase] = [
+            .choosingWindow(nil), .choosingWindow(window), .checking(kind: .export, window: window, failureOnly: false),
+            .finished(result), .failed(result), .lost(kind: .export, window: window),
+            .timedOut(kind: .export, window: window, elapsedSeconds: 600), .nothingRunning(kind: .export, window: window)
+        ]
+        for phase in idle { #expect(!WatchScreenState(phase: phase).needsElapsedTimer) }
+        var state = WatchScreenState(phase: .watching(.init(kind: .export, window: window)))
+        #expect(state.needsElapsedTimer)
+        state.notificationNote = "Notifications unavailable"
+        #expect(state.needsElapsedTimer)
+    }
+
     @Test func watchKindMessagesMatchKindAndDoNotAssumeFilesForUploadsOrBuilds() {
         #expect(WatchKind.export.finishedHeadline == "The window says the export finished. Open the file to check it.")
-        #expect(WatchKind.export.failedHeadline == "The window says the export failed. Check the space on your disk.")
+        #expect(WatchKind.export.failedHeadline == "The window says the export failed. Check the message there.")
         #expect(!WatchKind.upload.finishedHeadline.contains("Open the file"))
         #expect(!WatchKind.build.finishedHeadline.contains("Open the file"))
         #expect(!WatchKind.upload.failedHeadline.contains("disk"))
@@ -209,13 +224,16 @@ struct WatchGuidePictureTests {
 
     // MARK: - Watch States (SPEC 3.6)
 
-    @Test func embeddedPickerAndGuide() throws {
+    @Test func embeddedPicker() throws {
         let picker = WatchScreenState(phase: .choosingWindow(.init(appName: "Preview")), failureOnly: true)
         let view = WatchPanelCard(state: picker, verbCheck: .constant(true), hints: .constant(false)) { _ in }
         for image in try RenderSupport.pictures("wg-embedded-picker", of: view.padding(24).background(.canopyCanvas),
                                                 looks: RenderSupport.Look.both) {
             #expect(RenderSupport.colourCount(image) > 20)
         }
+    }
+
+    @Test func embeddedGuide() throws {
         let preview = GuidePanelCard(state: .init(appName: "Finder", instruction: "Click File"),
                                      previewOnly: true) { _ in }
         for image in try RenderSupport.pictures("wg-embedded-preview", of: preview.padding(24).background(.canopyCanvas),
@@ -235,12 +253,16 @@ struct WatchGuidePictureTests {
         try renderWatch("wg-watch-choosing-no-window", WatchScreenState(phase: .choosingWindow(nil), selectedKind: .export))
     }
 
-    @Test func watchActiveStates() throws {
+    @Test func watchCheckingState() throws {
         let xcode = WatchWindowCandidate(appName: "Xcode", windowTitle: "Canopy.xcodeproj")
         try renderWatch("wg-watch-checking", WatchScreenState(
             phase: .checking(kind: .build, window: xcode, failureOnly: false),
             selectedKind: .build
         ))
+    }
+
+    @Test func watchActiveStates() throws {
+        let xcode = WatchWindowCandidate(appName: "Xcode", windowTitle: "Canopy.xcodeproj")
         try renderWatch("wg-watch-watching", WatchScreenState(
             phase: .watching(.init(
                 kind: .build,
@@ -270,6 +292,16 @@ struct WatchGuidePictureTests {
         ))
     }
 
+    @Test func watchFailureCards() throws {
+        let window = WatchWindowCandidate(appName: "Final Cut Pro")
+        for (name, hints, diskFull) in [("wg-watch-failed", true, false), ("wg-watch-disk-full", true, true),
+                                       ("wg-watch-no-hints", false, true)] {
+            let message = WatchKind.export.result(.failed, hints: hints, diskFull: diskFull)
+            let result = WatchOutcome(kind: .export, window: window, elapsedSeconds: 72, headline: message)
+            try renderWatch(name, WatchScreenState(phase: .failed(result)))
+        }
+    }
+
     @Test func watchTerminalStates() throws {
         let fcp = WatchWindowCandidate(appName: "Final Cut Pro", windowTitle: "4K_Launch_Cut.fcpxml")
         try renderWatch("wg-watch-finished", WatchScreenState(
@@ -278,15 +310,6 @@ struct WatchGuidePictureTests {
                 window: fcp,
                 detail: "4K_Launch_Cut.mp4 completed at 19:48.",
                 elapsedSeconds: 134
-            )),
-            selectedKind: .export
-        ))
-        try renderWatch("wg-watch-failed", WatchScreenState(
-            phase: .failed(.init(
-                kind: .export,
-                window: fcp,
-                detail: "The window reported an export error after 1m 12s.",
-                elapsedSeconds: 72
             )),
             selectedKind: .export
         ))

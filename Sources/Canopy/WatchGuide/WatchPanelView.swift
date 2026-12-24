@@ -229,12 +229,13 @@ struct WatchPanelCard: View {
                     )
                 )
                 if let verbChoice, let hintChoice {
-                    ToggleRow("Check extended labels once on this Mac", isOn: verbChoice)
-                    ToggleRow("Include next-step hints", isOn: hintChoice)
+                    ToggleRow(WatchWords.closerLook, isOn: verbChoice)
+                        .help(WatchWords.closerHelp)
+                    ToggleRow(WatchWords.nextStep, isOn: hintChoice)
                 }
             }
 
-            Text("Pip reads the status text in this window, on this Mac, for up to 10 minutes. You can use other apps. Keep the window open and unminimized. Pip can’t tell if the same controls silently switch jobs.")
+            Text("Pip reads the status text in this window, on this Mac, for up to 10 minutes. You can use other apps. \(WatchWords.keepOpen)")
                 .font(.canopyCallout)
                 .foregroundStyle(.canopyTextSecondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -251,7 +252,7 @@ struct WatchPanelCard: View {
                             .font(.canopyHeadline)
                             .foregroundStyle(.canopyText)
                             .lineLimit(1)
-                        Text("Reading window status on this Mac")
+                        Text(WatchWords.localReading)
                             .font(.canopyCallout)
                             .foregroundStyle(.canopyTextSecondary)
                     }
@@ -285,7 +286,7 @@ struct WatchPanelCard: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .canopyCard()
 
-            Text(state.notificationNote ?? "Watching the \(progress.kind.noun) in \(progress.window.appName) · \(WatchGuideFormatting.clock(progress.elapsedSeconds)) of \(WatchGuideFormatting.clock(progress.limitSeconds)). Keep the window open and unminimized. Pip can’t tell if the same controls silently switch jobs.")
+            Text(state.notificationNote ?? "Watching the \(progress.kind.noun) in \(progress.window.appName) · \(WatchGuideFormatting.clock(progress.elapsedSeconds)) of \(WatchGuideFormatting.clock(progress.limitSeconds)). \(WatchWords.keepOpen)")
                 .font(.canopyCaption)
                 .foregroundStyle(.canopyTextSecondary)
                 .fixedSize(horizontal: false, vertical: true)
