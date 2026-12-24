@@ -177,7 +177,7 @@ struct CanopyFootprint: Equatable, Sendable {
             id: "input-monitoring",
             name: "Input Monitoring",
             settingsLocation: "System Settings > Privacy & Security > Input Monitoring",
-            purpose: "Detects when you move the mouse, press a key, or press Escape twice to stop Pip."
+            purpose: "Detects when you click, scroll, press a key, or press Escape twice to stop Pip."
         ),
         PermissionItem(
             id: "camera",
