@@ -129,6 +129,11 @@ final class PanelTalk: ObservableObject {
     private let attached = PanelTalkAttachment()
 
     var listening: Bool { token != nil }
+    /// False after this surface closes, until it is shown again.
+    var acceptsTake: Bool { attached.value }
+
+    /// Lets a panel that was closed start a new take when it is shown again.
+    func attach() { attached.value = true }
 
     func begin(_ voice: VoiceSession, deliver: @escaping @MainActor (String) -> Void) -> Bool {
         guard attached.value else { return false }
@@ -244,6 +249,7 @@ struct ConnectedCommandPanel: View {
         }
         .onReceive(session.pipWatch.$phase) { phase in watchOpen = phase != .closed }
         .onAppear {
+            talk.attach()
             if session.activeMode != .guide { returnMode = session.activeMode }
             watchOpen = session.pipWatch.phase != .closed
         }
@@ -345,6 +351,7 @@ struct ConnectedMenuBar: View {
         }
         .onReceive(session.pipWatch.$phase) { phase in watchOpen = phase != .closed }
         .onAppear {
+            talk.attach()
             if session.activeMode != .guide { returnMode = session.activeMode }
             watchOpen = session.pipWatch.phase != .closed
         }

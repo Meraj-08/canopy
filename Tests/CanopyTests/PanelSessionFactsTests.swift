@@ -119,14 +119,26 @@ struct PanelSessionFactsTests {
         #expect(closed.executionMode(for: .act) == .drive)
     }
 
-    @Test @MainActor func aClosedPanelCannotKeepAClickToTalkTake() {
+    @Test @MainActor func aClosedPanelCannotKeepAClickToTalkTake() throws {
         let talk = PanelTalk()
         let voice = VoiceSession()
         talk.cancel(voice)
         #expect(!talk.listening)
+        #expect(!talk.acceptsTake)
         #expect(!talk.begin(voice) { _ in })
+        talk.attach()
+        #expect(talk.acceptsTake)
         talk.finish(voice)
         #expect(!voice.isActive)
+        let panel = try String(contentsOf: URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appending(path: "Sources/Canopy/Panel/ConnectedPanel.swift"), encoding: .utf8)
+        #expect(panel.contains(".onDisappear { talk.cancel(session.reviewedVoice) }"))
+        #expect(panel.contains("talk.attach()"))
+        let steps = panel.range(of: "ScrollView")
+        let prompt = panel.range(of: "You paused at least five minutes ago")
+        #expect(steps != nil && prompt != nil && steps!.lowerBound < prompt!.lowerBound)
+        #expect(panel.contains(".frame(maxHeight: 140)"))
     }
 
     @Test func clickToTalkStaysOffWhileHoldToTalkIsOn() {
