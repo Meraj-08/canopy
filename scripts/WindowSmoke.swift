@@ -28,17 +28,15 @@ enum WindowSmoke {
                   url.resolvingSymlinksInPath().path == file.resolvingSymlinksInPath().path else { return nil }
             return window
         }
-        guard let window = draftWindow(), let original = frame(window), !original.isEmpty,
-              let top = NSScreen.screens.first?.frame.maxY,
-              let screen = NSScreen.screens.first(where: {
-                  $0.frame.contains(CGPoint(x: original.midX, y: top - original.midY))
-              }) else { throw Failure("No validated temporary TextEdit window") }
-
         let layout = WindowDisplay.current()
-        let destination = NSScreen.screens.first { $0 != screen } ?? screen
-        let visible = destination.visibleFrame
-        let area = CGRect(x: visible.minX, y: top - visible.maxY, width: visible.width, height: visible.height)
-        guard area.width >= 740, area.height >= 520, screen.visibleFrame.contains(DisplayCoordinateTransform.axToCocoa(original, primaryTop: top)) else {
+        guard let window = draftWindow(), let original = frame(window), !original.isEmpty,
+              let source = WindowDisplay.resolveDisplay(containing: original, in: layout).display else {
+            throw Failure("No validated temporary TextEdit window")
+        }
+        guard source.workArea.contains(original),
+              let area = source.workAreaPreferringAnotherDisplay(
+                  in: layout, minimum: CGSize(width: 740, height: 520)
+              ) else {
             throw Failure("Insufficient safe display area for window test")
         }
         let width = abs(original.width - 640) > 8 ? 640 : 680

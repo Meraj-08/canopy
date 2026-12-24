@@ -172,7 +172,14 @@ extension PosterTests {
         }
         try #require(try check())
         let source = try String(contentsOf: script, encoding: .utf8)
+        for ending in ["\n", "\r\n", "\r"] {
+            let normalized = source.replacingOccurrences(of: "\n", with: ending)
+            try normalized.write(to: script, atomically: true, encoding: .utf8)
+            #expect(try check())
+        }
         for (old, new) in [
+            ("var files = [];\n", "var files = [];\u{0085}"),
+            ("var files = [];", "\u{0085}var files = [];"),
             (", 60);", ", 060);"), ("170.0", "0170"), ("1570.0", "01570"),
             ("1200", "1199"), ("1391.5", "1392.5"), ("170.0", "160.0"), (", 60);", ", 61);"),
             (#"\u0048\u0049"#, #"\u0048\u004A"#), ("LayerKind.TEXT", "LayerKind.NORMAL"),

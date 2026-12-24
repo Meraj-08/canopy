@@ -78,12 +78,13 @@ def verify(folder, plan):
     if len(captions) not in (3, 4):
         raise ValueError("Expected three or four type layers")
     source = (folder / "Create Poster.jsx").read_text(encoding="utf-8")
-    actual = [line.strip() for line in source.splitlines()]
+    # read_text normalizes CRLF and CR. Other Unicode boundaries are data.
+    actual = [line.strip(" \t") for line in source.removesuffix("\n").split("\n")]
     template = TEMPLATE.replace("@assets", json.dumps(names)).replace(
         "@captions", "\n".join(["@caption"] * len(captions)))
     previous = 0
     rows = iter(captions)
-    for line, expected in zip(actual, template.splitlines(), strict=True):
+    for line, expected in zip(actual, template.split("\n"), strict=True):
         if expected != "@caption":
             if line != expected:
                 raise ValueError("Changed document, layer order or type instructions")

@@ -422,6 +422,17 @@ public struct WindowDisplay: Equatable, Sendable {
         }
     }
 
+    /// For an unconstrained move, prefer another usable display. Explicit
+    /// display selectors must still resolve exactly, without fallback.
+    func workAreaPreferringAnotherDisplay(in displays: [Self], minimum: CGSize) -> CGRect? {
+        func fits(_ display: Self) -> Bool {
+            display.activeSpace?.isFullScreenSpace != true &&
+                display.workArea.width >= minimum.width && display.workArea.height >= minimum.height
+        }
+        if let other = displays.first(where: { $0 != self && fits($0) }) { return other.workArea }
+        return displays.contains(self) && fits(self) ? workArea : nil
+    }
+
     /// Resolves the single unambiguous display containing a window frame, never falling back to primary.
     public static func resolveDisplay(containing window: CGRect, in displays: [Self]) -> DisplayResolution {
         guard !displays.isEmpty else {
