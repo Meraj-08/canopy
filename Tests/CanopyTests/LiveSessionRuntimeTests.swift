@@ -270,6 +270,20 @@ struct LiveSessionRuntimeTests {
         #expect(session.activeEntryID == nil && session.connectionState == .disconnected)
     }
 
+    @Test func activeFallbackRetainsEveryConnectedRecipient() async throws {
+        let defaults = settings
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        session.recordConnectedProviders(["openai:first", "anthropic:second", "gemini:third"])
+        let active = try #require(PlannerModelSelection(providerSpec: "anthropic:second"))
+        for _ in 0..<2 {
+            await session.handleServerEvent(.plannerModelActive(active))
+            #expect(session.connectedProviders == ["anthropic:second", "openai:first", "gemini:third"])
+        }
+        session.detachSession()
+        #expect(session.connectedProviders.isEmpty)
+    }
+
     @Test func typedStateUsesReceiptsInsteadOfDisplayText() async throws {
         let defaults = settings
         defer { defaults.removePersistentDomain(forName: domain) }
