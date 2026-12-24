@@ -112,7 +112,9 @@ struct PanelConnection {
 
     /// Runs the open-draft review, then submits. A refused review keeps its notice and draft.
     private func submitReviewed(_ text: String) {
-        PanelDraftGate.submit(text, draft: session.draft, isPrivate: session.conversations.isPrivate) {
+        let reviewingVoice = session.voiceDraftReview.stage == .editing
+        PanelDraftGate.submit(text, draft: session.draft, isPrivate: session.conversations.isPrivate,
+                              keepAfterRefusal: { !(reviewingVoice && session.voiceDraftReview.stage == .idle) }) {
             session.submitDraft()
         }
     }

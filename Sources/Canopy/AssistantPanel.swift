@@ -399,8 +399,8 @@ private struct AssistantHUDHost: View {
         CanopyHUD(liveSession: liveSession, expanded: Binding(
             get: { state.expanded }, set: { setExpanded($0) }
         ), openWorkspace: openWorkspace, openSettings: openSettings, editor: state.editor,
-           hideAssistant: hideAssistant, openSetup: openSetup, openHistory: openHistory,
-           maximumExpandedSize: state.maximumExpandedSize)
+           hideAssistant: hideAssistant, openSetup: openSetup,
+           maximumExpandedSize: state.maximumExpandedSize, openHistory: openHistory)
     }
 }
 

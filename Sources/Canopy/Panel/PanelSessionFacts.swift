@@ -40,12 +40,14 @@ enum PanelDraftGate {
     @MainActor
     static func submit(_ text: String, draft: GoalDraft, isPrivate: Bool,
                        resolve: @escaping @Sendable (String) async -> String? = OpenGoalReview.resolve,
+                       keepAfterRefusal: () -> Bool = { true },
                        send: () -> Bool) -> Bool {
         let typed = text
         draft.text = typed
         guard draft.readyToSubmit(isPrivate: isPrivate, resolve: resolve) else { return false }
         if !send() {
-            draft.text = typed
+            // A discarded voice suggestion must stay cleared. An ordinary refusal keeps the typed text.
+            if keepAfterRefusal() { draft.text = typed }
             return false
         }
         return true

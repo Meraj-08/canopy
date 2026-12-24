@@ -36,6 +36,19 @@ struct PanelSessionFactsTests {
         #expect(confirmed && sent == ["open preview"])
     }
 
+    @Test @MainActor func aDiscardedVoiceSuggestionIsNotRestored() {
+        let draft = GoalDraft()
+        let discarded = PanelDraftGate.submit("click send", draft: draft, isPrivate: false, resolve: { _ in nil },
+                                               keepAfterRefusal: { false }, send: {
+            draft.text = ""
+            return false
+        })
+        #expect(!discarded && draft.text.isEmpty)
+        let refused = PanelDraftGate.submit("click send", draft: draft, isPrivate: false, resolve: { _ in nil },
+                                             send: { false })
+        #expect(!refused && draft.text == "click send")
+    }
+
     @Test func aPreparedWatchJobSelectsWatchWithoutChangingExecutionMode() {
         let open = PanelModeChoice(returnMode: .drive, watching: false, active: .drive, watchOpen: true)
         #expect(open.selection == .watch)
