@@ -88,6 +88,29 @@ extension LiveSessionController {
 
     func sharingForBrain() -> SharingChoices { sharingGate.give(saved: savedSharing) }
 
+    /// Keep this observation's exact permissions across the socket suspension.
+    /// Another eligible recipient cannot authorize a withdrawn company's text.
+    func sendSharedVoiceText(on conn: BrainConnection, query: String,
+                             stage: @MainActor (SharingChoices) async throws -> Void,
+                             stillCurrent: @MainActor () -> Bool) async throws -> Bool {
+        let staged = sharingForBrain()
+        let generation = observationGeneration
+        return try await WindowFrameStream.sendVoiceText(
+            stage: { try await stage(staged) },
+            stillCurrent: {
+                guard connection === conn, generation == observationGeneration else { return false }
+                let validWindow = stillCurrent()
+                let withdrawn = staged.subtracting(taskSharing).companies
+                if let company = SharingCompany.allCases.first(where: withdrawn.contains) {
+                    emergencyStop(reason: "Pip stopped because sharing with \(company.name) was turned off", interrupted: true)
+                    return false
+                }
+                return validWindow
+            },
+            confirm: { try await conn.confirmVoiceText(query) }
+        )
+    }
+
     /// A paid request may be waiting for this Mac's confirmation. The brain prepared it with the choices
     /// it was last given, for any company, including one that only checks steps. All must still be on.
     func stopIfBrainHasWithdrawnSharing() -> Bool {

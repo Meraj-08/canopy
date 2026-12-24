@@ -150,24 +150,22 @@ extension LiveSessionController {
             let axBinding = executor.currentCaptureBinding
             var verifiedAfterSend = true
             if let voiceQuery {
-                func reply() async throws {
+                func reply(_ choices: SharingChoices) async throws {
                     try await conn.replyToVoiceQuery(
                         voiceQuery,
                         observation: observation,
                         guidanceRevision: revision,
                         binding: axBinding,
                         micAuthorized: micEnabled,
-                        screenAuthorized: sharesText, sharing: sharingForBrain(), lesson: try evidence()
+                        screenAuthorized: sharesText, sharing: choices, lesson: try evidence()
                     )
                 }
                 if sharesText {
-                    verifiedAfterSend = try await WindowFrameStream.sendVoiceText(
-                        stage: reply,
-                        stillCurrent: { captureIsCurrent() && windowAllowsText() },
-                        confirm: { try await conn.confirmVoiceText(voiceQuery) }
-                    )
+                    verifiedAfterSend = try await sendSharedVoiceText(on: conn, query: voiceQuery, stage: reply) {
+                        captureIsCurrent() && windowAllowsText()
+                    }
                 } else {
-                    try await reply()
+                    try await reply(sharingForBrain())
                 }
             } else {
                 try await conn.sendAXElements(

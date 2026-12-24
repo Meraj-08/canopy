@@ -195,6 +195,73 @@ struct SharingSessionTests {
 
     nonisolated private static let python = ProcessInfo.processInfo.environment["CANOPY_TEST_BRAIN_PYTHON"]
 
+    @Test(.enabled(if: python != nil), arguments: ["external", "primaryOnly", "unchanged"])
+    func voiceConfirmationChecksEachStagedCompany(_ change: String) async throws {
+        defer { clean() }
+        try await withRecordedBrain(voice: true) { url, token, requests in
+            let session = session()
+            let providers = ["codex-acp:model", "antigravity-acp:model"]
+            session.recordConnectedProviders(providers)
+            for name in ["OpenAI", "Google"] { session.setSharing(.text, company: name, enabled: true) }
+            session.beginSharingForTask()
+            let gate = LiveExecutionAuthority(mode: .dryRun)
+            let admitted = gate.admit(startMonitor: { { true } })
+            try #require(admitted)
+            let conn = BrainConnection(url: url, ownerToken: token, authority: gate)
+            try await conn.connect(reportTaskStarts: true, refreshVoice: true, localOnly: false,
+                                   expectedProviders: providers, trackReservations: false)
+            session.connection = conn
+            session.authority = gate
+            session.isRunning = true
+            let events = await conn.eventStream()
+            try await conn.setLive(true, route: VoiceRoute(selection: UUID(), language: "en"))
+            let folder = requests.deletingLastPathComponent()
+            func received(_ type: String) -> Bool {
+                FileManager.default.fileExists(atPath: folder.appending(path: type).path)
+            }
+            var ready = false
+            var staged = false
+            for await event in events {
+                if case .budgetReservation = event { Issue.record("Unexpected cost request"); break }
+                if case .taskUpdated = event.lifecycleEvent { break }
+                if case .voiceReady = event { ready = true }
+                guard case .voiceObservation(let query) = event else { continue }
+                try #require(ready && gate.isActive)
+                let released = try await session.sendSharedVoiceText(on: conn, query: query, stage: { choices in
+                    let item = AXElementSnapshot(ref: 1, role: "AXLink", label: "PrivateWidget", frame: [0, 0, 10, 10])
+                    let observation = DesktopObservation(bundleID: "com.example.app", elements: [item], scopeID: UUID())
+                    try await conn.replyToVoiceQuery(query, observation: observation, micAuthorized: true,
+                                                     screenAuthorized: true, sharing: choices)
+                    for _ in 0..<100 where !received("ax.text.pending") {
+                        try await Task.sleep(for: .milliseconds(10))
+                    }
+                    try #require(received("ax.text.pending"))
+                    staged = true
+                    if change == "external" {
+                        let writer = Preferences(defaults: settings)
+                        try #require(writer.update { $0.sharing?.set(.text, .openai, false) })
+                        #expect(writer.effective.sharing?.allows(.text, .google) == true)
+                    } else if change == "primaryOnly" {
+                        // An external write currently invalidates the whole cached record.
+                        // Also exercise partial loss without the settings observer stopping us first.
+                        session.sharingGate.turn(.text, .openai, on: false)
+                        #expect(session.textAllowed && session.taskSharing.allows(.text, .google))
+                    }
+                }, stillCurrent: { true })
+                #expect(released == (change == "unchanged"))
+                if !released { break }
+            }
+            try await Task.sleep(for: .milliseconds(100))
+            await conn.stopAndDisconnect()
+            #expect(staged)
+            #expect(session.isRunning == (change == "unchanged"))
+            #expect(received("ax.text.confirm") == (change == "unchanged"))
+            let sent = try String(contentsOf: requests, encoding: .utf8)
+            #expect(sent.contains("PrivateWidget") == (change == "unchanged"))
+            #expect(sent.isEmpty == (change != "unchanged"))
+        }
+    }
+
     /// The brain already holds an observation and asks to confirm the cost. Another writer changes the
     /// saved choices first, and the 250 ms check has not run.
     @Test(.enabled(if: python != nil), arguments: [nil, "OpenAI", "Google"] as [String?])
@@ -255,7 +322,7 @@ struct SharingSessionTests {
     }
 
     /// The real brain on this Mac. Requests to companies are only written to a file.
-    private func withRecordedBrain(_ body: (URL, String, URL) async throws -> Void) async throws {
+    private func withRecordedBrain(voice: Bool = false, _ body: (URL, String, URL) async throws -> Void) async throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
         let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
@@ -269,6 +336,10 @@ struct SharingSessionTests {
         server.currentDirectoryURL = folder
         server.environment = ["HOME": folder.path, "CANOPY_OWNER_TOKEN": token,
                               "PYTHONPATH": root.appending(path: "brain/src").path]
+        if voice {
+            server.environment?["PYTHONPATH"] = root.appending(path: "brain/src").path + ":" + root.appending(path: "brain/tests").path
+            server.environment?["TEST_VOICE"] = "1"
+        }
         server.arguments = ["-B", "-s", "-c", """
         import asyncio, os, signal, httpx, websockets
         signal.alarm(60)
@@ -294,6 +365,9 @@ struct SharingSessionTests {
                     adapter.transport = httpx.MockTransport(record)
                 return session, reply
             brain._create = offline
+            if os.getenv("TEST_VOICE"):
+                from record_voice_sharing import recorded_voice_brain
+                brain = recorded_voice_brain(os.environ["CANOPY_OWNER_TOKEN"])
             async with websockets.serve(brain.handle_connection, "127.0.0.1", 0) as listener:
                 with open("bound", "w") as output:
                     output.write(str(listener.sockets[0].getsockname()[1]))
