@@ -2,6 +2,26 @@ import Foundation
 import Testing
 @testable import CanopyBrainClient
 
+private final class RecordingDefaults: UserDefaults, @unchecked Sendable {
+    var writes: [[String: Any]] = []
+    override func set(_ value: Any?, forKey key: String) {
+        super.set(value, forKey: key)
+        writes.append(dictionaryRepresentation())
+    }
+    override func set(_ value: Bool, forKey key: String) {
+        super.set(value, forKey: key)
+        writes.append(dictionaryRepresentation())
+    }
+    override func set(_ value: Double, forKey key: String) {
+        super.set(value, forKey: key)
+        writes.append(dictionaryRepresentation())
+    }
+    override func removeObject(forKey key: String) {
+        super.removeObject(forKey: key)
+        writes.append(dictionaryRepresentation())
+    }
+}
+
 @MainActor
 struct PreferencesTests {
     private func isolated(_ run: (UserDefaults) throws -> Void) throws {
@@ -235,47 +255,47 @@ struct PreferencesTests {
     }
 
     @Test func interruptionAtEveryMirrorBoundaryKeepsStricterChoices() throws {
-        let keys = [Preferences.key, "canopy.setup.completed", "canopy.autoStartBrain", "canopy.cursorSpeed",
-                    "canopy.inputPreferencesJSON", "canopy.roleRoutesJSON", "canopy.localOnly",
-                    "canopy.driveConsent", "canopy.confirmations", "canopy.subscriptionAllowCloud",
-                    "canopy.integrationMode", "canopy.maxSpendUSD", "canopy.providerChain",
-                    "canopy.preferredPlannerModel", "canopy.plannerFallback",
-                    "canopy.providerManagedPlannerModel", "canopy.savedRouteDigest"]
         for grant in [false, true] {
-            try isolated { source in
-                let store = Preferences(defaults: source)
-                @MainActor func set(_ enabled: Bool) {
-                    #expect(store.update {
-                        $0.localOnly = !enabled
-                        $0.driveConsent = enabled
-                        $0.confirmations = enabled
-                        $0.subscriptionAllowCloud = enabled
-                        $0.maxSpendUSD = enabled ? 2 : 0.25
-                    })
-                }
-                set(!grant)
-                let before = source.dictionaryRepresentation()
-                set(grant)
-                let after = source.dictionaryRepresentation()
-                for cut in 1...keys.count {
-                    try isolated { defaults in
-                        for (index, key) in keys.enumerated() {
-                            defaults.set((index < cut ? after : before)[key], forKey: key)
-                        }
-                        let local = !grant || Preferences.localOnly(defaults)
-                        let drive = grant && defaults.bool(forKey: "canopy.driveConsent")
-                        let edits = grant && defaults.bool(forKey: "canopy.confirmations")
-                        let subscription = !local && grant && defaults.bool(forKey: "canopy.subscriptionAllowCloud")
-                        let cap = min(store.value.maxSpendUSD, defaults.double(forKey: "canopy.maxSpendUSD"))
-                        let restored = Preferences(defaults: defaults)
-                        #expect(!restored.unreadable)
-                        #expect(restored.effective.localOnly == local && Preferences.localOnly(defaults) == local)
-                        #expect(restored.effective.driveConsent == drive && defaults.bool(forKey: "canopy.driveConsent") == drive)
-                        #expect(restored.effective.confirmations == edits && defaults.bool(forKey: "canopy.confirmations") == edits)
-                        #expect(restored.effective.subscriptionAllowCloud == subscription)
-                        #expect(defaults.bool(forKey: "canopy.subscriptionAllowCloud") == subscription)
-                        #expect(restored.effective.maxSpendUSD == cap && defaults.double(forKey: "canopy.maxSpendUSD") == cap)
+            let suite = "CanopyInterrupted." + UUID().uuidString
+            let source = try #require(RecordingDefaults(suiteName: suite))
+            defer { source.removePersistentDomain(forName: suite) }
+            let store = Preferences(defaults: source)
+            @MainActor func set(_ enabled: Bool) {
+                #expect(store.update {
+                    $0.localOnly = !enabled
+                    $0.driveConsent = enabled
+                    $0.confirmations = enabled
+                    $0.subscriptionAllowCloud = enabled
+                    $0.maxSpendUSD = enabled ? 2 : 0.25
+                })
+            }
+            set(!grant)
+            source.writes = []
+            set(grant)
+            let committed = try #require(source.data(forKey: Preferences.key))
+            #expect(source.writes.count >= 10)
+            for snapshot in source.writes {
+                try isolated { defaults in
+                    for (key, value) in snapshot where key.hasPrefix("canopy.") {
+                        defaults.set(value, forKey: key)
                     }
+                    // Inspect the interrupted disk state as an old build, before startup repair.
+                    let newRecord = defaults.data(forKey: Preferences.key) == committed
+                    let local = defaults.bool(forKey: "canopy.localOnly")
+                    let drive = defaults.bool(forKey: "canopy.driveConsent")
+                    let edits = defaults.bool(forKey: "canopy.confirmations")
+                    let subscription = defaults.bool(forKey: "canopy.subscriptionAllowCloud")
+                    let cap = defaults.double(forKey: "canopy.maxSpendUSD")
+                    if grant != newRecord {
+                        #expect(local && !drive && !edits && !subscription && cap == 0.25)
+                    }
+                    let restored = Preferences(defaults: defaults)
+                    #expect(!restored.unreadable)
+                    #expect(restored.effective.localOnly == local && Preferences.localOnly(defaults) == local)
+                    #expect(restored.effective.driveConsent == drive)
+                    #expect(restored.effective.confirmations == edits)
+                    #expect(restored.effective.subscriptionAllowCloud == (!local && subscription))
+                    #expect(restored.effective.maxSpendUSD == cap)
                 }
             }
         }
@@ -292,6 +312,26 @@ struct PreferencesTests {
             let loaded = Preferences(defaults: defaults)
             #expect(loaded.value.maxSpendUSD == 0.25 && loaded.value.localOnly)
             #expect(loaded.value.providerChain.isEmpty && loaded.value.preferredPlannerModel == nil)
+        }
+    }
+
+    @Test func oldPrimaryConsentCannotApproveAnAdditionalRecipient() throws {
+        for preferred in [nil, "ollama:local", "gemini:old"] {
+            try isolated { defaults in
+                defaults.set(false, forKey: "canopy.localOnly")
+                defaults.set(preferred, forKey: "canopy.preferredPlannerModel")
+                defaults.set("ollama:local,openai:gpt", forKey: "canopy.providerChain")
+                let store = Preferences(defaults: defaults)
+                #expect(store.value.localOnly && !store.value.plannerRoutes.confirmed)
+                #expect(defaults.bool(forKey: "canopy.localOnly"))
+                #expect(store.update { $0.localOnly = false })
+                #expect(store.update { $0.savedRouteDigest = "personal"; $0.pairedRouteDigest = "paired" })
+                let reopened = Preferences(defaults: defaults)
+                #expect(reopened.value.plannerRoutes.confirmed && !reopened.value.localOnly)
+                #expect(reopened.value.pairedRouteDigest == "paired" && reopened.value.savedRouteDigest == "personal")
+                #expect(reopened.update { $0.providerChain = "anthropic:new" })
+                #expect(reopened.value.localOnly && reopened.value.pairedRouteDigest == nil && reopened.value.savedRouteDigest == nil)
+            }
         }
     }
 }
