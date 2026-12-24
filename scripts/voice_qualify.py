@@ -334,17 +334,26 @@ def cmd_import_clip(args: argparse.Namespace) -> int:
         raise ValueError(f"Unknown request_id '{request_id}'")
     src = args.wav.expanduser().resolve()
     duration_s = _validate_wav(src)
+    staged = _staging_destination(store_dir, speaker, args.mode, args.condition, request_id)
     dest = _clip_destination(store_dir, speaker, args.mode, args.condition, request_id)
-    dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    for rel_parent in (dest.parent, dest.parent.parent, dest.parent.parent.parent, store_dir / "clips"):
-        if rel_parent.exists():
-            os.chmod(rel_parent, 0o700)
-    _register_pending_clip(store_dir, dest)
+    _register_staging(store_dir, staged)
     try:
-        shutil.copy2(src, dest)
+        staged.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(staged.parent, 0o700)
+        shutil.copy2(src, staged)
+        duration_s = _validate_wav(staged)
+        dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for rel_parent in (dest.parent, dest.parent.parent, dest.parent.parent.parent, store_dir / "clips"):
+            if rel_parent.exists():
+                os.chmod(rel_parent, 0o700)
+        _register_pending_clip(store_dir, dest)
+        os.replace(staged, dest)
         os.chmod(dest, 0o600)
         _register_clip(store_dir, corpus[request_id], args, dest, duration_s)
     finally:
+        if staged.exists() and not staged.is_symlink():
+            staged.unlink()
+        _unregister_staging(store_dir, staged)
         if not dest.exists():
             _unregister_pending_clip(store_dir, dest)
     print(f"Imported {dest} ({duration_s}s)")
@@ -661,7 +670,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return args.func(args)
-    except (ValueError, PermissionError, RuntimeError, subprocess.CalledProcessError) as exc:
+    except (ValueError, PermissionError, RuntimeError, OSError, subprocess.CalledProcessError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 

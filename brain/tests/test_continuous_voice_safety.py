@@ -273,7 +273,7 @@ class TestContinuousVoiceSafety(VoiceSessionFixture):
         await self.assert_no_action()
 
     async def test_no_stop_and_nahi_ruko_stop_real_voice_input_on_active_goal(self):
-        for phrase in ("no, cancel the task", "no stop", "nahi ruko", "band karo, Safari kholo"):
+        for phrase in ("no, cancel the task", "no stop", "nahi ruko", "Canopy, band karo, Safari kholo"):
             with self.subTest(phrase=phrase):
                 await self.listen()
                 goal = self.session.live.begin_goal([Subgoal("note", "find", "Notes", "Meeting on {date}")], date="Monday")

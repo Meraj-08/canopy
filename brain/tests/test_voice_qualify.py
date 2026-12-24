@@ -189,6 +189,40 @@ class VoiceQualifyKitTests(unittest.TestCase):
             self.assertFalse(orig_clip.exists())
             self.assertFalse(store.exists())
 
+    def test_failed_reimport_stages_and_preserves_previous_clip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "voice-qual"
+            wav_src = Path(tmp) / "sample.wav"
+            _write_wav(wav_src, frames=1600)
+            self.assertEqual(self.mod.main([
+                "consent", "--speaker", "speaker-a", "--agree", "--store-dir", str(store),
+            ]), 0)
+            self.assertEqual(self.mod.main([
+                "import-clip", "--speaker", "speaker-a", "--request-id", "vt-en-001",
+                "--condition", "quiet", "--wav", str(wav_src), "--store-dir", str(store),
+            ]), 0)
+            orig_clip = self.mod._clip_destination(store, "speaker-a", "reviewed", "quiet", "vt-en-001")
+            orig_bytes = orig_clip.read_bytes()
+
+            orig_copy2 = self.mod.shutil.copy2
+            def failing_copy2(src, dst, *a, **kw):
+                Path(dst).write_bytes(b"partial-corrupt")
+                raise OSError("disk full")
+            self.mod.shutil.copy2 = failing_copy2
+            try:
+                self.assertEqual(self.mod.main([
+                    "import-clip", "--speaker", "speaker-a", "--request-id", "vt-en-001",
+                    "--condition", "quiet", "--wav", str(wav_src), "--store-dir", str(store),
+                ]), 2)
+            finally:
+                self.mod.shutil.copy2 = orig_copy2
+
+            # Previous WAV must be completely intact (not truncated).
+            self.assertEqual(orig_clip.read_bytes(), orig_bytes)
+            self.assertFalse(any((store / "staging").iterdir()) if (store / "staging").exists() else False)
+            self.assertEqual(self.mod.main(["delete", "--yes", "--store-dir", str(store)]), 0)
+            self.assertFalse(store.exists())
+
     def test_interrupted_record_stages_and_cleans_up_without_orphans(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = Path(tmp) / "voice-qual"

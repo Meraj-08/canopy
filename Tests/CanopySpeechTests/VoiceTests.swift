@@ -196,7 +196,7 @@ struct VoiceTests {
             "Stop!", "कैनोपी, रुको।", "Canopy, ruko abhi.",
             "Canopy, sunna band karo.", "Canopy, stop stop.",
             "Canopy, rukiye.", "Canopy, मैं संभालता हूं।",
-            "Canopy, no stop.", "band karo, Safari kholo.",
+            "Canopy, no stop.", "Canopy, band karo, Safari kholo.",
         ] {
             #expect(ReviewedTranscript.interpret(phrase, requiresWake: true) == .stop)
         }
@@ -205,6 +205,8 @@ struct VoiceTests {
         #expect(ReviewedTranscript.interpret("Stop, I said, is the word to type.", requiresWake: false) == .draft("Stop, I said, is the word to type."))
         #expect(ReviewedTranscript.interpret("Stop, unlike save, is a short word.", requiresWake: false) == .draft("Stop, unlike save, is a short word."))
         #expect(ReviewedTranscript.interpret("Stop, open and close are the three labels.", requiresWake: false) == .draft("Stop, open and close are the three labels."))
+        #expect(ReviewedTranscript.interpret("Stop, open wide.", requiresWake: false) == .draft("Stop, open wide."))
+        #expect(ReviewedTranscript.interpret("band karo, Safari kholo.", requiresWake: false) == .draft("band karo, Safari kholo."))
     }
 
     @Test @MainActor func deviceMonitorRejectsMissingAndReplacementInput() {

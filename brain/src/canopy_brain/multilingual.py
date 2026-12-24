@@ -86,10 +86,10 @@ def _is_explicit_command_suffix(tail: str) -> bool:
 
 def is_urgent_stop(text: str, *, is_final: bool = True) -> bool:
     """Match a standalone interrupt. Longer conversational aliases require a final."""
-    command, _ = split_wake_prefix(text)
+    command, addressed = split_wake_prefix(text)
     cleaned = " ".join(command.replace("’", "'").split()).rstrip(" .,!?:।")
     match = _URGENT_STOP.fullmatch(cleaned)
-    if match is None and "," in cleaned:
+    if match is None and addressed and "," in cleaned:
         head, tail = cleaned.split(",", 1)
         if _is_explicit_command_suffix(tail):
             match = _URGENT_STOP.fullmatch(head.strip())

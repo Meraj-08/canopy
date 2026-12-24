@@ -161,11 +161,12 @@ enum SpokenInterrupt {
     }
 
     static func matches(_ transcript: String, isFinal: Bool = true) -> Bool {
-        let command = addressedText(transcript) ?? transcript
+        let addressed = addressedText(transcript)
+        let command = addressed ?? transcript
         let words = command.lowercased().replacingOccurrences(of: "’", with: "'")
             .split(whereSeparator: \.isWhitespace).joined(separator: " ")
         if matchesNormalized(words, isFinal: isFinal) { return true }
-        if let comma = words.firstIndex(of: ",") {
+        if addressed != nil, let comma = words.firstIndex(of: ",") {
             let head = String(words[..<comma])
             let tail = String(words[words.index(after: comma)...])
             if isExplicitCommandSuffix(tail) {

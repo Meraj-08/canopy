@@ -214,7 +214,7 @@ class VoiceIntentSafetyTests(unittest.TestCase):
             ("Chhodo", "hinglish"),
             ("Main sambhalta hun", "hinglish"),
             ("Nahi ruko", "hinglish"),
-            ("Band karo, Safari kholo", "hinglish"),
+            ("Canopy, band karo, Safari kholo", "hinglish"),
         ):
             with self.subTest(stop=text):
                 res = classify_utterance(text, UNKNOWN)
@@ -233,6 +233,8 @@ class VoiceIntentSafetyTests(unittest.TestCase):
             "Stop, I said, is the word to type.",
             "Stop, unlike save, is a short word.",
             "Stop, open and close are the three labels.",
+            "Stop, open wide.",
+            "Band karo, Safari kholo.",
         ):
             with self.subTest(stop_near_miss=near_miss):
                 self.assertNotEqual(classify_utterance(near_miss, PUSH).kind, Intent.URGENT_STOP)
