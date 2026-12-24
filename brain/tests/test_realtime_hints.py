@@ -46,6 +46,11 @@ from canopy_brain.realtime import (
 from canopy_brain.realtime.gemini_live import GeminiLiveClient
 from canopy_brain.server import CanopyBrainServer
 
+if __package__:
+    from . import test_000_no_real_keys  # noqa: F401
+else:
+    import test_000_no_real_keys  # noqa: F401
+
 
 class _LoopbackGeminiFixture:
     """Real loopback WebSocket server speaking Gemini Live BidiGenerateContent JSON."""
@@ -567,6 +572,7 @@ class TestServerRealtimeHintsIntegration(unittest.IsolatedAsyncioTestCase):
 
     observation = {"active_app": "test.fixture", "scope_id": "33333333-3333-3333-3333-333333333333",
                    "window_id": 7, "display_id": 1, "screen_authorized": True,
+                   "sharing": {c: {"pictures": True} for c in ("google", "openai")},
                    "scan_status": "complete", "elements": []}
     screen_start = {"explicit_consent": True, "allow_cloud": True, "allow_screen_frames": True}
 
@@ -577,7 +583,30 @@ class TestServerRealtimeHintsIntegration(unittest.IsolatedAsyncioTestCase):
         await ws.send(Envelope("ax.elements", self.observation, session=sid).to_json())
         await ws.send(Envelope("realtime.hints.start", self.screen_start, session=sid).to_json())
         for state in ("connecting", "ready"):
-            self.assertEqual((await self.receive(ws)).data["state"], state)
+            await self.expect_state(ws, state)
+
+    async def expect_state(self, ws, state):
+        message = await self.receive(ws)
+        self.assertEqual((message.type, message.data.get("state")), ("realtime.state", state), message.data)
+        return message
+
+    async def test_pictures_follow_the_company_choice(self):
+        for sharing in (None, {"google": {"text": True}}, {"openai": {"pictures": True}}):
+            async with _loopback_connect(self.url) as ws:
+                sid, _ = await self._create_session(ws)
+                await ws.send(Envelope("ax.elements", {**self.observation, "sharing": sharing}, session=sid).to_json())
+                await ws.send(Envelope("realtime.hints.start", self.screen_start, session=sid).to_json())
+                self.assertEqual((await self.receive(ws)).data["code"], "capture_blocked")
+
+    async def test_turning_pictures_off_stops_running_hints(self):
+        self.fx.script.clear()
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fixture"}):
+            async with _loopback_connect(self.url) as ws:
+                sid, _ = await self._create_session(ws)
+                await self.start_screen(ws, sid)
+                await ws.send(Envelope("ax.elements", {**self.observation, "sharing": {}}, session=sid).to_json())
+                stopped = await self.expect_state(ws, "stopped")
+                self.assertEqual(stopped.data["reason"], "sharing_off")
 
     async def test_production_withholds_unverified_live_media(self):
         self.server.realtime_hints_connector = None
@@ -729,6 +758,7 @@ class TestServerRealtimeHintsIntegration(unittest.IsolatedAsyncioTestCase):
                             "window_id": 7,
                             "display_id": 1,
                             "screen_authorized": True, "scan_status": "complete",
+                            "sharing": {c: {"pictures": True} for c in ("google", "openai")},
                             "elements": [],
                         },
                         session=sid,

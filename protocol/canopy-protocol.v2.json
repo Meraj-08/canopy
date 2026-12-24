@@ -92,6 +92,8 @@
         "ax.invalidated",
         "ax.query",
         "ax.result",
+        "ax.text.pending",
+        "ax.text.confirm",
         "observation.ready",
         "observation.held",
         "computer.commands",

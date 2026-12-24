@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 import time
+from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
@@ -18,7 +19,7 @@ from .decision_adapters import DecisionConfig, Question, RiskChoice, ask
 from .egress import EgressPolicy
 from .guardrails import PrivacyShieldScrubber, normalize_obfuscated_text
 from .multilingual import correction_date, is_urgent_stop
-from .providers import BudgetExceededError, BudgetGuard
+from .providers import BudgetExceededError, BudgetGuard, SharingOffError
 from .safety import PrivacyShield
 
 
@@ -60,8 +61,8 @@ HIGH_RISK_TEXT_RE = re.compile(
 )
 
 
+# Never add IS_FOR_ME. Speech that may not be meant for Pip is only judged on this Mac.
 _QUESTIONS = {
-    DecisionKind.IS_FOR_ME: Question("is_for_me", "Is this speech a request directed at Canopy, not side talk?"),
     DecisionKind.IS_RISKY: Question("is_risky", "Classify the potential impact of this action.", risk_choice=True),
     DecisionKind.IS_PLAN_STALE: Question(
         "is_plan_stale", "Is the plan too old to act on safely despite matching local checks? "
@@ -100,6 +101,8 @@ def _drift(context: dict) -> int:
 
 def _projection(kind: DecisionKind, context: dict, privacy: PrivacyShield) -> str:
     """Explicit projection only. Never serialize the caller's context or command arguments."""
+    if kind not in _QUESTIONS:
+        raise ValueError("Only decided on this Mac")
     if kind == DecisionKind.IS_PLAN_STALE:
         if "plan_age_ms" in context:
             age = context["plan_age_ms"]
@@ -112,8 +115,6 @@ def _projection(kind: DecisionKind, context: dict, privacy: PrivacyShield) -> st
     if kind == DecisionKind.IS_RISKY:
         action = CommandKind(_text(context, "line").split(maxsplit=1)[0].lower()).value
         fields = {"action": action, "element_label": _text(context, "element_label")}
-    elif kind == DecisionKind.IS_FOR_ME:
-        fields = {"transcript": _text(context, "transcript")}
     elif kind == DecisionKind.VERIFY_EVIDENCE:
         fields = {"expected": _text(context, "expect"), "observed": _text(context, "actual")}
     elif "expected" in context:
@@ -138,13 +139,16 @@ class DecisionEngine:
 
     def __init__(self, backend: str | DecisionConfig = "local", *, budget: BudgetGuard | None = None,
                  egress: EgressPolicy | None = None, privacy: PrivacyShield | None = None,
-                 transport: httpx.AsyncBaseTransport | None = None) -> None:
+                 transport: httpx.AsyncBaseTransport | None = None,
+                 sharing: Callable[[], bool] | None = None) -> None:
         self.config = backend if isinstance(backend, DecisionConfig) else DecisionConfig(backend)
         self.backend = self.config.backend
         self.budget = budget
         self.egress = egress
         self.privacy = privacy or PrivacyShield()
         self.transport = transport
+        # Whether an online model may get names and text right now. Asked again just before sending.
+        self.sharing = sharing
 
     async def decide(self, kind: DecisionKind, context: dict[str, Any]) -> Decision:
         t0 = time.perf_counter()
@@ -165,7 +169,7 @@ class DecisionEngine:
             local, confidence, reason = self._local(kind, context)
         except ValueError:
             return result(caution, 1.0, "invalid_context")
-        if (self.backend == "local" or local == caution
+        if (self.backend == "local" or kind not in _QUESTIONS or local == caution
                 or reason in {"urgent_stop", "date_correction"}):
             return result(local, confidence, reason)
 
@@ -182,7 +186,9 @@ class DecisionEngine:
             data = _projection(kind, context, self.privacy)
             await asyncio.sleep(0)  # Let already queued Stop/cancellation win before dispatch.
             answer = await ask(self.config, _QUESTIONS[kind], data, budget=self.budget, egress=self.egress,
-                               privacy=self.privacy, transport=self.transport)
+                               privacy=self.privacy, transport=self.transport, allowed=self.sharing)
+        except SharingOffError:
+            return result(caution, 1.0, "sharing_off")
         except BudgetExceededError:
             return result(caution, 1.0, "decision_budget_exhausted")
         except (TimeoutError, httpx.TimeoutException):
