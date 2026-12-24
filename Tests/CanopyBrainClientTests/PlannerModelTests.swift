@@ -3,16 +3,6 @@ import Testing
 @testable import CanopyBrainClient
 
 struct PlannerModelTests {
-    @Test func migratedChainsNeverMoveFromAPlanToAKey() {
-        for route in ["codex-app-server", "codex-acp", "grok-acp", "antigravity-acp"] {
-            let plan = route + ":chat"
-            #expect(PlannerModelSelection.runtimeChain(plan + ",openai:paid") == plan)
-        }
-        #expect(PlannerModelSelection.runtimeChain("fake:demo,anthropic:paid") == "")
-        #expect(PlannerModelSelection.runtimeChain("claude-code:plan,anthropic:paid") == "")
-        #expect(PlannerModelSelection.runtimeChain("ollama:chat:7b,fake:demo") == "ollama:chat:7b")
-    }
-
     @Test func statusReportChecksVersionAndRouteAndDiscardsRawDetail() throws {
         let json = Data(#"{"schema_version":1,"route_id":"codex-acp","code":"ok","detail":"ignored","models":[{"id":"model-a","capabilities":["text"]}],"quota_available":true,"no_paid_fallback":true}"#.utf8)
         let report = try PlannerProviderReport.decode(json, for: "codex-acp")

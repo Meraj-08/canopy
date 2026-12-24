@@ -63,6 +63,21 @@ _NAMES = {
     "grok-acp": "Grok", "claude-code": "Claude Code",
 }
 _CHECKABLE = set(_NAMES) - {"claude-code"}
+_CHECK_TIMEOUT = 45
+
+
+def plan_isolation_verified(route_id: str) -> bool:
+    """Require positive evidence before either account discovery or inference."""
+    return False
+
+
+def _tools_unverified(row: Connection) -> Connection:
+    return row.status("tools_unverified",
+                      f"Canopy can't yet confirm that {row.name}'s own tools are off")
+
+
+def _timed_out(row: Connection) -> Connection:
+    return row.status("timeout", f"The check for {row.name} timed out. Try again.")
 
 
 def _model_id(value: object) -> bool:
@@ -93,7 +108,9 @@ async def _local(route: Route, verified: Sequence[str], env: dict[str, str]) -> 
         entries = payload["data"]
         if any(not isinstance(item, dict) or not _model_id(item.get("id")) for item in entries):
             raise ValueError
-    except (TimeoutError, httpx.HTTPError):
+    except (TimeoutError, httpx.TimeoutException):
+        return _timed_out(row)
+    except httpx.HTTPError:
         if not installed:
             return row.status("not_installed", f"Canopy couldn’t find {name}. Install it or start its server.")
         return row.status("offline", f"Start the {name} server and try again.")
@@ -238,10 +255,12 @@ async def _subscription(route: Route, check: str | None, managed: bool, env: dic
         if route.id == "antigravity-acp" and shutil.which("gemini", path=env["PATH"]):
             return row.status("unsupported", "Gemini CLI detected. Install Antigravity to connect through Google.")
         return row.status("not_installed", f"Install {row.name} to connect.")
+    if not plan_isolation_verified(route.id):
+        return _tools_unverified(row)
     if route.id != check:
         return row.status("consent_required", f"Allow a status check with {row.recipient}.")
     try:
-        async with asyncio.timeout(10):
+        async with asyncio.timeout(_CHECK_TIMEOUT):
             if route.id == "codex-app-server":
                 adapter = codex.make_adapter(row.route_id, binary_path=binary, base_env=env)
                 return await _plan(row, adapter, managed)
@@ -271,6 +290,10 @@ async def _subscription(route: Route, check: str | None, managed: bool, env: dic
             adapter = agy.make_adapter(binary=binary, env=env, command_runner=observed)
             return await _plan(row, adapter, managed, snapshot.group_availability)
     except subscription.SubscriptionError as error:
+        if error.code == "tools_unverified":
+            return _tools_unverified(row)
+        if error.code in {"timeout", "auth_timeout"}:
+            return _timed_out(row)
         if error.code == "key_override_unknown":
             return row.status("model_unverified", "Grok has a custom settings file. Canopy can’t use this plan because the file may contain a paid API key.")
         if error.code == "auth_required":
@@ -279,7 +302,9 @@ async def _subscription(route: Route, check: str | None, managed: bool, env: dic
             return row.status("limit_reached", f"{row.name} usage limit reached.")
         if error.code == "unsupported":
             return row.status("wrong_version", f"Update {row.name} and try again.")
-    except (TimeoutError, OSError):
+    except TimeoutError:
+        return _timed_out(row)
+    except OSError:
         pass
     except Exception:
         return row.status("unknown", f"Couldn’t verify {row.name}. Check its version and try again.")

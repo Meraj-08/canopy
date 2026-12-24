@@ -37,30 +37,6 @@ public struct PlannerModelSelection: Codable, Equatable, Hashable, Sendable {
         self.init(routeID: route, modelID: model)
     }
 
-    /// Strip retired simulation entries in memory. Preserve custom model IDs and order.
-    public static func runtimeChain(_ saved: String?) -> String {
-        let specs = (saved ?? "").split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        // Fallbacks behind a retired primary were never chosen as the model.
-        // An independent explicit preference is resolved before this chain.
-        guard specs.first.map(isRetired) != true else { return "" }
-        var chain = [String]()
-        for spec in specs where !isRetired(spec) {
-            guard let model = Self(providerSpec: spec) else { break }
-            if model.routeID == "claude-code" { break }
-            chain.append(spec)
-            // A failed plan must stop the chain, even for migrated settings.
-            if ModelAccountCheck(rawValue: model.routeID) != nil || model.routeID == "codex-acp" { break }
-        }
-        return chain.joined(separator: ",")
-    }
-
-    public static func isRetired(_ spec: String) -> Bool {
-        spec.split(separator: ":", maxSplits: 1).first?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "fake"
-    }
-
     public var providerSpec: String { "\(routeID):\(modelID)" }
 }
 

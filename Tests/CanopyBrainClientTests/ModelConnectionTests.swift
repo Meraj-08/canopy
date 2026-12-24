@@ -97,8 +97,10 @@ struct ModelConnectionTests {
         #expect(report.working == nil)
         #expect(report.connections.first?.keyStored == true)
         let model = PlannerModelSelection(routeID: "anthropic", modelID: "chat")
+        let revision = UUID()
         let checked = try ModelConnectionReport(data: Data(wire.utf8), request: request,
-                                                answered: ModelReplyProof(model: model, sessionID: session), sessionID: session)
+                                                answered: ModelReplyProof(model: model, sessionID: session, keyRevision: revision),
+                                                sessionID: session, keyRevision: revision)
         #expect(checked.working == model)
         #expect(checked.recommended == nil)
     }
@@ -109,11 +111,12 @@ struct ModelConnectionTests {
         let request = ConnectionRequest(check_online: nil, managed_billing: false, stored_keys: ["openai-api": true],
                                         verified_local: [:], saved_api_model: "openai:chat")
         let model = PlannerModelSelection(routeID: "openai", modelID: "chat")
-        let proof = ModelReplyProof(model: model, sessionID: session)
-        let other = ModelReplyProof(model: .init(routeID: "openai", modelID: "other"), sessionID: session)
-        for evidence in [nil, other, ModelReplyProof(model: model, sessionID: UUID()), proof] {
+        let revision = UUID()
+        let proof = ModelReplyProof(model: model, sessionID: session, keyRevision: revision)
+        let other = ModelReplyProof(model: .init(routeID: "openai", modelID: "other"), sessionID: session, keyRevision: revision)
+        for evidence in [nil, other, ModelReplyProof(model: model, sessionID: UUID(), keyRevision: revision), proof] {
             let report = try ModelConnectionReport(data: Data(wire.utf8), request: request,
-                                                   answered: evidence, sessionID: session)
+                                                   answered: evidence, sessionID: session, keyRevision: revision)
             #expect(report.working == (evidence == proof ? model : nil))
         }
     }
@@ -190,6 +193,19 @@ extension ModelConnectionTests {
         process.waitUntilExit()
         #expect(throws: ModelConnectionError.helperUnavailable) {
             try ModelConnectionService.send(Data("{}".utf8), to: input.fileHandleForWriting)
+        }
+    }
+
+    @Test func helperDeadlineIsNotAnUnavailableRuntime() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let launcher = root.appending(path: ".venv/bin/python3")
+        try FileManager.default.createDirectory(at: launcher.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("#!/bin/sh\nexec /bin/sleep 10\n".utf8).write(to: launcher)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: launcher.path)
+        await #expect(throws: ModelConnectionError.timedOut) {
+            _ = try await ModelConnectionService.run(["check": true], root: root,
+                                                      module: "canopy_brain.connections", timeout: 0.2)
         }
     }
 

@@ -35,7 +35,7 @@ struct SelectedReplyKeyTests {
           *) expected="::" ;;
         esac
         [ "$OPENAI_API_KEY:$ANTHROPIC_API_KEY:$GEMINI_API_KEY" = "$expected" ] || exit 3
-        /usr/bin/sed 's/^{/{"schema_version":1,"code":"answered",/' input
+        /usr/bin/sed 's/^{/{"schema_version":1,"code":"answered","reserved_usd":0.001,/' input
         """#.utf8).write(to: python)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: python.path)
         return root
@@ -64,6 +64,45 @@ struct SelectedReplyKeyTests {
             _ = try await key.check()
         }
         #expect(store.reads == [account.rawValue])
+    }
+
+    @Test func changedKeysInvalidateProofEvenWhenPresenceIsUnchanged() async throws {
+        let root = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = UUID(), store = InMemorySecretStore()
+        let model = PlannerModelSelection(routeID: "openai", modelID: "chat")
+        let account = "OPENAI_API_KEY"
+        try store.setSecret("fixture-value", for: account)
+        func check() async throws -> ModelReplyProof {
+            let key = try #require(SelectedReplyKey(repoRoot: root, model: model, sessionID: session,
+                localOnly: false, consent: consent(model, "OpenAI"), remainingUSD: 1, secrets: store))
+            return try await key.check()
+        }
+        func working(_ proof: ModelReplyProof) throws -> PlannerModelSelection? {
+            let request = ConnectionRequest(check_online: nil, managed_billing: false,
+                stored_keys: ["openai-api": true], verified_local: [:], saved_api_model: model.providerSpec)
+            let wire = #"{"schema_version":1,"state":"no_model","connections":[{"route_id":"openai-api","name":"OpenAI API","recipient":"OpenAI","local":false,"key_stored":true,"usable":false,"code":"key_unverified","detail":"Key saved","models":["chat"]}]}"#
+            return try ModelConnectionReport(data: Data(wire.utf8), request: request, answered: proof,
+                sessionID: session, keyRevision: store.keyRevision(for: account)).working
+        }
+        let first = try await check()
+        #expect(first.reservedUSD == 0.001)
+        #expect(try working(first) == model)
+        try store.setSecret("unrelated", for: "GEMINI_API_KEY")
+        #expect(try working(first) == model)
+        let pending = try #require(SelectedReplyKey(repoRoot: root, model: model, sessionID: session,
+            localOnly: false, consent: consent(model, "OpenAI"), remainingUSD: 1, secrets: store))
+        try store.setSecret("replacement", for: account)
+        await #expect(throws: ModelReplyCheckError.rejected("auth_required")) {
+            _ = try await pending.check()
+        }
+        #expect(try working(first) == nil)
+        try store.deleteSecret(for: account)
+        #expect(try working(first) == nil)
+        try store.setSecret("fixture-value", for: account)
+        #expect(try working(first) == nil)
+        let second = try await check()
+        #expect(try working(second) == model)
     }
 
     @Test func deniedOrRevokedNeverLaunches() async throws {

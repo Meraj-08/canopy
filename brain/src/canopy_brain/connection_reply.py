@@ -11,7 +11,7 @@ from uuid import UUID
 import httpx
 
 from . import providers as p
-from .connections import _model_id
+from . import connections
 from .egress.catalog import UNAVAILABLE
 from .egress.policy import EgressPolicy, LOCAL_VENDORS
 from .subscription import SubscriptionError
@@ -53,7 +53,7 @@ def _text(spec: p.ProviderSpec, data: dict) -> str:
     return message["content"]
 
 
-async def _http_reply(adapter, transport) -> str:
+async def _http_reply(adapter, transport, result: dict, reserved_usd: float) -> str:
     spec = adapter.spec
     url = adapter.endpoint_url()
     if spec.vendor not in LOCAL_VENDORS and not adapter.api_key():
@@ -68,7 +68,11 @@ async def _http_reply(adapter, transport) -> str:
         payload["max_completion_tokens" if "max_completion_tokens" in payload else "max_tokens"] = 64
     adapter.egress.validate_url(url, vendor=spec.vendor)
     headers["Accept-Encoding"] = "identity"
-    async with httpx.AsyncClient(transport=transport, follow_redirects=False, trust_env=False) as client:
+    async with httpx.AsyncClient(transport=transport, follow_redirects=False, trust_env=False,
+                                 timeout=connections._CHECK_TIMEOUT) as client:
+        # Once dispatch is attempted even a transport failure can be billable.
+        if reserved_usd:
+            result["reserved_usd"] = reserved_usd
         async with client.stream("POST", url, headers=headers, json=payload) as response:
             response.raise_for_status()
             if response.status_code != 200 or response.headers.get("content-encoding", "identity") != "identity":
@@ -89,12 +93,15 @@ async def check(request: dict, *, transport=None) -> dict:
             UUID(request[field])
             result[field] = request[field]
         spec = p.parse_provider_spec(request["model"])
-        if spec.full_name != request["model"] or not _model_id(spec.model):
+        if spec.full_name != request["model"] or not connections._model_id(spec.model):
             return result
         result["model"] = spec.full_name
         local = spec.vendor in LOCAL_VENDORS
         if spec.full_name in UNAVAILABLE or (not local and spec.vendor not in _RECIPIENTS):
             return dict(result, code="unsupported")
+        if spec.vendor in p.subscription.SUBSCRIPTION_ROUTES and not connections.plan_isolation_verified(spec.vendor):
+            return dict(result, code="tools_unverified")
+        reserved_usd = 0.0
         if local:
             if request.get("verified_local") is not True or "cloud" in spec.model.lower():
                 return dict(result, code="local_unverified")
@@ -114,26 +121,28 @@ async def check(request: dict, *, transport=None) -> dict:
                     return dict(result, code="budget_exceeded")
                 budget = p.BudgetGuard(max_usd=limit)
                 budget.check_before_call()
-                budget.reserve(spec.vendor, 512, 64, model=spec.model)
+                reserved_usd = budget.reserve(spec.vendor, 512, 64, model=spec.model).reserved_usd
 
         adapter = p.build_adapter(spec, egress=EgressPolicy(local_only_mode=local))
-        async with asyncio.timeout(15):
+        async with asyncio.timeout(connections._CHECK_TIMEOUT):
             if isinstance(adapter, p.SubscriptionPlannerAdapter):
                 # The adapter verifies quota and pins the exact model on this connection.
                 reply = await adapter.plan(prompt=_PROMPT, system=_SYSTEM, frame=None,
                                            before_prompt=lambda: None, allow_cloud=True, managed_billing=True)
             else:
-                reply = await _http_reply(adapter, transport)
+                reply = await _http_reply(adapter, transport, result, reserved_usd)
         return dict(result, code="answered" if reply.strip() == _EXPECTED else "unverified")
     except SubscriptionError as exc:
         code = exc.code if exc.code in {"quota_exhausted", "quota_unknown", "auth_required",
-                                        "billing_unverified", "key_override_unknown"} else "unverified"
+                                        "billing_unverified", "key_override_unknown", "tools_unverified", "timeout"} else "unverified"
     except p.BudgetExceededError:
         code = "budget_exceeded"
     except httpx.HTTPStatusError as exc:
         code = {401: "auth_required", 403: "auth_required", 429: "quota_exhausted"}.get(
             exc.response.status_code, "unverified")
-    except (TimeoutError, httpx.TransportError):
+    except (TimeoutError, httpx.TimeoutException):
+        code = "timeout"
+    except httpx.TransportError:
         code = "offline"
     except p.UnexpectedToolCallError:
         code = "unverified"

@@ -7,6 +7,28 @@ public protocol SecretStoring: Sendable {
     func getSecret(for account: String) throws -> String?
     func deleteSecret(for account: String) throws
     func configuredAccounts(_ accounts: [String]) -> [String]
+    func keyRevision(for account: String) -> UUID?
+}
+
+public extension SecretStoring {
+    /// Stores without revision tracking cannot attest that a proof is current.
+    func keyRevision(for account: String) -> UUID? { nil }
+}
+
+/// Proofs are session-only. All handles to the same Keychain service share
+/// invalidations, without persisting a fingerprint or reading the key.
+private final class KeyRevisions: @unchecked Sendable {
+    private let lock = NSLock()
+    private var versions: [String: [String: UUID]] = [:]
+
+    func revision(service: String, account: String, changed: Bool = false) -> UUID {
+        lock.withLock {
+            if !changed, let version = versions[service]?[account] { return version }
+            let version = UUID()
+            versions[service, default: [:]][account] = version
+            return version
+        }
+    }
 }
 
 public enum KeychainError: Error, LocalizedError, Sendable, Equatable {
@@ -23,7 +45,16 @@ public enum KeychainError: Error, LocalizedError, Sendable, Equatable {
 
 /// Stores provider API keys securely in the user's macOS login Keychain (never written to disk files).
 public struct KeychainStore: SecretStoring, Sendable {
+    private static let revisions = KeyRevisions()
     public let service: String
+
+    public func keyRevision(for account: String) -> UUID? {
+        Self.revisions.revision(service: service, account: account)
+    }
+
+    private func invalidate(_ account: String) {
+        _ = Self.revisions.revision(service: service, account: account, changed: true)
+    }
 
     public init(service: String = "com.canopy.brain.apikeys") {
         self.service = service
@@ -38,13 +69,14 @@ public struct KeychainStore: SecretStoring, Sendable {
         ]
         let update = [kSecValueData as String: data]
         let updated = SecItemUpdate(query as CFDictionary, update as CFDictionary)
-        if updated == errSecSuccess { return }
+        if updated == errSecSuccess { invalidate(account); return }
         guard updated == errSecItemNotFound else { throw KeychainError.unhandledStatus(updated) }
         var addQuery = query
         addQuery[kSecValueData as String] = data
         addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         let status = SecItemAdd(addQuery as CFDictionary, nil)
         guard status == errSecSuccess else { throw KeychainError.unhandledStatus(status) }
+        invalidate(account)
     }
 
     public func getSecret(for account: String) throws -> String? {
@@ -75,6 +107,7 @@ public struct KeychainStore: SecretStoring, Sendable {
         guard status == errSecSuccess || status == errSecItemNotFound else {
             throw KeychainError.unhandledStatus(status)
         }
+        invalidate(account)
     }
 
     /// nil means access was denied or the Keychain could not answer without UI.
@@ -116,11 +149,19 @@ public struct KeychainStore: SecretStoring, Sendable {
 public final class InMemorySecretStore: SecretStoring, @unchecked Sendable {
     private let lock = NSLock()
     private var storage: [String: String] = [:]
+    private var revisions: [String: UUID] = [:]
+
+    public func keyRevision(for account: String) -> UUID? {
+        lock.withLock { revisions[account] }
+    }
 
     public init() {}
 
     public func setSecret(_ value: String, for account: String) throws {
-        lock.withLock { storage[account] = value }
+        lock.withLock {
+            storage[account] = value
+            revisions[account] = UUID()
+        }
     }
 
     public func getSecret(for account: String) throws -> String? {
@@ -128,7 +169,10 @@ public final class InMemorySecretStore: SecretStoring, @unchecked Sendable {
     }
 
     public func deleteSecret(for account: String) throws {
-        lock.withLock { _ = storage.removeValue(forKey: account) }
+        lock.withLock {
+            storage[account] = nil
+            revisions[account] = nil
+        }
     }
 
     public func configuredAccounts(_ accounts: [String]) -> [String] {

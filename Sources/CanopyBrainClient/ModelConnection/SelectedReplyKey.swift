@@ -1,7 +1,7 @@
 import Foundation
 
-/// One Use approval for a fixed test sentence. Revoke on selection, privacy
-/// or session change. Never authorizes subsequent task requests.
+/// One Use approval for a fixed test sentence. Revoke on selection, privacy,
+/// key replacement, deletion or session change. Never authorizes subsequent task requests.
 public final class SelectedReplyKey: @unchecked Sendable {
     private let lock = NSLock()
     private var consumed = false
@@ -9,6 +9,7 @@ public final class SelectedReplyKey: @unchecked Sendable {
     private let session: UUID
     private let model: PlannerModelSelection
     private let account: ModelReplyAccount
+    private let approvedRevision: UUID?
     private let secrets: any SecretStoring
     private let root: URL
     private let consent: ModelReplyConsent
@@ -31,6 +32,7 @@ public final class SelectedReplyKey: @unchecked Sendable {
         self.model = model
         self.account = account
         self.secrets = secrets
+        self.approvedRevision = secrets.keyRevision(for: account.rawValue)
     }
 
     public func revoke() {
@@ -42,7 +44,9 @@ public final class SelectedReplyKey: @unchecked Sendable {
     }
 
     public func check() async throws -> ModelReplyProof {
-        let service = ModelReplyCheckService(repoRoot: root, configureAPI: configureAPI)
+        let service = ModelReplyCheckService(repoRoot: root, keyRevision: { [secrets] in
+            secrets.keyRevision(for: $0)
+        }, configureAPI: configureAPI)
         try lock.withLock {
             guard !revoked, !consumed, active == nil else { throw ModelReplyCheckError.rejected("auth_required") }
             active = service
@@ -67,7 +71,9 @@ public final class SelectedReplyKey: @unchecked Sendable {
             }
             // A slow store lookup must not block revocation. Never propagate
             // store errors or include account values in diagnostics.
-            guard let key = try? secrets.getSecret(for: account.rawValue),
+            guard approvedRevision == secrets.keyRevision(for: account.rawValue),
+                  let key = try? secrets.getSecret(for: account.rawValue),
+                  approvedRevision == secrets.keyRevision(for: account.rawValue),
                   !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   !key.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
             else { throw denied }

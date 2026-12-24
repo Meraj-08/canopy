@@ -23,7 +23,9 @@ struct ModelReplyCheckTests {
         esac
         [ "$OPENAI_API_KEY:$ANTHROPIC_API_KEY:$GEMINI_API_KEY" = "$expected" ] || exit 3
         [ ! -f delay ] || exec /bin/sleep 5
-        /usr/bin/sed -e 's/^{/{"schema_version":1,"code":"answered",/' -f edits input
+        amount=0
+        [ "$expected" = "::" ] || amount=0.001
+        /usr/bin/sed -e 's/^{/{"schema_version":1,"reserved_usd":'"$amount"',"code":"answered",/' -f edits input
         """#
         try Data(script.utf8).write(to: launcher)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: launcher.path)
@@ -85,6 +87,26 @@ struct ModelReplyCheckTests {
             #expect(proof.model == model)
             let input = try String(contentsOf: root.appendingPathComponent("input"), encoding: .utf8)
             #expect(!input.contains("max_usd"))
+        }
+    }
+
+    @Test func reservationAndFailureStatusReachTheHost() async throws {
+        let root = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = ModelReplyCheckService(repoRoot: root) { request, supply in try supply(request, "one") }
+        let model = PlannerModelSelection(routeID: "openai", modelID: "chat")
+        for code in ["timeout", "offline", "unverified"] {
+            try Data("s/answered/\(code)/\n".utf8).write(to: root.appendingPathComponent("edits"))
+            await #expect(throws: ModelReplyCheckError.rejected(code, reservedUSD: 0.001)) {
+                _ = try await service.check(model, sessionID: UUID(), localOnly: false, consent: approval(model, "OpenAI"))
+            }
+        }
+        try Data("s/answered/tools_unverified/\n".utf8).write(to: root.appendingPathComponent("edits"))
+        let refusal = ModelReplyCheckError.toolsUnverified(.codex)
+        #expect(refusal.code == "tools_unverified")
+        #expect(refusal.localizedDescription == "Canopy can't yet confirm that Codex's own tools are off")
+        await #expect(throws: refusal) {
+            _ = try await service.check(online, sessionID: UUID(), localOnly: false, consent: approval(online, "OpenAI"))
         }
     }
 

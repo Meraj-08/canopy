@@ -4,16 +4,24 @@ import Foundation
 public actor ModelConnectionService {
     public nonisolated let sessionID: UUID
     private let root: URL
+    private let keyRevision: @Sendable (String) -> UUID?
     private let presence: @Sendable (String) -> Bool?
     private var active: Task<ModelConnectionReport, Error>?
     private var revision = 0
 
-    public init(repoRoot: URL, sessionID: UUID = UUID(), presence: @escaping @Sendable (String) -> Bool? = {
-        KeychainStore().containsAccount($0)
-    }) {
+    public init(repoRoot: URL, sessionID: UUID = UUID(),
+                presence: @escaping @Sendable (String) -> Bool? = { KeychainStore().containsAccount($0) }) {
+        self.init(repoRoot: repoRoot, sessionID: sessionID,
+                  keyRevision: { KeychainStore().keyRevision(for: $0) }, presence: presence)
+    }
+
+    public init(repoRoot: URL, sessionID: UUID = UUID(),
+                keyRevision: @escaping @Sendable (String) -> UUID?,
+                presence: @escaping @Sendable (String) -> Bool?) {
         self.sessionID = sessionID
         root = repoRoot
         self.presence = presence
+        self.keyRevision = keyRevision
     }
 
     public func cancel() {
@@ -33,7 +41,7 @@ public actor ModelConnectionService {
     ) async throws -> ModelConnectionReport {
         cancel()
         let generation = revision
-        let task = Task.detached(priority: .userInitiated) { [root, presence, sessionID] in
+        let task = Task.detached(priority: .userInitiated) { [root, presence, sessionID, keyRevision] in
             try Task.checkCancellation()
             _ = try Self.runtimePlan(root: root)
             let accounts = ["openai-api": "OPENAI_API_KEY", "anthropic-api": "ANTHROPIC_API_KEY",
@@ -49,7 +57,9 @@ public actor ModelConnectionService {
             let data = try await Self.run(request, root: root, module: "canopy_brain.connections")
             try Task.checkCancellation()
             do {
-                return try ModelConnectionReport(data: data, request: request, answered: answered, sessionID: sessionID)
+                let account = answered.flatMap { ModelReplyAccount(provider: $0.model.routeID) }
+                return try ModelConnectionReport(data: data, request: request, answered: answered,
+                                                 sessionID: sessionID, keyRevision: account.flatMap { keyRevision($0.rawValue) })
             } catch {
                 throw ModelConnectionError.invalidReport
             }
@@ -97,7 +107,7 @@ public actor ModelConnectionService {
     static func run<Request: Encodable & Sendable>(
         _ request: Request, root: URL, module: String,
         authorization: ModelReplyAuthorization? = nil,
-        configureAPI: ModelReplyCheckService.ConfigureAPI? = nil
+        configureAPI: ModelReplyCheckService.ConfigureAPI? = nil, timeout: TimeInterval = 55
     ) async throws -> Data {
         let input = try JSONEncoder().encode(request)
         guard input.count <= 65536 else { throw ModelConnectionError.requestTooLarge }
@@ -151,7 +161,8 @@ public actor ModelConnectionService {
             }
         }
         let deadline = DispatchWorkItem(block: stop)
-        DispatchQueue.global().asyncAfter(deadline: .now() + 20, execute: deadline)
+        let expires = DispatchTime.now() + timeout
+        DispatchQueue.global().asyncAfter(deadline: expires, execute: deadline)
         defer {
             deadline.cancel()
             stop()
@@ -168,6 +179,7 @@ public actor ModelConnectionService {
             }
             process.waitUntilExit()
             try Task.checkCancellation()
+            guard DispatchTime.now() < expires else { throw ModelConnectionError.timedOut }
             guard process.terminationStatus == 0, !data.isEmpty else { throw ModelConnectionError.helperUnavailable }
             return data
         } onCancel: { stop() }

@@ -77,6 +77,38 @@ class Reply(unittest.IsolatedAsyncioTestCase):
         self.make.assert_not_called()
         self.assertFalse(self.calls)
 
+    async def test_unverified_plans_do_not_start_any_adapter(self):
+        for route, recipient in [("codex-app-server", "OpenAI"), ("grok-acp", "xAI"),
+                                 ("antigravity-acp", "Google")]:
+            result = await self.check(request(route + ":chat", recipient))
+            self.assertEqual(result["code"], "tools_unverified")
+            self.assertNotIn("reserved_usd", result)
+        self.make.assert_not_called()
+        self.assertFalse(self.calls)
+
+    async def test_api_reservation_survives_failed_or_timed_out_reply(self):
+        req = request(OPENAI_PLANNER)
+        self.assertNotIn("reserved_usd", await self.check(req))
+        with patch.object(r.p.BaseAdapter, "api_key", return_value="fixture"):
+            self.reply = httpx.Response(200, json=response(OPENAI_PLANNER.split(":")[1]))
+            success = await self.check(req)
+            self.assertEqual(success["code"], "answered")
+            amount = success["reserved_usd"]
+            self.assertGreater(amount, 0)
+            self.assertLessEqual(amount, req["consent"]["max_usd"])
+            self.reply = httpx.Response(429)
+            failure = await self.check(req)
+            self.assertEqual(failure["code"], "quota_exhausted")
+            self.assertEqual(failure["reserved_usd"], amount)
+
+            def timeout(_):
+                raise httpx.ReadTimeout("private")
+            expired = await r.check(req, transport=httpx.MockTransport(timeout))
+            self.assertEqual(expired["code"], "timeout")
+            self.assertEqual(expired["reserved_usd"], amount)
+            self.assertNotIn("private", str(expired))
+
+    @patch.object(r.connections, "plan_isolation_verified", lambda _: True)
     async def test_all_plans_require_company_consent_and_never_try_saved_keys(self):
         with patch.object(r.p.BaseAdapter, "api_key", return_value="saved") as key:
             for route, recipient in [("codex-app-server", "OpenAI"), ("grok-acp", "xAI"),
@@ -119,6 +151,7 @@ class Reply(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await self.check(request(model, recipient)))["code"], "unverified")
         self.assertEqual(len(self.calls), 6)
 
+    @patch.object(r.connections, "plan_isolation_verified", lambda _: True)
     async def test_quota_before_fixed_subscription_prompt_no_fallback(self):
         route = "codex-app-server"
         req = request(route + ":chat")
@@ -140,6 +173,7 @@ class Reply(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.make.call_count, 2)
         self.assertFalse(self.calls)
 
+    @patch.object(r.connections, "plan_isolation_verified", lambda _: True)
     async def test_acp_requires_exact_offered_model_and_known_quota(self):
         for route, recipient in [("antigravity-acp", "Google"), ("grok-acp", "xAI")]:
             evidence = RouteEvidence(

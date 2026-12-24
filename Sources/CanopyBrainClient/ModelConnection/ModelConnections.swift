@@ -3,6 +3,7 @@ import Foundation
 public struct ModelConnection: Decodable, Identifiable, Equatable, Sendable {
     public enum Status: String, Decodable, Sendable, CaseIterable {
         case ready, unknown, unsupported, offline
+        case timedOut = "timeout", toolsUnverified = "tools_unverified"
         case consentRequired = "consent_required", notInstalled = "not_installed"
         case signedOut = "signed_out", limitReached = "limit_reached", wrongVersion = "wrong_version"
         case keyUnknown = "key_unknown", keyMissing = "key_missing", keyUnverified = "key_unverified"
@@ -61,7 +62,7 @@ public struct ModelConnectionReport: Sendable {
         let connections: [ModelConnection]
     }
 
-    init(data: Data, request: ConnectionRequest, answered proof: ModelReplyProof?, sessionID: UUID) throws {
+    init(data: Data, request: ConnectionRequest, answered proof: ModelReplyProof?, sessionID: UUID, keyRevision: UUID? = nil) throws {
         let wire = try JSONDecoder().decode(Wire.self, from: data)
         let rows = wire.connections
         let first = rows.first(where: \.usable)
@@ -74,7 +75,7 @@ public struct ModelConnectionReport: Sendable {
             let account = ModelAccountCheck(rawValue: row.id)
             if let account, row.recipient != account.recipient { throw ModelConnectionError.invalidReport }
             if account != nil && row.id != request.check_online {
-                guard [.notInstalled, .consentRequired, .unsupported].contains(row.code)
+                guard [.notInstalled, .consentRequired, .unsupported, .toolsUnverified].contains(row.code)
                 else { throw ModelConnectionError.invalidReport }
             }
             guard row.local == (localVendor != nil),
@@ -107,7 +108,8 @@ public struct ModelConnectionReport: Sendable {
                         request.verified_local[row.id]?.contains(model.modelID) == true
                 }
                 if row.usable { return row.id == model.routeID }
-                return row.id == model.routeID + "-api" && row.keyStored == true &&
+                return keyRevision != nil && proof?.keyRevision == keyRevision &&
+                    row.id == model.routeID + "-api" && row.keyStored == true &&
                     row.code == .keyUnverified && request.saved_api_model == model.providerSpec
             }
             return matches ? model : nil
@@ -141,6 +143,10 @@ struct ConnectionRequest: Encodable, Sendable {
     var saved_api_model: String? = nil
 }
 
-public enum ModelConnectionError: Error, Equatable {
-    case invalidReport, helperUnavailable, requestTooLarge
+public enum ModelConnectionError: LocalizedError, Equatable {
+    case invalidReport, helperUnavailable, requestTooLarge, timedOut
+
+    public var errorDescription: String? {
+        self == .timedOut ? "The model check timed out. Try again." : nil
+    }
 }
