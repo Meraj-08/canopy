@@ -1,8 +1,68 @@
 import CanopyBrainClient
+import Foundation
 import Testing
 @testable import Canopy
 
 struct PanelSessionFactsTests {
+    @Test func launchPreviewIsNotLabeledActAndGuideSubmitsGuide() {
+        let launch = PanelModeChoice(returnMode: .dryRun, watching: false, active: .dryRun, watchOpen: false)
+        #expect(launch.selection == .act)
+        #expect(launch.actTitle == "Preview")
+        #expect(launch.executionMode(for: .act) == .dryRun)
+        #expect(launch.executionMode(for: .guide) == .guide)
+
+        var drive = PanelModeChoice(returnMode: .drive, watching: false, active: .drive, watchOpen: false)
+        #expect(drive.actTitle == "Drive")
+        #expect(drive.executionMode(for: .guide) == .guide)
+        drive.active = .guide
+        #expect(drive.selection == .guide)
+        #expect(drive.actTitle == "Drive")
+        #expect(drive.executionMode(for: .act) == .drive)
+    }
+
+    @Test @MainActor func anOpenAliasIsNotSubmittedUntilTheCanonicalNameIsConfirmed() async {
+        let draft = GoalDraft()
+        var sent: [String] = []
+        let started = PanelDraftGate.submit("open Aperçu", draft: draft, isPrivate: false, resolve: { name in
+            name == "Aperçu" ? "open preview" : nil
+        }, send: { sent.append(draft.text); return true })
+        #expect(!started && sent.isEmpty)
+        await draft.openLookup?.value
+        #expect(draft.text == "open preview")
+        #expect(draft.notice.contains("Review"))
+        let confirmed = PanelDraftGate.submit(draft.text, draft: draft, isPrivate: false, resolve: { _ in nil },
+                                               send: { sent.append(draft.text); return true })
+        #expect(confirmed && sent == ["open preview"])
+    }
+
+    @Test func aPreparedWatchJobSelectsWatchWithoutChangingExecutionMode() {
+        let open = PanelModeChoice(returnMode: .drive, watching: false, active: .drive, watchOpen: true)
+        #expect(open.selection == .watch)
+        #expect(open.executionMode(for: .watch) == nil)
+        #expect(open.executionMode(for: .act) == .drive)
+    }
+
+    @Test func theAssistantKeepsTranscriptReviewAndTheExpandedWatchPicker() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let hud = try String(contentsOf: root.appending(path: "Sources/Canopy/CanopyHUD.swift"), encoding: .utf8)
+        let panel = try String(contentsOf: root.appending(path: "Sources/Canopy/Panel/ConnectedPanel.swift"), encoding: .utf8)
+        #expect(hud.contains("Button(\"Use transcript\")"))
+        #expect(hud.contains("Button(\"Discard transcript\")"))
+        #expect(hud.contains("if liveSession.pipWatch.phase != .closed"))
+        #expect(panel.contains("if session.drivePause.reviewing"))
+        #expect(panel.contains("session.confirmPausedTask()"))
+        #expect(panel.contains("submitReviewed(\"Resume\")"))
+    }
+
+    @Test func theShownModelIsTheActiveRouteNotTheSavedCompany() {
+        let saved = PanelSessionFacts.recipients(main: "openai:gpt", backup: nil, localOnly: false)
+        let shown = PanelSessionFacts.model(connectedProviders: ["anthropic"], active: "anthropic:claude",
+                                             connectedRoute: "openai:gpt", localOnly: false)
+        #expect(saved.main == .company("OpenAI"))
+        #expect(shown?.company == "Anthropic")
+    }
+
     @Test func notesLineNamesTheAppForTheWholeTask() {
         #expect(PanelNotesLine.sentence(nil) == nil)
         #expect(PanelNotesLine.sentence("  ") == nil)

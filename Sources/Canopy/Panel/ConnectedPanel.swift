@@ -99,10 +99,9 @@ struct PanelConnection {
 
     /// Runs the open-draft review, then submits. A refused review keeps its notice and draft.
     private func submitReviewed(_ text: String) {
-        let typed = text
-        session.draft.text = typed
-        guard session.draft.readyToSubmit(isPrivate: session.conversations.isPrivate) else { return }
-        if !session.submitDraft() { session.draft.text = typed }
+        PanelDraftGate.submit(text, draft: session.draft, isPrivate: session.conversations.isPrivate) {
+            session.submitDraft()
+        }
     }
 }
 
@@ -152,34 +151,25 @@ struct ConnectedCommandPanel: View {
         .onAppear { if session.activeMode != .guide { returnMode = session.activeMode } }
     }
 
-    private var panelMode: Binding<PipMode> {
-        Binding(
-            get: {
-                if watching || session.pipWatch.phase != .closed { return .watch }
-                return session.activeMode == .guide ? .guide : .act
-            },
-            set: { next in
-                switch next {
-                case .watch:
-                    watching = true
-                    session.pipWatch.prepare(session.pipWatchTarget())
-                case .guide:
-                    watching = false
-                    session.selectMode(.guide)
-                case .act:
-                    watching = false
-                    session.selectMode(returnMode == .guide ? .background : returnMode)
-                }
-            }
-        )
+    private var choice: PanelModeChoice {
+        PanelModeChoice(returnMode: returnMode, watching: watching, active: session.activeMode,
+                        watchOpen: session.pipWatch.phase != .closed)
     }
 
-    private var actTitle: String {
-        switch session.activeMode == .guide ? returnMode : session.activeMode {
-        case .dryRun: "Preview"
-        case .drive: "Drive"
-        case .guide, .background: "Act"
+    private var panelMode: Binding<PipMode> {
+        Binding(get: { choice.selection }, set: { applyMode($0) })
+    }
+
+    private var actTitle: String { choice.actTitle }
+
+    private func applyMode(_ next: PipMode) {
+        if next == .watch {
+            watching = true
+            session.pipWatch.prepare(session.pipWatchTarget())
+            return
         }
+        watching = false
+        if let mode = choice.executionMode(for: next) { session.selectMode(mode) }
     }
 
     private var connection: PanelConnection {
@@ -225,33 +215,22 @@ struct ConnectedMenuBar: View {
         }
     }
 
-    private var panelMode: Binding<PipMode> {
-        Binding(
-            get: {
-                if watching || session.pipWatch.phase != .closed { return .watch }
-                return session.activeMode == .guide ? .guide : .act
-            },
-            set: { next in
-                switch next {
-                case .watch:
-                    watching = true
-                    session.pipWatch.prepare(session.pipWatchTarget())
-                case .guide:
-                    watching = false
-                    session.selectMode(.guide)
-                case .act:
-                    watching = false
-                    session.selectMode(returnMode == .guide ? .background : returnMode)
-                }
-            }
-        )
+    private var choice: PanelModeChoice {
+        PanelModeChoice(returnMode: returnMode, watching: watching, active: session.activeMode,
+                        watchOpen: session.pipWatch.phase != .closed)
     }
 
-    private var actTitle: String {
-        switch session.activeMode == .guide ? returnMode : session.activeMode {
-        case .dryRun: "Preview"
-        case .drive: "Drive"
-        case .guide, .background: "Act"
+    private var panelMode: Binding<PipMode> { Binding(get: { choice.selection }, set: { applyMode($0) }) }
+
+    private var actTitle: String { choice.actTitle }
+
+    private func applyMode(_ next: PipMode) {
+        if next == .watch {
+            watching = true
+            session.pipWatch.prepare(session.pipWatchTarget())
+            return
         }
+        watching = false
+        if let mode = choice.executionMode(for: next) { session.selectMode(mode) }
     }
 }
