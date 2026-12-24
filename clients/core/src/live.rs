@@ -304,7 +304,7 @@ impl LiveSession {
 
     fn handle_type(&mut self, kind: &str, value: &JsonValue) -> Result<Option<LiveNotice>, String> {
         let data = value.get("data");
-        if self.stopped && kind != "error" {
+        if self.stopped {
             return Ok(Some(notice(LiveKind::Stopped, LATE_AFTER_STOP)));
         }
         if looks_like_password_field(data) {

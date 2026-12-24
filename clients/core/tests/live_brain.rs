@@ -537,6 +537,31 @@ fn stop_after_a_blocked_poll_ignores_the_reply() {
 }
 
 #[test]
+fn stop_after_a_blocked_poll_ignores_a_terminal_error() {
+    let url = serve(|mut stream| {
+        accept_session(&mut stream, TOKEN);
+        let _ = recv_text(&mut stream);
+        thread::sleep(Duration::from_millis(80));
+        send_text(
+            &mut stream,
+            r#"{"type":"error","id":"e","session":"sess-local-1","ts":2,"data":{"code":"failed","message":"The planner failed."}}"#,
+        );
+        let stop = recv_text(&mut stream);
+        assert!(stop.contains("live.stop"), "{stop}");
+    });
+    let mut calls = 0;
+    let lines = run_text_session_with(text_run(url, "rename the note"), Duration::from_secs(2), || {
+        calls += 1;
+        calls >= 3
+    })
+    .unwrap();
+    let joined = lines.join("\n");
+    assert!(joined.contains("Stopped."), "{joined}");
+    assert!(joined.contains(LATE_AFTER_STOP), "{joined}");
+    assert!(!joined.contains("planner failed"), "{joined}");
+}
+
+#[test]
 fn localhost_reaches_an_ipv6_only_brain() {
     let listener = TcpListener::bind("[::1]:0").unwrap();
     let port = listener.local_addr().unwrap().port();
