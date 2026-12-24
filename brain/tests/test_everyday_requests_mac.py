@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from canopy_brain.providers import ProviderSpec
 from canopy_brain.benchmark_suite import (
     SIMULATED_MAC_EVIDENCE_SCOPE,
     SIMULATED_MAC_EVIDENCE_TIER,
@@ -133,7 +134,7 @@ class IndependentEffectVerifierTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(has_independent_readback_evidence(prose), prose)
 
     async def test_verify_goal_vetoes_non_proof_receipt_even_with_frame_and_complete_verdict(self) -> None:
-        session = BrainSession(mode=ExecutionMode.DRIVE, drive_consent=True)
+        session = BrainSession(providers=[ProviderSpec("ollama", "fixture")], mode=ExecutionMode.DRIVE, drive_consent=True)
         session.active_app = "com.apple.finder"
         session.latest_frame_jpeg = b"\xff\xd8fake"
         session.frame_observation = session.observation_id
@@ -183,7 +184,7 @@ class IndependentEffectVerifierTests(unittest.IsolatedAsyncioTestCase):
             ("maximize", False),
             ("maximize on display 2", True),
         ):
-            session = BrainSession(mode=ExecutionMode.DRIVE, drive_consent=True)
+            session = BrainSession(providers=[ProviderSpec("ollama", "fixture")], mode=ExecutionMode.DRIVE, drive_consent=True)
             session.active_app = dest
             session.router.stream_plan = AsyncMock(return_value=("test:review", ["complete"], 1))
             move_cmd = parse_command(f"move_window Safari {pos}")

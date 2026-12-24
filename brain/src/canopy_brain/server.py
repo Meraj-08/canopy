@@ -56,7 +56,7 @@ from .protocol import (
 )
 from .providers import (BudgetExceededError, BudgetGuard, ImageRouteError, ModelRouter, ProviderSpec, compute_route_digest,
                         parse_provider_spec, SubscriptionPlannerAdapter, validate_subscription_chain)
-from .recovery import PRIVATE_WINDOW, private_window, _LiveTurn, run_live_plan, challenge_visible, describe, sent_summary
+from .recovery import SHARING_NEEDED, PRIVATE_WINDOW, private_window, _LiveTurn, run_live_plan, challenge_visible, describe, sent_summary
 from .streaming_risk import escalate
 from .routines import PLACEHOLDER, RoutineEngine
 from .review import PendingReview, editor_for, review_edit, reviewable_editor
@@ -240,7 +240,7 @@ class BrainSession:
         self.voice_v1 = False
         self.pending_effect: PendingEffect | None = None
 
-        specs = providers or [parse_provider_spec("fake:demo")]
+        specs = providers or []
         self.egress = egress if egress is not None else EgressPolicy(local_only_mode=local_only)
         if local_only:
             self.egress.local_only_mode = True
@@ -308,13 +308,32 @@ class BrainSession:
             return ""
         return repr((self.active_app, self.target_app, self.bound_window_id, self.bound_display_id))
 
+    def shares_control_context(self) -> bool:
+        return self.local_only or (self.screen_authorized and not self.capture_held
+                                   and not self.scope_revoked and not self.observation_invalidated.is_set())
+
+    def hides_control_name(self, ref: int | None) -> bool:
+        element = self.elements.get(ref)
+        return bool(element and element.label and not element.secure and not self.shares_control_context()
+                    and element.role not in {"AXButton", "AXTextField", "AXTextArea", "AXSearchField"})
+
+    def needs_shared_name(self, goal: str) -> bool:
+        if self.shares_control_context() or self.general_act:
+            return False
+        request = re.fullmatch(r"(?:please\s+)?(?:select|click|press)\s+(.+)", goal.strip(), re.I)
+        if not request:
+            return False
+        name = request[1].strip().casefold()
+        matches = [e for e in self.elements.values() if e.label.strip().casefold() == name]
+        return bool(matches) and all(self.hides_control_name(e.ref) for e in matches)
+
     def next_cmd_id(self) -> str:
         self._cmd_counter += 1
         return f"{self._cmd_counter:04d}"
 
-    def route_digest(self, *, stt_backend: str = "local") -> str:
+    def route_digest(self, *, stt_backend: str = "local", legacy_placeholder: bool = False) -> str:
         base = compute_route_digest(
-            self.router.specs,
+            [ProviderSpec("fake", "demo")] if legacy_placeholder else self.router.specs,
             local_only=self.local_only,
             max_usd=self.budget.max_usd,
             stt_backend=stt_backend,
@@ -808,7 +827,7 @@ class BrainSession:
         # Tier-2 fast decision check for mutating actions
         if live_turn is None and not cmd.is_read_only and assessment.decision == SafetyDecision.ALLOW:
             el_label = self.elements[cmd.element_ref].label if cmd.element_ref in self.elements else ""
-            token = direct_only.set(direct_only.get() or private_window(self))
+            token = direct_only.set(direct_only.get() or private_window(self) or self.hides_control_name(cmd.element_ref))
             try:
                 tier2 = await self.decider.decide(
                     DecisionKind.IS_RISKY, {"line": cmd.raw, "element_label": el_label})
@@ -1135,6 +1154,12 @@ class BrainSession:
                             cache_read_tokens=b.cache_read_tokens, cache_creation_tokens=b.cache_creation_tokens)
         return task, self.route_digest(), usage, self.session_id, *task.checkpoint_target
 
+    def _no_model(self, task: TaskRecord) -> dict:
+        task.status = "blocked"
+        task.summary = "Pip needs a model for this"
+        return {"task": task.to_dict(), "results": [], "route": "planner",
+                "provider_error": "no_model", "budget": self.budget.report()}
+
     async def resume_task(self, saved: tuple | None, request: str) -> dict:
         def blocked():
             return dict(task=dict(status="blocked", summary="Cannot safely resume. Check the target and remaining work."))
@@ -1154,6 +1179,8 @@ class BrainSession:
                 or self.has_secure_control() or self.observation_invalidated.is_set()
                 or self.scan_status != "complete" or self.transient_layer):
             return blocked()
+        if not self.router.specs:
+            return self._no_model(task)
         goal = task.text
         if request.strip().casefold() != "resume":
             correction = re.fullmatch(r"actually,? +(.+)", request.strip(), re.I)
@@ -1212,6 +1239,9 @@ class BrainSession:
         scrubbed_text, redactions = self.privacy.scrub_request(text)
         if redactions or self.privacy.scrub_request(routine_param)[1]:
             return self.private_request_stop()
+
+        if any(e.role == "CanopyPrivateWindow" for e in self.elements.values()):
+            return dict(task=dict(status="blocked", resumable=False, summary=PRIVATE_WINDOW), results=[])
 
         # 2. Try 0ms multilingual instant fast-path
         instant = match_instant_command(
@@ -1281,6 +1311,10 @@ class BrainSession:
                     "budget": self.budget.report(),
                 }
 
+        request = direct_request(text) if self.mode == ExecutionMode.DRIVE and text == scrubbed_text else None
+        if request is None and not self.router.specs:
+            return self._no_model(task)
+
         # Only the preview path may use a complete batch from the model.
         if self.mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND):
             if self.desktop is None:
@@ -1305,7 +1339,6 @@ class BrainSession:
                     failed_reason="unavailable",
                 )
                 return {"task": task.to_dict(), "results": [], "route": "planner"}
-            request = direct_request(text) if self.mode == ExecutionMode.DRIVE and text == scrubbed_text else None
             return await run_live_plan(self, task, scrubbed_text, redactions, admission_ns=admission_ns,
                                        request=request)
 
@@ -1313,6 +1346,9 @@ class BrainSession:
         full_prompt = describe(self, [], scrubbed_text)
         if full_prompt is None:
             task.status, task.summary = "blocked", PRIVATE_WINDOW
+            return dict(task=task.to_dict(), route="planner", results=[], budget=self.budget.report())
+        if self.needs_shared_name(scrubbed_text):
+            task.status, task.summary = "blocked", SHARING_NEEDED
             return dict(task=task.to_dict(), route="planner", results=[], budget=self.budget.report())
         frame = self.latest_frame_jpeg if self.frame_observation == self.observation_id else None
         snapshot_ready_ns = now_monotonic_ns()
@@ -1418,7 +1454,11 @@ class BrainSession:
             )
             results = []
         else:
-            results = await self._execute_plan(task, commands, provider_used, trace_context=plan_ctx)
+            if any(self.hides_control_name(cmd.element_ref) for cmd in commands):
+                task.status, task.summary = "blocked", SHARING_NEEDED
+                results = []
+            else:
+                results = await self._execute_plan(task, commands, provider_used, trace_context=plan_ctx)
         return {
             "task": task.to_dict(),
             "route": "planner",
@@ -1434,6 +1474,7 @@ class CanopyBrainServer:
     """Async WebSocket server serving Protocol v2 at ws://127.0.0.1:8765/v1/session."""
 
     VOICE_OBSERVATION_TIMEOUT = 5.0
+    SPEND_RECORD_TIMEOUT = 5.0
 
     @staticmethod
     def _valid_voice_controls(controls: Any) -> bool:
@@ -1471,10 +1512,12 @@ class CanopyBrainServer:
         subscription_allow_fallback: bool = False,
         subscription_provider_billing: str | None = None,
         realtime_hints_connector: Any | None = None,
+        legacy_placeholder: bool = False,
     ) -> None:
         self.host = host
         self.port = port
-        self.providers = providers or [parse_provider_spec("fake:demo")]
+        self.providers = providers or []
+        self.legacy_placeholder = legacy_placeholder and not self.providers
         if validate_subscription_chain(self.providers):
             if host not in LOOPBACK_HOSTS:
                 raise ValueError("Subscription server routes require a loopback host.")
@@ -1583,6 +1626,10 @@ class CanopyBrainServer:
         session.screen_authorized = data.get("screen_authorized") is True
         expected_digest = data.get("expected_route_digest")
         digest = session.route_digest()
+        # Older clients pin the placeholder digest. Check all privacy and budget
+        # fields as before, without ever constructing an adapter for that route.
+        if self.legacy_placeholder and expected_digest and expected_digest != digest:
+            digest = session.route_digest(legacy_placeholder=True)
         if isinstance(expected_digest, str) and expected_digest and expected_digest != digest:
             raise PermissionError("Route configuration digest mismatch")
         reply = {
@@ -1592,6 +1639,7 @@ class CanopyBrainServer:
             "local_only": session.local_only,
             "integration_mode": session.integration_mode,
             "providers": [s.full_name for s in session.router.specs],
+            **({"provider_error": "no_model"} if not session.router.specs else {}),
             "route_digest": digest,
             "capabilities": ["ax.elements", "ax.verify", "routines", "privacy.shield", "budget.guard"],
         }
@@ -1623,6 +1671,9 @@ class CanopyBrainServer:
                 if (len(self.owner_token) >= 32 and self.host in LOOPBACK_HOSTS
                         and isinstance(requested, list) and "planner.model.switch" in requested):
                     reply["capabilities"].append("planner.model.switch")
+                if (self.host in LOOPBACK_HOSTS and isinstance(requested, list)
+                        and "budget.reserve.v1" in requested):
+                    reply["capabilities"].append("budget.reserve.v1")
                 # No verified Live route currently supports the required written-only
                 # output. Shared media remains available only to injected fixtures.
                 if (self.realtime_hints_connector is not None and not local_only and self.host in LOOPBACK_HOSTS
@@ -1688,6 +1739,21 @@ class CanopyBrainServer:
         async def emit(kind: str, data: dict[str, Any]) -> None:
             sid = session.session_id if session else None
             await websocket.send(Envelope(kind, data, session=sid).to_json())
+
+        # No paid submission until the authenticated owner has recorded its
+        # upper bound. A disconnected or stopped client cannot release a later call.
+        pending_spend: dict[str, asyncio.Future[bool]] = {}
+
+        async def record_spend(committed: float) -> None:
+            key = str(uuid.uuid4())
+            recorded = pending_spend[key] = asyncio.get_running_loop().create_future()
+            try:
+                await emit("budget.reserve", {"request_id": key, "committed_usd": committed})
+                async with asyncio.timeout(self.SPEND_RECORD_TIMEOUT):
+                    if not await recorded:
+                        raise BudgetExceededError("The app declined the reservation")
+            finally:
+                pending_spend.pop(key, None)
 
         async def emit_hint(event: RealtimeHintEvent) -> None:
             if hints is None or session.stopped:
@@ -2302,6 +2368,8 @@ class CanopyBrainServer:
                     switch_enabled = "planner.model.switch" in reply["capabilities"]
                     hints_enabled = HINTS_CAPABILITY in reply["capabilities"]
                     text_only_hints = TEXT_HINT_CAPABILITY in reply["capabilities"]
+                    if "budget.reserve.v1" in reply["capabilities"]:
+                        session.budget.record_spend = record_spend
                     if switch_enabled:
                         session.router.before_planner_turn = apply_model_switch
                         session.router.on_planner_success = planner_active
@@ -2345,7 +2413,12 @@ class CanopyBrainServer:
                     voice.supersede()
                     if preparation and env.type in ("planner.model.switch", "ax.invalidated"):
                         await interrupt()
-                if env.type == "planner.model.switch":
+                if env.type in ("budget.recorded", "budget.refused"):
+                    key = env.data.get("request_id")
+                    pending = pending_spend.get(key) if isinstance(key, str) else None
+                    if env.session == session.session_id and pending and not pending.done():
+                        pending.set_result(env.type == "budget.recorded" and set(env.data) == {"request_id"})
+                elif env.type == "planner.model.switch":
                     await request_model_switch(env)
                 elif env.type == "confirm.reply":
                     if (env.session != session.session_id or not session.review

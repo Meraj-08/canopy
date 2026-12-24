@@ -1,4 +1,4 @@
-"""CLI entrypoint for `canopy-brain` (doctor, demo, run, serve, mcp, replay, bench, qualify)."""
+"""CLI entrypoint for `canopy-brain` (doctor, run, serve, mcp, replay, qualify)."""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ from .external_claude import (
 )
 from .mcp_server import CanopyMCPServer
 from .protocol import ExecutionMode
-from .providers import BudgetGuard, DEFAULT_KEY_ENVS, parse_provider_spec
+from .providers import BudgetGuard, DEFAULT_KEY_ENVS, ProviderSpec, parse_provider_spec
 from .egress.policy import EgressViolation
 from .subscription import bridge
 from .qualification import (
@@ -377,7 +377,7 @@ def collect_doctor_report(
         "loopback": {"host": host, "port": port, "valid": host_ok and port_ok},
         "signing": signing_summary,
         "provider_keys_present": key_presence,
-        "local_servers_supported": ["ollama:<model>", "lmstudio:<model>", "vllm:<model>", "fake:demo"],
+        "local_servers_supported": ["ollama:<model>", "lmstudio:<model>", "vllm:<model>"],
         "network_calls_made": False,
         "credentials_accessed": False,
         "checks": checks,
@@ -408,7 +408,7 @@ def _format_doctor_report(report: dict[str, Any]) -> str:
     for vendor, env_name in DEFAULT_KEY_ENVS.items():
         present = "SET" if report["provider_keys_present"].get(vendor) else "not set"
         lines.append(f"  - {vendor:<12} ({env_name}): {present}")
-    lines.append("\nLocal servers supported without API keys: ollama:<model>, lmstudio:<model>, vllm:<model>, fake:demo")
+    lines.append("\nLocal servers supported without API keys: ollama:<model>, lmstudio:<model>, vllm:<model>")
     return "\n".join(lines)
 
 
@@ -427,15 +427,14 @@ def _cmd_doctor(
     return 1 if report["status"] == "blocked" else 0
 
 
-async def _cmd_demo() -> int:
-    session = BrainSession(providers=[parse_provider_spec("fake:demo")], mode=ExecutionMode.DRY_RUN)
-    print("=== Canopy v2.0 Offline Demo (Zero API Key, Dry-Run) ===")
-    res_hi = await session.run_task("कैलकुलेटर खोलो")
-    print(f"\n[1] 0ms Hindi Instant Path: {res_hi['task']['summary']} (route={res_hi['route']})")
-    res_plan = await session.run_task("Highlight the search bar and guide me")
-    print(f"[2] Streaming Planner + Overlay: {res_plan['task']['summary']} (route={res_plan['route']})")
-    print("\n" + session.telemetry.format_table())
-    return 0
+def _legacy_placeholder(chain: str | None) -> bool:
+    return bool(chain and chain.strip().lower() == "fake:demo")
+
+
+def _providers(chain: str | None) -> list[ProviderSpec]:
+    if not chain or not chain.strip() or _legacy_placeholder(chain):
+        return []
+    return [parse_provider_spec(spec) for spec in chain.split(",")]
 
 
 def _decision_config(args: argparse.Namespace) -> DecisionConfig:
@@ -448,7 +447,7 @@ def _decision_config(args: argparse.Namespace) -> DecisionConfig:
 
 
 async def _cmd_run(args: argparse.Namespace) -> int:
-    specs = [parse_provider_spec(p) for p in args.provider.split(",")]
+    specs = _providers(args.provider)
     mode = ExecutionMode(args.mode)
     session = BrainSession(
         providers=specs,
@@ -468,22 +467,6 @@ async def _cmd_run(args: argparse.Namespace) -> int:
         return 1
     print(json.dumps(out, indent=2, ensure_ascii=False))
     return int("provider_error" in out)
-
-
-async def _cmd_bench(args: argparse.Namespace) -> int:
-    session = BrainSession(providers=[parse_provider_spec("fake:directory")], mode=ExecutionMode.DRY_RUN)
-    prompts = [
-        "Open Calculator",
-        "कैलकुलेटर खोलो",
-        "Open TextEdit left and Safari right",
-        "Move it to the left",
-        "Find Jev in Directory",
-    ]
-    for _ in range(args.rounds):
-        for p in prompts:
-            await session.run_task(p)
-    print(session.telemetry.format_table())
-    return 0
 
 
 def _cmd_qualify(
@@ -543,18 +526,17 @@ def main(argv: list[str] | None = None) -> int:
     p_doctor.add_argument("--host", default="127.0.0.1", help="Loopback bind host to validate (default: 127.0.0.1)")
     p_doctor.add_argument("--port", type=int, default=8765, help="Unprivileged port to validate (default: 8765)")
     p_doctor.add_argument("--app-bundle", type=Path, default=None, help="Optional path to Canopy.app for read-only packaging/signing checks")
-    sub.add_parser("demo", help="Run offline zero-key multilingual + overlay dry-run demo")
 
     p_run = sub.add_parser("run", help="Run a single request through Canopy Brain")
     p_run.add_argument("--text", required=True, help="Request in English, Hindi, or Hinglish")
-    p_run.add_argument("--provider", default="fake:demo", help="Comma-separated fallback chain. Cloud attempts may incur charges.")
+    p_run.add_argument("--provider", help="Comma-separated fallback chain. Cloud attempts may incur charges.")
     p_run.add_argument("--mode", default="dry-run", choices=["dry-run", "guide", "background", "drive"])
     p_run.add_argument("--max-cost", type=_max_cost, default=2.0, help="Estimated USD budget for this run")
 
     p_serve = sub.add_parser("serve", help="Start the local WebSocket brain server")
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", type=int, default=8765)
-    p_serve.add_argument("--provider", default="fake:demo")
+    p_serve.add_argument("--provider")
     p_serve.add_argument("--max-cost", type=_max_cost, default=2.0, help="Estimated USD budget for this server")
     p_serve.add_argument("--local-only", action="store_true", help="Block all remote outbound destinations")
 
@@ -620,9 +602,6 @@ def main(argv: list[str] | None = None) -> int:
     p_replay = sub.add_parser("replay", help="Print 7-clock timing table from a JSONL telemetry file")
     p_replay.add_argument("path", type=Path)
 
-    p_bench = sub.add_parser("bench", help="Run reproducible 7-clock local benchmark")
-    p_bench.add_argument("--rounds", type=int, default=2)
-
     p_qualify = sub.add_parser(
         "qualify",
         help="Evaluate Section 6 paired trials, interaction budgets, and voice cohorts",
@@ -655,8 +634,6 @@ def main(argv: list[str] | None = None) -> int:
             port=args.port,
             app_bundle=args.app_bundle,
         )
-    if args.cmd == "demo":
-        return asyncio.run(_cmd_demo())
     if args.cmd == "subscription":
         report, status = asyncio.run(bridge(args.action, args.route, allow_cloud=args.allow_cloud))
         print(json.dumps(report))
@@ -723,7 +700,7 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(str(exc))
     if args.cmd == "serve":
         try:
-            specs = [parse_provider_spec(p) for p in args.provider.split(",")]
+            specs = _providers(args.provider)
             decider = _decision_config(args)
             owner_token = os.getenv("CANOPY_OWNER_TOKEN")
             if decider.allow_text:
@@ -736,6 +713,7 @@ def main(argv: list[str] | None = None) -> int:
                 host=args.host,
                 port=args.port,
                 providers=specs,
+                legacy_placeholder=_legacy_placeholder(args.provider),
                 **({"decider_backend": decider} if decider.allow_text else {}),
                 owner_token=owner_token,
                 max_cost_usd=args.max_cost,
@@ -746,6 +724,8 @@ def main(argv: list[str] | None = None) -> int:
             )
         except ValueError as exc:
             parser.error(str(exc))
+        if not specs:
+            print("no_model: Pip can follow direct commands. Connect a model for everything else.", file=sys.stderr)
         print(f"Canopy Brain listening on ws://{args.host}:{args.port}/v1/session", file=sys.stderr)
         asyncio.run(server.serve_forever())
         return 0
@@ -761,8 +741,6 @@ def main(argv: list[str] | None = None) -> int:
         rec = TelemetryRecorder.load_jsonl(args.path)
         print(rec.format_table())
         return 0
-    if args.cmd == "bench":
-        return asyncio.run(_cmd_bench(args))
     if args.cmd == "qualify":
         return _cmd_qualify(
             input_path=args.input,

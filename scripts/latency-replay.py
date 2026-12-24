@@ -100,13 +100,14 @@ def _cmd_compare(args: argparse.Namespace) -> int:
 
 async def _run_offline_bench(rounds: int, output_jsonl: Path | None) -> TelemetryRecorder:
     from canopy_brain.protocol import ExecutionMode
-    from canopy_brain.providers import parse_provider_spec
     from canopy_brain.server import BrainSession
 
-    session = BrainSession(
-        providers=[parse_provider_spec("fake:directory")],
-        mode=ExecutionMode.DRY_RUN,
-    )
+    sys.path.insert(0, str(ROOT / "brain" / "tests"))
+    from planner_fixture import DirectoryAdapter, DirectorySpec
+
+    spec = DirectorySpec("ollama", "directory")
+    session = BrainSession(providers=[spec], mode=ExecutionMode.DRY_RUN, local_only=True)
+    session.router.adapters[0] = DirectoryAdapter(spec)
     if output_jsonl is not None:
         if output_jsonl.exists():
             output_jsonl.unlink()

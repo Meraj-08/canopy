@@ -284,6 +284,10 @@ final class ClaudeExternalAgentController: ObservableObject {
             "\n--- Explicit Canopy Handoff (\(package.handoffID.prefix(8))) · "
                 + "\(package.verifiedActions.count) verified action(s) marked DO NOT REPLAY ---\n"
         )
+        // Progress can quote a page, and this agent can submit the next request.
+        if package.carriesProgress, let activeScopedToken {
+            scopedTokenOwner?.goalPort?.screenTextShown(toToken: activeScopedToken)
+        }
         do {
             try await session.sendHandoff(package)
         } catch {

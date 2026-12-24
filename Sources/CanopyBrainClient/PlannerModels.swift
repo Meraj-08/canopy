@@ -1,5 +1,23 @@
 import Foundation
 
+/// Only the explicitly requested company may receive an account status check.
+/// Codex manages ChatGPT login itself, including for third-party App Server clients.
+/// https://openai.com/index/unlocking-the-codex-harness/
+/// https://developers.openai.com/codex/app-server/
+public enum ModelAccountCheck: String, Sendable {
+    case codex = "codex-app-server"
+    case antigravity = "antigravity-acp"
+    case grok = "grok-acp"
+
+    public var recipient: String {
+        switch self {
+        case .codex: "OpenAI"
+        case .antigravity: "Google"
+        case .grok: "xAI"
+        }
+    }
+}
+
 public struct PlannerModelSelection: Codable, Equatable, Hashable, Sendable {
     public let routeID: String
     public let modelID: String
@@ -94,6 +112,23 @@ public struct PlannerProviderReport: Decodable, Equatable, Sendable {
 public enum PlannerProviderUtility {
     public enum Action: String, Sendable { case status, models, login }
 
+    static func searchPath(_ path: String) -> String {
+        let paths = path.split(separator: ":").filter { $0.hasPrefix("/") }
+        return paths.isEmpty ? "/usr/bin:/bin" : paths.joined(separator: ":")
+    }
+
+    static func helperEnvironment(for plan: BrainLaunchPlan) -> [String: String] {
+        var environment = [String: String]()
+        for key in ["HOME", "PATH", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "XDG_CONFIG_HOME"] {
+            if let value = getenv(key) { environment[key] = String(cString: value) }
+        }
+        environment["PATH"] = searchPath(environment["PATH"] ?? "")
+        environment["PYTHONPATH"] = plan.brainSourcePath
+        environment["PYTHONNOUSERSITE"] = "1"
+        environment["PYTHONDONTWRITEBYTECODE"] = "1"
+        return environment
+    }
+
     public static func run(_ action: Action, routeID: String, repoRoot: URL) async throws -> PlannerProviderReport {
         try await Task.detached(priority: .userInitiated) {
             let plan = try BrainProcessManager.makeLaunchPlan(repoRoot: repoRoot)
@@ -104,10 +139,7 @@ public enum PlannerProviderUtility {
                 "-m", "canopy_brain.cli", "subscription", action.rawValue, "--route", routeID, "--allow-cloud",
             ]
             process.currentDirectoryURL = repoRoot
-            let permitted = ["HOME", "PATH", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "XDG_CONFIG_HOME"]
-            var environment = ProcessInfo.processInfo.environment.filter { permitted.contains($0.key) }
-            environment["PYTHONPATH"] = plan.brainSourcePath
-            process.environment = environment
+            process.environment = helperEnvironment(for: plan)
             let output = Pipe()
             process.standardOutput = output
             process.standardError = FileHandle.nullDevice
@@ -116,7 +148,7 @@ public enum PlannerProviderUtility {
             let deadline = DispatchWorkItem {
                 if process.isRunning { process.terminate() }
             }
-            DispatchQueue.global().asyncAfter(deadline: .now() + (action == .login ? 300 : 30), execute: deadline)
+            DispatchQueue.global().asyncAfter(deadline: .now() + (action == .login ? 300 : (routeID == "antigravity-acp" ? 55 : 30)), execute: deadline)
             defer { deadline.cancel() }
             let data = output.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()

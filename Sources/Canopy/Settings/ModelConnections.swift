@@ -1,0 +1,458 @@
+import CanopyBrainClient
+import CanopyEngine
+import Combine
+import Foundation
+
+/// What a look for models found. Only facts from the connection helper.
+struct ModelFindings: Sendable {
+    var connections: [ModelConnection] = []
+    /// Connection ID to models confirmed to run on this Mac.
+    var confirmedLocal: [String: [String]] = [:]
+    var recommended: ModelConnection?
+    var reason: String?
+}
+
+/// The door from the screens to the connection helper. Tests put their own here.
+protocol ModelChecking: Sendable {
+    func look(askAbout plan: ModelAccountCheck?, saved: PlannerModelSelection?) async throws -> ModelFindings
+    /// Sends one fixed test sentence and returns the amount to count against the spending limit.
+    func reply(from model: PlannerModelSelection, localOnly: Bool, remainingUSD: Double) async throws -> Double
+    func signIn(_ plan: ModelAccountCheck) async throws
+}
+
+/// Finds and checks models for both the introduction and Settings. A model is saved
+/// only after the user pressed Use for it and it really answered.
+@MainActor
+final class ModelConnections: ObservableObject {
+    enum Search: Equatable { case looking, failed, found }
+
+    struct Entry: Identifiable, Equatable {
+        var row: ModelRow
+        var kind: OnboardingChoice.Kind
+        /// The exact model of a plan, when known.
+        var model: String?
+        var selection: PlannerModelSelection?
+        var charge: String?
+        var note: String?
+        var toolsUnverified = false
+        var id: String { row.id }
+        var company: String? { row.company }
+
+        var canUse: Bool {
+            guard selection != nil, !toolsUnverified else { return false }
+            switch row.state {
+            case .found, .signedIn, .keySaved, .working: return true
+            case .blocked(let blocker):
+                switch blocker {
+                case .badKey, .modelRetired, .priceUnknown, .chargesUnclear, .planUsedUp: return false
+                default: return true
+                }
+            default: return false
+            }
+        }
+    }
+
+    @Published private(set) var search = Search.looking
+    @Published private(set) var entries: [Entry] = []
+    @Published private(set) var savedKeys: Set<String> = []
+    /// The row whose check just failed.
+    @Published var failed: String?
+    /// An online backup that stopped being one because the new model stays on this Mac.
+    @Published var droppedBackup: String?
+
+    private let session: LiveSessionController
+    private let checks: any ModelChecking
+    private let hasKey: @MainActor (String) -> Bool
+    private var states: [String: ModelState] = [:]
+    /// Exact models the user agreed to since this app was opened. Used only for Try again.
+    private var agreed: Set<String> = []
+    // The helper prices at most 512 input and 64 output tokens for the
+    // fixed check. Enforce a one-cent ceiling even if catalog prices rise.
+    private static let replyLimitUSD = 0.01
+    private var retryPurpose: [String: Purpose] = [:]
+    private var lookup: (id: UUID, task: Task<Void, Never>)?
+    private var check: (id: UUID, row: String, task: Task<Void, Never>)?
+    private var idle: AnyCancellable?
+
+    init(session: LiveSessionController, checks: any ModelChecking, hasKey: (@MainActor (String) -> Bool)? = nil) {
+        self.session = session
+        self.checks = checks
+        let store = session.keychain
+        self.hasKey = hasKey ?? { account in
+            if let keychain = store as? KeychainStore { return keychain.containsAccount(account) == true }
+            return !store.configuredAccounts([account]).isEmpty
+        }
+        readKeys()
+        idle = session.objectWillChange.sink { [weak session] _ in
+            Task { @MainActor in session?.applyModelChangeWhenIdle() }
+        }
+    }
+
+    var isChecking: Bool { check != nil }
+    func entry(_ id: String) -> Entry? { entries.first { $0.id == id } }
+
+    // MARK: Looking
+
+    /// Without a plan this asks only this Mac. With one, it asks that company about the account.
+    @discardableResult
+    func look(askAbout id: String? = nil) -> Task<Void, Never> {
+        lookup?.task.cancel()
+        let token = UUID()
+        let plan = id.flatMap(ModelAccountCheck.init(rawValue:))
+        if let id, plan != nil { states[id] = .checking; show() } else if entries.isEmpty || search == .failed { search = .looking }
+        let saved = session.preferredPlannerModel
+        let task = Task { [weak self, checks] in
+            let result: Result<ModelFindings, Error>
+            do { result = .success(try await checks.look(askAbout: plan, saved: saved)) } catch { result = .failure(error) }
+            guard let self, self.lookup?.id == token, !Task.isCancelled else { return }
+            self.lookup = nil
+            if let id, plan != nil { self.states[id] = nil }
+            switch result {
+            case .success(let findings):
+                self.readKeys()
+                self.entries = Self.entries(from: findings)
+                self.search = .found
+            case .failure:
+                if let id, plan != nil { self.states[id] = .blocked(.offline); self.failed = id } else { self.search = .failed }
+            }
+            self.show()
+        }
+        lookup = (token, task)
+        return task
+    }
+
+    /// Puts what this session learned back on the rows.
+    private func show() {
+        for index in entries.indices {
+            if let state = states[entries[index].id] { entries[index].row.state = state }
+        }
+    }
+
+    static func entries(from findings: ModelFindings) -> [Entry] {
+        func reason(_ connection: ModelConnection, _ model: String?) -> String? {
+            guard findings.recommended?.id == connection.id, connection.id != "anthropic-api" else { return nil }
+            if let spec = connection.selection, spec.modelID != model { return nil }
+            if connection.selection == nil, model != connection.models.first { return nil }
+            return findings.reason?.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        }
+        return findings.connections.flatMap { connection -> [Entry] in
+            if connection.local {
+                if connection.models.isEmpty {
+                    guard connection.installed == true else { return [] }
+                    let off = connection.code == .offline
+                    return [Entry(row: ModelRow(id: connection.id, name: connection.name, state: off ? .notRunning : .blocked(.noModel)),
+                                  kind: .local, note: off ? nil : connection.detail)]
+                }
+                let route = connection.id.replacingOccurrences(of: "-local", with: "")
+                let confirmed = Set(findings.confirmedLocal[connection.id] ?? [])
+                return connection.models.map { id in
+                    let model = PlannerModelSelection(routeID: route, modelID: id)
+                    let stays = confirmed.contains(id)
+                    return Entry(row: ModelRow(id: model.providerSpec, name: ModelIdentity(model).name, state: stays ? .found : .blocked(.noModel),
+                                               recommended: stays ? reason(connection, id) : nil),
+                                 kind: .local, selection: stays ? model : nil,
+                                 note: stays ? nil : "Canopy couldn’t confirm that this is a chat model that runs on this Mac.")
+                }
+            }
+            if let plan = ModelAccountCheck(rawValue: connection.id) { return [Self.entry(connection, plan, reason(connection, connection.models.first))] }
+            guard let route = connection.id.hasSuffix("-api") ? String(connection.id.dropLast(4)) : nil,
+                  ModelReplyAccount(provider: route) != nil else { return [] }
+            let company = ModelIdentity(PlannerModelSelection(routeID: route, modelID: "x")).company ?? connection.recipient
+            guard connection.keyStored == true, !connection.models.isEmpty else {
+                let name = ["OpenAI": "GPT", "Anthropic": "Claude", "Google": "Gemini"][company] ?? company
+                return [Entry(row: ModelRow(id: connection.id, name: name, company: company, state: .found), kind: .key,
+                              note: connection.keyStored == nil ? "Canopy couldn’t check for a saved key." : nil)]
+            }
+            return connection.models.map { id in
+                let model = PlannerModelSelection(routeID: route, modelID: id)
+                return Entry(row: ModelRow(id: model.providerSpec, name: ModelIdentity(model).name, company: company, state: .keySaved,
+                                           recommended: reason(connection, id)), kind: .key, selection: model)
+            }
+        }
+    }
+
+    private static func entry(_ connection: ModelConnection, _ plan: ModelAccountCheck, _ reason: String?) -> Entry {
+        let name = ModelIdentity.plans[connection.id] ?? connection.name
+        var entry = Entry(row: ModelRow(id: connection.id, name: name, company: plan.recipient, state: .found), kind: .plan)
+        switch connection.code {
+        case .notInstalled: entry.row.state = .notInstalled
+        case .consentRequired: break
+        case .signedOut: entry.row.state = .signedOut
+        case .limitReached:
+            entry.row.state = .blocked(.planUsedUp(resets: connection.resetAt.map { Date(timeIntervalSince1970: Double($0)) }))
+        case .offline: entry.row.state = .blocked(.offline)
+        case .timedOut: entry.row.state = .blocked(.busy)
+        case .toolsUnverified:
+            entry.toolsUnverified = true
+            entry.row.state = .blocked(.chargesUnclear(canAccept: false))
+            entry.note = "Canopy can’t yet confirm that \(SettingsContent.toolName(name))’s own tools are off."
+        case .billingUnverified, .ready:
+            guard connection.needsCreditAgreement || connection.usable, let model = connection.models.first else { fallthrough }
+            entry.row.state = .signedIn
+            entry.row.recommended = reason
+            entry.model = RunReceipt.friendlyModelName(model)
+            entry.selection = PlannerModelSelection(routeID: connection.id, modelID: model)
+            entry.charge = connection.detail
+        default:
+            entry.row.state = .blocked(.chargesUnclear(canAccept: false))
+            entry.note = connection.detail
+        }
+        return entry
+    }
+
+    // MARK: Using
+
+    enum Purpose { case main, backup }
+
+    /// `agreed` is true only when the user pressed Use on the sheet that names the company.
+    @discardableResult
+    func use(_ id: String, agreed now: Bool, as purpose: Purpose = .main) -> Task<Void, Never>? {
+        guard check == nil, let entry = entry(id), entry.canUse, let model = entry.selection else { return nil }
+        if entry.company != nil {
+            guard now || agreed.contains(id) else { return nil }
+            agreed.insert(id)
+        }
+        retryPurpose[id] = purpose
+        let token = UUID(), before = entry.row.state
+        failed = nil
+        states[id] = .checking
+        show()
+        // Pressing Use on the sheet is the choice to go online for this check.
+        let localOnly = entry.company == nil && session.plannerLocalOnly
+        let task = Task { [weak self, checks, session] in
+            // The helper prices the check. Never hold the current task's
+            // allowance while waiting for that price.
+            if entry.kind == .key, session.isRunning {
+                for await running in session.$isRunning.values {
+                    if !running && !session.isRunning { break }
+                }
+            }
+            guard !Task.isCancelled, self?.check?.id == token else { return }
+            let left = session.remainingAllowance
+            let hold = entry.kind == .key ? min(left, Self.replyLimitUSD) : 0
+            session.replyReservationsUSD += hold
+            let result: Result<Double, Error>
+            do {
+                try Task.checkCancellation()
+                guard entry.kind != .key || left > 0 else { throw ModelReplyCheckError.rejected("budget_exceeded") }
+                result = .success(try await checks.reply(from: model, localOnly: localOnly, remainingUSD: entry.kind == .key ? hold : left))
+            } catch { result = .failure(error) }
+            session.replyReservationsUSD = max(0, session.replyReservationsUSD - hold)
+            // A stopped check may still have cost something.
+            switch result {
+            case .success(let amount): session.replyReservationsUSD += amount
+            case .failure(let error): session.replyReservationsUSD += (error as? ModelReplyCheckError)?.reservedUSD ?? 0
+            }
+            guard let self, self.check?.id == token else { return }
+            self.check = nil
+            switch result {
+            case .success:
+                let backup = self.session.plannerFallback
+                let saved = purpose == .main ? self.session.saveChosenModel(model) : self.session.saveBackupModel(model)
+                self.states[id] = saved ? .working : before
+                if !saved { self.states[id] = .blocked(.busy); self.failed = id }
+                if saved, purpose == .main {
+                    self.droppedBackup = nil
+                    if let backup, !ModelIdentity.isLocal(backup), self.session.plannerFallback == nil {
+                        self.droppedBackup = ModelIdentity(backup).name
+                    }
+                }
+                self.session.applyModelChangeWhenIdle()
+            case .failure(let error):
+                self.states[id] = error is CancellationError ? before : .blocked(Self.blocker(for: error, entry, limit: self.session.preferences.value.maxSpendUSD))
+                self.failed = error is CancellationError ? nil : id
+            }
+            self.show()
+        }
+        check = (token, id, task)
+        return task
+    }
+
+    static func blocker(for error: Error, _ entry: Entry, limit: Double) -> Blocker {
+        switch (error as? ModelReplyCheckError)?.code {
+        case "auth_required", "key_changed": return entry.kind == .key ? .badKey : .signedOut
+        case "budget_exceeded": return .spendingLimit(Decimal(limit))
+        case "price_unknown": return .priceUnknown
+        case "quota_exhausted": return .planUsedUp(resets: nil)
+        case "tools_unverified", "billing_unverified", "key_override_unknown", "quota_unknown": return .chargesUnclear(canAccept: false)
+        case "offline": return entry.kind == .local ? .localServerOff : .offline
+        case "local_unverified": return .noModel
+        default: return .busy
+        }
+    }
+
+    func canRetry(_ id: String) -> Bool { entry(id).map { $0.canUse && ($0.company == nil || agreed.contains(id)) } ?? false }
+
+    func retry(_ id: String) {
+        use(id, agreed: false, as: retryPurpose[id] ?? .main)
+    }
+
+    func cancelBackupCheck() {
+        guard let check, retryPurpose[check.row] == .backup else { return }
+        agreed.remove(check.row)
+        stopCheck()
+    }
+
+    func cancelOnlineChecks() {
+        if let check, agreed.contains(check.row) { stopCheck() }
+        agreed.removeAll()
+    }
+
+    func stopCheck() {
+        guard let check else { return }
+        check.task.cancel()
+        self.check = nil
+        states[check.row] = nil
+        if let index = entries.firstIndex(where: { $0.id == check.row }) {
+            entries[index].row.state = Self.restingState(entries[index])
+        }
+    }
+
+    private static func restingState(_ entry: Entry) -> ModelState {
+        switch entry.kind {
+        case .local: .found
+        case .key: .keySaved
+        case .plan: .signedIn
+        }
+    }
+
+    @discardableResult
+    func signIn(_ id: String) -> Task<Void, Never>? {
+        guard let plan = ModelAccountCheck(rawValue: id), entry(id)?.toolsUnverified == false else { return nil }
+        states[id] = .checking
+        show()
+        return Task { [weak self, checks] in
+            do {
+                try await checks.signIn(plan)
+                await self?.look(askAbout: id).value
+            } catch {
+                self?.states[id] = .signedOut
+                self?.show()
+            }
+        }
+    }
+
+    // MARK: Keys and plans
+
+    private func readKeys() {
+        savedKeys = Set(ModelIdentity.keyAccounts.filter { hasKey($0.value) }.keys)
+    }
+
+    /// False when macOS could not save the key.
+    func saveKey(_ key: String, for company: String) -> Bool {
+        guard let account = ModelIdentity.keyAccounts[company] else { return false }
+        do { try session.keychain.setSecret(key, for: account) } catch { return false }
+        keysChanged([company])
+        return true
+    }
+
+    func removeKey(for company: String) -> Bool {
+        guard let account = ModelIdentity.keyAccounts[company] else { return false }
+        do { try session.keychain.deleteSecret(for: account) } catch { return false }
+        forget(company)
+        return true
+    }
+
+    /// After every saved key was deleted somewhere else.
+    func keysWereDeleted() { ModelIdentity.keyAccounts.keys.forEach(forget) }
+
+    private func forget(_ company: String) {
+        // A model that needs this key can't answer any more. Say so now, not in the next task.
+        session.forgetModels { !ModelIdentity.isPlan($0) && ModelIdentity($0).company == company }
+        keysChanged([company])
+    }
+
+    private func keysChanged(_ companies: Set<String>) {
+        if let row = check?.row, companies.contains(entry(row)?.company ?? "") { stopCheck() }
+        for entry in entries where entry.kind == .key && companies.contains(entry.company ?? "") {
+            states[entry.id] = nil
+            agreed.remove(entry.id)
+        }
+        failed = nil
+        readKeys()
+        // A running helper still holds the old key.
+        session.requiresFreshSetupPlan = true
+        session.applyModelChangeWhenIdle()
+        look()
+    }
+
+    /// Stops the plan at once. Using it again shows the sheet again.
+    func removePlan(_ company: String) {
+        let used = [session.preferredPlannerModel, session.plannerFallback].compactMap { $0 }
+            .contains { ModelIdentity.isPlan($0) && ModelIdentity($0).company == company }
+        guard used else { return }
+        if session.isRunning { session.emergencyStop(reason: "Plan removed in Settings") }
+        session.forgetModels { ModelIdentity.isPlan($0) && ModelIdentity($0).company == company }
+        for entry in entries where entry.kind == .plan && entry.company == company { agreed.remove(entry.id); states[entry.id] = nil }
+        session.applyModelChangeWhenIdle()
+        look()
+    }
+}
+
+/// The real helper. One per app run, so an answer counts for this session only.
+actor LiveModelChecks: ModelChecking {
+    private let root: URL
+    private let secrets: any SecretStoring
+    private let service: ModelConnectionService
+    private let local = LocalModelCheck()
+    private var proof: ModelReplyProof?
+
+    init(root: URL, secrets: any SecretStoring) {
+        self.root = root
+        self.secrets = secrets
+        service = ModelConnectionService(repoRoot: root)
+    }
+
+    func look(askAbout plan: ModelAccountCheck?, saved: PlannerModelSelection?) async throws -> ModelFindings {
+        let confirmed = await local.confirmed()
+        try Task.checkCancellation()
+        let api = saved.flatMap { ModelReplyAccount(provider: $0.routeID) == nil ? nil : $0 }
+        let report = try await service.discover(checkOnline: plan, verifiedLocal: confirmed, savedAPIModel: api, answered: proof)
+        return ModelFindings(connections: report.connections, confirmedLocal: confirmed,
+                             recommended: report.recommended, reason: report.recommendationReason)
+    }
+
+    func reply(from model: PlannerModelSelection, localOnly: Bool, remainingUSD: Double) async throws -> Double {
+        let id = service.sessionID
+        if ModelIdentity.isLocal(model) {
+            // Look again: the server may have changed since the list was made.
+            let stays = await local.confirmed()["\(model.routeID)-local"]?.contains(model.modelID) == true
+            proof = try await ModelReplyCheckService(repoRoot: root).check(model, sessionID: id, localOnly: localOnly, verifiedLocal: stays)
+            return 0
+        }
+        guard !localOnly, let company = ModelIdentity(model).company else { throw ModelReplyCheckError.rejected("unsupported") }
+        let account = ModelReplyAccount(provider: model.routeID)
+        guard account == nil || remainingUSD > 0 else { throw ModelReplyCheckError.rejected("budget_exceeded") }
+        // The user pressed Use on the sheet for this exact model. This covers one fixed test sentence.
+        let consent = ModelReplyConsent(model: model, recipient: company, useApproved: true, sharingApproved: true,
+                                        billingApproved: true, maxSpendUSD: remainingUSD)
+        let answer: ModelReplyProof
+        if account != nil {
+            guard let key = SelectedReplyKey(repoRoot: root, model: model, sessionID: id, localOnly: false, consent: consent,
+                                             remainingUSD: remainingUSD, secrets: secrets) else {
+                throw ModelReplyCheckError.rejected("unsupported")
+            }
+            answer = try await withTaskCancellationHandler { try await key.check() } onCancel: { key.revoke() }
+        } else {
+            answer = try await ModelReplyCheckService(repoRoot: root).check(model, sessionID: id, localOnly: false, consent: consent)
+        }
+        proof = answer
+        return answer.reservedUSD
+    }
+
+    func signIn(_ plan: ModelAccountCheck) async throws {
+        let report = try await PlannerProviderUtility.run(.login, routeID: plan.rawValue, repoRoot: root)
+        guard report.code == "signed_in" else { throw ModelConnectionError.helperUnavailable }
+    }
+}
+
+/// Used when the helper files are missing from the app.
+struct MissingModelChecks: ModelChecking {
+    func look(askAbout plan: ModelAccountCheck?, saved: PlannerModelSelection?) async throws -> ModelFindings {
+        throw ModelConnectionError.helperUnavailable
+    }
+    func reply(from model: PlannerModelSelection, localOnly: Bool, remainingUSD: Double) async throws -> Double {
+        throw ModelConnectionError.helperUnavailable
+    }
+    func signIn(_ plan: ModelAccountCheck) async throws { throw ModelConnectionError.helperUnavailable }
+}

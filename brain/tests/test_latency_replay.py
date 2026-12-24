@@ -356,6 +356,8 @@ class TestLatencyReplayCLI(unittest.TestCase):
             self.assertEqual(report["clock_origin"], "brain.monotonic")
             self.assertGreaterEqual(report["summary"]["count"], 1)
             self.assertTrue(out_jsonl.exists())
+            planner = report["by_route"]["planner:fake:directory"]
+            self.assertEqual(planner["milestones"]["time_to_first_model_output_ms"]["sample_count"], 2)
             reloaded = self._run("replay", str(out_jsonl))
             self.assertEqual(reloaded.returncode, 0, reloaded.stderr)
 

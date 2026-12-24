@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import AsyncMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from canopy_brain.providers import ProviderSpec
 from canopy_brain.commands import parse_command
 from canopy_brain.protocol import AXElement, ExecutionMode, MediaKind, encode_media_frame
 from canopy_brain.server import BrainSession
@@ -13,7 +14,7 @@ from canopy_brain.server import BrainSession
 
 class DesktopStateTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.session = BrainSession(mode=ExecutionMode.BACKGROUND, target_app="com.apple.TextEdit")
+        self.session = BrainSession(providers=[ProviderSpec("ollama", "fixture")], mode=ExecutionMode.BACKGROUND, target_app="com.apple.TextEdit")
         self.session.desktop = AsyncMock()
         self.session.update_elements([])
 

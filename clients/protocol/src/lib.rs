@@ -32,6 +32,16 @@ impl ExecutionMode {
         }
     }
 
+    /// Value the Python brain accepts on `session.create`.
+    pub fn wire_name(&self) -> &'static str {
+        match self {
+            ExecutionMode::DryRun => "dry-run",
+            ExecutionMode::Guide => "guide",
+            ExecutionMode::Background => "background",
+            ExecutionMode::Drive => "drive",
+        }
+    }
+
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "dry_run" | "dry-run" | "dryrun" => Some(ExecutionMode::DryRun),

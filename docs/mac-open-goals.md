@@ -26,3 +26,13 @@ preview. Canopy has no native approval bound to a general URL or mail draft.
 The browser lookup reviews a specific video result. These requests stay in
 the editor without going to the planner, opening a browser, composing a draft
 or sending mail.
+
+## Local browser checks
+
+The [offline browser workflow](browser-qualification.md#local-browser-and-document-checks)
+uses disposable local pages. Its page names do not grant permission to launch
+URLs or open files from the Mac draft editor. A request such as
+`copy "Station" from this page to the original document` needs the identity of
+the original editor and a fresh read after writing. The live planner hands
+this request back when it cannot verify that destination. Bringing another
+document to the front never makes it the requested destination.

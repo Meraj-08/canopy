@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from canopy_brain.providers import ProviderSpec
 from canopy_brain.protocol import AXElement, ExecutionMode
 from canopy_brain.recovery import run_live_plan
 from canopy_brain.server import BrainSession, TaskRecord
@@ -17,7 +18,7 @@ def control(ref, name="Search", **options):
 
 class RefreshTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        s = self.session = BrainSession(mode=ExecutionMode.DRIVE, drive_consent=True)
+        s = self.session = BrainSession(providers=[ProviderSpec("ollama", "fixture")], mode=ExecutionMode.DRIVE, drive_consent=True)
         s.active_app = "com.apple.TextEdit"
         s.update_elements([control(1)])
         s.desktop = AsyncMock()

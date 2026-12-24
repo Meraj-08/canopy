@@ -1,6 +1,10 @@
 # Windows and Linux screen recipients
 
-The preview clients can manage screen recipient acknowledgments offline. Neither client currently connects to a brain, discovers a live recipient list, or streams frames. Readiness and self-test do not grant consent or send frames. The list below shows **saved permissions**, not active destinations.
+The Windows and Linux clients can open an authenticated connection to a local brain for a text request, a written reply, status and Stop. They do not discover a live recipient list or stream frames. Readiness, self-test and that text connection do not grant consent or send frames. The list below shows **saved permissions**, not active destinations.
+
+Set `CANOPY_OWNER_TOKEN` and pass `--brain ws://127.0.0.1:8765/ws`. The token stays on this computer and is not written into the socket. Without that token the client stays a preview and sends nothing. `--text` sends one request after the brain proves it knows the token. `--stop` ends the task before a late reply can change anything. While that request is still waiting, press Enter or Ctrl-C in the same session. That sends Stop on the open connection, then closes it. Typing `stop` and Enter does the same. A wait longer than 45 seconds is a failure, and the client disconnects. A password, code or card number is refused on this computer. An action is offered only when this client can check the target and the result. That check is not available yet, so the client says so in plain words and leaves the desktop alone.
+
+On Wayland, keyboard and mouse control is not available. Canopy can connect and reply in writing. An X11 session is the Linux path that can receive input, and even there an action waits until the target and the result can be checked.
 
 Use `canopy-linux` or `canopy-windows.exe`. Each operation runs alone. Listing does not create files.
 

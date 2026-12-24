@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from .commands import Command, CommandKind as K, CommandParseError, GENERAL_STEPS, REVIEWED_GESTURES, parse_command
 from .decider import direct_only
 from .instant import DirectRequest
+from .instant_shortcuts import browser_request
 from .dispatch import DispatchCertainty
 from .goal_check import (advance_step, task_steps, layout_complete, activation_targets, activation_verdict, allows_textedit_creation,
                          document_insertion, document_readback_matches, goal_activation_requirement,
@@ -107,7 +108,8 @@ def sent_summary(count: int) -> str:
 
 CHALLENGE = re.compile(r"\b((?:re|h)?captcha|(?:verify|confirm) (?:that )?you(?:['’]re| are) (?:a )?human|"
                        r"checking your browser|human verification|security challenge|i['’]m not a robot)\b"
-                       r"|आप इंसान हैं|मैं रोबोट नहीं", re.I)
+                       r"|आप इंसान हैं|आप मानव हैं|मैं रोबोट नहीं|मानव सत्यापन"
+                       r"|\b(?:verify your humanity|i am not a robot|prove you are human|aap insaan hain)\b", re.I)
 ALLOWED = {K.OPEN, K.NEW_DOCUMENT, K.MOVE_WINDOW, K.MAXIMIZE, K.MINIMIZE, K.FOCUS, K.AX_SET,
            K.TYPE, K.SCROLL, K.AX_PRESS, K.CLICK, K.VISUAL_CLICK, K.INSPECT, K.VERIFY,
            K.MENU, K.SELECT, K.PRESS, K.DRAG, K.WAIT, K.PIXEL_CLICK, *REVIEWED_GESTURES}
@@ -154,7 +156,8 @@ def _document_editor(session: BrainSession) -> tuple[int, int | None, str | None
     return None
 
 
-PRIVATE_WINDOW = "Pip withheld this window because it may contain private information."
+SHARING_NEEDED = "Pip needs window sharing to read the control names for this step. Turn on window sharing and try again."
+PRIVATE_WINDOW = "This window may contain a code or secret. Pip kept it private. Close it or move it out of view, then try again."
 
 
 def private_window(session: BrainSession, feedback=()) -> bool:
@@ -167,6 +170,8 @@ def private_window(session: BrainSession, feedback=()) -> bool:
     privacy = session.privacy
     labels, area, contexts, combined = [], [], [], []
     for e in session.elements.values():
+        if e.role == "CanopyPrivateWindow":
+            return True
         if e.secure:
             continue  # Never projected. Secure windows cannot include an image.
         if e.label:
@@ -202,12 +207,15 @@ def private_window(session: BrainSession, feedback=()) -> bool:
                 or privacy.scrub_area(session.transient_layer or "")[1])
 
 
-def _same_label(e: AXElement, clean) -> dict:
+def _same_label(e: AXElement, clean, shared: bool) -> dict:
     if not e.same_label:
         return {}
     twin = e.same_label
     where = f"{twin.position} of {twin.count}" if twin.position else f"one of {twin.count}"
-    return {"same_label": where, "in": clean(twin.context or ""), "distinct": twin.distinct}
+    result = {"same_label": where, "distinct": twin.distinct}
+    if shared:
+        result["in"] = clean(twin.context or "")
+    return result
 
 
 def describe(session: BrainSession, feedback: list[dict], goal: str, steps=(), unproven=()) -> str | None:
@@ -217,6 +225,9 @@ def describe(session: BrainSession, feedback: list[dict], goal: str, steps=(), u
     def clean(text):
         return GUARD.quarantine(session.privacy.scrub_label(text)[0])[0][:160]
 
+    # Any cloud-capable route can fail over. Only explicit, current sharing
+    # or an entirely local session permits nearby text and content-bearing names.
+    shared = session.shares_control_context()
     # Values are intentionally excluded. AX names and tool messages are untrusted.
     return json.dumps({
         "goal": goal, "mode": session.mode.value,
@@ -229,7 +240,8 @@ def describe(session: BrainSession, feedback: list[dict], goal: str, steps=(), u
                         if step["state"] in ("sent", "skipped")],
         "ax_scan": session.scan_status, "transient_layer": clean(session.transient_layer or ""),
         "controls": [
-            _same_label(e, clean) | dict(ref=e.ref, role=clean(e.role), label=clean(e.label), focused=e.focused,
+            _same_label(e, clean, shared) | dict(ref=e.ref, role=clean(e.role),
+                 label="" if session.hides_control_name(e.ref) else clean(e.label), focused=e.focused,
                  enabled=e.enabled, ambiguous=e.ambiguous, frame=e.frame)
             for e in _visible_controls(session)
         ]
@@ -667,6 +679,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     return finish("stopped", "Stopped")
                 if challenge_visible(session.elements):
                     return finish("handoff", "Complete human verification before continuing")
+                # A foreground type command cannot address an earlier document by identity.
+                if (browser := browser_request(goal)) and browser[0] == "copy":
+                    return finish("handoff", "I can't verify the original document here. I haven't typed anything.")
                 if blocker := session.is_visual_turn_blocked():
                     return finish("blocked", f"Capture blocked: {blocker}")
                 app = session.active_app
@@ -714,6 +729,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 prompt = describe(session, feedback, goal, task.steps, pending_proof)
                 if prompt is None:
                     return finish("blocked", PRIVATE_WINDOW)
+                if session.needs_shared_name(goal):
+                    return finish("blocked", SHARING_NEEDED)
                 # A pre-action image is stale after desktop input, even when AX is fresh.
                 frame = (
                     session.latest_frame_jpeg
@@ -793,6 +810,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     return finish("stale", "Capture binding changed during planning")
                 if cmd is None:
                     return finish("blocked", "Empty plan")
+                if not used.startswith("local:") and session.hides_control_name(cmd.element_ref):
+                    return finish("blocked", SHARING_NEEDED)
                 destination = normalize_app(cmd)
                 if cmd.kind == K.OPEN and open_conflicts_with_request(goal, cmd.args["target"]):
                     return finish("blocked", "Which app should I open? Please name only that app.")

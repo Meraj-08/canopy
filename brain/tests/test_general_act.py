@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from canopy_brain.providers import ProviderSpec
 from canopy_brain.commands import CommandParseError, CommandStreamGuard, parse_command
 from canopy_brain.dispatch import DesktopDispatch
 from canopy_brain.protocol import AXElement, Envelope, ExecutionMode, SameLabel
@@ -42,7 +43,7 @@ class GeneralActFixture(unittest.IsolatedAsyncioTestCase):
     general = True
 
     def setUp(self):
-        self.s = BrainSession(mode=ExecutionMode.DRIVE, drive_consent=True)
+        self.s = BrainSession(providers=[ProviderSpec("ollama", "fixture")], mode=ExecutionMode.DRIVE, drive_consent=True)
         self.s.active_app = APP
         self.s.update_elements([button()])
         self.commands, self.permits, self.prompts, self.systems = [], [], [], []
@@ -133,7 +134,17 @@ class GeneralPlanTests(GeneralActFixture):
         self.assertIn("already ran", self.prompts[-1]["feedback"][-1]["evidence"])
         self.assertEqual(task["status"], "failed")  # Declined.
 
+    async def test_unshared_prompt_omits_row_text_and_content_names(self):
+        self.s.update_elements([button(1, "Open", same_label=SameLabel(1, 2, "Private subject", True)),
+            button(2, "Search", "AXTextField")] + [button(i, "Private title", role)
+            for i, role in enumerate(["AXTab", "AXLink", "AXMenuItem", "AXUnknown"], 3)])
+        await self.run_goal(['say "stop"'], [])
+        self.assertNotIn("Private", json.dumps(self.prompts[0]))
+        self.assertNotIn("in", self.prompts[0]["controls"][0])
+        self.assertEqual([c["label"] for c in self.prompts[0]["controls"]], ["Open", "Search", "", "", "", ""])
+
     async def test_planner_sees_position_and_context_and_indistinct_press_is_flagged(self):
+        self.s.local_only = True
         def row(ref, distinct, context):
             return button(ref, "Open", ambiguous=True, same_label=SameLabel(ref, 2, context, distinct))
         self.s.update_elements([row(1, True, "Invoice A"), row(2, True, "Invoice B")])
