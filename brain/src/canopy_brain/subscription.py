@@ -32,6 +32,16 @@ class SubscriptionError(RuntimeError):
         )
 
 
+def tools_unverified(route_id: str) -> SubscriptionError:
+    name = {"grok-acp": "Grok", "antigravity-acp": "Gemini via Antigravity"}.get(route_id, "Codex")
+    return SubscriptionError("tools_unverified", f"Canopy can't yet confirm that {name}'s own tools are off")
+
+
+def plan_isolation_verified(route_id: str) -> bool:
+    """Plans are paused until Canopy can confirm their tools are off."""
+    return False
+
+
 class SubscriptionAdapter(Protocol):
     """One provider connection with no tools, filesystem access, or desktop actions.
 

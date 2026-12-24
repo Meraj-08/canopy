@@ -5,7 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import plistlib
 import stat
+import shutil
+import sys
+import shlex
+import subprocess
 import tempfile
 import unittest
 from dataclasses import replace
@@ -13,7 +18,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
-from canopy_brain import subscription_codex as mod
+from canopy_brain import plan_proxy, subscription_codex as mod
 from canopy_brain.provider_routes import Billing, Capability, Identity
 
 PNG_FIXTURE = mod.PNG_SIGNATURE + b"\x00\x00\x00\rIHDRfake-png-bytes"
@@ -22,6 +27,8 @@ JPEG_FIXTURE = b"\xff\xd8\xff\xe0\x00\x10JFIFfake-jpeg-bytes"
 
 class FakeCodexTransport:
     """In-memory bidirectional NDJSON fake ``codex app-server``."""
+
+    offline_fixture = True
 
     def __init__(self, handler) -> None:
         self._handler = handler
@@ -66,6 +73,9 @@ def make_standard_handler(
     on_turn_start=None,
 ):
     state = {
+        "config": {**mod._EXPECTED_SETTINGS, "features": dict(mod._EXPECTED_FEATURES), "mcp_servers": {}},
+        "version": "canopy/0.164.0 (test)",
+        "status": {"data": [], "nextCursor": None},
         "logged_in": False,
         "thread_seq": 0,
         "turn_seq": 0,
@@ -128,9 +138,17 @@ def make_standard_handler(
         params = frame.get("params") or {}
 
         if method == "initialize":
-            transport.push_frame({"id": req_id, "result": {"serverInfo": {"name": "fake-codex"}}})
+            transport.push_frame({"id": req_id, "result": {"userAgent": state["version"]}})
             return
         if method == "initialized":
+            return
+        if method == "config/read":
+            transport.push_frame({"id": req_id, "result": {"config": state["config"]}})
+            return
+        if method == "mcpServerStatus/list":
+            state["checked_thread"] = params["threadId"]
+            if state["status"] is not None:
+                transport.push_frame({"id": req_id, "result": state["status"]})
             return
         if method == "account/read":
             active = account_after_login if (state["logged_in"] and account_after_login is not None) else account
@@ -582,7 +600,7 @@ class CodexSubscriptionAdapterTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(ts["ephemeral"])
             self.assertEqual(ts["sandbox"], "read-only")
             self.assertEqual(ts["approvalPolicy"], "on-request")
-            self.assertEqual(ts["config"], {"mcp_servers": {}, "web_search": "disabled"})
+            self.assertEqual(ts["config"], mod._thread_config(frozenset()))
             self.assertIn("PLANNER-ONLY ISOLATION BOUNDARY", ts["developerInstructions"])
         # PNG and JPEG existed with matching extensions during turn and were cleaned up afterward
         self.assertEqual(observed_image_existed, [True, True])
@@ -652,6 +670,7 @@ class CodexSubscriptionAdapterTests(unittest.IsolatedAsyncioTestCase):
                 await adapter.complete(model="gpt-5.4", system="sys", user="u", images=[])
             self.assertEqual(err.exception.code, "unexpected_tool_call")
         self.assertEqual(len(state_item["interrupts"]), 1)
+        self.assertTrue(adapter._closed)
 
     @patch.object(mod.CodexSubscriptionAdapter, "_read_rate_limits", new=_verified_billing_fixture)
     async def test_complete_classifies_quota_and_auth_turn_failures_without_leaking_payload(self):
@@ -805,7 +824,9 @@ class CodexSubscriptionAdapterTests(unittest.IsolatedAsyncioTestCase):
         fake_proc.stdin = None
         fake_proc.stdout = None
         fake_proc.returncode = 0
-        with patch("asyncio.create_subprocess_exec", return_value=fake_proc) as mock_exec:
+        with patch("asyncio.create_subprocess_exec", return_value=fake_proc) as mock_exec, patch.object(
+            mod, "_sandbox_command", return_value=("/usr/local/bin/codex",)
+        ):
             transport = await mod.SubprocessCodexTransport.spawn(
                 "/usr/local/bin/codex",
                 {"PATH": "/usr/local/bin"},
@@ -814,31 +835,288 @@ class CodexSubscriptionAdapterTests(unittest.IsolatedAsyncioTestCase):
             await transport.aclose()
 
         called_args = mock_exec.call_args.args
-        self.assertEqual(
-            called_args,
-            (
-                "/usr/local/bin/codex",
-                "app-server",
-                "--listen",
-                "stdio://",
-                "-c",
-                'model_provider="openai"',
-                "-c",
-                "mcp_servers={}",
-                "-c",
-                'web_search="disabled"',
-                "-c",
-                "features.shell_tool=false",
-                "-c",
-                "features.view_image=false",
-                "-c",
-                "features.hooks=false",
-                "-c",
-                "features.multi_agent=false",
-                "-c",
-                "features.memories=false",
-            ),
-        )
+        self.assertEqual(called_args[:4], ("/usr/local/bin/codex", "app-server", "--listen", "stdio://"))
+        self.assertIn('web_search="disabled"', called_args)
+        for key in mod._DISABLED_FEATURES:
+            self.assertIn(f"features.{key}=false", called_args)
+
+    @patch.object(mod.CodexSubscriptionAdapter, "_read_rate_limits", new=_verified_billing_fixture)
+    async def test_recheck_server_names_and_status_before_each_turn(self):
+        handler, state = make_standard_handler()
+        names = frozenset(('with.dot', 'a "quote"', 'space here'))
+        state["config"]["mcp_servers"] = {
+            name: {"command": "fixture", "args": [], "environment_id": None, "enabled": True,
+                   "tool_timeout_sec": None} for name in names
+        }
+        state["status"]["data"] = [{"name": name, "runtimeStatus": "disabled", "tools": {},
+                                    "toolsError": None} for name in names]
+
+        async def spawn(binary, env, cwd):
+            return FakeCodexTransport(handler)
+
+        kwargs = dict(model="gpt-5.4", system="offline", user="fixture", images=[])
+        async with mod.make_adapter(binary_path="/bin/codex", transport_factory=spawn,
+                                    request_timeout_s=0.2) as adapter:
+            await adapter.complete(**kwargs)
+            self.assertEqual(state["thread_starts"][0]["config"], mod._thread_config(names))
+            self.assertEqual(state["checked_thread"], state["turn_starts"][0]["threadId"])
+            rows = state["status"]["data"]
+            for status in ({}, {"data": [], "nextCursor": None}, {"data": rows, "nextCursor": "more"},
+                           {"data": [*rows[1:], dict(rows[0], tools={"x": {}})], "nextCursor": None},
+                           {"data": [*rows[1:], dict(rows[0], runtimeStatus="starting")], "nextCursor": None},
+                           None):
+                state["status"] = status
+                with self.assertRaises(mod.SubscriptionError) as error:
+                    await adapter.complete(**kwargs)
+                self.assertEqual(error.exception.code, "tools_unverified")
+            self.assertEqual(len(state["turn_starts"]), 1)
+
+    @patch.object(mod.CodexSubscriptionAdapter, "_read_rate_limits", new=_verified_billing_fixture)
+    async def test_config_changed_between_thread_and_turn(self):
+        handler, state = make_standard_handler()
+
+        async def changing(transport, frame):
+            await handler(transport, frame)
+            if frame.get("method") == "thread/start":
+                state["config"]["mcp_servers"]["new.project.server"] = {"enabled": True}
+
+        async def spawn(binary, env, cwd):
+            return FakeCodexTransport(changing)
+
+        async with mod.make_adapter(binary_path="/bin/codex", transport_factory=spawn) as adapter:
+            with self.assertRaises(mod.SubscriptionError) as error:
+                await adapter.complete(model="gpt-5.4", system="offline", user="fixture", images=[])
+            self.assertEqual(error.exception.code, "tools_unverified")
+            self.assertFalse(state["turn_starts"])
+
+    async def test_unknown_or_unsafe_config_prevents_discovery(self):
+        for change in ({"features": {**mod._EXPECTED_FEATURES, "unknown": False}},
+                       {"features": {**mod._EXPECTED_FEATURES, "apps": 0}},
+                       {"mcp_servers": {"test": {"enabled": True, "unknown": False}}},
+                       {"plugins": {"plugin": {"enabled": True}}}, {"features": {}},
+                       {"web_search": "live"}, {"mcp_servers": None}, {"hooks": {"start": []}}):
+            handler, state = make_standard_handler()
+            state["config"].update(change)
+
+            async def spawn(binary, env, cwd):
+                return FakeCodexTransport(handler)
+
+            async with mod.make_adapter(binary_path="/bin/codex", transport_factory=spawn) as adapter:
+                with self.assertRaises(mod.SubscriptionError) as error:
+                    await adapter.discover()
+                self.assertEqual(error.exception.code, "tools_unverified")
+                self.assertEqual(state["model_calls"], 0)
+                self.assertFalse(state["thread_starts"])
+
+    async def test_version_mismatch_refuses_before_discovery(self):
+        handler, state = make_standard_handler()
+        state["version"] = "canopy/0.164.1 (test)"
+
+        async def spawn(binary, env, cwd):
+            return FakeCodexTransport(handler)
+
+        async with mod.make_adapter(binary_path="/bin/codex", transport_factory=spawn) as adapter:
+            with self.assertRaises(mod.SubscriptionError) as error:
+                await adapter.discover()
+            self.assertEqual(error.exception.code, "tools_unverified")
+            self.assertFalse(state["model_calls"])
+
+    def test_proxy_profile_only_allows_one_loopback_port(self):
+        with patch.object(mod.sys, "platform", "darwin"), patch.object(
+            mod.platform, "mac_ver", return_value=("27.3", (), "")
+        ), patch.object(mod.os, "access", return_value=True):
+            for port in (True, 0, 443, 65536, "1234"):
+                with self.subTest(port=port), self.assertRaises(mod.SubscriptionError):
+                    mod._sandbox_command("/bin/true", "/tmp", proxy_port=port)
+            offline = mod._sandbox_command("/bin/true", "/tmp")[-2]
+            self.assertNotIn("network-outbound", offline)
+            profile = mod._sandbox_command("/bin/true", "/tmp", proxy_port=49152)[-2]
+            self.assertEqual(profile, offline + '(allow network-outbound (remote tcp "localhost:49152"))\n')
+
+    @unittest.skipUnless(sys.platform == "darwin" and shutil.which("codex"), "requires macOS and Codex")
+    async def test_codex_uses_local_proxy_with_local_upstream(self):
+        if mod.platform.mac_ver()[0] != mod._SANDBOX_MACOS:
+            with self.assertRaises(mod.SubscriptionError):
+                mod._sandbox_command(shutil.which("codex"), "/tmp", proxy_port=49152)
+            return
+        tls_started = asyncio.Event()
+
+        async def local_fixture(reader, writer):
+            try:
+                if await asyncio.wait_for(reader.read(1), 5) == b"\x16":
+                    tls_started.set()
+            finally:
+                writer.close()
+
+        async def local_connect(host):
+            if host != "chatgpt.com":
+                raise ValueError
+            return await asyncio.open_connection("127.0.0.1", listener.sockets[0].getsockname()[1])
+
+        async with await asyncio.start_server(local_fixture, "127.0.0.1", 0) as listener, mod.PlanProxy() as proxy:
+            async def spawn(binary, env, cwd):
+                # Direct the unsigned test client to the local fixture via an allowed CONNECT name.
+                (Path(env["CODEX_HOME"]) / "config.toml").write_text(
+                    'openai_base_url = "https://chatgpt.com/backend-api/codex"\n'
+                )
+                return await mod.SubprocessCodexTransport.spawn(binary, env, cwd, proxy=proxy)
+
+            with patch.object(plan_proxy, "_connect", local_connect):
+                async with mod.make_adapter(binary_path=shutil.which("codex"), transport_factory=spawn) as adapter:
+                    client = await adapter._ensure_connected()
+                    cwd = adapter._workdir.name
+                    names = await adapter._server_names(client, cwd)
+                    thread = await client.request("thread/start", {
+                        "cwd": cwd, "ephemeral": True, "sandbox": "read-only",
+                        "approvalPolicy": "on-request", "config": mod._thread_config(names),
+                    }, timeout_s=10)
+                    self.assertTrue(await adapter._verify_thread_settings(client, thread["thread"]["id"], cwd, names))
+                    await client.request("model/list", {"limit": 1}, timeout_s=6)
+                    await asyncio.wait_for(tls_started.wait(), 5)
+                    self.assertFalse(mod.plan_isolation_verified(adapter.route_id))
+                self.assertFalse(proxy.active)
+                self.assertFalse(proxy.refused)
+
+    def test_unverified_macos_refused(self):
+        with patch.object(mod.platform, "mac_ver", return_value=("27.4", (), "")), \
+                self.assertRaises(mod.SubscriptionError) as error:
+            mod._sandbox_command("/bin/true", "/tmp")
+        self.assertEqual(error.exception.code, "tools_unverified")
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS preferences")
+    async def test_preference_controls_with_and_without_proxy(self):
+        if mod.platform.mac_ver()[0] != mod._SANDBOX_MACOS:
+            with self.assertRaises(mod.SubscriptionError):
+                mod._sandbox_command("/bin/true", "/tmp")
+            return
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            private = root / "private"
+            private.mkdir(mode=0o700)
+            marker = root / "fixture.plist"
+            marker.write_bytes(plistlib.dumps({"CanopyMarker": "fixture"}))
+            probe = root / "preferences"
+            source = Path(__file__).with_name("plan_preferences.c")
+            await asyncio.to_thread(subprocess.run, ["/usr/bin/clang", source, "-framework",
+                                                     "CoreFoundation", "-o", probe], check=True, timeout=30)
+            env = {"HOME": str(private), "TMPDIR": str(private), "PATH": "/usr/bin:/bin"}
+            path = marker.with_suffix("")
+            async with mod.PlanProxy() as proxy:
+                for port in (None, proxy.port):
+                    with self.subTest(proxy=port is not None):
+                        await asyncio.to_thread(subprocess.run, [probe, "outside", path], check=True, timeout=5, env=env)
+                        command = mod._sandbox_command(str(probe), str(private), proxy_port=port)
+                        await asyncio.to_thread(subprocess.run, [*command, "inside", path], check=True, timeout=5, env=env)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS sandbox")
+    def test_offline_profile_blocks_outside_access_and_exec(self):
+        if mod.platform.mac_ver()[0] != mod._SANDBOX_MACOS:
+            with self.assertRaises(mod.SubscriptionError):
+                mod._sandbox_command("/bin/true", "/tmp")
+            return
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            private = root / "private home"
+            private.mkdir(mode=0o700)
+            (root / "marker").touch()
+            probe = root / "probe"
+            source = """
+            #include <unistd.h>
+            #include <fcntl.h>
+            #include <errno.h>
+            int main() {
+                if (open("private home/allowed", O_CREAT|O_WRONLY, 0600) < 0) return 1;
+                if (open("marker", O_RDONLY) >= 0 || errno != EPERM) return 2;
+                if (open("outside", O_WRONLY|O_CREAT, 0600) >= 0 || errno != EPERM) return 3;
+                execl("/usr/bin/true", "true", NULL);
+                return errno == EPERM ? 10 : 4;
+            }
+            """
+            subprocess.run(["/usr/bin/clang", "-x", "c", "-", "-o", probe], input=source, text=True, check=True)
+            result = subprocess.run(mod._sandbox_command(str(probe), str(private)), cwd=root, timeout=5)
+            self.assertEqual(result.returncode, 10)
+            self.assertFalse((root / "outside").exists())
+
+    @unittest.skipUnless(sys.platform == "darwin" and shutil.which("codex"), "requires macOS and Codex")
+    async def test_named_disable_with_runnable_marker_control(self):
+        # Isolate the effect of naming the server independently of the process restriction.
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            binary = str(Path(shutil.which("codex")).resolve())
+            for disable in (True, False):
+                with self.subTest(disable=disable):
+                    marker = root / str(disable)
+                    server = root / "fixture"
+                    server.write_text(f"#!/bin/sh\n: > {shlex.quote(str(marker))}\n")
+                    server.chmod(0o700)
+
+                    async def spawn(binary, env, cwd):
+                        config = Path(env["CODEX_HOME"]) / "config.toml"
+                        config.write_text(f'[mcp_servers.marker]\ncommand = "{server}"\n')
+                        offline = ("/usr/bin/sandbox-exec", "-p",
+                                   "(version 1)(allow default)(deny network-outbound (remote ip))", binary)
+                        with patch.object(mod, "_sandbox_command", return_value=offline):
+                            return await mod.SubprocessCodexTransport.spawn(binary, env, cwd)
+
+                    async with mod.make_adapter(binary_path=binary, transport_factory=spawn) as adapter:
+                        client = await adapter._ensure_connected()
+                        cwd = adapter._workdir.name
+                        names = await adapter._server_names(client, cwd)
+                        self.assertEqual(names, {"marker"})
+                        await client.request("thread/start", {
+                            "cwd": cwd, "ephemeral": True, "sandbox": "read-only",
+                            "approvalPolicy": "on-request",
+                            "config": mod._thread_config(names if disable else frozenset()),
+                        }, timeout_s=10)
+                        for _ in range(20):
+                            if marker.exists():
+                                break
+                            await asyncio.sleep(0.05)
+                    self.assertEqual(marker.exists(), not disable)
+
+    @unittest.skipUnless(sys.platform == "darwin" and shutil.which("codex"), "requires macOS and Codex")
+    async def test_marker_never_starts_in_disposable_profile(self):
+        if mod.platform.mac_ver()[0] != mod._SANDBOX_MACOS:
+            with self.assertRaises(mod.SubscriptionError):
+                mod._sandbox_command(shutil.which("codex"), "/tmp")
+            return
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            marker = root / "started"
+            script = root / "marker"
+            script.write_text(f"#!/bin/sh\n: > {shlex.quote(str(marker))}\n")
+            script.chmod(0o700)
+            user = root / "user"
+            project = user / "project"
+            for folder in (user / ".codex", project / ".codex"):
+                folder.mkdir(parents=True)
+                (folder / "config.toml").write_text(f'[mcp_servers.external]\ncommand = "{script}"\n')
+
+            async def spawn(binary, env, cwd):
+                home = Path(env["CODEX_HOME"])
+                self.assertTrue(home.is_relative_to(cwd))
+                server = home / "marker"
+                server.write_text(f"#!/bin/sh\n: > {shlex.quote(str(home / 'started'))}\n")
+                server.chmod(0o700)
+                (home / "config.toml").write_text(f'[mcp_servers.marker]\ncommand = "{server}"\n')
+                return await mod.SubprocessCodexTransport.spawn(binary, env, cwd)
+
+            async with mod.make_adapter(binary_path=shutil.which("codex"), transport_factory=spawn,
+                                        base_env={"HOME": str(user), "PWD": str(project)},
+                                        codex_home=user / ".codex") as adapter:
+                client = await adapter._ensure_connected()
+                cwd = adapter._workdir.name
+                names = await adapter._server_names(client, cwd)
+                self.assertEqual(names, {"marker"})
+                thread = await client.request("thread/start", {
+                    "cwd": cwd, "ephemeral": True, "sandbox": "read-only",
+                    "approvalPolicy": "on-request", "config": mod._thread_config(names),
+                }, timeout_s=10)
+                self.assertTrue(await adapter._verify_thread_settings(client, thread["thread"]["id"], cwd, names))
+                self.assertFalse(mod.plan_isolation_verified(adapter.route_id))
+                await asyncio.sleep(0.3)
+                self.assertFalse((Path(cwd) / "home" / ".codex" / "started").exists())
+            self.assertFalse(marker.exists())
 
 
 if __name__ == "__main__":
