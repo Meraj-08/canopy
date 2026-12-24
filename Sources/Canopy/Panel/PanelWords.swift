@@ -86,24 +86,24 @@ extension PanelMessage {
     init(blocker: Blocker, state: PanelState) {
         let model = state.model?.name ?? "The model"
         let company = state.model?.company
-        let companies = PanelCopy.companyList(state.companies)
+        let line = state.recipientLine
+        let named = line.who
         let app = state.task.app
-        // Once steps were done, "nothing was sent" would be untrue.
         let acted = state.task.hasActed
-        let nothingSent = acted ? "Pip stopped before the next step." : "Nothing was sent."
+        let delivery = PanelCopy.delivery(state.requestSent, stepsDone: state.task.hasActed)
         let local: [Choice] = state.localModel == nil ? [] : [.init("Use a model on this Mac", .useLocalModel)]
         let lock = "lock.fill"
 
         switch blocker {
         case .noModel:
             self.init(title: "Pip needs a model for this",
-                      line: "Without one, Pip can only follow direct commands, like \u{201C}open Safari\u{201D}. "
-                          + (acted ? nothingSent : "Nothing was changed."),
+                      line: Self.join("Without one, Pip can only follow direct commands, like \u{201C}open Safari\u{201D}.",
+                                     acted ? "Pip stopped before the next step." : delivery),
                       tone: .caution, symbol: "cloud", choices: [.init("Connect a model", .connectModel)],
                       offersDirectCommands: true)
         case .modelRetired(let name):
             self.init(title: "\(name) is no longer available",
-                      line: "\(company ?? "Its company") has retired it. \(nothingSent)",
+                      line: Self.join("\(company ?? "Its company") has retired it.", acted ? "Pip stopped before the next step." : delivery),
                       tone: .caution, symbol: "archivebox.fill", choices: [.init("Choose a new model", .chooseModel)])
         case .signedOut:
             self.init(title: company.map { "You're signed out of \($0)" } ?? "You're signed out",
@@ -135,8 +135,8 @@ extension PanelMessage {
                       tone: .caution, symbol: "creditcard.fill", choices: [.init("Choose another", .chooseModel)])
         case .offline:
             // A failed connection is not "nothing was sent".
-            let stopped = acted ? " Pip stopped before the next step." : ""
-            self.init(title: "You're offline", line: "\(model) needs the internet.\(stopped)",
+            self.init(title: "You're offline",
+                      line: Self.join("\(model) needs the internet.", acted ? "Pip stopped before the next step." : delivery),
                       tone: .caution, symbol: "wifi.slash", choices: [.init("Try again", .tryAgain)] + local)
         case .slow:
             self.init(title: "\(model) is taking a while", line: "You can keep waiting, or stop and try later.",
@@ -147,11 +147,12 @@ extension PanelMessage {
                       tone: .caution, symbol: "desktopcomputer.trianglebadge.exclamationmark",
                       choices: [.init("Try again", .tryAgain)])
         case .spendingLimit(let limit):
-            self.init(title: "You reached your \(Self.dollars(limit)) limit", line: "Pip stopped before the next step.",
+            self.init(title: "You reached your \(Self.dollars(limit)) limit",
+                      line: Self.join("Pip stopped before the next step.", delivery),
                       tone: .caution, symbol: "dollarsign.circle.fill", choices: [.init("Change limit", .changeLimit)])
         case .priceUnknown:
             self.init(title: "Canopy doesn't know what \(state.model?.name ?? "this model") costs",
-                      line: "It can't keep to your limit, so \(acted ? "Pip stopped before the next step" : "nothing was sent").",
+                      line: Self.join("It can't keep to your limit.", acted ? "Pip stopped before the next step." : delivery),
                       tone: .caution, symbol: "dollarsign.circle.fill", choices: [.init("Choose another", .chooseModel)])
         case .noAccessibility:
             self.init(title: "Pip can't see your apps yet", line: "Allow Accessibility so Pip can click and type.",
@@ -165,11 +166,13 @@ extension PanelMessage {
                       tone: .caution, symbol: "rectangle.dashed.badge.record",
                       choices: [.init("Allow", .allowScreenRecording), .init("Try without it", .continueWithoutPicture)])
         case .needsNamesAndText:
+            let grants: [Choice] = line.mayGrant
+                ? [.init("Just this task", .shareNamesOnce), .init("Always", .shareNamesAlways)]
+                : []
             self.init(title: "Pip needs to read names and text in \(app ?? "this app")",
-                      line: "They would go to \(companies).",
+                      line: named.map { "They would go to \($0)." } ?? line.text,
                       tone: .accent, symbol: "cloud.fill",
-                      choices: [.init("Just this task", .shareNamesOnce), .init("Always", .shareNamesAlways),
-                                .init("Not now", .declineSharing)])
+                      choices: grants + [.init("Not now", .declineSharing)])
         case .noWindow:
             self.init(title: "Which app?", line: "Click the window you want, or name the app.",
                       tone: .accent, symbol: "macwindow.on.rectangle")
@@ -186,7 +189,7 @@ extension PanelMessage {
                       tone: .accent, symbol: lock, choices: [.init("Continue", .continueTask)])
         case .secretOnScreen:
             self.init(title: "There's a code or secret in this window",
-                      line: "Pip sent nothing from it to \(companies). "
+                      line: (named.map { "Pip sent nothing from it to \($0). " } ?? "Pip sent nothing from it. ")
                           + "Close it or move it out of view, then continue.",
                       tone: .caution, symbol: lock, choices: [.init("Continue", .continueTask)] + local)
         case .secretInRequest:
@@ -238,18 +241,23 @@ enum PanelCopy {
     static let typePasswordsYourself = "You type passwords yourself."
 
     /// "OpenAI", "OpenAI or Anthropic", "OpenAI, Anthropic or xAI".
+    /// Callers pass a nonempty list. There is no stand-in company.
     static func companyList(_ names: [String]) -> String {
         switch names.count {
-        case 0: "the company that runs your model"
+        case 0: ""
         case 1: names[0]
         case 2: "\(names[0]) or \(names[1])"
         default: names.dropLast().joined(separator: ", ") + " or " + names[names.count - 1]
         }
     }
 
-    static func mayGoTo(_ companies: [String]) -> String? {
-        guard !companies.isEmpty else { return nil }
-        return "A task may go to \(companyList(companies))."
+    /// "Nothing was sent." only when the host says the request was not sent.
+    /// Otherwise an empty step list is "No steps were done."
+    static func delivery(_ sent: RequestDelivery, stepsDone: Bool) -> String? {
+        switch sent {
+        case .no: "Nothing was sent."
+        case .yes, .unknown: stepsDone ? nil : "No steps were done."
+        }
     }
 
     static func headline(_ mode: PipMode) -> String {

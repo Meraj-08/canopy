@@ -28,9 +28,11 @@ struct CommandPanel<Approval: View>: View {
         self.approval = approval()
     }
 
+
+
     var body: some View {
         PanelContent(state: state, isCompact: false, mode: $mode, text: $text, perform: perform, approval: approval)
-            .frame(width: Theme.Size.panelWidth)
+            .frame(width: state.task.state == .asking ? state.approvalWidth : Theme.Size.panelWidth)
             .canopyPanelSurface(shadow: true)
             .accessibilityElement(children: .contain)
             .accessibilityLabel("Pip's panel")
@@ -86,7 +88,7 @@ struct PanelContent<Approval: View>: View {
                 topBar
             }
             VStack(alignment: .leading, spacing: Theme.Space.m) {
-                if showsDirectCommands && !task.isRunning {
+                if showsDirectCommands {
                     DirectCommandList(fill: { text = $0; showsDirectCommands = false }, close: { showsDirectCommands = false })
                 } else {
                     middle
@@ -100,12 +102,17 @@ struct PanelContent<Approval: View>: View {
                 }
             }
             .padding(.horizontal, side).padding(.vertical, 14)
+            if task.state == .asking, !isCompact {
+                approval.frame(width: state.approvalWidth)
+            }
             footer
         }
         .onChange(of: outcome?.title ?? blocker?.title ?? activeAmbiguousApp.map { _ in "Which one do you mean?" }) { _, title in
             if let title { AccessibilityNotification.Announcement(title).post() }
         }
-        .onChange(of: task.state) { showsDirectCommands = false }
+        .onChange(of: task.blocker) { _, blocker in
+            if blocker != .noModel { showsDirectCommands = false }
+        }
     }
 
     private var line: some View { RowDivider(inset: 0) }
@@ -148,9 +155,16 @@ struct PanelContent<Approval: View>: View {
                 .defaultScrollAnchor(task.isRunning ? .bottom : .top)
             }
         }
+        if state.isPrivate {
+            Text("Not saved").font(.canopyCallout).foregroundStyle(.canopyTextSecondary)
+                .accessibilityLabel("Not saved")
+        }
         if task.state == .asking {
             StepRow("Waiting for your answer", mark: .working)
-            approval
+            if isCompact {
+                Text("Pip is asking you something").font(.canopyBody).foregroundStyle(.canopyText)
+                Button("Open Pip") { perform(.openPip) }.buttonStyle(.canopySecondary)
+            }
         }
         if let outcome, !outcome.choices.isEmpty || task.canUndo {
             HStack(spacing: Theme.Space.s) {
@@ -210,19 +224,24 @@ struct PanelContent<Approval: View>: View {
     }
 
     private var footerWords: String {
+        let recipients = state.recipientLine.text
         if task.isRunning {
             let stopping = state.stopPending ? "Stopping… " : ""
             let rest = mode == .act ? "Esc twice also stops · \(PanelCopy.takeover)" : "Esc twice also stops"
-            return stopping + rest
+            guard let recipients else { return stopping + rest }
+            return stopping + rest + " · " + recipients
         }
         let place = task.app.map { "In \($0)" } ?? "Click a window first, or name an app."
-        guard let recipients = PanelCopy.mayGoTo(state.companies) else { return place }
+        guard let recipients else { return place }
         return "\(place). \(recipients)"
     }
 
     private var moreMenu: some View {
         Menu {
             Button("New task") { perform(.newTask) }.disabled(task.isRunning)
+            if state.supportsPrivateTasks {
+                Button("New private task") { perform(.newPrivateTask) }.disabled(task.isRunning)
+            }
             Button("History") { perform(.openHistory) }
             Button("Undo last change") { perform(.undo) }.disabled(!task.canUndo)
             Divider()

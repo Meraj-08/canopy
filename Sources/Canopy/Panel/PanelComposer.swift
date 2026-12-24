@@ -48,13 +48,14 @@ struct PanelComposer: View {
             .disabled(isEmpty)
         }
         .canopyField(isFocused: focused)
-        .onAppear { if presentation.composerTakesFocus { focused = true } }
-        .onChange(of: focusRequest) { _, _ in focused = true }
+        .onAppear { focused = presentation.composerTakesFocus }
+        .onChange(of: focusRequest) { _, _ in focused = presentation.composerTakesFocus }
+        .onChange(of: presentation.composerTakesFocus) { _, takes in focused = takes }
     }
 
     private func submit() {
         guard !isEmpty else { return }
-        perform(.submit(text))
+        perform(presentation.composerCorrects ? .correct(text) : .submit(text))
     }
 }
 

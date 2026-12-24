@@ -48,9 +48,20 @@ struct PanelState: Equatable {
     var model: ModelRow?
     /// A working model on this Mac that the user could change to. Nil hides the offer.
     var localModel: ModelRow?
-    /// Every company that may receive a task, including fallbacks. Empty means
-    /// the selected model's company, or none when the model stays on this Mac.
-    var recipients: [String] = []
+    /// Saved main model and saved backup. Never filled from the live connection.
+    /// Nil means the host has not said, which is treated as unknown.
+    var savedRecipients: SavedRecipients?
+    /// Whether the request reached a model. Steps do not decide this.
+    var requestSent: RequestDelivery = .unknown
+    /// The host can pause and then apply a correction. Off, so a running task
+    /// has no field that would call `submitDraft`.
+    var canCorrect = false
+    /// The question card needs the wider picture layout.
+    var approvalNeedsPicture = false
+    /// Private tasks exist only when the host says so.
+    var supportsPrivateTasks = false
+    /// This task is private, so it is not written to History.
+    var isPrivate = false
     /// Transient local-only app choices from the session. Never persisted.
     var ambiguousApp: PanelAppChoice?
     /// False hides the microphone.
@@ -63,20 +74,72 @@ struct PanelState: Equatable {
     /// the screen shows the section 3.9 message from this flag alone.
     var liveVoiceAsked = false
 
-    /// Companies a task may be sent to. The host fills `recipients` from the
-    /// connected providers, including fallbacks. One name is never enough when
-    /// more than one company can receive the task.
-    var companies: [String] {
-        var seen = Set<String>()
-        var names: [String] = []
-        let given = recipients.isEmpty ? [model?.company].compactMap { $0 } : recipients
-        for raw in given {
-            let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !name.isEmpty, seen.insert(name.lowercased()).inserted else { continue }
-            names.append(name)
-        }
-        return names
+    var recipientLine: RecipientLine {
+        savedRecipients?.line ?? RecipientLine.unknown
     }
+
+    /// Width of the question card. 480 with a picture, otherwise 440.
+    var approvalWidth: CGFloat {
+        approvalNeedsPicture ? Theme.Size.approvalWidthWithPicture : Theme.Size.approvalWidth
+    }
+}
+
+/// Where a saved model sends a task. Same cases as settings: on this Mac, a
+/// company, or unknown. `none` means that slot was not saved. `blank` is a
+/// company name that is empty.
+enum SavedPlace: Equatable {
+    case none
+    case onThisMac
+    case company(String)
+    case unknown
+    case blank
+}
+
+/// The saved main model and its saved backup. Not the model that is connected now.
+struct SavedRecipients: Equatable {
+    var main: SavedPlace = .none
+    var backup: SavedPlace = .none
+
+    var line: RecipientLine { RecipientLine.make(main: main, backup: backup) }
+}
+
+/// What the panel may say about who receives a task, and whether sharing may be granted.
+struct RecipientLine: Equatable {
+    var text: String?
+    /// Companies and "On this Mac", already joined. Nil when a grant is not allowed.
+    var who: String?
+    var mayGrant: Bool
+
+    static let unknown = RecipientLine(
+        text: "Canopy doesn't know every company that may receive a task.",
+        who: nil, mayGrant: false)
+
+    static func make(main: SavedPlace, backup: SavedPlace) -> RecipientLine {
+        let slots = [main, backup].filter { if case .none = $0 { false } else { true } }
+        guard !slots.isEmpty else { return RecipientLine(text: nil, who: nil, mayGrant: false) }
+        var parts: [String] = []
+        for slot in [main, backup] {
+            switch slot {
+            case .none:
+                continue
+            case .onThisMac:
+                if !parts.contains("On this Mac") { parts.append("On this Mac") }
+            case .company(let name):
+                let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty { return .unknown }
+                if !parts.contains(trimmed) { parts.append(trimmed) }
+            case .unknown, .blank:
+                return .unknown
+            }
+        }
+        guard !parts.isEmpty else { return .unknown }
+        let who = PanelCopy.companyList(parts)
+        return RecipientLine(text: "A task may go to \(who).", who: who, mayGrant: true)
+    }
+}
+
+enum RequestDelivery: Equatable {
+    case no, yes, unknown
 }
 
 /// What the user asked for. The owner handles every case, so no control can
@@ -87,21 +150,25 @@ struct PanelState: Equatable {
 /// its shared `preferences`. It reads `taskView` (and the same facts on
 /// `taskState` and `blocker`), `hasPlannerModel`, `plannerLocalOnly`,
 /// `needsOnlineConfirmation` and `connectedProviders`. An empty provider list
-/// is direct commands only (`model == nil`). Saved choices go through
+/// is direct commands only (`model == nil`). The host sets `savedRecipients`
+/// from the saved primary and the saved backups together. Nil means unknown,
+/// and sharing grants stay hidden. Saved choices go through
 /// `preferences.update` only. `startFresh()` is only for explicit recovery.
 /// Model changes use `selectPlannerModel(_:allowProviderManagedBilling:)` and
 /// `plannerPrivacyChanged()`. A request uses `submitDraft()`. A stop sets
 /// `stopPending` and stays on the running screen until `taskView` reports it.
 enum PanelAction: Equatable {
     case submit(String), speak, stopSpeaking
+    /// Pause the running task, then apply this correction. Not `submitDraft`.
+    case correct(String)
     case stop, continueTask, endTask, undo, tryAgain, keepWaiting, editRequest, guideInWriting
-    /// Transient local app chooser callbacks matching `LiveSessionController.chooseApp(id:index:)`
-    /// and `dismissAppChoice(id:)`. Never carries raw app labels.
+    /// Which saved candidate the user picked, by the choice id and its index.
+    /// The session on main has no method for this yet, so the host must keep the choice.
     case chooseApp(id: UUID, index: Int), dismissAppChoice(id: UUID)
     case connectModel, chooseModel, openModelSettings, signIn, replaceKey, acceptCharges, useLocalModel, changeLimit
     case allowAccessibility, allowScreenRecording, continueWithoutPicture, usePicture
     case shareNamesOnce, shareNamesAlways, declineSharing
-    case newTask, openHistory, openSettings, hidePip, openPip, closePanel, quit
+    case newTask, newPrivateTask, openHistory, openSettings, hidePip, openPip, closePanel, quit
 }
 
 /// Which parts of the panel a state shows.
@@ -278,13 +345,32 @@ struct PanelPresentation: Equatable {
         !(blocker?.choices ?? []).isEmpty || !(outcome?.choices ?? []).isEmpty || activeAmbiguousApp != nil
     }
 
-    /// Guide and Watch have nothing to correct while they run.
-    var showsComposer: Bool { !task.isRunning || (mode == .act && task.state != .asking) }
+    /// A password, a human check, a secret on screen, or a signed-out model.
+    /// The task field stays out of the panel until Continue or End task clears it,
+    /// so a password cannot land in Pip's field and be sent as a task.
+    var composerWithheld: Bool {
+        switch task.blocker {
+        case .passwordOnScreen, .humanCheck, .secretOnScreen, .signedOut: true
+        default: false
+        }
+    }
 
-    var composerTakesFocus: Bool { !task.isRunning && activeAmbiguousApp == nil }
+    /// A running task shows the field only when the host can pause and correct.
+    /// The default is off, so there is no field that would call `submitDraft`.
+    var showsComposer: Bool {
+        if composerWithheld { return false }
+        if task.isRunning { return state.canCorrect && mode == .act && task.state != .asking }
+        return true
+    }
 
-    /// False while an ambiguous app chooser is open, so Return never triggers a default launch or submit.
-    var composerAllowsDefaultAction: Bool { activeAmbiguousApp == nil }
+    var composerCorrects: Bool { task.isRunning && state.canCorrect }
+
+    /// Opening the panel in a withheld state must not focus the field.
+    var composerTakesFocus: Bool { showsComposer && activeAmbiguousApp == nil }
+
+    /// False while an ambiguous app chooser is open, or the field is withheld,
+    /// so Return never submits what the user is about to type elsewhere.
+    var composerAllowsDefaultAction: Bool { showsComposer && activeAmbiguousApp == nil }
 
     private var isPaused: Bool { if case .paused = task.end { true } else { false } }
 

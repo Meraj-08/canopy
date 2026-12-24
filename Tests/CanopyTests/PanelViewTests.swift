@@ -28,11 +28,21 @@ private enum Sample {
                      usedModel: Bool = true) -> PanelState {
         PanelState(task: TaskView(request: "Create a folder named Receipts", app: "Finder", started: Date(timeIntervalSinceNow: -12.4),
                                   steps: steps, state: state, blocker: blocker, canUndo: undo, usedModel: usedModel),
-                   model: online, canSpeak: true)
+                   model: online, savedRecipients: saved(online), canSpeak: true)
     }
 
     static func idle(_ blocker: Blocker? = nil, model: ModelRow? = online, app: String? = "Notes") -> PanelState {
-        PanelState(task: TaskView(app: app, blocker: blocker), model: model, localModel: local, canSpeak: true)
+        PanelState(task: TaskView(app: app, blocker: blocker), model: model, localModel: local,
+                   savedRecipients: saved(model), canSpeak: true)
+    }
+
+    /// The sample's saved companies. A missing model is unknown, not an empty grant.
+    static func saved(_ model: ModelRow?) -> SavedRecipients? {
+        guard let model else { return nil }
+        if let company = model.company, !company.isEmpty {
+            return SavedRecipients(main: .company(company))
+        }
+        return SavedRecipients(main: .onThisMac)
     }
 
     static let ends: [(String, PanelState)] = [
@@ -198,6 +208,27 @@ struct PanelViewTests {
         var ambiguous = Sample.idle(model: nil)
         ambiguous.ambiguousApp = Sample.ambiguousApps
         try shoot("ambiguous-app", ambiguous, text: "open Code")
+    }
+
+    @Test func passwordHumanCheckSecretAndSignedOutHideTheTaskField() throws {
+        let cases: [(String, Blocker)] = [
+            ("blocked-password", .passwordOnScreen),
+            ("blocked-human-check", .humanCheck),
+            ("blocked-secret", .secretOnScreen),
+            ("blocked-signed-out", .signedOut),
+        ]
+        for (name, blocker) in cases {
+            let state = Sample.blocked(blocker)
+            let presentation = PanelPresentation(state: state, mode: .act)
+            #expect(!presentation.showsComposer)
+            #expect(!presentation.composerTakesFocus)
+            #expect(!presentation.composerAllowsDefaultAction)
+            let labels = presentation.controlLabels
+            #expect(!labels.contains("Your request"))
+            #expect(!labels.contains("Start"))
+            #expect(!labels.contains("Speak"))
+            try shoot(name, state, text: "my password is blue horse")
+        }
     }
 
     // MARK: Rules
@@ -390,32 +421,114 @@ struct PanelViewTests {
         #expect(yes.choices.map(\.title) == ["Use GPT-6 Luna", "Choose another"])
     }
 
-    @Test func nothingWasSentIsSaidOnlyBeforeTheFirstStep() {
-        for blocker in [Blocker.noModel, .priceUnknown, .modelRetired("GPT-6 Luna")] {
-            let before = PanelMessage(blocker: blocker, state: Sample.idle(blocker)).line ?? ""
-            let after = PanelMessage(blocker: blocker, state: Sample.task(.working, blocker: blocker)).line ?? ""
-            #expect(before.lowercased().contains("nothing was"))
-            #expect(!after.lowercased().contains("nothing was"))
+    @Test func onlyAHostFactMaySayNothingWasSent() {
+        for blocker in [Blocker.priceUnknown, .modelRetired("GPT-6 Luna"), .offline, .spendingLimit(2)] {
+            var unsent = Sample.idle(blocker)
+            unsent.requestSent = .no
+            unsent.task.steps = []
+            #expect((PanelMessage(blocker: blocker, state: unsent).line ?? "").contains("Nothing was sent."))
+            var unknown = unsent
+            unknown.requestSent = .unknown
+            let line = PanelMessage(blocker: blocker, state: unknown).line ?? ""
+            #expect(!line.contains("Nothing was sent."))
+            #expect(line.contains("No steps were done."))
+            var sent = Sample.task(.working, blocker: blocker)
+            sent.requestSent = .yes
+            let after = PanelMessage(blocker: blocker, state: sent).line ?? ""
+            #expect(!after.contains("Nothing was sent."))
+            #expect(!after.contains("No steps were done."))
         }
-        for blocker in [Blocker.offline, .signedOut, .badKey] {
-            for state in [Sample.idle(blocker), Sample.task(.working, blocker: blocker)] {
-                let line = PanelMessage(blocker: blocker, state: state).line ?? ""
-                #expect(!line.lowercased().contains("nothing was sent"), "\(blocker)")
+    }
+
+    @Test func savedMainAndBackupAreNamedForEveryState() {
+        let places: [(String, SavedPlace)] = [
+            ("none", .none), ("mac", .onThisMac), ("company", .company("OpenAI")),
+            ("unknown", .unknown), ("blank", .blank),
+        ]
+        let states = [
+            Sample.idle(),
+            Sample.task(.working, Sample.steps),
+            Sample.idle(.needsNamesAndText),
+        ]
+        for (mainName, main) in places {
+            for (backupName, backup) in places {
+                var backupPlace = backup
+                if case .company = backupPlace { backupPlace = .company("Anthropic") }
+                let saved = SavedRecipients(main: main, backup: backupPlace)
+                let line = saved.line
+                let cell = "\(mainName)/\(backupName)"
+                let blocked = mainName == "unknown" || mainName == "blank" || backupName == "unknown" || backupName == "blank"
+                if blocked {
+                    #expect(!line.mayGrant, Comment(rawValue: cell))
+                    #expect(line.text?.contains("doesn't know") == true, Comment(rawValue: cell))
+                    #expect(line.who == nil, Comment(rawValue: cell))
+                } else if mainName == "none", backupName == "none" {
+                    #expect(line.text == nil, Comment(rawValue: cell))
+                    #expect(!line.mayGrant, Comment(rawValue: cell))
+                } else {
+                    #expect(line.mayGrant, Comment(rawValue: cell))
+                    if mainName == "company" { #expect(line.who?.contains("OpenAI") == true, Comment(rawValue: cell)) }
+                    if backupName == "company" { #expect(line.who?.contains("Anthropic") == true, Comment(rawValue: cell)) }
+                    if mainName == "mac" || backupName == "mac" { #expect(line.who?.contains("On this Mac") == true, Comment(rawValue: cell)) }
+                }
+                #expect(line.text?.contains("the company that runs your model") != true, Comment(rawValue: cell))
+                for var state in states {
+                    state.savedRecipients = saved
+                    state.model = nil
+                    let message = PanelMessage(blocker: .needsNamesAndText, state: state)
+                    let grants = message.choices.contains { $0.action == .shareNamesAlways || $0.action == .shareNamesOnce }
+                    #expect(grants == line.mayGrant, Comment(rawValue: cell))
+                    #expect(message.line?.contains("the company that runs your model") != true, Comment(rawValue: cell))
+                }
             }
         }
     }
 
-    @Test func everyCompanyThatMayReceiveATaskIsNamed() {
-        var state = Sample.idle(.needsNamesAndText)
-        state.recipients = ["OpenAI", "Anthropic", "xAI"]
-        let names = PanelMessage(blocker: state.task.blocker!, state: state)
-        #expect(names.line == "They would go to OpenAI, Anthropic or xAI.")
-        #expect(PanelCopy.mayGoTo(state.companies) == "A task may go to OpenAI, Anthropic or xAI.")
-        let secret = PanelMessage(blocker: .secretOnScreen, state: state)
-        #expect(secret.line?.contains("OpenAI, Anthropic or xAI") == true)
-        #expect(PanelCopy.takeover == "Move the mouse to take over")
-        let taken = PanelMessage(end: .takenOver, task: Sample.task(.ended(.takenOver), Sample.steps).task)
-        #expect(taken.line?.contains(PanelCopy.takeover) == true)
+    @Test func aRunningCorrectionIsASeparateCallback() {
+        var state = Sample.task(.working, Sample.steps)
+        #expect(!PanelPresentation(state: state, mode: .act).showsComposer)
+        state.canCorrect = true
+        let shown = PanelPresentation(state: state, mode: .act)
+        #expect(shown.showsComposer)
+        #expect(shown.composerCorrects)
+        #expect(state.recipientLine.text?.contains("OpenAI") == true)
+        state.canCorrect = false
+        state.task.blocker = .passwordOnScreen
+        #expect(!PanelPresentation(state: state, mode: .act).showsComposer)
+    }
+
+    @Test func changedStates() throws {
+        var asking = Sample.task(.asking, Sample.done)
+        asking.approvalNeedsPicture = true
+        let wide = try RenderSupport.image(of: CommandPanel(
+            state: asking, mode: .constant(.act), text: .constant("")) { _ in } approval: {
+                Color.clear.frame(width: asking.approvalWidth, height: 48)
+            })
+        #expect(wide.size.width == Theme.Size.approvalWidthWithPicture)
+        asking.approvalNeedsPicture = false
+        let plain = try RenderSupport.image(of: CommandPanel(
+            state: asking, mode: .constant(.act), text: .constant("")) { _ in } approval: {
+                Color.clear.frame(width: Theme.Size.approvalWidth, height: 48)
+            })
+        #expect(plain.size.width == Theme.Size.approvalWidth)
+        let menu = try RenderSupport.image(of: MenuBarPanel(
+            state: asking, mode: .constant(.act), text: .constant("")) { _ in })
+        #expect(menu.size.width == 340)
+        try RenderSupport.pictures("menu-asking", of: MenuBarPanel(
+            state: asking, mode: .constant(.act), text: .constant("")) { _ in })
+
+        var privateTask = Sample.idle()
+        privateTask.supportsPrivateTasks = true
+        privateTask.isPrivate = true
+        try shoot("private-not-saved", privateTask)
+        var unsent = Sample.idle(.offline)
+        unsent.requestSent = .no
+        try shoot("blocked-offline", unsent)
+        var retired = Sample.idle(.modelRetired("GPT-6 Luna"))
+        retired.requestSent = .unknown
+        try shoot("blocked-model-retired", retired)
+        try shoot("blocked-names-and-text", Sample.idle(.needsNamesAndText))
+        try shoot("running", Sample.task(.working, Sample.steps))
     }
 
     @Test func passwordsAreTypedByTheUser() {
@@ -504,7 +617,7 @@ struct PanelAccessibilityTests {
             state.task.blocker = blocker
             let names = try controls(state, text: "Actually, call it Bills")
             #expect(!names.contains("Continue"))
-            #expect(names.contains("Your request"))
+            #expect(names.contains("Your request") == (blocker == nil))
         }
     }
 
