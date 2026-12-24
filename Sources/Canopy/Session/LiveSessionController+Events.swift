@@ -13,6 +13,7 @@ extension LiveSessionController {
         // The helper waits for this acknowledgement before sending any paid prompt.
         // Record first, so even a Stop during the send retains the full liability.
         if case .budgetReservation(let id, let amount) = event {
+            guard !stopIfBrainHasWithdrawnSharing() else { return }
             guard let amount, amount.isFinite, amount > 0,
                   previousSpendUSD + amount + outsideTaskUSD <= min(maxUSD, preferences.effective.maxSpendUSD) else {
                 let message = "Pip couldn’t confirm the cost. No new paid request was sent."
@@ -98,7 +99,7 @@ extension LiveSessionController {
 
         case .plannerModelActive(let model):
             plannerSwitch.confirmActive(model)
-            recordConnectedProviders([model.providerSpec] + connectedProviders.filter { $0 != model.providerSpec })
+            recordActiveProvider(model.providerSpec)
 
         case .instantReply, .plannerResult, .taskBlocked: return // Normalized by lifecycleEvent above.
         case .assistantText(let text):
@@ -172,13 +173,15 @@ extension LiveSessionController {
             presentReview(review)
 
         case .execute(let action):
+            guard takeoverDetector?.reviewPending != true else {
+                return emergencyStop(reason: "Pip stopped because an action arrived before approval was complete.")
+            }
             guard authority?.isActive == true else { return }
             guard taskStarted, boundTarget != nil, targetIsCurrent else {
                 noteTextEditFailure("dispatch.original_target")
                 emergencyStop(reason: "Desktop action target unavailable or changed")
                 return
             }
-            takeoverDetector?.setReviewWindow(nil)
             editReviews.invalidate()
             reviewPanel.dismiss()
             await executeServerAction(action)

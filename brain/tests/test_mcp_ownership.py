@@ -9,13 +9,21 @@ from canopy_brain.mcp_server import CanopyMCPServer
 class TestMCPOwnership(unittest.IsolatedAsyncioTestCase):
     async def test_unpaired_never_reads_or_runs_injected_session(self):
         server = CanopyMCPServer(object(), token="")
-        reply = await server.handle_request({"id": 1, "method": "tools/list"})
-        self.assertEqual(reply["result"]["tools"], [])
-        with self.assertRaises(ValueError):
-            await server._dispatch_tool("canopy_run_task", {"text": "open Calculator"})
-        for name in ("canopy_observe", "canopy_budget", "canopy_stop", "canopy_set_mode", "canopy_act", "canopy_task_status", "canopy_undo"):
-            with self.assertRaises(ValueError):
-                await server._dispatch_tool(name, {})
+        with patch.object(server, "_read_owner", new_callable=AsyncMock) as read_owner:
+            listing = await server.handle_request({"id": 1, "method": "tools/list"})
+            self.assertEqual(listing["result"]["tools"], [])
+            for name in ("canopy_run_task", "canopy_observe", "canopy_stop", "canopy_task_status"):
+                response = await server.handle_request({
+                    "id": 2, "method": "tools/call", "params": {"name": name},
+                })
+                self.assertTrue(response["result"]["isError"])
+                self.assertEqual(
+                    json.loads(response["result"]["content"][0]["text"])["code"], "unpaired",
+                )
+            read_owner.assert_not_awaited()
+            for name in ("canopy_budget", "canopy_set_mode", "canopy_act", "canopy_undo"):
+                with self.assertRaisesRegex(ValueError, "This tool is not available"):
+                    await server._dispatch_tool(name, {})
 
     async def test_paired_request_identity_outside_arguments(self):
         server = CanopyMCPServer(token="local")
@@ -24,7 +32,7 @@ class TestMCPOwnership(unittest.IsolatedAsyncioTestCase):
                          {"text": "goal", "request_id": "1", "drive_consent": True}):
                 with self.assertRaises(ValueError):
                     await server._dispatch_tool("canopy_run_task", args)
-            for name in ("canopy_observe", "canopy_set_mode", "canopy_approve", "canopy_act"):
+            for name in ("canopy_set_mode", "canopy_approve", "canopy_act"):
                 with self.assertRaises(ValueError):
                     await server._dispatch_tool(name, {})
             send.assert_not_called()

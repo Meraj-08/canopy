@@ -273,7 +273,8 @@ class TestIncrementalExecution(IncrementalFixture):
             await asyncio.Future()
 
         tab = dict(self.field, role="AXTab", label="Appearance", value="false")
-        self.post("ax.elements", active_app=APP, window_id=41, scope_id="1"*36, elements=[tab], screen_authorized=True)
+        self.post("ax.elements", active_app=APP, window_id=41, scope_id="1"*36, elements=[tab], screen_authorized=True,
+                  sharing={"openai": {"text": True}})
         await self.start(chunks)
         cmd_id = await self.action(kind)
         self.post("ax.elements", active_app=APP, window_id=window, scope_id="2"*36,

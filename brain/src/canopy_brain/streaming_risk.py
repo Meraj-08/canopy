@@ -182,7 +182,9 @@ class StreamingRiskPipeline:
             return
         # Only the head can be executed. Speculation must never incur egress or cost.
         blocked_edit = parsed.kind in (CommandKind.TYPE, CommandKind.AX_SET) and not self._session.review_enabled
-        local = blocked_edit or len(self._lines) != 1 or self._session.hides_control_name(parsed.element_ref)
+        # An online checker rechecks the user's choice itself and answers with caution when it is off.
+        hidden = self._session.decider_on_this_mac and self._session.hides_from_decider(parsed.element_ref)
+        local = blocked_edit or len(self._lines) != 1 or hidden
         decider = self._local if local else self._session.decider
         self._tasks[parsed.raw] = asyncio.create_task(_assess(self._snapshot, parsed, decider))
         self._tasks[parsed.raw].add_done_callback(self._completed)

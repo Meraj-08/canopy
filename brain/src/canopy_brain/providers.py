@@ -28,6 +28,7 @@ from .egress.catalog import DECISIONS_RATE, MODEL_CATALOG, UNAVAILABLE
 from .egress.policy import EgressPolicy, EgressViolation, LOCAL_VENDORS
 from .provider_routes import Billing, Capability, RouteRequest, select_route
 from . import subscription
+from .sharing import COMPANIES, THIS_MAC, is_local, pictures_needed, prompt_for, vendor_of, with_notes
 
 
 @dataclass(slots=True, frozen=True)
@@ -154,6 +155,13 @@ class ImageRouteError(EgressViolation):
 
     def __init__(self) -> None:
         super().__init__("Select an available image-capable planner and share the window again.")
+
+
+class SharingOffError(ImageRouteError):
+    """The user has not allowed this company to receive what the request contains."""
+
+    def __init__(self, message: str) -> None:
+        EgressViolation.__init__(self, message)
 
 
 class UnexpectedToolCallError(PermissionError):
@@ -1062,8 +1070,16 @@ class ModelRouter:
         subscription_provider_billing: str | None = None,
         subscription_snapshot: Callable[[], object] | None = None,
         subscription_audit: Callable[[str, str, bool], None] | None = None,
+        sharing: Callable[[str], tuple[bool, bool]] | None = None,
     ) -> None:
         self.specs = specs
+        # Returns (names and text, pictures) for a vendor. A session always sets it.
+        self.sharing = sharing
+        # Reviewed app notes for a vendor, or None. Called only where notes_allowed is true.
+        self.notes_for: Callable[[str], str | None] | None = None
+        self.notes_allowed: Callable[[str], bool] = is_local
+        # A shared cell, because each planner turn runs in a copied context.
+        self._notes_company: ContextVar[list[str | None] | None] = ContextVar("notes_company", default=None)
         self.has_subscription = validate_subscription_chain(specs)
         self.subscription_allow_cloud = subscription_allow_cloud
         self.subscription_allow_fallback = subscription_allow_fallback
@@ -1117,12 +1133,34 @@ class ModelRouter:
             self._task_route.set(0)
 
     @contextmanager
-    def task_scope(self):
+    def task_scope(self, notes_company: str | None = None):
+        """One task. A resumed task passes the company that already used its app notes."""
         token = self._task_route.set(0)
+        tie = [notes_company]
+        notes = self._notes_company.set(tie)
         try:
-            yield
+            yield tie
         finally:
+            self._notes_company.reset(notes)
             self._task_route.reset(token)
+
+    @property
+    def notes_tie(self) -> list[str | None] | None:
+        """The running task's own record of notes_company. It outlives the scope for a later resume."""
+        return self._notes_company.get()
+
+    @property
+    def notes_company(self) -> str | None:
+        """Who may continue this task once a reply used the user's notes: one company, or only THIS_MAC."""
+        cell = self._notes_company.get()
+        return cell[0] if cell else None
+
+    @notes_company.setter
+    def notes_company(self, company: str | None) -> None:
+        cell = self._notes_company.get()
+        if cell is None:
+            raise RuntimeError("Notes need a task")
+        cell[0] = company
 
     def _is_open(self, name: str, now: float) -> bool:
         st = self._circuits[name]
@@ -1138,6 +1176,27 @@ class ModelRouter:
                 adapter._validate_destination(url)
             else:
                 self.egress.validate_url(url, vendor=vendor)
+
+    def outbound_prompt(self, provider: str, prompt: str) -> str:
+        """The exact version of this prompt that this recipient may get now."""
+        return prompt_for(prompt, self.sharing is not None and self.sharing(vendor_of(provider))[0])
+
+    def tied_elsewhere(self, vendor: str) -> bool:
+        tied = self.notes_company
+        return tied is not None and not is_local(vendor) and COMPANIES.get(vendor) != tied
+
+    def _outbound(self, vendor: str, prompt: str, frame_jpeg: bytes | None, role: str) -> tuple[str, bool]:
+        """The prompt for this recipient, and whether it carries app notes."""
+        if self.tied_elsewhere(vendor):
+            raise SharingOffError("This task used your app notes, so Pip did not continue it with another company.")
+        if frame_jpeg and self.sharing is not None and not self.sharing(vendor)[1]:
+            raise SharingOffError(pictures_needed(vendor))
+        text = self.outbound_prompt(vendor, prompt)
+        # Outside a task there is nothing to tie to one company, so notes stay here.
+        if (role == "planner" and self.notes_for is not None and self._notes_company.get() is not None
+                and self.notes_allowed(vendor) and (notes := self.notes_for(vendor))):
+            return with_notes(text, notes), True
+        return text, False
 
     async def stream_plan(
         self,
@@ -1227,10 +1286,6 @@ class ModelRouter:
         if frame_jpeg:
             # https://api-docs.deepseek.com/guides/vision/#token-usage
             image_allowance = 1024 if adapters[0].spec.vendor == "deepseek" else 256
-        # Use a conservative text allowance for admission. Provider framing
-        # and image tokenization can still vary.
-        input_allowance = max(1, len(prompt.encode("utf-8")) + len(system.encode("utf-8"))) + image_allowance
-
         start = self._task_route.get() or 0
         end = len(adapters)
         if self.has_subscription and not self.subscription_allow_fallback:
@@ -1250,9 +1305,17 @@ class ModelRouter:
             if (task := asyncio.current_task()) and task.cancelling():
                 raise asyncio.CancelledError
 
+        skipped_company = False
         for index in range(start, end):
             check_turn()
             adapter = adapters[index]
+            # Resume starts at index zero even when a backup used the notes.
+            # Only select the bound company, within the existing route limits.
+            vendor = adapter.spec.vendor
+            if self.notes_company is not None and self.notes_company != (
+                    THIS_MAC if is_local(vendor) else COMPANIES.get(vendor)):
+                skipped_company = True
+                continue
             name = adapter.spec.full_name
             if not self.has_subscription and self._is_open(name, now):
                 continue
@@ -1270,6 +1333,12 @@ class ModelRouter:
             if isinstance(adapter, SubscriptionPlannerAdapter) and not self.subscription_allow_cloud:
                 raise EgressViolation("Explicit provider cloud consent is required for subscription inference.")
 
+            # Each recipient gets only what the user allowed for that company.
+            text, has_notes = self._outbound(adapter.spec.vendor, prompt, frame_jpeg, role)
+            # Use a conservative text allowance for admission. Provider framing
+            # and image tokenization can still vary.
+            input_allowance = max(1, len(text.encode("utf-8")) + len(system.encode("utf-8"))) + image_allowance
+
             # 2. Reserve upper-bound spend before any bytes leave.
             async with asyncio.timeout_at(deadline):
                 res = await self.budget.reserve_recorded(
@@ -1282,6 +1351,7 @@ class ModelRouter:
                 "clock_origin": "brain.monotonic",
                 "provider": name,
                 "started_ns": started_ns,
+                "prompt_chars": len(text),
                 "first_output_ns": None,
                 "first_line_ns": None,
                 "completed_ns": None,
@@ -1302,10 +1372,13 @@ class ModelRouter:
                 self._validate_adapter(adapter)
                 if self.subscription_snapshot and self.subscription_snapshot() != snapshot:
                     raise EgressViolation("The authorized observation changed during provider discovery.")
+                # Last check before any bytes leave. The choice may have changed since.
+                if self._outbound(adapter.spec.vendor, prompt, frame_jpeg, role) != (text, has_notes):
+                    raise SharingOffError("Sharing changed before Pip sent this step. Nothing was sent.")
                 if not is_subscription and adapter.spec.vendor not in LOCAL_VENDORS:
                     self.budget.check_api_price()
                 if is_subscription and self.subscription_audit:
-                    self.subscription_audit(name, prompt, frame_jpeg is not None)
+                    self.subscription_audit(name, text, frame_jpeg is not None)
                 if not is_subscription and on_submit is not None:
                     try:
                         on_submit(name)
@@ -1324,6 +1397,8 @@ class ModelRouter:
 
             def fragment(text: str) -> None:
                 nonlocal output_chars
+                if text and has_notes and self.notes_company is None:
+                    self.notes_company = COMPANIES.get(adapter.spec.vendor, THIS_MAC)
                 if text and timing["first_output_ns"] is None:
                     timing["first_output_ns"] = time.monotonic_ns()
                 output_chars += len(text)
@@ -1345,7 +1420,7 @@ class ModelRouter:
                 if is_subscription:
                     async with asyncio.timeout_at(deadline):
                         output = await adapter.plan(
-                            prompt=prompt, system=system, frame=frame_jpeg,
+                            prompt=text, system=system, frame=frame_jpeg,
                             before_prompt=before_prompt, allow_cloud=self.subscription_allow_cloud,
                             managed_billing=managed_billing,
                         )
@@ -1358,12 +1433,12 @@ class ModelRouter:
                     source = _batch_lines(lines)
                 elif is_sse:
                     source = adapter.stream_lines(
-                        prompt=prompt, system=system, frame_jpeg=frame_jpeg,
+                        prompt=text, system=system, frame_jpeg=frame_jpeg,
                         before_send=before_prompt, on_fragment=fragment, on_usage=record_usage,
                     )
                 else:
                     before_prompt()
-                    source = adapter.stream_lines(prompt=prompt, system=system, frame_jpeg=frame_jpeg)
+                    source = adapter.stream_lines(prompt=text, system=system, frame_jpeg=frame_jpeg)
 
                 async with aclosing(source):
                     while True:
@@ -1443,6 +1518,8 @@ class ModelRouter:
                 timing["completed_ns"] = time.monotonic_ns()
                 self.last_timing = timing
 
+        if skipped_company:
+            raise SharingOffError("This task used your app notes, so Pip did not continue it with another company.")
         if frame_jpeg and egress_err is None:
             raise ImageRouteError()
         if egress_err is not None and self.egress.local_only_mode:

@@ -119,8 +119,8 @@ Check **Diagnostics…** from the workspace or leaf menu, or **Settings → Diag
 
 | Data or permission | When it is used | Where it can go |
 | --- | --- | --- |
-| Goal and Accessibility labels | Typed or transcribed requests, plus eligible target context. Accessibility grants Canopy inspection and supported control operations. | Local brain, then the selected planner when needed. Hosted routes can receive the goal and sanitized labels. |
-| Window pixels | Enable **Share Window** and grant Screen Recording. Canopy attempts to capture one eligible matching window. | Local brain and an authorized image-capable route. Capture can be held when identity, geometry or secure focus is uncertain. Keep sharing off around secrets visible only as pixels. |
+| Goal and Accessibility labels | Typed or transcribed requests, plus eligible target context. Accessibility grants Canopy inspection and supported control operations. | Local brain, then the selected planner when needed. Hosted routes can receive the goal and the names of buttons and fields. Other names and text on screen need **Share Window** and that company’s saved choice, which is off by default. |
+| Window pixels | Enable **Share Window** and grant Screen Recording. Canopy attempts to capture one eligible matching window. | Local brain and the selected image-capable model, only if you also turned on pictures for its company. A backup model never gets them. Capture can be held when identity, geometry or secure focus is uncertain. Keep sharing off around secrets visible only as pixels. |
 | Microphone audio | Explicit reviewed recording or separate **Voice (Mic)** opt-in. Apple recognition can also require Speech Recognition permission. | Configured speech-to-text (STT) backend. Local Whisper keeps transcription local. Explicit cloud STT can receive detected audio before wake-word filtering on the live path. |
 | Input Monitoring | Global emergency stop and Drive takeover monitoring. | Local input and stop handling. Drive also requires its own opt-in. |
 | Selected app notes | You choose notes for a single Dry Run after reviewing the target context. | The planner and any authorized cloud fallback. |
@@ -167,7 +167,9 @@ Use **Advanced route configuration → Provider Chain** to inspect or configure 
 PYTHONPATH=brain/src python -m canopy_brain.cli mcp
 ```
 
-Unpaired requests simulate. A paired host supplies `text` and a stable `request_id` to `canopy_run_task`. Canopy asks for native approval in the selected mode. The originating host can query `canopy_task_status` or call `canopy_stop` using the returned ID. A retry with the same text and ID recovers the same task in the current session. After a restart, inspect unresolved effects before submitting again. [Pairing, revocation and standalone Claude Code setup](docs/setup.md#pair-an-agent-over-mcp).
+Pair the host before using the tools. A paired host supplies `text` and a stable `request_id` to `canopy_run_task`. Canopy asks you to review the request in the app. The host can check or cancel its own task with `canopy_task_status` or `canopy_stop` using the returned ID. A retry with the same text and ID recovers the same task in the current session. After a restart, inspect unresolved effects before submitting again. [Pairing, revocation and standalone Claude Code setup](docs/setup.md#pair-an-agent-over-mcp).
+
+`canopy_observe` takes a `task_id` and a `view`. Use `task` for the current task’s steps and results, or `window` for a text description of the one window you shared. Observation requires separate permission for that agent. Until Canopy adds that permission control in the app, both views return `not_allowed` for paired agents. Only you can approve an action or answer Pip’s questions.
 
 **Claude Code…** also opens an optional Agent Client Protocol (ACP) session from the workspace. Canopy launches your installed CLI and adapter after you opt in. Choose a trusted workspace and review the handoff before sharing a goal, target and action evidence. **Cancel Turn** stops a response. **Stop Session** ends the bridge and its scoped pairing. [External-agent setup and permissions](docs/setup.md#run-claude-code-as-an-external-agent).
 
