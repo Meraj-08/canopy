@@ -75,6 +75,16 @@ struct WatchGuideStateTests {
         #expect(state.pipExpression == .blocked)
     }
 
+    @MainActor @Test func writtenHintCancelClearsQuestionAndState() {
+        let hints = WrittenHintController()
+        hints.presented = true
+        hints.question = "Where is the control?"
+        #expect(hints.screen.phase == .composing(question: hints.question))
+        hints.cancel()
+        #expect(hints.screen.phase == .collapsed)
+        #expect(hints.question.isEmpty && hints.result == nil && hints.request == nil)
+    }
+
     @Test func writtenHintIsHiddenWhenLocalOnlyOrUnset() {
         #expect(!GuideWrittenHintState().isAvailable)
         #expect(!GuideWrittenHintState(localOnly: nil, hasKey: true).isAvailable)
@@ -114,6 +124,27 @@ struct WatchGuideStateTests {
         #expect(!WatchKind.build.finishedHeadline.contains("Open the file"))
         #expect(!WatchKind.upload.failedHeadline.contains("disk"))
         #expect(!WatchKind.build.failedHeadline.contains("disk"))
+    }
+
+    @Test func liveWatchAndGuideAdaptersHaveNoInputOrLaunchDependencies() throws {
+        let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Sources")
+        let manager = FileManager.default
+        let app = try manager.contentsOfDirectory(at: sources.appendingPathComponent("Canopy"),
+                                                  includingPropertiesForKeys: nil)
+        let overlay = try manager.contentsOfDirectory(at: sources.appendingPathComponent("CanopyOverlay"),
+                                                      includingPropertiesForKeys: nil)
+        let adapters = app.filter { $0.lastPathComponent.hasPrefix("PipWatch") ||
+                                    $0.lastPathComponent == "WrittenHintPanel.swift" }
+        #expect(adapters.count >= 5)
+        for file in (adapters + overlay) where file.pathExtension == "swift" {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            for api in ["DesktopActionExecutor", "NativeInputDriver", "LiveCGEventDriver", "CGEvent(",
+                        "AXUIElementPerformAction", "AXUIElementSetAttributeValue", "NSWorkspace.shared.open",
+                        ".submitCommand(", ".execute(", ".handoffLesson(", ".startLive", ".post(tap:"] {
+                #expect(!text.contains(api), "Unexpected input dependency in \(file.lastPathComponent): \(api)")
+            }
+        }
     }
 
     @Test func watchGuideSourceContainsNoBannedWordsOrInputAPIs() throws {
@@ -177,6 +208,26 @@ struct WatchGuidePictureTests {
     }
 
     // MARK: - Watch States (SPEC 3.6)
+
+    @Test func embeddedPickerAndGuide() throws {
+        let picker = WatchScreenState(phase: .choosingWindow(.init(appName: "Preview")), failureOnly: true)
+        let view = WatchPanelCard(state: picker, verbCheck: .constant(true), hints: .constant(false)) { _ in }
+        for image in try RenderSupport.pictures("wg-embedded-picker", of: view.padding(24).background(.canopyCanvas),
+                                                looks: RenderSupport.Look.both) {
+            #expect(RenderSupport.colourCount(image) > 20)
+        }
+        let preview = GuidePanelCard(state: .init(appName: "Finder", instruction: "Click File"),
+                                     previewOnly: true) { _ in }
+        for image in try RenderSupport.pictures("wg-embedded-preview", of: preview.padding(24).background(.canopyCanvas),
+                                                looks: RenderSupport.Look.both) {
+            #expect(RenderSupport.colourCount(image) > 20)
+        }
+        let card = GuidePanelCard(state: .init(appName: "Finder", instruction: "Click Show Sidebar. I’ll check the change.")) { _ in }
+        for image in try RenderSupport.pictures("wg-embedded-guide", of: card.padding(24).background(.canopyCanvas),
+                                                looks: RenderSupport.Look.both) {
+            #expect(RenderSupport.colourCount(image) > 20)
+        }
+    }
 
     @Test func watchChoosingWindowStates() throws {
         let fcp = WatchWindowCandidate(appName: "Final Cut Pro", windowTitle: "4K_Launch_Cut.fcpxml")

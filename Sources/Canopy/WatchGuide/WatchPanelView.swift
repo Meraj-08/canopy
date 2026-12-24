@@ -20,6 +20,17 @@ struct WatchPanelView: View {
 
 /// The Watch card without the floating Pip above it, for embedding in the panel.
 struct WatchPanelCard: View {
+    var verbChoice: Binding<Bool>?
+    var hintChoice: Binding<Bool>?
+
+    init(state: WatchScreenState, verbCheck: Binding<Bool>? = nil, hints: Binding<Bool>? = nil,
+         send: @escaping (WatchAction) -> Void) {
+        self.state = state
+        self.verbChoice = verbCheck
+        self.hintChoice = hints
+        self.send = send
+    }
+
     let state: WatchScreenState
     let send: (WatchAction) -> Void
 
@@ -139,14 +150,14 @@ struct WatchPanelCard: View {
             watchingBody(progress, isChecking: false)
         case .finished(let outcome):
             outcomeCard(
-                title: outcome.kind.finishedHeadline,
+                title: outcome.headline ?? outcome.kind.finishedHeadline,
                 detail: outcome.detail,
                 tone: .success,
                 symbol: "checkmark.circle.fill"
             )
         case .failed(let outcome):
             outcomeCard(
-                title: outcome.kind.failedHeadline,
+                title: outcome.headline ?? outcome.kind.failedHeadline,
                 detail: outcome.detail,
                 tone: .danger,
                 symbol: "exclamationmark.octagon.fill"
@@ -217,9 +228,13 @@ struct WatchPanelCard: View {
                         set: { send(.setFailureOnly($0)) }
                     )
                 )
+                if let verbChoice, let hintChoice {
+                    ToggleRow("Check extended labels once on this Mac", isOn: verbChoice)
+                    ToggleRow("Include next-step hints", isOn: hintChoice)
+                }
             }
 
-            Text("Pip reads the status text in this window, on this Mac, for up to 10 minutes. You can use other apps. Keep the window open.")
+            Text("Pip reads the status text in this window, on this Mac, for up to 10 minutes. You can use other apps. Keep the window open and unminimized. Pip can’t tell if the same controls silently switch jobs.")
                 .font(.canopyCallout)
                 .foregroundStyle(.canopyTextSecondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -270,7 +285,7 @@ struct WatchPanelCard: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .canopyCard()
 
-            Text(state.notificationNote ?? "Watching the \(progress.kind.noun) in \(progress.window.appName) · \(WatchGuideFormatting.clock(progress.elapsedSeconds)) of \(WatchGuideFormatting.clock(progress.limitSeconds)). Keep the window open.")
+            Text(state.notificationNote ?? "Watching the \(progress.kind.noun) in \(progress.window.appName) · \(WatchGuideFormatting.clock(progress.elapsedSeconds)) of \(WatchGuideFormatting.clock(progress.limitSeconds)). Keep the window open and unminimized. Pip can’t tell if the same controls silently switch jobs.")
                 .font(.canopyCaption)
                 .foregroundStyle(.canopyTextSecondary)
                 .fixedSize(horizontal: false, vertical: true)

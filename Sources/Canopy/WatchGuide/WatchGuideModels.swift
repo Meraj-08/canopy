@@ -5,13 +5,9 @@ import Foundation
 // MARK: - Watch Screen State & Actions
 
 /// What kind of long-running job Pip can watch locally in a window (SPEC 3.6).
-enum WatchKind: String, CaseIterable, Sendable, Identifiable {
-    case export = "Export"
-    case download = "Download"
-    case upload = "Upload"
-    case render = "Render"
-    case build = "Build"
+typealias WatchKind = PipWatchKind
 
+extension PipWatchKind: Identifiable {
     var id: String { rawValue }
     var title: String { rawValue }
     var noun: String { rawValue.lowercased() }
@@ -91,12 +87,15 @@ struct WatchOutcome: Equatable, Sendable {
     var window: WatchWindowCandidate
     /// Exact status detail reported by the window, when available.
     var detail: String?
+    var headline: String?
     var elapsedSeconds: Int?
 
-    init(kind: WatchKind, window: WatchWindowCandidate, detail: String? = nil, elapsedSeconds: Int? = nil) {
+    init(kind: WatchKind, window: WatchWindowCandidate, detail: String? = nil, elapsedSeconds: Int? = nil,
+         headline: String? = nil) {
         self.kind = kind
         self.window = window
         self.detail = detail
+        self.headline = headline
         self.elapsedSeconds = elapsedSeconds.map { max(0, $0) }
     }
 }

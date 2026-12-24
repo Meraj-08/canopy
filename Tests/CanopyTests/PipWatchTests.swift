@@ -641,7 +641,10 @@ struct PipWatchTests {
         await task.value
         let after = try usage()
         let cpu = after.ri_user_time - before.ri_user_time + after.ri_system_time - before.ri_system_time
-        print("Watch fixture elapsed", ContinuousClock.now - start, "reads", reads, "CPU ns", cpu,
+        let wallMS = elapsed(start)
+        let corePercent = Double(cpu) / (wallMS * 10_000)
+        print("Watch waiting fixture wall ms", wallMS, "reads", reads, "CPU ns", cpu,
+              "percent of one core", corePercent,
               "idle wakeups", after.ri_pkg_idle_wkups - before.ri_pkg_idle_wkups,
               "interrupt wakeups", after.ri_interrupt_wkups - before.ri_interrupt_wkups)
         #expect(reads == 6)
@@ -775,5 +778,125 @@ extension PipWatchTests {
             #expect(starts == 0)
             print("W05", name, elapsed(start), starts, session.statusLine)
         }
+    }
+}
+
+extension PipWatchTests {
+    @Test func checkingForAWindowRetainsChoicesWithoutStarting() throws {
+        let pinned = try target()
+        let watch = PipWatchController(bind: { _ in { true } }, read: { _, _ in
+            Issue.record("Picker must never sample")
+            return nil
+        })
+        watch.prepare(nil)
+        watch.allowVerbCheck(true)
+        for action in [WatchAction.selectKind(.download), .setFailureOnly(true), .refreshWindow] {
+            watch.receive(action, hints: false, current: { pinned }, allowed: { true })
+        }
+        #expect(watch.phase == .choosing(pinned.bundle))
+        #expect(watch.selectedKind == .download && watch.notification == .failureOnly)
+        #expect(watch.assistsWithVerbs)
+    }
+
+    @Test func cardStartsOnlyOnExplicitStartAndNeverFollowsFocus() async throws {
+        let pinned = try target()
+        let other = try target(100_008)
+        for terminal in [PipWatchKind.Signal.completed, .failed] {
+            var reads = 0
+            var notices: [String] = []
+            var revoke: PipWatchFocus.Callback?
+            var selected = pinned
+            let watch = PipWatchController(wait: { selected = other }, observeFocus: { _, lost in
+                revoke = lost
+                return {}
+            }, bind: { _ in { true } }, read: { target, kind in
+                #expect(target == pinned && kind == .render)
+                reads += 1
+                return .init(handle: .init(pinned.window!), signal: reads == 1 ? .running : terminal)
+            })
+            let listener = watch.$phase.sink { if case .notice(let text) = $0 { notices.append(text) } }
+            defer { listener.cancel() }
+            func send(_ action: WatchAction) {
+                watch.receive(action, hints: false, current: { selected }, allowed: { true })
+            }
+            watch.prepare(pinned)
+            send(.selectKind(.render))
+            send(.setFailureOnly(true))
+            #expect(watch.screen?.failureOnly == true)
+            send(.setFailureOnly(false))
+            #expect(reads == 0)
+            send(.startWatching)
+            send(.startWatching)
+            for _ in 0..<100 where notices.isEmpty { await Task.yield() }
+            revoke?()
+            revoke?()
+            #expect(reads == 3)
+            #expect(notices == [PipWatchKind.render.result(terminal, hints: false)])
+            switch watch.screen?.phase {
+            case .finished: #expect(terminal == .completed)
+            case .failed: #expect(terminal == .failed)
+            default: Issue.record("Missing terminal card")
+            }
+            send(.watchAgain)
+            guard case .choosingWindow = watch.screen?.phase else { Issue.record("Expected picker"); return }
+            #expect(reads == 3)
+            send(.dismiss)
+            #expect(watch.screen == nil)
+        }
+    }
+
+    @Test func lostWindowOrRestartDuringConfirmationNeverFinishes() async throws {
+        enum Change: CaseIterable { case hidden, minimized, closed, sleepWake, expired, relabel, restart, reset }
+        let pinned = try target()
+        let handle = PipWatchHandle(pinned.window!)
+        for change in Change.allCases {
+            var now = ContinuousClock.now
+            var reads = 0
+            var revoke: PipWatchFocus.Callback?
+            let watch = PipWatchController(now: { now }, wait: {}, observeFocus: { _, lost in
+                revoke = lost
+                return {}
+            }, bind: { _ in { true } }, read: { _, kind in
+                reads += 1
+                if reads == 1 { return .init(handle: handle, signal: .running, fraction: 0.805) }
+                if reads == 2 { return .init(handle: handle, signal: .completed) }
+                switch change {
+                case .minimized, .closed:
+                    let name = change == .minimized ? kAXWindowMiniaturizedNotification : kAXUIElementDestroyedNotification
+                    if PipWatchEvents.revokes(name as CFString) { revoke?() }
+                case .hidden: revoke?()
+                case .sleepWake: revoke?(); now += .seconds(30); revoke?()
+                case .expired: now += .seconds(600)
+                case .relabel:
+                    guard let signal = kind.signal("Other export finished") else { return nil }
+                    return .init(handle: handle, signal: signal)
+                case .restart: return .init(handle: handle, signal: .running, reportsStart: true)
+                case .reset: return .init(handle: handle, signal: .running, fraction: 0.80)
+                }
+                return .init(handle: handle, signal: .completed)
+            })
+            watch.prepare(pinned)
+            let started = watch.startBackground(hints: false, current: { pinned }, allowed: { true })
+            let task = try #require(started)
+            await task.value
+            #expect(reads == 3)
+            switch watch.screen?.phase {
+            case .timedOut: #expect(change == .expired)
+            case .lost: #expect(change != .expired)
+            default: Issue.record("Unexpected result for \(change)")
+            }
+        }
+    }
+
+    @Test func numericProgressResetCannotBeHiddenByIdenticalRunningLabels() throws {
+        let handle = PipWatchHandle(AXUIElementCreateApplication(100_002))
+        func sample(_ value: Int) throws -> PipWatchReading {
+            let reading = try PipWatchReader.status(kind: .build, labels: ["Building"], value: value,
+                                                    progress: true, maximum: 1000, alreadyMatched: false)
+            return .init(handle: handle, signal: try #require(reading.0), fraction: reading.2)
+        }
+        let original = try sample(805)
+        #expect(try sample(806).continues(original))
+        #expect(try !sample(804).continues(original))
     }
 }
