@@ -27,6 +27,13 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.prompts = []
         self.s.desktop = AsyncMock()
 
+    def test_check_full_name_before_prompt_limit(self):
+        from canopy_brain.recovery import describe
+        prefix = "Acme Cloud notification centre: hello there, we noticed a new sign-in attempt from Pune. "
+        for size in (len(prefix), 93, 96, 100, 160):
+            self.s.update_elements([field(label=prefix.ljust(size) + "482193 is your verification code")])
+            self.assertIsNone(describe(self.s, [], "inspect"))
+
     async def exercise(self, plans, outcomes):
         async def plan(**kw):
             self.prompts.append(json.loads(kw["prompt"]))

@@ -162,6 +162,10 @@ struct AXWindowScan<Node: Hashable> {
                 if !human { findings.append(.other(node)) }
                 continue
             }
+            // The display name may end in the middle of a verification code.
+            for raw in [title, description] where !raw.isEmpty {
+                if !WindowCaptureScope.allowsText(raw, words: sensitivity != .word) { blocked = true }
+            }
             controls.append(node)
             if sensitivity == .word { worded.insert(node) }
             let name = label(node)

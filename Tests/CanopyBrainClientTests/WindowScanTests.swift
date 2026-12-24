@@ -55,6 +55,20 @@ struct WindowScanTests {
         return facts
     }
 
+    @Test func entireNameIsCheckedBeforeClipping() {
+        let prefix = "Acme Cloud notification centre: hello there, we noticed a new sign-in attempt from Pune. "
+        for size in [prefix.count, 93, 96, 100, 160] {
+            let name = prefix.padding(toLength: size, withPad: " ", startingAt: 0) + "482193 is your verification code"
+            let root = window(Node("AXButton", name))
+            let nodes = AXTraversal.scan([root], limit: 400, withinBudget: { true }, children: Self.reader.children)
+            for general in [false, true] {
+                let result = Scan(nodes, root: root, bundle: "com.example.app", general: general, reader: Self.reader,
+                                  label: { String(Self.reader.rawLabel($0).prefix(96)) })
+                #expect(result.blocked)
+            }
+        }
+    }
+
     // MARK: - Same label
 
     @Test func rowsTellSameNamedButtonsApart() throws {
