@@ -252,6 +252,11 @@ def describe(session: BrainSession, feedback: list[dict], goal: str, steps=(), u
     return ScreenPrompt(render(False), render(True) if session.shares_window() else None)
 
 
+def prompt_chars(router, prompt: str) -> int:
+    """Length of the version the router sent, for the privacy audit."""
+    return (getattr(router, "last_timing", None) or {}).get("prompt_chars", len(prompt))
+
+
 class _LiveTurn:
     """Own the provider and checks for exactly one observation and one possible action."""
 
@@ -286,13 +291,12 @@ class _LiveTurn:
     async def propose(self, stack: AsyncExitStack, prompt: str, frame: bytes | None, redactions: dict):
         router = self.session.router
         app = self.session.active_app
-        outbound = getattr(router, "outbound_prompt", lambda _, text: text)
 
         def audit(name: str) -> None:
             if name.partition(":")[0] not in SUBSCRIPTION_ROUTES:
                 self.session.privacy.record_egress(provider=name, redactions=redactions,
                                                    frame_included=frame is not None,
-                                                   target_app=app, char_count=len(outbound(name, prompt)))
+                                                   target_app=app, char_count=prompt_chars(router, prompt))
 
         system = GENERAL_SYSTEM if self.session.general_act else SYSTEM
         if frame and self.session.can_review_gesture():

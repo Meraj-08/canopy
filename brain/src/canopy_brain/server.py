@@ -56,7 +56,7 @@ from .protocol import (
 )
 from .providers import (BudgetExceededError, BudgetGuard, ImageRouteError, ModelRouter, ProviderSpec, compute_route_digest,
                         parse_provider_spec, SubscriptionPlannerAdapter, validate_subscription_chain)
-from .recovery import SHARING_NEEDED, PRIVATE_WINDOW, private_window, _LiveTurn, run_live_plan, challenge_visible, describe, sent_summary
+from .recovery import SHARING_NEEDED, PRIVATE_WINDOW, private_window, prompt_chars, _LiveTurn, run_live_plan, challenge_visible, describe, sent_summary
 from .sharing import BASIC_ROLES, SharingChoices, is_local, text_needed, vendor_of
 from .streaming_risk import escalate
 from .routines import PLACEHOLDER, RoutineEngine
@@ -263,6 +263,7 @@ class BrainSession:
             subscription_audit=self._subscription_audit,
             sharing=self.allowed_to_receive,
         )
+        self.router.notes_allowed = lambda vendor: self.local_only or self.sharing.allows_notes(vendor)
         self.privacy = PrivacyShield()
         self.decider = DecisionEngine(backend=decider_backend, budget=self.budget, egress=self.egress,
                                       privacy=self.privacy)
@@ -340,7 +341,8 @@ class BrainSession:
     def hides_from_decider(self, ref: int | None) -> bool:
         backend = getattr(self.decider, "backend", "unknown")
         local = backend == "local" or backend.startswith("structured:")
-        return self.hides_control_name(ref, "vllm:" if local else backend)
+        return (self.hides_control_name(ref, "vllm:" if local else backend)
+                or (not local and self.router.tied_elsewhere(vendor_of(backend))))
 
     def sharing_needed(self, provider: str | None = None) -> str:
         return text_needed(self._recipient(provider)) if self.shares_window() else SHARING_NEEDED
@@ -1444,7 +1446,7 @@ class BrainSession:
         if provider_used.partition(":")[0] not in SUBSCRIPTION_ROUTES:
             self.privacy.record_egress(
                 provider=provider_used, redactions=redactions, frame_included=frame is not None,
-                target_app=self.target_app, char_count=len(self.router.outbound_prompt(provider_used, full_prompt)),
+                target_app=self.target_app, char_count=prompt_chars(self.router, full_prompt),
             )
 
         plan_ctx = {

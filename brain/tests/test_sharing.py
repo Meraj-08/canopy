@@ -212,6 +212,80 @@ class RecordedRequests(SharingFixture):
             self.assertFalse(s.hides_from_decider(1))
 
 
+class AppNotes(SharingFixture):
+    NOTE = "Always use the blue template"
+
+    def noted(self, *vendors, **options):
+        s = self.session(*vendors, **options)
+        s.router.notes_for = lambda vendor: self.NOTE
+        return s
+
+    def notes_sent(self):
+        return [(vendor, self.NOTE.encode() in body) for vendor, body in self.requests]
+
+    async def test_notes_need_their_own_choice(self):
+        for sharing, expected in ((SharingChoices(), False), (choices(openai="text pictures"), False),
+                                  (choices(google="notes"), False), (choices(openai="notes"), True)):
+            self.requests.clear()
+            s = self.noted("openai", sharing=sharing, window=False)
+            await s.run_task("Describe this layout")
+            self.assertEqual(self.notes_sent(), [("openai", expected)])
+            self.assert_received(0, "openai", text=False)
+            self.assertEqual("app_notes" in json.loads(json.loads(self.requests[0][1])["messages"][-1]["content"]),
+                             expected)
+            sent = json.loads(self.requests[0][1])["messages"][-1]["content"]
+            self.assertEqual(s.privacy.audit_log()[-1]["char_count"], len(sent))
+
+    async def test_backup_before_any_reply_runs_without_notes(self):
+        self.failing = {"openai"}
+        await self.noted("openai", "gemini", sharing=choices(openai="notes")).run_task("Describe this layout")
+        self.assertEqual(self.notes_sent(), [("openai", True), ("gemini", False)])
+
+    async def test_a_task_that_used_notes_never_reaches_another_company(self):
+        for first, tied in (("openai", "openai"), ("ollama", "this-mac")):
+            self.requests.clear()
+            self.failing.clear()
+            s = self.noted(first, "gemini", "ollama", sharing=choices(openai="notes text", google="notes text"))
+            with s.router.task_scope():
+                await s.router.stream_plan(prompt="{}")
+                self.assertEqual(s.router.notes_company, tied)
+                self.failing = {first}
+                with self.assertRaises(SharingOffError):
+                    await s.router.stream_plan(prompt="{}")
+                with self.assertRaises(SharingOffError):
+                    await s.router.stream_plan(prompt="{}", role="verification")
+                self.assertTrue(s.router.tied_elsewhere("anthropic"))
+            self.assertNotIn("gemini", [v for v, _ in self.requests])
+            self.assertIsNone(s.router.notes_company)  # The next task starts fresh.
+
+    async def test_resumed_task_stays_with_its_company(self):
+        s = self.noted("gemini", sharing=choices(google="notes"))
+        with s.router.task_scope():
+            s.router.notes_company = "openai"
+            with self.assertRaises(SharingOffError):
+                await s.router.stream_plan(prompt="{}")
+        self.assertEqual(self.requests, [])
+
+    async def test_review_and_unscoped_calls_carry_no_notes(self):
+        s = self.noted("openai", sharing=choices(openai="notes"))
+        await s.router.stream_plan(prompt="{}")
+        with s.router.task_scope():
+            await s.router.stream_plan(prompt="{}", role="verification")
+        self.assertEqual(self.notes_sent(), [("openai", False)] * 2)
+
+    async def test_notes_turned_off_before_sending(self):
+        s = self.noted("openai", sharing=choices(openai="notes"))
+        build = s.router.adapters[0]._request
+
+        def turn_off(*args):
+            s.sharing = SharingChoices()
+            return build(*args)
+
+        s.router.adapters[0]._request = turn_off
+        self.assertEqual((await s.run_task("Describe this layout"))["task"]["status"], "blocked")
+        self.assertEqual(self.requests, [])
+
+
 class SubscriptionRequests(SharingFixture):
     def plan(self, *routes, **options):
         s = self.session(sharing=options.pop("sharing"), subscription_allow_cloud=True,

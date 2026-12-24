@@ -1,12 +1,13 @@
 """The user's saved choice of what each company may receive from the screen.
 
-Two choices per company: names and text on screen, and pictures. Anything that is
+Separate choices per company: names and text on screen, pictures, and app notes. Anything that is
 missing, damaged, unknown or from an older app means off. A choice belongs to one
 company only. It never moves to a backup or to a newly selected model.
 """
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from typing import Any
 
@@ -22,6 +23,7 @@ COMPANIES = {
 }
 COMPANY_NAMES = {"openai": "OpenAI", "anthropic": "Anthropic", "google": "Google", "xai": "xAI",
                  "openrouter": "OpenRouter"}
+THIS_MAC = "this-mac"
 # Controls whose names go with every request. All other names count as text on screen.
 BASIC_ROLES = frozenset({"AXButton", "AXTextField", "AXTextArea", "AXSearchField"})
 
@@ -40,6 +42,7 @@ class SharingChoices:
 
     text: frozenset[str] = frozenset()
     pictures: frozenset[str] = frozenset()
+    notes: frozenset[str] = frozenset()
 
     @classmethod
     def from_wire(cls, raw: Any) -> SharingChoices:
@@ -50,13 +53,16 @@ class SharingChoices:
             return frozenset(company for company, choice in raw.items()
                              if company in COMPANY_NAMES and isinstance(choice, dict) and choice.get(kind) is True)
 
-        return cls(on("text"), on("pictures"))
+        return cls(on("text"), on("pictures"), on("notes"))
 
     def allows_text(self, vendor: str) -> bool:
         return is_local(vendor) or COMPANIES.get(vendor) in self.text
 
     def allows_pictures(self, vendor: str) -> bool:
         return is_local(vendor) or COMPANIES.get(vendor) in self.pictures
+
+    def allows_notes(self, vendor: str) -> bool:
+        return is_local(vendor) or COMPANIES.get(vendor) in self.notes
 
 
 class ScreenPrompt(str):
@@ -77,6 +83,14 @@ def prompt_for(prompt: str, text_allowed: bool) -> str:
     if text_allowed and isinstance(prompt, ScreenPrompt) and prompt.shared is not None:
         return prompt.shared
     return str(prompt)
+
+
+def with_notes(prompt: str, notes: str) -> str:
+    """Add notes to a planner prompt. Anything but a JSON object is an error, never a plain append."""
+    facts = json.loads(prompt)
+    if not isinstance(facts, dict) or "app_notes" in facts:
+        raise ValueError("Unexpected planner prompt")
+    return json.dumps(facts | {"app_notes": notes}, ensure_ascii=False, separators=(",", ":"))
 
 
 def text_needed(vendor: str) -> str:
