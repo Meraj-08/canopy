@@ -1,0 +1,467 @@
+#!/bin/bash
+set -euo pipefail
+
+# Repeatable isolated clean-install, upgrade, and environment-check suite.
+# Runs strictly inside a private mktemp -d directory with separate HOME,
+# separate Applications folder, and separate UserDefaults/history files.
+# Never installs to /Applications, never opens Canopy.app, never touches
+# host ~/Library or Keychain, and never calls the network.
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+STAGE_SCRIPT="$SCRIPT_DIR/bundle-stage-runtime.sh"
+BUNDLE_SCRIPT="$SCRIPT_DIR/bundle.sh"
+DMG_SCRIPT="$SCRIPT_DIR/dmg.sh"
+DOCTOR_SCRIPT="$SCRIPT_DIR/canopy-doctor.py"
+
+WITH_SWIFT_TESTS=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --with-swift-tests) WITH_SWIFT_TESTS=1; shift ;;
+        -h|--help)
+            cat <<'USAGE'
+Usage: scripts/bundle-install-upgrade-test.sh [--with-swift-tests]
+
+Runs repeatable offline checks in a private temporary folder for:
+  1. Clean DMG install into a temporary Applications folder and isolated HOME
+  2. Upgrade from an older build (settings, history, and permissions kept; onboarding not shown again)
+  3. Isolated installed-brain readiness & doctor checks
+  4. Clear error messages for missing bundled parts, wrong processor type, low disk, and offline mode
+
+Options:
+  --with-swift-tests   Also run focused Swift tests (OnboardingStateTests, ConversationStoreTests,
+                       BrainProcessReadinessTests) via /tmp/canopy-spec/swift-slot if available.
+USAGE
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            exit 2
+            ;;
+    esac
+done
+
+TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/canopy-install-upgrade.XXXXXX")"
+cleanup() {
+    rm -rf "$TMP_ROOT"
+}
+trap cleanup EXIT
+
+PASS=0
+FAIL=0
+
+assert_ok() {
+    local label="$1"
+    shift
+    if "$@" >/dev/null 2>&1; then
+        echo "[PASS] $label"
+        PASS=$((PASS + 1))
+    else
+        echo "[FAIL] $label (expected exit 0)"
+        FAIL=$((FAIL + 1))
+    fi
+}
+
+assert_fail() {
+    local label="$1"
+    shift
+    if "$@" >/dev/null 2>&1; then
+        echo "[FAIL] $label (expected non-zero exit)"
+        FAIL=$((FAIL + 1))
+    else
+        echo "[PASS] $label"
+        PASS=$((PASS + 1))
+    fi
+}
+
+find_python_with_deps() {
+    local candidates=()
+    if [[ -n "${CANOPY_TEST_BRAIN_PYTHON:-}" ]]; then
+        candidates+=("$CANOPY_TEST_BRAIN_PYTHON")
+    fi
+    candidates+=("$REPO_ROOT/.venv/bin/python3")
+    local common_git=""
+    common_git="$(git -C "$REPO_ROOT" rev-parse --git-common-dir 2>/dev/null || true)"
+    if [[ -n "$common_git" && "$common_git" != ".git" ]]; then
+        candidates+=("$(cd "$REPO_ROOT" && cd "$common_git/.." && pwd)/.venv/bin/python3")
+    fi
+    local sys_py=""
+    for sys_py in python3 python3.11 python3.12 python3.13; do
+        if command -v "$sys_py" >/dev/null 2>&1; then
+            candidates+=("$(command -v "$sys_py")")
+        fi
+    done
+    local c=""
+    for c in "${candidates[@]}"; do
+        if [[ -x "$c" ]] && "$c" -c 'import httpx, websockets' >/dev/null 2>&1; then
+            printf '%s\n' "$c"
+            return 0
+        fi
+    done
+    return 1
+}
+
+BRAIN_PY="$(find_python_with_deps || true)"
+if [[ -z "$BRAIN_PY" ]]; then
+    echo "No Python 3.11+ interpreter with httpx and websockets found for isolated brain/doctor checks." >&2
+    exit 1
+fi
+
+build_staged_bundle() {
+    local out_dir="$1"
+    local short_ver="$2"
+    local build_ver="$3"
+    local app="$out_dir/Canopy.app"
+    rm -rf "$out_dir"
+    mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+    cat > "$app/Contents/MacOS/Canopy" <<'SH'
+#!/bin/sh
+exit 0
+SH
+    chmod +x "$app/Contents/MacOS/Canopy"
+    cat > "$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>Canopy</string>
+<key>CFBundleIdentifier</key><string>dev.canopy.Canopy</string>
+<key>CFBundleName</key><string>Canopy</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>$build_ver</string>
+<key>CFBundleShortVersionString</key><string>$short_ver</string>
+<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>CFBundleIconFile</key><string>Canopy.icns</string>
+<key>NSMicrophoneUsageDescription</key><string>Record a voice command when you start voice input.</string>
+<key>NSScreenCaptureUsageDescription</key><string>Capture a selected window only when window sharing is on.</string>
+<key>NSCameraUsageDescription</key><string>Optional camera check.</string>
+<key>NSSpeechRecognitionUsageDescription</key><string>Transcribe speech using Apple Speech.</string>
+</dict></plist>
+PLIST
+    cp "$REPO_ROOT/Resources/hindi.gbnf" "$app/Contents/Resources/hindi.gbnf"
+    cp "$REPO_ROOT/Resources/Freefall-LICENSE.txt" "$app/Contents/Resources/Freefall-LICENSE.txt"
+    printf 'icns' > "$app/Contents/Resources/Canopy.icns"
+
+    # Provide a local Python 3.11+ wrapper inside a mock relocatable runtime for offline packaging checks.
+    local mock_py="$TMP_ROOT/mock-python-$build_ver"
+    rm -rf "$mock_py"
+    mkdir -p "$mock_py/bin" "$mock_py/lib"
+    cat > "$mock_py/bin/python3" <<PYWRAP
+#!/bin/sh
+exec "$BRAIN_PY" "\$@"
+PYWRAP
+    chmod +x "$mock_py/bin/python3"
+
+    "$STAGE_SCRIPT" \
+        --repo-root "$REPO_ROOT" \
+        --dest "$app/Contents/Resources" \
+        --python-runtime "$mock_py" \
+        --bundle-version "$short_ver" \
+        --allow-dev-paths \
+        --json >/dev/null
+    codesign --force --sign - "$app" >/dev/null 2>&1
+}
+
+install_from_dmg() {
+    local dmg_path="$1"
+    local dest_apps="$2"
+    local mnt="$TMP_ROOT/mnt-install"
+    mkdir -p "$mnt" "$dest_apps"
+    /usr/bin/hdiutil attach "$dmg_path" -mountpoint "$mnt" -nobrowse -readonly -noverify -quiet >/dev/null
+    rm -rf "$dest_apps/Canopy.app"
+    ditto "$mnt/Canopy.app" "$dest_apps/Canopy.app"
+    /usr/bin/hdiutil detach "$mnt" -quiet >/dev/null
+    rmdir "$mnt"
+}
+
+# 1. Clean install from DMG into isolated temp Applications + isolated HOME
+TMP_HOME="$TMP_ROOT/clean-home"
+TMP_APPS="$TMP_ROOT/Applications"
+mkdir -p "$TMP_HOME" "$TMP_APPS"
+
+BUILD_1="$TMP_ROOT/build-0.1.0"
+build_staged_bundle "$BUILD_1" "0.1.0" "1"
+DMG_1="$TMP_ROOT/Canopy-0.1.0-adhoc.dmg"
+assert_ok "package v0.1.0 into ad-hoc DMG" \
+    "$DMG_SCRIPT" --bundle-dir "$BUILD_1" --output "$DMG_1" --mode ad-hoc --allow-dev-paths --json
+
+install_from_dmg "$DMG_1" "$TMP_APPS"
+assert_ok "clean install exists in temporary Applications folder" test -d "$TMP_APPS/Canopy.app"
+assert_ok "installed v0.1.0 passes bundle verification" \
+    "$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$TMP_APPS" \
+    --verify-only --optional-fieldnotes --verify-manifest --check-notary --allow-dev-paths --json
+
+READINESS_FILE="$TMP_HOME/Library/Application Support/Canopy/readiness.json"
+CLEAN_DOC_JSON="$(HOME="$TMP_HOME" "$BRAIN_PY" "$DOCTOR_SCRIPT" \
+    --readiness-path "$READINESS_FILE" \
+    --app-bundle "$TMP_APPS/Canopy.app" \
+    --json || true)"
+assert_ok "clean install doctor reports missing pre-launch readiness and healthy bundle/env" \
+    "$BRAIN_PY" -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["network_calls_made"] is False
+assert d["credentials_accessed"] is False
+assert d["app_status"] == "missing", d["app_status"]
+env_by_id = {c["id"]: c["status"] for c in d["environment_checks"]}
+assert env_by_id["bundled_parts"] == "ready", env_by_id
+assert env_by_id["offline_mode"] == "ready", env_by_id
+assert env_by_id["disk_space"] in ("ready", "warning"), env_by_id
+' "$CLEAN_DOC_JSON"
+
+PREFS_PLIST="$TMP_HOME/Library/Preferences/dev.canopy.Canopy.plist"
+assert_ok "clean install has no prior onboarding preference or history on disk" \
+    test ! -e "$PREFS_PLIST" -a ! -e "$TMP_HOME/Library/Application Support/Canopy/Conversations/history.json"
+
+# 2. Isolated brain execution check using installed bundle resources + temp HOME
+INSTALLED_BRAIN_SRC="$TMP_APPS/Canopy.app/Contents/Resources/brain/src"
+BRAIN_DOC_JSON="$(HOME="$TMP_HOME" PYTHONPATH="$INSTALLED_BRAIN_SRC" PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 \
+    "$TMP_APPS/Canopy.app/Contents/Resources/python/bin/python3" -m canopy_brain.cli doctor --app-bundle "$TMP_APPS/Canopy.app" --json)"
+assert_ok "installed staged brain runs in isolated HOME without touching host ~/Library" \
+    "$BRAIN_PY" -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["network_calls_made"] is False
+assert d["credentials_accessed"] is False
+by_id = {c["id"]: c["status"] for c in d["checks"]}
+assert by_id["bundle_layout"] == "ready", by_id
+assert by_id["dependencies"] == "ready", by_id
+' "$BRAIN_DOC_JSON"
+
+# 3. Seed older build settings, history, receipts, and permissions, then upgrade to v0.2.0
+mkdir -p "$TMP_HOME/Library/Preferences"
+mkdir -p -m 0700 \
+    "$TMP_HOME/Library/Application Support/Canopy/Conversations" \
+    "$TMP_HOME/Library/Application Support/Canopy/RunHistory"
+
+"$BRAIN_PY" - "$PREFS_PLIST" "$READINESS_FILE" "$TMP_HOME" <<'PY'
+import json, plistlib, sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+plist_path = Path(sys.argv[1])
+readiness_path = Path(sys.argv[2])
+home_dir = Path(sys.argv[3])
+
+onboarding_payload = json.dumps({
+    "version": 1,
+    "state": {"step": 4, "ending": "finished", "returnsOnce": False},
+}).encode("utf-8")
+
+prefs = {
+    "canopy.onboarding.v1": onboarding_payload,
+    "canopy.setup.completed": True,
+    "canopy.localOnly": True,
+    "canopy.preferredPlannerModel": "ollama:qwen2.5",
+    "canopy.permissionSignatures": {"accessibility": "granted"},
+}
+with plist_path.open("wb") as fh:
+    plistlib.dump(prefs, fh)
+
+history_path = home_dir / "Library/Application Support/Canopy/Conversations/history.json"
+history_path.write_text(json.dumps({
+    "version": 1,
+    "conversations": [{
+        "id": "11111111-1111-1111-1111-111111111111",
+        "title": "First verified task",
+        "createdAt": 1798000000.0,
+        "updatedAt": 1798000010.0,
+        "entries": [{
+            "id": "22222222-2222-2222-2222-222222222222",
+            "requestID": "33333333-3333-3333-3333-333333333333",
+            "goal": "Open TextEdit, create a new blank document, and type Canopy test",
+            "createdAt": 1798000000.0,
+            "updatedAt": 1798000010.0,
+            "reply": "Done.",
+            "status": "completed",
+            "target": "TextEdit",
+            "mode": "act",
+            "steps": [{"id": "s1", "summary": "Typed Canopy test", "verification": "verified", "timestamp": 1798000010.0}],
+        }],
+    }],
+    "selectedID": "11111111-1111-1111-1111-111111111111",
+}), encoding="utf-8")
+history_path.chmod(0o600)
+
+receipts_path = home_dir / "Library/Application Support/Canopy/RunHistory/receipts.json"
+receipts_path.write_text(json.dumps({"version": 1, "records": []}), encoding="utf-8")
+receipts_path.chmod(0o600)
+
+now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+readiness_path.write_text(json.dumps({
+    "schema_version": 1,
+    "privacy": "allowlist_only",
+    "source": "app",
+    "updated_at": now_iso,
+    "pid": 4242,
+    "bundle_identifier": "dev.canopy.Canopy",
+    "app_version": "0.1.0",
+    "integration": "canopy_uses_planner",
+    "mode": "background",
+    "task_state": "idle",
+    "connection": "connected",
+    "planner_recipient": "local_runtime",
+    "planner_fallback_recipient": None,
+    "stt_recipient": "unavailable",
+    "microphone_capture": "off",
+    "window_capture": "off",
+    "app_target": "unknown",
+    "permissions": {
+        "accessibility": True,
+        "screen_recording": True,
+        "microphone": False,
+        "input_monitoring": False,
+        "camera": False,
+    },
+    "local_only": True,
+    "drive_consent": False,
+    "shortcut": {"preferred": "controlSpace", "active": "controlSpace", "status": "active"},
+    "unresolved_effects": 0,
+    "issues": [],
+}), encoding="utf-8")
+readiness_path.chmod(0o600)
+PY
+
+HISTORY_FILE="$TMP_HOME/Library/Application Support/Canopy/Conversations/history.json"
+RECEIPTS_FILE="$TMP_HOME/Library/Application Support/Canopy/RunHistory/receipts.json"
+PREFS_SHA_BEFORE="$(shasum -a 256 "$PREFS_PLIST" | awk '{print $1}')"
+HIST_SHA_BEFORE="$(shasum -a 256 "$HISTORY_FILE" | awk '{print $1}')"
+RCPT_SHA_BEFORE="$(shasum -a 256 "$RECEIPTS_FILE" | awk '{print $1}')"
+
+BUILD_2="$TMP_ROOT/build-0.2.0"
+build_staged_bundle "$BUILD_2" "0.2.0" "2"
+DMG_2="$TMP_ROOT/Canopy-0.2.0-adhoc.dmg"
+assert_ok "package v0.2.0 into ad-hoc DMG" \
+    "$DMG_SCRIPT" --bundle-dir "$BUILD_2" --output "$DMG_2" --mode ad-hoc --allow-dev-paths --json
+install_from_dmg "$DMG_2" "$TMP_APPS"
+
+UPG_BUNDLE_JSON="$("$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$TMP_APPS" \
+    --verify-only --optional-fieldnotes --verify-manifest --check-notary --allow-dev-paths --json)"
+assert_ok "upgraded v0.2.0 passes verification and reports ad-hoc TCC caveat honestly" \
+    "$BRAIN_PY" -c '
+import json, plistlib, sys
+from pathlib import Path
+d = json.loads(sys.argv[1])
+assert d["counts"]["fail"] == 0, d
+by_id = {c["id"]: c for c in d["checks"]}
+assert by_id["bundle_version_Canopy"]["status"] == "pass"
+assert "0.2.0" in by_id["bundle_version_Canopy"]["message"]
+assert by_id["signing_identity_Canopy"]["status"] == "warn"
+assert "TCC" in by_id["signing_identity_Canopy"]["message"]
+' "$UPG_BUNDLE_JSON"
+
+PREFS_SHA_AFTER="$(shasum -a 256 "$PREFS_PLIST" | awk '{print $1}')"
+HIST_SHA_AFTER="$(shasum -a 256 "$HISTORY_FILE" | awk '{print $1}')"
+RCPT_SHA_AFTER="$(shasum -a 256 "$RECEIPTS_FILE" | awk '{print $1}')"
+
+assert_ok "upgrade preserves settings plist and onboarding finished state" \
+    "$BRAIN_PY" -c '
+import json, plistlib, sys
+from pathlib import Path
+assert sys.argv[1] == sys.argv[2], "settings plist changed during bundle upgrade"
+prefs = plistlib.loads(Path(sys.argv[3]).read_bytes())
+ob = json.loads(prefs["canopy.onboarding.v1"].decode("utf-8"))
+assert ob["state"]["ending"] == "finished", ob
+assert prefs["canopy.localOnly"] is True
+assert prefs["canopy.preferredPlannerModel"] == "ollama:qwen2.5"
+' "$PREFS_SHA_BEFORE" "$PREFS_SHA_AFTER" "$PREFS_PLIST"
+
+assert_ok "upgrade preserves history and receipts intact with 0600 permissions" \
+    "$BRAIN_PY" -c '
+import os, stat, sys
+from pathlib import Path
+assert sys.argv[1] == sys.argv[2], "history changed"
+assert sys.argv[3] == sys.argv[4], "receipts changed"
+for p in (Path(sys.argv[5]), Path(sys.argv[6])):
+    assert (stat.S_IMODE(p.stat().st_mode)) == 0o600
+' "$HIST_SHA_BEFORE" "$HIST_SHA_AFTER" "$RCPT_SHA_BEFORE" "$RCPT_SHA_AFTER" "$HISTORY_FILE" "$RECEIPTS_FILE"
+
+UPG_DOC_JSON="$(HOME="$TMP_HOME" "$BRAIN_PY" "$DOCTOR_SCRIPT" \
+    --readiness-path "$READINESS_FILE" \
+    --app-bundle "$TMP_APPS/Canopy.app" \
+    --json)"
+assert_ok "doctor sees preserved permissions and readiness after upgrade" \
+    "$BRAIN_PY" -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["app_status"] == "ready", d
+perms = d["app_readiness"]["permissions"]
+assert perms["accessibility"] is True
+assert perms["screen_recording"] is True
+' "$UPG_DOC_JSON"
+
+# 4. Clear error messages in canopy-doctor.py for missing bundled parts, wrong arch, low disk, offline
+BROKEN_APP="$TMP_ROOT/broken-app/Canopy.app"
+mkdir -p "$(dirname "$BROKEN_APP")"
+cp -R "$TMP_APPS/Canopy.app" "$BROKEN_APP"
+rm -f "$BROKEN_APP/Contents/Resources/Freefall-LICENSE.txt"
+MISSING_PART_JSON="$(HOME="$TMP_HOME" "$BRAIN_PY" "$DOCTOR_SCRIPT" \
+    --readiness-path "$READINESS_FILE" \
+    --app-bundle "$BROKEN_APP" \
+    --json || true)"
+assert_ok "doctor reports missing bundled part clearly" \
+    "$BRAIN_PY" -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["status"] == "blocked", d["status"]
+by_id = {c["id"]: c for c in d["environment_checks"]}
+assert by_id["bundled_parts"]["status"] == "blocked"
+assert "Freefall-LICENSE.txt" in by_id["bundled_parts"]["message"]
+' "$MISSING_PART_JSON"
+
+WRONG_ARCH_APP="$TMP_ROOT/wrong-arch-app/Canopy.app"
+mkdir -p "$(dirname "$WRONG_ARCH_APP")"
+cp -R "$TMP_APPS/Canopy.app" "$WRONG_ARCH_APP"
+"$BRAIN_PY" - "$WRONG_ARCH_APP/Contents/MacOS/Canopy" <<'PY'
+import struct, sys
+from pathlib import Path
+Path(sys.argv[1]).write_bytes(struct.pack("<IiiIIII", 0xFEEDFACF, 0x01000007, 3, 2, 0, 0, 0))
+PY
+WRONG_ARCH_JSON="$(HOME="$TMP_HOME" "$BRAIN_PY" "$DOCTOR_SCRIPT" \
+    --readiness-path "$READINESS_FILE" \
+    --app-bundle "$WRONG_ARCH_APP" \
+    --target-arch arm64 \
+    --json || true)"
+assert_ok "doctor reports wrong processor type clearly" \
+    "$BRAIN_PY" -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["status"] == "blocked", d["status"]
+by_id = {c["id"]: c for c in d["environment_checks"]}
+assert by_id["processor_type"]["status"] == "blocked"
+assert "Wrong processor type" in by_id["processor_type"]["message"]
+' "$WRONG_ARCH_JSON"
+
+LOW_DISK_DOC_JSON="$(HOME="$TMP_HOME" "$BRAIN_PY" "$DOCTOR_SCRIPT" \
+    --readiness-path "$READINESS_FILE" \
+    --app-bundle "$TMP_APPS/Canopy.app" \
+    --simulate-free-mb 128 \
+    --json || true)"
+assert_ok "doctor reports low disk clearly" \
+    "$BRAIN_PY" -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["status"] == "blocked", d["status"]
+by_id = {c["id"]: c for c in d["environment_checks"]}
+assert by_id["disk_space"]["status"] == "blocked"
+assert "Low disk space" in by_id["disk_space"]["message"]
+' "$LOW_DISK_DOC_JSON"
+
+assert_ok "doctor offline guidance message present with zero network calls" \
+    "$BRAIN_PY" -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["network_calls_made"] is False
+assert "Without internet" in d["offline_guidance"]
+' "$UPG_DOC_JSON"
+
+if [[ "$WITH_SWIFT_TESTS" -eq 1 ]]; then
+    if [[ -x /tmp/canopy-spec/swift-slot ]]; then
+        echo "Running focused Swift onboarding/history/readiness tests via /tmp/canopy-spec/swift-slot..."
+        /tmp/canopy-spec/swift-slot swift test --filter "OnboardingStateTests|ConversationStoreTests|BrainProcessReadinessTests"
+    else
+        echo "Skipping --with-swift-tests: /tmp/canopy-spec/swift-slot not found."
+    fi
+fi
+
+echo "Install & upgrade offline tests: $PASS passed, $FAIL failed"
+[[ "$FAIL" -eq 0 ]]

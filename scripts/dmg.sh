@@ -314,6 +314,9 @@ verify_bundle_dir() {
     if [[ "$ALLOW_DEV_PATHS" -eq 1 ]]; then
         bargs+=(--allow-dev-paths)
     fi
+    if [[ "$SIGN_MODE" == "release" ]]; then
+        bargs+=(--check-no-mocks)
+    fi
 
     if [[ "$context" == mounted ]]; then
         bargs+=(--metadata-only)
@@ -547,6 +550,37 @@ fi
 
 check_output_label "$OUTPUT_DMG" || true
 verify_bundle_dir "$BUNDLE_DIR" "source" || true
+
+check_dmg_disk_space() {
+    local target_dir="$1" bundle_dir="$2"
+    local probe_dir="$target_dir"
+    while [[ ! -d "$probe_dir" && "$probe_dir" != "/" ]]; do
+        probe_dir="$(dirname "$probe_dir")"
+    done
+    local bundle_mb=64
+    if [[ -d "$bundle_dir/Canopy.app" ]]; then
+        bundle_mb="$(du -sm "$bundle_dir/Canopy.app" 2>/dev/null | awk '{print $1}')"
+        [[ "$bundle_mb" =~ ^[0-9]+$ ]] || bundle_mb=64
+    fi
+    local need_mb="${CANOPY_MIN_FREE_MB:-$((bundle_mb * 2 + 128))}"
+    [[ "$need_mb" -ge 256 ]] || need_mb=256
+    local avail_mb=""
+    if [[ -n "${CANOPY_AVAILABLE_DISK_MB:-}" ]]; then
+        avail_mb="$CANOPY_AVAILABLE_DISK_MB"
+    else
+        avail_mb="$(df -Pm "$probe_dir" 2>/dev/null | awk 'NR==2 {print $4}')"
+    fi
+    if [[ "$avail_mb" =~ ^[0-9]+$ ]] && [[ "$avail_mb" -lt "$need_mb" ]]; then
+        record_check "dmg_disk_space" "fail" \
+            "Not enough free disk space to build the disk image (${avail_mb} MB free, need at least ${need_mb} MB)." \
+            "Free disk space on this Mac and try again."
+        return 1
+    fi
+    record_check "dmg_disk_space" "pass" \
+        "Sufficient free disk space for DMG packaging (${avail_mb:-unknown} MB free, need ${need_mb} MB)."
+}
+
+check_dmg_disk_space "$(dirname "$OUTPUT_DMG")" "$BUNDLE_DIR" || true
 
 if [[ "$DMG_MODE" == "dry-run" ]]; then
     record_check "dry_run_no_write" "pass" "Dry run complete; no DMG created at $OUTPUT_DMG."

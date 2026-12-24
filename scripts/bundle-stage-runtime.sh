@@ -20,6 +20,8 @@ VERIFY_ONLY=0
 REFRESH_CHECKSUMS=0
 ALLOW_DEV_PATHS=0
 JSON_OUTPUT=0
+TARGET_ARCH="${CANOPY_TARGET_ARCH:-$(uname -m)}"
+MIN_FREE_MB="${CANOPY_MIN_FREE_MB:-256}"
 
 usage() {
     cat <<'USAGE'
@@ -43,6 +45,7 @@ Options:
                             runtime-manifest.json (use after nested Mach-O code signing).
   --allow-dev-paths         Allow machine-specific absolute paths during hygiene audit
                             (local diagnostics only; never use for clean-Mac bundles).
+  --target-arch <arch>      Expected processor architecture (default: host uname -m).
   --json                    Emit structured JSON summary.
   -h, --help                Show this help message.
 USAGE
@@ -79,6 +82,9 @@ while [[ $# -gt 0 ]]; do
             REFRESH_CHECKSUMS=1; shift ;;
         --allow-dev-paths)
             ALLOW_DEV_PATHS=1; shift ;;
+        --target-arch)
+            [[ $# -ge 2 ]] || { echo "Missing value for --target-arch" >&2; exit 2; }
+            TARGET_ARCH="$2"; shift 2 ;;
         --json)
             JSON_OUTPUT=1; shift ;;
         -h|--help)
@@ -195,6 +201,53 @@ copy_python_runtime() {
         return 1
     fi
 
+    # Verify bundled Python binary processor architecture matches TARGET_ARCH when Mach-O.
+    local py_arch_err=""
+    py_arch_err="$(/usr/bin/python3 - "$src_py" "$TARGET_ARCH" <<'PY'
+import struct, sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+target = sys.argv[2]
+data = p.read_bytes()[:4096]
+if len(data) < 8:
+    sys.exit(0)
+
+def cpu_names(raw: bytes) -> list[str]:
+    if len(raw) < 8:
+        return []
+    magic_be, = struct.unpack(">I", raw[:4])
+    magic_le, = struct.unpack("<I", raw[:4])
+    cputypes = []
+    if magic_be in (0xCAFEBABE, 0xCAFEBABF):
+        nfat, = struct.unpack(">I", raw[4:8])
+        stride = 20 if magic_be == 0xCAFEBABE else 32
+        for i in range(min(nfat, 16)):
+            off = 8 + i * stride
+            if off + 4 <= len(raw):
+                ct, = struct.unpack(">i", raw[off:off+4])
+                cputypes.append(ct)
+    elif magic_le in (0xFEEDFACE, 0xFEEDFACF):
+        ct, = struct.unpack("<i", raw[4:8])
+        cputypes.append(ct)
+    elif magic_be in (0xFEEDFACE, 0xFEEDFACF):
+        ct, = struct.unpack(">i", raw[4:8])
+        cputypes.append(ct)
+    mapping = {0x0100000C: "arm64", 0x01000007: "x86_64"}
+    return [mapping.get(c, hex(c)) for c in cputypes]
+
+archs = cpu_names(data)
+if archs and target not in archs:
+    print(f"Python runtime at {p} is built for {', '.join(archs)}, which does not match target processor {target}.")
+PY
+)"
+    if [[ -n "$py_arch_err" ]]; then
+        record_check "stage_python_arch" "fail" \
+            "$py_arch_err" \
+            "Supply a Python 3.11+ runtime built for $TARGET_ARCH (or universal2)."
+        return 1
+    fi
+
     local dest_py="$DEST_DIR/python"
     rm -rf "$dest_py"
     mkdir -p "$dest_py"
@@ -256,12 +309,28 @@ secret_patterns = [
 secret_hits = []
 path_hits = []
 external_links = []
+fixture_hits = []
+
+forbidden_dirs = {"tests", "fixtures", "benchmarks", "testdata", "__tests__", "test_fixtures"}
+has_whisper_cli = (root.parent / "MacOS" / "whisper-cli").is_file()
 
 for dirpath, dirnames, filenames in os.walk(root):
     dp = Path(dirpath)
+    for dname in list(dirnames):
+        if dname in forbidden_dirs or dname.endswith(".xctest"):
+            rel_dir = (dp / dname).relative_to(root).as_posix()
+            fixture_hits.append(f"forbidden test/fixture directory: {rel_dir}")
     for name in filenames:
         p = dp / name
         rel = p.relative_to(root).as_posix()
+        if (
+            name == "benchmark_suite.py"
+            or name.startswith(("test_", "fixture", "sample_", "sample-", "CanopySmoke", "CanopyLiveSmoke"))
+            or name.endswith(("_test.py", ".xctest"))
+            or name in ("sample.json", "sample.txt", "sample.csv", "sample.md", "demo.py")
+            or (name.endswith(".wav") and not (name == "whisper-self-test.wav" and has_whisper_cli))
+        ):
+            fixture_hits.append(f"forbidden test/sample/fixture file: {rel}")
         # Skip scanning the manifest/checksum files generated alongside the payload for path checks
         if p.is_symlink():
             target = os.readlink(p)
@@ -316,6 +385,7 @@ print(json.dumps({
     "secret_hits": secret_hits[:10],
     "path_hits": path_hits[:10],
     "external_links": external_links[:10],
+    "fixture_hits": fixture_hits[:10],
     "allow_dev": allow_dev,
 }))
 PY
@@ -324,10 +394,20 @@ PY
         return 1
     fi
 
-    local secret_count path_count link_count summary
+    local secret_count path_count link_count fixture_count summary
     secret_count="$(/usr/bin/python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(len(d["secret_hits"]))' "$audit_json")"
     path_count="$(/usr/bin/python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(len(d["path_hits"]))' "$audit_json")"
     link_count="$(/usr/bin/python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(len(d["external_links"]))' "$audit_json")"
+    fixture_count="$(/usr/bin/python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(len(d["fixture_hits"]))' "$audit_json")"
+
+    if [[ "$fixture_count" -gt 0 ]]; then
+        summary="$(/usr/bin/python3 -c 'import json,sys; print("; ".join(json.loads(sys.argv[1])["fixture_hits"]))' "$audit_json")"
+        record_check "hygiene_no_fixtures" "fail" \
+            "Detected test fixtures or sample data in staged runtime: $summary" \
+            "Remove all test suites, sample data, and fixtures before packaging."
+    else
+        record_check "hygiene_no_fixtures" "pass" "No test fixtures or sample data found in staged runtime."
+    fi
 
     if [[ "$secret_count" -gt 0 ]]; then
         summary="$(/usr/bin/python3 -c 'import json,sys; print("; ".join(json.loads(sys.argv[1])["secret_hits"]))' "$audit_json")"
@@ -370,8 +450,7 @@ PY
 }
 
 write_manifest_and_checksums() {
-    local arch
-    arch="$(uname -m)"
+    local arch="$TARGET_ARCH"
     /usr/bin/python3 - "$DEST_DIR" "$BUNDLE_ID" "$BUNDLE_VERSION" "$arch" "$PYTHON_INCLUDED" "$PYTHON_VERSION" "$SIGNING_CLASS" <<'PY'
 import hashlib, json, os, re, sys
 from pathlib import Path
@@ -520,11 +599,12 @@ verify_manifest_and_checksums() {
     fi
 
     local result=""
-    result="$(/usr/bin/python3 - "$DEST_DIR" <<'PY'
+    result="$(/usr/bin/python3 - "$DEST_DIR" "$TARGET_ARCH" <<'PY'
 import hashlib, json, sys
 from pathlib import Path
 
 dest = Path(sys.argv[1]).resolve()
+target_arch = sys.argv[2]
 manifest_path = dest / "runtime-manifest.json"
 sums_path = dest / "SHA256SUMS"
 
@@ -536,6 +616,12 @@ except Exception as exc:
 
 if manifest.get("schema_version") != 1:
     print(f"FAIL\tUnsupported runtime-manifest schema_version: {manifest.get('schema_version')}")
+    sys.exit(0)
+
+manifest_arch = manifest.get("architecture")
+py_info = manifest.get("python") or {}
+if py_info.get("bundled") and isinstance(manifest_arch, str) and manifest_arch and manifest_arch != target_arch:
+    print(f"FAIL\tStaged Python runtime architecture '{manifest_arch}' does not match this Mac's processor '{target_arch}'.")
     sys.exit(0)
 
 checked = 0
@@ -652,10 +738,35 @@ if [[ "$VERIFY_ONLY" -eq 1 ]]; then
     exit 0
 fi
 
+check_stage_disk_space() {
+    local target_dir="$1"
+    local probe_dir="$target_dir"
+    while [[ ! -d "$probe_dir" && "$probe_dir" != "/" ]]; do
+        probe_dir="$(dirname "$probe_dir")"
+    done
+    local avail_mb=""
+    if [[ -n "${CANOPY_AVAILABLE_DISK_MB:-}" ]]; then
+        avail_mb="$CANOPY_AVAILABLE_DISK_MB"
+    else
+        avail_mb="$(df -Pm "$probe_dir" 2>/dev/null | awk 'NR==2 {print $4}')"
+    fi
+    if [[ "$avail_mb" =~ ^[0-9]+$ ]] && [[ "$avail_mb" -lt "$MIN_FREE_MB" ]]; then
+        record_check "stage_disk_space" "fail" \
+            "Not enough free disk space to stage runtime (${avail_mb} MB free, need at least ${MIN_FREE_MB} MB)." \
+            "Free disk space on this volume and run staging again."
+        return 1
+    fi
+    record_check "stage_disk_space" "pass" \
+        "Sufficient free disk space for runtime staging (${avail_mb:-unknown} MB free)."
+}
+
 mkdir -p "$DEST_DIR"
-copy_brain_package || true
-copy_python_runtime || true
-run_hygiene_audit "$DEST_DIR" "$ALLOW_DEV_PATHS" || true
+check_stage_disk_space "$DEST_DIR" || true
+if [[ "$FAIL_COUNT" -eq 0 ]]; then
+    copy_brain_package || true
+    copy_python_runtime || true
+    run_hygiene_audit "$DEST_DIR" "$ALLOW_DEV_PATHS" || true
+fi
 if [[ "$FAIL_COUNT" -eq 0 ]]; then
     write_manifest_and_checksums || true
     verify_manifest_and_checksums || true

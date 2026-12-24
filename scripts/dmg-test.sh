@@ -297,5 +297,17 @@ assert_fail "DMG missing /Applications symlink fails verify-only" \
     env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=adhoc \
     "$DMG_SCRIPT" --verify-only --output "$DMG_NOLINK" --mode ad-hoc --json
 
+# 13. Low disk space fails cleanly before DMG creation.
+LOW_DMG_JSON="$(env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=adhoc CANOPY_AVAILABLE_DISK_MB=64 \
+    "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$TMP_ROOT/Canopy-lowdisk-adhoc.dmg" --mode ad-hoc --dry-run --json || true)"
+assert_ok "low disk space fails DMG preflight with clear message" \
+    /usr/bin/python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+by_id = {c["id"]: c for c in d["checks"]}
+assert by_id["dmg_disk_space"]["status"] == "fail", by_id
+assert "Not enough free disk space" in by_id["dmg_disk_space"]["message"], by_id
+' "$LOW_DMG_JSON"
+
 echo "Offline DMG tests: $PASS passed, $FAIL failed"
 [[ "$FAIL" -eq 0 ]]

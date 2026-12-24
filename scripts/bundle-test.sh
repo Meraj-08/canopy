@@ -516,5 +516,105 @@ assert_fail "nested child escaping LC_RPATH fails verification" \
     env PATH="$STUB_BIN_DIR:$PATH" OTOOL_L_FIXTURE="$OTOOL_L" OTOOL_LOAD_FIXTURE="$OTOOL_LOAD" OTOOL_DYLIB_DIR="$DYLIB_FIXTURES" \
     "$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$WH_DEPS" --verify-only --json
 
+# 16. No demo planner, sample data, or test fixtures inside Canopy.app.
+CLEAN_DIST="$TMP_ROOT/clean-no-mocks"
+make_whisper_synth_bundle "$CLEAN_DIST" "none"
+cp "$REPO_ROOT/Resources/Freefall-LICENSE.txt" "$CLEAN_DIST/Canopy.app/Contents/Resources/Freefall-LICENSE.txt"
+mkdir -p "$CLEAN_DIST/Canopy.app/Contents/Resources/brain/src/canopy_brain"
+printf '[project]\nname = "canopy-brain"\nversion = "0.2.0"\n' > "$CLEAN_DIST/Canopy.app/Contents/Resources/brain/pyproject.toml"
+printf 'print("clean")\n' > "$CLEAN_DIST/Canopy.app/Contents/Resources/brain/src/canopy_brain/__init__.py"
+printf 'print("cli")\n' > "$CLEAN_DIST/Canopy.app/Contents/Resources/brain/src/canopy_brain/cli.py"
+codesign --force --sign - "$CLEAN_DIST/Canopy.app" >/dev/null 2>&1
+assert_ok "mock-free bundle passes --check-no-mocks" \
+    "$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$CLEAN_DIST" --verify-only --check-no-mocks --json
+
+MOCK_BIN="$TMP_ROOT/mock-bin"
+cp -R "$CLEAN_DIST" "$MOCK_BIN"
+printf '#!/bin/sh\necho "Dry run"\n' > "$MOCK_BIN/Canopy.app/Contents/MacOS/Canopy"
+chmod +x "$MOCK_BIN/Canopy.app/Contents/MacOS/Canopy"
+codesign --force --sign - "$MOCK_BIN/Canopy.app" >/dev/null 2>&1
+assert_fail "Canopy binary with Dry run string fails --check-no-mocks" \
+    "$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$MOCK_BIN" --verify-only --check-no-mocks --json
+
+MOCK_DEMO="$TMP_ROOT/mock-demo"
+cp -R "$CLEAN_DIST" "$MOCK_DEMO"
+printf 'DEFAULT_MODEL = "fake:demo"\n' > "$MOCK_DEMO/Canopy.app/Contents/Resources/brain/src/canopy_brain/cli.py"
+codesign --force --sign - "$MOCK_DEMO/Canopy.app" >/dev/null 2>&1
+assert_fail "staged brain with fake:demo default fails --check-no-mocks" \
+    "$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$MOCK_DEMO" --verify-only --check-no-mocks --json
+
+FIXTURE_DIST="$TMP_ROOT/fixture-dist"
+cp -R "$CLEAN_DIST" "$FIXTURE_DIST"
+mkdir -p "$FIXTURE_DIST/Canopy.app/Contents/Resources/fixtures"
+printf '{"sample":true}\n' > "$FIXTURE_DIST/Canopy.app/Contents/Resources/fixtures/sample.json"
+codesign --force --sign - "$FIXTURE_DIST/Canopy.app" >/dev/null 2>&1
+assert_fail "bundle containing fixtures/ dir fails verification" \
+    "$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$FIXTURE_DIST" --verify-only --json
+
+SMOKE_DIST="$TMP_ROOT/smoke-dist"
+cp -R "$CLEAN_DIST" "$SMOKE_DIST"
+printf '#!/bin/sh\nexit 0\n' > "$SMOKE_DIST/Canopy.app/Contents/MacOS/CanopySmoke"
+chmod +x "$SMOKE_DIST/Canopy.app/Contents/MacOS/CanopySmoke"
+codesign --force --sign - "$SMOKE_DIST/Canopy.app/Contents/MacOS/CanopySmoke" >/dev/null 2>&1
+codesign --force --sign - "$SMOKE_DIST/Canopy.app" >/dev/null 2>&1
+SMOKE_JSON="$("$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$SMOKE_DIST" --verify-only --json || true)"
+assert_ok "bundle containing CanopySmoke binary fails bundle_no_fixtures" \
+    /usr/bin/python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+by_id = {c["id"]: c for c in d["checks"]}
+assert by_id["bundle_no_fixtures"]["status"] == "fail", by_id
+' "$SMOKE_JSON"
+
+STAGE_FIXTURE="$TMP_ROOT/stage-fixture/Resources"
+mkdir -p "$(dirname "$STAGE_FIXTURE")"
+cp -R "$STAGE_1" "$STAGE_FIXTURE"
+printf '{"sample":1}\n' > "$STAGE_FIXTURE/brain/sample_data.json"
+assert_fail "sample_data.json fails runtime hygiene audit" \
+    "$STAGE_SCRIPT" --dest "$STAGE_FIXTURE" --verify-manifest --json
+
+# 17. Missing bundled parts, wrong processor type, and low disk fail with clear messages.
+NO_LIC="$TMP_ROOT/no-license"
+cp -R "$CLEAN_DIST" "$NO_LIC"
+rm -f "$NO_LIC/Canopy.app/Contents/Resources/Freefall-LICENSE.txt"
+codesign --force --sign - "$NO_LIC/Canopy.app" >/dev/null 2>&1
+assert_fail "missing Freefall-LICENSE.txt fails --check-no-mocks" \
+    "$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$NO_LIC" --verify-only --check-no-mocks --json
+
+ARCH_DIST="$TMP_ROOT/wrong-arch"
+cp -R "$CLEAN_DIST" "$ARCH_DIST"
+/usr/bin/python3 - "$ARCH_DIST/Canopy.app/Contents/MacOS/Canopy" <<'PY'
+import struct, sys
+from pathlib import Path
+# Write a minimal 64-bit little-endian Mach-O header for x86_64 (CPU_TYPE_X86_64 = 0x01000007).
+hdr = struct.pack("<IiiIIII", 0xFEEDFACF, 0x01000007, 3, 2, 0, 0, 0)
+Path(sys.argv[1]).write_bytes(hdr)
+PY
+chmod +x "$ARCH_DIST/Canopy.app/Contents/MacOS/Canopy"
+codesign --force --sign - "$ARCH_DIST/Canopy.app" >/dev/null 2>&1 || true
+ARCH_JSON="$("$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$ARCH_DIST" --verify-only --target-arch arm64 --json || true)"
+assert_ok "wrong processor type x86_64 on arm64 fails with clear message" \
+    /usr/bin/python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+by_id = {c["id"]: c for c in d["checks"]}
+assert by_id["bundle_arch_Canopy"]["status"] == "fail", by_id
+assert "Wrong processor type" in by_id["bundle_arch_Canopy"]["message"], by_id
+' "$ARCH_JSON"
+
+LOW_DISK_JSON="$(CANOPY_AVAILABLE_DISK_MB=128 "$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$TMP_ROOT/nonexistent-dist" --dry-run --json || true)"
+assert_ok "low disk space fails dry-run preflight with clear message" \
+    /usr/bin/python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+by_id = {c["id"]: c for c in d["checks"]}
+assert by_id["build_disk_space"]["status"] == "fail", by_id
+assert "Not enough free disk space" in by_id["build_disk_space"]["message"], by_id
+' "$LOW_DISK_JSON"
+
+STAGE_LOW_DISK="$TMP_ROOT/stage-low-disk/Resources"
+assert_fail "low disk space fails bundle-stage-runtime.sh" \
+    env CANOPY_AVAILABLE_DISK_MB=64 "$STAGE_SCRIPT" --repo-root "$REPO_ROOT" --dest "$STAGE_LOW_DISK" --skip-runtime-copy --json
+
 echo "Offline packaging tests: $PASS passed, $FAIL failed"
 [[ "$FAIL" -eq 0 ]]
