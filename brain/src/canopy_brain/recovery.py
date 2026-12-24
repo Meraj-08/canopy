@@ -123,6 +123,16 @@ def challenge_visible(elements: dict[int, AXElement]) -> bool:
     return any(CHALLENGE.search(" ".join(e.label.split())) for e in elements.values() if not e.secure)
 
 
+def user_handoff(session: BrainSession, goal: str) -> str | None:
+    """Why only the user can continue, whether or not a model is connected."""
+    if challenge_visible(session.elements):
+        return "Complete human verification before continuing"
+    # A foreground type command cannot address an earlier document by identity.
+    if (browser := browser_request(goal)) and browser[0] == "copy":
+        return "I can't verify the original document here. I haven't typed anything."
+    return None
+
+
 def _visible_controls(session: BrainSession) -> list[AXElement]:
     return list(islice((e for e in session.elements.values() if not e.secure), 160))
 
@@ -688,11 +698,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 }
                 if session.stopped:
                     return finish("stopped", "Stopped")
-                if challenge_visible(session.elements):
-                    return finish("handoff", "Complete human verification before continuing")
-                # A foreground type command cannot address an earlier document by identity.
-                if (browser := browser_request(goal)) and browser[0] == "copy":
-                    return finish("handoff", "I can't verify the original document here. I haven't typed anything.")
+                if reason := user_handoff(session, goal):
+                    return finish("handoff", reason)
                 if blocker := session.is_visual_turn_blocked():
                     return finish("blocked", f"Capture blocked: {blocker}")
                 app = session.active_app

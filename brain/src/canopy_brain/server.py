@@ -56,7 +56,7 @@ from .protocol import (
 )
 from .providers import (BudgetExceededError, BudgetGuard, ImageRouteError, ModelRouter, ProviderSpec, compute_route_digest,
                         parse_provider_spec, SubscriptionPlannerAdapter, validate_subscription_chain)
-from .recovery import SHARING_NEEDED, PRIVATE_WINDOW, private_window, prompt_chars, _LiveTurn, run_live_plan, challenge_visible, describe, sent_summary
+from .recovery import SHARING_NEEDED, PRIVATE_WINDOW, private_window, prompt_chars, _LiveTurn, run_live_plan, challenge_visible, describe, sent_summary, user_handoff
 from .sharing import BASIC_ROLES, COMPANIES, THIS_MAC, SharingChoices, is_local, text_needed, vendor_of
 from .streaming_risk import escalate
 from .routines import PLACEHOLDER, RoutineEngine
@@ -1358,6 +1358,11 @@ class BrainSession:
 
         request = direct_request(text) if self.mode == ExecutionMode.DRIVE and text == scrubbed_text else None
         if request is None and not self.router.specs:
+            # A model cannot help with these, so do not ask the user to connect one.
+            if (self.mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND) and self.desktop is not None
+                    and (reason := user_handoff(self, scrubbed_text))):
+                task.status, task.summary = "handoff", reason
+                return dict(task=task.to_dict(), route="planner", results=[], budget=self.budget.report())
             return self._no_model(task)
 
         # Only the preview path may use a complete batch from the model.
