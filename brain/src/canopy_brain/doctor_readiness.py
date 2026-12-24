@@ -38,7 +38,7 @@ ALLOWED_BUNDLE_IDENTIFIERS = frozenset({
 _NUMERIC_VERSION_RE = re.compile(r"^[0-9]+(?:\.[0-9]+){0,3}$")
 
 ALLOWED_RECIPIENTS = frozenset({
-    "unavailable", "external", "demo", "local_runtime", "local_whisper",
+    "unavailable", "external", "no_model", "local_runtime", "local_whisper",
     "openai", "google_gemini", "anthropic", "openrouter",
     "codex", "antigravity", "grok", "unknown",
 })
@@ -424,7 +424,7 @@ def build_actionable_fixes(
                 "permission",
                 "app_input_monitoring",
                 "Canopy.app does not have Input Monitoring permission for Drive mode.",
-                f"Use Dry run, Guide, or Background, or enable Canopy.app in {SETTINGS_PATHS['input_monitoring']} before retrying Drive.",
+                f"Use Guide or Watch, or enable Canopy.app in {SETTINGS_PATHS['input_monitoring']} before retrying Drive.",
             )
 
         if "drive_consent" in issues or (
@@ -438,13 +438,17 @@ def build_actionable_fixes(
                 "Choose a non-Drive mode, or explicitly enable Drive mode in Canopy Settings.",
             )
 
+        if app_readiness.get("planner_recipient") == "no_model":
+            add_fix("app", "provider", "no_model", "Pip needs a model.",
+                    "Connect a model in Canopy Settings > Models.")
+
         if "planner_key" in issues:
             add_fix(
                 "app",
                 "provider",
                 "app_planner_key",
                 "Selected planner route is missing credentials in Canopy.app (keys are never read by doctor).",
-                "Open Canopy Settings > API Keys for the selected provider, or switch to a local or offline demo route.",
+                "Open Canopy Settings > Models for the selected provider, or switch to a model on this Mac.",
             )
 
         if "speech_key" in issues:
@@ -467,7 +471,7 @@ def build_actionable_fixes(
                 "provider",
                 "app_planner_route",
                 "Planner route configuration needs review (e.g., route changed, unconfigured, or blocked by Local-only).",
-                "Review planner/fallback in Canopy Settings and approve a fresh route handshake, or select a local/demo route when Local-only is on.",
+                "Review planner/fallback in Canopy Settings and approve a fresh route handshake, or select a model on this Mac when Local-only is on.",
             )
 
         if "speech_route" in issues:

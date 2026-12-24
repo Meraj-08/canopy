@@ -9,10 +9,11 @@ from canopy_brain.mcp_server import CanopyMCPServer
 class TestMCPOwnership(unittest.IsolatedAsyncioTestCase):
     async def test_unpaired_never_reads_or_runs_injected_session(self):
         server = CanopyMCPServer(object(), token="")
-        result = await server._dispatch_tool("canopy_run_task", {"text": "open Calculator"})
-        self.assertTrue(result["simulation"])
-        self.assertNotIn("tasks", await server._dispatch_tool("canopy_observe", {}))
-        for name in ("canopy_stop", "canopy_set_mode", "canopy_act", "canopy_task_status", "canopy_undo"):
+        reply = await server.handle_request({"id": 1, "method": "tools/list"})
+        self.assertEqual(reply["result"]["tools"], [])
+        with self.assertRaises(ValueError):
+            await server._dispatch_tool("canopy_run_task", {"text": "open Calculator"})
+        for name in ("canopy_observe", "canopy_budget", "canopy_stop", "canopy_set_mode", "canopy_act", "canopy_task_status", "canopy_undo"):
             with self.assertRaises(ValueError):
                 await server._dispatch_tool(name, {})
 

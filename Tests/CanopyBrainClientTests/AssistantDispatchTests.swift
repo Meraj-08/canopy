@@ -51,12 +51,26 @@ struct AssistantDispatchTests {
 
     @Test(.enabled(if: python != nil, "Set CANOPY_TEST_BRAIN_PYTHON to a Python with the brain dependencies"))
     func unsharedControlsStayOutOfEveryProviderRequest() async throws {
+        try await checkProviderRequests(allowOnline: true)
+    }
+
+    @Test(.enabled(if: python != nil, "Set CANOPY_TEST_BRAIN_PYTHON to a Python with the brain dependencies"))
+    func missingPrivacyChoiceSendsNoProviderRequests() async throws {
+        try await checkProviderRequests(allowOnline: false)
+    }
+
+    private func checkProviderRequests(allowOnline: Bool) async throws {
         let capture = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try Data().write(to: capture)
         defer { try? FileManager.default.removeItem(at: capture) }
         let providers = ["openai:gpt-6.2-sol", "gemini:gemini-3.5-flash-lite"]
         try await withBrain(localOnly: false, capture: capture) { url, token in
             let client = BrainConnection(url: url, ownerToken: token)
-            try await client.connect(reportTaskStarts: true, expectedProviders: providers)
+            if allowOnline {
+                try await client.connect(reportTaskStarts: true, localOnly: false, expectedProviders: providers)
+            } else {
+                try await client.connect(reportTaskStarts: true, expectedProviders: providers)
+            }
             let events = await client.eventStream()
             let controls = ["AXButton", "AXLink", "AXTab", "AXMenuItem", "AXCheckBox"].enumerated().map {
                 AXElementSnapshot(ref: $0.offset + 1, role: $0.element,
@@ -81,6 +95,10 @@ struct AssistantDispatchTests {
             #expect(withheld)
             await client.stopAndDisconnect()
             let bodies = try String(contentsOf: capture, encoding: .utf8).split(separator: "\n")
+            guard allowOnline else {
+                #expect(bodies.isEmpty)
+                return
+            }
             #expect(bodies.count == 2)
             for body in bodies {
                 #expect(body.contains("PublicButton"))

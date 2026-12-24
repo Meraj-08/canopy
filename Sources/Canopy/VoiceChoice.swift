@@ -207,8 +207,8 @@ struct VoiceOptions: View {
     var continuous = false
     var showCatalog = false
     var keepTyping: () -> Void = {}
-    @SetupState private var pendingModel: WhisperModel?
-    @SetupState private var expanded = false
+    @KitState private var pendingModel: WhisperModel?
+    @KitState private var expanded = false
 
     var body: some View {
         let language = choice.selection.language

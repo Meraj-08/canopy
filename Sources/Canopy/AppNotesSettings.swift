@@ -3,86 +3,102 @@ import CanopyBrainClient
 import SwiftUI
 
 @MainActor
-private final class AppNotesSettingsEditor: ObservableObject {
+private final class AppNotesEditor: ObservableObject {
     @Published var apps: [NSRunningApplication] = []
     @Published var bundle = ""
     @Published var text = ""
     @Published var editing: UUID?
     @Published var message = ""
-    @Published var confirmClear = false
 }
 
+/// Settings > Privacy > Notes about apps. One app, up to five notes.
 struct AppNotesSettings: View {
     @ObservedObject var notes: AppNotes
     @ObservedObject var conversations: ConversationStore
-    @StateObject private var editor = AppNotesSettingsEditor()
+    @StateObject private var editor = AppNotesEditor()
+    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        Section("App Notes") {
-            if conversations.isPrivate {
-                Text("App notes are unavailable in private mode.")
-            } else {
-                DisclosureGroup("Manage notes for one app") {
-                    Text("Notes are stored in this Mac’s Keychain. You can opt in to selecting notes for a Dry Run preview from the assistant panel.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    if let library = notes.library {
-                        Text(verbatim: "\(library.name) (\(library.bundle))")
-                        Toggle("Allow selection in Dry Run previews", isOn: Binding(
-                            get: { notes.library?.enabled == true },
-                            set: { enabled in perform { try notes.setEnabled(enabled) } }
-                        ))
-                        ForEach(library.notes) { note in
-                            VStack(alignment: .leading) {
-                                Text(verbatim: note.text)
-                                HStack {
-                                    Button("Edit") { editor.editing = note.id; editor.text = note.text }
-                                    Button("Remove", role: .destructive) {
-                                        perform {
-                                            try notes.remove(note.id)
-                                            if editor.editing == note.id { resetEditor() }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    } else if !notes.storageUnavailable {
-                        Picker("Running app", selection: $editor.bundle) {
-                            Text("Choose an app").tag("")
-                            ForEach(editor.apps, id: \.processIdentifier) { app in
-                                if let id = app.bundleIdentifier {
-                                    Text(verbatim: "\(app.localizedName ?? id) (\(id))").tag(id)
-                                }
-                            }
-                        }
-                        Button("Refresh running apps", action: refreshApps)
-                    }
-                    if !notes.storageUnavailable {
-                        TextField("App note", text: $editor.text, axis: .vertical).lineLimit(2...5)
-                        HStack {
-                            Button(editor.editing == nil ? "Add Note" : "Save Edit", action: save)
-                                .disabled((notes.library == nil && editor.bundle.isEmpty) ||
-                                          editor.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                            if editor.editing != nil { Button("Cancel Edit", action: resetEditor) }
-                        }
-                    }
-                    if notes.library != nil || notes.storageUnavailable {
-                        Button("Clear App Notes…", role: .destructive) { editor.confirmClear = true }
-                    }
-                    if notes.storageUnavailable { Text("App notes storage is unavailable.") }
-                    if !editor.message.isEmpty { Text(verbatim: editor.message) }
-                }
+        VStack(alignment: .leading, spacing: Theme.Space.l) {
+            HStack {
+                Text(notes.library.map { "Notes about \($0.name)" } ?? "Notes about an app")
+                    .font(.canopyTitle).accessibilityAddTraits(.isHeader)
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }
+            Text("Notes are kept in this Mac’s Keychain. You pick which ones to use when you preview a task.")
+                .foregroundStyle(.canopyTextSecondary).fixedSize(horizontal: false, vertical: true)
+            if conversations.isPrivate {
+                MessageCard(message: "Notes aren’t available in private tasks.")
+            } else if notes.storageUnavailable {
+                MessageCard("Notes couldn’t be opened", message: "macOS didn’t give Canopy the saved notes. Nothing was changed.", tone: .caution)
+            } else {
+                ScrollView { list }.scrollBounceBehavior(.basedOnSize)
+                editorField
+            }
+            if !editor.message.isEmpty { MessageCard(message: editor.message, tone: .caution) }
         }
+        .buttonStyle(.canopySecondary)
+        .foregroundStyle(.canopyText)
+        .tint(.canopyAccent)
+        .padding(Theme.Space.xxl)
+        .frame(width: 500, height: 480, alignment: .top)
+        .background(.canopyCanvas)
         .onAppear(perform: refreshApps)
         .onChange(of: conversations.isPrivate) { _, _ in
             resetEditor()
-            editor.confirmClear = false
             editor.message = ""
         }
-        .confirmationDialog("Clear all app notes from this Mac?", isPresented: $editor.confirmClear, titleVisibility: .visible) {
-            Button("Clear App Notes", role: .destructive) {
-                guard !conversations.isPrivate else { return }
-                perform { try notes.clear(); resetEditor(); editor.bundle = "" }
+    }
+
+    @ViewBuilder private var list: some View {
+        if let library = notes.library {
+            CardSection {
+                ToggleRow("Offer these notes when I preview a task", isOn: Binding(
+                    get: { notes.library?.enabled == true },
+                    set: { enabled in perform { try notes.setEnabled(enabled) } }
+                ))
+                ForEach(library.notes) { note in
+                    RowDivider()
+                    HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s) {
+                        Text(verbatim: note.text).fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: Theme.Space.s)
+                        Button("Edit") { editor.editing = note.id; editor.text = note.text }
+                        Button("Remove", role: .destructive) {
+                            perform {
+                                try notes.remove(note.id)
+                                if editor.editing == note.id { resetEditor() }
+                            }
+                        }.buttonStyle(.canopyDanger)
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                }
+            }
+        } else {
+            CardSection {
+                SettingRow("App", detail: "Open the app first if it isn’t in the list.") {
+                    Picker("App", selection: $editor.bundle) {
+                        Text("Choose an app").tag("")
+                        ForEach(editor.apps, id: \.processIdentifier) { app in
+                            if let id = app.bundleIdentifier { Text(verbatim: app.localizedName ?? id).tag(id) }
+                        }
+                    }.labelsHidden().fixedSize()
+                    Button("Look again", action: refreshApps)
+                }
+            }
+        }
+    }
+
+    private var editorField: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.s) {
+            TextField("Note", text: $editor.text, prompt: Text("Something Pip should know about this app"), axis: .vertical)
+                .lineLimit(2...5).canopyField(isFocused: false)
+            HStack {
+                Button(editor.editing == nil ? "Add note" : "Save note", action: save)
+                    .buttonStyle(.canopyPrimary)
+                    .disabled((notes.library == nil && editor.bundle.isEmpty) ||
+                              editor.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                if editor.editing != nil { Button("Cancel", action: resetEditor) }
             }
         }
     }

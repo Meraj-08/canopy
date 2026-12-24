@@ -67,12 +67,13 @@ struct RequestGuardTests {
         #expect(session.buildHandoffPackage(draftGoal: secret, mcpAttached: false, mcpStatus: nil) == nil)
         #expect(lookups == baseline)
         #expect(try Data(contentsOf: url) == initial)
-        #expect(ConversationStore(fileURL: url).conversations.flatMap(\.entries).isEmpty)
+        #expect(store.conversations.flatMap(\.entries).isEmpty)
         session.discardPausedTask()
         session.draft.load("open invoice 123456")
         try #require(session.submitDraft())
         #expect(session.activeRequest == "open invoice 123456")
         session.emergencyStop(reason: "Stopped")
+        store.close()
         #expect(ConversationStore(fileURL: url).conversations.flatMap(\.entries).count == 1)
     }
 
@@ -114,6 +115,7 @@ struct RequestGuardTests {
             defaults.removePersistentDomain(forName: domain)
             try? FileManager.default.removeItem(at: url)
         }
+        defaults.set("gemini:fixture", forKey: "canopy.providerChain")
         defaults.set(false, forKey: "canopy.localOnly")
         defaults.set(1.0, forKey: "canopy.maxSpendUSD")
         let session = LiveSessionController(defaults: defaults, foreground: { nil },
