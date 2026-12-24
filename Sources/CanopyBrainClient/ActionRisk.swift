@@ -238,10 +238,10 @@ extension ActionRisk {
         "play", "pause", "mute",
         "bold", "italic", "underline", "align left", "align center", "align right", "center", "justify",
         "bulleted list", "numbered list", "increase indent", "decrease indent", "bigger", "smaller",
-        "undo", "redo", "copy", "select all", "deselect all",
+        "copy", "select all", "deselect all",
         "new tab", "new window", "new note", "new document", "new folder", "new message", "compose",
         "वापस", "पीछे", "पिछला", "और देखें", "अधिक", "अधिक देखें", "विवरण", "विकल्प", "मेनू", "खोज", "खोजें", "अगला", "आगे",
-        "ज़ूम इन", "ज़ूम आउट", "चलाएं", "बोल्ड", "इटैलिक", "पूर्ववत करें", "फिर से करें", "कॉपी", "कॉपी करें",
+        "ज़ूम इन", "ज़ूम आउट", "चलाएं", "बोल्ड", "इटैलिक", "कॉपी", "कॉपी करें",
         "सभी चुनें", "नया टैब", "नई विंडो", "नया नोट", "नया दस्तावेज़",
         "wapas", "peeche", "aage", "agla", "aur dekho", "khojo", "khojein", "copy karo", "sab chuno", "naya tab", "nayi window"
     ]).union(views)
@@ -656,23 +656,43 @@ extension ActionRisk {
         "cmd+=", "shift+cmd+=", "cmd+-", "cmd+0", "cmd+z", "shift+cmd+z", "cmd+b", "cmd+i", "cmd+u"
     ]
 
+    // These controls use Tab to move focus. Editor fields can accept completions
+    // even with only a caret, so an unknown or editable role never qualifies.
+    static func tabMovesFocus(_ role: String?) -> Bool {
+        ["AXButton", "AXCheckBox", "AXRadioButton"].contains(role ?? "")
+    }
+
+    // Input is a canonical chord. Control-Tab switches browser tabs.
+    static func editsWithKey(_ keys: String) -> Bool {
+        guard let key = keys.split(separator: "+").last else { return false }
+        switch key {
+        case "return", "backspace", "forwarddelete", "space": return true
+        case "tab": return !["ctrl+tab", "ctrl+shift+tab"].contains(keys)
+        default:
+            return key.count == 1 && (!keys.contains("cmd+") || ["v", "x", "z", "y", "b", "i", "u"].contains(key))
+        }
+    }
+
     /// `field` is the focused editor, when one is known. `inMenu` is an open
     /// menu or popover, which Escape only closes.
     static func shortcut(_ keys: String, bundle: String, field: RiskControl?, inMenu: Bool = false,
-                         inDialog: Bool = false, menuItem: RiskControl? = nil, selection: NSRange? = nil) -> Self {
+                         inDialog: Bool = false, menuItem: RiskControl? = nil,
+                         selection: NSRange? = nil, nativeFocusRole: String? = nil) -> Self {
         guard let keys = canonicalKeys(keys) else { return .refuse("Unknown shortcut.") }
         guard !protected(bundle) else { return .refuse("Canopy does not operate this app.") }
         guard field?.secure != true else { return .refuse("Canopy does not type into secure fields.") }
         guard !systemKeys.contains(keys) else { return .refuse("Canopy does not use system-wide shortcuts.") }
         let id = bundle.lowercased()
-        if field?.role == "AXTextArea", ["return", "tab", "shift+tab"].contains(keys) {
-            let warning = keys == "return" ? "Return can insert a new line or submit." : "This key can insert a tab or change indentation."
+        let key = keys.split(separator: "+").last
+        if key == "return" || (key == "tab" && editsWithKey(keys)) {
+            if ["tab", "shift+tab"].contains(keys), field == nil, tabMovesFocus(nativeFocusRole),
+               !isBrowser(bundle), !terminalBundles.contains(id), selection == nil { return .run }
+            let warning = key == "return" ? "Return can insert a new line or submit." : "This key can insert a tab, change indentation or accept a suggestion."
             return .ask(selection?.length == 0 ? warning : warning + " This may replace the selected text.")
         }
         switch keys {
-        case "return":
-            if let field, !field.web, !inDialog, field.subrole == "AXSearchField" { return .run }
-            return .ask("Return can send or submit.")
+        // A previous write does not prove that Pip owns the app's top undo entry.
+        case "cmd+z", "shift+cmd+z", "cmd+y": return .ask("This may undo or redo your work.")
         case "backspace", "forwarddelete": return .ask("This may delete or discard something.")
         case "cmd+v": return .ask("Canopy cannot see what would be pasted.")
         case "cmd+w", "cmd+q": return .ask("Closing this may discard unsaved changes.")
@@ -680,7 +700,6 @@ extension ActionRisk {
         case "escape":
             return inMenu ? .run : .ask("Escape may discard what is open.")
         case _ where menuShortcuts.contains(keys):
-            if ["cmd+z", "shift+cmd+z"].contains(keys), field == nil { break }
             if ["cmd+b", "cmd+i", "cmd+u"].contains(keys), field == nil || !textEditors.contains(id) { break }
             guard !inMenu, !inDialog, !isBrowser(bundle), field?.web != true,
                   let item = menuItem, item.bundle == bundle, !item.web, item.role == "AXMenuItem",
@@ -688,7 +707,7 @@ extension ActionRisk {
                 return .ask("Canopy cannot verify what this shortcut does here.")
             }
             return press(item)
-        case "tab", "shift+tab", "pageup", "pagedown", "home", "end":
+        case "pageup", "pagedown", "home", "end":
             guard !terminalBundles.contains(id) else { break }
             return .run
         case "cmd+l", "cmd+[", "cmd+]", "ctrl+tab", "ctrl+shift+tab":

@@ -59,7 +59,7 @@ struct GeneralActionTests {
             let command = try JSONDecoder().decode(DesktopAction.self, from: data)
             return DesktopActionExecutor.requiresEditDestination(command, focusedRole: role)
         }
-        for keys in ["return", "enter", "delete", "backspace", "forwarddelete", "option+delete",
+        for keys in ["return", "enter", "shift+return", "option+return", "space", "ctrl+k", "ctrl+d", "ctrl+y", "delete", "backspace", "forwarddelete", "option+delete",
                      "cmd+v", "command+shift+v", "cmd+x", "cmd+z", "shift+cmd+z", "cmd+y",
                      "cmd+b", "cmd+i", "cmd+u", "command+shift+b"] {
             #expect(try bound("press", ["keys": keys]))
@@ -73,23 +73,96 @@ struct GeneralActionTests {
         #expect(try !bound("press", ["keys": "ctrl+tab"], role: "AXTextArea"))
         for keys in ["tab", "shift+tab"] {
             #expect(try !bound("press", ["keys": keys], role: "AXButton"))
-            #expect(try bound("press", ["keys": keys], role: "AXTextArea"))
+            for role in ["AXTextArea", "AXTextField", "AXComboBox", ""] {
+                #expect(try bound("press", ["keys": keys], role: role))
+            }
         }
     }
 
-    @Test func editorKeysAskBeforeReplacingSelectedText() async throws {
-        let field = RiskControl(role: "AXTextArea", bundle: "com.apple.TextEdit")
+    @Test(arguments: ["com.apple.TextEdit", "com.apple.Notes"])
+    func editorKeysAskBeforeReplacingSelectedText(bundle: String) async throws {
+        let field = RiskControl(role: "AXTextArea", bundle: bundle)
+        let text = "Draft"
+        let caret = NSRange(location: 0, length: 0)
+        let all = NSRange(location: 0, length: text.utf16.count)
+        let selections: [(String, NSRange?)] = [
+            ("Cmd+A", try #require(AXPresentationPolicy.selection(keys: "cmd+a", value: text, current: caret))),
+            ("Edit > Select All", all), ("Select All button", all),
+            ("Shift+Right", try #require(AXPresentationPolicy.selection(keys: "shift+right", value: text, current: caret))),
+            ("manual", NSRange(location: 1, length: 2)), ("unreadable", nil)
+        ]
         for keys in ["return", "enter", "tab", "shift+tab"] {
-            let app = App()
-            app.answer = false
-            app.risk = .shortcut(keys, bundle: field.bundle, field: field, selection: NSRange(location: 0, length: 42))
-            _ = try await run(app)
-            #expect(app.asked.count == 1)
-            #expect(app.asked.first?.contains("replace the selected text") == true)
-            #expect(app.writes == 0)
-            let caret = ActionRisk.shortcut(keys, bundle: field.bundle, field: field, selection: NSRange(location: 2, length: 0))
-            #expect(caret.asks)
-            #expect(caret != app.risk)
+            let insertion = ActionRisk.shortcut(keys, bundle: bundle, field: field, selection: caret)
+            #expect(insertion.asks)
+            for (source, selection) in selections {
+                let app = App()
+                app.answer = false
+                app.risk = .shortcut(keys, bundle: bundle, field: field, selection: selection)
+                _ = try await run(app)
+                #expect(app.asked.count == 1)
+                #expect(app.asked.first?.contains("replace the selected text") == true, "\(source) then \(keys)")
+                #expect(app.writes == 0)
+                #expect(insertion != app.risk)
+            }
+        }
+    }
+
+    @Test func shortcutBindsSelectionAndTextThroughFinalCheck() async throws {
+        for key in ["return", "tab", "shift+tab"] {
+            for change in ["selection", "text", "late selection", "late text", "silent focus"] {
+                let silent = change == "silent focus"
+                if silent && key == "return" { continue }
+                let gate = try gate()
+                let revision = try #require(gate.activeRevision)
+                try #require(gate.beginCommand(revision: revision, expiresAt: Date().timeIntervalSince1970 + 60))
+                let scope = UUID(), bundle = "com.apple.TextEdit"
+                var selection: NSRange? = silent ? nil : NSRange(location: 0, length: 2)
+                var text = "Draft", writes = 0
+                func identity() -> AXEditorIdentity<Int> {
+                    AXEditorIdentity(pid: 1, scope: scope, window: 1, field: 2, focus: 2, selection: selection, text: text)
+                }
+                let original = identity()
+                let field = silent ? nil : RiskControl(role: "AXTextArea", bundle: bundle)
+                let risk = ActionRisk.shortcut(key, bundle: bundle, field: field, selection: selection,
+                                               nativeFocusRole: silent ? "AXButton" : "AXTextArea")
+                #expect(risk.asks == !silent)
+                func changeEditor() {
+                    if change.contains("text") { text = "Other" }
+                    else { selection = NSRange(location: 1, length: 2) }
+                }
+                let result = await GeneralAction.perform(try action(kind: "press"), authority: gate, risk: risk,
+                    confirm: { _ in if !change.hasPrefix("late") { changeEditor() }; return true },
+                    current: { identity() == original }, recheck: { risk },
+                    ready: { changeEditor(); return true },
+                    write: { writes += 1; return .delivered }, effect: { .none }, evidence: "")
+                #expect(gate.endCommand(result).dispatchCertainty == .notSent)
+                #expect(writes == 0)
+            }
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func undoHistoryCannotBeProvenFromAPriorWrite(pipWrote: Bool) async throws {
+        let gate = try gate()
+        if pipWrote {
+            let prior = App()
+            prior.effect = .verified("Pip edited the document")
+            #expect(try await run(prior, gate: gate).verified)
+        }
+        #expect((gate.lastWriteTimestamp != nil) == pipWrote)
+        let bundle = "com.apple.TextEdit"
+        let editor = RiskControl(role: "AXTextArea", bundle: bundle)
+        for (key, title) in [("cmd+z", "Undo"), ("shift+cmd+z", "Redo"), ("cmd+y", "Redo")] {
+            let item = RiskControl(role: "AXMenuItem", label: title, bundle: bundle, surface: .menu, menuBar: "Edit")
+            let button = RiskControl(role: "AXButton", label: title, bundle: bundle)
+            for risk in [ActionRisk.shortcut(key, bundle: bundle, field: editor, menuItem: item),
+                         .drivePress(item), .drivePress(button)] {
+                let app = App()
+                app.answer = false
+                app.risk = risk
+                _ = try await run(app, gate: gate)
+                #expect(app.asked.count == 1 && app.writes == 0)
+            }
         }
     }
 
