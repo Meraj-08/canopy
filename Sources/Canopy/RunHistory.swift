@@ -1,14 +1,147 @@
+import Foundation
 import CanopyEngine
 import SwiftUI
 
+extension RunReceipt {
+    /// "Today, 9:41 AM", "Yesterday, 21:05", or the date for older tasks. Follows the Mac's
+    /// language, time zone and 12 or 24 hour setting. Nil when the receipt has no time.
+    func whenText(now: Date = Date(), calendar: Calendar = .current,
+                  locale: Locale = .current) -> String? {
+        guard let recordedAt else { return nil }
+        var calendar = calendar
+        calendar.locale = locale
+        let time = DateFormatter()
+        time.locale = locale
+        time.calendar = calendar
+        time.timeZone = calendar.timeZone
+        time.dateStyle = .none
+        time.timeStyle = .short
+        let clock = time.string(from: recordedAt)
+        let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: recordedAt),
+                                           to: calendar.startOfDay(for: now)).day ?? 99
+        if days == 0 || days == 1 {
+            let words = RelativeDateTimeFormatter()
+            words.locale = locale
+            words.calendar = calendar
+            words.dateTimeStyle = .named
+            words.formattingContext = .beginningOfSentence
+            return "\(words.localizedString(from: DateComponents(day: -days))), \(clock)"
+        }
+        let date = DateFormatter()
+        date.locale = locale
+        date.calendar = calendar
+        date.timeZone = calendar.timeZone
+        date.dateStyle = .medium
+        date.timeStyle = .none
+        return "\(date.string(from: recordedAt)), \(clock)"
+    }
+
+    var outcomeText: String {
+        switch phase {
+        case .complete: "Task completed"
+        case .stopped: "Task stopped"
+        case .uncertain: "Task needs attention"
+        case .blocked: "Task could not start"
+        default: "Task recorded"
+        }
+    }
+
+    var durationText: String {
+        if durationMS < 1_000 {
+            return "\(durationMS) ms"
+        }
+        if durationMS >= 60_000 {
+            let seconds = durationMS / 1_000
+            return "\(seconds / 60) min \(seconds % 60) s"
+        }
+        return String(format: "%.1f s", Double(durationMS) / 1_000)
+    }
+
+    /// True only when the writer recorded that the route runs on this Mac. A loopback address proves nothing.
+    var provenOnThisMac: Bool { cost?.basis == .onThisMac }
+
+    var costText: String {
+        switch cost?.basis {
+        case .planExtraCharges: return "Your plan, extra charges possible"
+        case .includedInPlan: return "Included in your plan"
+        case .onThisMac: return "No charge, ran on this Mac"
+        case .unknown: return "Cost unknown"
+        case .estimate, nil:
+            guard let cost, cost.microUSD > 0 else { return "Cost unknown" }
+            if cost.microUSD < 100 { return "Less than $0.0001" }
+            let amount = String(format: "$%.4f", Double(cost.microUSD) / 1_000_000)
+            return cost.estimated || cost.basis == .estimate ? "About \(amount)" : amount
+        }
+    }
+
+    var modelText: String {
+        if provenOnThisMac { return "A model on this Mac" }
+        guard let model = route?.model else { return "Not recorded" }
+        return Self.friendlyModelName(model)
+    }
+
+    static func friendlyModelName(_ token: String) -> String {
+        var name = token
+        if let range = name.range(of: #"[-_]\d{8}$"#, options: .regularExpression) { name.removeSubrange(range) }
+        let words = name.split(whereSeparator: { $0 == "-" || $0 == "_" }).map { word -> String in
+            let text = String(word)
+            return text.lowercased() == "gpt" ? "GPT" : text.prefix(1).uppercased() + text.dropFirst()
+        }
+        return words.isEmpty ? token : words.joined(separator: " ")
+    }
+
+    /// One plain sentence built only from facts the record holds: counts, the saved result and the saved reason.
+    var summaryText: String {
+        let changes = actions == 1 ? "1 change" : "\(actions) changes"
+        var sentence: String
+        switch dispatchCertainty {
+        case .observedEffect where phase == .complete:
+            sentence = "Made \(changes) and checked the result."
+        case .observedEffect:
+            sentence = "Tried \(changes). Some were checked, but the task did not finish."
+        case .possiblySent: sentence = "Tried \(changes) but could not confirm the result."
+        default:
+            if actions > 0 { sentence = "Tried \(changes). Whether they worked was not recorded." }
+            else { sentence = observations > 0 ? "Looked at your screen and changed nothing." : "No changes were made." }
+        }
+        if let reason = issue?.plainReason { sentence += " " + reason }
+        return sentence
+    }
+
+    var activityText: String {
+        let actionWord = actions == 1 ? "action" : "actions"
+        let observationWord = observations == 1 ? "look at the screen" : "looks at the screen"
+        return "\(actions) \(actionWord), \(observations) \(observationWord)"
+    }
+}
+
+extension RunIssue {
+    var plainReason: String? {
+        switch self {
+        case .cancelled: "You stopped it."
+        case .timeout: "It took too long."
+        case .declined: "You chose not to continue."
+        case .permission: "A Mac permission was missing."
+        case .missingApplication: "The app was not open."
+        case .focusChanged: "The window changed while it worked."
+        case .budget: "It reached its spending limit."
+        default: nil
+        }
+    }
+}
+
 @MainActor
-private final class HistoryModel: ObservableObject {
+final class RunHistoryModel: ObservableObject {
     @Published var receipts = [RunReceipt]()
     @Published var unresolved = [UnresolvedEffectRecord]()
     @Published var notice = ""
     @Published var exportText = ""
     @Published var confirmClear = false
-    private let archive = ReceiptArchive()
+    let archive: ReceiptArchive
+
+    init(archive: ReceiptArchive = ReceiptArchive()) {
+        self.archive = archive
+    }
 
     func refresh() {
         do {
@@ -27,6 +160,7 @@ private final class HistoryModel: ObservableObject {
     func clear(acknowledgeUnresolved: Bool = false) {
         do {
             let report = try archive.clear(acknowledgeUnresolved: acknowledgeUnresolved)
+            NotificationCenter.default.post(name: .runHistoryCleared, object: nil)
             refresh()
             if let warning = report.warning { notice = warning }
         } catch {
@@ -46,54 +180,37 @@ private final class HistoryModel: ObservableObject {
 }
 
 struct RunDetails: View {
-    @StateObject private var model = HistoryModel()
+    @StateObject private var model = RunHistoryModel()
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Saved run history").font(.title2.bold())
-            Text("Timings and outcomes saved by earlier versions of Canopy.").foregroundStyle(.secondary)
+            Text("What Canopy did").font(.title2.bold())
+            Text("Tasks saved on this Mac.").foregroundStyle(.secondary)
             if !model.notice.isEmpty { Text(model.notice).textSelection(.enabled) }
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     ForEach(model.receipts, id: \.id) { receipt in
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {
-                                Text(receipt.phase.rawValue.capitalized).bold()
+                                Text(receipt.outcomeText).bold()
                                 Spacer()
-                                Text("\(receipt.actions) actions · \(receipt.observations) observations")
+                                Text(receipt.durationText).monospacedDigit()
                             }
-                            Text(receipt.summary).font(.caption)
-                            Text("Dispatch · " + (receipt.dispatchCertainty?.rawValue ?? "unspecified"))
-                                .font(.caption).foregroundStyle(.secondary)
-                            if let route = receipt.route {
-                                Text("Route · \(route.role.rawValue) \(route.id)").font(.caption)
+                            Text(receipt.activityText).font(.caption).foregroundStyle(.secondary)
+                            HStack {
+                                Text("Cost: \(receipt.costText)")
+                                Text("Model: \(receipt.modelText)")
                             }
-                            if let cost = receipt.cost {
-                                Text("Cost · \(cost.microUSD) microUSD").font(.caption)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            DisclosureGroup("Technical details") {
+                                Text("Record: \(receipt.id.uuidString)")
+                                    .font(.caption.monospaced())
+                                    .textSelection(.enabled)
                             }
-                            if let issue = receipt.issue {
-                                Text("Diagnostic · " + issue.rawValue).font(.caption).foregroundStyle(.secondary)
-                            }
-                            Grid(alignment: .leading, horizontalSpacing: 16) {
-                                GridRow {
-                                    Text("Step")
-                                    Text("Status")
-                                    Text("Actions")
-                                    Text("Waiting")
-                                    Text("Total")
-                                }.foregroundStyle(.secondary)
-                                ForEach(receipt.goals, id: \.index) { goal in
-                                    GridRow {
-                                        Text("\(goal.index)")
-                                        Text(goal.phase.rawValue)
-                                        Text("\(goal.actions)")
-                                        Text("\(goal.waitingMS) ms")
-                                        Text("\(goal.durationMS) ms")
-                                    }
-                                }
-                            }.monospacedDigit()
                         }
+                        .padding(.vertical, 6)
                         Divider()
                     }
                 }.padding(.trailing, 8)
