@@ -86,6 +86,39 @@ public final class ReceiptArchive {
         }
     }
 
+    private struct AlreadyStored: Error {}
+
+    /// Adds the receipt only if its ID is not stored, checked under the same lock as the write,
+    /// so a receipt another process just saved (with a later cost, say) is never replaced.
+    /// Returns false when it was already there.
+    public func appendIfAbsent(_ receipt: RunReceipt) throws -> Bool {
+        let clean = receipt.sanitized()
+        try Self.validate(clean)
+        do {
+            try mutate { loaded in
+                if loaded.receipts.contains(where: { $0.id == clean.id }) { throw AlreadyStored() }
+                loaded.receipts.insert(clean, at: 0)
+                loaded.receipts = Array(loaded.receipts.prefix(Self.limit))
+            }
+            return true
+        } catch is AlreadyStored {
+            return false
+        }
+    }
+
+    /// Replaces a stored receipt in place under the archive lock, keeping its position.
+    /// Throws `notFound` when the ID is missing or `allowed` rejects the stored copy,
+    /// and leaves the file untouched on any failure.
+    public func replace(_ receipt: RunReceipt, only allowed: (RunReceipt) -> Bool = { _ in true }) throws {
+        let clean = receipt.sanitized()
+        try Self.validate(clean)
+        try mutate { loaded in
+            guard let index = loaded.receipts.firstIndex(where: { $0.id == clean.id }),
+                  allowed(loaded.receipts[index]) else { throw Failure.notFound }
+            loaded.receipts[index] = clean
+        }
+    }
+
     public func recordUnresolved(_ record: UnresolvedEffectRecord) throws {
         let clean = record.sanitized()
         guard clean.isStructurallyValid else { throw Failure.corrupt }
