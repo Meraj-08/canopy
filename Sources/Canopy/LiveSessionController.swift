@@ -300,7 +300,7 @@ final class LiveSessionController: ObservableObject {
     @Published private(set) var unresolvedActions: [ClaudeHandoffActionRecord] = []
     @Published private(set) var preferredPlannerModel: PlannerModelSelection?
     @Published private(set) var plannerFallback: PlannerModelSelection?
-    @Published private var connectedProviders: [String] = []
+    @Published private(set) var connectedProviders: [String] = []
 
     var usesDemoPlanner: Bool {
         if let first = connectedProviders.first { return first.hasPrefix("fake:") }
@@ -1785,7 +1785,7 @@ final class LiveSessionController: ObservableObject {
                     return
                 }
                 plannerSwitch.finish(id: id)
-                connectedProviders = [pending.model.providerSpec]
+                connectedProviders = [pending.model, effectiveFallback(for: pending.model)].compactMap { $0?.providerSpec }
                 persistPlannerModel(pending.model, allowProviderManagedBilling: pendingProviderManagedBilling)
             case "failed":
                 let message = switch code {
@@ -1804,7 +1804,7 @@ final class LiveSessionController: ObservableObject {
 
         case .plannerModelActive(let model):
             plannerSwitch.confirmActive(model)
-            connectedProviders = [model.providerSpec]
+            connectedProviders = [model.providerSpec] + connectedProviders.filter { $0 != model.providerSpec }
 
         case .instantReply: return // Normalized by lifecycleEvent above.
         case .assistantText(let text):
