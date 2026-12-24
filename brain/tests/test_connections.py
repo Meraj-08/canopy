@@ -264,6 +264,20 @@ for line in sys.stdin:
                     self.assertEqual(report.recommended, route if expected == "ready" else None)
                 adapter.complete.assert_not_called()
 
+    async def test_included_usage_is_not_an_agreement(self):
+        route = "codex-app-server"
+        adapter = AsyncMock()
+        adapter.discover.return_value = RouteEvidence(
+            route, (ModelOffer("chat", frozenset({Capability.TEXT}), exact_model=True),),
+            available=True, identity=c.Identity.SUBSCRIPTION, billing=c.Billing.INCLUDED,
+            quota_available=True, no_paid_fallback=True, exact_routing=True)
+        with patch.object(c.codex, "make_adapter", return_value=adapter):
+            report, rows = await self.scan(check_online=route, stored_keys={"openai-api": True})
+        self.assertIsNone(report.recommended)
+        self.assertEqual(rows[route].code, "billing_unverified")
+        self.assertIsNone(rows[route].provider_spec)
+        adapter.complete.assert_not_called()
+
     async def test_codex_managed_billing_and_quota(self):
         route = "codex-app-server"
         evidence = RouteEvidence(route, (ModelOffer("chat", frozenset({Capability.TEXT}), exact_model=True),),

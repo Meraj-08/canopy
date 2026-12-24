@@ -1,5 +1,6 @@
 import Foundation
 import Security
+import LocalAuthentication
 
 public protocol SecretStoring: Sendable {
     func setSecret(_ value: String, for account: String) throws
@@ -76,8 +77,30 @@ public struct KeychainStore: SecretStoring, Sendable {
         }
     }
 
+    /// nil means access was denied or the Keychain could not answer without UI.
+    public func containsAccount(_ account: String) -> Bool? {
+        presence(for: account) { SecItemCopyMatching($0 as CFDictionary, nil) }
+    }
+
+    func presence(for account: String, lookup: ([String: Any]) -> OSStatus) -> Bool? {
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        let status = lookup([
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+            kSecUseAuthenticationContext as String: context,
+        ])
+        switch status {
+        case errSecSuccess: return true
+        case errSecItemNotFound: return false
+        default: return nil
+        }
+    }
+
     public func configuredAccounts(_ accounts: [String]) -> [String] {
-        accounts.filter { (try? getSecret(for: $0))?.isEmpty == false }
+        accounts.filter { containsAccount($0) == true }
     }
 
     /// Returns a redacted display mask (e.g. "sk-••••••abcd") so raw keys never appear in UI logs.

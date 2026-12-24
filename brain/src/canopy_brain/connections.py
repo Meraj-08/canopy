@@ -209,7 +209,7 @@ async def _plan(
     if not models:
         return row.status("model_unverified", f"Canopy couldn’t verify an exact {row.name} chat model.")
     row = replace(row, models=tuple(models))
-    if not evidence.no_paid_fallback and not managed:
+    if not managed:
         return row.status("billing_unverified", f"This uses your {row.recipient} plan. If extra charges are turned on "
                           "in your account, tasks can cost extra, and Canopy can't check or limit that.")
     detail = (f"{row.name} reports included usage available." if evidence.no_paid_fallback

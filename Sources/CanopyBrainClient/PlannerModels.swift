@@ -1,5 +1,23 @@
 import Foundation
 
+/// Only the explicitly requested company may receive an account status check.
+/// Codex manages ChatGPT login itself, including for third-party App Server clients.
+/// https://openai.com/index/unlocking-the-codex-harness/
+/// https://developers.openai.com/codex/app-server/
+public enum ModelAccountCheck: String, Sendable {
+    case codex = "codex-app-server"
+    case antigravity = "antigravity-acp"
+    case grok = "grok-acp"
+
+    public var recipient: String {
+        switch self {
+        case .codex: "OpenAI"
+        case .antigravity: "Google"
+        case .grok: "xAI"
+        }
+    }
+}
+
 public struct PlannerModelSelection: Codable, Equatable, Hashable, Sendable {
     public let routeID: String
     public let modelID: String
@@ -17,6 +35,30 @@ public struct PlannerModelSelection: Codable, Equatable, Hashable, Sendable {
         guard !route.isEmpty, !model.isEmpty, !model.contains(","),
               !model.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return nil }
         self.init(routeID: route, modelID: model)
+    }
+
+    /// Strip retired simulation entries in memory. Preserve custom model IDs and order.
+    public static func runtimeChain(_ saved: String?) -> String {
+        let specs = (saved ?? "").split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        // Fallbacks behind a retired primary were never chosen as the model.
+        // An independent explicit preference is resolved before this chain.
+        guard specs.first.map(isRetired) != true else { return "" }
+        var chain = [String]()
+        for spec in specs where !isRetired(spec) {
+            guard let model = Self(providerSpec: spec) else { break }
+            if model.routeID == "claude-code" { break }
+            chain.append(spec)
+            // A failed plan must stop the chain, even for migrated settings.
+            if ModelAccountCheck(rawValue: model.routeID) != nil || model.routeID == "codex-acp" { break }
+        }
+        return chain.joined(separator: ",")
+    }
+
+    public static func isRetired(_ spec: String) -> Bool {
+        spec.split(separator: ":", maxSplits: 1).first?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "fake"
     }
 
     public var providerSpec: String { "\(routeID):\(modelID)" }
@@ -94,6 +136,23 @@ public struct PlannerProviderReport: Decodable, Equatable, Sendable {
 public enum PlannerProviderUtility {
     public enum Action: String, Sendable { case status, models, login }
 
+    static func searchPath(_ path: String) -> String {
+        let paths = path.split(separator: ":").filter { $0.hasPrefix("/") }
+        return paths.isEmpty ? "/usr/bin:/bin" : paths.joined(separator: ":")
+    }
+
+    static func helperEnvironment(for plan: BrainLaunchPlan) -> [String: String] {
+        var environment = [String: String]()
+        for key in ["HOME", "PATH", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "XDG_CONFIG_HOME"] {
+            if let value = getenv(key) { environment[key] = String(cString: value) }
+        }
+        environment["PATH"] = searchPath(environment["PATH"] ?? "")
+        environment["PYTHONPATH"] = plan.brainSourcePath
+        environment["PYTHONNOUSERSITE"] = "1"
+        environment["PYTHONDONTWRITEBYTECODE"] = "1"
+        return environment
+    }
+
     public static func run(_ action: Action, routeID: String, repoRoot: URL) async throws -> PlannerProviderReport {
         try await Task.detached(priority: .userInitiated) {
             let plan = try BrainProcessManager.makeLaunchPlan(repoRoot: repoRoot)
@@ -104,10 +163,7 @@ public enum PlannerProviderUtility {
                 "-m", "canopy_brain.cli", "subscription", action.rawValue, "--route", routeID, "--allow-cloud",
             ]
             process.currentDirectoryURL = repoRoot
-            let permitted = ["HOME", "PATH", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "XDG_CONFIG_HOME"]
-            var environment = ProcessInfo.processInfo.environment.filter { permitted.contains($0.key) }
-            environment["PYTHONPATH"] = plan.brainSourcePath
-            process.environment = environment
+            process.environment = helperEnvironment(for: plan)
             let output = Pipe()
             process.standardOutput = output
             process.standardError = FileHandle.nullDevice
