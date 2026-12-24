@@ -24,10 +24,10 @@ struct HistoryView: View {
             Button("Start fresh") { model.startFresh() }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Canopy will keep your old files in Previous History. Steps it couldn’t confirm will stay in History when they can be read. Nothing in the old files will be lost.")
+            Text("Canopy will clear current history and keep the old files in Previous History. Unconfirmed steps stay visible when readable. To remove the copies, choose Delete history in Settings.")
         }
         .confirmationDialog(model.clearPrompt, isPresented: $model.confirmClear, titleVisibility: .visible) {
-            Button(model.isPrivate ? "Forget them" : "Delete all", role: .destructive) { model.clearAll() }
+            Button(model.isPrivate ? "Forget them" : "Clear current history", role: .destructive) { model.clearAll() }
             Button("Cancel", role: .cancel) {}
         }
         .confirmationDialog("Delete this task? This can’t be undone.",
@@ -195,7 +195,10 @@ struct HistoryView: View {
         if model.isPrivate {
             MessageCard(message: "Private task. Nothing you run now is saved to History.", tone: .accent, symbol: "lock")
         }
-        if model.hasSaveProblem || (!model.isPrivate && model.store.failure == .changed) {
+        if model.hasConflictingResult {
+            MessageCard(message: "History changed. Save the result in Previous History and reload the current tasks. If you quit now, the result will be lost.", tone: .caution)
+            Button("Save result and reload") { model.retry() }.buttonStyle(.canopySecondary).disabled(!model.canChange)
+        } else if model.hasSaveProblem || (!model.isPrivate && model.store.failure == .changed) {
             MessageCard(message: model.store.failure == .changed ? "History changed. Reload it before making changes." :
                         (model.store.unsavedFinish ? "This task ended, but Canopy couldn’t save the result. If you quit now, the result will be lost." : HistoryModel.saveProblemText), tone: .caution)
             Button("Try again") { model.retry() }.buttonStyle(.canopySecondary).disabled(!model.canChange)

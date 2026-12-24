@@ -153,7 +153,7 @@ struct HistoryTests {
         #expect(!FileManager.default.fileExists(atPath: kit.file.path))
         #expect(try kit.archive.list().isEmpty)
         #expect(!FileManager.default.fileExists(atPath: kit.archiveFolder.appendingPathComponent("receipts.json").path))
-        #expect(kit.model.isEmpty && kit.model.notice == "Everything was deleted." && kit.model.problem == nil && heard == 1)
+        #expect(kit.model.isEmpty && kit.model.notice == "Current history was cleared." && kit.model.problem == nil && heard == 1)
         kit.store.close()
         #expect(ConversationStore(fileURL: kit.file).conversations.isEmpty)
     }
@@ -808,8 +808,15 @@ struct HistoryTests {
         let newer = Data(#"{"version":1,"conversations":[]}"#.utf8)
         try ConversationHistoryFile(url: kit.file).write(newer)
         kit.store.finish(id, status: .completed)
-        #expect(kit.store.failure == .changed && kit.store.unsavedFinish)
+        #expect(kit.model.hasConflictingResult)
+        let blocked = kit.archiveFolder.appendingPathComponent("Previous History")
+        try Data().write(to: blocked)
         kit.model.retry()
+        #expect(kit.model.hasConflictingResult && kit.model.notice == nil)
+        #expect(try Data(contentsOf: kit.file) == newer)
+        try FileManager.default.removeItem(at: blocked)
+        kit.model.retry()
+        #expect(kit.model.notice?.contains("Previous History") == true)
         #expect(kit.store.failure == nil && !kit.store.unsavedFinish && kit.store.conversations.isEmpty)
         #expect(try Data(contentsOf: kit.file) == newer)
         let previous = kit.archiveFolder.appendingPathComponent("Previous History")
@@ -913,6 +920,30 @@ struct HistoryTests {
         let saved = try #require(names.first { $0.hasSuffix("-unsaved.json") })
         let bytes = try Data(contentsOf: previous.appendingPathComponent(saved))
         #expect(String(decoding: bytes, as: UTF8.self).contains("uncertain"))
+    }
+
+    @Test func emptyBackupCanBeSetAsideAndCurrentClearLeavesCopies() throws {
+        let kit = kit()
+        defer { try? FileManager.default.removeItem(at: kit.folder) }
+        try interruptedClear(kit, at: .marked)
+        let backup = kit.archiveFolder.appendingPathComponent(".clear-original")
+        try Data().write(to: backup)
+        kit.store.close()
+        kit.model.retry()
+        #expect(kit.store.failure == .recovery)
+        kit.model.confirmFresh = true
+        kit.model.startFresh()
+        #expect(kit.store.failure == nil && kit.model.records?.map(\.id) == ["keep"])
+        let previous = kit.archiveFolder.appendingPathComponent("Previous History")
+        let names = try FileManager.default.contentsOfDirectory(atPath: previous.path)
+        let empty = try #require(names.first { $0.hasSuffix("-original.json") })
+        #expect(try Data(contentsOf: previous.appendingPathComponent(empty)).isEmpty)
+        addTask(kit.store, "Current")
+        kit.model.beginClear()
+        #expect(kit.model.clearPrompt.contains("current history") && kit.model.clearPrompt.contains("Settings"))
+        kit.model.clearAll()
+        #expect(kit.model.isEmpty && kit.model.notice?.contains("Current") == true)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: previous.path).sorted() == names.sorted())
     }
 
     @Test func missingUndoBackupRequiresExplicitFreshStart() throws {
@@ -1065,6 +1096,20 @@ struct HistoryTests {
             saving.store.finish(taskID, status: .uncertain)
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directoryPath)
             try render(saving.model, name: "unsaved", dark: dark)
+
+            let conflict = kit()
+            defer { try? FileManager.default.removeItem(at: conflict.folder) }
+            let id = try #require(conflict.store.begin(goal: "Rename the report", mode: "Act"))
+            let newer = Data(#"{"version":1,"conversations":[]}"#.utf8)
+            try ConversationHistoryFile(url: conflict.file).write(newer)
+            conflict.store.finish(id, status: .uncertain)
+            try render(conflict.model, name: "conflict", dark: dark)
+            conflict.model.retry()
+            try render(conflict.model, name: "preserved", dark: dark)
+            addTask(conflict.store, "New task")
+            conflict.model.beginClear()
+            conflict.model.clearAll()
+            try render(conflict.model, name: "cleared", dark: dark)
         }
     }
 }

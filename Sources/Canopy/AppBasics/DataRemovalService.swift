@@ -406,7 +406,6 @@ final class DataRemovalService: ObservableObject {
         let report: ReceiptArchive.HistoryClearReport
         do {
             report = try archive.clear(acknowledgeUnresolved: false)
-            try archive.removePreviousHistory()
         } catch {
             let message = conversationRemoved == 0
                 ? "Couldn’t clear run history. Nothing was changed."
@@ -425,7 +424,16 @@ final class DataRemovalService: ObservableObject {
             pendingUnresolvedHistoryConfirmation = token
         }
 
-        let totalRemoved = conversationRemoved + report.removedReceipts
+        let copiesRemoved: Int
+        do {
+            copiesRemoved = try archive.removePreviousHistory()
+        } catch {
+            onDeleted(.history)
+            let message = "Cleared current run records, but couldn’t remove all recovery copies. Check Previous History and try again."
+            lastError = message
+            throw RemovalError.deleteFailed(message)
+        }
+        let totalRemoved = conversationRemoved + report.removedReceipts + copiesRemoved
         let quarantined = hasQuarantinedRunHistory()
         return RemovalResult(
             category: .history,
@@ -436,6 +444,7 @@ final class DataRemovalService: ObservableObject {
             message: Self.historyCompletionMessage(
                 conversationFilesRemoved: conversationRemoved,
                 receiptsRemoved: report.removedReceipts,
+                copiesRemoved: copiesRemoved,
                 skippedUnsafeFiles: scan.skippedUnsafeFiles,
                 keptUnresolved: keptEffects.count,
                 hasQuarantinedRecords: quarantined
@@ -609,15 +618,19 @@ final class DataRemovalService: ObservableObject {
     private static func historyCompletionMessage(
         conversationFilesRemoved: Int,
         receiptsRemoved: Int,
+        copiesRemoved: Int,
         skippedUnsafeFiles: Int,
         keptUnresolved: Int,
         hasQuarantinedRecords: Bool
     ) -> String {
-        let totalRemoved = conversationFilesRemoved + receiptsRemoved
+        let totalRemoved = conversationFilesRemoved + receiptsRemoved + copiesRemoved
         let convWord = conversationFilesRemoved == 1 ? "file" : "files"
         let receiptWord = receiptsRemoved == 1 ? "record" : "records"
-        let countsSummary = "\(conversationFilesRemoved) conversation \(convWord), \(receiptsRemoved) run \(receiptWord)"
+        var countsSummary = "\(conversationFilesRemoved) conversation \(convWord), \(receiptsRemoved) run \(receiptWord)"
 
+        if copiesRemoved > 0 {
+            countsSummary += ", \(copiesRemoved) recovery \(copiesRemoved == 1 ? "copy" : "copies")"
+        }
         var parts: [String] = []
         if skippedUnsafeFiles > 0 {
             let itemWord = skippedUnsafeFiles == 1 ? "item was" : "items were"

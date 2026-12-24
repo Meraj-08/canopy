@@ -193,7 +193,12 @@ final class ConversationStore: ObservableObject {
                     // Only retain pending outcomes. The stale snapshot may include
                     // tasks that were deliberately removed by the newer writer.
                     let results = saved.conversations.flatMap(\.entries).filter { pendingResults.contains($0.id) }
-                    try recoveryArchive.preserveUnsavedResults(JSONEncoder().encode(results))
+                    do {
+                        try recoveryArchive.preserveUnsavedResults(JSONEncoder().encode(results))
+                    } catch {
+                        failure = .changed
+                        return
+                    }
                     pendingResults.removeAll()
                 } else {
                     guard save(saved) else { return }
