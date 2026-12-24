@@ -318,15 +318,14 @@ class BrainSession:
                     and element.role not in {"AXButton", "AXTextField", "AXTextArea", "AXSearchField"})
 
     def needs_shared_name(self, goal: str) -> bool:
-        # Match a requested control locally, without guessing from a substring
-        # of a different word or sending the withheld name for clarification.
         if self.shares_control_context() or self.general_act:
             return False
-        for element in self.elements.values():
-            if self.hides_control_name(element.ref) and element.label.strip() and re.search(
-                    r"(?<!\w)" + re.escape(element.label.strip()) + r"(?!\w)", goal, re.I):
-                return True
-        return False
+        request = re.fullmatch(r"(?:please\s+)?(?:select|click|press)\s+(.+)", goal.strip(), re.I)
+        if not request:
+            return False
+        name = request[1].strip().casefold()
+        matches = [e for e in self.elements.values() if e.label.strip().casefold() == name]
+        return bool(matches) and all(self.hides_control_name(e.ref) for e in matches)
 
     def next_cmd_id(self) -> str:
         self._cmd_counter += 1

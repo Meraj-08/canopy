@@ -165,6 +165,32 @@ class PlannerStreaming(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["task"]["status"], "blocked")
             self.assertFalse(self.requests)
 
+    async def test_ordinary_requests_with_unshared_controls(self):
+        def handle(request):
+            self.requests.append(request)
+            return httpx.Response(200, stream=Body(delta('answer "ok"\n'), DONE))
+
+        names = ("New", "Open", "Edit", "File", "View", "Back", "Close", "a", "Next")
+        controls = [AXElement(i, "AXMenuItem", name, (1, 2, 3, 4)) for i, name in enumerate(names, 1)]
+        controls.extend([AXElement(10, "AXButton", "Next", (1, 2, 3, 4)),
+                         AXElement(11, "AXRadioButton", "left", (1, 2, 3, 4)),
+                         AXElement(12, "AXLink", "a", (1, 2, 3, 4))])
+        for mode in (ExecutionMode.DRY_RUN, ExecutionMode.GUIDE, ExecutionMode.DRIVE):
+            for goal in ("Create a new note with a title", "How do I create a new note here?",
+                         "How do I open a file?", "How can I edit this?", "Show the current view",
+                         "How do I go back?", "How can I close this panel?", "Press the Next button",
+                         "Press Next", "Please put the TextEdit window on the left half of the screen"):
+                with self.subTest(mode=mode, goal=goal):
+                    session = BrainSession(providers=[parse_provider_spec("openai:test")], mode=mode, drive_consent=True)
+                    session.desktop = AsyncMock()
+                    session.active_app = "com.apple.TextEdit"
+                    session.router.adapters[0].transport = httpx.MockTransport(handle)
+                    session.update_elements(controls)
+                    self.requests.clear()
+                    result = await session.run_task(goal)
+                    self.assertNotIn("window sharing", result["task"]["summary"])
+                    self.assertTrue(self.requests or result.get("route") == "instant")
+
     async def test_hidden_target_explains_sharing_before_action(self):
         def handle(request):
             self.requests.append(request)
