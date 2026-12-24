@@ -223,6 +223,33 @@ class VoiceQualifyKitTests(unittest.TestCase):
             self.assertEqual(self.mod.main(["delete", "--yes", "--store-dir", str(store)]), 0)
             self.assertFalse(store.exists())
 
+    def test_import_from_staging_preserves_source_file_with_unique_staging_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "voice-qual"
+            self.assertEqual(self.mod.main([
+                "consent", "--speaker", "speaker-a", "--agree", "--store-dir", str(store),
+            ]), 0)
+            source_in_staging = store / "staging" / "speaker-a-reviewed-quiet-vt-en-001.wav"
+            _write_wav(source_in_staging, frames=1600)
+            source_bytes = source_in_staging.read_bytes()
+
+            self.assertEqual(self.mod.main([
+                "import-clip", "--speaker", "speaker-a", "--request-id", "vt-en-001",
+                "--condition", "quiet", "--wav", str(source_in_staging), "--store-dir", str(store),
+            ]), 0)
+
+            dest = self.mod._clip_destination(store, "speaker-a", "reviewed", "quiet", "vt-en-001")
+            self.assertEqual(dest.read_bytes(), source_bytes)
+            self.assertTrue(source_in_staging.exists())
+            self.assertEqual(source_in_staging.read_bytes(), source_bytes)
+            # delete removes kit clip but preserves the user's source_in_staging file.
+            self.assertEqual(self.mod.main(["delete", "--yes", "--store-dir", str(store)]), 2)
+            self.assertFalse(dest.exists())
+            self.assertTrue(source_in_staging.exists())
+            source_in_staging.unlink()
+            self.assertEqual(self.mod.main(["delete", "--yes", "--store-dir", str(store)]), 0)
+            self.assertFalse(store.exists())
+
     def test_interrupted_record_stages_and_cleans_up_without_orphans(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = Path(tmp) / "voice-qual"

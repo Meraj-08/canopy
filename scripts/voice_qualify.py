@@ -18,6 +18,7 @@ import re
 import shutil
 import subprocess
 import sys
+import uuid
 import wave
 from datetime import datetime, timezone
 from pathlib import Path
@@ -193,10 +194,20 @@ def _require_consent(store_dir: Path, speaker_id: str) -> None:
 def _staging_destination(store_dir: Path, speaker_id: str, mode: str, condition: str, request_id: str) -> Path:
     speaker_id = validate_identifier(speaker_id, "speaker")
     request_id = validate_identifier(request_id, "request-id")
-    staged = (store_dir / "staging" / f"{speaker_id}-{mode}-{condition}-{request_id}.wav").resolve()
+    staging_dir = (store_dir / "staging").resolve()
     store_resolved = store_dir.resolve()
-    if store_resolved not in staged.parents:
-        raise ValueError(f"Staging destination escapes store directory: {staged}")
+    if store_resolved not in staging_dir.parents:
+        raise ValueError(f"Staging directory escapes store directory: {staging_dir}")
+    if staging_dir.is_symlink():
+        raise ValueError(f"Refusing symlink staging directory: {staging_dir}")
+    staging_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(staging_dir, 0o700)
+    token = uuid.uuid4().hex
+    staged = (staging_dir / f"{speaker_id}-{mode}-{condition}-{request_id}-{token}.wav").resolve()
+    if staging_dir not in staged.parents:
+        raise ValueError(f"Staging destination escapes staging directory: {staged}")
+    fd = os.open(staged, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    os.close(fd)
     return staged
 
 
