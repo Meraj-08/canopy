@@ -31,6 +31,7 @@ final class ActivityRecorder {
 
     private let archive: ReceiptArchive
     private let delays: [Duration]
+    private let clock: () -> Date
     private var queue = [RunReceipt]()
     private var attempts = 0
     private var retry: Task<Void, Never>?
@@ -44,8 +45,10 @@ final class ActivityRecorder {
     init(archive: ReceiptArchive = ReceiptArchive(),
          retryDelays: [Duration] = [.milliseconds(50), .milliseconds(100), .milliseconds(200),
                                     .milliseconds(400), .milliseconds(800)],
-         center: NotificationCenter = .default) {
+         center: NotificationCenter = .default,
+         clock: @escaping () -> Date = { Date() }) {
         self.archive = archive
+        self.clock = clock
         self.delays = retryDelays
         clearObserver = center.addObserver(
             forName: .runHistoryCleared, object: nil, queue: .main) { [weak self] _ in
@@ -74,7 +77,8 @@ final class ActivityRecorder {
             effectID: receipt.effectID, attemptID: receipt.attemptID,
             observationID: receipt.observationID, comparison: receipt.comparison,
             route: route ?? receipt.route, timing: receipt.timing,
-            cost: CostMetadata(microUSD: 0, estimated: false, basis: .unknown), reason: receipt.reason)
+            cost: CostMetadata(microUSD: 0, estimated: false, basis: .unknown), reason: receipt.reason,
+            recordedAt: receipt.recordedAt ?? clock())
         if queue.contains(where: { $0.id == item.id }) { return .duplicate }
         // Behind a waiting receipt, keep order instead of writing around it.
         guard queue.isEmpty else {
@@ -170,7 +174,7 @@ final class ActivityRecorder {
             route: old.route, timing: old.timing,
             cost: CostMetadata(microUSD: evidence.microUSD, estimated: evidence.basis == .estimate,
                                basis: evidence.basis),
-            reason: old.reason)
+            reason: old.reason, recordedAt: old.recordedAt)
         // One in-place write: on any failure the archive and its order are unchanged.
         return (try? archive.replace(item, only: Self.costIsUnknown)) != nil
     }

@@ -144,6 +144,12 @@ public struct TelemetryDashboardView: View {
                     .foregroundStyle(Look.secondary)
             }
 
+            if let when = receipt.whenText() {
+                Text(when)
+                    .font(.subheadline)
+                    .foregroundStyle(Look.secondary)
+            }
+
             Text(receipt.summaryText)
                 .font(.subheadline)
                 .foregroundStyle(Look.primary)

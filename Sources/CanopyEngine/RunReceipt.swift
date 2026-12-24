@@ -190,6 +190,9 @@ public struct RunReceipt: Codable, Equatable, Sendable {
     public let cost: CostMetadata?
     /// Closed audit token or the literal `redacted` after export sanitization.
     public let reason: String?
+    /// When the task finished, whole seconds. Shown to the person only; never used for
+    /// order, safety or deduplication. Older receipts have none.
+    public let recordedAt: Date?
 
     public init(_ run: Run) {
         let timeline = run.events.compactMap { event -> Mark? in
@@ -212,7 +215,8 @@ public struct RunReceipt: Codable, Equatable, Sendable {
                 dispatchCertainty: DispatchCertainty? = nil, effectID: String? = nil,
                 attemptID: String? = nil, observationID: String? = nil,
                 comparison: ComparisonDigest? = nil, route: RouteMetadata? = nil,
-                timing: TimingMetadata? = nil, cost: CostMetadata? = nil, reason: String? = nil) {
+                timing: TimingMetadata? = nil, cost: CostMetadata? = nil, reason: String? = nil,
+                recordedAt: Date? = nil) {
         self.issue = issue
         self.version = version
         self.id = id
@@ -229,6 +233,7 @@ public struct RunReceipt: Codable, Equatable, Sendable {
         self.timing = timing
         self.cost = cost
         self.reason = reason
+        self.recordedAt = recordedAt.map { Date(timeIntervalSince1970: $0.timeIntervalSince1970.rounded(.down)) }
     }
 
     public var durationMS: Int { timeline.last?.milliseconds ?? 0 }
@@ -299,10 +304,11 @@ public struct RunReceipt: Codable, Equatable, Sendable {
                    timeline: timeline, issue: issue, dispatchCertainty: dispatchCertainty,
                    effectID: effectID, attemptID: attemptID, observationID: observationID,
                    comparison: comparison, route: route?.sanitized(), timing: timing, cost: cost,
-                   reason: LedgerRedaction.auditOrRedacted(reason))
+                   reason: LedgerRedaction.auditOrRedacted(reason), recordedAt: recordedAt)
     }
 
     private enum CodingKeys: String, CodingKey {
+        case recordedAt
         case issue, version, id, phase, actions, observations, timeline
         case dispatchCertainty, effectID, attemptID, observationID
         case comparison, route, timing, cost, reason
@@ -327,6 +333,7 @@ public struct RunReceipt: Codable, Equatable, Sendable {
         try container.encodeIfPresent(clean.timing, forKey: .timing)
         try container.encodeIfPresent(clean.cost, forKey: .cost)
         try container.encodeIfPresent(clean.reason, forKey: .reason)
+        try container.encodeIfPresent(clean.recordedAt?.timeIntervalSince1970, forKey: .recordedAt)
     }
 
     public init(from decoder: Decoder) throws {
@@ -347,6 +354,9 @@ public struct RunReceipt: Codable, Equatable, Sendable {
         timing = try container.decodeIfPresent(TimingMetadata.self, forKey: .timing)
         cost = try container.decodeIfPresent(CostMetadata.self, forKey: .cost)
         reason = try container.decodeIfPresent(String.self, forKey: .reason)
+        // A damaged time is dropped, never a reason to discard the receipt.
+        let seconds = try? container.decodeIfPresent(Double.self, forKey: .recordedAt)
+        recordedAt = seconds.flatMap { $0 }.flatMap { $0.isFinite && $0 > 0 && $0 < 4_102_444_800 ? Date(timeIntervalSince1970: $0) : nil }
     }
 }
 

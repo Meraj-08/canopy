@@ -308,6 +308,59 @@ struct TelemetryDashboardTests {
         #expect(try archive.list().first?.effectID == "effect-1")
     }
 
+    @Test func recorderStampsFinishTimeAndKeepsItWhenCostArrivesLater() throws {
+        let directory = directory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let base = finished()
+        let archive = ReceiptArchive(directory: directory)
+        let moment = Date(timeIntervalSince1970: 1_710_064_860.9)
+        let recorder = ActivityRecorder(archive: archive, clock: { moment })
+        #expect(recorder.record(base))
+        #expect(try archive.list().first?.recordedAt == Date(timeIntervalSince1970: 1_710_064_860))
+        #expect(recorder.attach(TaskCostEvidence(runID: base.id, microUSD: 0, basis: .includedInPlan)))
+        #expect(try ReceiptArchive(directory: directory).list().first?.recordedAt == Date(timeIntervalSince1970: 1_710_064_860))
+    }
+
+    @Test func receiptsWithoutOrWithDamagedTimeStillLoadAndShowNoTime() throws {
+        let old = finished()
+        var object = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(old)) as? [String: Any])
+        #expect(object["recordedAt"] == nil)
+        #expect(old.whenText() == nil)
+        for damaged: Any in ["yesterday", -5, 1e30] {
+            object["recordedAt"] = damaged
+            let data = try JSONSerialization.data(withJSONObject: object)
+            let loaded = try JSONDecoder().decode(RunReceipt.self, from: data)
+            #expect(loaded.id == old.id && loaded.recordedAt == nil)
+        }
+    }
+
+    @Test func timeReadsInTheMacsLanguageClockAndZone() throws {
+        func receipt(at date: Date) -> RunReceipt {
+            let base = finished()
+            return RunReceipt(id: base.id, phase: base.phase, actions: base.actions, observations: base.observations,
+                              timeline: base.timeline, recordedAt: date)
+        }
+        func calendar(_ zone: String) -> Calendar {
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = TimeZone(identifier: zone)!
+            return calendar
+        }
+        let plain: (String?) -> String? = { $0?.replacingOccurrences(of: "\u{202F}", with: " ") }
+        // 2024-03-10 04:11 UTC is 09:41 in Kolkata and 20:11 the evening before in Los Angeles.
+        let moment = Date(timeIntervalSince1970: 1_710_043_860)
+        let now = moment.addingTimeInterval(3_600)
+        let kolkata = calendar("Asia/Kolkata")
+        #expect(plain(receipt(at: moment).whenText(now: now, calendar: kolkata, locale: Locale(identifier: "en_US"))) == "Today, 9:41 AM")
+        #expect(receipt(at: moment).whenText(now: now, calendar: kolkata, locale: Locale(identifier: "en_GB")) == "Today, 09:41")
+        let losAngeles = calendar("America/Los_Angeles")
+        #expect(plain(receipt(at: moment).whenText(now: now, calendar: losAngeles, locale: Locale(identifier: "en_US"))) == "Today, 8:11 PM")
+        #expect(plain(receipt(at: moment).whenText(now: now.addingTimeInterval(86_400), calendar: losAngeles,
+                                                   locale: Locale(identifier: "en_US"))) == "Yesterday, 8:11 PM")
+        let older = receipt(at: moment).whenText(now: now.addingTimeInterval(3 * 86_400), calendar: kolkata,
+                                                 locale: Locale(identifier: "en_US"))
+        #expect(older?.hasPrefix("Mar 10, 2024") == true)
+    }
+
     private func hold(_ directory: URL) -> Int32 {
         let fd = open(directory.appendingPathComponent(".lock").path, O_RDWR)
         _ = flock(fd, LOCK_EX | LOCK_NB)
