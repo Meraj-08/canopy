@@ -575,6 +575,9 @@ struct LiveSessionRuntimeTests {
             let liability = boundary == "settled" ? 0.12 : 0.18
             #expect(abs(session.previousSpendUSD - liability) < 0.00001)
             #expect(abs(session.remainingAllowance - (0.25 - liability)) < 0.00001)
+            #expect(session.preferences.update { $0.maxSpendUSD = 0.20 })
+            #expect(abs(session.previousSpendUSD - liability) < 0.00001)
+            #expect(abs(session.remainingAllowance - (0.20 - liability)) < 0.00001)
         }
     }
 

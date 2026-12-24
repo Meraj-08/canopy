@@ -296,7 +296,7 @@ class BudgetGuard:
     price_unknown: bool = False
     subscription_plan: bool = False
     provider_managed_plan: bool = False
-    require_recorded_spend: bool = False
+    record_spend: Callable[[float], Awaitable[None]] | None = field(default=None, repr=False, compare=False)
 
     @staticmethod
     def validate_max_usd(value: float) -> float:
@@ -354,7 +354,7 @@ class BudgetGuard:
         pricing = _price_key(vendor, model, role, max_in_tok)
         est_usd = self.estimate_usd(pricing, max_in_tok, max_out_tok)
         # A negotiated session must not acquire a second, untracked paid path.
-        if self.require_recorded_spend and est_usd > 0 and not awaits_recording:
+        if self.record_spend and est_usd > 0 and not awaits_recording:
             raise BudgetExceededError("Cannot confirm this request's cost")
         # Never count on a hit. Reserve up to the full input at the write rate.
         if pricing in CACHE_RATES and (write := CACHE_RATES[pricing][1]) is not None:
@@ -390,6 +390,21 @@ class BudgetGuard:
         self.reserved_tokens += est_tok
         self.reservations.append(res)
         return res
+
+    async def reserve_recorded(self, vendor: str, max_in_tok: int, max_out_tok: int, *,
+                               model: str, role: str) -> BudgetReservation:
+        """Return only after the owner has counted the upper bound, before submission."""
+        reservation = self.reserve(vendor, max_in_tok, max_out_tok, model=model,
+                                   role=role, awaits_recording=True)
+        if self.record_spend and reservation.reserved_usd > 0:
+            try:
+                await self.record_spend(self.spent_usd + self.reserved_usd)
+                if asyncio.current_task().cancelling():
+                    raise asyncio.CancelledError
+            except BaseException:
+                self.release(reservation, reason="not_recorded")
+                raise
+        return reservation
 
     def settle(self, res: BudgetReservation, in_tok: int, out_tok: int,
                cache_read: int = 0, cache_creation: int = 0) -> None:
@@ -1019,7 +1034,6 @@ class ModelRouter:
         self.cooldown_s = cooldown_s
         self._circuits: dict[str, _CircuitState] = {s.full_name: _CircuitState() for s in specs}
         self.last_timing: dict[str, Any] | None = None
-        self.record_spend: Callable[[float], Awaitable[None]] | None = None
         self.before_planner_turn: Callable[[], Awaitable[None]] | None = None
         self.on_planner_success: Callable[[str], Awaitable[None]] | None = None
 
@@ -1190,14 +1204,11 @@ class ModelRouter:
                 raise EgressViolation("Explicit provider cloud consent is required for subscription inference.")
 
             # 2. Reserve upper-bound spend before any bytes leave.
-            res = self.budget.reserve(
-                adapter.spec.vendor,
-                input_allowance,
-                _MAX_OUTPUT_TOKENS,
-                model=adapter.spec.model,
-                role=role,
-                awaits_recording=self.record_spend is not None,
-            )
+            async with asyncio.timeout_at(deadline):
+                res = await self.budget.reserve_recorded(
+                    adapter.spec.vendor, input_allowance, _MAX_OUTPUT_TOKENS,
+                    model=adapter.spec.model, role=role,
+                )
 
             started_ns = time.monotonic_ns()
             timing = self.last_timing = {
@@ -1263,10 +1274,7 @@ class ModelRouter:
                     self.budget.mark_usage_unknown(res)
 
             try:
-                if res.reserved_usd > 0 and self.record_spend:
-                    async with asyncio.timeout_at(deadline):
-                        await self.record_spend(self.budget.spent_usd + self.budget.reserved_usd)
-                    check_turn()
+                check_turn()
                 if is_subscription:
                     async with asyncio.timeout_at(deadline):
                         output = await adapter.plan(
