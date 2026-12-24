@@ -1083,9 +1083,18 @@ public final class DesktopActionExecutor {
 
     package static func requiresEditDestination(_ action: DesktopAction) -> Bool {
         if ["type", "ax_set"].contains(action.kind) { return true }
+        if action.kind == "menu" {
+            // Localized and app-specific edit commands need not say "Paste".
+            // Only known reversible View toggles are independent of the document.
+            guard let section = action.args.target, let item = action.args.value else { return true }
+            return AXPresentationPolicy.inverseMenu(section: section, item: item) == nil
+        }
         guard action.kind == "press", let raw = action.args.keys,
               let keys = ActionRisk.canonicalKeys(raw) else { return false }
-        return keys == "return" || keys == "cmd+v"
+        let parts = keys.split(separator: "+").map(String.init)
+        guard let key = parts.last else { return false }
+        if ["return", "backspace", "forwarddelete"].contains(key) { return true }
+        return parts.contains("cmd") && ["v", "x", "z", "y"].contains(key)
     }
     package var generalConsent: (@MainActor () -> Bool)?
     package static let generalRiskReady: Bool = {

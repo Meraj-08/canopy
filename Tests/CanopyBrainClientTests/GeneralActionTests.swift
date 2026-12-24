@@ -52,6 +52,26 @@ struct GeneralActionTests {
         return gate.endCommand(result)
     }
 
+    @Test func editsThroughMenusAndShortcutsRequireTheOriginalDocument() throws {
+        func bound(_ kind: String, _ args: [String: String]) throws -> Bool {
+            let wire: [String: Any] = ["cmd_id": "edit", "kind": kind, "args": args]
+            let data = try JSONSerialization.data(withJSONObject: wire)
+            let command = try JSONDecoder().decode(DesktopAction.self, from: data)
+            return DesktopActionExecutor.requiresEditDestination(command)
+        }
+        for keys in ["return", "enter", "delete", "backspace", "forwarddelete", "option+delete",
+                     "cmd+v", "command+shift+v", "cmd+x", "cmd+z", "shift+cmd+z", "cmd+y"] {
+            #expect(try bound("press", ["keys": keys]))
+        }
+        for item in ["Paste", "Paste and Match Style", "Undo Typing", "Delete", "Coller"] {
+            #expect(try bound("menu", ["target": "Edit", "value": item]))
+        }
+        #expect(try bound("type", ["text": "hello"]))
+        #expect(try bound("ax_set", ["value": "hello"]))
+        #expect(try !bound("menu", ["target": "View", "value": "Show Toolbar"]))
+        #expect(try !bound("press", ["keys": "tab"]))
+    }
+
     @Test func incompleteHelperEchoNeverEnablesGeneralActions() {
         let features = ["act.general.v1", "act.repeat.v1", "task.progress", "task.started", "permits.hmac", "action.execute"]
         func accepts(_ list: [String], requested: Bool = true, synchronized: Bool = true) -> Bool {
