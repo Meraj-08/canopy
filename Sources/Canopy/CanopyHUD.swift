@@ -183,9 +183,7 @@ struct CanopyHUD: View {
                             .frame(maxWidth: maximumExpandedSize.width)
                         if let transcript = draft.pendingTranscript { transcriptReview(transcript) }
                         composer
-                        if liveSession.pipWatch.phase != .closed {
-                            watchPanel.frame(maxWidth: maximumExpandedSize.width)
-                        }
+                        watchPanel.frame(maxWidth: maximumExpandedSize.width)
                         if let sessionStatus {
                             Text(sessionStatus)
                                 .font(.caption)
@@ -336,6 +334,13 @@ struct CanopyHUD: View {
             if !canStop {
                 AppNotesReviewView(session: liveSession, notes: appNotes,
                                    conversations: liveSession.conversations, draft: draft, editor: appNotesEditor)
+            }
+            if !draft.notice.isEmpty {
+                Text(verbatim: draft.notice)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
             ConnectedCommandPanel(
                 session: liveSession,

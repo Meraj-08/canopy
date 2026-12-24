@@ -26,7 +26,9 @@ struct PanelConnection {
         state.localModel = PanelSessionFacts.localModel(
             connectedProviders: session.connectedProviders, current: state.model)
         state.savedRecipients = PanelSessionFacts.recipients(
-            main: session.preferredPlannerModel?.providerSpec,
+            main: PanelSessionFacts.savedRoute(
+                preferred: session.preferredPlannerModel?.providerSpec,
+                providerChain: session.preferences.effective.providerChain),
             backup: session.plannerFallback?.providerSpec,
             localOnly: session.plannerLocalOnly)
         // The session does not yet say whether a request was sent.
@@ -50,17 +52,18 @@ struct PanelConnection {
         var mode = mode
         switch action {
         case .submit(let text):
-            submitReviewed(text)
+            if mode != .watch { submitReviewed(text) }
         case .correct, .keepWaiting, .editRequest, .dismissAppChoice, .chooseApp, .speak, .stopSpeaking:
             break
         case .stop:
             pending = true
             session.emergencyStop(reason: "Stopped")
         case .continueTask:
+            // Resume is its own command. It must not replace a typed correction.
             if session.drivePause.reviewing {
                 session.confirmPausedTask()
             } else {
-                submitReviewed("Resume")
+                _ = session.submitCommand("Resume", mode: session.activeMode, notes: nil)
             }
         case .endTask:
             if session.isRunning { session.emergencyStop(reason: "Stopped") }
@@ -68,6 +71,7 @@ struct PanelConnection {
         case .undo:
             session.requestUndo()
         case .tryAgain:
+            if mode == .watch { break }
             if session.draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 session.draft.text = session.taskView.request
             }
@@ -139,7 +143,7 @@ struct ConnectedCommandPanel: View {
                      width: min(link.state.task.state == .asking ? link.state.approvalWidth : Theme.Size.panelWidth,
                                 availableWidth),
                      actTitle: actTitle,
-                     perform: apply) {
+                     perform: apply, chooseExecutionMode: chooseExecution) {
             ApprovalArea(session: session)
         }
         .onChange(of: session.taskView.state) { _, _ in clearStopIfIdle() }
@@ -166,10 +170,17 @@ struct ConnectedCommandPanel: View {
         if next == .watch {
             watching = true
             session.pipWatch.prepare(session.pipWatchTarget())
+            openPip()
             return
         }
         watching = false
         if let mode = choice.executionMode(for: next) { session.selectMode(mode) }
+    }
+
+    private func chooseExecution(_ mode: BrainExecutionMode) {
+        watching = false
+        if mode != .guide { returnMode = mode }
+        session.selectMode(mode)
     }
 
     private var connection: PanelConnection {
@@ -205,7 +216,8 @@ struct ConnectedMenuBar: View {
             stopPending = next.stopPending
             if next.mode == .guide { session.selectMode(.guide) }
         }, notesLine: PanelNotesLine.sentence(session.appNotes.activeTaskAppName),
-           notesNotice: PanelNotesLine.notice(session.appNotes.taskNotice), actTitle: actTitle) { EmptyView() }
+           notesNotice: PanelNotesLine.notice(session.appNotes.taskNotice), actTitle: actTitle,
+           chooseExecutionMode: chooseExecution) { EmptyView() }
         .onChange(of: session.activeMode) { _, mode in
             if mode != .guide { returnMode = mode }
         }
@@ -228,9 +240,16 @@ struct ConnectedMenuBar: View {
         if next == .watch {
             watching = true
             session.pipWatch.prepare(session.pipWatchTarget())
+            openPip()
             return
         }
         watching = false
         if let mode = choice.executionMode(for: next) { session.selectMode(mode) }
+    }
+
+    private func chooseExecution(_ mode: BrainExecutionMode) {
+        watching = false
+        if mode != .guide { returnMode = mode }
+        session.selectMode(mode)
     }
 }

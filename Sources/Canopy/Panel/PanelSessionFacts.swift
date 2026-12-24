@@ -52,6 +52,20 @@ enum PanelDraftGate {
     }
 }
 
+/// The execution modes the workspace already offers, with the labels the panel shows.
+enum PanelExecutionChoices {
+    static let modes: [BrainExecutionMode] = [.dryRun, .guide, .background, .drive]
+
+    static func title(_ mode: BrainExecutionMode) -> String {
+        switch mode {
+        case .dryRun: "Preview"
+        case .guide: "Guide"
+        case .background: "Background"
+        case .drive: "Drive"
+        }
+    }
+}
+
 enum PanelNotesLine {
     /// Shown for the whole active task, including the running layout.
     static func sentence(_ appName: String?) -> String? {
@@ -94,6 +108,16 @@ enum PanelSessionFacts {
 
     /// While tasks are kept on this Mac, a known online company is not who receives them.
     /// An unknown or blank saved slot stays unknown.
+    /// The company named before a task is sent. A saved model wins. Otherwise the
+    /// first saved provider chain entry is the route, matching the old menu bar.
+    static func savedRoute(preferred: String?, providerChain: String) -> String? {
+        let preferred = preferred?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !preferred.isEmpty { return preferred }
+        let first = providerChain.split(separator: ",").first
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+        return first.isEmpty ? nil : first
+    }
+
     static func recipients(main: String?, backup: String?, localOnly: Bool) -> SavedRecipients {
         var saved = SavedRecipients(main: place(providerSpec: main), backup: place(providerSpec: backup))
         if localOnly {

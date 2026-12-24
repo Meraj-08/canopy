@@ -408,6 +408,8 @@ struct PanelPresentation: Equatable {
     /// A running task shows the field only when the host can pause and correct.
     /// The default is off, so there is no field that would call `submitDraft`.
     var showsComposer: Bool {
+        // Watch has its own start. The ordinary field would submit the previous execution mode.
+        if mode == .watch { return false }
         if composerWithheld { return false }
         if task.isRunning { return state.canCorrect && mode == .act && task.state != .asking }
         return true

@@ -49,10 +49,37 @@ struct PanelSessionFactsTests {
         let panel = try String(contentsOf: root.appending(path: "Sources/Canopy/Panel/ConnectedPanel.swift"), encoding: .utf8)
         #expect(hud.contains("Button(\"Use transcript\")"))
         #expect(hud.contains("Button(\"Discard transcript\")"))
-        #expect(hud.contains("if liveSession.pipWatch.phase != .closed"))
+        #expect(hud.contains("draft.notice"))
+        #expect(hud.contains("watchPanel"))
+        #expect(!hud.contains("if liveSession.pipWatch.phase != .closed"))
         #expect(panel.contains("if session.drivePause.reviewing"))
         #expect(panel.contains("session.confirmPausedTask()"))
-        #expect(panel.contains("submitReviewed(\"Resume\")"))
+        #expect(panel.contains("session.submitCommand(\"Resume\""))
+        #expect(!panel.contains("submitReviewed(\"Resume\")"))
+        #expect(panel.contains("openPip()"))
+        #expect(panel.contains("if mode != .watch"))
+    }
+
+    @Test func watchHidesTheOrdinaryComposer() {
+        var state = PanelState()
+        #expect(!PanelPresentation(state: state, mode: .watch).showsComposer)
+        state.task.state = .working
+        #expect(!PanelPresentation(state: state, mode: .watch).showsComposer)
+    }
+
+    @Test func aSavedChainNamesTheCompanyWhenNoPreferredModelIsSet() {
+        let route = PanelSessionFacts.savedRoute(preferred: nil, providerChain: " anthropic:claude , openai:gpt")
+        #expect(route == "anthropic:claude")
+        let saved = PanelSessionFacts.recipients(main: route, backup: nil, localOnly: false)
+        #expect(saved.main == .company("Anthropic"))
+        #expect(PanelSessionFacts.savedRoute(preferred: "openai:gpt", providerChain: "anthropic:claude") == "openai:gpt")
+    }
+
+    @Test func everyExecutionModeStaysReachableBesideTheCurrentLabel() {
+        #expect(PanelExecutionChoices.modes == [.dryRun, .guide, .background, .drive])
+        #expect(PanelExecutionChoices.title(.dryRun) == "Preview")
+        #expect(PanelExecutionChoices.title(.background) == "Background")
+        #expect(PanelExecutionChoices.title(.drive) == "Drive")
     }
 
     @Test func theShownModelIsTheActiveRouteNotTheSavedCompany() {
