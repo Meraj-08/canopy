@@ -3,6 +3,30 @@ import Testing
 @testable import CanopyBrainClient
 
 struct BrainProcessReadinessTests {
+    @Test func missingAndRemovedModelsLaunchDirectOnly() throws {
+        let root = FileManager.default.temporaryDirectory
+        for chain in ["", "fake:demo", "FAKE:demo,openai:backup"] {
+            let plan = try BrainProcessManager.makeLaunchPlan(repoRoot: root, providerChain: chain)
+            #expect(plan.localOnly && plan.arguments.contains("--local-only"))
+            #expect(plan.providerChain.isEmpty && !plan.arguments.contains("--provider"))
+        }
+        let local = try BrainProcessManager.makeLaunchPlan(repoRoot: root, providerChain: "ollama:local,fake:demo")
+        #expect(local.providerChain == "ollama:local")
+        #expect(local.arguments.contains("--provider"))
+    }
+
+    @Test func explicitEmptyRouteMustBeAcknowledged() throws {
+        func validate(_ data: [String: Any]) throws {
+            _ = try BrainConnection.validateRouteEcho(data: data, sessionID: "test",
+                requestedMaxSpendUSD: nil, requestedLocalOnly: true, expectedRouteDigest: nil, expectedProviders: [])
+        }
+        try validate(["local_only": true, "providers": [String]()])
+        #expect(throws: BrainProtocolError.self) { try validate(["local_only": true]) }
+        #expect(throws: BrainRouteError.self) {
+            try validate(["local_only": true, "providers": ["fake:demo"]])
+        }
+    }
+
     private func makeTempRepo(
         includeVenvPython: Bool = true,
         includeBrainInit: Bool = true,
@@ -145,7 +169,7 @@ struct BrainProcessReadinessTests {
             workingDirectory: fixture.root.path,
             host: "0.0.0.0",
             port: 80,
-            providerChain: "fake:demo",
+            providerChain: "",
             maxSpendUSD: 2.0,
             localOnly: false,
             logFilePath: fixture.root.appendingPathComponent("brain.log").path

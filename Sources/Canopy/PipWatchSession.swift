@@ -54,7 +54,8 @@ enum PipWatchSession {
         let workspaceEvents = [NSWorkspace.activeSpaceDidChangeNotification,
                                NSWorkspace.didHideApplicationNotification, NSWorkspace.didTerminateApplicationNotification,
                                NSWorkspace.sessionDidResignActiveNotification,
-                               NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification]
+                               NSWorkspace.willSleepNotification, NSWorkspace.didWakeNotification,
+                               NSWorkspace.screensDidSleepNotification]
         let workspaceTokens = workspaceEvents.map { event in
             workspace.addObserver(forName: event, object: nil, queue: .main) { notification in
                 if event == NSWorkspace.didHideApplicationNotification || event == NSWorkspace.didTerminateApplicationNotification {
@@ -85,10 +86,14 @@ enum PipWatchEvents {
     typealias Install = @MainActor (pid_t, PipWatchHandle, @escaping Callback, @escaping Callback) -> Callback?
     private static var handlers: [ObjectIdentifier: (Callback, Callback)] = [:]
 
+    nonisolated static func revokes(_ name: CFString) -> Bool {
+        CFEqual(name, kAXUIElementDestroyedNotification as CFString)
+            || CFEqual(name, kAXWindowMiniaturizedNotification as CFString)
+    }
+
     private static let callback: AXObserverCallback = { observer, _, name, _ in
         let id = ObjectIdentifier(observer)
-        let lost = CFEqual(name, kAXUIElementDestroyedNotification as CFString)
-            || CFEqual(name, kAXWindowMiniaturizedNotification as CFString)
+        let lost = PipWatchEvents.revokes(name)
         MainActor.assumeIsolated {
             guard let (wake, revoke) = PipWatchEvents.handlers[id] else { return }
             if lost { revoke() } else { wake() }

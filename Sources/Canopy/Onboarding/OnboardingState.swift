@@ -13,8 +13,8 @@ enum OnboardingStep: Int, CaseIterable, Codable, Sendable {
     }
 }
 
-/// Where the introduction stands. It is shown once: finishing and skipping are
-/// both final, and only the user can ask for it again.
+/// Where the introduction stands when macOS needs Canopy to reopen while the user
+/// looks at it again. The first time through, `Preferences.step` holds the place.
 struct OnboardingState: Equatable, Codable, Sendable {
     enum Ending: String, Codable, Sendable { case finished, skipped }
 
@@ -48,34 +48,6 @@ struct OnboardingState: Equatable, Codable, Sendable {
     private mutating func end(_ how: Ending) {
         ending = ending ?? how
         returnsOnce = false
-    }
-}
-
-extension OnboardingState {
-    /// What an earlier version of Canopy left on this Mac.
-    struct Earlier: Equatable, Sendable {
-        var completed = false
-        /// The page of a setup that was open when the app quit.
-        var openPage: String?
-        var usedBefore = false
-    }
-
-    /// Reads only the place. It never carries a permission, sharing or pointer
-    /// choice over. Finished wins over an old draft.
-    init(earlier: Earlier) {
-        self.init()
-        if earlier.completed {
-            finish()
-        } else if let page = earlier.openPage {
-            switch page {
-            case "agent", "share": step = .model
-            case "permissions": step = .permissions
-            case "voice", "practice": step = .firstTask
-            default: break
-            }
-        } else if earlier.usedBefore {
-            finish()
-        }
     }
 }
 

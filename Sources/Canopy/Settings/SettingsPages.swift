@@ -4,9 +4,9 @@ import SwiftUI
 extension SettingsScreen {
     @ViewBuilder var general: some View {
         CardSection("Pip") {
-            ToggleRow("Open Canopy when I log in", isOn: $content.login)
+            ToggleRow("Open Canopy when I log in", detail: content.loginNote, isOn: $content.login)
             RowDivider()
-            SettingRow("Shortcut to open Pip") {
+            SettingRow("Shortcut to open Pip", detail: content.shortcutNote) {
                 Picker("Shortcut to open Pip", selection: $content.shortcut) {
                     if content.shortcut == nil { Text("Not set").tag(String?.none) }
                     ForEach(content.shortcuts, id: \.self) { Text($0).tag(Optional($0)) }
@@ -15,7 +15,7 @@ extension SettingsScreen {
             RowDivider()
             ToggleRow("Show Pip on screen", isOn: $content.showPip)
             RowDivider()
-            ToggleRow("Save my tasks in history", isOn: $content.saveHistory)
+            ToggleRow("Save my tasks in history", detail: historyNote, isOn: $content.saveHistory)
         }
         CardSection("Permissions") {
             permission(.accessibility, "So Pip can find buttons, click and type")
@@ -25,6 +25,14 @@ extension SettingsScreen {
         CardSection {
             SettingRow("Show the introduction again") { Button("Show introduction") { send(.introduction) } }
             RowDivider()
+            SettingRow("Updates", detail: content.updateNote) {
+                if content.checkingUpdate { BusyRing() }
+                if content.updateReady { Button("Open download page") { send(.openRelease) } }
+                else { Button("Check for updates") { send(.checkUpdates) }.disabled(content.checkingUpdate) }
+            }
+            RowDivider()
+            SettingRow("Help", detail: "How Pip works, and how to stop it") { Button("Open help") { send(.openHelp) } }
+            RowDivider()
             SettingRow("About Canopy", detail: content.version) {
                 Button("View licences") { send(.licences) }
                 Button("View source") { send(.source) }
@@ -32,12 +40,19 @@ extension SettingsScreen {
         }
     }
 
+    var historyNote: String {
+        content.saveHistory ? "Private tasks are never saved."
+            : "Tasks are forgotten when Canopy closes. Watch and notes about apps need this on."
+    }
+
     @ViewBuilder func permission(_ item: CanopyPermission, _ reason: String) -> some View {
         switch content.permissions[item] ?? .missing {
         case .allowed:
             SettingRow(item.rawValue, detail: reason) { Tag("Allowed", tone: .success) }
         case .waiting(let step):
-            SettingRow(item.rawValue, detail: "Waiting for you in System Settings. \(step)") { BusyRing() }
+            SettingRow(item.rawValue, detail: "Waiting for you in System Settings. \(step)") {
+                Button("Open System Settings") { send(.openPermission(item)) }.accessibilityLabel("Open System Settings for \(item.rawValue)")
+            }
         case .reopen:
             SettingRow(item.rawValue, detail: "macOS needs Canopy to reopen before this takes effect.") {
                 Button("Reopen Canopy") { send(.reopen) }
@@ -72,7 +87,7 @@ extension SettingsScreen {
                 Picker("Taking over", selection: $content.steady) {
                     Text("Normal: a big pointer move takes over").tag(false)
                     Text("Steady hand: ignore small pointer shakes").tag(true)
-                }.labelsHidden().frame(maxWidth: 290)
+                }.labelsHidden().frame(maxWidth: 330)
             }
         }
         CardSection {
@@ -96,7 +111,8 @@ extension SettingsScreen {
             if !content.whisperInstalled {
                 RowDivider()
                 SettingRow("Whisper", detail: "For Hindi, Hinglish and English") {
-                    Button("Download Whisper (\(content.whisperSize))") { send(.downloadWhisper) }
+                    if content.whisperBusy { Button("Cancel") { send(.cancelWhisper) }.accessibilityLabel("Cancel Whisper") }
+                    else { Button("Download Whisper (\(content.whisperSize))") { send(.downloadWhisper) }.disabled(!content.canDownloadWhisper) }
                 }
             }
             RowDivider()
@@ -110,14 +126,17 @@ extension SettingsScreen {
             RowDivider()
             ToggleRow("Hold the shortcut to talk", isOn: $content.holdToTalk).disabled(content.speech == .off)
         }
+        if let note = content.voiceNote { MessageCard(message: note, symbol: "info.circle") }
         CardSection("Microphone") {
-            SettingRow("Input device") {
-                Picker("Input device", selection: $content.microphone) {
-                    Text("System default").tag(String?.none)
-                    ForEach(content.microphones, id: \.self) { Text($0).tag(Optional($0)) }
-                }.labelsHidden().frame(maxWidth: 245)
+            if !content.microphones.isEmpty {
+                SettingRow("Input device") {
+                    Picker("Input device", selection: $content.microphone) {
+                        Text("System default").tag(String?.none)
+                        ForEach(content.microphones, id: \.self) { Text($0).tag(Optional($0)) }
+                    }.labelsHidden().frame(maxWidth: 245)
+                }
+                RowDivider()
             }
-            RowDivider()
             permission(.microphone, "Needed only for voice typing")
         }
     }
@@ -125,17 +144,21 @@ extension SettingsScreen {
     @ViewBuilder var privacy: some View {
         CardSection {
             ToggleRow("Keep everything on this Mac", detail: "Only models on this Mac can be used.",
-                      isOn: Binding(get: { content.localOnly }, set: { send(.localOnly($0)) }))
+                      isOn: Binding(get: { content.localOnly }, set: { on in
+                          // Going online again with saved online models names every company first.
+                          if !on, let shown = content.online, shown.companies != nil { onlineDecision = shown }
+                          else { send(.localOnly(on)) }
+                      }))
         }
         if !content.recipients.isEmpty || content.backupRecipientUnknown {
             ForEach(content.recipients, id: \.self) { company in
                 OnlineSharing(company: company, text: sharing(company, \.shareText),
-                              pictures: sharing(company, \.sharePictures), nextTask: content.taskRunning)
+                              pictures: sharing(company, \.sharePictures), nextTask: content.taskRunning, switches: content.sharingSwitches)
             }
             if content.backupRecipientUnknown {
                 MessageCard("Backup model", message: "Canopy can’t tell which company your backup model uses.", tone: .caution,
                             symbol: "questionmark.circle") {
-                    Button("Remove backup") { content.alternative = nil; send(.alternative(nil)) }
+                    Button("Remove backup") { send(.alternative(nil)) }
                 }
             }
         } else {
@@ -171,7 +194,7 @@ extension SettingsScreen {
 
     @ViewBuilder var history: some View {
         CardSection("Tasks on this Mac") {
-            ToggleRow("Save my tasks in history", detail: "Private tasks are never saved.", isOn: $content.saveHistory)
+            ToggleRow("Save my tasks in history", detail: historyNote, isOn: $content.saveHistory)
             RowDivider()
             SettingRow("Task history", detail: "Review what Pip did and which steps it checked.", symbol: "clock.arrow.circlepath") {
                 Button("Open history") { send(.history) }.buttonStyle(.canopyPrimary)
@@ -193,10 +216,6 @@ extension SettingsScreen {
                     Button("Show setup steps") { send(.configureTools) }
                 }
             }
-            RowDivider()
-            SettingRow("Custom model address", detail: content.address ?? "For servers on this Mac that use the OpenAI format.") {
-                Button("Edit address") { send(.editAddress) }
-            }
         }
         CardSection("Diagnostics") {
             SettingRow("Copy a problem report", detail: "Review it first. No tasks, content, keys or paths.") {
@@ -217,6 +236,7 @@ struct OnlineSharing: View {
     @Binding var text: Bool
     @Binding var pictures: Bool
     var nextTask = false
+    var switches = true
 
     static func defaultDisclosure(_ company: String) -> String {
         "When you run a task, your request and the names of the buttons and fields in the app go to \(company). "
@@ -241,10 +261,12 @@ struct OnlineSharing: View {
         MessageCard("What \(company) receives",
                     message: Self.disclosure(company: company, text: text, pictures: pictures),
                     symbol: "hand.raised.fill")
-        CardSection {
-            ToggleRow("Send names and text on screen to \(company)", detail: "Includes file and note names.", isOn: $text)
-            RowDivider()
-            ToggleRow("Send pictures of the window to \(company)", detail: "Only the window Pip is using.", isOn: $pictures)
+        if switches {
+            CardSection {
+                ToggleRow("Send names and text on screen to \(company)", detail: "Includes file and note names.", isOn: $text)
+                RowDivider()
+                ToggleRow("Send pictures of the window to \(company)", detail: "Only the window Pip is using.", isOn: $pictures)
+            }
         }
         if nextTask { NextTaskNote() }
     }

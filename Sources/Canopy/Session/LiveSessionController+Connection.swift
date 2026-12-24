@@ -1,0 +1,270 @@
+import AppKit
+import Combine
+import CryptoKit
+import CanopyBrainClient
+import CanopyOverlay
+import CanopySpeech
+import Foundation
+import os
+import SwiftUI
+
+extension LiveSessionController {
+    // Do not share conversation state, reviews or undo history between clients.
+    func detachSession() {
+        editReviews = EditReviewAdmission()
+        revokeVoiceDraftRecovery()
+        clearLesson()
+        endSharing()
+        authority?.revoke()
+        authority = nil
+        takeoverDetector?.disarm()
+        takeoverDetector?.stopLiveMonitor()
+        takeoverDetector = nil
+        connectionAttempt?.cancel()
+        connectionAttempt = nil
+        generation += 1
+        observationGeneration += 1
+        eventLoopTask?.cancel()
+        eventLoopTask = nil
+        let old = connection
+        connection = nil
+        plannerSwitch.disconnect()
+        plannerSwitchSupported = false
+        connectedMode = nil
+        recordConnectedProviders([])
+        executor = nil
+        boundTarget = nil
+        inputDriver.removeEscapeMonitors()
+        connectionState = .disconnected
+        Task { await old?.stopAndDisconnect() }
+    }
+
+    private var grantsStillCurrent: Bool {
+        let saved = preferences.value
+        let effective = preferences.effective
+        return saved.localOnly == effective.localOnly && saved.driveConsent == effective.driveConsent &&
+            saved.confirmations == effective.confirmations && saved.subscriptionAllowCloud == effective.subscriptionAllowCloud &&
+            saved.providerManagedPlannerModel == effective.providerManagedPlannerModel &&
+            saved.providerChain == effective.providerChain && saved.preferredPlannerModel == effective.preferredPlannerModel
+    }
+
+    func ensureConnected(mode: BrainExecutionMode) async throws {
+        if let routeRefusal { throw BrainProtocolError.invalidEnvelope(routeRefusal) }
+        if !grantsStillCurrent {
+            if connection != nil || connectionAttempt != nil { plannerPrivacyChanged() }
+            _ = preferences.update { _ in }
+            throw CancellationError()
+        }
+        if connection != nil, preferences.effective.maxSpendUSD < maxUSD {
+            lowerLimit(to: preferences.effective.maxSpendUSD)
+            throw CancellationError()
+        }
+        if let conn = connection, connectedMode == mode {
+            guard await conn.state == .connected, connection === conn, authority?.isActive == true, grantsStillCurrent else {
+                if connection === conn { emergencyStop(reason: "Session no longer active", interrupted: true) }
+                throw CancellationError()
+            }
+            return
+        }
+        if let pending = connectionAttempt { return try await pending.value }
+        connectionState = .connecting
+        let current = generation
+        let pending = Task { try await self.connect(mode: mode) }
+        connectionAttempt = pending
+        defer {
+            if generation == current {
+                connectionAttempt = nil
+                if connection == nil { connectionState = .disconnected }
+            }
+        }
+        try await pending.value
+    }
+
+    func canInstallConnection(_ gate: LiveExecutionAuthority) -> Bool {
+        authority === gate && gate.isActive && !Task.isCancelled && grantsStillCurrent
+    }
+
+    private func connect(mode: BrainExecutionMode) async throws {
+        try Task.checkCancellation()
+        let autoStart = defaults.object(forKey: "canopy.autoStartBrain") as? Bool ?? true
+        guard !preferences.unreadable else {
+            throw BrainProtocolError.invalidEnvelope("Pip couldn’t read your saved settings. Your choices were not changed.")
+        }
+        let routes = plannerRoutes
+        let savedCap = preferences.effective.maxSpendUSD
+        // Resume restores the checkpoint's budget in the helper. An ordinary
+        // reconnect must carry even a reservation whose final report never arrived.
+        if !drivePause.isResuming {
+            previousSpendUSD = max(previousSpendUSD, spentUSD, committedUSD)
+        }
+        let offset = outsideTaskUSD
+        let maxSpendUSD = savedCap - previousSpendUSD - offset
+        guard maxSpendUSD > 0 else {
+            taskView.blocker = .spendingLimit(Decimal(savedCap))
+            throw BrainProtocolError.invalidEnvelope("You reached your spending limit.")
+        }
+        let localOnly = plannerLocalOnly
+        let integrationRaw = preferences.effective.integration
+        let integrationMode = BrainIntegrationMode(rawValue: integrationRaw) ?? .canopyUsesPlanner
+        let separatePair = external && routes.personal != routes.paired
+        let savedRouteDigest = separatePair ? preferences.effective.pairedRouteDigest : preferences.effective.savedRouteDigest
+        let selection = external ? nil : routes.preferred
+        let preferred = selection.flatMap { permittedChain($0.providerSpec).isEmpty ? nil : $0 }
+        let subscription = preferred.map(isSubscriptionModel) ?? false
+        if let preferred, subscription, !isSupportedSubscriptionModel(preferred) {
+            throw BrainProtocolError.invalidEnvelope("The selected subscription route is unavailable.")
+        }
+        if subscription && (!plannerCloudConsent || localOnly) {
+            throw BrainProtocolError.invalidEnvelope("Enable subscription planner access or choose a model available in local-only mode")
+        }
+        let fallback = preferred.flatMap(effectiveFallback(for:))
+        let requested = routes.route(pairedRequest: external, useFallback: fallback != nil).joined(separator: ",")
+        let providerChain = permittedChain(requested)
+        let expectedDigest = savedCap == maxSpendUSD && !providerChain.isEmpty && providerChain == requested && savedRouteDigest?.isEmpty == false
+            ? savedRouteDigest : nil
+        let driveConsent = preferences.effective.driveConsent
+        let confirmations = preferences.effective.confirmations
+
+        if mode == .drive && !driveConsent {
+            throw BrainProtocolError.invalidEnvelope("Drive consent is required")
+        }
+        let gate = LiveExecutionAuthority(mode: mode)
+        let takeoverConfig = HumanTakeoverConfig(pointerTolerance: PointerTolerance(
+            storedValue: defaults.object(forKey: PointerTolerance.defaultsKey)
+        ))
+        let detector = mode == .drive ? HumanTakeoverDetector(revoking: gate, config: takeoverConfig) { [weak self, weak gate] event in
+            guard let gate else { return }
+            Task { @MainActor in
+                guard let self, self.authority === gate else { return }
+                self.emergencyStop(reason: event.kind == .monitorUnavailable
+                    ? "Drive stopped because input monitoring failed" : "Drive stopped by human input",
+                    takeover: event.kind != .monitorUnavailable)
+            }
+        } : nil
+        detector?.arm(initialCursor: CGEvent(source: nil)?.location)
+        guard gate.admit(detector: detector) else {
+            detector?.stopLiveMonitor()
+            throw BrainProtocolError.invalidEnvelope("Drive requires an active input monitor. Check Input Monitoring permission.")
+        }
+        authority = gate
+        takeoverDetector = detector
+        defer {
+            if authority === gate && connection == nil {
+                gate.revoke()
+                detector?.stopLiveMonitor()
+                takeoverDetector = nil
+                authority = nil
+            }
+        }
+
+        if autoStart, let repoRoot = brainRoot ?? Self.locateRepoRoot() {
+            let plan = try BrainProcessManager.makeLaunchPlan(
+                repoRoot: repoRoot,
+                host: "127.0.0.1",
+                port: port,
+                providerChain: providerChain,
+                maxSpendUSD: maxSpendUSD,
+                localOnly: localOnly,
+                pythonExecutable: pythonExecutable,
+                subscriptionAllowCloud: subscription,
+                subscriptionAllowFallback: subscription && fallback != nil,
+                subscriptionProviderBilling: subscription && preferred?.providerSpec ==
+                    preferences.effective.providerManagedPlannerModel
+                    ? preferred?.routeID : nil
+            )
+            let brainAlreadyRunning = await processManager.isRunning
+            let activePlan = await processManager.activePlan
+            if needsManagedLaunch(running: brainAlreadyRunning, active: activePlan, requested: plan) {
+                try Task.checkCancellation()
+                try await processManager.start(plan: plan, secrets: keychain)
+                try Task.checkCancellation()
+                requiresFreshSetupPlan = false
+            }
+        }
+        let ownerToken = await processManager.ownerToken
+
+        try Task.checkCancellation()
+        guard !requiresFreshSetupPlan, let ownerToken, !ownerToken.isEmpty, let plan = await processManager.activePlan,
+              plan.providerChain == providerChain, plan.localOnly == localOnly else {
+            throw BrainProtocolError.invalidEnvelope("Start Canopy's authenticated local brain")
+        }
+        guard gate.isActive else { throw CancellationError() }
+        let conn = BrainConnection(url: plan.websocketURL, ownerToken: ownerToken, authority: gate)
+        let deadline = ContinuousClock.now + .seconds(6)
+        while true {
+            try Task.checkCancellation()
+            guard gate.isActive, await processManager.isRunning else {
+                throw BrainProtocolError.invalidEnvelope("Local brain stopped before it was ready")
+            }
+            do {
+                let revoked = drivePause.revoked
+                try await conn.connect(
+                    mode: mode, driveConsent: driveConsent, confirmations: confirmations,
+                    reportTaskStarts: true, refreshVoice: true, lessons: !external, visualReview: !external,
+                    micAuthorized: micEnabled,
+                    screenAuthorized: screenCaptureEnabled, maxSpendUSD: maxSpendUSD,
+                    localOnly: localOnly, integrationMode: integrationMode,
+                    expectedRouteDigest: expectedDigest, expectedProviders: providerChain.split(separator: ",").map(String.init),
+                    trackReservations: !localOnly, revokedTasks: revoked
+                )
+                drivePause.acknowledge(revoked)
+                guard drivePause.revoked.isEmpty else {
+                    await conn.stopAndDisconnect()
+                    throw CancellationError()
+                }
+                break
+            } catch {
+                let failure = error as NSError
+                let warmingUp = (failure.domain == NSURLErrorDomain &&
+                    [NSURLErrorCannotConnectToHost, NSURLErrorNetworkConnectionLost].contains(failure.code)) ||
+                    (failure.domain == NSPOSIXErrorDomain &&
+                     [Int(ECONNREFUSED), Int(ENOTCONN)].contains(failure.code))
+                guard warmingUp, ContinuousClock.now < deadline else { throw error }
+                try await Task.sleep(for: .milliseconds(120))
+            }
+        }
+        let handshake = await conn.routeHandshake
+        let supportsSwitch = await conn.supportsPlannerSwitch
+        guard gate.isActive, !Task.isCancelled else {
+            await conn.stopAndDisconnect()
+            throw CancellationError()
+        }
+        if maxSpendUSD == savedCap, expectedDigest == nil, !providerChain.isEmpty, providerChain == requested,
+           let digest = handshake?.routeDigest, !digest.isEmpty {
+            preferences.update {
+                if separatePair { $0.pairedRouteDigest = digest }
+                else { $0.savedRouteDigest = digest }
+            }
+        }
+        // A synchronous preferences observer can stop this connection during digest persistence.
+        guard canInstallConnection(gate), routeRefusal == nil, plannerRoutes.providers == routes.providers,
+              preferences.effective.maxSpendUSD >= savedCap else {
+            await conn.stopAndDisconnect()
+            throw CancellationError()
+        }
+        recordConnectedProviders(handshake?.providers ?? [])
+        connectionOffsetUSD = offset
+        self.maxUSD = min(savedCap, previousSpendUSD + offset + (handshake?.maxSpendUSD ?? maxSpendUSD))
+        executor = DesktopActionExecutor(ownerToken: ownerToken, authority: gate)
+        connectedMode = mode
+        self.connection = conn
+        plannerSwitchSupported = supportsSwitch && !external && integrationMode == .canopyUsesPlanner
+        self.connectionState = .connected
+
+        if mode != .drive && defaults === UserDefaults.standard {
+            inputDriver.installDoubleEscapeMonitor { [weak self] in
+                self?.emergencyStop(reason: "Emergency Stop (Esc×2)")
+            }
+        }
+
+        let stream = await conn.eventStream()
+        guard connection === conn, !Task.isCancelled else { return }
+        eventLoopTask?.cancel()
+        eventLoopTask = Task { @MainActor [weak self] in
+            for await event in stream {
+                guard let self, self.connection === conn, !Task.isCancelled else { break }
+                await self.handleServerEvent(event)
+            }
+        }
+    }
+}
