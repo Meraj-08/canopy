@@ -97,16 +97,20 @@ struct OnboardingStateTests {
 struct OnboardingWordsTests {
     private let choice = Example.plan("codex", "ChatGPT plan (Codex)", "OpenAI", .signedIn)
 
-    @Test func typedTaskNeedsAnExplicitModeWhenBothAreAvailable() {
+    @Test func firstTaskDefaultsToActAndNeedsTextBeforeStart() {
         var draft = OnboardingDraft()
-        #expect(draft.mode == nil)
-        draft.text = "Open Finder"
+        #expect(draft.mode == .act)
+        #expect(draft.text.isEmpty)
         #expect(draft.request(hasModel: true) == nil)
-        #expect(draft.request(hasModel: false)?.mode == .act)
+        draft.text = "  \n"
+        #expect(draft.request(hasModel: false) == nil)
+        draft.text = " Open Finder "
+        #expect(draft.request(hasModel: true) == .init(text: "Open Finder", mode: .act))
         draft.mode = .guide
         #expect(draft.request(hasModel: true)?.mode == .guide)
-        #expect(draft.request(hasModel: false) == nil)
+        #expect(draft.request(hasModel: false)?.mode == .act)
         #expect(OnboardingDraft(.act).request(hasModel: true) == .act)
+        #expect(OnboardingDraft(.guide).request(hasModel: true) == .guide)
     }
 
     @Test func awaitingStopConfirmationRemainsInProgress() {

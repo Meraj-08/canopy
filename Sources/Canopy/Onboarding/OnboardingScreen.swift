@@ -147,19 +147,17 @@ struct OnboardingTask: Equatable {
 /// Only a complete request can leave the view.
 struct OnboardingDraft {
     var text: String
-    var mode: PipMode?
+    var mode: PipMode
 
     init(_ request: OnboardingRequest? = nil) {
         text = request?.text ?? ""
-        mode = request?.mode
+        mode = request?.mode ?? .act
     }
 
     func request(hasModel: Bool) -> OnboardingRequest? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        if !hasModel && mode == nil { return .init(text: trimmed, mode: .act) }
-        guard let mode, mode == .act || (mode == .guide && hasModel) else { return nil }
-        return .init(text: trimmed, mode: mode)
+        return .init(text: trimmed, mode: hasModel ? mode : .act)
     }
 }
 

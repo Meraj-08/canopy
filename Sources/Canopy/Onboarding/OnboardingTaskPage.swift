@@ -51,14 +51,9 @@ struct OnboardingTaskPage: View {
                 Text("Your task").font(.canopyHeadline).foregroundStyle(.canopyText).accessibilityHidden(true)
                 Spacer()
                 if task.hasModel {
-                    SegmentPicker<PipMode?>("Mode", selection: $draft.mode, options: [
+                    SegmentPicker("Mode", selection: $draft.mode, options: [
                         .init(.act, "Act", symbol: "bolt.fill"), .init(.guide, "Guide", symbol: "hand.point.up.left.fill")
                     ])
-                    .onKeyPress(keys: [.leftArrow, .rightArrow]) { key in
-                        guard draft.mode == nil else { return .ignored }
-                        draft.mode = key.key == .leftArrow ? .act : .guide
-                        return .handled
-                    }
                 }
             }
             .padding(.horizontal, 2)
@@ -66,10 +61,6 @@ struct OnboardingTaskPage: View {
                 .lineLimit(1...3)
                 .focused($fieldFocused)
                 .canopyField(isFocused: fieldFocused)
-            if task.hasModel && draft.mode == nil && !draft.text.isEmpty {
-                Text("Choose Act to have Pip do it, or Guide to follow along.")
-                    .font(.canopyCallout).foregroundStyle(.canopyTextSecondary)
-            }
             if !task.hasModel {
                 Text("Without a model, Pip follows direct commands, like “open Safari”.")
                     .font(.canopyCallout).foregroundStyle(.canopyTextSecondary)
