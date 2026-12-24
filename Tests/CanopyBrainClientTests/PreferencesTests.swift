@@ -1,0 +1,205 @@
+import Foundation
+import Testing
+@testable import CanopyBrainClient
+
+@MainActor
+struct PreferencesTests {
+    private func isolated(_ run: (UserDefaults) throws -> Void) throws {
+        let name = "CanopyPreferencesTests." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        try run(defaults)
+    }
+
+    @Test func freshAndCompletedAreMonotone() throws {
+        try isolated { defaults in
+            let store = Preferences(defaults: defaults)
+            #expect(store.value.step == .meet)
+            #expect(store.value.localOnly && !store.value.driveConsent && !store.value.subscriptionAllowCloud)
+            #expect(store.value.providerChain.isEmpty)
+            #expect(Preferences(defaults: defaults).value == store.value)
+            #expect(store.update { $0.step = .finished })
+            #expect(store.update { $0.step = .meet })
+            #expect(store.value.step == .finished)
+            #expect(defaults.bool(forKey: "canopy.setup.completed"))
+        }
+    }
+
+    @Test func completedWinsOverStaleDraft() throws {
+        try isolated { defaults in
+            defaults.set(true, forKey: "canopy.setup.completed")
+            defaults.set(Data("unreadable".utf8), forKey: "canopy.setup.draft.v1")
+            let store = Preferences(defaults: defaults)
+            #expect(store.value.step == .finished)
+            #expect(defaults.data(forKey: Preferences.key) != nil)
+            #expect(defaults.object(forKey: "canopy.setup.draft.v1") == nil)
+        }
+    }
+
+    @Test func proposalsDoNotGrantAuthority() throws {
+        try isolated { defaults in
+            struct Draft: Encodable {
+                let autoResume = true
+                let page = "permissions"
+                let localOnly = false
+                let cap = 3.0
+                let routes = [RouteRole: RoleRouteConfiguration]()
+                let inputs = InputModalityPreferences(inputAuthorityOptIn: true)
+                let unknown = "unsaved-draft-marker"
+            }
+            let data = try JSONEncoder().encode(Draft())
+            defaults.set(data, forKey: "canopy.setup.draft.v1")
+            let store = Preferences(defaults: defaults)
+            #expect(store.value.step == .permissions && store.value.draft?.inputs.inputAuthorityOptIn == true)
+            #expect(store.value.localOnly && !store.value.driveConsent)
+            let saved = try #require(defaults.data(forKey: Preferences.key))
+            #expect(!String(decoding: saved, as: UTF8.self).contains("unsaved-draft-marker"))
+            #expect(Preferences(defaults: defaults).value.draft == store.value.draft)
+        }
+    }
+
+    @Test func legacyModelsAndPriorUse() throws {
+        for (chain, kept) in [("fake:demo", ""), ("missing:model,local:backup", ""), ("local:real", "local:real")] {
+            try isolated { defaults in
+                defaults.set(chain, forKey: "canopy.providerChain")
+                let store = Preferences(defaults: defaults, modelExists: { !$0.hasPrefix("missing:") })
+                #expect(store.value.providerChain == kept)
+                #expect(store.value.localOnly && !store.value.driveConsent)
+                #expect(store.value.step == .finished)
+            }
+        }
+    }
+
+    @Test func missingSelectionNeverPromotesEarlierRoutes() throws {
+        for preferred in ["fake:demo", "invalid", "missing:model"] {
+            for chain in ["openai:x", "ollama:x", "ollama:x,openai:y"] {
+                try isolated { defaults in
+                    defaults.set(preferred, forKey: "canopy.preferredPlannerModel")
+                    defaults.set(chain, forKey: "canopy.providerChain")
+                    defaults.set("openai:y", forKey: "canopy.plannerFallback")
+                    defaults.set("stale", forKey: "canopy.savedRouteDigest")
+                    defaults.set(false, forKey: "canopy.localOnly")
+                    let store = Preferences(defaults: defaults, modelExists: { !$0.hasPrefix("missing:") })
+                    for record in [store.value, Preferences(defaults: defaults).value] {
+                        #expect(record.providerChain.isEmpty && record.preferredPlannerModel == nil)
+                        #expect(record.plannerFallback == nil && record.savedRouteDigest == nil)
+                    }
+                    #expect(defaults.string(forKey: "canopy.providerChain") == "")
+                    #expect(defaults.object(forKey: "canopy.preferredPlannerModel") == nil)
+                    #expect(defaults.object(forKey: "canopy.plannerFallback") == nil)
+                    #expect(defaults.object(forKey: "canopy.savedRouteDigest") == nil)
+                }
+            }
+        }
+    }
+
+    @Test func unreadableAndFutureRecordsStayIntact() throws {
+        for raw in ["broken", "{\"version\":3}"] {
+            try isolated { defaults in
+                let data = Data(raw.utf8)
+                defaults.set(data, forKey: Preferences.key)
+                defaults.set(data, forKey: "canopy.setup.draft.v1")
+                let store = Preferences(defaults: defaults)
+                #expect(store.unreadable)
+                let changed = store.update { $0.driveConsent = true }
+                #expect(!changed)
+                #expect(defaults.data(forKey: Preferences.key) == data)
+                #expect(defaults.data(forKey: "canopy.setup.draft.v1") == data)
+                #expect(store.startFresh())
+                #expect(!store.unreadable && !store.value.driveConsent && store.value.localOnly)
+            }
+        }
+    }
+
+    @Test func unrelatedSaveCannotRestoreRevokedAccess() throws {
+        try isolated { defaults in
+            defaults.set(true, forKey: "canopy.driveConsent")
+            defaults.set(false, forKey: "canopy.localOnly")
+            defaults.set(true, forKey: "canopy.subscriptionAllowCloud")
+            let store = Preferences(defaults: defaults)
+            defaults.set(false, forKey: "canopy.driveConsent")
+            defaults.set(true, forKey: "canopy.localOnly")
+            #expect(store.update { $0.maxSpendUSD = 1 })
+            #expect(!store.value.driveConsent && store.value.localOnly && !store.value.subscriptionAllowCloud)
+            #expect(!defaults.bool(forKey: "canopy.driveConsent"))
+        }
+    }
+
+    @Test func restartRespectsRevocationBeforeRecordingCompletion() throws {
+        try isolated { defaults in
+            let store = Preferences(defaults: defaults)
+            #expect(store.update { $0.localOnly = false; $0.driveConsent = true; $0.subscriptionAllowCloud = true })
+            defaults.removeObject(forKey: "canopy.localOnly")
+            defaults.set(false, forKey: "canopy.driveConsent")
+            defaults.set(true, forKey: "canopy.setup.completed")
+            let loaded = Preferences(defaults: defaults)
+            #expect(loaded.value.step == .finished && loaded.value.localOnly)
+            #expect(!loaded.value.driveConsent && !loaded.value.subscriptionAllowCloud)
+        }
+    }
+
+    @Test func unrelatedSaveCannotRestoreAnOldBillingAgreement() throws {
+        try isolated { defaults in
+            let store = Preferences(defaults: defaults)
+            let accepted = store.update {
+                $0.localOnly = false
+                $0.subscriptionAllowCloud = true
+                $0.preferredPlannerModel = "codex-acp:fixture"
+                $0.providerManagedPlannerModel = $0.preferredPlannerModel
+            }
+            #expect(accepted && store.value.providerManagedPlannerModel != nil)
+            defaults.removeObject(forKey: "canopy.providerManagedPlannerModel")
+            #expect(store.update { $0.maxSpendUSD = 1 })
+            #expect(Preferences(defaults: defaults).value.providerManagedPlannerModel == nil)
+            #expect(defaults.object(forKey: "canopy.providerManagedPlannerModel") == nil)
+        }
+    }
+
+    @Test func staleWriterCannotRestoreConsent() throws {
+        try isolated { defaults in
+            let first = Preferences(defaults: defaults)
+            let second = Preferences(defaults: defaults)
+            #expect(first.update { $0.localOnly = true })
+            let changed = second.update { $0.localOnly = false }
+            #expect(!changed)
+            #expect(Preferences(defaults: defaults).value.localOnly)
+        }
+    }
+
+    @Test func retiredPrimaryIsRememberedButNeverReplaced() throws {
+        for key in ["canopy.preferredPlannerModel", "canopy.providerChain"] {
+            try isolated { defaults in
+                defaults.set("vendor:Retired", forKey: key)
+                defaults.set("ollama:backup", forKey: "canopy.plannerFallback")
+                let store = Preferences(defaults: defaults, modelExists: { $0 != "vendor:Retired" })
+                #expect(store.value.retiredModel == "Retired")
+                #expect(store.value.preferredPlannerModel == nil && store.value.providerChain.isEmpty)
+                #expect(store.value.plannerFallback == nil)
+                #expect(Preferences(defaults: defaults).value == store.value)
+            }
+        }
+    }
+
+    @Test func malformedLegacyChoicesAreNotCoercedToGrants() throws {
+        for key in ["canopy.localOnly", "canopy.driveConsent", "canopy.setup.draft.v1"] {
+            try isolated { defaults in
+                defaults.set("yes", forKey: key)
+                let store = Preferences(defaults: defaults)
+                #expect(store.unreadable && store.value.localOnly && !store.value.driveConsent)
+                #expect(defaults.object(forKey: Preferences.key) == nil)
+                #expect(defaults.string(forKey: key) == "yes")
+            }
+        }
+    }
+
+    @Test func keptOnlineChoiceDoesNotGrantCloudAccess() throws {
+        try isolated { defaults in
+            defaults.set("openai:kept", forKey: "canopy.preferredPlannerModel")
+            defaults.set(true, forKey: "canopy.subscriptionAllowCloud")
+            let store = Preferences(defaults: defaults)
+            #expect(store.value.preferredPlannerModel == "openai:kept")
+            #expect(store.value.localOnly && !store.value.subscriptionAllowCloud)
+            #expect(!store.value.driveConsent)
+        }
+    }
+}
