@@ -103,7 +103,7 @@ extension LiveSessionController {
             self.readGate.beginTask(alreadyRead: self.agentMayHaveRead(pending.id))
             let target = self.foreground()
             self.targetBundle = target?.bundle
-            guard self.canStart(self.activeMode, target: target) else { self.declineExternal(); return }
+            guard self.canStart(self.activeMode, target: target) else { self.declineExternal(reason: self.statusLine); return }
             self.start(text, mode: self.activeMode, target: target, notes: nil)
         }
     }
@@ -111,14 +111,14 @@ extension LiveSessionController {
     /// A page the agent read earlier may have written this request.
     private func agentMayHaveRead(_ task: UUID) -> Bool { goalPort?.agentMayHaveRead(task) ?? true }
 
-    private func declineExternal() {
+    private func declineExternal(reason: String? = nil) {
         pendingApproval = nil
         takeoverDetector?.setReviewWindow(nil)
         reviewPanel.dismiss()
         release(stopped: true)
         isRunning = false
-        taskView.state = .ended(.stopped)
-        statusLine = "Paired client request stopped"
+        taskView.state = .ended(reason.map(TaskEnd.notPossible) ?? .stopped)
+        statusLine = reason ?? "Paired client request stopped"
         companion.finishTask(status: "stopped", text: statusLine, listening: isLiveStreaming)
     }
 

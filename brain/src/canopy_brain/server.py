@@ -1670,6 +1670,9 @@ class CanopyBrainServer:
                 if (len(self.owner_token) >= 32 and self.host in LOOPBACK_HOSTS
                         and isinstance(requested, list) and "planner.model.switch" in requested):
                     reply["capabilities"].append("planner.model.switch")
+                if (self.host in LOOPBACK_HOSTS and isinstance(requested, list)
+                        and "budget.reserve.v1" in requested):
+                    reply["capabilities"].append("budget.reserve.v1")
                 # No verified Live route currently supports the required written-only
                 # output. Shared media remains available only to injected fixtures.
                 if (self.realtime_hints_connector is not None and not local_only and self.host in LOOPBACK_HOSTS
@@ -1735,6 +1738,19 @@ class CanopyBrainServer:
         async def emit(kind: str, data: dict[str, Any]) -> None:
             sid = session.session_id if session else None
             await websocket.send(Envelope(kind, data, session=sid).to_json())
+
+        # No paid submission until the authenticated owner has recorded its
+        # upper bound. A disconnected or stopped client cannot release a later call.
+        pending_spend: dict[str, asyncio.Event] = {}
+
+        async def record_spend(committed: float) -> None:
+            key = str(uuid.uuid4())
+            recorded = pending_spend[key] = asyncio.Event()
+            try:
+                await emit("budget.reserve", {"request_id": key, "committed_usd": committed})
+                await asyncio.wait_for(recorded.wait(), timeout=5)
+            finally:
+                pending_spend.pop(key, None)
 
         async def emit_hint(event: RealtimeHintEvent) -> None:
             if hints is None or session.stopped:
@@ -2349,6 +2365,9 @@ class CanopyBrainServer:
                     switch_enabled = "planner.model.switch" in reply["capabilities"]
                     hints_enabled = HINTS_CAPABILITY in reply["capabilities"]
                     text_only_hints = TEXT_HINT_CAPABILITY in reply["capabilities"]
+                    if "budget.reserve.v1" in reply["capabilities"]:
+                        session.budget.require_recorded_spend = True
+                        session.router.record_spend = record_spend
                     if switch_enabled:
                         session.router.before_planner_turn = apply_model_switch
                         session.router.on_planner_success = planner_active
@@ -2392,7 +2411,11 @@ class CanopyBrainServer:
                     voice.supersede()
                     if preparation and env.type in ("planner.model.switch", "ax.invalidated"):
                         await interrupt()
-                if env.type == "planner.model.switch":
+                if env.type == "budget.recorded":
+                    key = env.data.get("request_id")
+                    if env.session == session.session_id and isinstance(key, str) and key in pending_spend:
+                        pending_spend[key].set()
+                elif env.type == "planner.model.switch":
                     await request_model_switch(env)
                 elif env.type == "confirm.reply":
                     if (env.session != session.session_id or not session.review

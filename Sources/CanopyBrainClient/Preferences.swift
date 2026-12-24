@@ -47,10 +47,63 @@ public final class Preferences: ObservableObject {
         public var preferredPlannerModel: String?
         public var retiredModel: String?
         public var needsRouteSelection: Bool?
+        fileprivate var confirmedCompanies: [String]?
+
+        public var plannerRoutes: PlannerRoutes { PlannerRoutes(self) }
         public var plannerFallback: String?
         public var providerManagedPlannerModel: String?
         public var savedRouteDigest: String?
+        public var pairedRouteDigest: String?
         public init() {}
+    }
+
+    /// Both launch paths and the consent prompt use this same set of destinations.
+    public struct PlannerRoutes: Sendable {
+        public let preferred: PlannerModelSelection?
+        public let fallback: PlannerModelSelection?
+        public let personal: [String]
+        public let paired: [String]
+        public let providers: [String]
+        public let companies: [String]?
+        public let confirmed: Bool
+
+        public static func local(_ spec: String) -> Bool {
+            guard let model = PlannerModelSelection(providerSpec: spec) else { return false }
+            return ["ollama", "lmstudio", "vllm"].contains(model.routeID)
+        }
+
+        public func route(pairedRequest: Bool, useFallback: Bool = true) -> [String] {
+            if pairedRequest { return paired }
+            if !useFallback, let preferred { return [preferred.providerSpec] }
+            return personal
+        }
+
+        fileprivate init(_ record: Record) {
+            preferred = record.integration == BrainIntegrationMode.canopyUsesPlanner.rawValue
+                ? record.preferredPlannerModel.flatMap(PlannerModelSelection.init(providerSpec:)) : nil
+            fallback = record.plannerFallback.flatMap(PlannerModelSelection.init(providerSpec:))
+            paired = record.providerChain.split(separator: ",").map(String.init)
+            let own = preferred == nil ? paired : [preferred?.providerSpec, fallback?.providerSpec].compactMap { $0 }
+            personal = own
+            providers = own + paired.filter { !own.contains($0) }
+            let names = ["openai": "OpenAI", "codex-acp": "OpenAI", "anthropic": "Anthropic",
+                         "gemini": "Google", "antigravity-acp": "Google", "grok-acp": "xAI"]
+            var found: [String] = []
+            for spec in providers where !Self.local(spec) {
+                guard let model = PlannerModelSelection(providerSpec: spec), let name = names[model.routeID] else {
+                    companies = nil
+                    confirmed = false
+                    return
+                }
+                if !found.contains(name) { found.append(name) }
+            }
+            companies = found
+            // A previous prompt could omit paired recipients. Never infer their consent.
+            let legacy = own.prefix(1).compactMap {
+                PlannerModelSelection(providerSpec: $0).flatMap { names[$0.routeID] }
+            }
+            confirmed = !record.localOnly && Set(found).isSubset(of: record.confirmedCompanies ?? legacy)
+        }
     }
 
     @Published public private(set) var value = Record()
@@ -80,7 +133,7 @@ public final class Preferences: ObservableObject {
                 unreadable = true
                 return
             }
-            if record != value || (hasDraft && record.step != .finished) {
+            if (!record.localOnly && !record.plannerRoutes.confirmed) || record != value || (hasDraft && record.step != .finished) {
                 if !save(record, consumingDraft: record.step != .finished) { unreadable = true }
             } else {
                 repairRestrictions(record)
@@ -199,7 +252,7 @@ public final class Preferences: ObservableObject {
         }
         if old.providerChain != record.providerChain || old.preferredPlannerModel != record.preferredPlannerModel ||
             old.plannerFallback != record.plannerFallback {
-            record.savedRouteDigest = nil
+            record.savedRouteDigest = nil; record.pairedRouteDigest = nil
         }
         if !record.subscriptionAllowCloud || record.providerManagedPlannerModel != record.preferredPlannerModel {
             record.providerManagedPlannerModel = nil
@@ -235,7 +288,8 @@ public final class Preferences: ObservableObject {
         if !record.confirmations { defaults.set(false, forKey: "canopy.confirmations") }
         if !record.subscriptionAllowCloud { defaults.set(false, forKey: "canopy.subscriptionAllowCloud") }
         if record.providerManagedPlannerModel == nil { defaults.removeObject(forKey: "canopy.providerManagedPlannerModel") }
-        if defaults.double(forKey: "canopy.maxSpendUSD") > record.maxSpendUSD {
+        let oldCap = defaults.object(forKey: "canopy.maxSpendUSD") as? Double ?? 2
+        if oldCap > record.maxSpendUSD {
             defaults.set(record.maxSpendUSD, forKey: "canopy.maxSpendUSD")
         }
     }
@@ -244,7 +298,7 @@ public final class Preferences: ObservableObject {
         let cap = defaults.double(forKey: "canopy.maxSpendUSD")
         if cap > 0 && cap < next.maxSpendUSD {
             next.maxSpendUSD = cap
-            next.savedRouteDigest = nil
+            next.savedRouteDigest = nil; next.pairedRouteDigest = nil
         }
         let legacyRoutes = defaults.data(forKey: FirstRunSetupModel.roleRoutesDefaultsKey)
         let routesChanged = legacyRoutes != next.savedRoutes
@@ -266,12 +320,12 @@ public final class Preferences: ObservableObject {
             next.preferredPlannerModel = nil
             next.plannerFallback = nil
             next.savedRoutes = nil
-            next.savedRouteDigest = nil
+            next.savedRouteDigest = nil; next.pairedRouteDigest = nil
             next.localOnly = true
         }
         // Older settings surfaces may still revoke access between saves.
         // Never let an unrelated preference update restore an old grant.
-        if !next.localOnly && Self.localOnly(defaults) { next.localOnly = true; next.savedRouteDigest = nil }
+        if !next.localOnly && Self.localOnly(defaults) { next.localOnly = true; next.savedRouteDigest = nil; next.pairedRouteDigest = nil }
         if !defaults.bool(forKey: "canopy.driveConsent") { next.driveConsent = false }
         if next.localOnly || !defaults.bool(forKey: "canopy.subscriptionAllowCloud") {
             next.subscriptionAllowCloud = false
@@ -291,11 +345,18 @@ public final class Preferences: ObservableObject {
         change(&next)
         if value.step == .finished || defaults.bool(forKey: Self.completedKey) { next.step = .finished }
         if next.step == .finished { next.draft = nil }
+        if !value.localOnly && !next.localOnly {
+            let previous = Set(value.plannerRoutes.companies ?? [])
+            if next.plannerRoutes.companies.map({ !Set($0).isSubset(of: previous) }) ?? true {
+                next.localOnly = true
+            }
+        }
         if !next.providerChain.isEmpty || next.preferredPlannerModel != nil { next.needsRouteSelection = nil }
         if next.providerChain != value.providerChain || next.preferredPlannerModel != value.preferredPlannerModel ||
+            next.plannerFallback != value.plannerFallback ||
             next.localOnly != value.localOnly || next.maxSpendUSD != value.maxSpendUSD ||
             next.integration != value.integration || next.subscriptionAllowCloud != value.subscriptionAllowCloud {
-            next.savedRouteDigest = nil
+            next.savedRouteDigest = nil; next.pairedRouteDigest = nil
         }
         if next.localOnly { next.subscriptionAllowCloud = false }
         return save(next)
@@ -313,10 +374,24 @@ public final class Preferences: ObservableObject {
         var record = incoming
         if record.localOnly { record.subscriptionAllowCloud = false }
         normalizeModels(&record)
+        if record.localOnly {
+            record.confirmedCompanies = nil
+        } else if saved != nil && value.localOnly {
+            guard let names = record.plannerRoutes.companies else { return false }
+            record.confirmedCompanies = names
+        } else if !record.plannerRoutes.confirmed {
+            record.localOnly = true
+            record.subscriptionAllowCloud = false
+            record.providerManagedPlannerModel = nil
+            record.savedRouteDigest = nil; record.pairedRouteDigest = nil
+        }
         guard Self.valid(record) else { return false }
         guard record.revision < Int.max - 1 else { return false }
         record.revision += 1
         guard let data = try? JSONEncoder().encode(record) else { return false }
+        // Revoke before committing, including when the next launch is an older build.
+        // A failed commit can leave a restriction in place, never a new grant.
+        repairRestrictions(record)
         defaults.set(data, forKey: Self.key)
         guard let read = defaults.data(forKey: Self.key), read == data,
               (try? JSONDecoder().decode(Record.self, from: read)) == record else { return false }
@@ -328,7 +403,6 @@ public final class Preferences: ObservableObject {
         defaults.set(record.cursorSpeed, forKey: "canopy.cursorSpeed")
         defaults.set(record.savedInputs, forKey: FirstRunSetupModel.inputPrefsDefaultsKey)
         defaults.set(record.savedRoutes, forKey: FirstRunSetupModel.roleRoutesDefaultsKey)
-        defaults.set(record.localOnly, forKey: "canopy.localOnly")
         defaults.set(record.driveConsent, forKey: "canopy.driveConsent")
         defaults.set(record.confirmations, forKey: "canopy.confirmations")
         defaults.set(record.subscriptionAllowCloud, forKey: "canopy.subscriptionAllowCloud")
@@ -339,6 +413,7 @@ public final class Preferences: ObservableObject {
         defaults.set(record.plannerFallback, forKey: "canopy.plannerFallback")
         defaults.set(record.providerManagedPlannerModel, forKey: "canopy.providerManagedPlannerModel")
         defaults.set(record.savedRouteDigest, forKey: "canopy.savedRouteDigest")
+        defaults.set(record.localOnly, forKey: "canopy.localOnly")
         value = record
         unreadable = false
         return true
