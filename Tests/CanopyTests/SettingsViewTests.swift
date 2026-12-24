@@ -117,11 +117,36 @@ struct SettingsViewTests {
         data.active = plan
         data.alternative = key.id
         #expect(data.recipients == [plan.company, key.company].compactMap { $0 }.reduce(into: []) { if !$0.contains($1) { $0.append($1) } })
+        // Old saved settings: an on-device main model with an online backup still names the backup's company.
         data.active = local
+        #expect(data.recipients == [key.company].compactMap { $0 })
+        data.alternative = nil
         #expect(data.recipients.isEmpty)
         data.localOnly = true
         data.active = plan
         #expect(data.recipients.isEmpty)
+    }
+
+    @Test func connectionFailureMakesNoDeliveryClaim() {
+        var row = plan
+        row.state = .blocked(.offline)
+        let text = settings.status(row)
+        #expect(text.contains("Couldn’t reach") && text.contains("try again"))
+        for state in [ModelState.blocked(.modelRetired("Old")), .blocked(.priceUnknown), .blocked(.offline)] {
+            row.state = state
+            #expect(!settings.status(row).lowercased().contains("sent"))
+        }
+    }
+
+    @Test func nextTaskNoteOnlyForChoicesNotAlreadyInForce() {
+        var data = settings
+        data.taskRunning = true
+        for page in SettingsScreen.Page.allCases {
+            #expect(data.showsNextTaskNote(on: page) == [.model, .privacy, .safety].contains(page))
+        }
+        #expect(!data.showsNextTaskNote(on: .history) && !data.showsNextTaskNote(on: .general))
+        data.taskRunning = false
+        #expect(!data.showsNextTaskNote(on: .model))
     }
 
     @Test func sharingIsSeparateAndOffByDefault() {
@@ -239,15 +264,28 @@ struct SettingsViewTests {
         let exhausted = ModelRow(id: "gemini", name: "Gemini plan", company: "Google", state: .blocked(.planUsedUp(resets: nil)))
         data.discovery = .results([signedOut, exhausted])
         try render(data, .model, "repair", .light)
+        var hindi = settings
+        hindi.localOnly = false
+        hindi.active = plan
+        hindi.discovery = .results([local, plan, key])
+        hindi.eligible.insert(key.id)
+        hindi.connected = hindi.eligible
+        hindi.alternative = key.id
+        hindi.notes = ["टेक्स्ट एडिटर", "मेल"]
+        hindi.taskRunning = true
+        for look in RenderSupport.Look.both {
+            try render(hindi, .privacy, "privacy-two-companies-hindi-notes", look, tall: true)
+            try render(hindi, .model, "model-backup-next-task", look)
+        }
         data.permissions[.accessibility] = .waiting("सिस्टम सेटिंग्स खोलें और कैनोपी को इस कंप्यूटर के ऐप्स इस्तेमाल करने की अनुमति दें।")
         try render(data, .general, "waiting", .init(dark: true, highContrast: true, reduceTransparency: true))
     }
 
     private func render(_ data: SettingsContent, _ page: SettingsScreen.Page, _ name: String,
-                        _ look: RenderSupport.Look) throws {
+                        _ look: RenderSupport.Look, tall: Bool = false) throws {
         let screen = SettingsScreen(content: .constant(data), page: page, send: { _ in Issue.record("Unexpected action") },
                                     saveKey: { _, _ in Issue.record("Unexpected save") })
-        let image = try RenderSupport.image(of: screen, size: Theme.Size.settings, look: look)
+        let image = try RenderSupport.image(of: screen, size: tall ? CGSize(width: Theme.Size.settings.width, height: 1700) : Theme.Size.settings, look: look)
         #expect(RenderSupport.colourCount(image, step: 15) > 10)
         try RenderSupport.save(image, "settings-\(name)-\(look.name)")
     }

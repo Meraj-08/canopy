@@ -64,13 +64,19 @@ struct SettingsContent {
 
     /// Companies that may receive tasks: the chosen model's and, if set, its online backup's.
     var recipients: [String] {
-        guard !localOnly, let active, active.company != nil else { return [] }
+        guard !localOnly, let active else { return [] }
         let backup = alternative.flatMap { id in rows.first { $0.id == id } }
         var companies: [String] = []
         for company in [active.company, backup?.company] {
             if let company, !companies.contains(company) { companies.append(company) }
         }
         return companies
+    }
+
+    /// Only choices that are not already in force: the model and the sharing and safety choices.
+    /// Removing a plan, and history, voice, general and advanced changes, apply at once or stay on this Mac.
+    func showsNextTaskNote(on page: SettingsScreen.Page) -> Bool {
+        taskRunning && [.model, .privacy, .safety].contains(page)
     }
 
     var rows: [ModelRow] {
@@ -113,6 +119,7 @@ struct SettingsScreen: View {
     let saveKey: (String, String) -> Void
     @KitState var page: Page? = .general
     @KitState var keyCompany: String?
+    @KitState var droppedBackup: String?
     @KitState var decision: ModelRow?
     enum Removal {
         case history, notes, keys, key(String)
@@ -181,8 +188,13 @@ struct SettingsScreen: View {
                             }
                             if page == .voice { Tag("Early", tone: .accent) }
                         }
-                        if content.taskRunning && page != .history {
+                        if content.showsNextTaskNote(on: page ?? .general) {
                             Text("Applies to your next task").foregroundStyle(.canopyTextSecondary)
+                        }
+                        if let name = droppedBackup, page == .model {
+                            MessageCard("Online backup turned off",
+                                        message: "\(name) was removed as a backup, because the model you chose stays on this Mac.",
+                                        symbol: "desktopcomputer")
                         }
                         switch page ?? .general {
                         case .general: general

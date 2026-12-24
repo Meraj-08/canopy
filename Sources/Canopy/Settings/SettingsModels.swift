@@ -124,7 +124,14 @@ extension SettingsScreen {
                     } else if content.canChoose(row) {
                         Button("Use") {
                             if row.company != nil { decision = row }
-                            else { send(.use(row, shareText: false, creditNotice: nil)) }
+                            else {
+                                if let backup = content.rows.first(where: { $0.id == content.alternative }), backup.company != nil {
+                                    droppedBackup = backup.company
+                                    content.alternative = nil
+                                    send(.alternative(nil))
+                                } else { droppedBackup = nil }
+                                send(.use(row, shareText: false, creditNotice: nil))
+                            }
                         }.accessibilityLabel("Use \(row.name)")
                     } else {
                         Button("Check again") { send(.refresh) }.accessibilityLabel("Check \(row.name) again")
