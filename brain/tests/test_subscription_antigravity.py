@@ -235,6 +235,15 @@ def _standard_agy_handler(
 
 
 class AntigravitySubscriptionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_usage_timeout_is_distinct(self):
+        async def slow(argv, env, timeout):
+            self.assertEqual(timeout, 30.0)
+            raise SubscriptionError("timeout", "Timed out")
+        adapter = AntigravitySubscriptionAdapter(command_runner=slow)
+        with self.assertRaises(SubscriptionError) as error:
+            await adapter._probe_usage("fake", {})
+        self.assertEqual(error.exception.code, "timeout")
+
     def test_official_docs_and_login_plans(self):
         self.assertEqual(ROUTE_ID, "antigravity-acp")
         self.assertTrue(all(url.startswith("https://antigravity.google/docs/") for url in OFFICIAL_DOCS))

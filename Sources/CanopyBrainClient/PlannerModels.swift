@@ -116,7 +116,7 @@ public enum PlannerProviderUtility {
             let deadline = DispatchWorkItem {
                 if process.isRunning { process.terminate() }
             }
-            DispatchQueue.global().asyncAfter(deadline: .now() + (action == .login ? 300 : 30), execute: deadline)
+            DispatchQueue.global().asyncAfter(deadline: .now() + (action == .login ? 300 : (routeID == "antigravity-acp" ? 55 : 30)), execute: deadline)
             defer { deadline.cancel() }
             let data = output.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()

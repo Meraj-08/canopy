@@ -351,7 +351,7 @@ async def _default_command_runner(
             proc.kill()
         with suppress(Exception):
             await asyncio.wait_for(proc.wait(), timeout=2.0)
-        raise SubscriptionError("unavailable", "Antigravity CLI command timed out.") from None
+        raise SubscriptionError("timeout", "Antigravity CLI command timed out.") from None
     return (
         int(proc.returncode if proc.returncode is not None else 1),
         stdout_b.decode("utf-8", errors="replace"),
@@ -1146,9 +1146,13 @@ class AntigravitySubscriptionAdapter:
             rc, stdout, stderr = await self._command_runner(
                 (binary, "usage", "--json"),
                 env,
-                min(self._timeout, 10.0),
+                30.0,
             )
-        except (SubscriptionError, OSError):
+        except SubscriptionError as exc:
+            if exc.code == "timeout":
+                raise
+            return None
+        except OSError:
             return None
 
         combined = f"{stdout}\n{stderr}"
