@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from .commands import Command, CommandKind as K, CommandParseError, GENERAL_STEPS, REVIEWED_GESTURES, parse_command
 from .decider import direct_only
 from .instant import DirectRequest
+from .instant_shortcuts import browser_request
 from .dispatch import DispatchCertainty
 from .goal_check import (advance_step, task_steps, layout_complete, activation_targets, activation_verdict, allows_textedit_creation,
                          document_insertion, document_readback_matches, goal_activation_requirement,
@@ -107,7 +108,8 @@ def sent_summary(count: int) -> str:
 
 CHALLENGE = re.compile(r"\b((?:re|h)?captcha|(?:verify|confirm) (?:that )?you(?:['’]re| are) (?:a )?human|"
                        r"checking your browser|human verification|security challenge|i['’]m not a robot)\b"
-                       r"|आप इंसान हैं|मैं रोबोट नहीं", re.I)
+                       r"|आप इंसान हैं|आप मानव हैं|मैं रोबोट नहीं|मानव सत्यापन"
+                       r"|\b(?:verify your humanity|i am not a robot|prove you are human|aap insaan hain)\b", re.I)
 ALLOWED = {K.OPEN, K.NEW_DOCUMENT, K.MOVE_WINDOW, K.MAXIMIZE, K.MINIMIZE, K.FOCUS, K.AX_SET,
            K.TYPE, K.SCROLL, K.AX_PRESS, K.CLICK, K.VISUAL_CLICK, K.INSPECT, K.VERIFY,
            K.MENU, K.SELECT, K.PRESS, K.DRAG, K.WAIT, K.PIXEL_CLICK, *REVIEWED_GESTURES}
@@ -677,6 +679,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     return finish("stopped", "Stopped")
                 if challenge_visible(session.elements):
                     return finish("handoff", "Complete human verification before continuing")
+                # A foreground type command cannot address an earlier document by identity.
+                if (browser := browser_request(goal)) and browser[0] == "copy":
+                    return finish("handoff", "I can't verify the original document here. I haven't typed anything.")
                 if blocker := session.is_visual_turn_blocked():
                     return finish("blocked", f"Capture blocked: {blocker}")
                 app = session.active_app

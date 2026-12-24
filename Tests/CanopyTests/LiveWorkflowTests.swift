@@ -124,13 +124,18 @@ struct LiveWorkflowTests {
                           "handlesExternalEvents", "kAEGetURL"] {
             #expect(!all.contains(forbidden), "Retired entry point: \(forbidden)")
         }
-        #expect(all.components(separatedBy: "LiveSessionController(preferences: preferences)").count == 2)
+        #expect(all.components(separatedBy: "LiveSessionController(").count == 2)
+        #expect(all.contains("LiveSessionController(preferences: preferences, modelExists: RetiredModels.exists)"))
         #expect(!all.contains(".sendCommand("))
-        // The menu bar submits through the connected panel, not CanopyApp.
-        #expect(all.components(separatedBy: ".submitDraft(").count == 4)
+        // The menu bar and command panel submit through ConnectedPanel. Onboarding keeps its own preview submit.
+        let submitters = ["WorkspaceView.swift", "CanopyHUD.swift", "Onboarding/OnboardingHost.swift",
+                          "Panel/ConnectedPanel.swift"]
         #expect(sources["CanopyApp.swift"]?.contains(".submitDraft(") == false)
-        #expect(sources["Panel/ConnectedPanel.swift"]?.components(separatedBy: ".submitDraft(").count == 2)
-        for file in ["WorkspaceView.swift", "CanopyHUD.swift"] {
+        #expect(sources["CanopyApp.swift"]?.contains("openHistory: openHistory") == true)
+        #expect(sources["CanopyApp.swift"]?.contains("openHistory: openWorkspace") == false)
+        #expect(sources["CanopyAppDelegate.swift"]?.contains("self?.openHistory()") == true)
+        #expect(all.components(separatedBy: ".submitDraft(").count == submitters.count + 1)
+        for file in submitters {
             #expect(sources[file]?.components(separatedBy: ".submitDraft(").count == 2)
         }
         let controller = try #require(sources["LiveSessionController.swift"])

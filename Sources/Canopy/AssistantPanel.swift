@@ -9,6 +9,7 @@ final class AssistantPanelController: NSObject, ObservableObject {
 
     private let liveSession: LiveSessionController
     private let openWorkspace: () -> Void
+    private let openHistory: () -> Void
     private let openSetup: () -> Void
     private let openSettings: () -> Void
     private var panel: AssistantPanel?
@@ -32,9 +33,11 @@ final class AssistantPanelController: NSObject, ObservableObject {
     private var lastDockOrigin: CGPoint?
 
     init(liveSession: LiveSessionController, openWorkspace: @escaping () -> Void,
-         openSetup: @escaping () -> Void, openSettings: @escaping () -> Void) {
+         openHistory: @escaping () -> Void, openSetup: @escaping () -> Void,
+         openSettings: @escaping () -> Void) {
         self.liveSession = liveSession
         self.openWorkspace = openWorkspace
+        self.openHistory = openHistory
         self.openSetup = openSetup
         self.openSettings = openSettings
     }
@@ -281,6 +284,9 @@ final class AssistantPanelController: NSObject, ObservableObject {
                          liveSession: liveSession, openWorkspace: { [weak self] in
             self?.setExpanded(false)
             self?.openWorkspace()
+        }, openHistory: { [weak self] in
+            self?.setExpanded(false)
+            self?.openHistory()
         }, openSetup: openSetup, openSettings: openSettings, hideAssistant: { [weak self] in self?.hide() })
     }
 
@@ -383,6 +389,7 @@ private struct AssistantHUDHost: View {
     var setExpanded: @MainActor @Sendable (Bool) -> Void
     var liveSession: LiveSessionController
     var openWorkspace: () -> Void
+    var openHistory: () -> Void
     var openSetup: () -> Void
     var openSettings: () -> Void
     var hideAssistant: () -> Void
@@ -392,7 +399,8 @@ private struct AssistantHUDHost: View {
         CanopyHUD(liveSession: liveSession, expanded: Binding(
             get: { state.expanded }, set: { setExpanded($0) }
         ), openWorkspace: openWorkspace, openSettings: openSettings, editor: state.editor,
-           hideAssistant: hideAssistant, openSetup: openSetup, maximumExpandedSize: state.maximumExpandedSize)
+           hideAssistant: hideAssistant, openSetup: openSetup, openHistory: openHistory,
+           maximumExpandedSize: state.maximumExpandedSize)
     }
 }
 

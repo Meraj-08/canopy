@@ -52,6 +52,7 @@ extension LiveSessionController {
         lessonControlPending = false
         lesson = nil
         lessonRevision = nil
+        overlayController.guideOutline = nil
         authority?.setLessonWaiting(false, detector: takeoverDetector)
     }
 
@@ -115,15 +116,25 @@ extension LiveSessionController {
         }
         guard lessonMouse != nil else { return emergencyStop(reason: "Click monitoring is unavailable") }
         if !renewal { limitLessonTurn(seconds: 90) }
+        let removeObserver = boundTarget.flatMap { target in
+            PipWatchFocus.install(pid: target.pid, observeElement: false, guidance: true) { [weak self] in
+                guard let self, self.waitingForLessonClick, self.lesson?.sample == sample else { return }
+                self.overlayController.refreshTarget()
+            }
+        }
         lessonWatch = Task { [weak self] in
+            defer { removeObserver?() }
             let refresh = ContinuousClock.now + .seconds(4)
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
                 guard let self, self.connection === conn, self.waitingForLessonClick else { return }
                 guard self.targetIsCurrent, self.guidanceObservationIsCurrent() else {
                     return self.emergencyStop(reason: "The active window changed. Return to the original window to continue.")
                 }
-                if .now >= refresh || !self.lessonTargetCurrent(sample) || !self.lessonCueCurrent(sample) {
+                if .now >= refresh || self.lesson?.refreshRequested == true ||
+                    !self.lessonTargetCurrent(sample) || !self.lessonCueCurrent(sample) {
+                    self.overlayController.clearGuidance()
+                    self.lesson?.refreshRequested = false
                     // Renew only after a fresh AX scan of the exact same control.
                     guard let executor = self.executor, let target = self.boundTarget,
                           let observation = executor.observe(matching: target, adaptiveLesson: sample.workflow != .photoshop),
@@ -150,6 +161,9 @@ extension LiveSessionController {
                           self.overlayController.showGuidePip(nearAXFrame: updated.frame, revision: revision, caption: updated.cue)
                     else { return self.emergencyStop(reason: "The control changed or is no longer visible. Check the current window.") }
                     self.lessonRevision = revision
+                    self.statusLine = updated.waitingMessage
+                    self.companion.transition(to: .guiding, text: self.statusLine)
+                    self.overlayController.update(annotations: [], companion: self.companion)
                     self.waitForLessonClick(updated, renewal: true)
                     return
                 }
@@ -158,8 +172,11 @@ extension LiveSessionController {
     }
 
     func requestLessonHandoff() {
-        guard let conn = connection, canHandoffLesson, let sample = lesson?.sample,
-              lessonTargetCurrent(sample), guidanceObservationIsCurrent(), lessonCueCurrent(sample) else { return }
+        guard let conn = connection, canHandoffLesson, let sample = lesson?.sample else { return }
+        guard lessonTargetCurrent(sample), guidanceObservationIsCurrent(), lessonCueCurrent(sample) else {
+            overlayController.clearGuidance()
+            return emergencyStop(reason: "The control changed before handoff. Check the window and try again.")
+        }
         guard driveLessonEnabled else {
             statusLine = "Enable Drive consent and confirmations in Settings before handing over."
             return
@@ -234,7 +251,7 @@ extension LiveSessionController {
                   workflow == .photoshop || (foreground() == target &&
                       (!start.handoff || (workflow.allowsReviewedPress && activeMode == .drive && grant != nil))),
                   lesson == nil || start.lesson_id == lesson?.id,
-                  start.origin != "voice" || (micEnabled && isLiveStreaming) else { return stop() }
+                  start.origin != "voice" || (activeMode != .guide && micEnabled && isLiveStreaming) else { return stop() }
             if lesson == nil {
                 guard !start.handoff, start.origin != "check",
                       (start.origin == "resume") == (lessonResume != nil) else { return stop() }
@@ -359,6 +376,11 @@ extension LiveSessionController {
                 lessonResume = nil
                 requestLessonHandoff()
                 return
+            }
+            if activeMode == .guide {
+                overlayController.guideOutline = { rect, label, size in
+                    AnyView(GuideOutlineView(target: .init(rect: rect, label: label), canvasSize: size))
+                }
             }
             let showedCue = overlayController.showGuidePip(nearAXFrame: sample.frame, revision: revision,
                                                            phase: done ? .verified : .waitingForClick,

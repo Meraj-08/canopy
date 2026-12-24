@@ -8,6 +8,7 @@ reversible View menu item. Key chords and URLs are not invented here.
 from __future__ import annotations
 
 import math
+import re
 import shlex
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -70,6 +71,10 @@ _SCROLL_BIT = {
 }
 _ZOOM = {
     "zoom in": ("en", 1),
+    "enlarge results": ("en", 1),
+    "make the results bigger": ("en", 1),
+    "नतीजे बड़े करो": ("hi", 1),
+    "results bade karo": ("hi-Latn", 1),
     "zoom out": ("en", -1),
     "ज़ूम इन": ("hi", 1),
     "ज़ूम आउट": ("hi", -1),
@@ -403,3 +408,32 @@ def _time(value: object) -> float | None:
     if not math.isfinite(number):
         return None
     return number
+
+
+_BROWSER_REQUESTS = {
+    "copy": (r'(?:copy|write) "([^"]+)" from (?:this|the) page (?:to|into) (?:the |my )?original document',
+             r'पेज से "([^"]+)" मूल दस्तावेज़ में लिखो',
+             r'page se "([^"]+)" original document mein likho'),
+    "open": (r'open local page "([^"]+)"', r'लोकल पेज "([^"]+)" खोलो', r'local page "([^"]+)" kholo'),
+    "search": (r'(?:search for|find) "([^"]+)"', r'"([^"]+)" खोजो', r'"([^"]+)" search karo'),
+    "follow": (r'(?:follow|open) (?:the )?result "([^"]+)"', r'नतीजा "([^"]+)" खोलो',
+               r'result "([^"]+)" kholo'),
+    "back": (r'(?:go )?back', 'वापस जाओ', 'wapas jao'),
+    "zoom": tuple(phrase for phrase, (_, step) in _ZOOM.items() if step > 0),
+    "weather": ('read the weather', 'मौसम बताओ', 'mausam batao'),
+    "traffic": ('read the traffic', 'ट्रैफ़िक बताओ', 'traffic batao'),
+}
+
+
+def browser_request(request: str) -> tuple[str, str] | None:
+    """Match one user instruction without parsing page text or a planner reply."""
+    if len(request) > 512 or request.splitlines() != [request]:
+        return None
+    for action, patterns in _BROWSER_REQUESTS.items():
+        for pattern in patterns:
+            if match := re.fullmatch(pattern, request.strip(), re.I):
+                value = match[1] if match.groups() else ""
+                if match.groups() and not value.strip():
+                    return None
+                return action, value
+    return None
