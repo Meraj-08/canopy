@@ -66,6 +66,9 @@ final class ModelConnections: ObservableObject {
     private var states: [String: ModelState] = [:]
     /// Exact models the user agreed to since this app was opened. Used only for Try again.
     private var agreed: Set<String> = []
+    // The helper prices at most 512 input and 64 output tokens for the
+    // fixed check. Enforce a one-cent ceiling even if catalog prices rise.
+    private static let replyLimitUSD = 0.01
     private var retryPurpose: [String: Purpose] = [:]
     private var lookup: (id: UUID, task: Task<Void, Never>)?
     private var check: (id: UUID, row: String, task: Task<Void, Never>)?
@@ -226,13 +229,13 @@ final class ModelConnections: ObservableObject {
             }
             guard !Task.isCancelled, self?.check?.id == token else { return }
             let left = session.remainingAllowance
-            let hold = entry.kind == .key ? left : 0
+            let hold = entry.kind == .key ? min(left, Self.replyLimitUSD) : 0
             session.replyReservationsUSD += hold
             let result: Result<Double, Error>
             do {
                 try Task.checkCancellation()
                 guard entry.kind != .key || left > 0 else { throw ModelReplyCheckError.rejected("budget_exceeded") }
-                result = .success(try await checks.reply(from: model, localOnly: localOnly, remainingUSD: left))
+                result = .success(try await checks.reply(from: model, localOnly: localOnly, remainingUSD: entry.kind == .key ? hold : left))
             } catch { result = .failure(error) }
             session.replyReservationsUSD = max(0, session.replyReservationsUSD - hold)
             // A stopped check may still have cost something.
@@ -282,6 +285,12 @@ final class ModelConnections: ObservableObject {
 
     func retry(_ id: String) {
         use(id, agreed: false, as: retryPurpose[id] ?? .main)
+    }
+
+    func cancelBackupCheck() {
+        guard let check, retryPurpose[check.row] == .backup else { return }
+        agreed.remove(check.row)
+        stopCheck()
     }
 
     func cancelOnlineChecks() {

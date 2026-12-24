@@ -501,6 +501,47 @@ struct StartupTests {
         }
     }
 
+    @Test func clearingBackupDiscardsLateReplacement() async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            await run.connections.look().value
+            let main = "gemini:gemini-4-carbon", backup = "openai:gpt-6-luna"
+            await run.connections.use(main, agreed: true)?.value
+            await run.connections.use("ollama:qwen3-vl:8b", agreed: true, as: .backup)?.value
+            try #require(run.session.plannerFallback != nil)
+            mac.checks.pauseNextReply()
+            defer { mac.checks.releaseReply() }
+            let replacement = try #require(run.connections.use(backup, agreed: true, as: .backup))
+            try #require(await until { mac.checks.isWaiting })
+            run.settings.send(.alternative(nil))
+            #expect(replacement.isCancelled && !run.connections.canRetry(backup))
+            mac.checks.releaseReply()
+            await replacement.value
+            #expect(run.session.preferredPlannerModel?.providerSpec == main)
+            #expect(run.session.plannerFallback == nil && mac.launch().session.plannerFallback == nil)
+        }
+    }
+
+    @Test func taskCanReserveWhileReplyIsPending() async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            await run.connections.look().value
+            mac.checks.pauseNextReply()
+            defer { mac.checks.releaseReply() }
+            let check = try #require(run.connections.use("openai:gpt-6-luna", agreed: true))
+            try #require(await until { mac.checks.isWaiting })
+            let session = run.session
+            #expect(mac.checks.budgets == [0.01] && session.remainingAllowance == 1.99)
+            session.isRunning = true
+            await session.handleServerEvent(.budgetReservation(UUID(), committedUSD: 0.75))
+            #expect(session.isRunning && session.committedUSD == 0.75)
+            mac.checks.releaseReply()
+            await check.value
+            #expect(session.isRunning && session.remainingAllowance == 1.25)
+            session.isRunning = false
+        }
+    }
+
     @Test func localOnlyDiscardsALatePaidAnswer() async throws {
         try await mac { mac in
             let run = mac.launch()
@@ -508,21 +549,21 @@ struct StartupTests {
             run.settings.send(.localOnly(false))
             run.session.committedUSD = 0.5
             run.session.hintReservationsUSD = 0.25
-            mac.checks.answer = .success(0.25)
+            mac.checks.answer = .success(0.005)
             mac.checks.pauseNextReply()
             defer { mac.checks.releaseReply() }
             let id = "openai:gpt-6-luna"
             let task = try #require(run.connections.use(id, agreed: true))
             try #require(await until { mac.checks.isWaiting })
-            #expect(mac.checks.budgets == [1.25])
-            #expect(run.session.remainingAllowance == 0)
+            #expect(mac.checks.budgets == [0.01])
+            #expect(run.session.remainingAllowance == 1.24)
             run.settings.send(.localOnly(true))
             #expect(task.isCancelled && !run.connections.isChecking)
             mac.checks.releaseReply()
             await task.value
             #expect(run.session.plannerLocalOnly && run.session.preferredPlannerModel == nil)
             #expect(!run.connections.canRetry(id))
-            #expect(run.session.remainingAllowance == 1)
+            #expect(abs(run.session.remainingAllowance - 1.245) < 0.000001)
             #expect(mac.launch().session.plannerLocalOnly)
         }
     }
@@ -535,11 +576,12 @@ struct StartupTests {
             let check = try #require(run.connections.use("openai:gpt-6-luna", agreed: true))
             await settle()
             #expect(mac.checks.asked.isEmpty && run.session.replyReservationsUSD == 0)
-            await run.session.handleServerEvent(.budgetReservation(UUID(), committedUSD: 0.75))
-            #expect(run.session.isRunning && run.session.committedUSD == 0.75)
+            await run.session.handleServerEvent(.budgetReservation(UUID(), committedUSD: 1.995))
+            #expect(run.session.isRunning && run.session.committedUSD == 1.995)
             run.session.isRunning = false
             await check.value
-            #expect(mac.checks.budgets == [1.25])
+            try #require(mac.checks.budgets.count == 1)
+            #expect(abs(mac.checks.budgets[0] - 0.005) < 0.000001)
         }
     }
 
@@ -600,16 +642,16 @@ struct StartupTests {
         try await mac { mac in
             let run = mac.launch()
             await run.connections.look().value
-            mac.checks.answer = .success(0.5)
+            mac.checks.answer = .success(0.005)
             await run.connections.use("openai:gpt-6-luna", agreed: true)?.value
             let session = run.session
             session.connectionOffsetUSD = session.outsideTaskUSD
             session.isRunning = true
             let report = try #require(BrainServerEvent.parse(jsonString:
-                #"{"type":"budget.update","data":{"calls":1,"input_tokens":1,"output_tokens":1,"spent_usd":0.25,"max_usd":1.5,"remaining_usd":1.25}}"#))
+                #"{"type":"budget.update","data":{"calls":1,"input_tokens":1,"output_tokens":1,"spent_usd":0.25,"max_usd":1.995,"remaining_usd":1.745}}"#))
             await session.handleServerEvent(report)
-            #expect(session.remainingAllowance == 1.25)
-            await session.handleServerEvent(.budgetReservation(UUID(), committedUSD: 1.51))
+            #expect(abs(session.remainingAllowance - 1.745) < 0.000001)
+            await session.handleServerEvent(.budgetReservation(UUID(), committedUSD: 1.996))
             #expect(!session.isRunning && session.blocker == .chargesUnclear(canAccept: false))
         }
     }
@@ -618,13 +660,13 @@ struct StartupTests {
         await mac { mac in
             let run = mac.launch()
             await run.connections.look().value
-            mac.checks.answer = .success(0.5)
+            mac.checks.answer = .success(0.005)
             await run.connections.use("openai:gpt-6-luna", agreed: true)?.value
-            mac.checks.answer = .failure(ModelReplyCheckError.rejected("timeout", reservedUSD: 0.25))
+            mac.checks.answer = .failure(ModelReplyCheckError.rejected("timeout", reservedUSD: 0.0025))
             await run.connections.use("gemini:gemini-4-carbon", agreed: true)?.value
             await run.connections.use("gemini:gemini-4-carbon", agreed: false)?.value
-            #expect(mac.checks.budgets == [2, 1.5, 1.25])
-            #expect(run.session.remainingAllowance == 1)
+            #expect(mac.checks.budgets == [0.01, 0.01, 0.01])
+            #expect(abs(run.session.remainingAllowance - 1.99) < 0.000001)
         }
     }
 
@@ -768,6 +810,22 @@ struct StartupTests {
     }
 
     // MARK: Deleting
+
+    @Test func recoveryCleanupFailureStillClearsOpenHistory() async throws {
+        try await mac { mac in
+            let run = mac.launch(), store = run.session.conversations
+            let entry = try #require(store.begin(goal: "Old", mode: "guide"))
+            store.finish(entry, status: .completed)
+            let previous = mac.folder.appendingPathComponent("RunHistory/Previous History")
+            try Data().write(to: previous)
+            run.settings.send(.clearHistory)
+            #expect(run.settings.content.notice?.contains("recovery copies") == true)
+            #expect(store.conversations.isEmpty)
+            let next = try #require(store.begin(goal: "Next", mode: "guide"))
+            store.finish(next, status: .completed)
+            #expect(mac.launch().session.conversations.conversations.map(\.title) == ["Next"])
+        }
+    }
 
     @Test func deletingHistoryEmptiesTheOpenWindowsToo() async throws {
         try await mac { mac in

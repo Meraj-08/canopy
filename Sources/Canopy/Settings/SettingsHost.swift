@@ -278,6 +278,7 @@ final class SettingsHost: ObservableObject {
         case .getOllama: actions.openURL(ModelHelp.ollama)
         case .use(let row, _, _): connections.use(row.id, agreed: true)
         case .alternative(nil):
+            connections.cancelBackupCheck()
             if !session.saveBackupModel(nil) { notice = "Canopy couldn’t save this. Nothing was changed. Try again." }
             session.applyModelChangeWhenIdle()
         case .alternative(let row?):
@@ -313,12 +314,17 @@ final class SettingsHost: ObservableObject {
         do {
             notice = try removal.confirmPendingDeletion().message
             switch category {
-            case .history: session.conversations.savedHistoryWasDeleted()
+            case .history: break
             case .notes: session.appNotes.reload()
             case .keys: connections.keysWereDeleted()
             }
         } catch { notice = error.localizedDescription }
-        if category == .history { actions.historyChanged() }
+        if category == .history {
+            // Recovery copies can fail after live deletion. The store checks
+            // that the file is actually gone before discarding its snapshot.
+            session.conversations.savedHistoryWasDeleted()
+            actions.historyChanged()
+        }
         content.hasActivity = hasActivity()
     }
 
