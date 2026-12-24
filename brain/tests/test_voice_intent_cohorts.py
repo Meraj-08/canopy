@@ -192,6 +192,74 @@ class VoiceIntentSafetyTests(unittest.TestCase):
         self.assertIsNone(classify_utterance("Canopy, open Safari then open Mail.", WAKE).payload)
         self.assertIsNone(classify_utterance("Canopy, open Safari nahi.", WAKE).payload)
 
+    def test_trilingual_stop_correction_and_near_misses(self):
+        for text, lang in (
+            ("Stop!", "en"),
+            ("Stop stop", "en"),
+            ("Please stop recording now", "en"),
+            ("no, cancel the task", "en"),
+            ("no stop", "en"),
+            ("रुको!", "hi"),
+            ("रुको रुको", "hi"),
+            ("रुकिए", "hi"),
+            ("सुनना बंद करो", "hi"),
+            ("मैं संभालती हूँ", "hi"),
+            ("मैं संभालता हूं", "hi"),
+            ("मैं संभाल लूंगा", "hi"),
+            ("Roko!", "hinglish"),
+            ("Ruko ruko", "hinglish"),
+            ("Rukiye", "hinglish"),
+            ("Band kar do", "hinglish"),
+            ("Sunna band kar do", "hinglish"),
+            ("Chhodo", "hinglish"),
+            ("Main sambhalta hun", "hinglish"),
+            ("Nahi ruko", "hinglish"),
+            ("Canopy, band karo, Safari kholo", "hinglish"),
+        ):
+            with self.subTest(stop=text):
+                res = classify_utterance(text, UNKNOWN)
+                self.assertEqual(res.kind, Intent.URGENT_STOP)
+                self.assertEqual(res.language, lang)
+
+        for near_miss in (
+            "Don't stop now",
+            "Canopy, stop by the store",
+            "Tell them I will take it from here tomorrow",
+            "रोको मत",
+            "कैनोपी, रुको शब्द लिखो",
+            "Roko mat",
+            "Bus stop pe milna",
+            "Band karo aur Safari kholo",
+            "Stop, I said, is the word to type.",
+            "Stop, unlike save, is a short word.",
+            "Stop, open and close are the three labels.",
+            "Stop, open wide.",
+            "Band karo, Safari kholo.",
+        ):
+            with self.subTest(stop_near_miss=near_miss):
+                self.assertNotEqual(classify_utterance(near_miss, PUSH).kind, Intent.URGENT_STOP)
+
+        # Only explicit weekday replacements reach GOAL_CORRECTION; any other
+        # "no / actually / nahi ..." phrase asks for the full request in writing.
+        for text in (
+            "Canopy, no one is here.",
+            "Canopy, no, switch to Notes.",
+            "Canopy, no, just send it to Bob.",
+            "Canopy, no, now delete the file.",
+            "Canopy, nahi, file delete karo.",
+            "कैनोपी, नहीं, भेज दो।",
+            "Canopy, no, click Pay now.",
+            "Canopy, nahi, Notes mein likho.",
+            "No, thanks.",
+            "Actually I'm fine.",
+            "नहीं, ठीक है।",
+            "Nahi, theek hai.",
+        ):
+            with self.subTest(non_date_correction=text):
+                res = classify_utterance(text, ACTIVE)
+                self.assertEqual(res.kind, Intent.WRITTEN_CONFIRMATION)
+                self.assertIsNone(res.payload)
+
 
 if __name__ == "__main__":
     unittest.main()

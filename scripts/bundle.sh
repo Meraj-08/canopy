@@ -14,6 +14,9 @@ REQUIRE_PYTHON=0
 STAGE_BRAIN="${CANOPY_STAGE_BRAIN:-0}"
 CHECK_NOTARY=0
 VERIFY_MANIFEST=0
+CHECK_NO_MOCKS="${CANOPY_CHECK_NO_MOCKS:-0}"
+HOST_ARCH="${CANOPY_HOST_ARCH:-$(uname -m)}"
+MIN_FREE_MB="${CANOPY_MIN_FREE_MB:-1024}"
 ALLOW_DEV_PATHS=0
 PYTHON_RUNTIME_DIR="${CANOPY_PYTHON_RUNTIME_DIR:-}"
 SITE_PACKAGES_DIR="${CANOPY_SITE_PACKAGES_DIR:-}"
@@ -47,6 +50,8 @@ Options:
                         (env: CANOPY_STAGE_BRAIN=1).
   --verify-manifest     Verify Contents/Resources/runtime-manifest.json, SHA256SUMS, and hygiene.
   --check-notary        Run offline signing/hardened-runtime/timestamp/stapler/Gatekeeper gates.
+  --check-no-mocks      Fail if the built app or staged brain contains fake:demo defaults or mock/demo UI strings.
+  --target-arch <arch>  Expected host processor architecture (default: uname -m; env: CANOPY_HOST_ARCH).
   --allow-dev-paths     Allow machine-specific absolute paths during staging/hygiene checks
                         (local diagnostics only; never use for clean-Mac bundles).
   --whisper-helper-only Stage signed whisper-cli helper and license/manifest without ggml-base.bin.
@@ -115,6 +120,15 @@ while [[ $# -gt 0 ]]; do
         --check-notary)
             CHECK_NOTARY=1
             shift
+            ;;
+        --check-no-mocks)
+            CHECK_NO_MOCKS=1
+            shift
+            ;;
+        --target-arch)
+            [[ $# -ge 2 ]] || { echo "Missing value for --target-arch" >&2; exit 2; }
+            HOST_ARCH="$2"
+            shift 2
             ;;
         --allow-dev-paths)
             ALLOW_DEV_PATHS=1
@@ -507,6 +521,20 @@ validate_bundle_info_and_helpers() {
                 "Copy Resources/hindi.gbnf into Canopy.app/Contents/Resources/."
         fi
 
+        if [[ -s "$bundle/Contents/Resources/Freefall-LICENSE.txt" ]]; then
+            record_check "bundle_license_Canopy" "pass" "Bundled Freefall-LICENSE.txt notice present."
+        elif [[ "$CHECK_NO_MOCKS" -eq 1 ]]; then
+            record_check "bundle_license_Canopy" "fail" \
+                "Missing Contents/Resources/Freefall-LICENSE.txt in Canopy.app." \
+                "Copy Resources/Freefall-LICENSE.txt into Canopy.app/Contents/Resources/."
+        else
+            record_check "bundle_license_Canopy" "warn" \
+                "Missing Contents/Resources/Freefall-LICENSE.txt in Canopy.app." \
+                "Copy Resources/Freefall-LICENSE.txt into Canopy.app/Contents/Resources/."
+        fi
+
+        check_no_fixtures_and_mocks "$bundle"
+
         # Optional whisper helper consistency (no-voice, helper-only V04, or legacy pair)
         local w_bin="$bundle/Contents/MacOS/whisper-cli"
         local w_model="$bundle/Contents/Resources/ggml-base.bin"
@@ -542,6 +570,8 @@ validate_bundle_info_and_helpers() {
                 "Provide an executable whisper-cli (alone for helper-only, or with a readable non-empty ggml-base.bin for legacy pair), or remove both."
         fi
     fi
+
+    check_bundle_architecture "$bundle" "$name"
 
     inspect_bundle_signature "$bundle" "$name"
 
@@ -967,6 +997,237 @@ check_notary_gates() {
     fi
 }
 
+check_bundle_architecture() {
+    local bundle="$1" label="$2"
+    local arch_json
+    arch_json="$(/usr/bin/python3 - "$bundle" "$HOST_ARCH" <<'PY'
+import json, struct, sys
+from pathlib import Path
+
+bundle = Path(sys.argv[1])
+host_arch = sys.argv[2]
+
+def mach_o_archs(path: Path) -> list[str]:
+    if not path.is_file() or path.is_symlink():
+        return []
+    try:
+        raw = path.read_bytes()[:4096]
+    except OSError:
+        return []
+    if len(raw) < 8:
+        return []
+    magic_be, = struct.unpack(">I", raw[:4])
+    magic_le, = struct.unpack("<I", raw[:4])
+    cputypes = []
+    if magic_be in (0xCAFEBABE, 0xCAFEBABF):
+        nfat, = struct.unpack(">I", raw[4:8])
+        stride = 20 if magic_be == 0xCAFEBABE else 32
+        for i in range(min(nfat, 16)):
+            off = 8 + i * stride
+            if off + 4 <= len(raw):
+                ct, = struct.unpack(">i", raw[off:off+4])
+                cputypes.append(ct)
+    elif magic_le in (0xFEEDFACE, 0xFEEDFACF):
+        ct, = struct.unpack("<i", raw[4:8])
+        cputypes.append(ct)
+    elif magic_be in (0xFEEDFACE, 0xFEEDFACF):
+        ct, = struct.unpack(">i", raw[4:8])
+        cputypes.append(ct)
+    mapping = {0x0100000C: "arm64", 0x01000007: "x86_64"}
+    return [mapping.get(c, hex(c)) for c in cputypes]
+
+targets = [
+    ("main", bundle / "Contents" / "MacOS" / bundle.stem),
+    ("whisper_cli", bundle / "Contents" / "MacOS" / "whisper-cli"),
+    ("python", bundle / "Contents" / "Resources" / "python" / "bin" / "python3"),
+]
+mismatches = []
+checked = []
+for tag, p in targets:
+    archs = mach_o_archs(p)
+    if archs:
+        checked.append(f"{tag}={','.join(archs)}")
+        if host_arch not in archs:
+            mismatches.append(f"{p.name} ({', '.join(archs)})")
+
+print(json.dumps({"host": host_arch, "checked": checked, "mismatches": mismatches}))
+PY
+)"
+    local mismatch_msg checked_msg
+    mismatch_msg="$(/usr/bin/python3 -c 'import json,sys; print("; ".join(json.loads(sys.argv[1])["mismatches"]))' "$arch_json")"
+    checked_msg="$(/usr/bin/python3 -c 'import json,sys; print(", ".join(json.loads(sys.argv[1])["checked"]))' "$arch_json")"
+    if [[ -n "$mismatch_msg" ]]; then
+        record_check "bundle_arch_${label}" "fail" \
+            "Wrong processor type for ${label}: $mismatch_msg does not match host processor ($HOST_ARCH)." \
+            "Install or build a Canopy package matching $HOST_ARCH (Apple silicon arm64 vs Intel x86_64)."
+    elif [[ -n "$checked_msg" ]]; then
+        record_check "bundle_arch_${label}" "pass" \
+            "Processor architecture matches $HOST_ARCH ($checked_msg)."
+    fi
+}
+
+check_no_fixtures_and_mocks() {
+    local bundle="$1"
+    local scan_json
+    scan_json="$(/usr/bin/python3 - "$bundle" <<'PY'
+import ast, json, os, re, sys
+from pathlib import Path
+
+bundle = Path(sys.argv[1])
+contents = bundle / "Contents"
+macos_dir = contents / "MacOS"
+res_dir = contents / "Resources"
+
+fixture_hits = []
+mock_hits = []
+
+has_whisper_cli = (macos_dir / "whisper-cli").is_file()
+allowed_execs = {"Canopy", "whisper-cli"}
+if macos_dir.is_dir():
+    for entry in sorted(macos_dir.iterdir()):
+        if entry.name not in allowed_execs:
+            fixture_hits.append(f"unexpected executable in Contents/MacOS: {entry.name}")
+
+smoke_name = "Canopy" + "Smoke"
+live_smoke_name = "CanopyLive" + "Smoke"
+for root_entry in sorted(bundle.rglob("*")):
+    name = root_entry.name
+    if root_entry == bundle:
+        continue
+    if name.endswith(".xctest") or name in ("FieldNotes.app", f"{live_smoke_name}.app", f"{smoke_name}.app"):
+        fixture_hits.append(f"embedded test bundle: {root_entry.relative_to(bundle).as_posix()}")
+
+forbidden_dirs = {"tests", "fixtures", "benchmarks", "testdata", "__tests__", "test_fixtures"}
+if res_dir.is_dir():
+    for dirpath, dirnames, filenames in os.walk(res_dir):
+        dp = Path(dirpath)
+        for dname in dirnames:
+            if dname in forbidden_dirs:
+                fixture_hits.append(f"forbidden fixture dir: {(dp / dname).relative_to(bundle).as_posix()}")
+        for fname in filenames:
+            p = dp / fname
+            rel = p.relative_to(bundle).as_posix()
+            if (
+                fname == "benchmark_suite.py"
+                or fname.startswith(("test_", "fixture", "sample_", "sample-", smoke_name, live_smoke_name))
+                or fname.endswith("_test.py")
+                or fname in ("sample.json", "sample.txt", "sample.csv", "sample.md", "demo.py")
+                or (fname.endswith(".wav") and not (fname == "whisper-self-test.wav" and has_whisper_cli))
+            ):
+                fixture_hits.append(f"forbidden sample/fixture file: {rel}")
+
+# Scan Canopy binary printable strings passively (never executes the binary).
+main_bin = macos_dir / "Canopy"
+binary_mock_markers = [
+    "fake:demo",
+    "sample note",
+    "Dry run",
+    "Preview \u00b7 Dry run",
+    "Offline simulation",
+    "Built-in offline simulation",
+    "Check simulation mode",
+    "Demo on this Mac",
+    "Preview locally",
+]
+if main_bin.is_file():
+    try:
+        raw_bin = main_bin.read_bytes()
+        text_bin = raw_bin.decode("utf-8", errors="ignore")
+        for marker in binary_mock_markers:
+            if marker in text_bin:
+                mock_hits.append(f"Canopy binary contains mock/demo string: {marker!r}")
+    except OSError:
+        pass
+
+# Scan staged brain Python files for fake:demo defaults and simulation/sample UI markers.
+def has_non_guard_fake_demo(source_text):
+    try:
+        tree = ast.parse(source_text)
+    except SyntaxError:
+        return "fake:demo" in source_text.lower()
+    ignored = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if (
+                node.body
+                and isinstance(node.body[0], ast.Expr)
+                and isinstance(node.body[0].value, ast.Constant)
+                and isinstance(node.body[0].value.value, str)
+            ):
+                ignored.add(node.body[0].value)
+        elif isinstance(node, ast.Compare) and all(
+            isinstance(op, (ast.Eq, ast.NotEq, ast.In, ast.NotIn)) for op in node.ops
+        ):
+            for operand in [node.left, *node.comparators]:
+                if isinstance(operand, ast.Constant):
+                    ignored.add(operand)
+                elif isinstance(operand, (ast.Tuple, ast.List, ast.Set)):
+                    for elt in operand.elts:
+                        if isinstance(elt, ast.Constant):
+                            ignored.add(elt)
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and node not in ignored
+            and "fake:demo" in node.value.lower()
+        ):
+            return True
+    return False
+
+
+brain_dir = res_dir / "brain"
+brain_patterns = [
+    ("simulation_mcp", re.compile(r'Check simulation mode|Check simulation spend|"simulation"\s*:\s*True')),
+    ("dry_run_ui", re.compile(r'"Dry run"')),
+    ("sample_note_ui", re.compile(r'sample note', re.IGNORECASE)),
+]
+if brain_dir.is_dir():
+    for py in sorted(brain_dir.rglob("*.py")):
+        try:
+            txt = py.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        rel = py.relative_to(bundle).as_posix()
+        if has_non_guard_fake_demo(txt):
+            mock_hits.append(f"{rel} matches fake:demo")
+        for label, pat in brain_patterns:
+            if pat.search(txt):
+                mock_hits.append(f"{rel} matches {label}")
+
+print(json.dumps({
+    "fixture_hits": fixture_hits[:10],
+    "mock_hits": mock_hits[:10],
+}))
+PY
+)"
+    local f_msg m_msg
+    f_msg="$(/usr/bin/python3 -c 'import json,sys; print("; ".join(json.loads(sys.argv[1])["fixture_hits"]))' "$scan_json")"
+    m_msg="$(/usr/bin/python3 -c 'import json,sys; print("; ".join(json.loads(sys.argv[1])["mock_hits"]))' "$scan_json")"
+
+    if [[ -n "$f_msg" ]]; then
+        record_check "bundle_no_fixtures" "fail" \
+            "Built app contains test fixtures, sample data, or developer test binaries: $f_msg" \
+            "Strip all test fixtures, sample data, and smoke executables from Canopy.app."
+    else
+        record_check "bundle_no_fixtures" "pass" \
+            "No test fixtures, sample data, or developer test binaries found in Canopy.app."
+    fi
+
+    if [[ -n "$m_msg" ]]; then
+        local m_status="warn"
+        if [[ "$CHECK_NO_MOCKS" -eq 1 ]]; then
+            m_status="fail"
+        fi
+        record_check "bundle_no_mocks" "$m_status" \
+            "Built app still contains demo planner or mock/simulation strings: $m_msg" \
+            "Remove fake:demo defaults and mock/simulation UI strings before release (pass --check-no-mocks to enforce)."
+    else
+        record_check "bundle_no_mocks" "pass" \
+            "No fake:demo default or mock/simulation strings found in Canopy.app."
+    fi
+}
+
 verify_bundle_manifest() {
     local res_dir="$1"
     local stage_script="$SCRIPT_DIR/bundle-stage-runtime.sh"
@@ -976,7 +1237,7 @@ verify_bundle_manifest() {
             "Restore scripts/bundle-stage-runtime.sh with chmod +x."
         return 0
     fi
-    local args=(--dest "$res_dir" --verify-manifest --json)
+    local args=(--dest "$res_dir" --verify-manifest --target-arch "$HOST_ARCH" --json)
     if [[ "$ALLOW_DEV_PATHS" -eq 1 ]]; then
         args+=(--allow-dev-paths)
     fi
@@ -1009,6 +1270,20 @@ sign_nested_runtime_binaries() {
             sign_path "$bin_path"
         fi
     done < <(find "$py_dir" -type f \( -name '*.so' -o -name '*.dylib' -o -path '*/bin/*' \) -print0)
+}
+
+sign_nested_bundle_libraries() {
+    local bundle="$1"
+    local subdir
+    for subdir in "$bundle/Contents/Resources/whisper-libs" "$bundle/Contents/Frameworks"; do
+        [[ -d "$subdir" ]] || continue
+        local lib_path
+        while IFS= read -r -d '' lib_path; do
+            if file "$lib_path" 2>/dev/null | grep -q "Mach-O"; then
+                sign_path "$lib_path"
+            fi
+        done < <(find "$subdir" -type f \( -name '*.dylib' -o -name '*.so' \) -print0)
+    done
 }
 
 emit_report() {
@@ -1139,7 +1414,30 @@ run_verification() {
         record_check "usage_desc_accessibility_tcc" "warn" \
             "Accessibility (AX) has no Info.plist usage description key on macOS; runtime AXIsProcessTrusted() requires a user grant in System Settings > Privacy & Security > Accessibility." \
             "Pair Accessibility consent with a stable Developer ID signature so grants survive rebuilds/upgrades."
+        check_build_disk_space "$BUNDLE_DIR" || true
     fi
+}
+
+check_build_disk_space() {
+    local target_dir="$1"
+    local probe_dir="$target_dir"
+    while [[ ! -d "$probe_dir" && "$probe_dir" != "/" ]]; do
+        probe_dir="$(dirname "$probe_dir")"
+    done
+    local avail_mb=""
+    if [[ -n "${CANOPY_AVAILABLE_DISK_MB:-}" ]]; then
+        avail_mb="$CANOPY_AVAILABLE_DISK_MB"
+    else
+        avail_mb="$(df -Pm "$probe_dir" 2>/dev/null | awk 'NR==2 {print $4}')"
+    fi
+    if [[ "$avail_mb" =~ ^[0-9]+$ ]] && [[ "$avail_mb" -lt "$MIN_FREE_MB" ]]; then
+        record_check "build_disk_space" "fail" \
+            "Not enough free disk space to build Canopy.app (${avail_mb} MB free, need at least ${MIN_FREE_MB} MB)." \
+            "Free disk space on this Mac and retry the build."
+        return 1
+    fi
+    record_check "build_disk_space" "pass" \
+        "Sufficient free disk space (${avail_mb:-unknown} MB free, minimum ${MIN_FREE_MB} MB)."
 }
 
 if [[ "$MODE" == "verify-only" || "$MODE" == "dry-run" ]]; then
@@ -1150,6 +1448,7 @@ if [[ "$MODE" == "verify-only" || "$MODE" == "dry-run" ]]; then
 fi
 
 cd "$REPO_ROOT"
+check_build_disk_space "$BUNDLE_DIR" || { emit_report; exit 1; }
 classify_signing_identity "$SIGN_IDENTITY" "configured"
 swift build -c release
 bin="$(swift build -c release --show-bin-path)"
@@ -1187,6 +1486,7 @@ PLIST
                 --bundle-id "${BUNDLE_ID_PREFIX}.Canopy"
                 --bundle-version "0.1"
                 --signing-class "$SIGN_CLASS"
+                --target-arch "$HOST_ARCH"
             )
             if [[ -n "$PYTHON_RUNTIME_DIR" ]]; then
                 stage_args+=(--python-runtime "$PYTHON_RUNTIME_DIR")
@@ -1201,7 +1501,7 @@ PLIST
             fi
             "$SCRIPT_DIR/bundle-stage-runtime.sh" "${stage_args[@]}"
             sign_nested_runtime_binaries "$bundle/Contents/Resources/python"
-            refresh_args=(--dest "$bundle/Contents/Resources" --refresh-checksums)
+            refresh_args=(--dest "$bundle/Contents/Resources" --refresh-checksums --target-arch "$HOST_ARCH")
             if [[ "$ALLOW_DEV_PATHS" -eq 1 ]]; then
                 refresh_args+=(--allow-dev-paths)
             fi
@@ -1253,6 +1553,7 @@ PLIST
             fi
         fi
     fi
+    sign_nested_bundle_libraries "$bundle"
     sign_path "$bundle"
     codesign --verify --strict "$bundle"
 done

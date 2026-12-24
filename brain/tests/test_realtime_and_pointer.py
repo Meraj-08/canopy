@@ -117,11 +117,11 @@ class TestPointerAndGrounding(unittest.IsolatedAsyncioTestCase):
         # Secure field must NEVER be matched
         self.assertIsNone(await resolver.find("Password", elements=els))
 
-        # Fuzzy AX match resolves Apply -> #2 (center at 160, 218)
-        hit = await resolver.find("Apply", elements=els, role="AXButton")
+        self.assertIsNone(await resolver.find("Apply", elements=els[1:], role="AXButton"))
+        hit = await resolver.find("Apply Changes", elements=els[1:], role="AXButton")
         assert hit is not None
         self.assertEqual(hit.element_ref, 2)
-        self.assertEqual(hit.source, "ax_fuzzy")
+        self.assertEqual(hit.source, "ax_exact")
         self.assertTrue(resolver.is_coordinate_grounded(165, 220))
         self.assertFalse(resolver.is_coordinate_grounded(500, 500))
 

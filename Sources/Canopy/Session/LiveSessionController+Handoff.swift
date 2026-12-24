@@ -38,6 +38,11 @@ extension LiveSessionController {
                 else { self.declineExternal() }
             }
         )
+        port.observationConsent = pairedObservationConsent
+        port.prepareObservation = { [weak self] id, rawID, view in
+            guard let self else { throw PairedObservationRefusal.notAllowed }
+            return try await self.preparePairedObservation(id: id, rawID: rawID, view: view)
+        }
         goalPort = port
         return port
     }
@@ -87,6 +92,8 @@ extension LiveSessionController {
 
     private func confirmExternal(_ pending: ExecutionBroker.Grant, text: String) {
         discardPausedTask()
+        pairedObservationSteps = []
+        progressPrivate = conversations.isPrivate
         grant = pending
         isRunning = true
         taskView = TaskView(started: Date(), state: .asking)
@@ -105,6 +112,7 @@ extension LiveSessionController {
             let target = self.foreground()
             self.targetBundle = target?.bundle
             guard self.canStart(self.activeMode, target: target) else { self.declineExternal(reason: self.statusLine); return }
+            self.pairedObservationAllowsWindowlessTask = self.activeMode == .dryRun && target == nil
             self.start(text, mode: self.activeMode, target: target, notes: nil)
         }
     }
@@ -134,8 +142,14 @@ extension LiveSessionController {
     }
 
     func release(stopped: Bool) {
-        if let grant { ExecutionBroker.shared?.finish(grant, stopped: stopped) }
+        stopPairedObservationWindow()
+        if let grant {
+            goalPort?.cancelObservationReplies(task: grant.id)
+            ExecutionBroker.shared?.finish(grant, stopped: stopped)
+        }
         grant = nil
+        pairedObservationSteps = []
+        pairedObservationAllowsWindowlessTask = false
         if external { external = false; detachSession() }
     }
 }

@@ -297,5 +297,56 @@ assert_fail "DMG missing /Applications symlink fails verify-only" \
     env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=adhoc \
     "$DMG_SCRIPT" --verify-only --output "$DMG_NOLINK" --mode ad-hoc --json
 
+# 13. Low disk space fails cleanly before DMG creation.
+LOW_DMG_JSON="$(env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=adhoc CANOPY_AVAILABLE_DISK_MB=64 \
+    "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$TMP_ROOT/Canopy-lowdisk-adhoc.dmg" --mode ad-hoc --dry-run --json || true)"
+assert_ok "low disk space fails DMG preflight with clear message" \
+    /usr/bin/python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+by_id = {c["id"]: c for c in d["checks"]}
+assert by_id["dmg_disk_space"]["status"] == "fail", by_id
+assert "Not enough free disk space" in by_id["dmg_disk_space"]["message"], by_id
+' "$LOW_DMG_JSON"
+
+LOW_WORK_JSON="$(env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=adhoc \
+    CANOPY_WORK_AVAILABLE_DISK_MB=64 CANOPY_OUTPUT_AVAILABLE_DISK_MB=10000 \
+    "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$TMP_ROOT/Canopy-lowwork-adhoc.dmg" --mode ad-hoc --dry-run --json || true)"
+assert_ok "low disk space on DMG work volume fails preflight even when output volume has space" \
+    /usr/bin/python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+by_id = {c["id"]: c for c in d["checks"]}
+assert by_id["dmg_disk_space"]["status"] == "fail", by_id
+assert "work volume" in by_id["dmg_disk_space"]["message"], by_id
+' "$LOW_WORK_JSON"
+
+LOW_OUT_JSON="$(env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=adhoc \
+    CANOPY_WORK_AVAILABLE_DISK_MB=10000 CANOPY_OUTPUT_AVAILABLE_DISK_MB=64 \
+    "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$TMP_ROOT/Canopy-lowout-adhoc.dmg" --mode ad-hoc --dry-run --json || true)"
+assert_ok "low disk space on DMG output volume fails preflight independently" \
+    /usr/bin/python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+by_id = {c["id"]: c for c in d["checks"]}
+assert by_id["dmg_disk_space"]["status"] == "fail", by_id
+assert "output volume" in by_id["dmg_disk_space"]["message"], by_id
+' "$LOW_OUT_JSON"
+
+# 14. Real bundle.sh + stage verifier failure on python=true preserves valid JSON parsing in dmg.sh.
+B_BAD_PY_META="$TMP_ROOT/bundle-bad-py-meta"
+make_stub_bundle_dir "$B_BAD_PY_META" 1 1 none
+printf '{"schema_version": 1, "python": true}\n' > "$B_BAD_PY_META/Canopy.app/Contents/Resources/runtime-manifest.json"
+DMG_BAD_META_JSON="$("$DMG_SCRIPT" --bundle-dir "$B_BAD_PY_META" --output "$TMP_ROOT/Canopy-badmeta-adhoc.dmg" --mode ad-hoc --dry-run --json || true)"
+assert_ok "dmg.sh parses structured JSON failure cleanly when runtime-manifest has python=true" \
+    /usr/bin/python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["status"] == "fail", d
+by_id = {c["id"]: c for c in d["checks"]}
+assert by_id["source_bundle_verify"]["status"] == "fail", by_id
+assert "python" in by_id["source_bundle_verify"]["message"], by_id
+' "$DMG_BAD_META_JSON"
+
 echo "Offline DMG tests: $PASS passed, $FAIL failed"
 [[ "$FAIL" -eq 0 ]]
