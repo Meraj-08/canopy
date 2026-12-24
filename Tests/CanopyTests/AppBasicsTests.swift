@@ -271,8 +271,9 @@ struct AboutAndHelpContentTests {
         #expect(unconfirmedIDs.contains("canopy-license"))
         #expect(!content.helpTopics.isEmpty)
         #expect(!content.helpLinks.isEmpty)
-        let stopTopic = try? #require(content.helpTopics.first { $0.id == "stop" })
-        #expect(stopTopic?.details.contains { $0.contains("slow pointer movement does not") } == true)
+        #expect(content.helpTopics.first { $0.id == "stop" }?.details.contains {
+            $0.contains("slow pointer movement does not")
+        } == true)
     }
 
     @Test func readsBundledMetadataAndLicensesFromAppBundle() throws {
