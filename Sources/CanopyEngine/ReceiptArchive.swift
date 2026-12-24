@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -168,40 +169,117 @@ public final class ReceiptArchive {
     public struct ReadOnlySnapshot: Equatable, Sendable {
         public let unresolved: [UnresolvedEffectRecord]
         public let damagedLines: Int
+        fileprivate let revision: Data
+    }
+
+    private static func revision(_ data: Data?) -> Data {
+        Data(SHA256.hash(data: data ?? Data()))
     }
 
     public func readOnlySnapshot() throws -> ReadOnlySnapshot {
-        guard let dir = try folder(create: false) else { return ReadOnlySnapshot(unresolved: [], damagedLines: 0) }
+        guard let dir = try folder(create: false) else {
+            return ReadOnlySnapshot(unresolved: [], damagedLines: 0, revision: Self.revision(nil))
+        }
         defer { Darwin.close(dir) }
-        let loaded = try Self.readLoaded(dir)
-        return ReadOnlySnapshot(unresolved: loaded.effects.filter { !$0.reconciled }, damagedLines: loaded.badLines.count)
+        let raw = try Self.readRaw(dir)
+        let loaded = try raw.map { try Self.interpret($0.data) } ?? Loaded()
+        return ReadOnlySnapshot(unresolved: loaded.effects.filter { !$0.reconciled },
+                                damagedLines: loaded.badLines.count, revision: Self.revision(raw?.data))
     }
 
-    /// Keep the lock until the companion task file is removed. Restore the
-    /// original bytes on failure, and never quarantine a damaged record here.
-    public func clearHistory(removingTasks: () throws -> Void) throws -> Int {
+    // The existing private lock inode is never replaced. A nonempty lock holds
+    // a versioned intent, three SHA-256 fingerprints and a checksum, never text.
+    package enum ClearStage { case marked, archiveCleared, tasksCleared, restoring }
+    package func clearHistory(matching snapshot: ReadOnlySnapshot, taskRevision: Data,
+                              checkpoint: (ClearStage) throws -> Void = { _ in },
+                              removingTasks: () throws -> Void) throws -> Int {
+        guard taskRevision.count == 32 else { throw Failure.corrupt }
         guard let dir = try folder(create: false) else {
+            guard snapshot.revision == Self.revision(nil) else { throw Failure.busy }
             try removingTasks()
             return 0
         }
         defer { Darwin.close(dir) }
-        return try withLock(dir) {
-            guard let raw = try Self.readRaw(dir) else {
+        return try withHistoryLock(dir) { lock in
+            guard try Self.checkFile(lock).st_size == 0 else { throw Failure.busy }
+            let raw = try Self.readRaw(dir)
+            guard Self.revision(raw?.data) == snapshot.revision else { throw Failure.busy }
+            guard let raw else {
                 try removingTasks()
                 return 0
             }
             let loaded = try Self.interpret(raw.data)
             guard loaded.badLines.isEmpty else { throw Failure.corrupt }
-            let open = loaded.effects.filter { !$0.reconciled }
-            try Self.commit(Loaded(effects: open, original: raw.info), in: dir, force: true)
-            do {
-                try removingTasks()
-            } catch {
-                let current = try Self.readRaw(dir)?.info
-                try Self.replace(raw.data, in: dir, original: current)
+            let kept = Loaded(effects: loaded.effects.filter { !$0.reconciled }, original: raw.info)
+            let after = try Self.encodeLines(kept)
+            let body = Data("CH01".utf8) + taskRevision + snapshot.revision + Self.revision(after)
+            let handle = FileHandle(fileDescriptor: lock, closeOnDealloc: false)
+            try handle.write(contentsOf: body + Self.revision(body))
+            try handle.synchronize()
+            try checkpoint(.marked)
+            do { try Self.commit(kept, in: dir, force: true) }
+            catch {
+                try Self.finishClear(handle)
                 throw error
             }
-            return open.count
+            try checkpoint(.archiveCleared)
+            do { try removingTasks() }
+            catch {
+                try checkpoint(.restoring)
+                let current = try Self.readRaw(dir)
+                guard Self.revision(current?.data) == Self.revision(after) else { throw Failure.busy }
+                try Self.replace(raw.data, in: dir, original: current?.info)
+                try Self.finishClear(handle)
+                throw error
+            }
+            try checkpoint(.tasksCleared)
+            try Self.finishClear(handle)
+            return kept.effects.count
+        }
+    }
+
+    private static func finishClear(_ handle: FileHandle) throws {
+        try handle.truncate(atOffset: 0)
+        try handle.synchronize()
+    }
+
+    package func hasPendingClear() throws -> Bool {
+        guard let dir = try folder(create: false) else { return false }
+        defer { Darwin.close(dir) }
+        var info = stat()
+        guard fstatat(dir, ".lock", &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+            if errno == ENOENT { return false }
+            throw Failure.unavailable
+        }
+        guard info.st_mode & S_IFMT == S_IFREG else { throw Failure.unavailable }
+        return info.st_size != 0
+    }
+
+    /// Called before the store opens. Ordinary opens do not create a lock or write anything.
+    package func recoverHistory(taskRevision: () throws -> Data?, removingTasks: () throws -> Void) throws {
+        guard try hasPendingClear(), let dir = try folder(create: false) else { return }
+        defer { Darwin.close(dir) }
+        try withHistoryLock(dir) { lock in
+            let handle = FileHandle(fileDescriptor: lock, closeOnDealloc: false)
+            let size = try Self.checkFile(lock).st_size
+            guard size != 0 else { return }
+            guard size == 132, let data = try handle.read(upToCount: 132), data.count == 132,
+                  data.prefix(4) == Data("CH01".utf8),
+                  data.suffix(32) == Self.revision(data.prefix(100)) else { throw Failure.corrupt }
+            let tasks = try taskRevision()
+            guard tasks == nil || tasks == data[4..<36] else { throw Failure.busy }
+            let raw = try Self.readRaw(dir)
+            let current = Self.revision(raw?.data)
+            if current == data[36..<68], let raw {
+                let loaded = try Self.interpret(raw.data)
+                let kept = Loaded(effects: loaded.effects.filter { !$0.reconciled }, original: raw.info)
+                guard try Self.revision(Self.encodeLines(kept)) == data[68..<100] else { throw Failure.corrupt }
+                try Self.commit(kept, in: dir, force: true)
+            } else if current != data[68..<100] {
+                throw Failure.busy
+            }
+            if tasks != nil { try removingTasks() }
+            try Self.finishClear(handle)
         }
     }
 
@@ -534,12 +612,19 @@ public final class ReceiptArchive {
     }
 
     private func withLock<T>(_ dir: Int32, _ body: () throws -> T) throws -> T {
+        try withHistoryLock(dir) { lock in
+            guard try Self.checkFile(lock).st_size == 0 else { throw Failure.busy }
+            return try body()
+        }
+    }
+
+    private func withHistoryLock<T>(_ dir: Int32, _ body: (Int32) throws -> T) throws -> T {
         let lock = openat(dir, ".lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
         guard lock >= 0 else { throw Failure.unavailable }
         defer { Darwin.close(lock) }
         _ = try Self.checkFile(lock)
         guard flock(lock, LOCK_EX | LOCK_NB) == 0 else { throw Failure.busy }
-        return try body()
+        return try body(lock)
     }
 
     private static func readRaw(_ dir: Int32) throws -> (data: Data, info: stat)? {
