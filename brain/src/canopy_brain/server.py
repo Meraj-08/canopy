@@ -2200,6 +2200,8 @@ class CanopyBrainServer:
                 await emit("error", {"code": "busy", "message": "A task is already running"})
             elif session.stopped or not text.strip():
                 await emit("error", {"code": "inactive", "message": "Empty command or stopped session"})
+            elif app_notes is not None and app_notes.reviewed and not current_lesson:
+                worker = asyncio.create_task(run(text, app_notes=app_notes))
             else:
                 intent = lesson.request(text)
                 if intent or current_lesson:
