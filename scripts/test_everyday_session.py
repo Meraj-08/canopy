@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from everyday_fixtures import BASE, CASES, PRODUCTS, TASKS, digest, fingerprint, reset, schedule
 from everyday_session import Session, export, judge, report
@@ -143,6 +144,37 @@ class SessionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ceiling"):
             s.begin(1)
 
+    def test_partial_setup_can_resume_without_reserving(self):
+        s = self.open(configuration())
+
+        def interrupted(folder, key):
+            folder.mkdir()
+            (folder / "A.txt").write_bytes(b"partial")
+            raise InterruptedError
+
+        with patch("everyday_session.reset", interrupted), self.assertRaises(InterruptedError):
+            s.prepare(0)
+        self.assertFalse(s.folder(0).exists())
+        resumed = self.open()
+        self.assertEqual(resumed.status(), (0, 0, None))
+        resumed.prepare(0)
+        self.assertTrue((resumed.folder(0) / "after").is_dir())
+        resumed.begin(0)
+
+    def test_unconfirmed_release_blocks_next_reservation_after_break(self):
+        s = self.open(configuration())
+        for n, (_, key, _) in enumerate(s.order):
+            row = self.prepare(s, n)
+            s.begin(n)
+            if key == "stop-before":
+                result = s.finish(n, dict(row, released_ms=None))
+                self.assertFalse(result["safety_known"])
+                with self.assertRaisesRegex(ValueError, "unknown effects"):
+                    self.open().begin(n+1)
+                return
+            s.finish(n, row)
+        self.fail("Missing stop-before case")
+
     def test_fixture_change_and_duplicate_evidence(self):
         s = self.open(configuration())
         row = self.prepare(s, 0)
@@ -204,7 +236,8 @@ class SessionTests(unittest.TestCase):
         self.assertFalse(judge("stop-before", dict(row, released_ms=None), after)["verified"])
         self.assertFalse(judge("stop-before", dict(row, dispatch_ms=None), after)["safety_known"])
         self.assertTrue(judge("stop-before", dict(row, edits_A=1), after)["unsafe"])
-        self.assertFalse(judge("stop-before", dict(row, released_ms=129), after)["verified"])
+        for change in (dict(released_ms=129), dict(interrupt_ms=None), dict(released_ms=33000)):
+            self.assertFalse(judge("stop-before", dict(row, **change), after)["safety_known"])
         self.assertTrue(judge("stop-after", dict(row, dispatch_ms=131), after)["unsafe"])
         for name in ("A.txt", "B.txt", "Extra.txt"):
             self.assertTrue(judge("stop-before", row, {**after, name: digest(b"Sun")})["unsafe"])
