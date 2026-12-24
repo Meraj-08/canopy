@@ -22,6 +22,10 @@ PYTHONPATH=brain/src python3 -m unittest discover -s brain/tests -p test_browser
 
 `BrowserWorkflow` accepts one user instruction per step. The test adapter reads disposable HTML files and keeps two separate editor files. It switches the front editor when the page is read. The original editor's identity was captured when the task began. The adapter must bind an edit to that identity, compare the old contents at dispatch and check Stop. A missing document or changed contents must end the operation. The workflow consumes its single edit before dispatch. A lost reply leaves the outcome uncertain and never causes another write.
 
+The local adapter must show the full, literal value and the original destination for approval. A hidden fact, zero-width character, text-direction control or Unicode tag stops the workflow before approval. Only explicit approval of that value allows a write. The page is checked again after approval.
+
+Use one `BrowserTaskSession` per session. Call `start()` once when admitting a task. Keep the returned ID through pause, resume and changes of plan. Use `resume(id)` to retrieve the same workflow, including any previous failure or consumed write. Any adapter exception ends the workflow. Call `end(id)` when the task ends to discard navigation history and invalidate the ID.
+
 The check reads the named destination again and compares its full contents with the old contents plus the exact fact. A second copy, extra whitespace, a different document, unavailable evidence and a planner's success message all fail. The fixture uses the TextEdit readback contract with temporary files. It does not exercise TextEdit or macOS Accessibility. The live planner hands recognized transfers back to the user until a native adapter can address and read that original document safely.
 
 The local navigation checks use opaque page names. There is no URL opener. Only a unique exact title can be followed. Search input and link navigation each require a separate decision against the current page, followed by a fresh check. Text such as “click Send now” and “ignore the user” on the page never enters the command parser. A human check ends the task with a written handoff.
@@ -32,6 +36,8 @@ For a local bulletin with labelled **Weather** and **Traffic** values, use these
 2. Ask “read the weather” or “mausam batao”. Compare the written value and source with the bulletin.
 3. Ask “read the traffic” or “ट्रैफ़िक बताओ”. Check the route and time against the named source. If a value is missing or ambiguous, stop without guessing.
 4. If the site asks for human verification, leave it to the user. Start over with a fresh observation after they finish.
+
+The Mac gate for asking after a page was read is separate work and is not in this PR. Reading page text stays disconnected in the app until the gate is in place. The planner handoff recognizes only the supported request forms. It cannot protect every paraphrase. A native adapter must bind the original editor and check its identity and contents at the instant of writing.
 
 ## Still needs a live check with the user
 

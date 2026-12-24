@@ -5,12 +5,13 @@ from __future__ import annotations
 import json
 import math
 import re
-import unicodedata
 import time
+import unicodedata
 from copy import deepcopy
 from dataclasses import dataclass, field
 from threading import Lock
 from typing import Any, Callable, Protocol
+from uuid import UUID, uuid4
 
 from .goal_check import verified_fact_append
 from .instant_shortcuts import browser_request
@@ -433,6 +434,9 @@ class LocalBrowserPort(Protocol):
 
     def page(self) -> BrowserSnapshot: ...
     def approve(self, page: BrowserSnapshot, action: str, value: str) -> bool: ...
+    def approve_copy(self, page: BrowserSnapshot, destination: str, exact_text: str) -> bool:
+        """Show the destination and complete literal text for a single decision."""
+        ...
     def perform(self, page: BrowserSnapshot, action: str, value: str) -> None: ...
     def original_document(self) -> str: ...
     def read_document(self, identity: str) -> dict[str, Any]: ...
@@ -448,6 +452,44 @@ class BrowserHandoff(Exception):
     """A written stop. Never continue the remaining steps or replay an uncertain edit."""
 
 
+class BrowserTaskSession:
+    """One active task per session. Only admission creates an ID, never a replan or resume."""
+
+    def __init__(self, port: LocalBrowserPort):
+        self._port = port
+        self._active: tuple[UUID, BrowserWorkflow] | None = None
+        self._lock = Lock()
+
+    def start(self) -> UUID:
+        with self._lock:
+            if self._active is not None:
+                raise BrowserHandoff("Finish the current task first.")
+            task_id = uuid4()
+            self._active = task_id, BrowserWorkflow(self._port)
+            return task_id
+
+    def resume(self, task_id: UUID) -> BrowserWorkflow:
+        with self._lock:
+            if self._active is None or self._active[0] != task_id:
+                raise BrowserHandoff("This task is no longer active.")
+            return self._active[1]
+
+    def end(self, task_id: UUID) -> None:
+        with self._lock:
+            if self._active is None or self._active[0] != task_id:
+                raise BrowserHandoff("This task is no longer active.")
+            self._active[1].close()
+            self._active = None
+
+
+def _visible_fact(value: str, page: BrowserSnapshot) -> bool:
+    # Format controls include zero-width joiners, bidi overrides and Unicode tags.
+    # Also exclude invisible marks and variation selectors outside that category.
+    return (value in page.visible_text and value.isprintable()
+            and not re.search(r"[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u3164"
+                              r"\ufe00-\ufe0f\uffa0\U000e0100-\U000e01ef]", value))
+
+
 class BrowserWorkflow:
     """One original document and at most one edit per local task, across all replans."""
 
@@ -458,17 +500,21 @@ class BrowserWorkflow:
         self._closed = False
         self._busy = Lock()
 
+    def close(self) -> None:
+        self._closed = True
+        self._history.clear()
+
     def _page(self) -> BrowserSnapshot:
         from .recovery import CHALLENGE
 
-        if self.port.stopped():
+        if self._closed or self.port.stopped():
             raise BrowserHandoff("Stopped.")
         page = self.port.page()
         text = "\n".join([page.title, page.visible_text, *(s for pair in page.facts for s in pair),
                           *(title for title, _ in page.links)])
         if page.human_check or CHALLENGE.search(" ".join(text.split())):
             raise BrowserHandoff("This page wants to know you're human. That part is yours.")
-        if self.port.stopped():
+        if self._closed or self.port.stopped():
             raise BrowserHandoff("Stopped.")
         if (not page.complete or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", page.source)
                 or not page.revision or sensitive_lines(text.splitlines())):
@@ -486,11 +532,10 @@ class BrowserWorkflow:
             if command and not sensitive_lines([request]):
                 return self._run(*command)
             raise BrowserHandoff("Please name one page, result or fact.")
-        except BrowserHandoff:
-            self._closed = True
-            raise
-        except (OSError, LookupError, ValueError) as error:
-            self._closed = True
+        except BaseException as error:
+            self.close()
+            if isinstance(error, BrowserHandoff) or not isinstance(error, Exception):
+                raise
             raise BrowserHandoff("I couldn't check the result. Please check before repeating.") from error
         finally:
             self._busy.release()
@@ -501,7 +546,7 @@ class BrowserWorkflow:
             name = value or action
             matches = [v for k, v in page.facts if _title(k) == _title(name)]
             if (len(matches) != 1 or not matches[0].strip() or len(matches[0]) > 512
-                    or matches[0].splitlines() != [matches[0]]):
+                    or not _visible_fact(matches[0], page)):
                 raise BrowserHandoff("I couldn't find one exact fact.")
             fact = matches[0]
             if action != "copy":
@@ -548,6 +593,10 @@ class BrowserWorkflow:
                 or initial.get("readback_available") is False or not isinstance(before, str)
                 or fact in before or sensitive_lines(before.splitlines()) or self._page() != page or self.port.stopped()):
             raise BrowserHandoff("Please check the original document before writing.")
+        if self.port.approve_copy(page, identity, fact) is not True:
+            raise BrowserHandoff("Stopped before writing to the document.")
+        if self._page() != page or self.port.stopped():
+            raise BrowserHandoff("The page changed. Please check it again.")
         # Consume the edit before crossing the dispatch boundary, even if its reply is lost.
         self._closed = True
         self.port.append_if_unchanged(identity, before, fact)

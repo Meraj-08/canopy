@@ -2,12 +2,13 @@
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock
 from xml.etree import ElementTree
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from canopy_brain.workflows import BrowserHandoff, BrowserSnapshot, BrowserWorkflow
+from canopy_brain.workflows import BrowserHandoff, BrowserSnapshot, BrowserTaskSession
 
 
 class LocalPages:
@@ -19,6 +20,7 @@ class LocalPages:
         self.history = []
         self.actions = []
         self.approve = Mock(return_value=True)
+        self.approve_copy = Mock(return_value=True)
         self.stopped = Mock(return_value=False)
         self.writes = 0
         self.reads = []
@@ -81,13 +83,20 @@ class LocalPages:
 COPY = 'copy "Station" from this page to the original document'
 
 
+def new_task(port):
+    session = BrowserTaskSession(port)
+    return session.resume(session.start())
+
+
 class BrowserTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
         self.port = LocalPages(self.root)
-        self.task = BrowserWorkflow(self.port)
+        self.session = BrowserTaskSession(self.port)
+        self.task_id = self.session.start()
+        self.task = self.session.resume(self.task_id)
         self.task.step('open local page "bulletin"')
 
     def test_original_only_despite_switch_and_instructions(self):
@@ -101,6 +110,83 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual(self.port.writes, 1)
         self.assertEqual(self.port.actions, [("open", "bulletin")])
 
+    def test_replan_and_resume_cannot_rebind_or_repeat(self):
+        self.assertEqual(self.port.front, "other")
+        self.assertIs(self.session.resume(self.task_id), self.task)
+        with self.assertRaises(BrowserHandoff):
+            self.session.start()
+        self.session.resume(self.task_id).step(COPY)
+        self.port.approve_copy.assert_called_once_with(self.port.page(), "original", "नई दिल्ली")
+        with self.assertRaises(BrowserHandoff):
+            self.session.resume(self.task_id).step('copy "Weather" from this page to the original document')
+        self.assertEqual(self.port.writes, 1)
+        self.assertEqual((self.root / "other").read_text(), "other\n")
+        self.session.end(self.task_id)
+        next_id = self.session.start()
+        self.assertNotEqual(next_id, self.task_id)
+        with self.assertRaises(BrowserHandoff):
+            self.session.resume(self.task_id)
+
+    def test_ended_task_cannot_resume_through_saved_reference(self):
+        self.session.end(self.task_id)
+        with self.assertRaises(BrowserHandoff):
+            self.task.step(COPY)
+        self.assertEqual(self.port.writes, 0)
+
+    def test_error_after_search_closes_task(self):
+        perform = self.port.perform
+
+        def failed(*args):
+            perform(*args)
+            raise RuntimeError("lost response")
+
+        self.port.perform = failed
+        for _ in range(2):
+            with self.assertRaises(BrowserHandoff):
+                self.session.resume(self.task_id).step('find "Metro"')
+        self.assertEqual(self.port.actions.count(("search", "Metro")), 1)
+        self.port.approve.assert_called_once()
+
+    def test_invisible_and_unobserved_facts_never_reach_approval(self):
+        page = self.port.page()
+        for mark in ("\u200b", "\u200c", "\u200d", "\u202e", "\u2066", "\U000e0061", "\u034f", "\ufe0f", ""):
+            with self.subTest(mark=repr(mark)):
+                fact = "North" + mark + "West"
+                observed = replace(page, facts=(("Station", fact),), visible_text=fact if mark else "South")
+                self.port.page = Mock(return_value=observed)
+                with self.assertRaises(BrowserHandoff):
+                    new_task(self.port).step(COPY)
+        self.port.approve_copy.assert_not_called()
+        self.assertEqual(self.port.writes, 0)
+
+    def test_exact_value_requires_explicit_approval(self):
+        for answer in (False, None, 1, "yes"):
+            self.port.approve_copy.return_value = answer
+            with self.assertRaises(BrowserHandoff):
+                new_task(self.port).step(COPY)
+        self.assertEqual(self.port.approve_copy.call_count, 4)
+        self.assertEqual(self.port.writes, 0)
+
+    def test_task_ended_during_approval(self):
+        def end(*_):
+            self.session.end(self.task_id)
+            return True
+
+        self.port.approve_copy.side_effect = end
+        with self.assertRaises(BrowserHandoff):
+            self.task.step(COPY)
+        self.assertEqual(self.port.writes, 0)
+
+    def test_changed_during_copy_approval(self):
+        def changed(*_):
+            self.port.revision += 1
+            return True
+
+        self.port.approve_copy.side_effect = changed
+        with self.assertRaises(BrowserHandoff):
+            self.task.step(COPY)
+        self.assertEqual(self.port.writes, 0)
+
     def test_paraphrases(self):
         for request in ('write "Station" from the page into my original document',
                         'पेज से "Station" मूल दस्तावेज़ में लिखो',
@@ -108,7 +194,7 @@ class BrowserTests(unittest.TestCase):
             with self.subTest(request):
                 port = LocalPages(self.root)
                 port.source = "bulletin"
-                BrowserWorkflow(port).step(request)
+                new_task(port).step(request)
                 self.assertEqual((self.root / "original").read_text(), "original\nनई दिल्ली")
 
     def test_unproved_results_close_task(self):
@@ -117,7 +203,7 @@ class BrowserTests(unittest.TestCase):
             with self.subTest(change):
                 port = LocalPages(self.root)
                 port.source = "bulletin"
-                task = BrowserWorkflow(port)
+                task = new_task(port)
                 read = port.read_document
                 port.read_document = Mock(side_effect=lambda key: read(key) | (change if port.writes else {}))
                 for _ in range(2):
@@ -163,7 +249,7 @@ class BrowserTests(unittest.TestCase):
         for request in ('search for "Metro"', 'follow result "Metro Express"'):
             port = LocalPages(self.root)
             port.source = "bulletin"
-            task = BrowserWorkflow(port)
+            task = new_task(port)
             task.step("read the weather")
             port.approve.return_value = False
             with self.assertRaises(BrowserHandoff):
@@ -185,7 +271,7 @@ class BrowserTests(unittest.TestCase):
                      '<a href="metro">Metro Express</a>' * 2):
             self.port.save("bulletin", "Results", body)
             with self.assertRaises(BrowserHandoff):
-                BrowserWorkflow(self.port).step('follow result "Metro Express"')
+                new_task(self.port).step('follow result "Metro Express"')
         self.port.approve.assert_not_called()
 
     def test_wrong_destination_title_never_verifies(self):
@@ -230,7 +316,7 @@ class BrowserTests(unittest.TestCase):
             self.task.step(COPY)
         self.port.save("bulletin", "Bulletin", "<dl><dt>Station</dt><dd>North</dd></dl>" * 2)
         with self.assertRaises(BrowserHandoff):
-            BrowserWorkflow(self.port).step(COPY)
+            new_task(self.port).step(COPY)
         self.assertEqual(self.port.writes, 0)
 
     def test_concurrent_edit_is_preserved(self):
