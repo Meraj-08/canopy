@@ -214,6 +214,20 @@ public final class ReceiptArchive {
         }
     }
 
+    /// Removes only open unresolved effects whose record `id` is in `ids` under the archive lock.
+    /// Receipts, settled effects, and any other open effects remain untouched.
+    @discardableResult
+    public func removeUnresolved(ids: Set<String>) throws -> Int {
+        guard !ids.isEmpty else { return 0 }
+        var removed = 0
+        try mutate { loaded in
+            let before = loaded.effects.count
+            loaded.effects.removeAll { !$0.reconciled && ids.contains($0.id) }
+            removed = before - loaded.effects.count
+        }
+        return removed
+    }
+
     private static func validate(_ receipt: RunReceipt) throws {
         guard ReceiptSchema.accepts(receipt.version), receipt.actions >= 0, receipt.observations >= 0,
               receipt.timeline.count <= 4096, receipt.timeline.last?.phase == receipt.phase,

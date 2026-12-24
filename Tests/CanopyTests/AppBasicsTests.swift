@@ -398,7 +398,23 @@ struct DataRemovalServiceTests {
     }
 
     @Test func deletesHistoryNotesAndKeysSeparatelyBehindOwnConfirmations() throws {
-        try withTempStores { service, _, conversations, runHistory, archive, notesStore, keysStore in
+        try withTempStores { _, root, conversations, runHistory, archive, notesStore, keysStore in
+            let center = NotificationCenter()
+            var clearedNotifications = 0
+            let observer = center.addObserver(forName: .runHistoryCleared, object: nil, queue: nil) { _ in
+                clearedNotifications += 1
+            }
+            defer { center.removeObserver(observer) }
+
+            let store = DataRemovalStore(
+                anchorDirectory: root,
+                conversationsDirectory: conversations,
+                runHistoryDirectory: runHistory,
+                notesStore: notesStore,
+                apiKeysStore: keysStore
+            )
+            let service = DataRemovalService(store: store, notificationCenter: center)
+
             // Unrelated folders and files (.pending-notes, .lock, KeepMe/note.txt) must survive.
             let unrelatedDir = conversations.appendingPathComponent("KeepMe", isDirectory: true)
             let unrelatedFile = unrelatedDir.appendingPathComponent("note.txt")
@@ -416,7 +432,11 @@ struct DataRemovalServiceTests {
             #expect(historyConfirm.category == .history)
             let historyResult = try service.delete(.history, confirmation: historyConfirm)
             #expect(historyResult.removedItems == 2)
+            #expect(historyResult.skippedItems == 0)
+            #expect(!historyResult.isPartial)
             #expect(historyResult.preservedUnresolvedCount == 0)
+            #expect(historyResult.message == "Deleted saved history (1 conversation file, 1 run record).")
+            #expect(clearedNotifications == 1)
             #expect(!FileManager.default.fileExists(atPath: conversations.appendingPathComponent("history.json").path))
             #expect(try archive.list().isEmpty)
             #expect(FileManager.default.fileExists(atPath: unrelatedFile.path))
@@ -426,6 +446,13 @@ struct DataRemovalServiceTests {
             #expect(FileManager.default.fileExists(atPath: runHistory.appendingPathComponent(".lock").path))
             #expect(try notesStore.getSecret(for: "app-notes-v1") != nil)
             #expect(try keysStore.getSecret(for: "OPENAI_API_KEY") != nil)
+
+            // Re-running on empty stores does not post .runHistoryCleared again.
+            let emptyConfirm = service.requestDeletion(of: .history)
+            let emptyResult = try service.delete(.history, confirmation: emptyConfirm)
+            #expect(emptyResult.removedItems == 0)
+            #expect(emptyResult.message == "No saved history files were found.")
+            #expect(clearedNotifications == 1)
 
             // 2. Delete notes only
             let notesConfirm = service.requestDeletion(of: .notes)
@@ -476,18 +503,24 @@ struct DataRemovalServiceTests {
         }
     }
 
-    @Test func unresolvedRunHistorySurvivesInitialDeleteAndNeedsOwnConfirmation() throws {
+    @Test func unresolvedRunHistorySurvivesInitialDeleteAndRemovesOnlyShownIDs() throws {
         try withTempStores { _, root, conversations, runHistory, archive, notesStore, keysStore in
-            let effect = UnresolvedEffectRecord(
+            let effect1 = UnresolvedEffectRecord(
                 id: "eff-1",
                 effectID: "eff-1",
                 attemptID: "att-1",
                 certainty: .possiblySent,
                 reason: "uncertain"
             )
-            try archive.recordUnresolved(effect)
+            try archive.recordUnresolved(effect1)
 
-            var clearedHookCount = 0
+            let center = NotificationCenter()
+            var clearedNotifications = 0
+            let observer = center.addObserver(forName: .runHistoryCleared, object: nil, queue: nil) { _ in
+                clearedNotifications += 1
+            }
+            defer { center.removeObserver(observer) }
+
             let store = DataRemovalStore(
                 anchorDirectory: root,
                 conversationsDirectory: conversations,
@@ -495,32 +528,118 @@ struct DataRemovalServiceTests {
                 notesStore: notesStore,
                 apiKeysStore: keysStore
             )
-            let service = DataRemovalService(
-                store: store,
-                onRunHistoryCleared: { clearedHookCount += 1 }
-            )
+            let service = DataRemovalService(store: store, notificationCenter: center)
 
             let confirm = service.requestDeletion(of: .history)
             let result = try service.delete(.history, confirmation: confirm)
+            #expect(result.removedItems == 2)
             #expect(result.preservedUnresolvedCount == 1)
             #expect(result.needsUnresolvedConfirmation)
-            #expect(result.message.contains("Kept 1 record of a step that may have changed something."))
+            #expect(result.message == "Deleted saved history (1 conversation file, 1 run record). Kept 1 record of a step that may have changed something.")
             #expect(try archive.unresolvedEffects().count == 1)
-            #expect(clearedHookCount == 1)
+            #expect(clearedNotifications == 1)
 
-            // Cannot re-use the initial confirmation or bypass the unresolved confirmation.
+            // New conversation, new receipt, and new unresolved effect added while prompt is open must all survive.
+            try Data(#"{"conversations":[]}"#.utf8).write(to: conversations.appendingPathComponent("history.json"))
+            let newReceipt = RunReceipt(
+                id: UUID(),
+                phase: .complete,
+                actions: 1,
+                observations: 1,
+                timeline: [RunReceipt.Mark(index: 1, phase: .complete, milliseconds: 90)],
+                dispatchCertainty: .observedEffect
+            )
+            try archive.append(newReceipt)
+            let effect2 = UnresolvedEffectRecord(
+                id: "eff-2",
+                effectID: "eff-2",
+                attemptID: "att-2",
+                certainty: .possiblySent,
+                reason: "uncertain"
+            )
+            try archive.recordUnresolved(effect2)
+
+            // Cannot re-use the initial confirmation.
             #expect(throws: RemovalError.confirmationExpired) {
                 try service.delete(.history, confirmation: confirm)
             }
             let secondConfirm = try #require(service.pendingUnresolvedHistoryConfirmation)
+            #expect(secondConfirm.expectedRecordIDs == ["eff-1"])
+            #expect(secondConfirm.preservedCount == 1)
+
             let secondResult = try service.confirmPendingUnresolvedHistoryDeletion()
+            #expect(secondResult.removedItems == 1)
             #expect(secondResult.preservedUnresolvedCount == 0)
-            #expect(try archive.unresolvedEffects().isEmpty)
-            #expect(clearedHookCount == 2)
+            #expect(secondResult.message == "Removed 1 unresolved history record.")
+            #expect(clearedNotifications == 2)
+
+            // Only eff-1 was removed; new conversation, newReceipt, and eff-2 all survive.
+            #expect(FileManager.default.fileExists(atPath: conversations.appendingPathComponent("history.json").path))
+            let remainingReceipts = try archive.list()
+            #expect(remainingReceipts.map(\.id) == [newReceipt.id])
+            let remainingEffects = try archive.unresolvedEffects()
+            #expect(remainingEffects.map(\.id) == ["eff-2"])
 
             #expect(throws: RemovalError.confirmationExpired) {
                 try service.deleteUnresolvedHistory(confirmation: secondConfirm)
             }
+        }
+    }
+
+    @Test func reportsCountMismatchWhenUnresolvedEffectAlreadySettledBeforeSecondConfirm() throws {
+        try withTempStores { _, root, conversations, runHistory, archive, notesStore, keysStore in
+            let effect1 = UnresolvedEffectRecord(
+                id: "eff-1",
+                effectID: "eff-1",
+                attemptID: "att-1",
+                certainty: .possiblySent,
+                reason: "uncertain"
+            )
+            try archive.recordUnresolved(effect1)
+
+            let center = NotificationCenter()
+            var clearedNotifications = 0
+            let observer = center.addObserver(forName: .runHistoryCleared, object: nil, queue: nil) { _ in
+                clearedNotifications += 1
+            }
+            defer { center.removeObserver(observer) }
+
+            let store = DataRemovalStore(
+                anchorDirectory: root,
+                conversationsDirectory: conversations,
+                runHistoryDirectory: runHistory,
+                notesStore: notesStore,
+                apiKeysStore: keysStore
+            )
+            let service = DataRemovalService(store: store, notificationCenter: center)
+
+            let confirm = service.requestDeletion(of: .history)
+            _ = try service.delete(.history, confirmation: confirm)
+            #expect(clearedNotifications == 1)
+
+            // Reconcile eff-1 before user confirms the second dialog.
+            try archive.reconcile(effectID: "eff-1", certainty: .observedEffect, reason: "reconciled")
+
+            let secondResult = try service.confirmPendingUnresolvedHistoryDeletion()
+            #expect(secondResult.removedItems == 0)
+            #expect(secondResult.message == "None of the 1 unresolved history record remained to remove.")
+            // No real removal occurred on the second step, so no second notification is posted.
+            #expect(clearedNotifications == 1)
+        }
+    }
+
+    @Test func quarantineFileIsPreservedAndReportedInPlainWords() throws {
+        try withTempStores { service, _, _, runHistory, archive, _, _ in
+            try Data("corrupt-line\n".utf8).write(to: runHistory.appendingPathComponent("receipts.quarantine"))
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: runHistory.appendingPathComponent("receipts.quarantine").path)
+
+            let confirm = service.requestDeletion(of: .history)
+            let result = try service.delete(.history, confirmation: confirm)
+            #expect(result.hasQuarantinedRecords)
+            #expect(result.message.contains("RunHistory"))
+            #expect(result.message.contains("Unreadable old records"))
+            #expect(FileManager.default.fileExists(atPath: runHistory.appendingPathComponent("receipts.quarantine").path))
+            #expect(try archive.list().isEmpty)
         }
     }
 
@@ -550,7 +669,7 @@ struct DataRemovalServiceTests {
         }
     }
 
-    @Test func symlinkedOrWrongTypeHistoryDirectoryFailsWithoutDeletingExternalOrFirstFolder() throws {
+    @Test func symlinkedAncestorFailsAndFolderOrSymlinkInPlaceOfHistoryJsonGivesPartialResult() throws {
         // 1. Symlinked ancestor redirects nothing when outside/Conversations/history.json exists.
         let root = FileManager.default.temporaryDirectory
             .resolvingSymlinksInPath()
@@ -578,19 +697,41 @@ struct DataRemovalServiceTests {
         }
         #expect(FileManager.default.fileExists(atPath: outsideFile.path))
 
-        // 2. Linked history.json file inside real Conversations/ does not delete outside target.
+        // 2. Folder in place of history.json is not deleted and produces a partial result.
+        try withTempStores { service, _, conversations, _, archive, _, _ in
+            let historyURL = conversations.appendingPathComponent("history.json")
+            try FileManager.default.removeItem(at: historyURL)
+            try FileManager.default.createDirectory(at: historyURL, withIntermediateDirectories: true)
+
+            let confirm = service.requestDeletion(of: .history)
+            let result = try service.delete(.history, confirmation: confirm)
+            #expect(result.isPartial)
+            #expect(result.skippedItems == 1)
+            #expect(result.removedItems == 1)
+            #expect(result.message.contains("Partly deleted"))
+            #expect(result.message.contains("not deleted"))
+            #expect(FileManager.default.fileExists(atPath: historyURL.path))
+            #expect(try archive.list().isEmpty)
+        }
+
+        // 3. Symlink in place of history.json does not delete target and produces a partial result.
         try withTempStores { service, tempRoot, conversations, _, _, _, _ in
             let linkedSecret = tempRoot.appendingPathComponent("external-secret.json")
             try Data("keep".utf8).write(to: linkedSecret)
             let historyURL = conversations.appendingPathComponent("history.json")
             try FileManager.default.removeItem(at: historyURL)
             try FileManager.default.createSymbolicLink(at: historyURL, withDestinationURL: linkedSecret)
+
             let confirm = service.requestDeletion(of: .history)
-            _ = try service.delete(.history, confirmation: confirm)
+            let result = try service.delete(.history, confirmation: confirm)
+            #expect(result.isPartial)
+            #expect(result.skippedItems == 1)
+            #expect(result.message.contains("Partly deleted"))
             #expect(FileManager.default.fileExists(atPath: linkedSecret.path))
+            #expect(FileManager.default.fileExists(atPath: historyURL.path))
         }
 
-        // 3. Wrong-type second folder (regular file instead of directory) fails preflight before deleting first folder.
+        // 4. Wrong-type second folder (regular file instead of RunHistory directory) fails preflight before deleting first folder.
         try withTempStores { _, tempRoot, conversations, runHistory, _, notesStore, keysStore in
             try FileManager.default.removeItem(at: runHistory)
             try Data("not a directory".utf8).write(to: runHistory)
