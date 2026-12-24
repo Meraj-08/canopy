@@ -64,6 +64,7 @@ public enum BrainServerEvent: Sendable, Equatable {
     case taskBlocked(Blocker, summary: String)
     case plannerResult(status: String, summary: String)
     case taskUpdated(status: String, summary: String)
+    case budgetReservation(UUID, committedUSD: Double?)
     case budgetUpdate(BudgetReport)
     case privacyRedacted(count: Int)
     case liveState(String)
@@ -230,6 +231,12 @@ public enum BrainServerEvent: Sendable, Equatable {
             if isReply, let summary { return .instantReply(summary) }
             return .taskUpdated(status: status, summary: summary ?? status)
 
+        case "budget.reserve":
+            guard let raw = data["request_id"] as? String, let id = UUID(uuidString: raw) else { return nil }
+            let amount = data["committed_usd"] as? NSNumber
+            let valid = amount.map { CFGetTypeID($0) != CFBooleanGetTypeID() } ?? false
+            return .budgetReservation(id, committedUSD: valid ? amount?.doubleValue : nil)
+
         case "budget.update", "budget.report":
             if let budgetData = try? JSONSerialization.data(withJSONObject: data),
                let report = try? JSONDecoder().decode(BudgetReport.self, from: budgetData) {
@@ -292,6 +299,7 @@ public enum BrainServerEvent: Sendable, Equatable {
     }
 }
 
+package struct BudgetTrackingUnavailable: Error {}
 package enum BrainRouteError: Error { case unexpectedProvider }
 
 /// Native Swift 6 WebSocket client connecting Canopy.app to local or wss:// Canopy Brain.
@@ -385,6 +393,7 @@ public actor BrainConnection {
         expectedRouteDigest: String? = nil,
         expectedProviders: [String]? = nil,
         writtenHintOnly: Bool = false,
+        trackReservations: Bool = false,
         revokedTasks: Set<UUID> = []
     ) async throws {
         if mode == .drive {
@@ -419,6 +428,10 @@ public actor BrainConnection {
                 "privacy.shield", "budget.guard", "capture.invalidation", "planner.model.switch"
             ] + (lessons ? ["lesson.v1"] : []) + (reportTaskStarts ? ["task.started"] : []) + (refreshVoice ? ["voice.observe", "voice.route.v1"] : [])
         ]
+        if trackReservations, var features = payload["capabilities"] as? [String] {
+            features.append("budget.reserve.v1")
+            payload["capabilities"] = features
+        }
         if visualReview, mode == .drive, driveConsent, confirmations, ownerToken?.isEmpty == false,
            var features = payload["capabilities"] as? [String] {
             features.append("visual.review.v1")
@@ -473,6 +486,10 @@ public actor BrainConnection {
                       Self.verifyServer(token: ownerToken, nonce: nonce, sessionID: id, proof: proof)
                 else { throw BrainProtocolError.invalidEnvelope("Brain authentication failed") }
             }
+            let capabilities = data["capabilities"] as? [String] ?? []
+            if trackReservations && (ownerToken == nil || !capabilities.contains("budget.reserve.v1")) {
+                throw BudgetTrackingUnavailable()
+            }
             if !revokedTasks.isEmpty,
                data["revocations_processed"] as? Bool != true {
                 throw BrainProtocolError.invalidEnvelope("Restart Canopy Brain to synchronize stopped tasks")
@@ -493,8 +510,7 @@ public actor BrainConnection {
                 else { throw BrainProtocolError.invalidEnvelope("Written hints unavailable") }
             }
             self.routeHandshake = handshake
-            supportsPlannerSwitch = (data["capabilities"] as? [String])?.contains("planner.model.switch") == true
-            let capabilities = data["capabilities"] as? [String] ?? []
+            supportsPlannerSwitch = capabilities.contains("planner.model.switch")
             supportsGeneralActions = Self.negotiatedGeneralActions(
                 requested: requestGeneral, capabilities: capabilities, synchronized: data["revocations_processed"] as? Bool == true)
             voiceRefreshUnavailable = !refreshVoice || !capabilities.contains("voice.observe") ||
@@ -596,6 +612,13 @@ public actor BrainConnection {
 
     public func resumeTask(_ id: UUID, correction: String?, confirmed: Bool) async throws {
         try await sendEnvelope(type: "task.resume", data: ["resume_id": id.uuidString.lowercased(), "text": "resume", "confirmed": confirmed, "correction": correction ?? ""])
+    }
+
+    package func acknowledgeReservation(_ id: UUID) async throws {
+        guard state == .connected, sessionID != nil, ownerToken != nil, authority?.isActive == true else {
+            throw CancellationError()
+        }
+        try await sendEnvelope(type: "budget.recorded", data: ["request_id": id.uuidString.lowercased()])
     }
 
     public func sendTextRequest(_ text: String) async throws {
@@ -795,6 +818,7 @@ public actor BrainConnection {
 extension BrainConnection {
     /// Dedicated one-turn connection. No eventStream, authority, AX, media or task requests.
     package func googleWrittenHint(question: String, cap: Double,
+                                   reserve: @escaping @MainActor @Sendable () -> Bool = { true },
                                    authorized: @escaping @MainActor @Sendable () -> Bool) async throws -> String {
         let unavailable = BrainProtocolError.invalidEnvelope("Written hints unavailable")
         guard state == .disconnected, authority == nil, let ownerToken, ownerToken.count >= 32,
@@ -816,6 +840,7 @@ extension BrainConnection {
             var decoder = WrittenHint(session: sessionID)
             guard await authorized() else { throw CancellationError() }
             try Task.checkCancellation()
+            guard await reserve() else { throw CancellationError() }
             try await sendEnvelope(type: "realtime.hints.start", data: [
                 "provider": WrittenHint.provider, "explicit_consent": true, "allow_cloud": true
             ])

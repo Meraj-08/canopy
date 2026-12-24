@@ -85,6 +85,7 @@ extension LiveSessionController {
     }
 
     func ensureConnected(mode: BrainExecutionMode) async throws {
+        if let routeRefusal { throw BrainProtocolError.invalidEnvelope(routeRefusal) }
         if !grantsStillCurrent {
             if connection != nil || connectionAttempt != nil { plannerPrivacyChanged() }
             _ = preferences.update { _ in }
@@ -130,8 +131,13 @@ extension LiveSessionController {
         guard !preferences.unreadable else {
             throw BrainProtocolError.invalidEnvelope("Pip couldn’t read your saved settings. Your choices were not changed.")
         }
-        let legacyChain = preferences.effective.providerChain
+        let routes = plannerRoutes
         let savedCap = preferences.effective.maxSpendUSD
+        // Resume restores the checkpoint's budget in the helper. An ordinary
+        // reconnect must carry even a reservation whose final report never arrived.
+        if !drivePause.isResuming {
+            previousSpendUSD = max(previousSpendUSD, spentUSD, committedUSD)
+        }
         let maxSpendUSD = savedCap - previousSpendUSD
         guard maxSpendUSD > 0 else {
             taskView.blocker = .spendingLimit(Decimal(savedCap))
@@ -140,8 +146,9 @@ extension LiveSessionController {
         let localOnly = plannerLocalOnly
         let integrationRaw = preferences.effective.integration
         let integrationMode = BrainIntegrationMode(rawValue: integrationRaw) ?? .canopyUsesPlanner
-        let savedRouteDigest = preferences.effective.savedRouteDigest
-        let selection = integrationMode == .canopyUsesPlanner && !external ? preferredPlannerModel : nil
+        let separatePair = external && routes.personal != routes.paired
+        let savedRouteDigest = separatePair ? preferences.effective.pairedRouteDigest : preferences.effective.savedRouteDigest
+        let selection = external ? nil : routes.preferred
         let preferred = selection.flatMap { permittedChain($0.providerSpec).isEmpty ? nil : $0 }
         let subscription = preferred.map(isSubscriptionModel) ?? false
         if let preferred, subscription, !isSupportedSubscriptionModel(preferred) {
@@ -151,8 +158,7 @@ extension LiveSessionController {
             throw BrainProtocolError.invalidEnvelope("Enable subscription planner access or choose a model available in local-only mode")
         }
         let fallback = preferred.flatMap(effectiveFallback(for:))
-        let selectedProviders = preferred.map { [$0.providerSpec, fallback?.providerSpec].compactMap { $0 } }
-        let requested = selectedProviders?.joined(separator: ",") ?? selection?.providerSpec ?? legacyChain
+        let requested = routes.route(pairedRequest: external, useFallback: fallback != nil).joined(separator: ",")
         let providerChain = permittedChain(requested)
         let expectedDigest = savedCap == maxSpendUSD && !providerChain.isEmpty && providerChain == requested && savedRouteDigest?.isEmpty == false
             ? savedRouteDigest : nil
@@ -244,7 +250,7 @@ extension LiveSessionController {
                     screenAuthorized: screenCaptureEnabled, maxSpendUSD: maxSpendUSD,
                     localOnly: localOnly, integrationMode: integrationMode,
                     expectedRouteDigest: expectedDigest, expectedProviders: providerChain.split(separator: ",").map(String.init),
-                    revokedTasks: revoked
+                    trackReservations: !localOnly, revokedTasks: revoked
                 )
                 drivePause.acknowledge(revoked)
                 guard drivePause.revoked.isEmpty else {
@@ -269,12 +275,16 @@ extension LiveSessionController {
             await conn.stopAndDisconnect()
             throw CancellationError()
         }
-        if maxSpendUSD == savedCap, expectedDigest == nil, !providerChain.isEmpty,
+        if maxSpendUSD == savedCap, expectedDigest == nil, !providerChain.isEmpty, providerChain == requested,
            let digest = handshake?.routeDigest, !digest.isEmpty {
-            preferences.update { $0.savedRouteDigest = digest }
+            preferences.update {
+                if separatePair { $0.pairedRouteDigest = digest }
+                else { $0.savedRouteDigest = digest }
+            }
         }
         // A synchronous preferences observer can stop this connection during digest persistence.
-        guard canInstallConnection(gate), preferences.effective.maxSpendUSD >= savedCap else {
+        guard canInstallConnection(gate), routeRefusal == nil, plannerRoutes.providers == routes.providers,
+              preferences.effective.maxSpendUSD >= savedCap else {
             await conn.stopAndDisconnect()
             throw CancellationError()
         }

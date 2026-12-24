@@ -31,10 +31,15 @@ final class LiveSessionController: ObservableObject {
         let cap = min(0.25, plan.maxSpendUSD, remainingAllowance)
         guard cap > 0 else { throw CancellationError() }
         let client = BrainConnection(url: plan.websocketURL, ownerToken: token)
-        return try await client.googleWrittenHint(question: question, cap: cap) { [weak self] in
+        return try await client.googleWrittenHint(question: question, cap: cap, reserve: { [weak self] in
+            guard let self, self.writtenHints.request == request, self.writtenHintsAllowed,
+                  self.remainingAllowance >= cap else { return false }
+            // This separate socket reports no settlement. Keep the full upper bound.
+            self.hintReservationsUSD += cap
+            return true
+        }) { [weak self] in
             guard let self else { return false }
-            return self.writtenHints.request == request && self.writtenHintsAllowed &&
-                self.remainingAllowance >= cap
+            return self.writtenHints.request == request && self.writtenHintsAllowed
         }
     }
 
@@ -261,7 +266,12 @@ final class LiveSessionController: ObservableObject {
     func finishTurn(_ status: ConversationEntry.Status, summary: String, unresolved: Bool = false) {
         editReviews.invalidate()
         pendingApproval = nil
-        if currentTurn != nil || taskState != .idle || isRunning || unresolved {
+        let active: Bool
+        switch taskState {
+        case .idle, .ended: active = false
+        case .asking, .looking, .working: active = true
+        }
+        if currentTurn != nil || active || isRunning || unresolved {
             endTask(status, summary: summary, unresolved: unresolved || currentTurn?.uncertain == true)
         }
         currentTurn?.finish(status, summary: summary, unresolved: unresolved)
@@ -321,14 +331,15 @@ final class LiveSessionController: ObservableObject {
     // A reconnect after a cap reduction must not reset already charged usage.
     var previousSpendUSD = 0.0
     var committedUSD = 0.0
+    var hintReservationsUSD = 0.0
+    var unreportedReservation = false
     var remainingAllowance: Double {
-        max(0, min(maxUSD, preferences.effective.maxSpendUSD) - max(spentUSD, committedUSD))
+        max(0, min(maxUSD, preferences.effective.maxSpendUSD) - max(spentUSD, committedUSD) - hintReservationsUSD)
     }
 
     func lowerLimit(to limit: Double) {
         writtenHints.cancel()
-        // Normal resumes restore usage in the brain. Only a cap reduction carries
-        // usage across a fresh session, since its new route cannot resume the old one.
+        // A reduced limit changes the route, so its new session cannot resume the old one.
         previousSpendUSD = max(previousSpendUSD, spentUSD, committedUSD)
         maxUSD = min(maxUSD, limit)
         if isRunning || liveEnabled || connectionAttempt != nil || connectionState == .connecting {
@@ -432,6 +443,7 @@ final class LiveSessionController: ObservableObject {
 
     func canStart(_ mode: BrainExecutionMode, target: DesktopTarget?) -> Bool {
         guard hudVisible != false else { return false }
+        if let routeRefusal { statusLine = routeRefusal; return false }
         if mode == .drive && !preferences.effective.driveConsent {
             statusLine = "Drive consent is required in Settings"
         } else if mode != .dryRun && target == nil {

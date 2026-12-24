@@ -10,6 +10,25 @@ import SwiftUI
 
 extension LiveSessionController {
     func handleServerEvent(_ event: BrainServerEvent) async {
+        // The helper waits for this acknowledgement before sending any paid prompt.
+        // Record first, so even a Stop during the send retains the full liability.
+        if case .budgetReservation(let id, let amount) = event {
+            guard let amount, amount.isFinite, amount > 0,
+                  previousSpendUSD + amount + hintReservationsUSD <= min(maxUSD, preferences.effective.maxSpendUSD) else {
+                let message = "Pip couldn’t confirm the cost. No new paid request was sent."
+                emergencyStop(reason: message, interrupted: true)
+                taskView.blocker = .chargesUnclear(canAccept: false)
+                return
+            }
+            committedUSD = max(spentUSD, previousSpendUSD + amount)
+            unreportedReservation = true
+            guard let conn = connection else { return }
+            do { try await conn.acknowledgeReservation(id) }
+            catch {
+                if connection === conn { emergencyStop(reason: "Pip couldn’t confirm the cost.", interrupted: true) }
+            }
+            return
+        }
         // Only a fresh, scoped read may follow an interrupted edit. The writer
         // remains permanently revoked, even after a matching receipt.
         if let edit = interruptedEdit {
@@ -249,7 +268,14 @@ extension LiveSessionController {
             }
             overlayController.update(annotations: annotationStore.items, companion: companion)
 
+        case .budgetReservation: return // Handled before task-specific filtering.
         case .budgetUpdate(let report):
+            guard report.spentUSD.isFinite, report.remainingUSD.isFinite, report.maxUSD.isFinite,
+                  report.spentUSD >= 0, report.remainingUSD >= 0, report.remainingUSD <= report.maxUSD else {
+                emergencyStop(reason: "Pip couldn’t confirm the cost.", interrupted: true)
+                return
+            }
+            unreportedReservation = false
             spentUSD = previousSpendUSD + report.spentUSD
             committedUSD = previousSpendUSD + max(report.spentUSD, report.maxUSD - report.remainingUSD)
             maxUSD = min(preferences.effective.maxSpendUSD, previousSpendUSD + report.maxUSD)
@@ -312,11 +338,11 @@ extension LiveSessionController {
             statusLine = "Pip couldn’t finish this request. Please try again."
             companion.finishTask(status: "failed", text: statusLine, listening: isLiveStreaming)
             // A rejected second command or bad packet does not finish the worker.
-            isRunning = taskStarted
             if !taskStarted {
                 finishTurn(.failed, summary: statusLine)
                 release(stopped: true)
             }
+            isRunning = taskStarted
 
         case .disconnected:
             emergencyStop(reason: "Disconnected from Canopy Brain", interrupted: true)
