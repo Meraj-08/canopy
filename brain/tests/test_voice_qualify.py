@@ -7,6 +7,8 @@ import io
 import json
 import os
 import stat
+import subprocess
+import sys
 import tempfile
 import unittest
 import wave
@@ -304,6 +306,61 @@ class VoiceQualifyKitTests(unittest.TestCase):
                 # Delete won first: import saw missing consent and left no markerless store behind.
                 self.assertEqual(rc_imp, 2)
             self.assertFalse(store.exists())
+
+    def test_cross_process_mocked_capture_vs_delete_both_orders_and_fresh_consent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "voice-qual"
+            self.assertEqual(self.mod.main([
+                "consent", "--speaker", "speaker-a", "--agree", "--store-dir", str(store),
+            ]), 0)
+
+            # Order 1: mocked capture runs while holding the store lock; a child process running
+            # `delete --yes` must wait for the cross-process flock and then remove everything.
+            orig_record = self.mod._record_audio
+            del_proc_holder: list[subprocess.Popen[str]] = []
+
+            def mocked_record_then_spawn_delete(dest: Path, duration_s: int) -> None:
+                _write_wav(dest, frames=1600)
+                proc = subprocess.Popen(
+                    [sys.executable, str(QUALIFY_PATH), "delete", "--yes", "--store-dir", str(store)],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                del_proc_holder.append(proc)
+
+            self.mod._record_audio = mocked_record_then_spawn_delete
+            try:
+                rc_rec = self.mod.main([
+                    "record", "--speaker", "speaker-a", "--request-id", "vt-en-001",
+                    "--condition", "quiet", "--store-dir", str(store),
+                ])
+                self.assertEqual(rc_rec, 0)
+                proc = del_proc_holder[0]
+                out, err = proc.communicate(timeout=5)
+                self.assertEqual(proc.returncode, 0, err or out)
+                self.assertFalse(store.exists())
+
+                # Order 2: after deletion, a new capture attempt is refused until fresh consent.
+                rc_stale = self.mod.main([
+                    "record", "--speaker", "speaker-a", "--request-id", "vt-en-001",
+                    "--condition", "quiet", "--store-dir", str(store),
+                ])
+                self.assertEqual(rc_stale, 2)
+                self.assertFalse(store.exists())
+
+                # Fresh consent allows recording again.
+                self.assertEqual(self.mod.main([
+                    "consent", "--speaker", "speaker-a", "--agree", "--store-dir", str(store),
+                ]), 0)
+                self.assertEqual(self.mod.main([
+                    "record", "--speaker", "speaker-a", "--request-id", "vt-en-001",
+                    "--condition", "quiet", "--store-dir", str(store),
+                ]), 0)
+                self.assertEqual(self.mod.main(["delete", "--yes", "--store-dir", str(store)]), 0)
+                self.assertFalse(store.exists())
+            finally:
+                self.mod._record_audio = orig_record
 
     def test_interrupted_record_stages_and_cleans_up_without_orphans(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
