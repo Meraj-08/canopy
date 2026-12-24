@@ -390,7 +390,12 @@ assert perms["screen_recording"] is True
 ' "$UPG_DOC_JSON"
 
 # 3b. Exercise the app'\''s actual Swift persistence and launch-decision code against clean and upgraded stores.
-if command -v swiftc >/dev/null 2>&1; then
+RUN_SWIFT_PROBE=1
+if pmset -g batt 2>/dev/null | grep -q "Battery Power" && [[ "$WITH_SWIFT_TESTS" -eq 0 ]]; then
+    RUN_SWIFT_PROBE=0
+    echo "[SKIP] Swift persistence probe paused on battery power (re-run on AC power or pass --with-swift-tests)."
+fi
+if [[ "$RUN_SWIFT_PROBE" -eq 1 ]] && command -v swiftc >/dev/null 2>&1; then
     PROBE_SRC="$TMP_ROOT/PersistenceProbe.swift"
     PROBE_BIN="$TMP_ROOT/canopy-persistence-probe"
     cat > "$PROBE_SRC" <<'SWIFT'
@@ -481,8 +486,15 @@ struct PersistenceProbe {
     }
 }
 SWIFT
+    assert_ok "compile CanopyEngine module for Swift persistence probe" \
+        swiftc -swift-version 6 -package-name Canopy -parse-as-library -emit-module -emit-object \
+        -module-name CanopyEngine \
+        "$REPO_ROOT"/Sources/CanopyEngine/*.swift \
+        -emit-module-path "$TMP_ROOT/CanopyEngine.swiftmodule" \
+        -o "$TMP_ROOT/CanopyEngine.o"
     assert_ok "compile Swift persistence probe from app sources" \
         swiftc -swift-version 6 -package-name Canopy -parse-as-library \
+        -I "$TMP_ROOT" "$TMP_ROOT/CanopyEngine.o" \
         "$REPO_ROOT"/Sources/CanopyBrainClient/*.swift \
         "$REPO_ROOT/Sources/Canopy/Onboarding/OnboardingState.swift" \
         "$REPO_ROOT/Sources/Canopy/ConversationHistoryFile.swift" \
