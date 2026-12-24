@@ -264,7 +264,7 @@ struct PanelViewTests {
             let state = PanelState(task: TaskView(blocker: .secretInRequest), model: model, localModel: Sample.local)
             let message = PanelMessage(blocker: .secretInRequest, state: state)
             #expect(message.title == "Canopy stopped")
-            #expect(message.line == "Your request seems to contain a password, code or card number, so Canopy stopped. Please type it into the app yourself.")
+            #expect(message.line == "Your request seems to contain a password, code or card number, so Canopy stopped. \(PanelCopy.typePasswordsYourself)")
             #expect(message.choices == [.init("Edit request", .editRequest)])
             #expect(!message.choices.contains { $0.action == .continueTask })
             #expect(!message.choices.contains { $0.action == .useLocalModel })
