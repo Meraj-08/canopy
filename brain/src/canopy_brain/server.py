@@ -21,6 +21,7 @@ from typing import Any
 import websockets
 
 from . import adaptive, lesson
+from .app_notes import AppNotes, AppNotesRouter, current_app_notes, read_app_notes, task_app_notes
 from .audio import route
 from .audio.stream import VoiceInput
 from .audio.utterance import VoiceContext, VoiceIntentKind, classify_utterance
@@ -54,7 +55,7 @@ from .protocol import (
     decode_media_frame,
     verify_owner_proof,
 )
-from .providers import (BudgetExceededError, BudgetGuard, ImageRouteError, ModelRouter, ProviderSpec, compute_route_digest,
+from .providers import (BudgetExceededError, BudgetGuard, ImageRouteError, ProviderSpec, compute_route_digest,
                         parse_provider_spec, SubscriptionPlannerAdapter, validate_subscription_chain)
 from .recovery import SHARING_NEEDED, PRIVATE_WINDOW, private_window, prompt_chars, _LiveTurn, run_live_plan, challenge_visible, describe, sent_summary, user_handoff
 from .sharing import BASIC_ROLES, COMPANIES, THIS_MAC, SharingChoices, is_local, text_needed, vendor_of
@@ -108,6 +109,7 @@ class TaskRecord:
         }
 
 GENERAL_CAPABILITY = "act.general.v1"
+APP_NOTES_CAPABILITY = "app.notes.v1"
 REPEAT_CAPABILITY = "act.repeat.v1"
 PAUSE_SECONDS = 30 * 60
 REVIEW_AFTER_SECONDS = 5 * 60
@@ -256,7 +258,7 @@ class BrainSession:
             else "canopy_uses_planner"
         )
         self.budget = BudgetGuard(max_usd=max_cost_usd, strict_cap=True)
-        self.router = ModelRouter(
+        self.router = AppNotesRouter(
             specs, budget=self.budget, egress=self.egress, local_only=self.local_only,
             subscription_allow_cloud=subscription_allow_cloud,
             subscription_allow_fallback=subscription_allow_fallback,
@@ -1304,6 +1306,8 @@ class BrainSession:
         task_id = f"task_{uuid.uuid4().hex[:8]}"
         task = TaskRecord(task_id=task_id, text=scrubbed_text, mode=self.mode.value,
                           notes_tie=self.router.notes_tie)
+        if current_app_notes.get() is not None:
+            task.resumable = False
         if len(self.tasks) >= 128:
             self.tasks.pop(next(iter(self.tasks)))
         self.tasks[task_id] = task
@@ -1720,6 +1724,10 @@ class CanopyBrainServer:
         if self.owner_token:
             key = self.owner_token.encode()
             if not text_only:
+                if (self.host in LOOPBACK_HOSTS and integration_mode == "canopy_uses_planner"
+                        and isinstance(requested, list)
+                        and all(c in requested for c in ("task.started", APP_NOTES_CAPABILITY))):
+                    reply["capabilities"].append(APP_NOTES_CAPABILITY)
                 if (len(self.owner_token) >= 32 and self.host in LOOPBACK_HOSTS
                         and isinstance(requested, list) and "planner.model.switch" in requested):
                     reply["capabilities"].append("planner.model.switch")
@@ -1764,6 +1772,7 @@ class CanopyBrainServer:
         revocations_processed = False
         voice: VoiceInput | None = None
         task_events = False
+        app_notes_enabled = False
         teaching = False
         current_lesson = None
         refresh_voice = False
@@ -1986,7 +1995,7 @@ class CanopyBrainServer:
         async def progress(task):
             await emit("task.progress", dict(id=task.resume_id, steps=task.steps))
 
-        async def run(text: str | None, *, resuming=False, saved=None) -> None:
+        async def run(text: str | None, *, resuming=False, saved=None, app_notes: AppNotes | None = None) -> None:
             nonlocal last_active_model
             # Each new task starts at the primary on both ends of this connection.
             last_active_model = None
@@ -2007,7 +2016,8 @@ class CanopyBrainServer:
                     if resuming:
                         outcome = await session.resume_task(saved, text)
                     else:
-                        outcome = await session.run_task(text)
+                        with task_app_notes(app_notes):
+                            outcome = await session.run_task(text)
                     if asyncio.current_task().cancelling():
                         return
                     if task_events:
@@ -2154,7 +2164,7 @@ class CanopyBrainServer:
                 else:
                     await run_dictation(text, dictation_context)
 
-        async def start(text: str, *, speech: bool = False) -> None:
+        async def start(text: str, *, speech: bool = False, app_notes: AppNotes | None = None) -> None:
             nonlocal worker
             if speech and not session.mic_authorized:
                 return
@@ -2173,7 +2183,8 @@ class CanopyBrainServer:
                 if intent or current_lesson:
                     worker = asyncio.create_task(run_lesson(intent or "check", "voice" if speech else "typed", text))
                 else:
-                    worker = asyncio.create_task(run_speech(text) if speech and refresh_voice else run(text))
+                    worker = asyncio.create_task(run_speech(text) if speech and refresh_voice
+                                                 else run(text, app_notes=app_notes))
 
         def cancel_worker() -> asyncio.Task | None:
             if not worker or worker.done():
@@ -2417,6 +2428,7 @@ class CanopyBrainServer:
                         reply["revocations_processed"] = True
                     self.sessions[session.session_id] = session
                     task_events = "task.started" in reply["capabilities"]
+                    app_notes_enabled = APP_NOTES_CAPABILITY in reply["capabilities"]
                     session.tracked_observations = task_events
                     if "task.progress" in reply["capabilities"]:
                         session.on_progress = progress
@@ -2769,7 +2781,9 @@ class CanopyBrainServer:
                     elif current_lesson and is_urgent_stop(text):
                         await shutdown("task.dismiss")
                     else:
-                        await start(text)
+                        notes = (read_app_notes(env.data.get("app_notes"), session)
+                                 if app_notes_enabled and env.session == session.session_id else None)
+                        await start(text, app_notes=notes)
                 elif env.type == "live.start":
                     if not self.owner_token or session.stopped or voice:
                         await emit("error", {"code": "inactive", "message": "Requires an idle authenticated session"})

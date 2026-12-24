@@ -43,6 +43,102 @@ struct AppNotesTests {
         #expect(!request.contains("Unselected example"))
     }
 
+    @Test func normalTasksRequireSeparateOptInAndKeepHindiText() throws {
+        let store = InMemorySecretStore()
+        let id = UUID()
+        let hindi = "शीर्षक हिन्दी में रखें।"
+        let legacy = """
+        {"bundle":"example.editor","name":"Editor","enabled":true,"notes":[{"id":"\(id)","text":"\(hindi)"}]}
+        """
+        try store.setSecret(legacy, for: "app-notes-v1")
+        let notes = AppNotes(storage: store)
+        let editor = try target()
+        func context(_ current: DesktopTarget?, privateMode: Bool = false) -> AppNotes.TaskContext? {
+            notes.taskContext(target: editor, currentTarget: current, isPrivate: privateMode,
+                              revision: notes.revision, providers: ["ollama:fixture"], allowedCompany: { _ in false })
+        }
+        #expect(notes.library?.normalTasksEnabled == false && context(editor) == nil)
+        try notes.setNormalTasksEnabled(true)
+        #expect(context(editor)?.texts == [hindi])
+        #expect(context(editor)?.appName == "Editor")
+        #expect(context(try target(bundle: "example.other")) == nil)
+        #expect(context(try target(pid: 100_002)) == nil)
+        #expect(context(nil) == nil && context(editor, privateMode: true) == nil)
+        #expect(AppNotes(storage: store).library?.normalTasksEnabled == true)
+    }
+
+    @Test func normalTaskRechecksRevisionAndRevokesOnDisable() throws {
+        let notes = AppNotes(storage: InMemorySecretStore())
+        try populate(notes)
+        let editor = try target()
+        try notes.setNormalTasksEnabled(true)
+        let revision = notes.revision
+        func context() -> AppNotes.TaskContext? {
+            notes.taskContext(target: editor, currentTarget: editor, isPrivate: false,
+                              revision: revision, providers: ["ollama:fixture"], allowedCompany: { _ in false })
+        }
+        var stopped = false
+        notes.trackTask(try #require(context()), isRunning: { true }, isCurrent: { true }, revoke: { stopped = true })
+        #expect(notes.activeTaskAppName == "Editor")
+        try notes.setNormalTasksEnabled(false)
+        #expect(stopped && context() == nil && notes.activeTaskAppName == nil)
+        try notes.setNormalTasksEnabled(true)
+        #expect(context() == nil)
+    }
+
+    @Test func normalTaskRevokesWhenTheAppInFrontChanges() async throws {
+        let notes = AppNotes(storage: InMemorySecretStore())
+        try populate(notes)
+        let editor = try target()
+        var current = editor
+        try notes.setNormalTasksEnabled(true)
+        let context = try #require(notes.taskContext(
+            target: editor, currentTarget: editor, isPrivate: false, revision: notes.revision,
+            providers: ["ollama:fixture"], allowedCompany: { _ in false }
+        ))
+        var stopped = false
+        notes.trackTask(context, isRunning: { true }, isCurrent: { current == editor }, revoke: { stopped = true })
+        current = try target(bundle: "example.other")
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !stopped && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(stopped && notes.activeTaskAppName == nil)
+    }
+
+    @Test func notesWithSecretsAreRefusedOnSaveAndAtDispatch() throws {
+        let store = InMemorySecretStore()
+        let example = "PIN 4821"
+        let bundle = self.bundle
+        let notes = AppNotes(storage: store)
+        #expect(throws: AppNotes.Failure.secret) {
+            try notes.save(example, id: nil, bundle: bundle, name: "Editor")
+        }
+        let old = """
+        {"bundle":"\(bundle)","name":"Editor","enabled":true,"normalTasksEnabled":true,
+         "notes":[{"id":"\(UUID())","text":"\(example)"}]}
+        """
+        try store.setSecret(old, for: "app-notes-v1")
+        let restored = AppNotes(storage: store)
+        let editor = try target()
+        #expect(restored.taskContext(target: editor, currentTarget: editor, isPrivate: false,
+                                     revision: restored.revision, providers: ["ollama:fixture"],
+                                     allowedCompany: { _ in false }) == nil)
+    }
+
+    @Test func onlineRecipientsNeedTheirOwnChoice() throws {
+        let notes = AppNotes(storage: InMemorySecretStore())
+        try populate(notes)
+        try notes.setNormalTasksEnabled(true)
+        let editor = try target()
+        func context(_ providers: [String], allowed: Set<String>) -> AppNotes.TaskContext? {
+            notes.taskContext(target: editor, currentTarget: editor, isPrivate: false,
+                              revision: notes.revision, providers: providers, allowedCompany: allowed.contains)
+        }
+        #expect(context(["openai:fixture"], allowed: []) == nil)
+        #expect(context(["openai:fixture"], allowed: ["anthropic:fixture"]) == nil)
+        #expect(context(["openai:fixture", "anthropic:fixture"], allowed: ["openai:fixture"]) == nil)
+        #expect(context(["openai:fixture", "ollama:fixture"], allowed: ["openai:fixture"])?.company == "openai")
+    }
+
     @Test func editsRemovalAndClearPersistAndInvalidateReviews() throws {
         let store = InMemorySecretStore()
         let notes = AppNotes(storage: store)

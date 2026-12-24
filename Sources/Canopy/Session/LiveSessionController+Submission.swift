@@ -180,7 +180,7 @@ extension LiveSessionController {
 
         let requestedGeneration = generation
         let requestedTurn = currentTurn
-        Task { @MainActor in
+        Task { @MainActor [notesRevision = appNotes.revision] in
             guard requestedGeneration == generation, isRunning, currentTurn === requestedTurn else { return }
             var predicate = "entry.authenticated_route"
             do {
@@ -234,7 +234,23 @@ extension LiveSessionController {
                 if let resumeID {
                     try await conn.resumeTask(resumeID, correction: correction, confirmed: confirmedResume)
                 } else {
-                    try await conn.sendTextRequest(request)
+                    try await appNotes.sendTask(
+                        request, on: conn,
+                        target: notes == nil && !localReview && !external && executor?.hasSensitiveContent == false
+                            ? target : nil,
+                        revision: notesRevision, providers: connectedProviders,
+                        isRunning: { [weak self] in
+                            guard let self else { return false }
+                            return self.isRunning && self.connection === conn && self.generation == requestedGeneration
+                                && self.currentTurn === requestedTurn && self.authority?.activeRevision == turn
+                        },
+                        currentTarget: { [weak self] in self?.foreground() },
+                        isPrivate: { [weak self] in self?.conversations.isPrivate != false },
+                        revoke: { [weak self] in
+                            self?.emergencyStop(reason: "Stopped because app notes are no longer available",
+                                                interrupted: true)
+                        }
+                    )
                 }
             } catch {
                 guard requestedGeneration == generation, currentTurn === requestedTurn else { return }

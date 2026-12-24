@@ -13,7 +13,34 @@ final class AppNotes: ObservableObject {
         let bundle: String
         let name: String
         var enabled = false
+        var normalTasksEnabled = false
         var notes: [Note] = []
+
+        private enum CodingKeys: String, CodingKey {
+            case bundle, name, enabled, normalTasksEnabled, notes
+        }
+
+        init(bundle: String, name: String) {
+            self.bundle = bundle
+            self.name = name
+        }
+
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            bundle = try values.decode(String.self, forKey: .bundle)
+            name = try values.decode(String.self, forKey: .name)
+            enabled = try values.decode(Bool.self, forKey: .enabled)
+            normalTasksEnabled = try values.decodeIfPresent(Bool.self, forKey: .normalTasksEnabled) ?? false
+            notes = try values.decode([Note].self, forKey: .notes)
+        }
+    }
+
+    struct TaskContext: Equatable {
+        let target: DesktopTarget
+        let appName: String
+        let texts: [String]
+        let revision: UUID
+        let company: String?
     }
 
     struct Review {
@@ -24,11 +51,12 @@ final class AppNotes: ObservableObject {
     }
 
     enum Failure: LocalizedError, Equatable {
-        case invalidNote, limit, unavailable, invalidApp
+        case invalidNote, secret, limit, unavailable, invalidApp
 
         var errorDescription: String? {
             switch self {
             case .invalidNote: "Enter a note with 1–1,000 characters."
+            case .secret: "This note may contain a password, code or card number. Remove it and try again."
             case .limit: "Remove a note before adding another. The limit is five."
             case .unavailable: "App notes storage is unavailable."
             case .invalidApp: "Choose an eligible app. Clear existing app notes before choosing a different app."
@@ -38,7 +66,11 @@ final class AppNotes: ObservableObject {
 
     @Published private(set) var library: Library?
     @Published private(set) var storageUnavailable = false
+    @Published private(set) var activeTaskAppName: String?
     private(set) var revision = UUID()
+    var onlineAllowed: (String) -> Bool = { _ in false }
+    private var activeTaskID: UUID?
+    private var activeTaskRevocation: (() -> Void)?
     private let storage: any SecretStoring
     private let account = "app-notes-v1"
 
@@ -56,6 +88,7 @@ final class AppNotes: ObservableObject {
     func save(_ text: String, id: UUID?, bundle: String, name: String) throws {
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty, value.count <= 1_000 else { throw Failure.invalidNote }
+        guard RequestGuard.allows(value) else { throw Failure.secret }
         guard CapturePrivacyFilter().allowsWindow(bundleID: bundle),
               library == nil || library?.bundle == bundle else { throw Failure.invalidApp }
         var next = library ?? Library(bundle: bundle, name: name)
@@ -87,6 +120,17 @@ final class AppNotes: ObservableObject {
         try commit(next)
     }
 
+    func setNormalTasksEnabled(_ enabled: Bool) throws {
+        guard var next = library, next.normalTasksEnabled != enabled else { return }
+        next.normalTasksEnabled = enabled
+        do {
+            try commit(next)
+        } catch {
+            if !enabled { updateLibrary(next) }
+            throw error
+        }
+    }
+
     func remove(_ id: UUID) throws {
         guard var next = library, next.notes.contains(where: { $0.id == id }) else { return }
         next.notes.removeAll { $0.id == id }
@@ -97,8 +141,7 @@ final class AppNotes: ObservableObject {
     func clear() throws {
         do { try storage.deleteSecret(for: account) }
         catch { throw Failure.unavailable }
-        revision = UUID()
-        library = nil
+        updateLibrary(nil)
         storageUnavailable = false
     }
 
@@ -108,8 +151,107 @@ final class AppNotes: ObservableObject {
             let data = try JSONEncoder().encode(next)
             try storage.setSecret(String(decoding: data, as: UTF8.self), for: account)
         } catch { throw Failure.unavailable }
+        updateLibrary(next)
+    }
+
+    private func updateLibrary(_ next: Library?) {
         revision = UUID()
         library = next
+        activeTaskRevocation?()
+    }
+
+    func taskContext(target: DesktopTarget?, currentTarget: DesktopTarget?, isPrivate: Bool,
+                     revision expectedRevision: UUID, providers: [String],
+                     allowedCompany: (String) -> Bool) -> TaskContext? {
+        guard revision == expectedRevision, !isPrivate, let library, library.normalTasksEnabled,
+              let target, target.window != nil, currentTarget == target, target.bundle == library.bundle,
+              CapturePrivacyFilter().allowsWindow(bundleID: target.bundle),
+              !library.notes.isEmpty, !providers.isEmpty else { return nil }
+        let texts = library.notes.map(\.text)
+        guard texts.allSatisfy({ $0.utf8.count <= 16_000 && RequestGuard.allows($0) }),
+              RequestGuard.allows(texts.joined(separator: "\n")) else {
+            return nil
+        }
+        let localVendors: Set<String> = ["ollama", "lmstudio", "vllm"]
+        var company: String?
+        for provider in providers {
+            let vendor = String(provider.prefix(while: { $0 != ":" }))
+            if localVendors.contains(vendor) { continue }
+            guard allowedCompany(provider), company == nil || company == vendor else { return nil }
+            company = vendor
+        }
+        return TaskContext(target: target, appName: library.name, texts: texts,
+                           revision: revision, company: company)
+    }
+
+    func sendTask(_ goal: String, on connection: BrainConnection, target: DesktopTarget?,
+                  revision expectedRevision: UUID, providers: [String],
+                  isRunning: @escaping @MainActor () -> Bool,
+                  currentTarget: @escaping @MainActor () -> DesktopTarget?,
+                  isPrivate: @escaping @MainActor () -> Bool,
+                  revoke: @escaping @MainActor () -> Void) async throws {
+        guard let target, library?.normalTasksEnabled == true else {
+            return try await connection.sendTextRequest(goal)
+        }
+        let supportsNotes = await connection.supportsAppNotes
+        guard isRunning(), currentTarget() == target else { throw CancellationError() }
+        guard supportsNotes,
+              let context = taskContext(target: target, currentTarget: target, isPrivate: isPrivate(),
+                                        revision: expectedRevision, providers: providers,
+                                        allowedCompany: onlineAllowed) else {
+            return try await connection.sendTextRequest(goal)
+        }
+        let onlineProviders = context.company.map { company in
+            providers.filter { $0.hasPrefix(company + ":") }
+        } ?? []
+        let current: @MainActor @Sendable () -> Bool = {
+            !isPrivate() && currentTarget() == context.target && onlineProviders.allSatisfy(self.onlineAllowed)
+        }
+        let id = trackTask(context, isRunning: isRunning, isCurrent: current, revoke: revoke)
+        do {
+            try await connection.sendTextRequest(goal, appNotesBundle: context.target.bundle,
+                                                 appNotes: context.texts, appNotesCompany: context.company) {
+                isRunning() && self.revision == context.revision && current()
+            }
+        } catch {
+            if activeTaskID == id { activeTaskRevocation?() }
+            throw error
+        }
+    }
+
+    @discardableResult
+    func trackTask(_ context: TaskContext, isRunning: @escaping @MainActor () -> Bool,
+                   isCurrent: @escaping @MainActor () -> Bool,
+                   revoke: @escaping @MainActor () -> Void) -> UUID {
+        let id = UUID()
+        activeTaskID = id
+        activeTaskAppName = context.appName
+        activeTaskRevocation = { [weak self] in
+            guard let self, self.activeTaskID == id else { return }
+            self.finishTask(id)
+            if isRunning() { revoke() }
+        }
+        Task { @MainActor [weak self] in
+            while let self, self.activeTaskID == id {
+                guard isRunning() else {
+                    self.finishTask(id)
+                    return
+                }
+                guard self.revision == context.revision, isCurrent() else {
+                    self.activeTaskRevocation?()
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(150))
+            }
+        }
+        return id
+    }
+
+    private func finishTask(_ id: UUID) {
+        guard activeTaskID == id else { return }
+        activeTaskID = nil
+        activeTaskRevocation = nil
+        activeTaskAppName = nil
     }
 
     func review(target: DesktopTarget?, goal: String, isPrivate: Bool) -> Review? {
@@ -125,6 +267,7 @@ final class AppNotes: ObservableObject {
               let current = self.review(target: target, goal: goal, isPrivate: isPrivate),
               !selected.isEmpty, selected.isSubset(of: Set(current.notes.map(\.id))) else { return nil }
         let notes = current.notes.filter { selected.contains($0.id) }.map(\.text)
+        guard notes.allSatisfy(RequestGuard.allows) else { return nil }
         let formatted = notes.map { "• " + $0 }.joined(separator: "\n")
         return """
         Goal:
