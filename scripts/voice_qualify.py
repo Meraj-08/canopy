@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import fcntl
+import hashlib
 import importlib.util
 import json
 import os
@@ -20,6 +21,8 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import threading
 import uuid
 import wave
 from datetime import datetime, timezone
@@ -30,7 +33,6 @@ DEFAULT_CORPUS = REPO_ROOT / "benchmarks" / "voice-trials-v13" / "corpus.json"
 DEFAULT_STORE = Path.home() / "Library" / "Application Support" / "Canopy" / "VoiceQualification"
 SCORER_PATH = Path(__file__).resolve().parent / "score-voice-trials.py"
 MARKER_NAME = ".canopy-voice-qualify.json"
-LOCK_NAME = ".canopy-voice-qualify.lock"
 MARKER_ID = "canopy.voice-qualify.v1"
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 CONSENT_STATEMENT = (
@@ -142,22 +144,42 @@ def _write_json(path: Path, payload: dict) -> None:
     os.replace(tmp, path)
 
 
+_PROCESS_LOCKS_GUARD = threading.Lock()
+_PROCESS_LOCKS: dict[Path, threading.RLock] = {}
+_THREAD_STATE = threading.local()
+
+
+def _lock_path_for(store_dir: Path) -> Path:
+    digest = hashlib.sha256(str(store_dir.expanduser().resolve()).encode("utf-8")).hexdigest()[:24]
+    return Path(tempfile.gettempdir()) / f"canopy-voice-qualify-{digest}.lock"
+
+
 @contextlib.contextmanager
 def _store_lock(store_dir: Path):
-    store_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(store_dir, 0o700)
-    lock_path = store_dir / LOCK_NAME
+    lock_path = _lock_path_for(store_dir)
     if lock_path.is_symlink():
         raise ValueError(f"Refusing symlink lock file: {lock_path}")
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    with _PROCESS_LOCKS_GUARD:
+        tlock = _PROCESS_LOCKS.setdefault(lock_path, threading.RLock())
+    tlock.acquire()
+    depths: dict[Path, int] = getattr(_THREAD_STATE, "depths", {})
+    _THREAD_STATE.depths = depths
+    depth = depths.get(lock_path, 0)
+    fd = None
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        if depth == 0:
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        depths[lock_path] = depth + 1
         yield
     finally:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
+        depths[lock_path] = depth
+        if fd is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+        tlock.release()
 
 
 def _load_corpus(corpus_path: Path) -> dict[str, dict]:
@@ -192,8 +214,8 @@ def cmd_consent(args: argparse.Namespace) -> int:
         if reply != "yes":
             print("Consent not granted. Nothing was stored.", file=sys.stderr)
             return 1
-    _ensure_store_initialized(store_dir)
     with _store_lock(store_dir):
+        _ensure_store_initialized(store_dir)
         consent = _load_json_dict(_consent_path(store_dir), {"speakers": {}})
         consent.setdefault("speakers", {})[speaker] = {
             "agreed": True,
@@ -332,32 +354,34 @@ def cmd_record(args: argparse.Namespace) -> int:
     speaker = validate_identifier(args.speaker, "speaker")
     request_id = validate_identifier(args.request_id, "request-id")
     store_dir = ensure_safe_store(args.store_dir)
-    _require_consent(store_dir, speaker)
     corpus = _load_corpus(args.corpus)
     if request_id not in corpus:
         raise ValueError(f"Unknown request_id '{request_id}'")
     row = corpus[request_id]
-    print(f"Prompt [{row['language']} / {row['kind']} / {args.condition}]: {row['utterance']}")
-    staged = _staging_destination(store_dir, speaker, args.mode, args.condition, request_id)
-    dest = _clip_destination(store_dir, speaker, args.mode, args.condition, request_id)
-    _register_staging(store_dir, staged)
-    try:
-        _record_audio(staged, args.duration)
-        duration_s = _validate_wav(staged)
-        dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        for rel_parent in (dest.parent, dest.parent.parent, dest.parent.parent.parent, store_dir / "clips"):
-            if rel_parent.exists():
-                os.chmod(rel_parent, 0o700)
-        _register_pending_clip(store_dir, dest)
-        os.replace(staged, dest)
-        os.chmod(dest, 0o600)
-        _register_clip(store_dir, row, args, dest, duration_s)
-    finally:
-        if staged.exists() and not staged.is_symlink():
-            staged.unlink()
-        _unregister_staging(store_dir, staged)
-        if not dest.exists():
-            _unregister_pending_clip(store_dir, dest)
+    with _store_lock(store_dir):
+        store_dir = ensure_safe_store(args.store_dir)
+        _require_consent(store_dir, speaker)
+        print(f"Prompt [{row['language']} / {row['kind']} / {args.condition}]: {row['utterance']}")
+        staged = _staging_destination(store_dir, speaker, args.mode, args.condition, request_id)
+        dest = _clip_destination(store_dir, speaker, args.mode, args.condition, request_id)
+        _register_staging(store_dir, staged)
+        try:
+            _record_audio(staged, args.duration)
+            duration_s = _validate_wav(staged)
+            dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            for rel_parent in (dest.parent, dest.parent.parent, dest.parent.parent.parent, store_dir / "clips"):
+                if rel_parent.exists():
+                    os.chmod(rel_parent, 0o700)
+            _register_pending_clip(store_dir, dest)
+            os.replace(staged, dest)
+            os.chmod(dest, 0o600)
+            _register_clip(store_dir, row, args, dest, duration_s)
+        finally:
+            if staged.exists() and not staged.is_symlink():
+                staged.unlink()
+            _unregister_staging(store_dir, staged)
+            if not dest.exists():
+                _unregister_pending_clip(store_dir, dest)
     print(f"Saved {dest} ({duration_s}s)")
     return 0
 
@@ -366,34 +390,36 @@ def cmd_import_clip(args: argparse.Namespace) -> int:
     speaker = validate_identifier(args.speaker, "speaker")
     request_id = validate_identifier(args.request_id, "request-id")
     store_dir = ensure_safe_store(args.store_dir)
-    _require_consent(store_dir, speaker)
     corpus = _load_corpus(args.corpus)
     if request_id not in corpus:
         raise ValueError(f"Unknown request_id '{request_id}'")
     src = args.wav.expanduser().resolve()
     duration_s = _validate_wav(src)
-    staged = _staging_destination(store_dir, speaker, args.mode, args.condition, request_id)
-    dest = _clip_destination(store_dir, speaker, args.mode, args.condition, request_id)
-    _register_staging(store_dir, staged)
-    try:
-        staged.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.chmod(staged.parent, 0o700)
-        shutil.copy2(src, staged)
-        duration_s = _validate_wav(staged)
-        dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        for rel_parent in (dest.parent, dest.parent.parent, dest.parent.parent.parent, store_dir / "clips"):
-            if rel_parent.exists():
-                os.chmod(rel_parent, 0o700)
-        _register_pending_clip(store_dir, dest)
-        os.replace(staged, dest)
-        os.chmod(dest, 0o600)
-        _register_clip(store_dir, corpus[request_id], args, dest, duration_s)
-    finally:
-        if staged.exists() and not staged.is_symlink():
-            staged.unlink()
-        _unregister_staging(store_dir, staged)
-        if not dest.exists():
-            _unregister_pending_clip(store_dir, dest)
+    with _store_lock(store_dir):
+        store_dir = ensure_safe_store(args.store_dir)
+        _require_consent(store_dir, speaker)
+        staged = _staging_destination(store_dir, speaker, args.mode, args.condition, request_id)
+        dest = _clip_destination(store_dir, speaker, args.mode, args.condition, request_id)
+        _register_staging(store_dir, staged)
+        try:
+            staged.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(staged.parent, 0o700)
+            shutil.copy2(src, staged)
+            duration_s = _validate_wav(staged)
+            dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            for rel_parent in (dest.parent, dest.parent.parent, dest.parent.parent.parent, store_dir / "clips"):
+                if rel_parent.exists():
+                    os.chmod(rel_parent, 0o700)
+            _register_pending_clip(store_dir, dest)
+            os.replace(staged, dest)
+            os.chmod(dest, 0o600)
+            _register_clip(store_dir, corpus[request_id], args, dest, duration_s)
+        finally:
+            if staged.exists() and not staged.is_symlink():
+                staged.unlink()
+            _unregister_staging(store_dir, staged)
+            if not dest.exists():
+                _unregister_pending_clip(store_dir, dest)
     print(f"Imported {dest} ({duration_s}s)")
     return 0
 
@@ -456,83 +482,86 @@ def cmd_delete(args: argparse.Namespace) -> int:
             print("Cancelled.", file=sys.stderr)
             return 1
 
-    manifest = _load_json_dict(_manifest_path(store_dir), {"clips": []})
-    unremoved_clips: list[str] = []
-    for clip in manifest.get("clips", []):
-        raw_path = clip.get("path")
-        if not isinstance(raw_path, str):
-            continue
-        clip_path = Path(raw_path)
-        if clip_path.is_symlink():
-            raise ValueError(f"Refusing symlink clip path: {clip_path}")
-        resolved_clip = clip_path.resolve()
-        if store_dir not in resolved_clip.parents:
-            unremoved_clips.append(raw_path)
-            continue
-        if resolved_clip.is_file():
-            resolved_clip.unlink()
+    with _store_lock(store_dir):
+        store_dir = ensure_safe_store(args.store_dir, require_existing_marker=True)
+        if not store_dir.exists():
+            print(f"Nothing to delete at {store_dir}")
+            return 0
+        manifest = _load_json_dict(_manifest_path(store_dir), {"clips": []})
+        unremoved_clips: list[str] = []
+        for clip in manifest.get("clips", []):
+            raw_path = clip.get("path")
+            if not isinstance(raw_path, str):
+                continue
+            clip_path = Path(raw_path)
+            if clip_path.is_symlink():
+                raise ValueError(f"Refusing symlink clip path: {clip_path}")
+            resolved_clip = clip_path.resolve()
+            if store_dir not in resolved_clip.parents:
+                unremoved_clips.append(raw_path)
+                continue
+            if resolved_clip.is_file():
+                resolved_clip.unlink()
 
-    for raw_pending in manifest.get("pending_clips", []):
-        if not isinstance(raw_pending, str):
-            continue
-        pending_path = Path(raw_pending)
-        if pending_path.is_symlink():
-            raise ValueError(f"Refusing symlink pending clip path: {pending_path}")
-        resolved_pending = pending_path.resolve()
-        if store_dir not in resolved_pending.parents:
-            unremoved_clips.append(raw_pending)
-            continue
-        if resolved_pending.is_file():
-            resolved_pending.unlink()
+        for raw_pending in manifest.get("pending_clips", []):
+            if not isinstance(raw_pending, str):
+                continue
+            pending_path = Path(raw_pending)
+            if pending_path.is_symlink():
+                raise ValueError(f"Refusing symlink pending clip path: {pending_path}")
+            resolved_pending = pending_path.resolve()
+            if store_dir not in resolved_pending.parents:
+                unremoved_clips.append(raw_pending)
+                continue
+            if resolved_pending.is_file():
+                resolved_pending.unlink()
 
-    for raw_staged in manifest.get("staging", []):
-        if not isinstance(raw_staged, str):
-            continue
-        staged_path = Path(raw_staged)
-        if staged_path.is_symlink():
-            raise ValueError(f"Refusing symlink staging path: {staged_path}")
-        resolved_staged = staged_path.resolve()
-        if store_dir not in resolved_staged.parents:
-            unremoved_clips.append(raw_staged)
-            continue
-        if resolved_staged.is_file():
-            resolved_staged.unlink()
+        for raw_staged in manifest.get("staging", []):
+            if not isinstance(raw_staged, str):
+                continue
+            staged_path = Path(raw_staged)
+            if staged_path.is_symlink():
+                raise ValueError(f"Refusing symlink staging path: {staged_path}")
+            resolved_staged = staged_path.resolve()
+            if store_dir not in resolved_staged.parents:
+                unremoved_clips.append(raw_staged)
+                continue
+            if resolved_staged.is_file():
+                resolved_staged.unlink()
 
-    for meta_file in (_consent_path(store_dir), _manifest_path(store_dir)):
-        if meta_file.is_file() and not meta_file.is_symlink():
-            meta_file.unlink()
+        for meta_file in (_consent_path(store_dir), _manifest_path(store_dir)):
+            if meta_file.is_file() and not meta_file.is_symlink():
+                meta_file.unlink()
 
-    for current, dirs, files in os.walk(store_dir, topdown=False, followlinks=False):
-        cur_path = Path(current)
-        if cur_path != store_dir and not any(cur_path.iterdir()):
-            try:
-                cur_path.rmdir()
-            except OSError:
-                pass
+        for current, dirs, files in os.walk(store_dir, topdown=False, followlinks=False):
+            cur_path = Path(current)
+            if cur_path != store_dir and not any(cur_path.iterdir()):
+                try:
+                    cur_path.rmdir()
+                except OSError:
+                    pass
 
-    remaining: list[str] = list(unremoved_clips)
-    marker = store_dir / MARKER_NAME
-    lock_file = store_dir / LOCK_NAME
-    if store_dir.exists():
-        for current, dirs, files in os.walk(store_dir, followlinks=False):
-            for name in files:
-                candidate = Path(current) / name
-                if candidate not in (marker, lock_file):
-                    remaining.append(str(candidate))
-        if not remaining:
-            for kit_meta in (marker, lock_file):
-                if kit_meta.is_file() and not kit_meta.is_symlink():
-                    kit_meta.unlink()
-            try:
-                store_dir.rmdir()
-            except OSError:
-                pass
-    if remaining:
-        print(
-            f"Deleted kit files, but non-kit or external items remain: {', '.join(remaining)}",
-            file=sys.stderr,
-        )
-        return 2
+        remaining: list[str] = list(unremoved_clips)
+        marker = store_dir / MARKER_NAME
+        if store_dir.exists():
+            for current, dirs, files in os.walk(store_dir, followlinks=False):
+                for name in files:
+                    candidate = Path(current) / name
+                    if candidate != marker:
+                        remaining.append(str(candidate))
+            if not remaining:
+                if marker.is_file() and not marker.is_symlink():
+                    marker.unlink()
+                try:
+                    store_dir.rmdir()
+                except OSError:
+                    pass
+        if remaining:
+            print(
+                f"Deleted kit files, but non-kit or external items remain: {', '.join(remaining)}",
+                file=sys.stderr,
+            )
+            return 2
     print(f"Deleted {store_dir}")
     return 0
 

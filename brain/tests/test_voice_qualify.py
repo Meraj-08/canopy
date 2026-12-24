@@ -278,6 +278,33 @@ class VoiceQualifyKitTests(unittest.TestCase):
             self.assertEqual(self.mod.main(["delete", "--yes", "--store-dir", str(store)]), 0)
             self.assertFalse(store.exists())
 
+    def test_concurrent_delete_and_import_never_leaves_markerless_orphan_store(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "voice-qual"
+            wav_src = Path(tmp) / "sample.wav"
+            _write_wav(wav_src, frames=1600)
+            self.assertEqual(self.mod.main([
+                "consent", "--speaker", "speaker-a", "--agree", "--store-dir", str(store),
+            ]), 0)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f_delete = pool.submit(self.mod.main, ["delete", "--yes", "--store-dir", str(store)])
+                f_import = pool.submit(self.mod.main, [
+                    "import-clip", "--speaker", "speaker-a", "--request-id", "vt-en-001",
+                    "--condition", "quiet", "--wav", str(wav_src), "--store-dir", str(store),
+                ])
+                rc_del, rc_imp = f_delete.result(), f_import.result()
+
+            self.assertEqual(rc_del, 0)
+            if rc_imp == 0:
+                # Import won first: store still has valid marker and can be deleted cleanly.
+                self.assertTrue((store / self.mod.MARKER_NAME).is_file())
+                self.assertEqual(self.mod.main(["delete", "--yes", "--store-dir", str(store)]), 0)
+            else:
+                # Delete won first: import saw missing consent and left no markerless store behind.
+                self.assertEqual(rc_imp, 2)
+            self.assertFalse(store.exists())
+
     def test_interrupted_record_stages_and_cleans_up_without_orphans(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = Path(tmp) / "voice-qual"
