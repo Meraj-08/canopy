@@ -795,6 +795,7 @@ class OpenAICompatibleAdapter(_SSEAdapter):
         }
         if self.spec.vendor == "deepseek":
             payload["thinking"] = {"type": "disabled"}
+        if self.spec.vendor in {"deepseek", "compatible"}:
             payload["stream_options"] = {"include_usage": True}
         if self.spec.vendor == "openai" and self.endpoint_url() == f"{DEFAULT_BASE_URLS['openai']}/chat/completions":
             payload["stream_options"] = {"include_usage": True}
@@ -1222,7 +1223,10 @@ class ModelRouter:
         last_err: Exception | None = None
         egress_err: EgressViolation | None = None
 
-        image_allowance = 256 if frame_jpeg else 0
+        image_allowance = 0
+        if frame_jpeg:
+            # https://api-docs.deepseek.com/guides/vision/#token-usage
+            image_allowance = 1024 if adapters[0].spec.vendor == "deepseek" else 256
         # Use a conservative text allowance for admission. Provider framing
         # and image tokenization can still vary.
         input_allowance = max(1, len(prompt.encode("utf-8")) + len(system.encode("utf-8"))) + image_allowance

@@ -1,35 +1,5 @@
 import Foundation
 
-/// Only reviewed text APIs have a stored account for this check.
-public enum ModelReplyAccount: String, Sendable {
-    case deepseek = "DEEPSEEK_API_KEY"
-    case compatible = "CANOPY_COMPATIBLE_API_KEY"
-    case openai = "OPENAI_API_KEY"
-    case anthropic = "ANTHROPIC_API_KEY"
-    case gemini = "GEMINI_API_KEY"
-
-    public init?(provider: String) {
-        switch provider {
-        case "deepseek": self = .deepseek
-        case "compatible": self = .compatible
-        case "openai": self = .openai
-        case "anthropic": self = .anthropic
-        case "gemini": self = .gemini
-        default: return nil
-        }
-    }
-
-    var recipient: String {
-        switch self {
-        case .deepseek: "DeepSeek"
-        case .compatible: "" // Requires the specific server below.
-        case .openai: "OpenAI"
-        case .anthropic: "Anthropic"
-        case .gemini: "Google"
-        }
-    }
-}
-
 /// The launcher supplies this exact request after authorizing only its account.
 public struct ModelReplyAuthorization: Sendable, Equatable {
     public let model: PlannerModelSelection

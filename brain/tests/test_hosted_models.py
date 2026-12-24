@@ -131,6 +131,40 @@ class HostedModels(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(router.budget.reservations)
         self.assertFalse(self.calls)
 
+    async def test_flash_image_reserves_full_bound_before_send(self):
+        spec = p.parse_provider_spec("deepseek:deepseek-flash")
+        # One byte of text. The old 256-token image allowance fits this cap.
+        cap = (513 * .30 + p._MAX_OUTPUT_TOKENS * 1.20) / 1e6
+        budget = p.BudgetGuard(max_usd=cap)
+        router = p.ModelRouter([spec], budget=budget, transport=self.transport)
+        with self.assertRaises(p.BudgetExceededError):
+            await router.stream_plan(prompt="x", system="", frame_jpeg=b"fixture")
+        self.assertFalse(self.calls)
+        self.assertFalse(budget.reservations)
+
+    async def test_trailing_usage_or_missing_usage(self):
+        spec = p.parse_provider_spec("compatible:chat", compatible=self.server)
+        for trailing in [True, False]:
+            events = [dict(choices=[dict(delta={"content": "answer"}, finish_reason="stop")])]
+            if trailing:
+                events.append(dict(choices=[], usage=dict(prompt_tokens=20, completion_tokens=3)))
+            def send(call):
+                self.assertEqual(json.loads(call.content)["stream_options"], {"include_usage": True})
+                body = "".join("data: " + json.dumps(event) + "\n\n" for event in events)
+                return httpx.Response(200, text=body + "data: [DONE]\n\n",
+                                      headers={"content-type": "text/event-stream"})
+            router = p.ModelRouter([spec], transport=httpx.MockTransport(send))
+            await router.stream_plan(prompt="test")
+            reservation, = router.budget.reservations
+            if trailing:
+                self.assertEqual(reservation.status, "settled")
+                self.assertAlmostEqual(router.budget.spent_usd, 26 / 1e6)
+                self.assertEqual(router.budget.reserved_usd, 0)
+            else:
+                self.assertEqual(reservation.status, "usage_pending")
+                self.assertEqual(router.budget.reserved_usd, reservation.reserved_usd)
+                self.assertGreater(router.budget.reserved_usd, 0)
+
     async def test_isolated_planner(self):
         spec = p.parse_provider_spec("compatible:chat", compatible=self.server)
         for selected in [spec, p.parse_provider_spec("deepseek:deepseek-flash")]:

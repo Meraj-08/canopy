@@ -32,9 +32,9 @@ struct HostedModelTests {
         func prepare(_ approved: HostedModel?) throws {
             try BrainProcessManager.configureHostedAccount(in: &env, plan: plan, approved: approved, secrets: store)
         }
-        #expect(throws: ModelReplyCheckError.rejected("consent_required")) { try prepare(nil) }
-        #expect(throws: ModelReplyCheckError.rejected("price_unknown")) { try prepare(.compatible(unknown)) }
-        #expect(throws: ModelReplyCheckError.rejected("auth_required")) { try prepare(.compatible(b)) }
+        #expect(throws: HostedModelError.consentRequired) { try prepare(nil) }
+        #expect(throws: HostedModelError.priceUnknown) { try prepare(.compatible(unknown)) }
+        #expect(throws: HostedModelError.keyRequired) { try prepare(.compatible(b)) }
         #expect(env["CANOPY_COMPATIBLE_API_KEY"] == nil)
         try prepare(.compatible(a))
         #expect(env["CANOPY_COMPATIBLE_API_KEY"] == "fixture")

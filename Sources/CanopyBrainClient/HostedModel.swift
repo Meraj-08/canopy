@@ -97,6 +97,40 @@ public enum HostedModel: Equatable, Sendable {
     }
 }
 
+/// Only reviewed text APIs have a stored account for this check.
+public enum ModelReplyAccount: String, Sendable {
+    case deepseek = "DEEPSEEK_API_KEY"
+    case compatible = "CANOPY_COMPATIBLE_API_KEY"
+    case openai = "OPENAI_API_KEY"
+    case anthropic = "ANTHROPIC_API_KEY"
+    case gemini = "GEMINI_API_KEY"
+
+    public init?(provider: String) {
+        switch provider {
+        case "deepseek": self = .deepseek
+        case "compatible": self = .compatible
+        case "openai": self = .openai
+        case "anthropic": self = .anthropic
+        case "gemini": self = .gemini
+        default: return nil
+        }
+    }
+
+    var recipient: String {
+        switch self {
+        case .deepseek: "DeepSeek"
+        case .compatible: "" // Requires the specific server below.
+        case .openai: "OpenAI"
+        case .anthropic: "Anthropic"
+        case .gemini: "Google"
+        }
+    }
+}
+
+public enum HostedModelError: Error, Equatable {
+    case consentRequired, priceUnknown, keyRequired
+}
+
 extension BrainProcessManager {
     static func configureHostedAccount(in environment: inout [String: String], plan: BrainLaunchPlan,
                                        approved: HostedModel?, secrets: any SecretStoring) throws {
@@ -111,16 +145,16 @@ extension BrainProcessManager {
         for name in knownKeyEnvVars { environment[name] = nil }
         guard let approved, plan.providerChain == approved.selection.providerSpec,
               !plan.localOnly, plan.executablePath != "/usr/bin/env", plan.maxSpendUSD > 0 else {
-            throw ModelReplyCheckError.rejected("consent_required")
+            throw HostedModelError.consentRequired
         }
         if case .compatible(let server) = approved {
-            guard server.priceKnown else { throw ModelReplyCheckError.rejected("price_unknown") }
+            guard server.priceKnown else { throw HostedModelError.priceUnknown }
             environment["CANOPY_COMPATIBLE_SERVER"] = String(decoding: try JSONEncoder().encode(server), as: UTF8.self)
         }
         guard let key = try? secrets.getSecret(for: approved.keychainAccount),
               !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !key.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
-            throw ModelReplyCheckError.rejected("auth_required")
+            throw HostedModelError.keyRequired
         }
         environment[approved.selection.routeID == "compatible" ? custom : deepseek] = key
     }
