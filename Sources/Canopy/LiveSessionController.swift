@@ -332,9 +332,15 @@ final class LiveSessionController: ObservableObject {
     var previousSpendUSD = 0.0
     var committedUSD = 0.0
     var hintReservationsUSD = 0.0
+    // A reply check has its own helper. Hold its upper bound until it reports
+    // the reservation, even when cancellation has already dismissed the row.
+    var replyReservationsUSD = 0.0
+    var outsideTaskUSD: Double { hintReservationsUSD + replyReservationsUSD }
+    // The helper reports a cap net of reservations at connection time.
+    var connectionOffsetUSD = 0.0
     var unreportedReservation = false
     var remainingAllowance: Double {
-        max(0, min(maxUSD, preferences.effective.maxSpendUSD) - max(spentUSD, committedUSD) - hintReservationsUSD)
+        max(0, min(maxUSD, preferences.effective.maxSpendUSD) - max(spentUSD, committedUSD) - outsideTaskUSD)
     }
 
     func lowerLimit(to limit: Double) {
@@ -353,7 +359,7 @@ final class LiveSessionController: ObservableObject {
     @Published var connectionState: BrainConnectionState = .disconnected
 
     let plannerCatalog = PlannerModelCatalog()
-    let claudeExternalAgent = ClaudeExternalAgentController()
+    let claudeExternalAgent: ClaudeExternalAgentController
     @Published var lastGoalText: String = ""
     @Published var verifiedActions: [ClaudeHandoffActionRecord] = []
     @Published var unresolvedActions: [ClaudeHandoffActionRecord] = []
@@ -529,6 +535,7 @@ final class LiveSessionController: ObservableObject {
             ? KeychainStore(service: "com.canopy.app-notes")
             : InMemorySecretStore())
         self.defaults = defaults
+        self.claudeExternalAgent = ClaudeExternalAgentController(defaults: defaults)
         voiceChoice = VoiceChoice(defaults: defaults)
         self.foreground = foreground
         self.processManager = processManager

@@ -49,7 +49,7 @@ struct OnboardingModelPage: View {
                     Button("Get Ollama") { send(.getOllama) }.buttonStyle(.canopySecondary)
                 }
                 RowDivider(inset: 60)
-                SettingRow("Use an API key", detail: "OpenAI, Anthropic, Google or OpenRouter. You pay them per use.",
+                SettingRow("Use an API key", detail: "OpenAI, Anthropic or Google. You pay them per use.",
                            symbol: "key") {
                     Button("Add a key") { send(.addKey(nil)) }.buttonStyle(.canopySecondary)
                 }
@@ -187,12 +187,11 @@ struct OnboardingModelRow: View {
     }
 }
 
-/// Who receives what, asked there and then. The box starts empty every time,
-/// and Return does nothing: agreeing takes the user's own press.
+/// Who receives what, asked there and then. Sharing more has its own switches,
+/// off until the user turns them on. Return does nothing: agreeing takes the user's own press.
 struct OnboardingAgreement: View {
     let choice: OnboardingChoice
     let send: (OnboardingAction) -> Void
-    @KitState private var sendNamesAndText = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.l) {
@@ -202,22 +201,11 @@ struct OnboardingAgreement: View {
                 .font(.canopyBody).foregroundStyle(.canopyText)
             Text("By default, Pip leaves out file and note names, page text and screenshots.")
                 .font(.canopyBody).foregroundStyle(.canopyTextSecondary)
-            Toggle("Also send file and note names and on-screen text to \(choice.company)", isOn: $sendNamesAndText)
-                .toggleStyle(.checkbox)
-                .font(.canopyBody).foregroundStyle(.canopyText)
-                .overlay(alignment: .leading) {
-                    if !sendNamesAndText {
-                        RoundedRectangle(cornerRadius: 3).strokeBorder(.canopyTextSecondary)
-                            .frame(width: 14, height: 14).allowsHitTesting(false).accessibilityHidden(true)
-                    }
-                }
-            Text("Screenshots stay off unless you turn them on separately in Settings > Privacy.")
-                .font(.canopyCallout).foregroundStyle(.canopyTextSecondary)
             if let charge = choice.charge { MessageCard(message: charge, tone: .caution) }
             HStack(spacing: Theme.Space.s) {
                 Spacer(minLength: Theme.Space.s)
                 Button("Cancel") { send(.cancelUse) }.buttonStyle(.canopySecondary).keyboardShortcut(.cancelAction)
-                Button("Use \(choice.modelName)") { send(.use(choice.id, sendNamesAndText: sendNamesAndText)) }
+                Button("Use \(choice.modelName)") { send(.use(choice.id, sendNamesAndText: false)) }
                     .buttonStyle(.canopyPrimary)
             }
         }

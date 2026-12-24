@@ -134,16 +134,6 @@ extension LiveSessionController {
             && grant == nil && connectionAttempt == nil && plannerSwitch.pending == nil
     }
 
-    func applySetup(_ model: FirstRunSetupModel) -> Bool {
-        guard canApplySetup, !preferences.unreadable, model.finishSetup(using: preferences) else { return false }
-        if connection != nil { detachSession() }
-        requiresFreshSetupPlan = true
-        plannerSwitch = PlannerSwitchState()
-        plannerSelectionError = nil
-        maxUSD = model.maxSpendUSD
-        return true
-    }
-
     func selectPlannerFallback(_ model: PlannerModelSelection?) {
         guard !isRunning, !liveEnabled, model.map(isSupportedSubscriptionModel(_:)) ?? true else { return }
         guard preferences.update({
@@ -214,8 +204,11 @@ extension LiveSessionController {
     }
 
     func effectiveFallback(for model: PlannerModelSelection) -> PlannerModelSelection? {
-        guard !plannerLocalOnly, plannerCloudConsent, isSupportedSubscriptionModel(model),
-              let fallback = plannerFallback, fallback != model, isSupportedSubscriptionModel(fallback) else { return nil }
+        guard let fallback = plannerFallback, Self.canBackUp(model, with: fallback) else { return nil }
+        if ModelIdentity.isLocal(fallback) { return fallback }
+        guard !plannerLocalOnly else { return nil }
+        guard isSubscriptionModel(model) || isSubscriptionModel(fallback) else { return fallback }
+        guard plannerCloudConsent, isSupportedSubscriptionModel(model), isSupportedSubscriptionModel(fallback) else { return nil }
         return fallback
     }
 

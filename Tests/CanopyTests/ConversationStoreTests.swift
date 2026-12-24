@@ -27,6 +27,7 @@ struct ConversationStoreTests {
         #expect(!raw.contains("confidential"))
         #expect(!raw.contains("abcdef12345"))
 
+        store.close()
         let reopened = ConversationStore(fileURL: url)
         #expect(reopened.selectedID == thread)
         let entry = try #require(reopened.selectedConversation?.entries.last)
@@ -158,6 +159,7 @@ struct ConversationStoreTests {
             let id = try #require(store.begin(goal: status.rawValue, mode: "Guide"))
             store.finish(id, status: status)
         }
+        store.close()
         let reopened = ConversationStore(fileURL: url)
         #expect(reopened.selectedConversation?.entries.map(\.status) == statuses)
     }

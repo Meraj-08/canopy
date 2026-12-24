@@ -386,7 +386,75 @@ struct DataRemovalServiceTests {
         try body(service, root, conversations, runHistory, archive, notesStore, keysStore)
     }
 
+    @Test func anotherOwnerPreventsSettingsDeletionAndArchiveWrites() throws {
+        try withTempStores { service, _, conversations, runHistory, archive, _, _ in
+            let owner = Darwin.open(runHistory.appendingPathComponent(".owner").path, O_RDWR | O_NOFOLLOW)
+            try #require(owner >= 0)
+            defer { Darwin.close(owner) }
+            try #require(flock(owner, LOCK_EX | LOCK_NB) == 0)
+            let before = try archive.list()
+            let confirmation = service.requestDeletion(of: .history)
+            #expect(throws: RemovalError.self) { try service.delete(.history, confirmation: confirmation) }
+            #expect(service.lastError?.contains("Another copy of Canopy") == true)
+            #expect(throws: ReceiptArchive.Failure.busy) { try archive.append(before[0]) }
+            #expect(FileManager.default.fileExists(atPath: conversations.appendingPathComponent("history.json").path))
+            #expect(try archive.list() == before)
+        }
+    }
+
+    @Test func failedRecoveryCleanupStillSignalsLiveClear() throws {
+        try withTempStores { _, root, conversations, run, archive, notes, keys in
+            try FileManager.default.removeItem(at: conversations.appendingPathComponent("history.json"))
+            try Data().write(to: run.appendingPathComponent("Previous History"))
+            let center = NotificationCenter()
+            var notifications = 0
+            let token = center.addObserver(forName: .runHistoryCleared, object: nil, queue: nil) { _ in
+                MainActor.assumeIsolated { notifications += 1 }
+            }
+            defer { center.removeObserver(token) }
+            let store = DataRemovalStore(anchorDirectory: root, conversationsDirectory: conversations,
+                                         runHistoryDirectory: run, notesStore: notes, apiKeysStore: keys)
+            let service = DataRemovalService(store: store, notificationCenter: center)
+            let confirmation = service.requestDeletion(of: .history)
+            #expect(throws: RemovalError.self) { try service.delete(.history, confirmation: confirmation) }
+            #expect(try archive.list().isEmpty)
+            #expect(notifications == 1 && service.lastError?.contains("recovery copies") == true)
+        }
+    }
+
+    @Test func countsRecoveryOnlyDeletion() throws {
+        try withTempStores { service, _, _, _, archive, _, _ in
+            _ = try service.delete(.history, confirmation: service.requestDeletion(of: .history))
+            try archive.preserveUnsavedResults(Data("[]".utf8))
+            let result = try service.delete(.history, confirmation: service.requestDeletion(of: .history))
+            #expect(result.removedItems == 1 && result.message.contains("1 recovery copy"))
+        }
+    }
+
+    @Test func deletesRecoveryCopiesWithoutReplacingOwner() throws {
+        try withTempStores { service, _, _, runHistory, _, _, _ in
+            let owner = runHistory.appendingPathComponent(".owner")
+            let inode = try FileManager.default.attributesOfItem(atPath: owner.path)[.systemFileNumber] as? NSNumber
+            let previous = runHistory.appendingPathComponent("Previous History")
+            try FileManager.default.createDirectory(at: previous, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+            for suffix in ["history.json", "receipts.json", "original.json", "clear.marker", "unsaved.json"] {
+                try Data("old".utf8).write(to: previous.appendingPathComponent("\(UUID().uuidString)-\(suffix)"))
+            }
+            let original = runHistory.appendingPathComponent(".clear-original")
+            try Data("old".utf8).write(to: original)
+            _ = try service.delete(.history, confirmation: service.requestDeletion(of: .history))
+            #expect(!FileManager.default.fileExists(atPath: previous.path))
+            #expect(!FileManager.default.fileExists(atPath: original.path))
+            let after = try FileManager.default.attributesOfItem(atPath: owner.path)[.systemFileNumber] as? NSNumber
+            #expect(inode != nil && inode == after)
+        }
+    }
+
     @Test func footprintListsExpectedPathsKeysAndPermissions() {
+        for item in ["Previous History/", ".owner", ".lock", ".clear-original"] {
+            #expect(CanopyFootprint.filesAndFolders.contains { $0.path.hasSuffix("RunHistory/" + item) })
+        }
         #expect(CanopyFootprint.filesAndFolders.contains { $0.path.contains("Conversations/history.json") })
         #expect(CanopyFootprint.filesAndFolders.contains { $0.path.contains("RunHistory/receipts.json") })
         #expect(CanopyFootprint.filesAndFolders.contains { $0.path.contains("Library/Logs/Canopy/brain.log") })
@@ -665,9 +733,9 @@ struct DataRemovalServiceTests {
         let confirm1 = service1.requestDeletion(of: .history)
         let res1 = try service1.delete(.history, confirmation: confirm1)
         #expect(res1.removedItems == 0)
-        try await Task.sleep(for: .milliseconds(120))
-        withExtendedLifetime(recorder1) {}
         #expect(try archive1.list().isEmpty)
+        // A queued ID would be rejected as a duplicate if the clear failed to drop it.
+        #expect(recorder1.submit(preClearReceipt) == .saved)
 
         // 2. A receipt waiting during the second confirmation is NOT dropped and still gets saved.
         let root2 = FileManager.default.temporaryDirectory
@@ -718,18 +786,18 @@ struct DataRemovalServiceTests {
             timeline: [RunReceipt.Mark(index: 1, phase: .complete, milliseconds: 80)],
             dispatchCertainty: .observedEffect
         )
-        var finishedRetry = false
-        recorder2.onChange = { finishedRetry = true }
+        var completed = false
+        recorder2.onChange = { completed = true }
         #expect(recorder2.submit(postClearReceipt) == .pending)
         Darwin.close(lockFD2)
 
         let res2 = try service2.confirmPendingUnresolvedHistoryDeletion()
         #expect(res2.removedItems == 1)
         let deadline = ContinuousClock.now + .seconds(5)
-        while !finishedRetry && ContinuousClock.now < deadline {
+        while !completed && ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(10))
         }
-        #expect(finishedRetry && recorder2.saveProblem == nil)
+        #expect(completed && recorder2.saveProblem == nil)
         let saved = try archive2.list()
         #expect(saved.map(\.id) == [postClearReceipt.id])
         #expect(try archive2.unresolvedEffects().isEmpty)
