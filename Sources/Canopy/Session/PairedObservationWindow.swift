@@ -48,13 +48,16 @@ final class PairedObservationWindow {
 private enum PairedWindowEvents {
     private static var callbacks: [ObjectIdentifier: PipWatchFocus.Callback] = [:]
 
+    private static let callback: AXObserverCallback = { observer, _, _, _ in
+        let key = ObjectIdentifier(observer)
+        MainActor.assumeIsolated { PairedWindowEvents.callbacks[key]?() }
+    }
+
     static func install(pid: pid_t, window: AXUIElement,
                         revoke: @escaping PipWatchFocus.Callback) -> PipWatchFocus.Callback? {
         var reference: AXObserver?
-        guard AXObserverCreate(pid, { observer, _, _, _ in
-            let key = ObjectIdentifier(observer)
-            MainActor.assumeIsolated { callbacks[key]?() }
-        }, &reference) == .success, let observer = reference else { return nil }
+        guard AXObserverCreate(pid, callback, &reference) == .success,
+              let observer = reference else { return nil }
         let app = AXUIElementCreateApplication(pid)
         let changes: [(AXUIElement, CFString)] = [
             (app, kAXFocusedWindowChangedNotification as CFString),

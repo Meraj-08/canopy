@@ -45,7 +45,7 @@ package struct PairedObservationPayload: Encodable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case version = "observation_version"
         case taskID = "task_id"
-        case steps, result, description
+        case steps, result, description, untrusted
     }
 
     let taskID: String
@@ -80,6 +80,7 @@ package struct PairedObservationPayload: Encodable, Equatable {
         var values = encoder.container(keyedBy: CodingKeys.self)
         try values.encode(1, forKey: .version)
         try values.encode(taskID, forKey: .taskID)
+        try values.encode(true, forKey: .untrusted)
         if let steps {
             try values.encode(steps, forKey: .steps)
             try values.encode(result, forKey: .result)

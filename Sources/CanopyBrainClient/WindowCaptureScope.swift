@@ -236,6 +236,17 @@ public struct WindowCaptureScope: Sendable, Equatable {
         package let description: String
     }
 
+    @MainActor package static func pairedTaskWindowIsSafe(_ target: DesktopTarget) -> Bool {
+        guard let window = target.window else { return false }
+        return focused(pid: target.pid, bundle: target.bundle, observedWindow: window, inspect: { root in
+            var fragments = [String]()
+            let complete = safeTree(root) { _, _, fields in
+                fragments.append(contentsOf: fields.compactMap { $0 })
+            }
+            return complete && allowsObservationText(fragments)
+        }) != nil
+    }
+
     @MainActor package static func pairedSnapshot(_ target: DesktopTarget) -> PairedSnapshot? {
         guard CGPreflightScreenCaptureAccess(), let window = target.window else { return nil }
         var fragments = [String]()

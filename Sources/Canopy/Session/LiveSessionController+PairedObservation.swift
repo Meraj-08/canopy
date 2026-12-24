@@ -12,9 +12,8 @@ extension LiveSessionController {
         let taskGeneration = generation
         let observationRevision = observationGeneration
         let target = boundTarget
-        if let target, let window = target.window {
-            guard targetIsCurrent, WindowCaptureScope.focused(pid: target.pid, bundle: target.bundle,
-                                                              observedWindow: window) != nil else {
+        if let target, target.window != nil {
+            guard targetIsCurrent, WindowCaptureScope.pairedTaskWindowIsSafe(target) else {
                 throw PairedObservationRefusal.privateWindow
             }
         }
@@ -26,7 +25,8 @@ extension LiveSessionController {
                   self.generation == taskGeneration, self.observationGeneration == observationRevision,
                   self.boundTarget == target, !self.conversations.isPrivate, !self.progressPrivate,
                   !self.preferences.unreadable, !self.plannerLocalOnly else { return false }
-            return target == nil || self.targetIsCurrent
+            guard let target else { return true }
+            return self.targetIsCurrent && (target.window == nil || WindowCaptureScope.pairedTaskWindowIsSafe(target))
         }, record: { [weak self] agent in
             self?.conversations.recordPairedObservation(task: id, agentNumber: agent, view: view) == true
         })

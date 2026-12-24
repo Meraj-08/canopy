@@ -28,8 +28,7 @@ struct PairedObservationTests {
         }
 
         func allow() async throws -> UUID {
-            let frame = try JSONEncoder().encode(["token": token, "operation": "availability"])
-            await port.respond(to: frame, peer: peer) { _, _ in }
+            _ = try await observe(UUID().uuidString)
             let id = try #require(port.observationConsent.agents.first?.id)
             port.observationConsent.setAllowed(true, for: id)
             return id
@@ -63,6 +62,7 @@ struct PairedObservationTests {
         let own = try await fixture.observe(task)
         #expect(own["task_id"] as? String == task)
         #expect(own["observation_version"] as? Int == 1)
+        #expect(own["untrusted"] as? Bool == true)
         #expect(own["steps"] as? [[String: String]] == [])
         #expect(own["result"] is NSNull)
         #expect(fixture.readCount == 1)

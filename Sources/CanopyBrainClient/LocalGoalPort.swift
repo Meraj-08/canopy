@@ -127,7 +127,7 @@ public final class LocalGoalPort {
             return
         }
         let caller = Self.tokenHash(request.token)
-        if let peer, isPaired(caller) {
+        if let peer, isPaired(caller), ["submit", "observe_task", "describe_window"].contains(request.operation) {
             observationConsent.registerPeer(peer, caller: caller)
         }
         let view: PairedObservationView
