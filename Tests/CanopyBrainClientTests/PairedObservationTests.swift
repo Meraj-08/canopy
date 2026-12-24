@@ -192,7 +192,8 @@ struct PairedObservationTests {
         #expect(outcome["description"] == nil)
     }
 
-    @Test func handedOverWindowClosesTheGateForTheAgentsNextTask() async throws {
+    @Test(arguments: [true, false])
+    func windowClosesTheAgentsNextGateEvenIfTheWriteFails(writeSucceeds: Bool) async throws {
         let fixture = try Fixture()
         defer { try? FileManager.default.removeItem(at: fixture.directory) }
         let first = try #require(UUID(uuidString: fixture.submit()))
@@ -203,8 +204,22 @@ struct PairedObservationTests {
             .init(payload: .init(taskID: rawID, description: "Save button"),
                   isCurrent: { true }, record: { _ in true })
         }
-        let payload = try await fixture.observe(first.uuidString, operation: "describe_window")
-        #expect(payload["description"] as? String == "Save button")
+        let request = try JSONEncoder().encode(["token": fixture.token, "operation": "describe_window",
+                                                "taskID": first.uuidString])
+        var received: Data?
+        var handedOver = false
+        await fixture.port.respond(to: request, peer: fixture.peer) { bytes, delivery in
+            #expect(delivery?.view == .window)
+            #expect(fixture.port.agentMayHaveRead(first))
+            handedOver = true
+            if writeSucceeds { received = bytes }
+        }
+        #expect(handedOver)
+        if let received {
+            let payload = try #require(JSONSerialization.jsonObject(with: received) as? [String: Any])
+            #expect(payload["description"] as? String == "Save button")
+        }
+        #expect((received != nil) == writeSucceeds)
         fixture.owner.finish(firstGrant)
         let next = try #require(UUID(uuidString: fixture.submit(requestID: "next")))
         #expect(fixture.port.agentMayHaveRead(next))
