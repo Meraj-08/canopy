@@ -69,6 +69,7 @@ final class AppNotes: ObservableObject {
     @Published private(set) var library: Library?
     @Published private(set) var storageUnavailable = false
     @Published private(set) var activeTaskAppName: String?
+    @Published private(set) var taskNotice: String?
     private(set) var revision = UUID()
     private var activeTaskID: UUID?
     private var activeTaskRevocation: (() -> Void)?
@@ -203,9 +204,14 @@ final class AppNotes: ObservableObject {
                   isRunning: @escaping @MainActor () -> Bool,
                   currentTarget: @escaping @MainActor () -> DesktopTarget?,
                   isPrivate: @escaping @MainActor () -> Bool,
+                  willAttach: @escaping @MainActor (String) -> Void,
                   revoke: @escaping @MainActor () -> Void) async throws {
+        let expectedNotes = !isPrivate() && library?.normalTasksEnabled == true
         func sendWithoutNotes() async throws {
             guard selection == nil else { throw Failure.previewUnavailable }
+            if expectedNotes {
+                taskNotice = "Your notes were not used for this task."
+            }
             try await connection.sendTextRequest(goal)
         }
         guard let target, selection != nil || library?.normalTasksEnabled == true else {
@@ -229,12 +235,18 @@ final class AppNotes: ObservableObject {
         do {
             try await connection.sendTextRequest(goal, appNotesBundle: context.target.bundle,
                                                  appNotes: context.texts, appNotesCompany: context.company) {
-                isRunning() && self.revision == context.revision && current()
+                guard isRunning(), self.revision == context.revision, current() else { return false }
+                willAttach(context.appName)
+                return true
             }
         } catch {
             if activeTaskID == id { activeTaskRevocation?() }
             throw error
         }
+    }
+
+    func clearTaskNotice() {
+        taskNotice = nil
     }
 
     @discardableResult

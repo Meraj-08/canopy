@@ -21,7 +21,8 @@ from typing import Any
 import websockets
 
 from . import adaptive, lesson
-from .app_notes import AppNotes, AppNotesRouter, current_app_notes, read_app_notes, task_app_notes
+from .app_notes import (AppNotes, AppNotesRouter, AppNotesWindowChanged, WINDOW_CHANGED,
+                        current_app_notes, read_app_notes, task_app_notes)
 from .audio import route
 from .audio.stream import VoiceInput
 from .audio.utterance import VoiceContext, VoiceIntentKind, classify_utterance
@@ -1413,6 +1414,9 @@ class BrainSession:
                 prompt=full_prompt,
                 frame_jpeg=frame,
             )
+        except AppNotesWindowChanged:
+            task.status, task.summary = "stale", WINDOW_CHANGED
+            return dict(task=task.to_dict(), route="planner", results=[], budget=self.budget.report())
         except Exception as exc:
             fail_trace = AttemptTrace(
                 goal_id=task_id,

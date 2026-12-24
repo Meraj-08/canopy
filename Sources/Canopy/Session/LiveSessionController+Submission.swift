@@ -242,7 +242,10 @@ extension LiveSessionController {
                                 && self.currentTurn === requestedTurn && self.authority?.activeRevision == turn
                         },
                         currentTarget: { [weak self] in self?.foreground() },
-                        isPrivate: { [weak self] in self?.conversations.isPrivate != false },
+                        isPrivate: { [weak self] in self?.conversations.isPrivate != false || self?.external == true },
+                        willAttach: { [weak self] name in
+                            self?.markAppNotesAttached(to: requestedTurn, appName: name)
+                        },
                         revoke: { [weak self] in
                             self?.emergencyStop(reason: "Stopped because app notes are no longer available",
                                                 interrupted: true)

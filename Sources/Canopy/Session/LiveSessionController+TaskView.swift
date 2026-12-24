@@ -56,7 +56,7 @@ extension LiveSessionController {
     }
 
     func applyResult(_ event: BrainServerEvent, status: String, summary: String, unresolved: Bool,
-                     hasPendingSteps: Bool) {
+                     hasPendingSteps: Bool, notesActionVerified: Bool) {
         if case .plannerResult = event { taskView.usedModel = true }
         guard !unresolved, !taskView.steps.contains(where: { $0.mark == .unsure }) else {
             taskView.state = .ended(.mayHaveChanged)
@@ -73,7 +73,7 @@ extension LiveSessionController {
         case "verified", "completed":
             let checked: Bool
             if case .instantReply = event { checked = true }
-            else { checked = status == "verified" || !verifiedActions.isEmpty }
+            else { checked = status == "verified" || !verifiedActions.isEmpty || notesActionVerified }
             if checked && !hasPendingSteps && unresolvedActions.isEmpty && taskView.steps.allSatisfy({ $0.mark == .checked }) {
                 taskView.state = .ended(.checked(summary))
             }

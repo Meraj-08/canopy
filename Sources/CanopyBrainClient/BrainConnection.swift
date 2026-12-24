@@ -628,9 +628,10 @@ public actor BrainConnection {
     package func sendTextRequest(_ text: String, appNotesBundle: String, appNotes: [String],
                                  appNotesCompany: String?,
                                  authorized: @MainActor @Sendable () -> Bool) async throws {
-        guard await authorized(), supportsAppNotes, state == .connected, sessionID != nil,
+        guard supportsAppNotes, state == .connected, let id = sessionID,
               ownerToken?.isEmpty == false, authority?.isActive == true,
-              url.scheme == "ws", let host = url.host, BrainProcessManager.isLoopbackHost(host) else {
+              url.scheme == "ws", let host = url.host, BrainProcessManager.isLoopbackHost(host),
+              await authorized(), state == .connected, sessionID == id, authority?.isActive == true else {
             throw CancellationError()
         }
         var notes: [String: Any] = ["bundle": appNotesBundle, "notes": appNotes]

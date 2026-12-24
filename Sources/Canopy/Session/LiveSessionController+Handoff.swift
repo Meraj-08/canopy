@@ -68,6 +68,7 @@ extension LiveSessionController {
         let goal = !draftTrimmed.isEmpty ? draftTrimmed : lastGoalText
         guard !goal.isEmpty, RequestGuard.allows(goal), !isRunning, !nativeActionPending, !liveEnabled else { return nil }
         let sameRun = goal == lastGoalText
+        let includeProgress = sameRun && canKeepHandoffProgress
         // Stable across sheet redraws, distinct for a new task or different draft.
         let id = SHA256.hash(data: Data((handoffRunID.uuidString + goal).utf8))
             .map { String(format: "%02x", $0) }.joined()
@@ -76,9 +77,9 @@ extension LiveSessionController {
             goal: goal,
             mode: sameRun ? (handoffMode ?? activeMode).rawValue : activeMode.rawValue,
             targetApp: sameRun ? handoffTarget : nil,
-            progressSummary: sameRun ? handoffSummary : "",
-            verifiedActions: sameRun ? verifiedActions : [],
-            unresolvedActions: sameRun ? unresolvedActions : [],
+            progressSummary: includeProgress ? handoffSummary : "",
+            verifiedActions: includeProgress ? verifiedActions : [],
+            unresolvedActions: includeProgress ? unresolvedActions : [],
             mcpAttached: mcpAttached,
             mcpStatus: mcpStatus
         )

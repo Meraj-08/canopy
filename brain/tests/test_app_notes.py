@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import httpx
 
-from canopy_brain.app_notes import AppNotesRouter, read_app_notes, task_app_notes
+from canopy_brain.app_notes import AppNotesRouter, AppNotesWindowChanged, WINDOW_CHANGED, read_app_notes, task_app_notes
 from canopy_brain.dispatch import DesktopDispatch
 from canopy_brain.egress.policy import EgressViolation
 from canopy_brain.protocol import AXElement, Envelope, ExecutionMode, make_owner_proof
@@ -82,9 +82,23 @@ class AppNotesTests(unittest.IsolatedAsyncioTestCase):
         self.install_router(response)
         with task_app_notes(read_app_notes(self.payload, self.session)):
             await self.session.run_task(GOAL)
-            with self.assertRaises(EgressViolation):
+            with self.assertRaisesRegex(AppNotesWindowChanged, WINDOW_CHANGED):
                 await self.session.router.stream_plan(prompt=json.dumps({"goal": GOAL}))
         self.assertEqual(len(self.requests), 1)
+
+    async def test_window_change_before_dispatch_reports_why_notes_task_stopped(self):
+        self.install_router(lambda _: planner_response('say "Ready"'))
+
+        async def switch_window():
+            self.session.scope_id = "2" * 36
+
+        self.session.router.before_planner_turn = switch_window
+        with task_app_notes(read_app_notes(self.payload, self.session)):
+            outcome = await self.session.run_task(GOAL)
+        self.assertEqual(outcome["task"]["status"], "stale")
+        self.assertEqual(outcome["task"]["summary"], WINDOW_CHANGED)
+        self.assertEqual(outcome["task"]["text"], GOAL)
+        self.assertEqual(self.requests, [])
 
     async def test_missing_consent_denies_even_a_matching_cloud_recipient(self):
         self.install_router(lambda _: planner_response('say "Ready"'), "openai:gpt-4o-mini")
@@ -176,14 +190,17 @@ class AppNotesTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(ack.type, "session.created")
                     self.assertEqual(APP_NOTES_CAPABILITY in ack.data["capabilities"], authenticated)
                     self.session = server.sessions[ack.session]
-                    self.install_router(lambda _: planner_response('say "Ready"'))
+                    self.install_router(lambda _: planner_response(f'say "{HINDI}"' if authenticated else 'say "Ready"'))
                     peer.post("ax.elements", {"active_app": APP, "scope_id": "1" * 36, "elements": []}, ack.session)
                     peer.post("input.text.append", {"text": GOAL, "app_notes": self.payload}, ack.session)
                     event = await peer.read()
                     while event.type != "task.updated":
                         event = await peer.read()
                     self.assertEqual(event.data["task"]["text"], GOAL)
+                    self.assertEqual(self.prompt()[0]["goal"], GOAL)
                     self.assertEqual(self.prompt()[0].get("app_notes"), HINDI if authenticated else None)
+                    task = self.session.tasks[event.data["task"]["task_id"]]
+                    self.assertEqual(task.resumable, not authenticated)
                 finally:
                     peer.incoming.put_nowait(None)
                     await asyncio.wait_for(handler, 1)

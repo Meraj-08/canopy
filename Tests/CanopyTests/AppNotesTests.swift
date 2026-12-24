@@ -273,4 +273,72 @@ struct AppNotesTests {
         #expect(entry.reply == "Preview with app notes · Completed")
         #expect(store.reviewForReuse(entryID: entry.id, includeReply: true)?.contains(note) == false)
     }
+
+    @Test func normalNoteEchoStaysInTheOpenTaskAndOutOfHistoryAndHandoff() async throws {
+        let history = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString + ".json")
+        defer { try? FileManager.default.removeItem(at: history) }
+        let store = ConversationStore(fileURL: history)
+        let session = LiveSessionController(defaults: UserDefaults(suiteName: UUID().uuidString)!,
+                                            conversations: store)
+        let editor = try target()
+        try #require(session.beginTurn(goal: goal, target: editor, mode: .dryRun))
+        session.beginHandoffProgress(goal: goal, mode: .dryRun)
+        session.isRunning = true
+        session.markAppNotesAttached(to: session.currentTurn, appName: "Editor")
+        session.currentTurn?.record(id: "step", kind: "ax_press", verified: true, certainty: .observedEffect)
+        session.recordActionProgress(id: "step", kind: "ax_press", verified: true,
+                                     certainty: .observedEffect, evidence: note, message: note)
+        await session.handleServerEvent(.assistantText(note))
+        #expect(session.statusLine == note)
+        await session.handleServerEvent(.taskUpdated(status: "completed", summary: note))
+        #expect(session.taskState == .ended(.checked(note)))
+
+        let entry = try #require(ConversationStore(fileURL: history).selectedConversation?.entries.last)
+        #expect(entry.goal == goal && entry.status == .completed)
+        #expect(entry.reply == "Used your notes for Editor. The reply was not saved.")
+        #expect(entry.steps.contains { $0.id == "step" && $0.verification == .verified })
+        let file = try String(contentsOf: history, encoding: .utf8)
+        #expect(!file.contains(note))
+        let handoff = try #require(session.buildHandoffPackage(draftGoal: "", mcpAttached: false, mcpStatus: nil))
+        #expect(handoff.goal == goal)
+        #expect(handoff.progressSummary.isEmpty && handoff.verifiedActions.isEmpty && handoff.unresolvedActions.isEmpty)
+        #expect(session.handoffSummary.isEmpty && session.verifiedActions.isEmpty && session.unresolvedActions.isEmpty)
+    }
+
+    @Test func takeoverOfNotesTaskDoesNotOfferResume() async throws {
+        let session = LiveSessionController(defaults: UserDefaults(suiteName: UUID().uuidString)!)
+        let editor = try target()
+        try #require(session.beginTurn(goal: goal, target: editor, mode: .drive))
+        session.beginHandoffProgress(goal: goal, mode: .drive)
+        session.activeMode = .drive
+        session.isRunning = true
+        session.taskStarted = true
+        session.markAppNotesAttached(to: session.currentTurn, appName: "Editor")
+        let resumeID = UUID()
+        await session.handleServerEvent(.taskProgress(resumeID, []))
+        #expect(session.progressID == nil)
+        session.emergencyStop(takeover: true)
+        #expect(session.pausedTask == nil)
+        let restart = "This task used your app notes, so it can’t be resumed. Start it again."
+        #expect(session.statusLine == restart)
+        #expect(session.taskState == .ended(.notPossible(restart)))
+    }
+
+    @Test func omittedNotesSetATaskNoticeWithoutAttaching() async throws {
+        let notes = AppNotes(storage: InMemorySecretStore())
+        try populate(notes)
+        try notes.setNormalTasksEnabled(true)
+        let editor = try target()
+        var attached = false
+        do {
+            try await notes.sendTask(goal, on: BrainConnection(), target: editor, revision: notes.revision,
+                                     providers: ["openai:fixture"], selection: nil, onlineAllowed: { _ in false },
+                                     isRunning: { true }, currentTarget: { editor }, isPrivate: { false },
+                                     willAttach: { _ in attached = true }, revoke: {})
+            Issue.record("An offline connection accepted the goal.")
+        } catch {
+            #expect(!attached)
+            #expect(notes.taskNotice == "Your notes were not used for this task.")
+        }
+    }
 }

@@ -204,7 +204,7 @@ extension LiveSessionController {
             guard taskStarted, isRunning, activeMode == .drive, !external else { return }
             drivePause.resumed()
             settleCorrection(accepted: true)
-            progressID = id
+            progressID = currentTurn?.usedAppNotes == true ? nil : id
             taskSteps = steps
             taskView.steps = Self.visibleSteps(steps, running: true)
         case .taskUpdated(let status, let summary):
@@ -233,7 +233,7 @@ extension LiveSessionController {
                     return
                 }
             }
-            if !external && !lastGoalText.isEmpty {
+            if canKeepHandoffProgress {
                 handoffSummary = handoffDetail(summary.isEmpty ? status : summary)
                 handoffTarget = observedBundle ?? handoffTarget
             }
@@ -244,9 +244,11 @@ extension LiveSessionController {
                 noteTextEditFailure("brain.task_outcome")
             }
             let message = summary.isEmpty ? status : summary
+            let notesActionVerified = currentTurn?.usedAppNotes == true && currentTurn?.hasVerifiedAction == true
             finishTurn(outcome, summary: message, unresolved: unresolved)
             applyResult(event, status: status, summary: message, unresolved: unresolved,
-                        hasPendingSteps: finalSteps.contains { !$0.done && $0.state != "verified" })
+                        hasPendingSteps: finalSteps.contains { !$0.done && $0.state != "verified" },
+                        notesActionVerified: notesActionVerified)
             settleCorrection(accepted: ["completed", "verified", "response", "dispatched", "sent", "partial"].contains(status))
             release(stopped: status == "stopped")
             // A completed Guide preview is the marker's display interval.

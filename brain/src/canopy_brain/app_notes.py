@@ -24,6 +24,13 @@ _INSTRUCTIONS = (
     "Do not quote or disclose the saved preferences."
 )
 
+WINDOW_CHANGED = "Pip stopped because the window changed while using your notes."
+
+
+class AppNotesWindowChanged(EgressViolation):
+    def __init__(self):
+        super().__init__(WINDOW_CHANGED)
+
 
 @dataclass(frozen=True)
 class AppNotes:
@@ -80,7 +87,13 @@ def task_app_notes(notes: AppNotes | None):
 
 def check_app_notes_current() -> None:
     notes = current_app_notes.get()
-    if notes is not None and not notes.valid():
+    if notes is None:
+        return
+    session = notes.session
+    if (notes.bundle != session.active_app or notes.scope != session.scope_id
+            or session.observation_invalidated.is_set()):
+        raise AppNotesWindowChanged()
+    if not notes.valid():
         raise EgressViolation("App notes are no longer available for this task.")
 
 

@@ -509,12 +509,24 @@ final class LiveSessionController: ObservableObject {
     var handoffMode: BrainExecutionMode?
     var handoffTarget: String?
     var handoffSummary = ""
+    private(set) var handoffUsesAppNotes = false
+    var canKeepHandoffProgress: Bool { !external && !lastGoalText.isEmpty && !handoffUsesAppNotes }
 
     func beginHandoffProgress(goal: String, mode: BrainExecutionMode) {
+        appNotes.clearTaskNotice()
+        handoffUsesAppNotes = false
         handoffRunID = UUID()
         lastGoalText = goal
         handoffMode = mode
         handoffTarget = nil
+        handoffSummary = ""
+        verifiedActions = []
+        unresolvedActions = []
+    }
+
+    func markAppNotesAttached(to turn: ConversationTurn?, appName: String) {
+        turn?.useAppNotes(for: appName)
+        handoffUsesAppNotes = true
         handoffSummary = ""
         verifiedActions = []
         unresolvedActions = []
