@@ -92,6 +92,7 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
         }
 
         mutating func displacement(dx: Double, dy: Double, nowMs: UInt64) -> Double {
+            // Very slow or stop-start samples 750 ms apart do not accumulate.
             if let lastMovementMs, nowMs < lastMovementMs || nowMs - lastMovementMs >= 750 {
                 resetMotion()
             }
@@ -101,7 +102,26 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
             return hypot(movement.dx, movement.dy)
         }
 
+        weak var authority: LiveExecutionAuthority?
         var reviewWindow: Int64?
+        var reviewID: UUID?
+        var overlayID: UInt32?
+        var settling: UUID?
+        var settlingStart: UInt64 = 0
+        var reviewMovement: UInt64?
+        var reviewing: Bool { reviewID != nil }
+        var observesInput: Bool { armed && (!lessonWaiting || reviewing) }
+
+        mutating func closeReview() {
+            reviewWindow = nil
+            reviewID = nil
+            overlayID = nil
+            settling = nil
+            reviewMovement = nil
+            resetMotion()
+            authority?.setReviewWaiting(false)
+        }
+
         var lastEscapeAtMs: UInt64 = 0
         var totalTakeovers: Int = 0
         var recentEvents: [TakeoverEvent] = []
@@ -112,12 +132,82 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
 
     private let monitor = OSAllocatedUnfairLock<Monitor?>(initialState: nil)
     public func setReviewWindow(_ number: Int?) {
-        lock.withLock { state in
-            let window = number.flatMap { $0 > 0 ? Int64($0) : nil }
-            guard state.reviewWindow != window else { return }
-            state.reviewWindow = window
-            state.resetMotion()
+        if let number, number > 0 {
+            _ = openReview(window: number, overlay: nil)
+        } else {
+            lock.withLock { if $0.reviewing { $0.closeReview() } }
         }
+    }
+
+    package func openReview(window: Int?, overlay: UInt32?) -> UUID {
+        lock.withLock { state in
+            let id = UUID()
+            state.authority?.setReviewWaiting(true)
+            state.reviewID = id
+            state.reviewWindow = window.flatMap { $0 > 0 ? Int64($0) : nil }
+            state.overlayID = overlay
+            state.settling = nil
+            state.reviewMovement = nil
+            state.resetMotion()
+            return id
+        }
+    }
+
+    package func cancelReview(_ id: UUID) {
+        lock.withLock { if $0.reviewID == id { $0.closeReview() } }
+    }
+
+    // Called synchronously on Allow. No further clicks or scrolls are exempt.
+    package func beginSettling(for id: UUID, nowMs: UInt64 = HumanTakeoverDetector.monotonicMs()) -> Bool {
+        lock.withLock { state in
+            guard state.armed, state.reviewID == id, state.reviewWindow != nil else { return false }
+            state.settling = id
+            state.settlingStart = nowMs
+            state.reviewWindow = nil
+            return true
+        }
+    }
+
+    enum Settlement: Equatable { case waiting, ready, stopped }
+
+    func settlement(_ id: UUID, nowMs: UInt64) -> Settlement {
+        let (result, timeout): (Settlement, TakeoverEvent?) = lock.withLock { state in
+            guard state.armed, state.settling == id, state.authority?.isRevoked != true else {
+                return (.stopped, nil)
+            }
+            if let last = state.reviewMovement {
+                let rest = nowMs >= last ? nowMs - last : 0
+                let elapsed = nowMs >= state.settlingStart ? nowMs - state.settlingStart : 0
+                // A delayed poll must not accept a rest that began too late.
+                let tooLate = last > state.settlingStart && last - state.settlingStart > 5000 - 300
+                if rest < 300 || tooLate {
+                    guard elapsed >= 5000 else { return (.waiting, nil) }
+                    state.armed = false
+                    let event = TakeoverEvent(kind: .mouseDisplacement, timestampMs: nowMs,
+                                              detail: "Pointer still moving after approval")
+                    state.totalTakeovers += 1
+                    state.recentEvents.append(event)
+                    if state.recentEvents.count > 50 { state.recentEvents.removeFirst() }
+                    return (.stopped, event)
+                }
+            }
+            state.closeReview()
+            return (.ready, nil)
+        }
+        if let timeout { onTakeover(timeout) }
+        return result
+    }
+
+    package func waitForRest(_ id: UUID, deadline: ContinuousClock.Instant) async -> Bool {
+        let authority = lock.withLock { $0.authority }
+        while !Task.isCancelled && .now < deadline && authority?.isActive != false {
+            switch settlement(id, nowMs: Self.monotonicMs()) {
+            case .ready: return !Task.isCancelled && .now < deadline && authority?.isActive != false
+            case .stopped: return false
+            case .waiting: try? await Task.sleep(for: .milliseconds(15))
+            }
+        }
+        return false
     }
 
     func setLessonWaiting(_ waiting: Bool) {
@@ -147,6 +237,7 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
             authority?.revoke()
             onTakeover(event)
         }
+        lock.withLock { $0.authority = authority }
     }
 
     deinit {
@@ -199,9 +290,12 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
     ) -> TakeoverEvent? {
         let triggered: TakeoverEvent? = lock.withLock { state in
             defer { state.lastCursorPoint = point }
-            guard state.armed, !state.lessonWaiting, state.reviewWindow == nil,
-                  userDataTag != state.config.injectedEventMagicTag,
-                  let previous = state.lastCursorPoint else { return nil }
+            guard state.observesInput, userDataTag != state.config.injectedEventMagicTag else { return nil }
+            if state.reviewing {
+                state.reviewMovement = nowMs
+                return nil
+            }
+            guard let previous = state.lastCursorPoint else { return nil }
             let dx = Double(point.x - previous.x)
             let dy = Double(point.y - previous.y)
             let step = hypot(dx, dy)
@@ -249,7 +343,7 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
                 state.lastCursorPoint = point
                 return nil
             }
-            guard state.armed, !state.lessonWaiting else { return nil }
+            guard state.observesInput else { return nil }
             if let reviewTarget, state.reviewWindow == reviewTarget {
                 state.lastCursorPoint = point
                 return nil
@@ -305,7 +399,7 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
                     return event
                 }
             }
-            guard state.armed, !state.lessonWaiting else { return nil }
+            guard state.observesInput else { return nil }
             let event = TakeoverEvent(
                 kind: .keyPress,
                 timestampMs: nowMs,
@@ -358,8 +452,9 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
 
     // Scroll events may lack the mouse window field. Use Quartz coordinates
     // throughout, including on displays above or to the left of the main one.
-    static func frontWindow(at point: CGPoint, rows: [[String: Any]]) -> Int64? {
+    static func frontWindow(at point: CGPoint, rows: [[String: Any]], overlay: UInt32? = nil) -> Int64? {
         for row in rows {
+            if let overlay, overlay > 0, (row[kCGWindowNumber as String] as? NSNumber)?.int64Value == Int64(overlay) { continue }
             guard let bounds = row[kCGWindowBounds as String] as? [String: Any],
                   let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary) else { return nil }
             guard rect.contains(point) else { continue }
@@ -368,13 +463,13 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
         return nil
     }
 
-    private static func windowAt(_ point: CGPoint) -> Int64? {
+    private func windowAt(_ point: CGPoint) -> Int64? {
         guard let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                      kCGNullWindowID) as? [[String: Any]] else { return nil }
-        return frontWindow(at: point, rows: rows)
+        return Self.frontWindow(at: point, rows: rows, overlay: lock.withLock { $0.overlayID })
     }
 
-    func receive(_ type: CGEventType, _ event: CGEvent, hitTest: (CGPoint) -> Int64? = windowAt) {
+    func receive(_ type: CGEventType, _ event: CGEvent, hitTest: ((CGPoint) -> Int64?)? = nil) {
         let tag = event.getIntegerValueField(.eventSourceUserData)
         switch type {
         case .tapDisabledByTimeout, .tapDisabledByUserInput:
@@ -387,7 +482,7 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
             var target: Int64?
             if panelInteraction, lock.withLock({ $0.reviewWindow != nil && tag != $0.config.injectedEventMagicTag }) {
                 let window = event.getIntegerValueField(.mouseEventWindowUnderMousePointer)
-                target = window > 0 ? window : hitTest(event.location)
+                target = window > 0 ? window : (hitTest ?? windowAt)(event.location)
             }
             _ = observePointerAction(at: event.location, reviewTarget: target, userDataTag: tag, nowMs: Self.monotonicMs())
         case .keyDown:

@@ -69,6 +69,153 @@ struct PointerTakeoverTests {
         #expect(detector.takeoverCount == 1)
     }
 
+    private func session() throws -> (LiveExecutionAuthority, HumanTakeoverDetector) {
+        let gate = LiveExecutionAuthority(mode: .drive)
+        let detector = HumanTakeoverDetector(revoking: gate)
+        detector.arm(initialCursor: .zero)
+        let admitted = gate.admit(startMonitor: { { detector.isArmed } })
+        try #require(admitted)
+        return (gate, detector)
+    }
+
+    private func assertPaused(_ gate: LiveExecutionAuthority) throws {
+        let revision = try #require(gate.activeRevision)
+        #expect(!gate.consume { true })
+        #expect(!gate.beginCommand(revision: revision, expiresAt: Date().timeIntervalSince1970 + 10))
+        #expect(!gate.commitWrite())
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func independentPauses(lessonFirst: Bool, releaseLessonFirst: Bool) throws {
+        let (gate, detector) = try session()
+        if lessonFirst { gate.setLessonWaiting(true, detector: detector) }
+        let id = detector.openReview(window: 42, overlay: nil)
+        try assertPaused(gate)
+        if !lessonFirst { gate.setLessonWaiting(true, detector: detector) }
+        if releaseLessonFirst { gate.setLessonWaiting(false, detector: detector) }
+        try assertPaused(gate)
+        try #require(detector.beginSettling(for: id, nowMs: 1000))
+        try assertPaused(gate)
+        #expect(detector.settlement(id, nowMs: 1000) == .ready)
+        if !releaseLessonFirst {
+            try assertPaused(gate)
+            gate.setLessonWaiting(false, detector: detector)
+        }
+        #expect(gate.consume { true })
+        #expect(gate.commitWrite())
+    }
+
+    @Test func lateMotionExtendsRestAndRebases() throws {
+        let (gate, detector) = try session()
+        let revision = try #require(gate.activeRevision)
+        let began = gate.beginCommand(revision: revision, expiresAt: Date().timeIntervalSince1970 + 5)
+        try #require(began)
+        let id = detector.openReview(window: 42, overlay: nil)
+        #expect(!gate.commitWrite())
+        detector.observeMouseMove(to: CGPoint(x: 200, y: 0), nowMs: 990)
+        try #require(detector.beginSettling(for: id, nowMs: 1000))
+        #expect(detector.settlement(id, nowMs: 1280) == .waiting)
+        detector.observeMouseMove(to: CGPoint(x: 300, y: 0), nowMs: 1289)
+        #expect(detector.settlement(id, nowMs: 1588) == .waiting)
+        #expect(!gate.commitWrite())
+        #expect(detector.settlement(id, nowMs: 1589) == .ready)
+        #expect(detector.observeMouseMove(to: CGPoint(x: 301, y: 0), nowMs: 1590) == nil)
+        #expect(gate.commitWrite())
+        #expect(detector.observeMouseMove(to: CGPoint(x: 312, y: 0), nowMs: 1591) != nil)
+        #expect(!gate.commitWrite())
+    }
+
+    @Test func continuedMotionStopsAfterFiveSeconds() throws {
+        let (gate, detector) = try session()
+        let id = detector.openReview(window: 42, overlay: nil)
+        try #require(detector.beginSettling(for: id, nowMs: 1000))
+        for t in stride(from: 1000, to: 6000, by: 100) {
+            detector.observeMouseMove(to: CGPoint(x: t, y: 0), nowMs: UInt64(t))
+            #expect(detector.settlement(id, nowMs: UInt64(t)) == .waiting)
+            #expect(!gate.commitWrite())
+        }
+        #expect(detector.settlement(id, nowMs: 6000) == .stopped)
+        #expect(!gate.isActive)
+        #expect(detector.takeoverCount == 1)
+    }
+
+    @Test func healthyRestIsRequired() async throws {
+        let (gate, detector) = try session()
+        let id = detector.openReview(window: 42, overlay: nil)
+        detector.observeMouseMove(to: CGPoint(x: 50, y: 0), nowMs: 900)
+        try #require(detector.beginSettling(for: id, nowMs: 1000))
+        detector.observeMouseMove(to: CGPoint(x: 50, y: 0), nowMs: 1199)
+        #expect(detector.settlement(id, nowMs: 1200) == .waiting)
+        let event = try #require(CGEvent(source: nil))
+        detector.receive(.tapDisabledByTimeout, event)
+        let allowed = await detector.waitForRest(id, deadline: .now + .seconds(1))
+        #expect(!allowed)
+        #expect(!gate.commitWrite())
+    }
+
+    @Test func cancelledWaitCannotReleaseANewerCard() async throws {
+        let (gate, detector) = try session()
+        let id = detector.openReview(window: 42, overlay: nil)
+        detector.observeMouseMove(to: CGPoint(x: 40, y: 20))
+        try #require(detector.beginSettling(for: id))
+        let task = Task { await detector.waitForRest(id, deadline: .now + .seconds(1)) }
+        let next = detector.openReview(window: 42, overlay: nil)
+        task.cancel()
+        let approved = await task.value
+        #expect(!approved)
+        detector.cancelReview(id)
+        try assertPaused(gate)
+        try #require(detector.beginSettling(for: next))
+        let allowed = await detector.waitForRest(next, deadline: .now + .seconds(1))
+        #expect(allowed)
+        #expect(gate.commitWrite())
+    }
+
+    @Test func expiredApprovalCannotResume() async throws {
+        let (gate, detector) = try session()
+        let id = detector.openReview(window: 42, overlay: nil)
+        detector.observeMouseMove(to: CGPoint(x: 90, y: 0))
+        try #require(detector.beginSettling(for: id))
+        let approved = await detector.waitForRest(id, deadline: .now + .milliseconds(10))
+        #expect(!approved)
+        #expect(!gate.commitWrite())
+        detector.setReviewWindow(43)
+        detector.cancelReview(id)
+        #expect(!detector.beginSettling(for: id))
+        #expect(detector.settlement(id, nowMs: HumanTakeoverDetector.monotonicMs()) == .stopped)
+        try assertPaused(gate)
+    }
+
+    enum Interruption: CaseIterable { case stop, escape, click, scroll, key }
+
+    @Test(arguments: Interruption.allCases, [false, true])
+    func interruptsReview(_ input: Interruption, settling: Bool) throws {
+        let (gate, detector) = try session()
+        gate.setLessonWaiting(true, detector: detector)
+        let id = detector.openReview(window: 42, overlay: nil)
+        detector.observeMouseMove(to: CGPoint(x: 100, y: 0))
+        if settling { try #require(detector.beginSettling(for: id)) }
+        switch input {
+        case .stop: gate.revoke()
+        case .escape:
+            detector.observeKeyDown(keyCode: 53, nowMs: 1000)
+            #expect(detector.observeKeyDown(keyCode: 53, nowMs: 1250)?.kind == .doubleEscape)
+        case .click: detector.observeMouseClick(at: .zero)
+        case .scroll:
+            let wheel = try #require(CGEvent(scrollWheelEvent2Source: nil, units: .pixel,
+                                            wheelCount: 1, wheel1: 5, wheel2: 0, wheel3: 0))
+            detector.receive(.scrollWheel, wheel) { _ in settling ? 42 : 17 }
+        case .key: detector.observeKeyDown(keyCode: 0)
+        }
+        if settling {
+            #expect(detector.settlement(id, nowMs: HumanTakeoverDetector.monotonicMs()) == .stopped)
+        }
+        detector.setReviewWindow(nil)
+        gate.setLessonWaiting(false, detector: detector)
+        #expect(!gate.isActive)
+        #expect(!gate.commitWrite())
+    }
+
     @Test func obscuredCardDoesNotExemptScroll() throws {
         let detector = HumanTakeoverDetector { _ in }
         detector.arm()
@@ -76,11 +223,18 @@ struct PointerTakeoverTests {
         let wheel = try #require(CGEvent(scrollWheelEvent2Source: nil, units: .pixel,
                                         wheelCount: 1, wheel1: 4, wheel2: 0, wheel3: 0))
         wheel.location = CGPoint(x: -20, y: 100)
-        let rows: [[String: Any]] = [17, 42].map { number in
+        #expect(wheel.getIntegerValueField(.mouseEventWindowUnderMousePointer) == 0)
+        let rows: [[String: Any]] = [88, 17, 42].map { number in
             [kCGWindowNumber as String: number,
              kCGWindowBounds as String: CGRect(x: -50, y: 0, width: 200, height: 200).dictionaryRepresentation]
         }
-        detector.receive(.scrollWheel, wheel) { HumanTakeoverDetector.frontWindow(at: $0, rows: rows) }
+        detector.receive(.scrollWheel, wheel) {
+            HumanTakeoverDetector.frontWindow(at: $0, rows: [rows[0], rows[2]], overlay: 88)
+        }
+        #expect(detector.isArmed)
+        detector.receive(.scrollWheel, wheel) {
+            HumanTakeoverDetector.frontWindow(at: $0, rows: rows, overlay: 88)
+        }
         #expect(!detector.isArmed)
         detector.arm()
         detector.setReviewWindow(42)
@@ -92,10 +246,17 @@ struct PointerTakeoverTests {
     func pendingApproval(tolerance: PointerTolerance) throws {
         let detector = HumanTakeoverDetector(config: .init(pointerTolerance: tolerance)) { _ in }
         func replay(_ type: CGEventType, _ window: Int64) throws {
-            let event = try #require(CGEvent(source: nil))
-            event.type = type
+            let event: CGEvent
+            if type == .scrollWheel {
+                event = try #require(CGEvent(scrollWheelEvent2Source: nil, units: .pixel,
+                                             wheelCount: 1, wheel1: 5, wheel2: 0, wheel3: 0))
+                #expect(event.getIntegerValueField(.mouseEventWindowUnderMousePointer) == 0)
+            } else {
+                event = try #require(CGEvent(source: nil))
+                event.type = type
+                event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: window)
+            }
             event.location = CGPoint(x: 800, y: -300)
-            event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: window)
             detector.receive(type, event) { point in
                 let row: [String: Any] = [
                     kCGWindowNumber as String: window,
