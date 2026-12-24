@@ -12,11 +12,14 @@ package struct WindowFacts {
         permitted: { CGPreflightScreenCaptureAccess() },
         focused: { WindowCaptureScope.focused(pid: $0.pid, bundle: $0.bundle, observedWindow: $1) },
         listed: { CGWindowListCopyWindowInfo(.optionIncludingWindow, $0) as? [[String: Any]] },
-        find: { scope in
-            try await LiveScreenCapturer.resolveWithDisplay(scope: scope, privacy: CapturePrivacyFilter())
-                .map { ($0.window.windowID, $0.display) }
-        }
+        find: { try await windowIdentity($0) }
     )
+
+    // Keep SCWindow off the actor boundary on SDKs where it is not Sendable.
+    private static func windowIdentity(_ scope: WindowCaptureScope) async throws -> (id: UInt32, display: DisplayGeometry?)? {
+        try await LiveScreenCapturer.resolveWithDisplay(scope: scope, privacy: CapturePrivacyFilter())
+            .map { ($0.window.windowID, $0.display) }
+    }
 }
 
 /// Sharing names and text without pictures. The window passes the same checks as for a
