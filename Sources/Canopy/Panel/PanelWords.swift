@@ -87,7 +87,6 @@ extension PanelMessage {
         let model = state.model?.name ?? "The model"
         let company = state.model?.company
         let line = state.recipientLine
-        let named = line.who
         let app = state.task.app
         let acted = state.task.hasActed
         let delivery = PanelCopy.delivery(state.requestSent, stepsDone: state.task.hasActed)
@@ -170,7 +169,7 @@ extension PanelMessage {
                 ? [.init("Just this task", .shareNamesOnce), .init("Always", .shareNamesAlways)]
                 : []
             self.init(title: "Pip needs to read names and text in \(app ?? "this app")",
-                      line: named.map { "They would go to \($0)." } ?? line.text,
+                      line: PanelCopy.recipients(state),
                       tone: .accent, symbol: "cloud.fill",
                       choices: grants + [.init("Not now", .declineSharing)])
         case .noWindow:
@@ -189,8 +188,8 @@ extension PanelMessage {
                       tone: .accent, symbol: lock, choices: [.init("Continue", .continueTask)])
         case .secretOnScreen:
             self.init(title: "There's a code or secret in this window",
-                      line: (named.map { "Pip sent nothing from it to \($0). " } ?? "Pip sent nothing from it. ")
-                          + "Close it or move it out of view, then continue.",
+                      line: Self.join(PanelCopy.recipients(state) ?? "Pip sent nothing from it.",
+                                     "Close it or move it out of view, then continue."),
                       tone: .caution, symbol: lock, choices: [.init("Continue", .continueTask)] + local)
         case .secretInRequest:
             // Section 3.9: Edit request only, no Continue; text stays in the field and out of History.
@@ -259,6 +258,9 @@ enum PanelCopy {
         case .yes, .unknown: stepsDone ? nil : "No steps were done."
         }
     }
+
+    /// Footer, names prompt and running correction all use this sentence.
+    static func recipients(_ state: PanelState) -> String? { state.recipientLine.text }
 
     static func headline(_ mode: PipMode) -> String {
         switch mode {

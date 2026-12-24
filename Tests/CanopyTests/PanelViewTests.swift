@@ -440,6 +440,25 @@ struct PanelViewTests {
         }
     }
 
+    private func expectedMixed(_ main: String, _ backup: String) -> String {
+        switch (main, backup) {
+        case ("company", "unknown"), ("company", "blank"):
+            "A task may go to OpenAI, and to a backup model whose company Canopy can't tell."
+        case ("unknown", "company"), ("blank", "company"):
+            "A task may go to a model whose company Canopy can't tell, and to Anthropic."
+        case ("mac", "unknown"), ("mac", "blank"):
+            "A task may go to On this Mac, and to a backup model whose company Canopy can't tell."
+        case ("unknown", "mac"), ("blank", "mac"):
+            "A task may go to a model whose company Canopy can't tell, and to On this Mac."
+        case ("none", "unknown"), ("none", "blank"):
+            "A task may go to a backup model whose company Canopy can't tell."
+        case ("unknown", "none"), ("blank", "none"):
+            "A task may go to a model whose company Canopy can't tell."
+        default:
+            "Canopy can't tell which company a task may go to."
+        }
+    }
+
     @Test func savedMainAndBackupAreNamedForEveryState() {
         let places: [(String, SavedPlace)] = [
             ("none", .none), ("mac", .onThisMac), ("company", .company("OpenAI")),
@@ -460,8 +479,7 @@ struct PanelViewTests {
                 let blocked = mainName == "unknown" || mainName == "blank" || backupName == "unknown" || backupName == "blank"
                 if blocked {
                     #expect(!line.mayGrant, Comment(rawValue: cell))
-                    #expect(line.text?.contains("doesn't know") == true, Comment(rawValue: cell))
-                    #expect(line.who == nil, Comment(rawValue: cell))
+                    #expect(line.text == expectedMixed(mainName, backupName), Comment(rawValue: cell))
                 } else if mainName == "none", backupName == "none" {
                     #expect(line.text == nil, Comment(rawValue: cell))
                     #expect(!line.mayGrant, Comment(rawValue: cell))
@@ -479,6 +497,8 @@ struct PanelViewTests {
                     let grants = message.choices.contains { $0.action == .shareNamesAlways || $0.action == .shareNamesOnce }
                     #expect(grants == line.mayGrant, Comment(rawValue: cell))
                     #expect(message.line?.contains("the company that runs your model") != true, Comment(rawValue: cell))
+                    #expect(message.line == PanelCopy.recipients(state), Comment(rawValue: cell))
+                    #expect(PanelCopy.recipients(state) == line.text, Comment(rawValue: cell))
                 }
             }
         }
@@ -488,9 +508,11 @@ struct PanelViewTests {
         var state = Sample.task(.working, Sample.steps)
         #expect(!PanelPresentation(state: state, mode: .act).showsComposer)
         state.canCorrect = true
+        state.savedRecipients = SavedRecipients(main: .company("OpenAI"), backup: .unknown)
         let shown = PanelPresentation(state: state, mode: .act)
         #expect(shown.showsComposer)
         #expect(shown.composerCorrects)
+        #expect(PanelCopy.recipients(state) == "A task may go to OpenAI, and to a backup model whose company Canopy can't tell.")
         #expect(state.recipientLine.text?.contains("OpenAI") == true)
         state.canCorrect = false
         state.task.blocker = .passwordOnScreen
@@ -528,6 +550,9 @@ struct PanelViewTests {
         retired.requestSent = .unknown
         try shoot("blocked-model-retired", retired)
         try shoot("blocked-names-and-text", Sample.idle(.needsNamesAndText))
+        var mixed = Sample.idle(.needsNamesAndText, model: nil)
+        mixed.savedRecipients = SavedRecipients(main: .company("OpenAI"), backup: .unknown)
+        try shoot("blocked-names-known-and-unknown", mixed)
         try shoot("running", Sample.task(.working, Sample.steps))
     }
 

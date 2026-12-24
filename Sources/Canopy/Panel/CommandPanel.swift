@@ -163,7 +163,6 @@ struct PanelContent<Approval: View>: View {
             StepRow("Waiting for your answer", mark: .working)
             if isCompact {
                 Text("Pip is asking you something").font(.canopyBody).foregroundStyle(.canopyText)
-                Button("Open Pip") { perform(.openPip) }.buttonStyle(.canopySecondary)
             }
         }
         if let outcome, !outcome.choices.isEmpty || task.canUndo {
@@ -224,7 +223,7 @@ struct PanelContent<Approval: View>: View {
     }
 
     private var footerWords: String {
-        let recipients = state.recipientLine.text
+        let recipients = PanelCopy.recipients(state)
         if task.isRunning {
             let stopping = state.stopPending ? "Stopping… " : ""
             let rest = mode == .act ? "Esc twice also stops · \(PanelCopy.takeover)" : "Esc twice also stops"

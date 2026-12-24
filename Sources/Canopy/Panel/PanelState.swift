@@ -75,7 +75,8 @@ struct PanelState: Equatable {
     var liveVoiceAsked = false
 
     var recipientLine: RecipientLine {
-        savedRecipients?.line ?? RecipientLine.unknown
+        savedRecipients?.line ?? RecipientLine(who: nil, warning: RecipientLine.unknownWarning, mayGrant: false,
+                                               spoken: "Canopy can't tell which company a task may go to.")
     }
 
     /// Width of the question card. 480 with a picture, otherwise 440.
@@ -105,36 +106,73 @@ struct SavedRecipients: Equatable {
 
 /// What the panel may say about who receives a task, and whether sharing may be granted.
 struct RecipientLine: Equatable {
-    var text: String?
-    /// Companies and "On this Mac", already joined. Nil when a grant is not allowed.
+    /// Known companies and "On this Mac", joined. Kept even when a grant is withheld.
     var who: String?
+    /// Set when a saved slot is unknown or blank. Grants stay off.
+    var warning: String?
     var mayGrant: Bool
+    /// The one sentence the footer, the names prompt and a running correction show.
+    var spoken: String?
 
-    static let unknown = RecipientLine(
-        text: "Canopy doesn't know every company that may receive a task.",
-        who: nil, mayGrant: false)
+    var text: String? { spoken }
+
+    static let unknownWarning = "Canopy doesn't know every company that may receive a task."
 
     static func make(main: SavedPlace, backup: SavedPlace) -> RecipientLine {
-        let slots = [main, backup].filter { if case .none = $0 { false } else { true } }
-        guard !slots.isEmpty else { return RecipientLine(text: nil, who: nil, mayGrant: false) }
-        var parts: [String] = []
-        for slot in [main, backup] {
-            switch slot {
-            case .none:
-                continue
-            case .onThisMac:
-                if !parts.contains("On this Mac") { parts.append("On this Mac") }
-            case .company(let name):
-                let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmed.isEmpty { return .unknown }
-                if !parts.contains(trimmed) { parts.append(trimmed) }
-            case .unknown, .blank:
-                return .unknown
-            }
+        let knownMain = knownName(main)
+        let knownBackup = knownName(backup)
+        let mainMissing = isUnknown(main)
+        let backupMissing = isUnknown(backup)
+        let who = PanelCopy.companyList([knownMain, knownBackup].compactMap { $0 })
+        let named = who.isEmpty ? nil : who
+        if mainMissing || backupMissing {
+            return RecipientLine(who: named, warning: unknownWarning, mayGrant: false,
+                                 spoken: speak(knownMain: knownMain, knownBackup: knownBackup,
+                                               mainMissing: mainMissing, backupMissing: backupMissing))
         }
-        guard !parts.isEmpty else { return .unknown }
-        let who = PanelCopy.companyList(parts)
-        return RecipientLine(text: "A task may go to \(who).", who: who, mayGrant: true)
+        guard let named else { return RecipientLine(who: nil, warning: nil, mayGrant: false, spoken: nil) }
+        return RecipientLine(who: named, warning: nil, mayGrant: true, spoken: "A task may go to \(named).")
+    }
+
+    private static func knownName(_ place: SavedPlace) -> String? {
+        switch place {
+        case .onThisMac:
+            return "On this Mac"
+        case .company(let name):
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        case .none, .unknown, .blank:
+            return nil
+        }
+    }
+
+    private static func isUnknown(_ place: SavedPlace) -> Bool {
+        switch place {
+        case .unknown, .blank: true
+        case .company(let name): name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .none, .onThisMac: false
+        }
+    }
+
+    /// One sentence for the footer, the names prompt and a running correction.
+    private static func speak(knownMain: String?, knownBackup: String?,
+                              mainMissing: Bool, backupMissing: Bool) -> String {
+        switch (knownMain, knownBackup, mainMissing, backupMissing) {
+        case let (main?, nil, false, true):
+            "A task may go to \(main), and to a backup model whose company Canopy can't tell."
+        case let (nil, backup?, true, false):
+            "A task may go to a model whose company Canopy can't tell, and to \(backup)."
+        case let (main?, backup?, true, true):
+            "A task may go to \(main), and to \(backup). Canopy can't tell every company."
+        case (_, _, true, true):
+            "Canopy can't tell which company a task may go to."
+        case (nil, nil, true, false):
+            "A task may go to a model whose company Canopy can't tell."
+        case (nil, nil, false, true):
+            "A task may go to a backup model whose company Canopy can't tell."
+        default:
+            unknownWarning
+        }
     }
 }
 
