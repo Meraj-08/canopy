@@ -204,12 +204,15 @@ def private_window(session: BrainSession, feedback=()) -> bool:
                 or privacy.scrub_area(session.transient_layer or "")[1])
 
 
-def _same_label(e: AXElement, clean) -> dict:
+def _same_label(e: AXElement, clean, shared: bool) -> dict:
     if not e.same_label:
         return {}
     twin = e.same_label
     where = f"{twin.position} of {twin.count}" if twin.position else f"one of {twin.count}"
-    return {"same_label": where, "in": clean(twin.context or ""), "distinct": twin.distinct}
+    result = {"same_label": where, "distinct": twin.distinct}
+    if shared:
+        result["in"] = clean(twin.context or "")
+    return result
 
 
 def describe(session: BrainSession, feedback: list[dict], goal: str, steps=(), unproven=()) -> str | None:
@@ -219,6 +222,10 @@ def describe(session: BrainSession, feedback: list[dict], goal: str, steps=(), u
     def clean(text):
         return GUARD.quarantine(session.privacy.scrub_label(text)[0])[0][:160]
 
+    # Any cloud-capable route can fail over. Only explicit, current sharing
+    # or an entirely local session permits nearby text and content-bearing names.
+    shared = session.local_only or (session.screen_authorized and not session.capture_held and not session.scope_revoked)
+    named_roles = {"AXButton", "AXTextField", "AXTextArea", "AXSearchField"}
     # Values are intentionally excluded. AX names and tool messages are untrusted.
     return json.dumps({
         "goal": goal, "mode": session.mode.value,
@@ -231,7 +238,8 @@ def describe(session: BrainSession, feedback: list[dict], goal: str, steps=(), u
                         if step["state"] in ("sent", "skipped")],
         "ax_scan": session.scan_status, "transient_layer": clean(session.transient_layer or ""),
         "controls": [
-            _same_label(e, clean) | dict(ref=e.ref, role=clean(e.role), label=clean(e.label), focused=e.focused,
+            _same_label(e, clean, shared) | dict(ref=e.ref, role=clean(e.role),
+                 label=clean(e.label) if shared or e.role in named_roles else "", focused=e.focused,
                  enabled=e.enabled, ambiguous=e.ambiguous, frame=e.frame)
             for e in _visible_controls(session)
         ]
