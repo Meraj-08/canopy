@@ -275,11 +275,16 @@ struct AppNotesTests {
     }
 
     @Test func normalNoteEchoStaysInTheOpenTaskAndOutOfHistoryAndHandoff() async throws {
-        let history = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString + ".json")
-        defer { try? FileManager.default.removeItem(at: history) }
+        let domain = UUID().uuidString
+        let defaults = UserDefaults(suiteName: domain)!
+        let directory = FileManager.default.temporaryDirectory.appending(path: domain)
+        let history = directory.appending(path: "history.json")
+        defer {
+            defaults.removePersistentDomain(forName: domain)
+            try? FileManager.default.removeItem(at: directory)
+        }
         let store = ConversationStore(fileURL: history)
-        let session = LiveSessionController(defaults: UserDefaults(suiteName: UUID().uuidString)!,
-                                            conversations: store)
+        let session = LiveSessionController(defaults: defaults, foreground: { nil }, conversations: store)
         let editor = try target()
         try #require(session.beginTurn(goal: goal, target: editor, mode: .dryRun))
         session.beginHandoffProgress(goal: goal, mode: .dryRun)
@@ -306,7 +311,10 @@ struct AppNotesTests {
     }
 
     @Test func takeoverOfNotesTaskDoesNotOfferResume() async throws {
-        let session = LiveSessionController(defaults: UserDefaults(suiteName: UUID().uuidString)!)
+        let domain = UUID().uuidString
+        let defaults = UserDefaults(suiteName: domain)!
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
         let editor = try target()
         try #require(session.beginTurn(goal: goal, target: editor, mode: .drive))
         session.beginHandoffProgress(goal: goal, mode: .drive)
