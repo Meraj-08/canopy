@@ -49,7 +49,47 @@ struct AssistantDispatchTests {
         }
     }
 
-    private func withBrain(localOnly: Bool, exercise: @MainActor (URL, String) async throws -> Void) async throws {
+    @Test(.enabled(if: python != nil, "Set CANOPY_TEST_BRAIN_PYTHON to a Python with the brain dependencies"))
+    func unsharedControlsStayOutOfEveryProviderRequest() async throws {
+        let capture = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: capture) }
+        let providers = ["openai:gpt-6.2-sol", "gemini:gemini-3.5-flash-lite"]
+        try await withBrain(localOnly: false, capture: capture) { url, token in
+            let client = BrainConnection(url: url, ownerToken: token)
+            try await client.connect(reportTaskStarts: true, expectedProviders: providers)
+            let events = await client.eventStream()
+            let controls = ["AXButton", "AXLink", "AXTab", "AXMenuItem", "AXCheckBox"].enumerated().map {
+                AXElementSnapshot(ref: $0.offset + 1, role: $0.element,
+                                  label: $0.offset == 0 ? "PublicButton" : "WithheldName", frame: [0, 0, 10, 10])
+            }
+            try await client.sendAXElements(controls, activeApp: "com.example.app", screenAuthorized: false)
+            try await client.sendTextRequest("Describe the current layout")
+            for await event in events {
+                if case .taskUpdated = event.lifecycleEvent { break }
+            }
+            let marker = AXElementSnapshot(ref: 1, role: "CanopyPrivateWindow", label: "",
+                                           frame: [0, 0, 0, 0], enabled: false, secure: true)
+            try await client.sendAXElements([marker], activeApp: "com.example.app", screenAuthorized: true)
+            try await client.sendTextRequest("Describe the current layout")
+            var withheld = false
+            for await event in events {
+                if case .taskUpdated(let status, let summary) = event.lifecycleEvent {
+                    withheld = status == "blocked" && summary.contains("private")
+                    break
+                }
+            }
+            #expect(withheld)
+            await client.stopAndDisconnect()
+            let bodies = try String(contentsOf: capture, encoding: .utf8).split(separator: "\n")
+            #expect(bodies.count == 2)
+            for body in bodies {
+                #expect(body.contains("PublicButton"))
+                #expect(!body.contains("WithheldName"))
+            }
+        }
+    }
+
+    private func withBrain(localOnly: Bool, capture: URL? = nil, exercise: @MainActor (URL, String) async throws -> Void) async throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
         let scratch = URL.temporaryDirectory.appending(path: UUID().uuidString)
@@ -62,6 +102,10 @@ struct AssistantDispatchTests {
         server.currentDirectoryURL = scratch
         server.environment = ["HOME": scratch.path, "CANOPY_OWNER_TOKEN": token,
                               "PYTHONPATH": root.appending(path: "brain/src").path]
+        if let capture {
+            server.environment?["CAPTURE"] = capture.path
+            server.environment?["GEMINI_API_KEY"] = "fixture"
+        }
         server.arguments = ["-B", "-s", "-c", """
         import asyncio, os, pathlib, signal, websockets
         signal.alarm(60)
@@ -70,6 +114,22 @@ struct AssistantDispatchTests {
         async def serve():
             brain = CanopyBrainServer(owner_token=os.environ["CANOPY_OWNER_TOKEN"],
                                       local_only=\(localOnly ? "True" : "False"))
+            if "CAPTURE" in os.environ:
+                import httpx
+                from canopy_brain.providers import parse_provider_spec
+                def record(request):
+                    with open(os.environ["CAPTURE"], "ab") as output:
+                        output.write(request.content + bytes([10]))
+                    return httpx.Response(503)
+                transport = httpx.MockTransport(record)
+                create = brain._create
+                def offline(*args, **kwargs):
+                    session, reply = create(*args, **kwargs)
+                    for adapter in session.router.adapters:
+                        adapter.transport = transport
+                    return session, reply
+                brain._create = offline
+                brain.providers = [parse_provider_spec(p) for p in ("openai:gpt-6.2-sol", "gemini:gemini-3.5-flash-lite")]
             async with websockets.serve(brain.handle_connection, "127.0.0.1", 0) as listener:
                 pathlib.Path("bound").write_text(str(listener.sockets[0].getsockname()[1]))
                 os.replace("bound", "port")
