@@ -249,10 +249,10 @@ enum PanelCopy {
             unique.append(name)
         }
         switch unique.count {
-        case 0: ""
-        case 1: unique[0]
-        case 2: "\(unique[0]) or \(unique[1])"
-        default: unique.dropLast().joined(separator: ", ") + " or " + unique[unique.count - 1]
+        case 0: return ""
+        case 1: return unique[0]
+        case 2: return "\(unique[0]) or \(unique[1])"
+        default: return unique.dropLast().joined(separator: ", ") + " or " + unique[unique.count - 1]
         }
     }
 
