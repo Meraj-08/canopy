@@ -109,6 +109,14 @@ struct LessonSample: Equatable {
         }
     }
 
+    func sameCueControls(as previous: Self) -> Bool {
+        if workflow.allowsReviewedPress { return evidenceControls == previous.evidenceControls }
+        return evidenceControls.elementsEqual(previous.evidenceControls) { current, prior in
+            current.ref == prior.ref && current.frame == prior.frame &&
+                current.role == prior.role && current.label == prior.label
+        }
+    }
+
     func clickedStep(at point: CGPoint) -> LessonStep? {
         let matches = clickTargets.filter { Self.frame(of: $0.value).contains(point) }
         return matches.count == 1 ? matches.first?.key : nil
@@ -153,6 +161,7 @@ struct PhotoshopLesson {
     let id: UUID
     let workflow: LessonWorkflow
     private(set) var phase: Phase = .initial
+    var refreshRequested = false
     private(set) var sample: LessonSample?
     private(set) var review: LessonEvent.Review?
     private var clickedStep: LessonStep?
@@ -224,8 +233,7 @@ struct PhotoshopLesson {
         guard phase == .waiting, let previous = sample, previous.scope == fresh.scope,
               previous.document == fresh.document, previous.window == fresh.window, previous.bundle == fresh.bundle,
               fresh.workflow == workflow, fresh.step == previous.step, fresh.remaining == previous.remaining,
-              fresh.control.role == previous.control.role, fresh.control.label == previous.control.label,
-              !workflow.allowsReviewedPress || fresh.control == previous.control,
+              fresh.sameCueControls(as: previous),
               previous.generation < fresh.generation else { return false }
         sample = fresh
         return true
