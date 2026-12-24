@@ -139,6 +139,7 @@ struct LiveWorkflowTests {
         let appNotesReview = try #require(sources["AppNotesReviewView.swift"])
         #expect(all.components(separatedBy: ".submitDraftWithAppNotes(").count == 2)
         #expect(appNotesReview.contains("Button(\"Send preview with selected notes\")"))
+        #expect(appNotesReview.contains("Your planner, including any allowed cloud fallback, can receive them."))
         #expect(appNotesReview.contains("session.submitDraftWithAppNotes(review, selected: editor.selected)"))
         let workspace = try #require(sources["WorkspaceView.swift"])
         #expect(workspace.contains("action: submitGoal"))
