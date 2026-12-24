@@ -63,6 +63,14 @@ struct GeneralActionTests {
         for missing in features { #expect(!accepts(features.filter { $0 != missing })) }
     }
 
+    @Test func executionScopeDetectsInPlaceFrameNavigation() {
+        let before = BrowserPage.Frame(area: 3, url: "https://example.org/form")
+        #expect(before == BrowserPage.Frame(area: 3, url: "https://example.org/form"))
+        #expect(before != BrowserPage.Frame(area: 3, url: "https://example.org/submit"))
+        #expect(before != BrowserPage.Frame(area: 4, url: "https://example.org/form"))
+        #expect(before != BrowserPage.Frame<Int>(area: nil, url: ""))
+    }
+
     @Test func browserPageIsIndependentOfAddressBarFocusAndRejectsAmbiguity() {
         // The toolbar (1) and outer page (2) share a window. The nested frame
         // (3) must never become the document, even when its field is focused.

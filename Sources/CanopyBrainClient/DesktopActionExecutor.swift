@@ -5,6 +5,17 @@ import Carbon.HIToolbox
 /// The address bar and the page belong to the same browser document.
 /// Stop at the outer web area so a nested frame cannot become the task target.
 enum BrowserPage {
+    /// Part of the short-lived execution scope only. Moving from the toolbar
+    /// into a form needs a fresh observation, not a different task document.
+    struct Frame<Node: Equatable>: Equatable {
+        let area: Node?
+        let url: String
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.area == rhs.area && lhs.url.utf8.elementsEqual(rhs.url.utf8)
+        }
+    }
+
     static func resolve<Node: Equatable>(window: Node, withinBudget: () -> Bool,
         role: (Node) -> String, hidden: (Node) -> Bool,
         children: (Node, Int) -> (nodes: [Node], status: AXScanStatus)) -> Node? {
@@ -172,6 +183,7 @@ public final class DesktopActionExecutor {
         let profile: [String]
         let webArea: AXUIElement?
         let url: String
+        let focusedFrame: BrowserPage.Frame<AXUIElement>
         let displays: [Display]
     }
 
@@ -876,6 +888,7 @@ public final class DesktopActionExecutor {
 
     private func readSurface(root: AXUIElement, window: AXUIElement, pid: pid_t) -> Surface {
         let focused = root.element(kAXFocusedUIElementAttribute)
+        let frame = path(focused)?.first { $0.string(kAXRoleAttribute) == "AXWebArea" }
         let webArea: AXUIElement?
         if ActionRisk.isBrowser(app?.bundleIdentifier ?? "") {
             let deadline = ContinuousClock.now + .milliseconds(150)
@@ -883,18 +896,22 @@ public final class DesktopActionExecutor {
                 role: { $0.string(kAXRoleAttribute) }, hidden: { $0.bool("AXHidden") == true },
                 children: children)
         } else {
-            webArea = path(focused)?.first { $0.string(kAXRoleAttribute) == "AXWebArea" }
+            webArea = frame
         }
         let profile = [root, window].flatMap { node in
             ["AXProfile", "AXProfileName", kAXIdentifierAttribute, kAXTitleAttribute].map { node.string($0) }
         }
-        let url = (webArea?.read(kAXURLAttribute) as? URL)?.absoluteString ?? webArea?.string(kAXURLAttribute) ?? ""
+        func address(_ area: AXUIElement?) -> String {
+            (area?.read(kAXURLAttribute) as? URL)?.absoluteString ?? area?.string(kAXURLAttribute) ?? ""
+        }
+        let url = address(webArea)
+        let focusedFrame = BrowserPage.Frame(area: frame, url: frame == webArea ? url : address(frame))
         let displays = NSScreen.screens.map {
             Display(id: $0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
                     frame: $0.frame, scale: $0.backingScaleFactor)
         }
         return Surface(pid: pid, window: window, document: window.documentReference,
-                       profile: profile, webArea: webArea, url: url, displays: displays)
+                       profile: profile, webArea: webArea, url: url, focusedFrame: focusedFrame, displays: displays)
     }
 
     private func scopeMatches(root: AXUIElement, window: AXUIElement) -> Bool {
