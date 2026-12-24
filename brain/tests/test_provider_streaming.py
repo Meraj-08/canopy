@@ -14,6 +14,7 @@ from canopy_brain.providers import (
     BudgetExceededError, BudgetGuard, ModelRouter, UnexpectedToolCallError, parse_provider_spec,
 )
 from canopy_brain.server import BrainSession
+from canopy_brain.protocol import AXElement, SameLabel, ExecutionMode
 
 
 def event(payload):
@@ -124,6 +125,91 @@ class PlannerStreaming(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.requests)
         self.assertEqual(router.budget.calls, 0)
         self.assertEqual(router.budget.reserved_tokens, 0)
+
+    async def test_provider_payloads_follow_window_sharing_across_fallback(self):
+        def handle(request):
+            self.requests.append(request)
+            if request.url.host == "127.0.0.1":
+                return httpx.Response(503)
+            return httpx.Response(200, stream=Body(delta('answer "ok"\n'), DONE))
+
+        roles = ("AXCheckBox", "AXRadioButton", "AXTab", "AXMenuItem", "AXMenuButton",
+                 "AXPopUpButton", "AXSlider", "AXLink", "AXUnknown")
+        for shared in (False, True):
+            self.requests.clear()
+            session = BrainSession(providers=[parse_provider_spec("ollama:local"), parse_provider_spec("openai:test")])
+            for adapter in session.router.adapters:
+                adapter.transport = httpx.MockTransport(handle)
+            session.screen_authorized = shared
+            session.update_elements([AXElement(1, "AXButton", "KeepName", (1, 2, 3, 4),
+                                      same_label=SameLabel(1, 2, "NearbyText", True))] + [
+                AXElement(i, role, "Content" + role, (1, 2, 3, 4)) for i, role in enumerate(roles, 2)])
+            await session.run_task("Describe this layout")
+            self.assertEqual([req.url.host for req in self.requests], ["127.0.0.1", "api.openai.com"])
+            for req in self.requests:
+                self.assertIn(b"KeepName", req.content)
+                for text in ["NearbyText", *("Content" + role for role in roles)]:
+                    self.assertEqual(text.encode() in req.content, shared, text)
+
+    async def test_withheld_window_stops_before_http(self):
+        def handle(request):
+            self.requests.append(request)
+            return httpx.Response(503)
+
+        session = BrainSession(providers=[parse_provider_spec("openai:test")])
+        session.router.adapters[0].transport = httpx.MockTransport(handle)
+        for element in [AXElement(1, "CanopyPrivateWindow", "", (0, 0, 0, 0), secure=True),
+                        AXElement(1, "AXButton", "A" * 180 + " 482193 is your verification code", (1, 2, 3, 4))]:
+            session.update_elements([element])
+            result = await session.run_task("Describe this layout")
+            self.assertEqual(result["task"]["status"], "blocked")
+            self.assertFalse(self.requests)
+
+    async def test_ordinary_requests_with_unshared_controls(self):
+        def handle(request):
+            self.requests.append(request)
+            return httpx.Response(200, stream=Body(delta('answer "ok"\n'), DONE))
+
+        names = ("New", "Open", "Edit", "File", "View", "Back", "Close", "a", "Next")
+        controls = [AXElement(i, "AXMenuItem", name, (1, 2, 3, 4)) for i, name in enumerate(names, 1)]
+        controls.extend([AXElement(10, "AXButton", "Next", (1, 2, 3, 4)),
+                         AXElement(11, "AXRadioButton", "left", (1, 2, 3, 4)),
+                         AXElement(12, "AXLink", "a", (1, 2, 3, 4))])
+        for mode in (ExecutionMode.DRY_RUN, ExecutionMode.GUIDE, ExecutionMode.DRIVE):
+            for goal in ("Create a new note with a title", "How do I create a new note here?",
+                         "How do I open a file?", "How can I edit this?", "Show the current view",
+                         "How do I go back?", "How can I close this panel?", "Press the Next button",
+                         "Press Next", "Please put the TextEdit window on the left half of the screen"):
+                with self.subTest(mode=mode, goal=goal):
+                    session = BrainSession(providers=[parse_provider_spec("openai:test")], mode=mode, drive_consent=True)
+                    session.desktop = AsyncMock()
+                    session.active_app = "com.apple.TextEdit"
+                    session.router.adapters[0].transport = httpx.MockTransport(handle)
+                    session.update_elements(controls)
+                    self.requests.clear()
+                    result = await session.run_task(goal)
+                    self.assertNotIn("window sharing", result["task"]["summary"])
+                    self.assertTrue(self.requests or result.get("route") == "instant")
+
+    async def test_hidden_target_explains_sharing_before_action(self):
+        def handle(request):
+            self.requests.append(request)
+            return httpx.Response(200, stream=Body(delta("ax_press #1\n"), DONE))
+
+        for mode in ExecutionMode:
+            session = BrainSession(providers=[parse_provider_spec("openai:test")], mode=mode, drive_consent=True)
+            session.desktop = AsyncMock()
+            session.active_app = "com.apple.TextEdit"
+            session.router.adapters[0].transport = httpx.MockTransport(handle)
+            session.update_elements([AXElement(1, "AXCheckBox", "HiddenTarget", (1, 2, 3, 4))])
+            self.requests.clear()
+            named = await session.run_task("Select HiddenTarget")
+            self.assertIn("window sharing", named["task"]["summary"])
+            self.assertFalse(self.requests)
+            out = await session.run_task("Change the presentation setting")
+            self.assertIn("window sharing", out["task"]["summary"])
+            self.assertNotIn(b"HiddenTarget", self.requests[-1].content)
+            session.desktop.execute.assert_not_called()
 
     async def test_window_image_never_follows_text_fallback_chain(self):
         def handle(request):

@@ -153,7 +153,7 @@ async def bridge(action: str, route_id: str, *, allow_cloud: bool) -> tuple[dict
             await login(route_id)
             report.update(code="signed_in", detail="Provider sign-in completed.")
             return report, 0
-        async with asyncio.timeout(20):
+        async with asyncio.timeout(50 if route_id == "antigravity-acp" else 20):
             async with open_adapter(route_id) as adapter:
                 evidence = await adapter.discover()
         if evidence.route_id != route_id:
@@ -190,6 +190,8 @@ async def bridge(action: str, route_id: str, *, allow_cloud: bool) -> tuple[dict
         return report, 0
     except SubscriptionError as exc:
         report.update(code=exc.code, detail=exc.detail)
+    except TimeoutError:
+        report.update(code="timeout", detail="Provider check timed out. Try again.")
     except Exception:
         report.update(code="unavailable", detail="Provider utility could not complete the request.")
     return report, 1

@@ -56,7 +56,7 @@ from .protocol import (
 )
 from .providers import (BudgetExceededError, BudgetGuard, ImageRouteError, ModelRouter, ProviderSpec, compute_route_digest,
                         parse_provider_spec, SubscriptionPlannerAdapter, validate_subscription_chain)
-from .recovery import PRIVATE_WINDOW, private_window, _LiveTurn, run_live_plan, challenge_visible, describe, sent_summary
+from .recovery import SHARING_NEEDED, PRIVATE_WINDOW, private_window, _LiveTurn, run_live_plan, challenge_visible, describe, sent_summary
 from .streaming_risk import escalate
 from .routines import PLACEHOLDER, RoutineEngine
 from .review import PendingReview, editor_for, review_edit, reviewable_editor
@@ -307,6 +307,25 @@ class BrainSession:
                 or self.scope_revoked or self.capture_held or self.observation_invalidated.is_set()):
             return ""
         return repr((self.active_app, self.target_app, self.bound_window_id, self.bound_display_id))
+
+    def shares_control_context(self) -> bool:
+        return self.local_only or (self.screen_authorized and not self.capture_held
+                                   and not self.scope_revoked and not self.observation_invalidated.is_set())
+
+    def hides_control_name(self, ref: int | None) -> bool:
+        element = self.elements.get(ref)
+        return bool(element and element.label and not element.secure and not self.shares_control_context()
+                    and element.role not in {"AXButton", "AXTextField", "AXTextArea", "AXSearchField"})
+
+    def needs_shared_name(self, goal: str) -> bool:
+        if self.shares_control_context() or self.general_act:
+            return False
+        request = re.fullmatch(r"(?:please\s+)?(?:select|click|press)\s+(.+)", goal.strip(), re.I)
+        if not request:
+            return False
+        name = request[1].strip().casefold()
+        matches = [e for e in self.elements.values() if e.label.strip().casefold() == name]
+        return bool(matches) and all(self.hides_control_name(e.ref) for e in matches)
 
     def next_cmd_id(self) -> str:
         self._cmd_counter += 1
@@ -808,7 +827,7 @@ class BrainSession:
         # Tier-2 fast decision check for mutating actions
         if live_turn is None and not cmd.is_read_only and assessment.decision == SafetyDecision.ALLOW:
             el_label = self.elements[cmd.element_ref].label if cmd.element_ref in self.elements else ""
-            token = direct_only.set(direct_only.get() or private_window(self))
+            token = direct_only.set(direct_only.get() or private_window(self) or self.hides_control_name(cmd.element_ref))
             try:
                 tier2 = await self.decider.decide(
                     DecisionKind.IS_RISKY, {"line": cmd.raw, "element_label": el_label})
@@ -1213,6 +1232,9 @@ class BrainSession:
         if redactions or self.privacy.scrub_request(routine_param)[1]:
             return self.private_request_stop()
 
+        if any(e.role == "CanopyPrivateWindow" for e in self.elements.values()):
+            return dict(task=dict(status="blocked", resumable=False, summary=PRIVATE_WINDOW), results=[])
+
         # 2. Try 0ms multilingual instant fast-path
         instant = match_instant_command(
             scrubbed_text, last_app=self.last_app,
@@ -1313,6 +1335,9 @@ class BrainSession:
         full_prompt = describe(self, [], scrubbed_text)
         if full_prompt is None:
             task.status, task.summary = "blocked", PRIVATE_WINDOW
+            return dict(task=task.to_dict(), route="planner", results=[], budget=self.budget.report())
+        if self.needs_shared_name(scrubbed_text):
+            task.status, task.summary = "blocked", SHARING_NEEDED
             return dict(task=task.to_dict(), route="planner", results=[], budget=self.budget.report())
         frame = self.latest_frame_jpeg if self.frame_observation == self.observation_id else None
         snapshot_ready_ns = now_monotonic_ns()
@@ -1418,7 +1443,11 @@ class BrainSession:
             )
             results = []
         else:
-            results = await self._execute_plan(task, commands, provider_used, trace_context=plan_ctx)
+            if any(self.hides_control_name(cmd.element_ref) for cmd in commands):
+                task.status, task.summary = "blocked", SHARING_NEEDED
+                results = []
+            else:
+                results = await self._execute_plan(task, commands, provider_used, trace_context=plan_ctx)
         return {
             "task": task.to_dict(),
             "route": "planner",

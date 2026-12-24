@@ -561,6 +561,12 @@ public final class DesktopActionExecutor {
         }) { scopeID = UUID() }
         let found = AXWindowScan(selectedScan, root: layer.1 != .ambiguous ? layer.0 ?? win : nil, bundle: bundle,
                                  general: generalActions, reader: reader, label: label, withinBudget: { .now < deadline })
+        if let withheld = found.privateWindow {
+            hasSecureControl = true
+            scanStatus = .unavailable
+            boundScope = nil
+            return withheld
+        }
         // The Brain reads at most this many. Names are still compared across all.
         let allControls = found.controls
         let controls = Array(allControls.prefix(Self.generalControlLimit))
@@ -855,6 +861,8 @@ public final class DesktopActionExecutor {
     private func label(_ element: AXUIElement) -> String {
         let title = element.string(kAXTitleAttribute)
         let raw = title.isEmpty ? element.string(kAXDescriptionAttribute) : title
+        // A dynamic label can change between the traversal and this read.
+        guard WindowCaptureScope.allowsText(raw, words: false) else { return "" }
         return String(filter.redactSecrets(raw).redactedText.prefix(96))
     }
 
