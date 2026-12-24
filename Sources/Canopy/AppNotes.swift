@@ -69,6 +69,18 @@ final class AppNotes: ObservableObject {
         try commit(next)
     }
 
+    /// After the saved notes were deleted in Settings.
+    func reload() {
+        revision = UUID()
+        do {
+            library = try storage.getSecret(for: account).map { try JSONDecoder().decode(Library.self, from: Data($0.utf8)) }
+            storageUnavailable = false
+        } catch {
+            library = nil
+            storageUnavailable = true
+        }
+    }
+
     func setEnabled(_ enabled: Bool) throws {
         guard var next = library, next.enabled != enabled else { return }
         next.enabled = enabled

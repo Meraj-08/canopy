@@ -100,6 +100,9 @@ struct CanopyFootprint: Equatable, Sendable {
     ]
 
     static let settingsKeys: [String] = [
+        "canopy.preferences.v2",
+        "canopy.showPip",
+        "canopy.saveHistory",
         "canopy.onboarding.v1",
         "canopy.setup.completed",
         "canopy.setup.draft.v1",

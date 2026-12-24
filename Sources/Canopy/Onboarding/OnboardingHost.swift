@@ -1,0 +1,324 @@
+import AppKit
+import CanopyBrainClient
+import Combine
+import SwiftUI
+
+/// Runs the first task in Pip's real panel, in the app the user had open before.
+@MainActor
+protocol FirstTaskRunning {
+    /// False when nothing could be started.
+    func start(_ request: OnboardingRequest) async -> Bool
+    func stop()
+}
+
+/// Connects the introduction to the real app. `Preferences.step` is the only record of
+/// progress. Showing the introduction again keeps its place in memory and changes nothing saved.
+@MainActor
+final class OnboardingHost: ObservableObject {
+    @Published private(set) var screen = OnboardingScreen()
+    @Published var keyRequest: KeyRequest?
+    @Published var problem: String?
+
+    struct KeyRequest: Identifiable, Equatable {
+        /// Nil lets the user pick the company first.
+        var company: String?
+        var id: String { company ?? "" }
+    }
+
+    var close: () -> Void = {}
+    var reopen: () -> Void = {}
+    var openURL: (URL) -> Void = { NSWorkspace.shared.open($0) }
+
+    private let session: LiveSessionController
+    private let connections: ModelConnections
+    let permissions: PermissionWatcher
+    private let store: OnboardingStore
+    private let runner: any FirstTaskRunning
+    private let shortcut: () -> AssistantShortcut?
+    /// The introduction was already finished or skipped and the user asked to see it again.
+    private let again: Bool
+    private var step: OnboardingStep
+    private var asking: String?
+    private var pending: OnboardingRequest?
+    private var phase = OnboardingTask.Phase.choosing
+    private var changes: Set<AnyCancellable> = []
+
+    init(session: LiveSessionController, connections: ModelConnections, permissions: PermissionWatcher,
+         store: OnboardingStore, runner: any FirstTaskRunning, startingAt place: OnboardingStep? = nil,
+         shortcut: @escaping () -> AssistantShortcut? = { nil }) {
+        self.session = session
+        self.connections = connections
+        self.permissions = permissions
+        self.store = store
+        self.runner = runner
+        self.shortcut = shortcut
+        again = session.preferences.value.step == .finished
+        step = place ?? OnboardingStep(session.preferences.value.step)
+        for change in [session.objectWillChange.eraseToAnyPublisher(), connections.objectWillChange.eraseToAnyPublisher(),
+                       permissions.objectWillChange.eraseToAnyPublisher()] {
+            // The new value is readable only after this turn.
+            change.sink { [weak self] _ in Task { @MainActor in self?.refresh() } }.store(in: &changes)
+        }
+        refresh()
+    }
+
+    /// Opens at launch only when the introduction was never finished, or once after Reopen Canopy.
+    static func placeAtLaunch(preferences: Preferences, store: OnboardingStore) -> OnboardingStep? {
+        guard !preferences.unreadable else { return nil }
+        if case .state(var state) = store.load(), state.returnsOnce {
+            state.didOpen()
+            store.save(state)
+            return state.step
+        }
+        return preferences.value.step == .finished ? nil : OnboardingStep(preferences.value.step)
+    }
+
+    func refresh() {
+        var next = OnboardingScreen(step: step)
+        next.models = models
+        next.permissions = .init(accessibility: permissions.state(.accessibility), screenRecording: permissions.state(.screenRecording))
+        next.registeredShortcut = shortcut()
+        if case .task(let shown) = phase, session.taskView.request == shown.request, session.taskView.started != nil { phase = .task(session.taskView) }
+        if case .inputMonitoring = phase {
+            let state = permissions.state(.inputMonitoring)
+            // Allowed now. Start stays the user's own press.
+            phase = state == .allowed ? .choosing : .inputMonitoring(state)
+        }
+        next.task = OnboardingTask(phase: phase, hasAccessibility: next.permissions.accessibility.isAllowed,
+                                   hasModel: session.hasPlannerModel && !session.needsOnlineConfirmation)
+        if next != screen { screen = next }
+    }
+
+    private var models: OnboardingModels {
+        var models = OnboardingModels(asking: asking, failed: connections.failed)
+        switch connections.search {
+        case .looking: models.search = .looking
+        case .failed: models.search = .couldNotLook
+        case .found:
+            let rows = connections.entries.map {
+                OnboardingChoice(row: $0.row, kind: $0.kind, model: $0.model, charge: $0.charge, note: $0.note)
+            }
+            models.search = rows.isEmpty ? .nothingFound : .found(rows)
+        }
+        return models
+    }
+
+    // MARK: Actions
+
+    func send(_ action: OnboardingAction) {
+        defer { refresh() }
+        switch action {
+        case .next: go(OnboardingStep(rawValue: step.rawValue + 1) ?? step)
+        case .back: go(OnboardingStep(rawValue: step.rawValue - 1) ?? step)
+        case .skipSetup, .finish: end()
+        case .lookAgain: connections.look()
+        case .getOllama: openURL(ModelHelp.ollama)
+        case .checkSignIn(let id): connections.look(askAbout: id)
+        case .signIn(let id): connections.signIn(id)
+        case .howToGet(let id), .howToStart(let id): openURL(ModelHelp.page(for: id))
+        case .addKey(let id): keyRequest = KeyRequest(company: id.flatMap { connections.entry($0)?.company })
+        case .choose(let id):
+            connections.failed = nil
+            guard let entry = connections.entry(id), entry.canUse else { return }
+            if entry.company == nil { connections.use(id, agreed: false) } else { asking = id }
+        case .use(let id, _):
+            // Only the model on the open sheet counts.
+            guard asking == id else { return }
+            asking = nil
+            connections.use(id, agreed: true)
+        case .cancelUse: asking = nil
+        case .showProblem(let id): connections.failed = id
+        case .tryAgain(let id):
+            connections.failed = nil
+            if connections.canRetry(id) { connections.use(id, agreed: false) }
+            else if ModelAccountCheck(rawValue: id) != nil, connections.entry(id)?.toolsUnverified == false { connections.look(askAbout: id) }
+            else { connections.look() }
+        case .keepWaiting: break
+        case .stopCheck: connections.stopCheck()
+        case .chooseAnother: connections.failed = nil
+        case .allow(let permission): Task { await permissions.ask(permission) }
+        case .openSystemSettings(let permission): openURL(permission.systemSettingsURL)
+        case .reopenCanopy: comeBack()
+        case .start(let request): begin(request)
+        case .allowPointer:
+            guard phase == .askingPointer, let request = pending else { return }
+            guard session.preferences.update({ $0.driveConsent = true }) else {
+                problem = "Canopy couldn’t save your choice. Nothing was changed."
+                return
+            }
+            begin(request)
+        case .declinePointer:
+            pending = nil
+            phase = .choosing
+        case .stopTask: runner.stop()
+        case .tryAnotherTask: phase = .choosing
+        case .fixAccessibility: go(.permissions)
+        }
+    }
+
+    private func go(_ next: OnboardingStep) {
+        step = next
+        asking = nil
+        connections.failed = nil
+        if next == .model, connections.entries.isEmpty { connections.look() }
+        guard !again else { return }
+        if !session.preferences.update({ $0.step = Preferences.Step(next) }) {
+            problem = "Canopy couldn’t save your place. You can go on, but it may start again next time."
+        }
+    }
+
+    private func end() {
+        connections.stopCheck()
+        if !again, !session.preferences.update({ $0.step = .finished }) {
+            problem = "Canopy couldn’t save that you finished. Nothing else was changed. Try again."
+            return
+        }
+        close()
+    }
+
+    /// macOS needs a restart. An unfinished introduction comes back by itself.
+    private func comeBack() {
+        if again {
+            var state = OnboardingState()
+            state.finish()
+            state.go(to: step)
+            state.willReopen()
+            store.save(state)
+        }
+        reopen()
+    }
+
+    /// False keeps the sheet's message on screen.
+    func saveKey(_ company: String, _ key: String) {
+        if !connections.saveKey(key, for: company) { problem = "macOS couldn’t save this key. Nothing was changed. Try again." }
+    }
+
+    // MARK: First task
+
+    private func begin(_ request: OnboardingRequest) {
+        pending = request
+        if request.mode == .act {
+            guard session.preferences.value.driveConsent else {
+                phase = .askingPointer
+                return
+            }
+            permissions.refresh()
+            guard permissions.snapshot.inputMonitoring else {
+                phase = .inputMonitoring(permissions.state(.inputMonitoring))
+                return
+            }
+        }
+        pending = nil
+        let waiting = TaskView(request: request.text, state: .looking)
+        phase = .task(waiting)
+        Task { [weak self] in
+            guard let self else { return }
+            if await !self.runner.start(request), self.phase == .task(waiting) {
+                self.phase = .task(TaskView(request: request.text, state: .ended(.notPossible("Pip couldn’t start this task. Nothing was changed."))))
+            }
+            self.refresh()
+        }
+    }
+}
+
+extension OnboardingStep {
+    init(_ saved: Preferences.Step) {
+        self = switch saved {
+        case .meet, .finished: .welcome
+        case .model: .model
+        case .permissions: .permissions
+        case .firstTask: .firstTask
+        }
+    }
+}
+
+extension Preferences.Step {
+    init(_ step: OnboardingStep) {
+        self = switch step {
+        case .welcome: .meet
+        case .model: .model
+        case .permissions: .permissions
+        case .firstTask: .firstTask
+        }
+    }
+}
+
+enum ModelHelp {
+    static let ollama = URL(string: "https://ollama.com/download")!
+
+    static func page(for id: String) -> URL {
+        let pages = ["ollama-local": "https://docs.ollama.com/quickstart", "lmstudio-local": "https://lmstudio.ai/docs/developer/core/server",
+                     "vllm-local": "https://docs.vllm.ai", "codex-app-server": "https://developers.openai.com/codex/cli",
+                     "antigravity-acp": "https://antigravity.google", "grok-acp": "https://docs.x.ai"]
+        return URL(string: pages[id] ?? "https://ollama.com/download")!
+    }
+}
+
+@MainActor
+struct PanelTaskRunner: FirstTaskRunning {
+    let session: LiveSessionController
+    let showPanel: () -> Void
+    /// The app the user had open before Canopy came forward.
+    let lastApp: () -> NSRunningApplication?
+
+    func start(_ request: OnboardingRequest) async -> Bool {
+        guard !session.isRunning else { return false }
+        session.selectMode(request.mode == .guide ? .guide : .drive)
+        showPanel()
+        // Canopy's own window is in front, and Pip never works in Canopy.
+        let app = lastApp() ?? NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first
+        app?.activate()
+        for _ in 0..<20 where session.foreground() == nil { try? await Task.sleep(for: .milliseconds(100)) }
+        let typed = session.draft.text
+        session.draft.text = request.text
+        if session.draft.readyToSubmit(isPrivate: session.conversations.isPrivate), session.submitDraft() {
+            // Give back what the user was writing in the panel.
+            if !typed.isEmpty, session.draft.text.isEmpty { session.draft.text = typed }
+            return true
+        }
+        return false
+    }
+
+    func stop() { session.emergencyStop(reason: "Stopped") }
+}
+
+struct OnboardingHostView: View {
+    @ObservedObject var host: OnboardingHost
+
+    var body: some View {
+        OnboardingFlow(screen: host.screen, send: host.send)
+            .sheet(item: $host.keyRequest) { KeySheet(company: $0.company, save: host.saveKey) }
+            .alert("Something wasn’t saved", isPresented: Binding(get: { host.problem != nil }, set: { if !$0 { host.problem = nil } })) {
+                Button("OK") {}
+            } message: { Text(host.problem ?? "") }
+            .task { await host.permissions.watch() }
+            .onAppear { if host.screen.step == .model { host.send(.lookAgain) } }
+    }
+}
+
+/// Picks the company first when the user only said "a key".
+struct KeySheet: View {
+    static let companies = ["OpenAI", "Anthropic", "Google"]
+    @KitState private var chosen: String
+    private let fixed: Bool
+    let save: (String, String) -> Void
+
+    init(company: String?, save: @escaping (String, String) -> Void) {
+        _chosen = .init(initialValue: company ?? Self.companies[0])
+        fixed = company != nil
+        self.save = save
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if !fixed {
+                SegmentPicker("Company", selection: $chosen, options: Self.companies.map { .init($0, $0) })
+                    .padding([.horizontal, .top], 24)
+            }
+            // A new field for each company, so a half-typed key never goes to the wrong one.
+            SettingsKeyEntry(company: chosen, save: save).id(chosen)
+        }
+        .frame(width: 400)
+        .background(.canopyCanvas)
+    }
+}

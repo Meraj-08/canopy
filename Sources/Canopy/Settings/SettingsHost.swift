@@ -1,0 +1,464 @@
+import AppKit
+import CanopyBrainClient
+import CanopyEngine
+import CanopySpeech
+import Combine
+import SwiftUI
+
+/// Connects the Settings screen to the real app. The screen never keeps a value of its
+/// own: every change is written first, and then the saved value is read back and shown.
+@MainActor
+final class SettingsHost: ObservableObject {
+    enum Sheet: String, Identifiable {
+        case notes, about, tools, report
+        var id: String { rawValue }
+    }
+
+    /// Windows and app-wide actions that belong to the app delegate.
+    struct Actions {
+        var showPip: (Bool) -> Void = { _ in }
+        var introduction: () -> Void = {}
+        var history: () -> Void = {}
+        var activity: () -> Void = {}
+        var reopen: () -> Void = {}
+        var openURL: (URL) -> Void = { NSWorkspace.shared.open($0) }
+    }
+
+    @Published private(set) var content: SettingsContent
+    @Published var sheet: Sheet?
+    var actions = Actions()
+
+    let session: LiveSessionController
+    let shortcut: AssistantShortcutController?
+    let connections: ModelConnections
+    let permissions: PermissionWatcher
+    let removal: DataRemovalService
+    private let choices: AppChoices
+    private let login: OpenAtLoginService
+    private let updates: UpdateCheckService
+    private let defaults: UserDefaults
+    private let hasActivity: () -> Bool
+    private var notice: String?
+    private var changes: Set<AnyCancellable> = []
+
+    init(session: LiveSessionController, shortcut: AssistantShortcutController?, connections: ModelConnections,
+         permissions: PermissionWatcher, choices: AppChoices, login: OpenAtLoginService, updates: UpdateCheckService,
+         removal: DataRemovalService, hasActivity: @escaping () -> Bool) {
+        self.session = session
+        self.shortcut = shortcut
+        self.connections = connections
+        self.permissions = permissions
+        self.choices = choices
+        self.login = login
+        self.updates = updates
+        self.removal = removal
+        self.hasActivity = hasActivity
+        defaults = session.defaults
+        content = SettingsContent(version: SettingsContent.bundleVersion(), shortcuts: [], shortcut: nil,
+                                  language: .india, whisperSize: "", keyCompanies: [])
+        var sources = [session.objectWillChange.eraseToAnyPublisher(), session.voiceChoice.objectWillChange.eraseToAnyPublisher(),
+                       session.appNotes.objectWillChange.eraseToAnyPublisher(),
+                       session.claudeExternalAgent.objectWillChange.eraseToAnyPublisher(),
+                       connections.objectWillChange.eraseToAnyPublisher(), permissions.objectWillChange.eraseToAnyPublisher(),
+                       choices.objectWillChange.eraseToAnyPublisher(), login.objectWillChange.eraseToAnyPublisher(),
+                       updates.objectWillChange.eraseToAnyPublisher()]
+        if let shortcut { sources.append(shortcut.objectWillChange.eraseToAnyPublisher()) }
+        for source in sources {
+            source.sink { [weak self] _ in Task { @MainActor in self?.refresh() } }.store(in: &changes)
+        }
+        refresh()
+    }
+
+    /// The window opened, or came back.
+    func open() {
+        login.refresh()
+        content.hasActivity = hasActivity()
+        if !connections.isChecking { connections.look() }
+        Task { await session.voiceChoice.inspect() }
+        refresh()
+    }
+
+    var binding: Binding<SettingsContent> {
+        Binding(get: { self.content }, set: { self.apply($0) })
+    }
+
+    // MARK: Reading
+
+    func refresh() {
+        let saved = session.preferences.value, voice = session.voiceChoice
+        var next = content
+        next.notice = notice
+        next.permissions = Dictionary(uniqueKeysWithValues: [CanopyPermission.accessibility, .screenRecording, .microphone].map {
+            ($0, Self.access(permissions.state($0), $0))
+        })
+        next.login = login.status.isOn
+        next.loginNote = login.errorMessage ?? (login.status == .requiresApproval || login.status == .unavailable ? login.status.summary : nil)
+        next.showPip = choices.showPip
+        next.saveHistory = choices.saveHistory
+        next.taskRunning = session.isRunning
+        next.shortcuts = AssistantShortcut.allCases.map(\.title)
+        next.shortcut = shortcut?.preferred.title
+        next.shortcutNote = shortcut.flatMap { $0.preferred != .disabled && $0.active != $0.preferred ? $0.status : nil }
+        next.holdToTalk = shortcut?.holdEnabled ?? false
+        next.pointer = saved.driveConsent
+        next.speed = saved.cursorSpeed.flatMap(SettingsContent.Speed.init(rawValue:)) ?? .normal
+        next.steady = PointerTolerance(storedValue: defaults.object(forKey: PointerTolerance.defaultsKey)) == .assistive
+        next.language = SettingsContent.Language(voice.selection.language)
+        next.speech = switch voice.selection.provider { case .typing: .off; case .apple: .apple; case .whisper: .whisper }
+        next.appleAvailable = voice.selection.language.onDevice
+        next.whisperInstalled = !voice.installed.isEmpty
+        next.whisperSize = ByteCountFormatter.string(fromByteCount: WhisperModel.base.byteCount, countStyle: .file)
+        next.whisperBusy = voice.busy
+        next.canDownloadWhisper = voice.helper != nil
+        next.voiceNote = voice.helper == nil && !next.whisperInstalled ? "This copy of Canopy came without the Whisper tool." : voice.status.isEmpty ? nil : voice.status
+        next.externalTools = session.claudeExternalAgent.optInEnabled
+        next.notes = session.appNotes.library.map { [$0.name] } ?? []
+        next.updateNote = Self.words(updates.state)
+        next.checkingUpdate = updates.state == .checking
+        if case .updateAvailable = updates.state { next.updateReady = true } else { next.updateReady = false }
+        readModels(into: &next, saved: saved)
+        content = next
+    }
+
+    private func readModels(into next: inout SettingsContent, saved: Preferences.Record) {
+        next.localOnly = session.plannerLocalOnly
+        next.limit = saved.maxSpendUSD
+        next.discovery = switch connections.search {
+        case .looking: .looking
+        case .failed: .failed
+        case .found: .results(connections.entries.map(\.row))
+        }
+        next.plans = Set(connections.entries.filter { $0.kind == .plan }.map(\.id)).union(ModelIdentity.plans.keys)
+        next.toolsUnverified = Set(connections.entries.filter(\.toolsUnverified).map(\.id))
+        next.modelNotes = Dictionary(uniqueKeysWithValues: connections.entries.compactMap { entry in entry.note.map { (entry.id, $0) } })
+        next.creditNotices = Dictionary(uniqueKeysWithValues: connections.entries.compactMap { entry in entry.charge.map { (entry.id, $0) } })
+        next.eligible = Set(connections.entries.filter(\.canUse).map(\.id))
+        next.connected = next.eligible
+        next.savedKeys = connections.savedKeys
+        // OpenRouter models can't be checked yet, so a new key would do nothing. A saved one can be removed.
+        next.keyCompanies = KeySheet.companies + (connections.savedKeys.contains("OpenRouter") ? ["OpenRouter"] : [])
+        next.droppedBackup = connections.droppedBackup
+        next.retired = saved.retiredModel.map(RunReceipt.friendlyModelName)
+        next.onlinePaused = session.needsOnlineConfirmation
+        let main = session.preferredPlannerModel
+            ?? saved.providerChain.split(separator: ",").first.flatMap { PlannerModelSelection(providerSpec: String($0)) }
+        next.active = main.map { model in
+            let id = Self.row(model)
+            let who = ModelIdentity(model)
+            return connections.entry(id)?.row ?? ModelRow(id: id, name: who.name, company: who.isKnown ? who.company : "its server", state: .keySaved)
+        }
+        next.alternative = session.plannerFallback.map { model in
+            let who = ModelIdentity(model)
+            return SavedModel(id: Self.row(model), name: who.name,
+                              recipient: ModelIdentity.isLocal(model) ? .onThisMac : who.company.map { .company($0) } ?? .unknown)
+        }
+        next.agreements = Set([main, session.plannerFallback].compactMap { $0 }.filter(ModelIdentity.isPlan)
+            .compactMap { ModelIdentity($0).company }).sorted()
+    }
+
+    /// Plans have one row. Other models have one row each.
+    private static func row(_ model: PlannerModelSelection) -> String {
+        ModelIdentity.isPlan(model) ? model.routeID : model.providerSpec
+    }
+
+    private static func access(_ state: OnboardingPermission, _ permission: CanopyPermission) -> SettingsContent.Access {
+        switch state {
+        case .missing: .missing
+        case .waiting: .waiting(permission.allowStep)
+        case .allowed: .allowed
+        case .chosenAppsOnly: .limited
+        case .needsReopen: .reopen
+        case .olderCopy: .lost
+        }
+    }
+
+    static func words(_ state: UpdateCheckState) -> String {
+        switch state {
+        case .idle: "Asks GitHub only when you press the button."
+        case .checking: "Checking…"
+        case .upToDate: "You have the newest version."
+        case .updateAvailable(_, let release, _): "Version \(release.version.displayString) is ready to download."
+        case .noReleasesYet: "No version has been published yet."
+        case .failed(let reason): reason
+        }
+    }
+
+    // MARK: Writing
+
+    /// Writes only what the user changed, then shows what was really saved.
+    func apply(_ next: SettingsContent) {
+        let old = content
+        notice = nil
+        if next.login != old.login { login.setEnabled(next.login) }
+        if next.showPip != old.showPip {
+            choices.setShowPip(next.showPip)
+            actions.showPip(next.showPip)
+        }
+        if next.saveHistory != old.saveHistory, !choices.setSaveHistory(next.saveHistory) {
+            notice = "A task is running. Change this when it has finished."
+        }
+        if next.shortcut != old.shortcut, let picked = AssistantShortcut.allCases.first(where: { $0.title == next.shortcut }) {
+            shortcut?.select(picked)
+        }
+        if next.holdToTalk != old.holdToTalk { shortcut?.setHoldEnabled(next.holdToTalk) }
+        if next.pointer != old.pointer { save { $0.driveConsent = next.pointer } }
+        if next.speed != old.speed { save { $0.cursorSpeed = next.speed.rawValue } }
+        if next.limit != old.limit, next.limit.isFinite, (0.25...50).contains(next.limit) {
+            save { $0.maxSpendUSD = next.limit }
+            if !session.isRunning { session.maxUSD = session.preferences.value.maxSpendUSD }
+        }
+        if next.steady != old.steady {
+            defaults.set((next.steady ? PointerTolerance.assistive : .standard).rawValue, forKey: PointerTolerance.defaultsKey)
+        }
+        if next.speech != old.speech || next.language != old.language { applyVoice(next) }
+        if next.externalTools != old.externalTools {
+            session.claudeExternalAgent.setOptIn(next.externalTools, liveSession: session)
+        }
+        if next.droppedBackup == nil, old.droppedBackup != nil { connections.droppedBackup = nil }
+        refresh()
+    }
+
+    private func save(_ change: (inout Preferences.Record) -> Void) {
+        if !session.preferences.update(change) { notice = "Canopy couldn’t save this. Nothing was changed. Try again." }
+    }
+
+    private func applyVoice(_ next: SettingsContent) {
+        let voice = session.voiceChoice, language = next.language.voice
+        switch next.speech {
+        case .off: voice.choose(.typing, language: language)
+        case .apple: voice.choose(.apple, language: language)
+        case .whisper:
+            if voice.selection.provider == .whisper || voice.lease != nil {
+                voice.choose(.whisper, language: language)
+            } else if let model = WhisperModel.allCases.first(where: voice.installed.contains) {
+                voice.prepare(model, download: false)
+            }
+        }
+    }
+
+    func saveKey(_ company: String, _ key: String) {
+        notice = connections.saveKey(key, for: company) ? nil : "macOS couldn’t save this key. Nothing was changed. Try again."
+        refresh()
+    }
+
+    // MARK: Requests
+
+    func send(_ request: SettingsRequest) {
+        notice = nil
+        defer { refresh() }
+        switch request {
+        case .allow(let permission): Task { await permissions.ask(permission) }
+        case .openPermission(let permission): actions.openURL(permission.systemSettingsURL)
+        case .reopen: actions.reopen()
+        case .introduction: actions.introduction()
+        case .licences, .openHelp: sheet = .about
+        case .source: actions.openURL(UpdateCheckService.repositoryWebURL)
+        case .checkUpdates: Task { await updates.checkForUpdates() }
+        case .openRelease: updates.openReleasePage()
+        case .history: actions.history()
+        case .addNote, .editNote:
+            if session.conversations.isPrivate { notice = "Notes aren’t available while tasks are not being saved." } else { sheet = .notes }
+        case .clearHistory: delete(.history)
+        case .clearNotes: delete(.notes)
+        case .clearKeys: delete(.keys)
+        case .removeKey(let company):
+            if !connections.removeKey(for: company) { notice = "macOS couldn’t remove this key. Try again." }
+        case .removePlan(let company): connections.removePlan(company)
+        case .stopPlan: session.preferredPlannerModel.flatMap { ModelIdentity($0).company }.map(connections.removePlan)
+        case .refresh: connections.look()
+        case .check(let row):
+            if ModelAccountCheck(rawValue: row.id) != nil { connections.look(askAbout: row.id) }
+            else if connections.canRetry(row.id) { connections.use(row.id, agreed: false) }
+            else { connections.look() }
+        case .signIn(let row): connections.signIn(row.id)
+        case .help(let row): actions.openURL(ModelHelp.page(for: row.id))
+        case .getOllama: actions.openURL(ModelHelp.ollama)
+        case .use(let row, _, _): connections.use(row.id, agreed: true)
+        case .alternative(nil):
+            if !session.saveBackupModel(nil) { notice = "Canopy couldn’t save this. Nothing was changed. Try again." }
+            session.applyModelChangeWhenIdle()
+        case .alternative(let row?):
+            connections.droppedBackup = nil
+            connections.use(row.id, agreed: true, as: .backup)
+        case .localOnly(let on):
+            // Going back online with a saved online model needs the sheet again.
+            guard on || !session.needsOnlineConfirmation else {
+                notice = "Choose your online model again on the Model page first."
+                return
+            }
+            save { $0.localOnly = on }
+        case .downloadWhisper: session.voiceChoice.prepare(.base, download: true)
+        case .cancelWhisper: session.voiceChoice.cancel()
+        case .configureTools: sheet = .tools
+        case .previewReport: sheet = .report
+        case .activity: actions.activity()
+        case .restart: Task { await session.restartHelper(); notice = "Canopy’s helper starts again with your next task."; refresh() }
+        }
+    }
+
+    /// The screen asked first. A task that is running keeps its record.
+    private func delete(_ category: RemovalCategory) {
+        guard !session.isRunning, !session.nativeActionPending else {
+            notice = "A task is running, so nothing was deleted. Stop the task first."
+            return
+        }
+        removal.requestDeletion(of: category)
+        do {
+            notice = try removal.confirmPendingDeletion().message
+            switch category {
+            case .history: session.conversations.reload()
+            case .notes: session.appNotes.reload()
+            case .keys: connections.keysWereDeleted()
+            }
+        } catch { notice = error.localizedDescription }
+        content.hasActivity = hasActivity()
+    }
+
+    /// A second, separate answer for steps that may have changed something.
+    func deleteUnresolved() {
+        do { notice = try removal.confirmPendingUnresolvedHistoryDeletion().message } catch { notice = error.localizedDescription }
+        content.hasActivity = hasActivity()
+        refresh()
+    }
+}
+
+extension SettingsContent.Language {
+    init(_ language: VoiceLanguage) {
+        self = switch language {
+        case .english: .india
+        case .usEnglish: .us
+        case .hindi: .hindi
+        case .hinglish: .hinglish
+        }
+    }
+
+    var voice: VoiceLanguage {
+        switch self {
+        case .india: .english
+        case .us: .usEnglish
+        case .hindi: .hindi
+        case .hinglish: .hinglish
+        }
+    }
+}
+
+struct SettingsHostView: View {
+    @ObservedObject var host: SettingsHost
+    @ObservedObject var preferences: Preferences
+    @ObservedObject var removal: DataRemovalService
+    let startFresh: () -> Void
+
+    init(host: SettingsHost, startFresh: @escaping () -> Void) {
+        self.host = host
+        preferences = host.session.preferences
+        removal = host.removal
+        self.startFresh = startFresh
+    }
+
+    var body: some View {
+        if preferences.unreadable {
+            UnreadableSettings(startFresh: startFresh)
+        } else {
+            SettingsScreen(content: host.binding, send: host.send, saveKey: host.saveKey)
+                .sheet(item: $host.sheet) { sheet in
+                    switch sheet {
+                    case .notes: AppNotesSettings(notes: host.session.appNotes, conversations: host.session.conversations)
+                    case .about: AboutSheet(content: .current())
+                    case .tools: ClaudeExternalAgentView(liveSession: host.session, controller: host.session.claudeExternalAgent, draftGoal: "")
+                    case .report: CanopyDiagnosticsView(liveSession: host.session, shortcut: host.shortcut)
+                    }
+                }
+                .confirmationDialog(removal.pendingUnresolvedHistoryConfirmation?.title ?? "",
+                                    isPresented: Binding(get: { removal.pendingUnresolvedHistoryConfirmation != nil },
+                                                         set: { if !$0 { removal.cancelPendingUnresolvedHistoryDeletion() } }),
+                                    titleVisibility: .visible, presenting: removal.pendingUnresolvedHistoryConfirmation) { item in
+                    Button(item.confirmButtonTitle, role: .destructive) { host.deleteUnresolved() }
+                    Button(item.cancelButtonTitle, role: .cancel) {}
+                } message: { Text($0.message) }
+                .task { await host.permissions.watch() }
+                .onAppear { host.open() }
+        }
+    }
+}
+
+struct UnreadableSettings: View {
+    let startFresh: () -> Void
+
+    var body: some View {
+        VStack(spacing: Theme.Space.l) {
+            Pip(.blocked, width: 84)
+            MessageCard(message: "Pip couldn’t read your saved settings. Your choices were not changed.", tone: .caution) {
+                Button("Start with fresh settings", action: startFresh).buttonStyle(.canopySecondary)
+                Button("Quit") { NSApp.terminate(nil) }.buttonStyle(.canopyQuiet)
+            }
+        }
+        .padding(Theme.Space.xxl)
+        .frame(width: Theme.Size.settings.width, height: Theme.Size.settings.height)
+        .background(.canopyCanvas)
+    }
+}
+
+/// Version, help, licences and links. Only facts from this copy of the app.
+struct AboutSheet: View {
+    let content: AboutAndHelpContent
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: Theme.Space.m) {
+                Pip(.idle, width: 48)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(content.appName).font(.canopyTitle).accessibilityAddTraits(.isHeader)
+                    Text("Version \(content.versionDisplay)").foregroundStyle(.canopyTextSecondary)
+                }
+                Spacer()
+                Button("Done") { dismiss() }.buttonStyle(.canopyPrimary).keyboardShortcut(.defaultAction)
+            }
+            .padding(Theme.Space.xl)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    CardSection("Help") {
+                        ForEach(content.helpTopics) { topic in
+                            if topic.id != content.helpTopics.first?.id { RowDivider() }
+                            words(topic.title, ([topic.summary] + topic.details).joined(separator: "\n"))
+                        }
+                    }
+                    CardSection("Links") {
+                        ForEach(content.helpLinks) { link in
+                            if link.id != content.helpLinks.first?.id { RowDivider() }
+                            SettingRow(link.title) { Link("Open", destination: link.url).accessibilityLabel("Open \(link.title)") }
+                        }
+                    }
+                    CardSection("Licences") {
+                        words("Canopy", content.canopyLicenseNotice)
+                        RowDivider()
+                        words("Fonts", content.fontsSummary)
+                        ForEach(content.thirdPartyNotices) { notice in
+                            RowDivider()
+                            DisclosureGroup("\(notice.name) · \(notice.licenseName)") {
+                                Text(notice.noticeText).font(.canopyCallout).textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 6)
+                            }
+                            .padding(.horizontal, 14).padding(.vertical, 10)
+                        }
+                    }
+                }
+                .padding([.horizontal, .bottom], Theme.Space.xl)
+            }
+        }
+        .foregroundStyle(.canopyText)
+        .tint(.canopyAccent)
+        .frame(width: 560, height: 500)
+        .background(.canopyCanvas)
+    }
+
+    private func words(_ title: String, _ text: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.canopyHeadline)
+            Text(text).foregroundStyle(.canopyTextSecondary).textSelection(.enabled)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 14).padding(.vertical, 10)
+    }
+}

@@ -3,6 +3,13 @@ import SwiftUI
 
 extension SettingsScreen {
     @ViewBuilder var models: some View {
+        if let name = content.retired {
+            MessageCard("\(name) is no longer available", message: "Its company has retired it, so Pip can’t use it. Choose a new model.",
+                        tone: .caution)
+        } else if content.onlinePaused, let active = content.active {
+            MessageCard("Keep everything on this Mac is on", message: "\(active.name) is online, so Pip can’t use it now. "
+                        + "Choose a model on this Mac, or press Use to go online with \(active.name).", tone: .caution)
+        }
         if let active = content.active, content.plans.contains(active.id) || !content.rows.contains(where: { $0.id == active.id }) {
             CardSection("Model Pip uses") {
                 if content.plans.contains(active.id) {
@@ -11,7 +18,8 @@ extension SettingsScreen {
                     }
                 } else {
                     SettingRow(active.name, detail: active.company ?? "Stays on this Mac. Free.") {
-                        Tag("Selected", tone: .accent, symbol: "checkmark")
+                        Tag(content.onlinePaused ? "Not in use" : "Selected", tone: content.onlinePaused ? .caution : .accent,
+                            symbol: content.onlinePaused ? "pause.circle" : "checkmark")
                     }
                 }
             }
@@ -75,15 +83,20 @@ extension SettingsScreen {
         if let active = content.active {
             let plan = content.plans.contains(active.id)
             CardSection(footer: plan ? "Canopy never moves from a plan to a paid key by itself." : nil) {
-                SettingRow("If this model is unavailable") {
+                // The menu gets its own line, so long model names are never cut off.
+                VStack(alignment: .leading, spacing: Theme.Space.s) {
+                    Text("If this model is unavailable").font(.canopyBody).accessibilityHidden(true)
                     Picker("If this model is unavailable", selection: alternative) {
                         Text("Stop and tell me").tag(String?.none)
                         if let saved = content.alternative, !content.alternatives.contains(where: { $0.id == saved.id }) {
                             Text(content.backupLabel).tag(Optional(saved.id))
                         }
                         ForEach(content.alternatives) { Text($0.name).tag(Optional($0.id)) }
-                    }.labelsHidden().frame(maxWidth: 205)
+                    }.labelsHidden().fixedSize()
                 }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 if !plan && active.company != nil {
                     RowDivider()
                     SettingRow("Spending limit per session", detail: "Pip stops at this amount. It is an estimate. It doesn’t cover plans.") {
@@ -100,7 +113,9 @@ extension SettingsScreen {
     private var alternative: Binding<String?> {
         Binding(get: { content.alternative?.id }, set: { id in
             if id == content.alternative?.id { return }
-            send(.alternative(content.alternatives.first { $0.id == id }))
+            let row = content.alternatives.first { $0.id == id }
+            // Another company would receive tasks too, so ask first.
+            if let row, row.company != nil { backupDecision = row } else { send(.alternative(row)) }
         })
     }
 
@@ -122,22 +137,17 @@ extension SettingsScreen {
                 case .notInstalled: Button("How to get it") { send(.help(row)) }.accessibilityLabel("How to get \(row.name)")
                 case .notRunning, .blocked(.localServerOff): Button("How to start it") { send(.help(row)) }.accessibilityLabel("How to start \(row.name)")
                 case .blocked(.badKey): Button("Replace key") { keyCompany = company }.accessibilityLabel("Replace \(company) key")
-                case .blocked(.chargesUnclear(canAccept: false)), .blocked(.modelRetired), .blocked(.priceUnknown):
+                case .found where row.company != nil && content.keyCompanies.contains(company):
+                    Button("Add a key") { keyCompany = company }.accessibilityLabel("Add \(company) key")
+                case .blocked(.chargesUnclear(canAccept: false)), .blocked(.modelRetired), .blocked(.priceUnknown), .blocked(.noModel):
                     Tag("Unavailable", tone: .caution)
                 case .blocked(.chargesUnclear(canAccept: true)), .signedIn, .keySaved, .found, .working:
-                    if content.active?.id == row.id {
+                    if content.active?.id == row.id && !content.onlinePaused {
                         Tag("Selected", tone: .accent, symbol: "checkmark")
                     } else if content.canChoose(row) {
                         Button("Use") {
                             if row.company != nil { decision = row }
-                            else {
-                                if let backup = content.alternative, backup.recipient != .onThisMac {
-                                    droppedBackup = backup.name
-                                    content.alternative = nil
-                                    send(.alternative(nil))
-                                } else { droppedBackup = nil }
-                                send(.use(row, shareText: false, creditNotice: nil))
-                            }
+                            else { send(.use(row, shareText: false, creditNotice: nil)) }
                         }.accessibilityLabel("Use \(row.name)")
                     } else {
                         Button("Check again") { send(.refresh) }.accessibilityLabel("Check \(row.name) again")
@@ -168,6 +178,7 @@ extension SettingsContent {
         case .blocked(.chargesUnclear(canAccept: true)):
             return plans.contains(row.id) && creditNotices[row.id]?.isEmpty == false
         case .found: return !plans.contains(row.id) && row.company == nil
+        case .blocked: return !plans.contains(row.id)
         case .signedIn, .working, .keySaved:
             guard plans.contains(row.id) else { return true }
             return row.company.map(agreements.contains) == true || creditNotices[row.id]?.isEmpty == false
@@ -178,9 +189,11 @@ extension SettingsContent {
     func status(_ row: ModelRow) -> String {
         let company = row.company ?? row.name
         if toolsUnverified.contains(row.id) { return "Canopy can’t yet confirm that \(Self.toolName(row.name))’s own tools are off." }
+        if let note = modelNotes[row.id] { return note }
         switch row.state {
         case .found where plans.contains(row.id):
             return "Found on this Mac. Asks \(company) about your account only. No task or screen content is sent."
+        case .found where row.company != nil: return "Needs an API key from \(company)"
         case .found: return eligible.contains(row.id) ? "Stays on this Mac. Free." : "Found on this Mac. Not checked yet."
         case .signedIn: return "Signed in to \(company)"
         case .signedOut, .blocked(.signedOut): return "You’re signed out of \(company). Sign in again to keep using \(row.name)."
@@ -207,24 +220,25 @@ extension SettingsContent {
 struct ModelAgreement: View {
     let row: ModelRow
     let notice: String?
+    var asBackup = false
+    var endsLocalOnly = false
     let approve: (Bool, String?) -> Void
-    @KitState private var text = false
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         if let company = row.company {
             VStack(alignment: .leading, spacing: 16) {
-                Text("Use \(row.name)?").font(.canopyTitle)
+                Text(asBackup ? "Use \(row.name) as a backup?" : "Use \(row.name)?").font(.canopyTitle)
                 MessageCard("What \(company) receives", message: OnlineSharing.defaultDisclosure(company),
                             symbol: "hand.raised.fill")
-                Toggle("Also send file and note names and on-screen text to \(company)", isOn: $text)
-                    .toggleStyle(.checkbox)
-                    .fixedSize(horizontal: false, vertical: true)
+                if endsLocalOnly {
+                    Text("This turns off “Keep everything on this Mac”.").foregroundStyle(.canopyTextSecondary)
+                }
                 if let notice { MessageCard(message: notice, tone: .caution) }
                 HStack {
                     Spacer()
                     Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                    Button("Use \(row.name)") { approve(text, notice); dismiss() }.buttonStyle(.canopyPrimary)
+                    Button("Use \(row.name)") { approve(false, notice); dismiss() }.buttonStyle(.canopyPrimary)
                 }
             }.padding(24).frame(width: 500).background(.canopyCanvas)
         }

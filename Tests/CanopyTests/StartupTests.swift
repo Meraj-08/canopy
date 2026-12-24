@@ -1,0 +1,628 @@
+import AppKit
+import CanopyBrainClient
+import CanopySpeech
+import SwiftUI
+import Testing
+@testable import Canopy
+
+/// Answers from a script. It never starts a process or opens a connection.
+final class ScriptedChecks: ModelChecking, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _findings: ModelFindings
+    private var _answer: Result<Double, any Error> = .success(0)
+    private var _asked: [String] = []
+    private var _localOnly: [Bool] = []
+    private var _budgets: [Double] = []
+    init(_ findings: ModelFindings = ModelFindings()) { _findings = findings }
+    var findings: ModelFindings { get { lock.withLock { _findings } } set { lock.withLock { _findings = newValue } } }
+    var answer: Result<Double, any Error> { get { lock.withLock { _answer } } set { lock.withLock { _answer = newValue } } }
+    var asked: [String] { lock.withLock { _asked } }
+    var localOnly: [Bool] { lock.withLock { _localOnly } }
+    var budgets: [Double] { lock.withLock { _budgets } }
+
+    func look(askAbout plan: ModelAccountCheck?, saved: PlannerModelSelection?) async throws -> ModelFindings {
+        if let plan { lock.withLock { _asked.append("account " + plan.rawValue) } }
+        return findings
+    }
+    func reply(from model: PlannerModelSelection, localOnly: Bool, remainingUSD: Double) async throws -> Double {
+        lock.withLock { _asked.append(model.providerSpec); _localOnly.append(localOnly); _budgets.append(remainingUSD) }
+        return try answer.get()
+    }
+    func signIn(_ plan: ModelAccountCheck) async throws { lock.withLock { _asked.append("sign in " + plan.rawValue) } }
+
+    static func connection(_ json: String) -> ModelConnection {
+        try! JSONDecoder().decode(ModelConnection.self, from: Data(json.utf8))
+    }
+    static let ollama = connection(#"{"route_id":"ollama-local","name":"Ollama","recipient":"This Mac","local":true,"installed":true,"usable":true,"code":"ready","detail":"Listed","models":["qwen3-vl:8b","text-embed"],"provider_spec":"ollama:qwen3-vl:8b"}"#)
+    static let google = connection(#"{"route_id":"gemini-api","name":"Gemini API","recipient":"Google","local":false,"key_stored":true,"usable":false,"code":"key_unverified","detail":"Key saved","models":["gemini-3.5-flash-lite","gemini-4-carbon"]}"#)
+    static let openAI = connection(#"{"route_id":"openai-api","name":"OpenAI API","recipient":"OpenAI","local":false,"key_stored":true,"usable":false,"code":"key_unverified","detail":"Key saved","models":["gpt-6-luna"]}"#)
+    static let claude = connection(#"{"route_id":"anthropic-api","name":"Anthropic API","recipient":"Anthropic","local":false,"key_stored":false,"usable":false,"code":"key_missing","detail":"Save a key","models":["claude-sonnet-5-6"]}"#)
+    static let codex = connection(#"{"route_id":"codex-app-server","name":"Codex","recipient":"OpenAI","local":false,"installed":true,"usable":false,"code":"tools_unverified","detail":"Canopy can't yet confirm that Codex's own tools are off","models":[]}"#)
+    static let claudePlan = connection(#"{"route_id":"claude-code","name":"Claude Code","recipient":"Anthropic","local":false,"installed":true,"usable":false,"code":"unsupported","detail":"No","models":[]}"#)
+    static let everything = ModelFindings(connections: [ollama, codex, claudePlan, openAI, google, claude],
+                                          confirmedLocal: ["ollama-local": ["qwen3-vl:8b"]], recommended: ollama,
+                                          reason: "This model answered on this Mac.")
+}
+
+struct FakeLogin: LoginItemControlling {
+    final class Box: @unchecked Sendable { var on = false }
+    let box = Box()
+    func currentStatus() -> OpenAtLoginStatus { box.on ? .enabled : .off }
+    func register() throws { box.on = true }
+    func unregister() throws { box.on = false }
+    func openLoginItemsSettings() {}
+}
+
+@MainActor
+final class FakeRunner: FirstTaskRunning {
+    var started: [OnboardingRequest] = []
+    var works = true
+    var stops = 0
+    func start(_ request: OnboardingRequest) async -> Bool { started.append(request); return works }
+    func stop() { stops += 1 }
+}
+
+/// One Mac with its own settings, keys and history. `launch()` is Canopy starting again on it.
+@MainActor
+final class TestMac {
+    let suite = "Canopy.StartupTests." + UUID().uuidString
+    let defaults: UserDefaults
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("canopy-startup-" + UUID().uuidString)
+    let login = FakeLogin()
+    let checks = ScriptedChecks(ScriptedChecks.everything)
+    var granted: Set<CanopyPermission> = []
+    var asked: [CanopyPermission] = []
+    var windowNames = false
+
+    init() {
+        defaults = UserDefaults(suiteName: suite)!
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    }
+    func erase() {
+        defaults.removePersistentDomain(forName: suite)
+        try? FileManager.default.removeItem(at: folder)
+    }
+
+    struct Run {
+        let session: LiveSessionController
+        let connections: ModelConnections
+        let permissions: PermissionWatcher
+        let choices: AppChoices
+        let settings: SettingsHost
+        let runner: FakeRunner
+        let introduction: OnboardingHost?
+    }
+
+    func launch(signature: String = "one") -> Run {
+        let preferences = Preferences(defaults: UserDefaults(suiteName: suite)!, modelExists: RetiredModels.exists)
+        let conversations = ConversationStore(fileURL: folder.appendingPathComponent("history.json"))
+        let session = LiveSessionController(defaults: defaults, foreground: { nil }, conversations: conversations, preferences: preferences)
+        let connections = ModelConnections(session: session, checks: checks)
+        let permissions = PermissionWatcher(history: PermissionGrantHistory(defaults: defaults, signature: signature), read: { [unowned self] in
+            PermissionSnapshot(screenRecording: granted.contains(.screenRecording), accessibility: granted.contains(.accessibility),
+                               microphone: granted.contains(.microphone), inputMonitoring: granted.contains(.inputMonitoring))
+        }, request: { [unowned self] in asked.append($0) }, windowNames: { [unowned self] in windowNames })
+        let choices = AppChoices(defaults: defaults, conversations: conversations)
+        let store = OnboardingStore(defaults: defaults), runner = FakeRunner()
+        let place = OnboardingHost.placeAtLaunch(preferences: preferences, store: store)
+        let introduction = place.map {
+            OnboardingHost(session: session, connections: connections, permissions: permissions, store: store, runner: runner, startingAt: $0)
+        }
+        let removal = DataRemovalService(store: DataRemovalStore(anchorDirectory: folder, conversationsDirectory: folder,
+            runHistoryDirectory: folder.appendingPathComponent("RunHistory"), notesStore: InMemorySecretStore(), apiKeysStore: session.keychain),
+            notificationCenter: NotificationCenter())
+        let settings = SettingsHost(session: session, shortcut: nil, connections: connections, permissions: permissions, choices: choices,
+                                    login: OpenAtLoginService(controller: login),
+                                    updates: UpdateCheckService(currentVersionString: "0.1", openURL: { _ in false }),
+                                    removal: removal, hasActivity: { false })
+        settings.actions.openURL = { _ in }
+        introduction?.openURL = { _ in }
+        return Run(session: session, connections: connections, permissions: permissions, choices: choices, settings: settings,
+                   runner: runner, introduction: introduction)
+    }
+}
+
+@MainActor
+struct StartupTests {
+    private func mac(_ body: (TestMac) async throws -> Void) async rethrows {
+        let mac = TestMac()
+        defer { mac.erase() }
+        try await body(mac)
+    }
+    private func settle() async { for _ in 0..<20 { await Task.yield() } }
+
+    // MARK: Opens once
+
+    @Test func firstLaunchOpensOnceAndQuittingKeepsTheStep() async throws {
+        try await mac { mac in
+            var host = try #require(mac.launch().introduction)
+            #expect(host.screen.step == .welcome)
+            for step in [OnboardingStep.model, .permissions, .firstTask] {
+                host.send(.next)
+                #expect(host.screen.step == step)
+                host = try #require(mac.launch().introduction)
+                #expect(host.screen.step == step)
+            }
+            var closed = 0
+            host.close = { closed += 1 }
+            host.send(.finish)
+            #expect(closed == 1)
+            #expect(mac.launch().introduction == nil)
+            #expect(mac.launch().introduction == nil)
+        }
+    }
+
+    @Test func skippingIsFinal() async throws {
+        try await mac { mac in
+            let host = try #require(mac.launch().introduction)
+            host.send(.next)
+            host.send(.skipSetup)
+            #expect(mac.launch().introduction == nil)
+        }
+    }
+
+    @Test func finishedOrEarlierUseNeverOpensAfterAnUpgrade() async throws {
+        for old in [["canopy.setup.completed": true], ["canopy.maxSpendUSD": 3.0]] as [[String: Any]] {
+            await mac { mac in
+                old.forEach { mac.defaults.set($1, forKey: $0) }
+                #expect(mac.launch().introduction == nil)
+                #expect(mac.launch().introduction == nil)
+            }
+        }
+    }
+
+    @Test func unreadableSettingsNeverOpenIt() async {
+        await mac { mac in
+            let broken = Data("not a record".utf8)
+            mac.defaults.set(broken, forKey: Preferences.key)
+            let run = mac.launch()
+            #expect(run.introduction == nil && run.session.preferences.unreadable)
+            #expect(mac.defaults.data(forKey: Preferences.key) == broken)
+        }
+    }
+
+    @Test func showingItAgainChangesNothingAndReopensOnlyAfterReopenCanopy() async throws {
+        try await mac { mac in
+            mac.defaults.set(true, forKey: "canopy.setup.completed")
+            let run = mac.launch()
+            let store = OnboardingStore(defaults: mac.defaults)
+            let host = OnboardingHost(session: run.session, connections: run.connections, permissions: run.permissions, store: store, runner: run.runner)
+            let before = run.session.preferences.value
+            #expect(host.screen.step == .welcome)
+            host.send(.next)
+            host.send(.next)
+            #expect(run.session.preferences.value == before)
+            #expect(mac.launch().introduction == nil)
+            var reopened = 0
+            host.reopen = { reopened += 1 }
+            host.send(.reopenCanopy)
+            #expect(reopened == 1)
+            #expect(try #require(mac.launch().introduction).screen.step == .permissions)
+            #expect(mac.launch().introduction == nil)
+        }
+    }
+
+    // MARK: Nothing without a click
+
+    @Test func walkingThroughGrantsNothing() async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            let host = try #require(run.introduction)
+            await run.connections.look().value
+            for _ in 0..<4 { host.send(.next) }
+            host.send(.finish)
+            let saved = run.session.preferences.value
+            #expect(saved.localOnly && !saved.driveConsent && !saved.subscriptionAllowCloud)
+            #expect(saved.preferredPlannerModel == nil && saved.plannerFallback == nil)
+            #expect(mac.asked.isEmpty && mac.checks.asked.isEmpty && !mac.login.box.on)
+        }
+    }
+
+    @Test func onlineModelIsSavedOnlyAfterUseAndARealAnswer() async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            let host = try #require(run.introduction)
+            await run.connections.look().value
+            let id = "gemini:gemini-3.5-flash-lite"
+            host.send(.choose(id))
+            #expect(host.screen.models.askingChoice?.id == id)
+            #expect(mac.checks.asked.isEmpty)
+            host.send(.cancelUse)
+            host.send(.use(id, sendNamesAndText: false))
+            #expect(mac.checks.asked.isEmpty && run.session.plannerLocalOnly)
+
+            mac.checks.answer = .failure(ModelReplyCheckError.rejected("auth_required"))
+            await run.connections.use(id, agreed: true)?.value
+            await settle()
+            #expect(run.session.preferredPlannerModel == nil && run.session.plannerLocalOnly)
+            #expect(host.screen.models.problem?.title == "Google didn’t accept your key")
+
+            mac.checks.answer = .success(0.01)
+            await run.connections.use(id, agreed: true)?.value
+            await settle()
+            #expect(host.screen.models.working?.id == id)
+            #expect(run.session.preferredPlannerModel?.providerSpec == id && !run.session.plannerLocalOnly)
+            let after = mac.launch()
+            #expect(after.session.preferredPlannerModel?.providerSpec == id && !after.session.plannerLocalOnly)
+        }
+    }
+
+    @Test func aModelOnThisMacNeedsNoSheetAndStaysLocal() async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            let host = try #require(run.introduction)
+            await run.connections.look().value
+            host.send(.choose("ollama:qwen3-vl:8b"))
+            #expect(host.screen.models.asking == nil)
+            #expect(await until { host.screen.models.working != nil })
+            #expect(mac.checks.localOnly == [true])
+            #expect(run.session.plannerLocalOnly && run.session.preferredPlannerModel?.providerSpec == "ollama:qwen3-vl:8b")
+            // Not confirmed to run here, so never usable.
+            #expect(run.connections.use("ollama:text-embed", agreed: true) == nil)
+        }
+    }
+
+    @Test func pointerIsAskedOnceAndOnlyAllowTurnsItOn() async throws {
+        try await mac { mac in
+            mac.granted = [.accessibility]
+            let run = mac.launch()
+            let host = try #require(run.introduction)
+            host.send(.start(.act))
+            #expect(host.screen.task.phase == .askingPointer)
+            host.send(.declinePointer)
+            #expect(host.screen.task.phase == .choosing && !run.session.preferences.value.driveConsent)
+            host.send(.allowPointer)
+            #expect(!run.session.preferences.value.driveConsent)
+            host.send(.start(.act))
+            host.send(.allowPointer)
+            #expect(run.session.preferences.value.driveConsent)
+            #expect(host.screen.task.phase == .inputMonitoring(.missing) && run.runner.started.isEmpty)
+            mac.granted.insert(.inputMonitoring)
+            run.permissions.refresh()
+            #expect(await until { host.screen.task.phase == .choosing })
+            // Allowed later. The task still waits for the user's own Start.
+            #expect(run.runner.started.isEmpty)
+            host.send(.start(.act))
+            #expect(await until { run.runner.started == [.act] })
+            host.send(.stopTask)
+            #expect(run.runner.stops == 1)
+        }
+    }
+
+    @Test func aTaskThatDidNotStartSaysSo() async throws {
+        try await mac { mac in
+            mac.granted = [.accessibility]
+            let run = mac.launch()
+            let host = try #require(run.introduction)
+            run.runner.works = false
+            host.send(.start(.guide))
+            #expect(await until { !host.screen.task.isRunning })
+            guard case .task(let view) = host.screen.task.phase, case .ended(.notPossible(let why)) = view.state else {
+                Issue.record("No result"); return
+            }
+            #expect(why.contains("Nothing was changed"))
+        }
+    }
+
+    // MARK: Permissions
+
+    @Test func permissionStatesFollowMacOS() async {
+        await mac { mac in
+            let run = mac.launch(), watcher = run.permissions
+            #expect(PermissionWatcher.interval <= .seconds(2))
+            #expect(watcher.state(.screenRecording) == .missing)
+            await watcher.ask(.screenRecording)
+            #expect(mac.asked == [.screenRecording] && watcher.state(.screenRecording) == .waiting)
+            mac.windowNames = true
+            watcher.refresh()
+            #expect(watcher.state(.screenRecording) == .needsReopen)
+            mac.granted = [.screenRecording, .accessibility]
+            let watching = Task { await watcher.watch() }
+            #expect(await until { run.settings.content.permissions[.accessibility] == .allowed })
+            watching.cancel()
+            mac.granted = []
+            #expect(mac.launch(signature: "two").permissions.state(.accessibility) == .olderCopy)
+        }
+    }
+
+    // MARK: Settings rows
+
+    @Test func everyRowSurvivesARestart() async {
+        await mac { mac in
+            var run = mac.launch()
+            func change(_ edit: (inout SettingsContent) -> Void) {
+                var next = run.settings.content
+                edit(&next)
+                run.settings.apply(next)
+            }
+            func check(_ name: String, _ edit: (inout SettingsContent) -> Void, _ read: (SettingsContent) -> Bool) {
+                #expect(!read(run.settings.content), Comment(rawValue: name + " before"))
+                change(edit)
+                #expect(read(run.settings.content), Comment(rawValue: name + " now"))
+                run = mac.launch()
+                #expect(read(run.settings.content), Comment(rawValue: name + " after a restart"))
+            }
+            check("login", { $0.login = true }, { $0.login })
+            check("Pip", { $0.showPip = false }, { !$0.showPip })
+            check("history", { $0.saveHistory = false }, { !$0.saveHistory })
+            #expect(run.session.conversations.isPrivate)
+            check("history on", { $0.saveHistory = true }, { $0.saveHistory })
+            #expect(!run.session.conversations.isPrivate)
+            check("pointer", { $0.pointer = true }, { $0.pointer })
+            check("speed", { $0.speed = .fast }, { $0.speed == .fast })
+            check("steady", { $0.steady = true }, { $0.steady })
+            check("limit", { $0.limit = 4.5 }, { $0.limit == 4.5 })
+            check("language", { $0.language = .us }, { $0.language == .us })
+            check("other tools", { $0.externalTools = true }, { $0.externalTools })
+            run.settings.send(.localOnly(false))
+            run = mac.launch()
+            #expect(!run.settings.content.localOnly)
+        }
+    }
+
+    @Test func leavingAPrivateTaskDoesNotStartSaving() async {
+        await mac { mac in
+            let run = mac.launch()
+            #expect(run.choices.setSaveHistory(false))
+            run.session.conversations.setPrivate(false)
+            #expect(await until { run.session.conversations.isPrivate })
+        }
+    }
+
+    @Test func historyChoiceWaitsForARunningTask() async {
+        await mac { mac in
+            let run = mac.launch()
+            run.session.isRunning = true
+            var next = run.settings.content
+            next.saveHistory = false
+            run.settings.apply(next)
+            #expect(run.settings.content.saveHistory && run.settings.content.notice != nil)
+            run.settings.send(.clearHistory)
+            #expect(run.settings.content.notice?.contains("nothing was deleted") == true)
+        }
+    }
+
+    // MARK: Models in Settings
+
+    @Test func backupMessageComesOnceAndGoes() async throws {
+        await mac { mac in
+            let run = mac.launch()
+            await run.connections.look().value
+            await run.connections.use("gemini:gemini-4-carbon", agreed: true)?.value
+            #expect(run.connections.use("openai:gpt-6-luna", agreed: false, as: .backup) == nil)
+            await run.connections.use("openai:gpt-6-luna", agreed: true, as: .backup)?.value
+            #expect(run.session.plannerFallback?.providerSpec == "openai:gpt-6-luna")
+            #expect(run.session.effectiveFallback(for: run.session.preferredPlannerModel!) == run.session.plannerFallback)
+            #expect(run.session.preferredPlannerModel?.providerSpec == "gemini:gemini-4-carbon")
+
+            // A model that doesn't answer changes nothing.
+            mac.checks.answer = .failure(ModelReplyCheckError.rejected("offline"))
+            await run.connections.use("ollama:qwen3-vl:8b", agreed: false)?.value
+            #expect(run.session.plannerFallback != nil && run.connections.droppedBackup == nil)
+
+            mac.checks.answer = .success(0)
+            await run.connections.use("ollama:qwen3-vl:8b", agreed: false)?.value
+            #expect(run.session.plannerFallback == nil)
+            run.settings.refresh()
+            #expect(run.settings.content.droppedBackup == "GPT 6 Luna")
+            var next = run.settings.content
+            next.droppedBackup = nil
+            run.settings.apply(next)
+            run.settings.refresh()
+            #expect(run.settings.content.droppedBackup == nil)
+        }
+    }
+
+    @Test func backupsNeverMoveToAnotherKindOfCost() {
+        func model(_ spec: String) -> PlannerModelSelection { PlannerModelSelection(providerSpec: spec)! }
+        let local = model("ollama:a"), key = model("openai:b"), plan = model("grok-acp:c")
+        #expect(!LiveSessionController.canBackUp(local, with: key) && !LiveSessionController.canBackUp(local, with: plan))
+        #expect(!LiveSessionController.canBackUp(plan, with: key) && !LiveSessionController.canBackUp(key, with: plan))
+        #expect(!LiveSessionController.canBackUp(key, with: key))
+        #expect(LiveSessionController.canBackUp(key, with: local) && LiveSessionController.canBackUp(plan, with: local))
+        #expect(LiveSessionController.canBackUp(key, with: model("gemini:d")))
+    }
+
+    @Test func plansStayPausedAndClaudePlanIsNotListed() async {
+        await mac { mac in
+            let run = mac.launch()
+            await run.connections.look().value
+            #expect(run.connections.entry("claude-code") == nil)
+            #expect(run.connections.entry("codex-app-server")?.canUse == false)
+            #expect(run.connections.use("codex-app-server", agreed: true) == nil)
+            run.settings.refresh()
+            #expect(run.settings.content.toolsUnverified == ["codex-app-server"])
+            #expect(run.connections.entry("ollama:qwen3-vl:8b")?.row.recommended == "This model answered on this Mac")
+            #expect(run.connections.entries.filter { $0.row.recommended != nil }.count == 1)
+        }
+    }
+
+    @Test func eachCheckLeavesLessOfTheLimit() async throws {
+        await mac { mac in
+            let run = mac.launch()
+            await run.connections.look().value
+            mac.checks.answer = .success(0.5)
+            await run.connections.use("openai:gpt-6-luna", agreed: true)?.value
+            mac.checks.answer = .failure(ModelReplyCheckError.rejected("timeout", reservedUSD: 0.25))
+            await run.connections.use("gemini:gemini-4-carbon", agreed: true)?.value
+            await run.connections.use("gemini:gemini-4-carbon", agreed: false)?.value
+            #expect(mac.checks.budgets == [2, 1.5, 1.25])
+        }
+    }
+
+    @Test func removingAKeyStopsTheModelThatNeedsIt() async throws {
+        await mac { mac in
+            let run = mac.launch()
+            await run.connections.look().value
+            #expect(run.connections.saveKey("fixture", for: "OpenAI"))
+            #expect(run.connections.savedKeys == ["OpenAI"])
+            await run.connections.look().value
+            await run.connections.use("openai:gpt-6-luna", agreed: true)?.value
+            #expect(run.session.hasPlannerModel)
+            run.settings.send(.removeKey("OpenAI"))
+            #expect(!run.session.hasPlannerModel && run.connections.savedKeys.isEmpty)
+            #expect(run.connections.use("openai:gpt-6-luna", agreed: false) == nil)
+        }
+    }
+
+    @Test func keepingEverythingHerePausesAnOnlineModelUntilTheSheetIsAnswered() async throws {
+        await mac { mac in
+            let run = mac.launch()
+            await run.connections.look().value
+            await run.connections.use("openai:gpt-6-luna", agreed: true)?.value
+            run.settings.send(.localOnly(true))
+            #expect(run.settings.content.onlinePaused && run.settings.content.localOnly)
+            run.settings.send(.localOnly(false))
+            #expect(run.settings.content.localOnly && run.settings.content.notice != nil)
+            await run.connections.use("openai:gpt-6-luna", agreed: true)?.value
+            run.settings.refresh()
+            #expect(!run.settings.content.onlinePaused && !run.settings.content.localOnly)
+        }
+    }
+
+    // MARK: Models that no longer exist
+
+    @Test func retiredModelsAreFoundAndExplained() async {
+        await mac { mac in
+            mac.defaults.set("gemini:gemini-2.5-flash", forKey: "canopy.preferredPlannerModel")
+            let run = mac.launch()
+            #expect(!run.session.hasPlannerModel)
+            #expect(run.settings.content.retired == "Gemini 2.5 Flash")
+            await run.connections.look().value
+            await run.connections.use("ollama:qwen3-vl:8b", agreed: false)?.value
+            run.settings.refresh()
+            #expect(run.settings.content.retired == nil)
+        }
+    }
+
+    @Test func retiredListMatchesTheHelper() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let source = try String(contentsOf: root.appendingPathComponent("brain/src/canopy_brain/egress/catalog.py"), encoding: .utf8)
+        let block = try #require(source.components(separatedBy: "UNAVAILABLE = {").last?.components(separatedBy: "\n}").first)
+        let specs = block.split(separator: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("#") }
+            .flatMap { $0.matches(of: /"([^"]+)"/).map { String($0.output.1) } }
+        #expect(!specs.isEmpty && Set(specs) == RetiredModels.all)
+        #expect(!RetiredModels.exists("Gemini:gemini-2.5-flash") && RetiredModels.exists("ollama:gemini-2.5-flash"))
+    }
+
+    // MARK: Models on this Mac
+
+    @Test func onlyModelsThatReallyRunHereAreConfirmed() async {
+        let check = LocalModelCheck { request in
+            #expect(request.url?.host == "127.0.0.1")
+            let body = request.httpBody.map { String(decoding: $0, as: UTF8.self) } ?? ""
+            switch request.url!.path {
+            case "/api/tags":
+                return Data(#"{"models":[{"name":"chat:8b","size":5000000000},{"name":"far:8b","size":400,"remote_host":"https://ollama.com:443"},{"name":"alias:1","size":5000000000},{"name":"embed:1","size":90000000},{"name":"big-cloud","size":5000000000}]}"#.utf8)
+            case "/api/show":
+                if body.contains("alias") { return Data(#"{"capabilities":["completion"],"remote_model":"far"}"#.utf8) }
+                return Data((body.contains("embed") ? #"{"capabilities":["embedding"]}"# : #"{"capabilities":["completion","vision"]}"#).utf8)
+            case "/api/v0/models":
+                return Data(#"{"data":[{"id":"a","type":"vlm","state":"loaded"},{"id":"b","type":"llm","state":"not-loaded"},{"id":"c","type":"embeddings","state":"loaded"}]}"#.utf8)
+            default: return Data(#"{"data":[{"id":"served","owned_by":"vllm"},{"id":"proxy","owned_by":"openai"}]}"#.utf8)
+            }
+        }
+        #expect(await check.confirmed() == ["ollama-local": ["chat:8b"], "lmstudio-local": ["a"], "vllm-local": ["served"]])
+        let off = LocalModelCheck { _ in throw URLError(.cannotConnectToHost) }
+        #expect(await off.confirmed().isEmpty)
+    }
+
+    // MARK: Deleting
+
+    @Test func deletingHistoryEmptiesTheOpenWindowsToo() async throws {
+        await mac { mac in
+            let run = mac.launch()
+            _ = run.session.conversations.begin(goal: "Open Notes", mode: "guide")
+            #expect(!run.session.conversations.conversations.isEmpty)
+            run.settings.send(.clearHistory)
+            #expect(run.session.conversations.conversations.isEmpty)
+            #expect(mac.launch().session.conversations.conversations.isEmpty)
+        }
+    }
+
+    // MARK: Windows
+
+    @Test func windowsAreBuiltWithoutShowingThem() {
+        _ = NSApplication.shared
+        let delegate = CanopyAppDelegate()
+        let first = delegate.onboardingWindow(startingAt: .permissions)
+        #expect(!first.isVisible && !first.isRestorable && first === delegate.onboardingWindow(startingAt: nil))
+        #expect(first.contentLayoutRect.size == Theme.Size.onboarding)
+        let settings = delegate.settingsWindowForPresentation()
+        #expect(!settings.isVisible && settings === delegate.settingsWindowForPresentation())
+        #expect(settings.contentLayoutRect.size == Theme.Size.settings)
+        first.close()
+        settings.close()
+    }
+
+    private func until(_ condition: () -> Bool) async -> Bool {
+        for _ in 0..<300 {
+            if condition() { return true }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return condition()
+    }
+}
+
+/// Real hosts with scripted answers, drawn for review.
+@MainActor
+struct StartupPictureTests {
+    @Test func screensWithRealValues() async throws {
+        let mac = TestMac()
+        defer { mac.erase() }
+        mac.granted = [.accessibility]
+        var run = mac.launch()
+        await run.connections.look().value
+        func settings(_ name: String, _ page: SettingsScreen.Page) throws {
+            run.settings.refresh()
+            for look in RenderSupport.Look.both {
+                let view = SettingsScreen(content: .constant(run.settings.content), page: page, send: { _ in }, saveKey: { _, _ in })
+                let image = try RenderSupport.image(of: view, size: Theme.Size.settings, look: look)
+                #expect(RenderSupport.colourCount(image, step: 15) > 10)
+                try RenderSupport.save(image, "host-\(name)-\(look.name)")
+            }
+        }
+        for page in SettingsScreen.Page.allCases { try settings(page.rawValue.lowercased(), page) }
+        await run.connections.use("gemini:gemini-3.5-flash-lite", agreed: true)?.value
+        await run.connections.use("openai:gpt-6-luna", agreed: true, as: .backup)?.value
+        try settings("model-online-backup", .model)
+        try settings("privacy-online", .privacy)
+        for look in RenderSupport.Look.both {
+            let view = SettingsScreen(content: .constant(run.settings.content), page: .model, send: { _ in }, saveKey: { _, _ in }).defaultScrollAnchor(.bottom)
+            try RenderSupport.save(try RenderSupport.image(of: view, size: Theme.Size.settings, look: look), "host-model-bottom-\(look.name)")
+        }
+        run.settings.send(.localOnly(true))
+        try settings("model-paused", .model)
+        await run.connections.use("gemini:gemini-3.5-flash-lite", agreed: true)?.value
+        await run.connections.use("openai:gpt-6-luna", agreed: true, as: .backup)?.value
+        await run.connections.use("ollama:qwen3-vl:8b", agreed: false)?.value
+        try settings("model-backup-dropped", .model)
+        mac.defaults.removePersistentDomain(forName: mac.suite)
+        mac.defaults.set("openai:gpt-5", forKey: "canopy.preferredPlannerModel")
+        run = mac.launch()
+        await run.connections.look().value
+        try settings("model-retired", .model)
+
+        mac.defaults.removePersistentDomain(forName: mac.suite)
+        let host = try #require(mac.launch().introduction)
+        for step in OnboardingStep.allCases {
+            try RenderSupport.pictures("host-intro-\(step.rawValue)", of: OnboardingHostView(host: host), size: Theme.Size.onboarding)
+            host.send(.next)
+            try await Task.sleep(for: .milliseconds(50))
+        }
+    }
+
+    @Test func sheets() throws {
+        try RenderSupport.pictures("sheet-about", of: AboutSheet(content: .current(bundle: Bundle(for: CanopyAppDelegate.self))))
+        try RenderSupport.pictures("sheet-unreadable", of: UnreadableSettings {})
+        try RenderSupport.pictures("sheet-key", of: KeySheet(company: nil) { _, _ in })
+        try RenderSupport.pictures("sheet-key-google", of: KeySheet(company: "Google") { _, _ in })
+        let notes = AppNotes(storage: InMemorySecretStore()), store = ConversationStore(inMemory: true)
+        try RenderSupport.pictures("sheet-notes-empty", of: AppNotesSettings(notes: notes, conversations: store))
+        try notes.save("New drafts go in the Work folder.", id: nil, bundle: "com.apple.TextEdit", name: "TextEdit")
+        try RenderSupport.pictures("sheet-notes", of: AppNotesSettings(notes: notes, conversations: store))
+        let row = ModelRow(id: "a", name: "Gemini 3.5 Flash Lite", company: "Google", state: .keySaved)
+        try RenderSupport.pictures("sheet-use-backup", of: ModelAgreement(row: row, notice: nil, asBackup: true) { _, _ in })
+        try RenderSupport.pictures("sheet-use-online", of: ModelAgreement(row: row, notice: nil, endsLocalOnly: true) { _, _ in })
+    }
+}

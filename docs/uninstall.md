@@ -44,7 +44,7 @@ defaults delete dev.canopy.Canopy
 
 If you want to inspect or clear preferences individually instead of deleting `dev.canopy.Canopy.plist`, these `canopy.*` keys exist:
 
-- **Onboarding and setup:** `canopy.onboarding.v1`, `canopy.setup.completed`, `canopy.setup.draft.v1`, `canopy.roleRoutesJSON`, `canopy.inputPreferencesJSON`
+- **Onboarding and setup:** `canopy.preferences.v2`, `canopy.showPip`, `canopy.saveHistory`, `canopy.onboarding.v1`, `canopy.setup.completed`, `canopy.setup.draft.v1`, `canopy.roleRoutesJSON`, `canopy.inputPreferencesJSON`
 - **Model and privacy choices:** `canopy.providerChain`, `canopy.preferredPlannerModel`, `canopy.plannerFallback`, `canopy.providerManagedPlannerModel`, `canopy.savedRouteDigest`, `canopy.integrationMode`, `canopy.localOnly`, `canopy.subscriptionAllowCloud`, `canopy.maxSpendUSD`, `canopy.autoStartBrain`
 - **Safety and input:** `canopy.driveConsent`, `canopy.confirmations`, `canopy.cursorSpeed`, `canopy.pointerTolerance`, `canopy.permissionSignatures`
 - **Voice, shortcut, Watch, and Advanced:** `canopy.voice.selection.v1`, `canopy.assistantGlobalShortcut`, `canopy.holdToTalk`, `canopy.claudeExternalAgentEnabled`, `canopy.pip.watchHints`

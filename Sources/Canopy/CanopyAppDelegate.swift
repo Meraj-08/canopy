@@ -4,19 +4,35 @@ import SwiftUI
 
 @MainActor
 final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    private var setupModel: FirstRunSetupModel?
     // The same session backs the assistant, Workspace, Settings and menu extra.
     private lazy var preferences: Preferences? = {
-        guard Bundle.main.executableURL?.lastPathComponent == "Canopy" else { return nil }
+        guard Self.isInstalledApp else { return nil }
         let prior = FileManager.default.fileExists(atPath: URL.applicationSupportDirectory.appending(path: "Canopy").path)
-        return Preferences(defaults: .standard, hasPriorData: prior)
+        return Preferences(defaults: .standard, hasPriorData: prior, modelExists: RetiredModels.exists)
     }()
-    private(set) lazy var liveSession = LiveSessionController(preferences: preferences)
+    private(set) lazy var liveSession = LiveSessionController(preferences: preferences, modelExists: RetiredModels.exists)
     private let telemetry = TelemetryDashboardModel()
     private var workspaceWindow: NSWindow?
     private var setupWindow: NSWindow?
     private var settingsWindow: NSWindow?
     private var telemetryWindow: NSWindow?
+    private var historyWindow: NSWindow?
+    private static let isInstalledApp = Bundle.main.executableURL?.lastPathComponent == "Canopy"
+
+    // One of each, shared by the introduction and Settings.
+    private lazy var onboardingStore = OnboardingStore(defaults: liveSession.defaults)
+    private lazy var permissions = PermissionWatcher(history: PermissionGrantHistory(defaults: liveSession.defaults))
+    private lazy var choices = AppChoices(defaults: liveSession.defaults, conversations: liveSession.conversations)
+    private lazy var connections = ModelConnections(
+        session: liveSession,
+        checks: LiveSessionController.locateRepoRoot().map { LiveModelChecks(root: $0, secrets: liveSession.keychain) }
+            ?? MissingModelChecks() as any ModelChecking
+    )
+    private var settingsHost: SettingsHost?
+    private lazy var history = HistoryModel(store: liveSession.conversations)
+    /// The app the user had open before Canopy came forward. Only to go back to it for the first task.
+    private var lastApp: NSRunningApplication?
+    private var appChanges: NSObjectProtocol?
 
     private(set) lazy var assistant = AssistantPanelController(
         liveSession: liveSession,
@@ -33,14 +49,35 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             openSettings()
             return
         }
-        let setup = startupWindow(
-            defaults: .standard,
-            hasPriorData: FileManager.default.fileExists(atPath: URL.applicationSupportDirectory.appending(path: "Canopy").path)
-        )
+        start()
+    }
+
+    private func start() {
+        let place = OnboardingHost.placeAtLaunch(preferences: liveSession.preferences, store: onboardingStore)
+        lastApp = NSWorkspace.shared.frontmostApplication.flatMap { Self.isCanopy($0) ? nil : $0 }
+        appChanges = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication, !Self.isCanopy(app) else { return }
+            MainActor.assumeIsolated { self?.lastApp = app }
+        }
         assistant.start()
-        if let setup { present(setup) }
+        if !choices.showPip { assistant.hide(animated: false) }
+        if let place { present(onboardingWindow(startingAt: place)) }
         shortcut.start()
         refreshReadiness()
+    }
+
+    nonisolated private static func isCanopy(_ app: NSRunningApplication) -> Bool {
+        app.processIdentifier == ProcessInfo.processInfo.processIdentifier
+    }
+
+    /// Only the button on the "couldn’t read your saved settings" page comes here.
+    private func startFresh() {
+        guard liveSession.preferences.startFresh() else { return }
+        settingsWindow?.close()
+        settingsWindow = nil
+        settingsHost = nil
+        start()
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
@@ -77,7 +114,7 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationWillTerminate(_ notification: Notification) {
-        setupModel?.rememberSetup()
+        if let appChanges { NSWorkspace.shared.notificationCenter.removeObserver(appChanges) }
         shortcut.stop()
         assistant.stop()
         liveSession.shutdownOnQuit()
@@ -125,37 +162,39 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         return window
     }
 
-    func startupWindow(defaults: UserDefaults, hasPriorData: Bool,
-                       makeModel: (() -> FirstRunSetupModel)? = nil) -> NSWindow? {
-        if defaults === UserDefaults.standard, let preferences {
-            guard !preferences.unreadable, preferences.value.step != .finished else { return nil }
-        } else if !FirstRunSetupModel.shouldPresentSetup(defaults: defaults, hasPriorData: hasPriorData) {
-            return nil
-        }
-        return setupWindowForPresentation { makeModel?() ?? OnboardingView.makeModel(autoResume: true, preferences: self.preferences) }
-    }
-
+    /// Settings > General > Show the introduction again. It changes nothing that is saved.
     func openSetup() {
-        present(setupWindowForPresentation())
+        present(onboardingWindow(startingAt: nil))
     }
 
-    func setupWindowForPresentation(makeModel: (() -> FirstRunSetupModel)? = nil) -> NSWindow {
+    func onboardingWindow(startingAt place: OnboardingStep?) -> NSWindow {
         if let setupWindow { return setupWindow }
-        let model = makeModel?() ?? OnboardingView.makeModel(preferences: preferences)
-        setupModel = model
-        let window = makeWindow("Canopy Setup", content: OnboardingView(model: model, session: liveSession) {
-            [weak self] in self?.setupWindow?.close()
-        })
+        let host = OnboardingHost(
+            session: liveSession, connections: connections, permissions: permissions, store: onboardingStore,
+            runner: PanelTaskRunner(session: liveSession, showPanel: { [weak self] in self?.assistant.showExpanded() },
+                                    lastApp: { [weak self] in self?.lastApp }),
+            startingAt: place, shortcut: { [weak self] in self?.shortcut.active })
+        host.close = { [weak self] in self?.setupWindow?.close() }
+        host.reopen = { [weak self] in self?.reopenCanopy() }
+        let window = makeWindow("Welcome to Canopy", content: OnboardingHostView(host: host))
         window.delegate = self
-        window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
-        window.styleMask.insert(.fullSizeContentView)
-        window.contentMinSize = NSSize(width: 540, height: 460)
-        window.contentMaxSize = NSSize(width: 540, height: 800)
-        window.setContentSize(NSSize(width: 540, height: min(690, window.screen?.visibleFrame.height ?? 690)))
+        window.styleMask.remove(.resizable)
+        window.setContentSize(Theme.Size.onboarding)
         window.center()
         setupWindow = window
         return window
+    }
+
+    /// macOS gives some permissions only to a fresh start. The new copy opens after this one has closed.
+    private func reopenCanopy() {
+        guard Self.isInstalledApp else { return }
+        let helper = Process()
+        helper.executableURL = URL(fileURLWithPath: "/bin/sh")
+        helper.arguments = ["-c", "while /bin/kill -0 \"$1\" 2>/dev/null; do /bin/sleep 0.2; done; /usr/bin/open \"$2\"",
+                            "canopy-reopen", String(ProcessInfo.processInfo.processIdentifier), Bundle.main.bundlePath]
+        // Without it Canopy would only quit.
+        guard (try? helper.run()) != nil else { return }
+        NSApp.terminate(nil)
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -166,27 +205,66 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             return
         }
         guard window === setupWindow else { return }
-        setupModel?.rememberSetup()
-        setupModel = nil
         setupWindow = nil
-        if window.isVisible { assistant.showCompact() }
+        if window.isVisible { showPipIfWanted() }
     }
 
     func openSettings() {
-        present(settingsWindowForPresentation())
+        let isOpen = settingsWindow?.isVisible == true
+        let window = settingsWindowForPresentation()
+        if !isOpen { settingsHost?.open() }
+        present(window)
     }
 
     func settingsWindowForPresentation() -> NSWindow {
         if let settingsWindow { return settingsWindow }
-        let window = makeWindow("Canopy Settings", content: CanopySettingsView(liveSession: liveSession, shortcut: shortcut))
+        let session = liveSession
+        let scratch = FileManager.default.temporaryDirectory.appending(path: "canopy-no-data-\(UUID().uuidString)")
+        let store = Self.isInstalledApp ? DataRemovalStore.live() : DataRemovalStore(
+            conversationsDirectory: scratch, runHistoryDirectory: scratch, notesStore: InMemorySecretStore(), apiKeysStore: session.keychain)
+        let host = SettingsHost(
+            session: session, shortcut: shortcut, connections: connections, permissions: permissions, choices: choices,
+            login: OpenAtLoginService(), updates: UpdateCheckService(), removal: DataRemovalService(store: store),
+            hasActivity: { [telemetry] in telemetry.refresh(); return !telemetry.receipts.isEmpty })
+        host.actions = .init(
+            showPip: { [weak self] on in on ? self?.assistant.showCompact() : self?.assistant.hide() },
+            introduction: { [weak self] in self?.openSetup() },
+            history: { [weak self] in self?.openHistory() },
+            activity: { [weak self] in self?.openTelemetry() },
+            reopen: { [weak self] in self?.reopenCanopy() })
+        settingsHost = host
+        let window = makeWindow("Canopy Settings", content: SettingsHostView(host: host) { [weak self] in self?.startFresh() })
         window.styleMask.remove(.resizable)
+        window.setContentSize(Theme.Size.settings)
+        window.center()
         settingsWindow = window
         return window
     }
 
+    func openHistory() {
+        if historyWindow == nil {
+            history.onRetry = { [weak self] in self?.liveSession.conversations.reload() }
+            // Fills the panel. The user reads it and sends it.
+            history.onReuse = { [weak self] text, isPrivate in
+                guard let self else { return }
+                if isPrivate { self.liveSession.conversations.setPrivate(true) }
+                self.liveSession.draft.text = text
+                self.assistant.showExpanded()
+            }
+            let window = makeWindow("History", content: HistoryView(model: history))
+            window.setContentSize(Theme.Size.history)
+            window.contentMinSize = Theme.Size.history
+            window.sharingType = .none
+            window.center()
+            historyWindow = window
+        }
+        history.refresh()
+        present(historyWindow)
+    }
+
     func openTelemetry() {
         if telemetryWindow == nil {
-            telemetryWindow = makeWindow("Canopy Telemetry & Safety", content: TelemetryDashboardView(model: telemetry) {
+            telemetryWindow = makeWindow("Activity details", content: TelemetryDashboardView(model: telemetry) {
                 [weak self] in self?.liveSession.emergencyStop()
             })
         }
@@ -209,8 +287,14 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         return window
     }
 
+    /// Pip stays away when the user turned "Show Pip on screen" off.
+    private func showPipIfWanted() {
+        if choices.showPip { assistant.showCompact() }
+    }
+
     private func present(_ window: NSWindow?) {
-        assistant.showCompact()
+        // Not before the saved settings could be read.
+        if !liveSession.preferences.unreadable { showPipIfWanted() }
         NSApp.activate()
         if window?.isMiniaturized == true { window?.deminiaturize(nil) }
         window?.makeKeyAndOrderFront(nil)

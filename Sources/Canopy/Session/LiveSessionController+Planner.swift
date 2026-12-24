@@ -111,16 +111,6 @@ extension LiveSessionController {
             && grant == nil && connectionAttempt == nil && plannerSwitch.pending == nil
     }
 
-    func applySetup(_ model: FirstRunSetupModel) -> Bool {
-        guard canApplySetup, !preferences.unreadable, model.finishSetup(using: preferences) else { return false }
-        if connection != nil { detachSession() }
-        requiresFreshSetupPlan = true
-        plannerSwitch = PlannerSwitchState()
-        plannerSelectionError = nil
-        maxUSD = model.maxSpendUSD
-        return true
-    }
-
     func selectPlannerFallback(_ model: PlannerModelSelection?) {
         guard !isRunning, !liveEnabled, model.map(isSupportedSubscriptionModel(_:)) ?? true else { return }
         guard preferences.update({
