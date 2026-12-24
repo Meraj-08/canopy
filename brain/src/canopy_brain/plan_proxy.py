@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import errno
 import hmac
 import ipaddress
 import logging
@@ -103,7 +104,13 @@ async def _relay(reader, writer):
     while chunk := await reader.read(65536):
         writer.write(chunk)
         await writer.drain()
-    writer.write_eof()
+    # On Darwin a peer may finish closing before our half-close reaches it.
+    # This is already EOF, not a denied CONNECT or a failed TLS check.
+    try:
+        writer.write_eof()
+    except OSError as exc:
+        if exc.errno != errno.ENOTCONN:
+            raise
 
 
 class PlanProxy:
@@ -172,6 +179,10 @@ class PlanProxy:
         except BaseException:
             await self.aclose()
             raise
+
+    def abort(self):
+        """Cancel both directions now. Keep ports reserved until the child exits."""
+        self._stop()
 
     async def aclose(self):
         self._stop()

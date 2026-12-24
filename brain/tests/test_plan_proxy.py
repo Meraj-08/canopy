@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import errno
 import socket
 import ssl
 import unittest
@@ -36,6 +37,17 @@ async def request(server, line, credential=None):
 
 
 class PlanProxyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_already_closed_peer_at_eof(self):
+        reader = asyncio.StreamReader()
+        reader.feed_eof()
+        writer = Mock()
+        writer.write_eof.side_effect = OSError(errno.ENOTCONN, "already closed")
+        await proxy._relay(reader, writer)
+        writer.write_eof.side_effect = OSError(errno.EIO, "unexpected")
+        with self.assertRaises(OSError):
+            await proxy._relay(reader, writer)
+
+
     async def test_rejects_unsupported_requests_without_forwarding(self):
         self.assertEqual(proxy._HOSTS, {"auth.openai.com", "chatgpt.com"})
         for line in (b"CONNECT api.openai.com:443", b"CONNECT chatgpt.com.:443",

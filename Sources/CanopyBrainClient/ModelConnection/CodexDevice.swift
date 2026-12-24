@@ -5,9 +5,15 @@ public enum CodexDevice {
     public static let unavailable = "Canopy couldn’t verify Codex on this Mac. Check the app and macOS versions."
     public static let disclosure = """
     OpenAI receives a test sentence, then your requests and any context you allow Canopy to share. \
-    Local tests found no shell, file, web or MCP tools. Canopy can’t see the signed-in tool list or which tools run on OpenAI’s servers. \
-    Canopy stops Codex if it asks for input, but extra requests may still go through. OpenAI may charge extra credits. Canopy can’t count or cap those charges.
+    In local tests with a simulated account, Codex offered no tools. Canopy can’t see the signed-in tool list or which tools run on OpenAI’s servers. \
+    Canopy stops Codex when it detects a tool call. In testing, extra requests sometimes went through before it stopped. OpenAI may charge extra credits. Canopy can’t count or cap those charges.
     """
+
+    static func refusedAddress(_ message: String?) -> String {
+        guard let message, message.wholeMatch(of: /Canopy stopped Codex at [A-Za-z0-9.-]{1,253}\./) != nil
+        else { return "Canopy stopped an unexpected connection." }
+        return message + " If your ChatGPT account requires a different address, Canopy can’t use it yet."
+    }
 
     struct Event: Decodable {
         let page, code, status, message: String?
@@ -52,7 +58,7 @@ public enum CodexDevice {
                 case "signed_in" where !logout, "already_signed_in" where !logout: return
                 case "removed" where logout: return
                 case "host_refused":
-                    throw Failure(message: (event.message ?? "Canopy stopped an unexpected connection.") +
+                    throw Failure(message: refusedAddress(event.message) +
                                   (logout ? " End the session in ChatGPT settings." : ""))
                 case "local_only":
                     throw Failure(message: "Removed the sign-in from this Mac. End the session in ChatGPT settings.")

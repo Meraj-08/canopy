@@ -16,21 +16,34 @@ class DeviceTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(profile, "root", return_value=self.base))
 
     def test_closed_routes_and_changed_binary(self):
-        for route in ( "claude-code", "grok-acp", "antigravity-acp"):
+        for route in ("claude-code", "grok-acp", "antigravity-acp"):
             self.assertFalse(subscription.plan_isolation_verified(route))
         self.assertFalse(profile.checked_binary("/bin/true"))
 
     @unittest.skipUnless(os.name == "posix", "directory locking")
     def test_private_folder_lock_reopen_and_removal(self):
         owner = profile.Profile()
-        owner.prepare()
+        owner.prepare(b"fixture")
         with self.assertRaises(subscription.SubscriptionError):
             profile.Profile()
         fixture = Path(owner.name) / "test"
         fixture.touch()
+        root = Path(owner.name)
+        account = root / "home/.codex/auth.json"
+        account.touch()
+        (root / "home/.codex/stale").touch()
+        with self.assertRaises(subscription.SubscriptionError):
+            profile.Profile()
+        self.assertTrue(fixture.exists())
         owner.cleanup()
         reopened = profile.Profile()
-        self.assertTrue(fixture.exists())
+        self.assertFalse(fixture.exists())
+        self.assertTrue(account.exists())
+        self.assertFalse((account.parent / "stale").exists())
+        self.assertFalse(owner.catalog.exists())
+        (root / "leftover").touch()
+        reopened.prepare(b"new")
+        self.assertFalse((root / "leftover").exists())
         reopened.erase()
         reopened.cleanup()
         self.assertFalse(fixture.exists())
@@ -39,7 +52,7 @@ class DeviceTests(unittest.IsolatedAsyncioTestCase):
     async def test_logout_removes_local_profile_after_update(self):
         owner = profile.Profile()
         owner.cleanup()
-        with patch.object(codex, "checked_binary", return_value=False):
+        with patch.object(codex, "plan_isolation_verified", return_value=False):
             self.assertEqual(await device.session("logout", self.fail), "local_only")
         self.assertFalse(Path(owner.name).exists())
 
@@ -68,7 +81,7 @@ class DeviceTests(unittest.IsolatedAsyncioTestCase):
     async def test_missing_inventory_blocks_login_before_launch(self):
         with patch.object(codex, "plan_isolation_verified", return_value=True), \
                 patch.object(codex.CodexSubscriptionAdapter, "_resolve_binary", return_value="/bin/true"), \
-                patch.object(codex.codex_inventory, "check_local", side_effect=subscription.tools_unverified("codex-acp")), \
+                patch.object(codex.codex_inventory, "catalog_bytes", side_effect=subscription.tools_unverified("codex-acp")), \
                 patch.object(codex.Profile, "__init__") as profile:
             with self.assertRaises(subscription.SubscriptionError) as failure:
                 await device.session("login", self.fail)

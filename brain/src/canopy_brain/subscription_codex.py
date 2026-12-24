@@ -579,7 +579,7 @@ def _build_planner_developer_instructions(system: str) -> str:
 
 
 _DISABLED_FEATURES = (
-    "goals", "apps", "plugins", "remote_plugin", "hooks", "browser_use", "browser_use_external",
+    "sleep_tool", "goals", "apps", "plugins", "remote_plugin", "hooks", "browser_use", "browser_use_external",
     "browser_use_full_cdp_access", "in_app_browser", "computer_use", "image_generation",
     "shell_tool", "shell_snapshot", "unified_exec", "view_image", "multi_agent", "memories",
     "skill_mcp_dependency_install", "skill_search", "code_mode_host", "tool_suggest",
@@ -591,7 +591,7 @@ _DISABLED_FEATURES = (
 # Exact 0.164.0 config/read values outside the per-thread feature overrides.
 _EXPECTED_FEATURES = {
     **dict.fromkeys(_DISABLED_FEATURES, False),
-    "default_mode_request_user_input": True,
+    "multi_agent_v2": {"enabled": False, "disable_native_tools": True},
     "network_proxy": None,
     "api_key_cyber_access_programs": True,
     "api_key_model_discovery": True,
@@ -603,10 +603,12 @@ _EXPECTED_FEATURES = {
     "windows_sandbox_service": False,
 }
 _EXPECTED_SETTINGS = {
-    "apps": None, "tools": None, "plugins": {}, "notify": None, "hooks": None,
+    "apps": None, "tools": {"web_search": None}, "plugins": {}, "notify": None, "hooks": None,
     "browser_use": None, "computer_use": None, "web_search": "disabled",
     "cli_auth_credentials_store": "file", "experimental_use_unified_exec_tool": None,
-    "include_apps_instructions": False, "skills": None, "allow_login_shell": False,
+    "include_apps_instructions": False, "skills": {"bundled": {"enabled": False}, "include_instructions": False},
+    "allow_login_shell": False, "include_permissions_instructions": False,
+    "include_collaboration_mode_instructions": False,
 }
 
 # Repeat the sandbox and local endpoint checks before changing either pin.
@@ -651,7 +653,7 @@ def _thread_config(servers: frozenset[str]) -> dict[str, Any]:
     # An empty table merges with inherited configuration. Disable each exact
     # key in the thread itself, never interpolate a server name into TOML.
     return {
-        "features": {**dict.fromkeys(_DISABLED_FEATURES, False), "default_mode_request_user_input": True},
+        "features": dict.fromkeys(_DISABLED_FEATURES, False),
         "mcp_servers": {name: {"enabled": False} for name in servers},
         "web_search": "disabled",
     }
@@ -725,7 +727,13 @@ class SubprocessCodexTransport:
             "--strict-config",
             "-c",
             'model_provider="openai"',
-            "-c", "features.default_mode_request_user_input=true",
+            "-c", "features.multi_agent_v2={enabled=false,disable_native_tools=true}",
+            "-c", "tools.experimental_request_user_input.enabled=false",
+            "-c", "skills.bundled.enabled=false",
+            "-c", "skills.include_instructions=false",
+            "-c", "include_permissions_instructions=false",
+            "-c", "include_collaboration_mode_instructions=false",
+            "-c", "history.persistence=\"none\"",
             "-c", 'web_search="disabled"',
             "-c", 'cli_auth_credentials_store="file"',
             "-c", "allow_login_shell=false",
@@ -753,6 +761,8 @@ class SubprocessCodexTransport:
         return cls(proc, proxy)
 
     def kill(self) -> None:
+        if isinstance(self._proxy, PlanProxy):
+            self._proxy.abort()
         if self._proc.returncode is None:
             try:
                 self._proc.kill()
@@ -836,6 +846,8 @@ class CodexAppServerClient:
         self._notifications: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
         self._server_requests: list[tuple[Any, str]] = []
         self.tool_event_seen = False
+        self.turn_started = False
+        self.response_completed = False
         self._write_lock = asyncio.Lock()
         self._closed = False
         self._reader_task = asyncio.create_task(self._read_loop())
@@ -968,7 +980,17 @@ class CodexAppServerClient:
                 if isinstance(method, str) and method:
                     raw_params = frame.get("params")
                     params = raw_params if isinstance(raw_params, dict) else {}
-                    if method == "model/rerouted" or method.startswith("thread/goal/"):
+                    if method == "turn/started":
+                        if self.turn_started or self.response_completed:
+                            self.tool_event_seen = True
+                        self.turn_started = True
+                    elif method == "rawResponse/completed":
+                        if self.response_completed:
+                            self.tool_event_seen = True
+                        self.response_completed = True
+                    elif self.response_completed and method in {"rawResponseItem/completed", "item/started"}:
+                        self.tool_event_seen = True
+                    elif method == "model/rerouted" or method.startswith("thread/goal/"):
                         self.tool_event_seen = True
                     elif method == "rawResponseItem/completed":
                         item = params.get("item")
@@ -1085,7 +1107,7 @@ class CodexSubscriptionAdapter:
             raise tools_unverified(self.route_id)
         binary = str(Path(self._resolve_binary()).resolve())
         if live:
-            await codex_inventory.check_local(binary, "gpt-5.4")
+            catalog = codex_inventory.catalog_bytes(binary)
             if not checked_binary(binary):
                 raise tools_unverified(self.route_id)
         workdir = Profile() if live else tempfile.TemporaryDirectory(prefix="canopy-codex-session-")
@@ -1094,7 +1116,7 @@ class CodexSubscriptionAdapter:
             profile = home / ".codex"
             env = {"HOME": str(home), "CODEX_HOME": str(profile), "PATH": "/usr/bin:/bin", "TMPDIR": workdir.name}
             if live:
-                workdir.prepare()
+                workdir.prepare(catalog)
                 self._proxy = await PlanProxy().__aenter__()
                 transport = await SubprocessCodexTransport.spawn(binary, env, workdir.name, proxy=self._proxy)
             else:
@@ -1108,6 +1130,8 @@ class CodexSubscriptionAdapter:
             raise
 
         client = CodexAppServerClient(transport)
+        if live:
+            self._catalog = workdir.catalog
         try:
             init = await client.request(
                 "initialize",
@@ -1158,7 +1182,7 @@ class CodexSubscriptionAdapter:
             features = config["features"]
             servers = config["mcp_servers"]
             if (not isinstance(features, dict) or features.keys() != _EXPECTED_FEATURES.keys()
-                    or any(features[key] is not value for key, value in _EXPECTED_FEATURES.items())
+                    or json.dumps(features, sort_keys=True) != json.dumps(_EXPECTED_FEATURES, sort_keys=True)
                     or any(type(config[key]) is not type(value) or config[key] != value
                            for key, value in _EXPECTED_SETTINGS.items())
                     or not isinstance(servers, dict)
@@ -1176,7 +1200,7 @@ class CodexSubscriptionAdapter:
         self, client: CodexAppServerClient, thread_id: str, cwd: str, expected: frozenset[str],
     ) -> bool:
         if self._transport_factory is None and (
-            expected or not await codex_inventory.settings_match(client, cwd, codex_inventory.LIVE_ENDPOINT, thread_id)
+            expected or not await codex_inventory.settings_match(client, cwd, self._catalog, thread_id)
         ):
             return False
         if await self._server_names(client, cwd) != expected:
@@ -1235,7 +1259,10 @@ class CodexSubscriptionAdapter:
             seen_cursors.add(next_cursor)
             cursor = next_cursor
 
-        return parse_model_offers(raw_entries)
+        offers = parse_model_offers(raw_entries)
+        if self._transport_factory is None:
+            return tuple(offer for offer in offers if offer.model in codex_inventory.MODELS)
+        return offers
 
     async def _read_rate_limits(
         self, client: CodexAppServerClient
@@ -1474,6 +1501,20 @@ class CodexSubscriptionAdapter:
         allow_provider_managed_billing: bool = False,
     ) -> str:
         """Run one isolated, ephemeral planner turn on the verified model."""
+        try:
+            async with asyncio.timeout(min(20.0, self._turn_timeout_s)):
+                return await self._complete(model, system, user, images, allow_provider_managed_billing)
+        except (TimeoutError, asyncio.CancelledError, SubscriptionError) as exc:
+            if isinstance(exc, SubscriptionError) and exc.code != "timeout":
+                raise
+            if self._client and isinstance(self._client._transport, SubprocessCodexTransport):
+                self._client._transport.kill()
+            await self.aclose()
+            if isinstance(exc, TimeoutError):
+                raise SubscriptionError("timeout", "Codex took too long to answer.") from None
+            raise
+
+    async def _complete(self, model, system, user, images, allow_provider_managed_billing):
         if not isinstance(model, str) or not model or model != model.strip():
             raise SubscriptionError("model_unverified", "Choose one exact Codex model identifier.")
 
@@ -1504,6 +1545,8 @@ class CodexSubscriptionAdapter:
             raise SubscriptionError(code, "Included subscription quota is not available.",
                                     reset_at=evidence.reset_at)
 
+        if self._transport_factory is None and model not in codex_inventory.MODELS:
+            raise tools_unverified(self.route_id)
         matching_offers = [offer for offer in evidence.models if offer.model == model]
         if len(matching_offers) != 1 or not matching_offers[0].exact_model:
             raise SubscriptionError("model_unverified", "The requested Codex model is not in the discovered catalog.")
@@ -1524,8 +1567,6 @@ class CodexSubscriptionAdapter:
         turn_id: str | None = None
 
         try:
-            if self._transport_factory is None:
-                await codex_inventory.check_local(str(Path(self._resolve_binary()).resolve()), model)
             servers = await self._server_names(client, turn_dir.name)
             thread_params = _planner_thread(turn_dir.name, model, system, servers)
             try:
@@ -1568,6 +1609,8 @@ class CodexSubscriptionAdapter:
                 os.chmod(img_path, 0o600)
                 input_items.append({"type": "localImage", "path": str(img_path)})
 
+            client.turn_started = False
+            client.response_completed = False
             turn_params = _planner_turn(thread_id, model, input_items)
             try:
                 turn_resp = await client.request(

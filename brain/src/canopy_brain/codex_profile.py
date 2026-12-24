@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import platform
 import shutil
@@ -50,6 +51,7 @@ class Profile:
         try:
             fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             private(Path(self.name))
+            self.locked = True
         except OSError:
             self.cleanup()
             raise SubscriptionError("busy", "Close the other Codex check and try again.") from None
@@ -57,15 +59,37 @@ class Profile:
             self.cleanup()
             raise
 
-    def prepare(self) -> None:
-        home = Path(self.name) / "home"
-        private(home)
-        profile = home / ".codex"
-        private(profile)
-        config = profile / "config.toml"
-        config.unlink(missing_ok=True)
+    @property
+    def catalog(self):
+        return Path(self.name) / "models.json"
+
+    def clear_transient(self):
+        # Keep only Codex's own file sign-in. Never open or copy its contents.
+        directory = Path(self.name)
+        for keep in ("home", ".codex", "auth.json"):
+            private(directory)
+            for child in directory.iterdir():
+                if child.name == keep:
+                    continue
+                if child.is_symlink() or not child.is_dir():
+                    child.unlink()
+                else:
+                    shutil.rmtree(child)
+            directory /= keep
+        if os.path.lexists(directory):
+            st = directory.lstat()
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.getuid():
+                raise tools_unverified("codex-app-server")
+
+    def prepare(self, catalog: bytes) -> None:
+        from .codex_inventory import LIVE_ENDPOINT
+        self.clear_transient()
+        with self.catalog.open("xb") as file:
+            file.write(catalog)
+        config = Path(self.name) / "home/.codex/config.toml"
         with config.open("x") as file:
-            file.write('openai_base_url = "https://chatgpt.com/backend-api/codex"\n')
+            file.write(f'openai_base_url = "{LIVE_ENDPOINT}"\n')
+            file.write(f'model_catalog_json = {json.dumps(str(self.catalog))}\n')
 
     def erase(self) -> None:
         shutil.rmtree(self.name)
@@ -74,5 +98,9 @@ class Profile:
 
     def cleanup(self) -> None:
         if self.fd is not None:
-            os.close(self.fd)
-            self.fd = None
+            try:
+                if getattr(self, "locked", False) and os.path.lexists(self.name):
+                    self.clear_transient()
+            finally:
+                os.close(self.fd)
+                self.fd = None
