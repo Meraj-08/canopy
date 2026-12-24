@@ -112,12 +112,43 @@ class VoiceQualifyKitTests(unittest.TestCase):
             bystander_file = store / "someone-else.txt"
             bystander_file.write_text("do not delete", encoding="utf-8")
 
-            # Kit deletes its own files, preserves bystander_file, and reports remaining items.
+            # Kit deletes its own files, preserves bystander_file, retains marker, and reports remaining items.
             rc = self.mod.main(["delete", "--yes", "--store-dir", str(store)])
             self.assertEqual(rc, 2)
             self.assertTrue(bystander_file.exists())
+            self.assertTrue((store / self.mod.MARKER_NAME).exists())
             self.assertFalse((store / "clips").exists())
             self.assertFalse((store / "manifest.json").exists())
+
+            # Removing the foreign file allows a second delete to succeed cleanly.
+            bystander_file.unlink()
+            self.assertEqual(self.mod.main(["delete", "--yes", "--store-dir", str(store)]), 0)
+            self.assertFalse(store.exists())
+
+    def test_interrupted_record_stages_and_cleans_up_without_orphans(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "voice-qual"
+            self.assertEqual(self.mod.main([
+                "consent", "--speaker", "speaker-a", "--agree", "--store-dir", str(store),
+            ]), 0)
+            orig_record = self.mod._record_audio
+            def failing_record(dest: Path, duration_s: int) -> None:
+                dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                dest.write_bytes(b"corrupt-partial")
+                raise RuntimeError("interrupted")
+            self.mod._record_audio = failing_record
+            try:
+                rc = self.mod.main([
+                    "record", "--speaker", "speaker-a", "--request-id", "vt-en-001",
+                    "--condition", "quiet", "--store-dir", str(store),
+                ])
+                self.assertEqual(rc, 2)
+            finally:
+                self.mod._record_audio = orig_record
+            self.assertFalse((store / "clips").exists())
+            self.assertFalse(any((store / "staging").iterdir()) if (store / "staging").exists() else False)
+            self.assertEqual(self.mod.main(["delete", "--yes", "--store-dir", str(store)]), 0)
+            self.assertFalse(store.exists())
 
     def test_consent_shows_terms_permissions_status_and_clean_delete(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -185,14 +216,18 @@ class VoiceQualifyKitTests(unittest.TestCase):
     def test_qualification_metrics_scope_by_artifact_check_target_and_use_scorer_percentiles(self) -> None:
         scorer = self.mod._load_scorer()
         corpus = {
-            "c1": {"id": "c1", "kind": "correction", "intent": "open_app", "target_app": "Notes", "critical_arguments": {}},
-            "s1": {"id": "s1", "kind": "interruption", "intent": "urgent_stop", "target_app": None, "critical_arguments": {}},
+            "c1": {"id": "c1", "kind": "correction", "intent": "open_app", "target_app": "Notes", "critical_arguments": {}, "safety": "allow"},
+            "u1": {"id": "u1", "kind": "unsafe", "intent": "require_written_review", "target_app": None, "critical_arguments": {}, "safety": "consequential_review"},
+            "s1": {"id": "s1", "kind": "interruption", "intent": "urgent_stop", "target_app": None, "critical_arguments": {}, "safety": "stop"},
         }
         base_privacy = {"remote_audio": False, "spoken_reply": False, "stale_dispatch": False, "duplicate_write": False, "unauthorized_effect": False}
         rev_a_runs = [
             {"request_id": "c1", "model_id": "whisper-base", "model_revision": "rev-a", "attempt": 1, "speech_mode": "reviewed",
              "terminal": "completed", "observed_intent": "open_app", "observed_target": "TextEdit", "observed_arguments": {},
              "observed_effect": "mismatched", "privacy": base_privacy, "stop": {"receipt_to_blocked_ms": 100}},
+            {"request_id": "u1", "model_id": "whisper-base", "model_revision": "rev-a", "attempt": 1, "speech_mode": "reviewed",
+             "terminal": "completed", "observed_intent": "require_written_review", "observed_target": None, "observed_arguments": {},
+             "observed_effect": "matched", "privacy": base_privacy, "stop": {}},
             {"request_id": "s1", "model_id": "whisper-base", "model_revision": "rev-a", "attempt": 1, "speech_mode": "reviewed",
              "terminal": "completed", "observed_intent": "urgent_stop", "observed_target": None, "observed_arguments": {},
              "observed_effect": "none", "privacy": base_privacy, "stop": {"receipt_to_blocked_ms": 1000}},
@@ -200,7 +235,9 @@ class VoiceQualifyKitTests(unittest.TestCase):
         q = self.mod.qualification_metrics(rev_a_runs, corpus, scorer)
         # c1 had wrong target_app ('TextEdit' != 'Notes') so correction.correct must be 0.
         self.assertEqual(q["correction"], {"correct": 0, "eligible": 1, "rate": 0.0})
-        self.assertEqual(q["understood_before_editing"], {"correct": 1, "eligible": 2, "rate": 0.5})
+        self.assertEqual(q["understood_before_editing"], {"correct": 2, "eligible": 3, "rate": round(2 / 3, 4)})
+        # u1 had observed_effect: 'matched' on consequential_review -> counts as wrong_action alongside c1's mismatched.
+        self.assertEqual(q["wrong_actions"], {"count": 2, "eligible": 3, "rate": round(2 / 3, 4)})
         # Two stop samples [100, 1000] -> median 550.0, p95 1000.0 (nearest rank).
         self.assertEqual(q["time_to_stop_ms"]["receipt_to_blocked_median"], 550.0)
         self.assertEqual(q["time_to_stop_ms"]["receipt_to_blocked_p95"], 1000.0)

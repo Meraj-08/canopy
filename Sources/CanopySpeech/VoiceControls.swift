@@ -144,13 +144,24 @@ enum SpokenInterrupt {
         return phrases.contains(phrase) || (isFinal && finalPhrases.contains(phrase))
     }
 
+    private static func isExplicitCommandSuffix(_ tail: String) -> Bool {
+        let cleaned = tail.trimmingCharacters(in: CharacterSet(charactersIn: " .,!?:।"))
+        guard !cleaned.isEmpty else { return false }
+        return cleaned.wholeMatch(of: /^(?:open|launch|start)\s+\S.+/) != nil
+            || cleaned.wholeMatch(of: /^\S.+\s+(?:kholo|khol do|chalu karo|खोलो)$/) != nil
+    }
+
     static func matches(_ transcript: String, isFinal: Bool = true) -> Bool {
         let command = addressedText(transcript) ?? transcript
         let words = command.lowercased().replacingOccurrences(of: "’", with: "'")
             .split(whereSeparator: \.isWhitespace).joined(separator: " ")
         if matchesNormalized(words, isFinal: isFinal) { return true }
         if let comma = words.firstIndex(of: ",") {
-            return matchesNormalized(String(words[..<comma]), isFinal: isFinal)
+            let head = String(words[..<comma])
+            let tail = String(words[words.index(after: comma)...])
+            if isExplicitCommandSuffix(tail) {
+                return matchesNormalized(head, isFinal: isFinal)
+            }
         }
         return false
     }

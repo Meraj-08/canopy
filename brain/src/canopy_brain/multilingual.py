@@ -67,14 +67,25 @@ def split_wake_prefix(text: str) -> tuple[str, bool]:
     return command, bool(count)
 
 
+def _is_explicit_command_suffix(tail: str) -> bool:
+    cleaned = " ".join(tail.strip().split()).rstrip(" .,!?:।")
+    if not cleaned:
+        return False
+    return any(
+        pat.match(cleaned) if pat in OPEN_APP_PATTERNS else pat.search(cleaned)
+        for pat in (*OPEN_APP_PATTERNS, *UNDO_PATTERNS, *SAVE_PATTERNS, *CLEAR_OVERLAY_PATTERNS, *GUIDE_PATTERNS)
+    )
+
+
 def is_urgent_stop(text: str, *, is_final: bool = True) -> bool:
     """Match a standalone interrupt. Longer conversational aliases require a final."""
     command, _ = split_wake_prefix(text)
     cleaned = " ".join(command.replace("’", "'").split()).rstrip(" .,!?:।")
     match = _URGENT_STOP.fullmatch(cleaned)
     if match is None and "," in cleaned:
-        head = cleaned.split(",", 1)[0].strip()
-        match = _URGENT_STOP.fullmatch(head)
+        head, tail = cleaned.split(",", 1)
+        if _is_explicit_command_suffix(tail):
+            match = _URGENT_STOP.fullmatch(head.strip())
     return match is not None and (is_final or match["final_only"] is None)
 
 

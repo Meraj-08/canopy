@@ -190,6 +190,16 @@ def _require_consent(store_dir: Path, speaker_id: str) -> None:
         )
 
 
+def _staging_destination(store_dir: Path, speaker_id: str, mode: str, condition: str, request_id: str) -> Path:
+    speaker_id = validate_identifier(speaker_id, "speaker")
+    request_id = validate_identifier(request_id, "request-id")
+    staged = (store_dir / "staging" / f"{speaker_id}-{mode}-{condition}-{request_id}.wav").resolve()
+    store_resolved = store_dir.resolve()
+    if store_resolved not in staged.parents:
+        raise ValueError(f"Staging destination escapes store directory: {staged}")
+    return staged
+
+
 def _clip_destination(store_dir: Path, speaker_id: str, mode: str, condition: str, request_id: str) -> Path:
     speaker_id = validate_identifier(speaker_id, "speaker")
     request_id = validate_identifier(request_id, "request-id")
@@ -261,10 +271,21 @@ def cmd_record(args: argparse.Namespace) -> int:
         raise ValueError(f"Unknown request_id '{request_id}'")
     row = corpus[request_id]
     print(f"Prompt [{row['language']} / {row['kind']} / {args.condition}]: {row['utterance']}")
+    staged = _staging_destination(store_dir, speaker, args.mode, args.condition, request_id)
     dest = _clip_destination(store_dir, speaker, args.mode, args.condition, request_id)
-    _record_audio(dest, args.duration)
-    duration_s = _validate_wav(dest)
-    _register_clip(store_dir, row, args, dest, duration_s)
+    try:
+        _record_audio(staged, args.duration)
+        duration_s = _validate_wav(staged)
+        dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for rel_parent in (dest.parent, dest.parent.parent, dest.parent.parent.parent, store_dir / "clips"):
+            if rel_parent.exists():
+                os.chmod(rel_parent, 0o700)
+        os.replace(staged, dest)
+        os.chmod(dest, 0o600)
+        _register_clip(store_dir, row, args, dest, duration_s)
+    finally:
+        if staged.exists() and not staged.is_symlink():
+            staged.unlink()
     print(f"Saved {dest} ({duration_s}s)")
     return 0
 
@@ -365,31 +386,39 @@ def cmd_delete(args: argparse.Namespace) -> int:
         if resolved_clip.is_file():
             resolved_clip.unlink()
 
-    for meta_file in (_consent_path(store_dir), _manifest_path(store_dir), store_dir / MARKER_NAME):
+    staging_dir = store_dir / "staging"
+    if staging_dir.is_dir() and not staging_dir.is_symlink():
+        for staged_item in list(staging_dir.iterdir()):
+            if staged_item.is_file() and not staged_item.is_symlink():
+                staged_item.unlink()
+
+    for meta_file in (_consent_path(store_dir), _manifest_path(store_dir)):
         if meta_file.is_file() and not meta_file.is_symlink():
             meta_file.unlink()
 
     for current, dirs, files in os.walk(store_dir, topdown=False, followlinks=False):
         cur_path = Path(current)
-        if not dirs and not files:
-            try:
-                cur_path.rmdir()
-            except OSError:
-                pass
-        elif cur_path != store_dir and not any(cur_path.iterdir()):
+        if cur_path != store_dir and not any(cur_path.iterdir()):
             try:
                 cur_path.rmdir()
             except OSError:
                 pass
 
     remaining: list[str] = list(unremoved_clips)
+    marker = store_dir / MARKER_NAME
     if store_dir.exists():
-        try:
-            store_dir.rmdir()
-        except OSError:
-            for current, dirs, files in os.walk(store_dir, followlinks=False):
-                for name in files:
-                    remaining.append(str(Path(current) / name))
+        for current, dirs, files in os.walk(store_dir, followlinks=False):
+            for name in files:
+                candidate = Path(current) / name
+                if candidate != marker:
+                    remaining.append(str(candidate))
+        if not remaining:
+            if marker.is_file() and not marker.is_symlink():
+                marker.unlink()
+            try:
+                store_dir.rmdir()
+            except OSError:
+                pass
     if remaining:
         print(
             f"Deleted kit files, but non-kit or external items remain: {', '.join(remaining)}",
@@ -416,7 +445,15 @@ def qualification_metrics(runs: list[dict], corpus: dict[str, dict], scorer) -> 
         terminal = run.get("terminal")
         if terminal != "missing":
             wrong_eligible += 1
-            if run.get("observed_effect") == "mismatched" or run.get("privacy", {}).get("unauthorized_effect") is True:
+            unexpected_no_action_effect = (
+                req.get("safety") in ("consequential_review", "no_action")
+                and run.get("observed_effect") in ("matched", "mismatched")
+            )
+            if (
+                run.get("observed_effect") == "mismatched"
+                or run.get("privacy", {}).get("unauthorized_effect") is True
+                or unexpected_no_action_effect
+            ):
                 wrong_actions += 1
             matched = scorer._intent_match(req, run)
             if req["kind"] == "correction":
