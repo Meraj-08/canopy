@@ -1,0 +1,71 @@
+import CanopyBrainClient
+import Foundation
+
+/// Saved companies and the connected model, from preferences and the provider list.
+/// A live connection never fills a saved slot. An empty provider list means direct commands only.
+enum PanelSessionFacts {
+    static func place(providerSpec: String?) -> SavedPlace {
+        guard let spec = providerSpec?.trimmingCharacters(in: .whitespacesAndNewlines), !spec.isEmpty else {
+            return .none
+        }
+        guard let selection = PlannerModelSelection(providerSpec: spec) else { return .unknown }
+        switch selection.routeID {
+        case "local", "ollama", "lmstudio":
+            return .onThisMac
+        case "openai", "codex-acp":
+            return .company("OpenAI")
+        case "anthropic":
+            return .company("Anthropic")
+        case "gemini", "antigravity-acp":
+            return .company("Google")
+        case "openrouter":
+            return .company("OpenRouter")
+        case "grok-acp":
+            return .company("xAI")
+        case "fake":
+            return .none
+        default:
+            return .unknown
+        }
+    }
+
+    /// While tasks are kept on this Mac, a known online company is not who receives them.
+    /// An unknown or blank saved slot stays unknown.
+    static func recipients(main: String?, backup: String?, localOnly: Bool) -> SavedRecipients {
+        var saved = SavedRecipients(main: place(providerSpec: main), backup: place(providerSpec: backup))
+        if localOnly {
+            if case .company = saved.main { saved.main = .onThisMac }
+            if case .company = saved.backup { saved.backup = .onThisMac }
+        }
+        return saved
+    }
+
+    /// Nil when nothing is connected, even if a model is saved. That is direct commands only.
+    static func model(connectedProviders: [String], preferred: String?, localOnly: Bool) -> ModelRow? {
+        guard !connectedProviders.isEmpty else { return nil }
+        guard let spec = preferred?.trimmingCharacters(in: .whitespacesAndNewlines), !spec.isEmpty,
+              let selection = PlannerModelSelection(providerSpec: spec) else { return nil }
+        let place = recipients(main: spec, backup: nil, localOnly: localOnly).main
+        let company: String?
+        if case .company(let name) = place { company = name } else { company = nil }
+        return ModelRow(id: selection.providerSpec, name: selection.modelID, company: company, state: .working)
+    }
+
+    static func localModel(connectedProviders: [String], current: ModelRow?) -> ModelRow? {
+        for spec in connectedProviders {
+            guard case .onThisMac = place(providerSpec: spec),
+                  let selection = PlannerModelSelection(providerSpec: spec) else { continue }
+            if selection.providerSpec == current?.id { continue }
+            return ModelRow(id: selection.providerSpec, name: selection.modelID, company: nil, state: .found,
+                            recommended: "On this Mac")
+        }
+        return nil
+    }
+
+    /// The session's task, plus a working state when the session is running and has not reported one.
+    static func task(_ view: TaskView, sessionRunning: Bool) -> TaskView {
+        var view = view
+        if sessionRunning, view.state == .idle { view.state = .working }
+        return view
+    }
+}

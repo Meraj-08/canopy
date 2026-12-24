@@ -47,6 +47,7 @@ struct CanopyHUD: View {
     @ComposerPoseState private var composerPose = .lowered
     @ComposerSizeState private var composerSize = .zero
     @StateObject private var appNotesEditor = AppNotesReviewEditor()
+    @State private var pipMode = PipMode.act
 
     init(liveSession: LiveSessionController, expanded: Binding<Bool>, openWorkspace: @escaping () -> Void,
          openSettings: @escaping () -> Void, editor: HUDEditor, hideAssistant: @escaping () -> Void,
@@ -177,6 +178,8 @@ struct CanopyHUD: View {
                 .contextMenu { Button("Open Setup…", action: openSetup) }
                 .zIndex(compactActivity ? 1 : 0)
             if expanded {
+                WrittenHintPanel(session: liveSession, hints: liveSession.writtenHints)
+                    .frame(maxWidth: Theme.Size.panelWidth)
                 composer
                     .onGeometryChange(for: CGSize.self, of: { $0.size }) { composerSize = $0 }
                     .modifier(ComposerPresentation(pose: reduceMotion ? .rest : composerPose,
@@ -315,63 +318,14 @@ struct CanopyHUD: View {
     }
 
     private var composer: some View {
-        LiveCommandPanel(maximumHUDSize: maximumExpandedSize) {
-            WrittenHintPanel(session: liveSession, hints: liveSession.writtenHints)
-            watchPanel
-            LiveCommandStatus(
-                store: liveSession.conversations,
-                entryID: liveSession.activeEntryID,
-                running: canStop,
-                request: liveSession.activeRequest,
-                activity: activity?.title,
-                detail: sessionStatus,
-                pendingReview: liveSession.pendingApproval,
-                showsDetails: editor.showsRunDetails
-            )
-            if liveSession.voiceDraftReview.stage == .available {
-                Button("Review voice suggestion") {
-                    if liveSession.revealVoiceDraft() { focusComposer() }
-                }
-                .buttonStyle(.link)
-            }
-            if liveSession.voiceDraftReview.stage == .editing {
-                Text("Check the suggested command before submitting.")
-                    .foregroundStyle(Color.commandDetail(scheme)).font(.caption)
-            }
-            if !canStop {
-                AppNotesReviewView(session: liveSession, notes: appNotes,
-                                   conversations: liveSession.conversations, draft: draft, editor: appNotesEditor)
-                if !draft.notice.isEmpty {
-                    Text(draft.notice).foregroundStyle(Color.commandDetail(scheme)).font(.caption)
-                }
-                if needsDriveConsent {
-                    Button("Enable Drive in Settings", action: openSettings)
-                        .buttonStyle(.link).font(.caption)
-                }
-            }
-            if voiceAvailable && (editor.voiceOpen || capturingVoice) {
-                ReviewedInput(
-                    choice: liveSession.voiceChoice, voice: voice,
-                    beforeRecording: {
-                        liveSession.workspaceRecording = false
-                        fieldFocused = false
-                    },
-                    canRecord: { liveSession.canRecord },
-                    keepTyping: { editor.voiceOpen = false },
-                    onCommand: reviewTranscript
-                )
-            }
-            if let transcript = draft.pendingTranscript { transcriptReview(transcript) }
-            if let voiceStatus, voiceStatus != activity?.title {
-                Text(voiceStatus).foregroundStyle(Color.commandDetail(scheme)).font(.caption)
-            }
-        } actions: {
-            if canStop || liveSession.pendingApproval != nil {
-                activeControls
-            } else {
-                messageControls
-            }
-        }
+        ConnectedCommandPanel(
+            session: liveSession, mode: $pipMode,
+            openPip: { expanded = true },
+            openHistory: { handoffToWorkspace(showHistory: true) },
+            openSettings: openSettings,
+            hidePip: hide,
+            closePanel: { expanded = false }
+        )
     }
 
     private var messageControls: some View {

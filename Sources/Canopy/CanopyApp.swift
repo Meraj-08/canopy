@@ -31,8 +31,8 @@ struct CanopyApp: App {
                 Button("Show Assistant", action: delegate.showAssistant)
                 Button("Open Command Panel", action: delegate.openCommandPanel)
                 Button("Open Workspace", action: delegate.openWorkspace)
-                Button("Open Setup", action: delegate.openSetup)
-                Button("Open Telemetry & Safety", action: delegate.openTelemetry)
+                Button("Show Introduction", action: delegate.openSetup)
+                Button("Activity Details", action: delegate.openTelemetry)
             }
         }
     }
@@ -55,43 +55,15 @@ private struct MenuBarHost: View {
     var openSetup: () -> Void
     var openSettings: () -> Void
     @StateObject private var presentation = MenuBarPresentation()
+    @State private var pipMode = PipMode.act
 
     var body: some View {
         VStack(spacing: 0) {
-            MenuBarPopoverView(
-                commandText: $draft.text,
-                executionMode: Binding(
-                    get: { liveSession.activeMode },
-                    set: { liveSession.selectMode($0) }
-                ),
-                micEnabled: Binding(
-                    get: { liveSession.micEnabled },
-                    set: { enabled in
-                        presentation.choosingVoice = enabled && liveSession.voiceChoice.liveRoute() == nil
-                        liveSession.setMicrophoneEnabled(enabled)
-                    }
-                ),
-                screenCaptureEnabled: Binding(
-                    get: { liveSession.screenCaptureEnabled },
-                    set: { liveSession.setScreenCaptureEnabled($0) }
-                ),
-                isRunning: liveSession.isRunning,
-                canSubmit: liveSession.canSubmitDraft,
-                canUndo: liveSession.canRequestUndo,
-                recipientDisclosure: MenuBarRecipientDisclosure.from(liveSession: liveSession),
-                onOpenDiagnostics: { presentation.showingDiagnostics = true },
-                spentUSD: liveSession.spentUSD,
-                maxUSD: liveSession.maxUSD,
-                redactionCount: liveSession.redactionCount,
-                onRun: {
-                    guard liveSession.canSubmitDraft,
-                          draft.readyToSubmit(isPrivate: liveSession.conversations.isPrivate) else { return }
-                    liveSession.submitDraft()
-                },
-                onUndo: { liveSession.requestUndo() },
-                onStop: { liveSession.emergencyStop() },
-                onOpenMain: openWorkspace,
-                onOpenOnboarding: openSetup
+            ConnectedMenuBar(
+                session: liveSession, mode: $pipMode,
+                openPip: { assistant.showExpanded() },
+                openHistory: openWorkspace,
+                openSettings: openSettings
             )
             if presentation.choosingVoice {
                 VoiceOptions(choice: liveSession.voiceChoice, compact: true, continuous: true) {

@@ -49,7 +49,7 @@ struct AppNotesReviewView: View {
         VStack(alignment: .leading, spacing: 5) {
             Text(verbatim: "App notes for \(appName)").bold()
             Text(verbatim: review.target.bundle).foregroundStyle(.secondary)
-            Text("Select notes to include with the goal shown below. Your planner, including any allowed cloud fallback, can receive them. Canopy keeps the goal in history and shows the preview reply here without saving it.")
+            Text("Select notes to include with the goal shown below. They stay on this Mac, or go only to a company already allowed to receive notes. Canopy keeps the goal in history and shows the preview reply here without saving it.")
             ScrollView {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(review.notes) { note in

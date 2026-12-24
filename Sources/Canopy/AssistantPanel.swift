@@ -404,6 +404,12 @@ private final class AssistantHostingView: NSHostingView<AssistantHUDHost> {
         super.invalidateIntrinsicContentSize()
         sizeChanged?()
     }
+
+    /// Empty parts of the panel, including the corners outside its shape, do not take the click.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let hit = super.hitTest(point) else { return nil }
+        return hit === self ? nil : hit
+    }
 }
 
 @MainActor
