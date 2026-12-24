@@ -25,7 +25,7 @@ struct OnboardingModelPage: View {
 
     private var text: String {
         if let checking = models.checking { return "Checking \(checking.modelName)…" }
-        return switch models.search {
+        return switch models.visibleSearch {
         case .found: "Pip needs an AI model. Here is what we found on this Mac."
         case .nothingFound: "No model found yet. Add an API key, or install Ollama for a free model that stays on this Mac."
         case .looking, .couldNotLook: "Pip needs an AI model."
@@ -33,7 +33,7 @@ struct OnboardingModelPage: View {
     }
 
     @ViewBuilder private var search: some View {
-        switch models.search {
+        switch models.visibleSearch {
         case .looking:
             HStack(spacing: 10) {
                 BusyRing(size: 16)
@@ -94,7 +94,7 @@ struct OnboardingModelPage: View {
         if let problem = models.problem { return "\(problem.title). \(problem.text)" }
         if let checking = models.checking { return "Checking \(checking.modelName)" }
         if let working = models.working { return "Working. \(working.modelName) answered." }
-        switch models.search {
+        switch models.visibleSearch {
         case .looking: return "Looking for models on this Mac"
         case .nothingFound: return "No model found yet"
         case .couldNotLook: return "Pip couldn’t look for models"
@@ -103,9 +103,9 @@ struct OnboardingModelPage: View {
     }
 
     private var look: MascotExpression {
-        if models.problem != nil || models.search == .couldNotLook { return .blocked }
-        if models.search == .looking || models.checking != nil { return .thinking }
-        if models.search == .nothingFound { return .idle }
+        if models.problem != nil || models.visibleSearch == .couldNotLook { return .blocked }
+        if models.visibleSearch == .looking || models.checking != nil { return .thinking }
+        if models.visibleSearch == .nothingFound { return .idle }
         return models.working != nil ? .done : .idle
     }
 }

@@ -6,7 +6,7 @@ import SwiftUI
 /// the steps and the result that were really reported.
 struct OnboardingTaskPage: View {
     let task: OnboardingTask
-    @Binding var draft: OnboardingRequest
+    @Binding var draft: OnboardingDraft
     let send: (OnboardingAction) -> Void
     @FocusState private var fieldFocused: Bool
 
@@ -51,9 +51,14 @@ struct OnboardingTaskPage: View {
                 Text("Your task").font(.canopyHeadline).foregroundStyle(.canopyText).accessibilityHidden(true)
                 Spacer()
                 if task.hasModel {
-                    SegmentPicker("Mode", selection: $draft.mode, options: [
+                    SegmentPicker<PipMode?>("Mode", selection: $draft.mode, options: [
                         .init(.act, "Act", symbol: "bolt.fill"), .init(.guide, "Guide", symbol: "hand.point.up.left.fill")
                     ])
+                    .onKeyPress(keys: [.leftArrow, .rightArrow]) { key in
+                        guard draft.mode == nil else { return .ignored }
+                        draft.mode = key.key == .leftArrow ? .act : .guide
+                        return .handled
+                    }
                 }
             }
             .padding(.horizontal, 2)
@@ -61,6 +66,10 @@ struct OnboardingTaskPage: View {
                 .lineLimit(1...3)
                 .focused($fieldFocused)
                 .canopyField(isFocused: fieldFocused)
+            if task.hasModel && draft.mode == nil && !draft.text.isEmpty {
+                Text("Choose Act to have Pip do it, or Guide to follow along.")
+                    .font(.canopyCallout).foregroundStyle(.canopyTextSecondary)
+            }
             if !task.hasModel {
                 Text("Without a model, Pip follows direct commands, like “open Safari”.")
                     .font(.canopyCallout).foregroundStyle(.canopyTextSecondary)
@@ -72,7 +81,9 @@ struct OnboardingTaskPage: View {
     }
 
     private func example(_ request: OnboardingRequest, _ detail: String) -> some View {
-        ChoiceRow(request.text, detail: detail, isSelected: draft == request) { draft = request }
+        ChoiceRow(request.text, detail: detail, isSelected: draft.text == request.text && draft.mode == request.mode) {
+            draft = OnboardingDraft(request)
+        }
     }
 
     // MARK: Before the first Act task
@@ -93,23 +104,18 @@ struct OnboardingTaskPage: View {
             Text(view.request).font(.canopyHeadline).foregroundStyle(.canopyText)
                 .fixedSize(horizontal: false, vertical: true)
             ForEach(view.steps) { StepRow($0.text, mark: $0.mark) }
-            if view.steps.isEmpty && isRunning(view) {
+            if view.steps.isEmpty && task.isRunning {
                 StepRow("Looking at \(view.app ?? "your apps")…", mark: .working)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(Theme.Space.l)
         .canopyCard()
-        if isRunning(view) {
+        if task.isRunning {
             Text("Press Esc twice to stop. Move the mouse to take over.")
                 .font(.canopyCallout).foregroundStyle(.canopyTextSecondary)
                 .padding(.horizontal, 2)
         }
-    }
-
-    private func isRunning(_ view: TaskView) -> Bool {
-        if case .ended = view.state { return false }
-        return view.blocker == nil
     }
 
     // MARK: The heading says where things stand

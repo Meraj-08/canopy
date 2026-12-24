@@ -6,14 +6,14 @@ import SwiftUI
 struct OnboardingFlow: View {
     let screen: OnboardingScreen
     let send: (OnboardingAction) -> Void
-    @KitState private var draft: OnboardingRequest
+    @KitState private var draft: OnboardingDraft
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    init(screen: OnboardingScreen, draft: OnboardingRequest = .init(text: "", mode: .act),
+    init(screen: OnboardingScreen, draft: OnboardingRequest? = nil,
          send: @escaping (OnboardingAction) -> Void) {
         self.screen = screen
         self.send = send
-        _draft = .init(initialValue: draft)
+        _draft = .init(initialValue: OnboardingDraft(draft))
     }
 
     var body: some View {
@@ -155,7 +155,7 @@ struct OnboardingWelcome: View {
 /// Back and Skip on the left, one main button on the right.
 struct OnboardingFooter: View {
     let screen: OnboardingScreen
-    let draft: OnboardingRequest
+    let draft: OnboardingDraft
     let send: (OnboardingAction) -> Void
 
     var body: some View {
@@ -180,11 +180,7 @@ struct OnboardingFooter: View {
         .background(.canopyCanvas)
     }
 
-    private var isRunning: Bool {
-        guard screen.step == .firstTask, case .task(let task) = screen.task.phase else { return false }
-        if case .ended = task.state { return false }
-        return task.blocker == nil
-    }
+    private var isRunning: Bool { screen.step == .firstTask && screen.task.isRunning }
 
     @ViewBuilder private var main: some View {
         switch screen.step {
@@ -217,17 +213,15 @@ struct OnboardingFooter: View {
         } else {
             Button("Finish without a task") { send(.finish) }.buttonStyle(.canopyQuiet)
             if screen.task.phase == .choosing {
-                Button("Start") { send(.start(request)) }
-                    .buttonStyle(CanopyButtonStyle(kind: request.text.isEmpty ? .secondary : .primary))
+                let request = draft.request(hasModel: screen.task.hasModel)
+                Button("Start") {
+                    if let request { send(.start(request)) }
+                }
+                    .buttonStyle(CanopyButtonStyle(kind: request == nil ? .secondary : .primary))
                     .keyboardShortcut(.defaultAction)
-                    .disabled(request.text.isEmpty)
+                    .disabled(request == nil)
             }
         }
-    }
-
-    private var request: OnboardingRequest {
-        OnboardingRequest(text: draft.text.trimmingCharacters(in: .whitespacesAndNewlines),
-                          mode: screen.task.hasModel ? draft.mode : .act)
     }
 
     private func primary(_ title: String, _ action: OnboardingAction) -> some View {

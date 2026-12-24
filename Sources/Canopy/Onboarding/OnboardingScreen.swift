@@ -57,7 +57,31 @@ struct OnboardingModels: Equatable {
     /// The model whose check just failed. Its row holds the reason.
     var failed: String?
 
-    var choices: [OnboardingChoice] { if case .found(let all) = search { all } else { [] } }
+    /// The visible list and VoiceOver must describe the same options.
+    var visibleSearch: Search {
+        guard case .found(let rows) = search else { return search }
+        let visible = rows.compactMap { choice -> OnboardingChoice? in
+            guard choice.row.company == "Anthropic" || choice.id == "claude-code" || choice.id == "anthropic-api"
+            else { return choice }
+            // Claude subscriptions are unavailable. Never advertise the key as a ready plan.
+            guard choice.kind == .key else { return nil }
+            var key = choice
+            key.row.recommended = nil
+            switch key.row.state {
+            case .working: key.row.state = .keySaved
+            case .signedIn, .signedOut: key.row.state = .found
+            default: break
+            }
+            return key
+        }
+        return visible.isEmpty ? .nothingFound : .found(visible)
+    }
+
+    var choices: [OnboardingChoice] {
+        if case .found(let rows) = visibleSearch { return rows }
+        return []
+    }
+
     var askingChoice: OnboardingChoice? { choices.first { $0.id == asking } }
     var checking: OnboardingChoice? { choices.first { $0.row.state == .checking } }
     var working: OnboardingChoice? { choices.first { $0.row.state == .working } }
@@ -108,9 +132,35 @@ struct OnboardingTask: Equatable {
         case task(TaskView)
     }
 
+    // Requesting a stop is not a result. Wait for the session to confirm it.
+    var isRunning: Bool {
+        guard case .task(let view) = phase, view.blocker == nil else { return false }
+        if case .ended = view.state { return false }
+        return true
+    }
+
     var phase: Phase = .choosing
     var hasAccessibility = true
     var hasModel = true
+}
+
+/// Only a complete request can leave the view.
+struct OnboardingDraft {
+    var text: String
+    var mode: PipMode?
+
+    init(_ request: OnboardingRequest? = nil) {
+        text = request?.text ?? ""
+        mode = request?.mode
+    }
+
+    func request(hasModel: Bool) -> OnboardingRequest? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if !hasModel && mode == nil { return .init(text: trimmed, mode: .act) }
+        guard let mode, mode == .act || (mode == .guide && hasModel) else { return nil }
+        return .init(text: trimmed, mode: mode)
+    }
 }
 
 struct OnboardingRequest: Equatable {

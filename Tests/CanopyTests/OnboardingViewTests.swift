@@ -97,6 +97,37 @@ struct OnboardingStateTests {
 struct OnboardingWordsTests {
     private let choice = Example.plan("codex", "ChatGPT plan (Codex)", "OpenAI", .signedIn)
 
+    @Test func typedTaskNeedsAnExplicitModeWhenBothAreAvailable() {
+        var draft = OnboardingDraft()
+        #expect(draft.mode == nil)
+        draft.text = "Open Finder"
+        #expect(draft.request(hasModel: true) == nil)
+        #expect(draft.request(hasModel: false)?.mode == .act)
+        draft.mode = .guide
+        #expect(draft.request(hasModel: true)?.mode == .guide)
+        #expect(draft.request(hasModel: false) == nil)
+        #expect(OnboardingDraft(.act).request(hasModel: true) == .act)
+    }
+
+    @Test func awaitingStopConfirmationRemainsInProgress() {
+        var task = OnboardingTask(phase: .task(Example.task(.working)))
+        #expect(task.isRunning)
+        task.phase = .task(Example.task(.ended(.stopped)))
+        #expect(!task.isRunning)
+    }
+
+    @Test func claudeRequiresAKeyAndIsNeverRecommended() {
+        let plan = Example.plan("claude-code", "Claude", "Anthropic", .signedIn)
+        let key = OnboardingChoice(row: ModelRow(id: "anthropic-api", name: "Claude", company: "Anthropic",
+                                                state: .working, recommended: "Saved"), kind: .key)
+        let models = OnboardingModels(search: .found([plan, key]), asking: plan.id)
+        #expect(models.choices.map(\.id) == [key.id])
+        #expect(models.choices.first?.row.recommended == nil)
+        #expect(models.askingChoice == nil)
+        #expect(OnboardingModels(search: .found([plan])).visibleSearch == .nothingFound)
+        #expect(models.working == nil)
+    }
+
     @Test func onlyACheckedResultSaysDone() {
         let task = Example.task(.idle)
         let ends: [TaskEnd] = [.sentNotChecked, .partly, .mayHaveChanged, .notPossible("No."), .question("Which?"), .stopped,
@@ -138,7 +169,7 @@ struct OnboardingWordsTests {
 /// Pictures for review, and proof that every state draws.
 @MainActor
 struct OnboardingPictureTests {
-    private func picture(_ name: String, _ screen: OnboardingScreen, draft: OnboardingRequest = .init(text: "", mode: .act),
+    private func picture(_ name: String, _ screen: OnboardingScreen, draft: OnboardingRequest? = nil,
                          looks: [RenderSupport.Look] = RenderSupport.Look.both) throws {
         let view = OnboardingFlow(screen: screen, draft: draft) { _ in }
         for image in try RenderSupport.pictures(name, of: view, size: Theme.Size.onboarding, looks: looks) {
@@ -232,10 +263,13 @@ struct OnboardingPictureTests {
     }
 
     @Test func longNamesKeepTheirButtons() throws {
-        var choices = Example.choices
-        choices[0].row.name = "Qwen3-VL 235B A22B Thinking with LM Studio"
-        choices[1].row.name = "मेरे मैक पर चलने वाला हिंदी मॉडल"
-        try picture("2-model-long-names", model(.init(search: .found(choices))))
+        let local = ["Qwen3-VL 235B A22B Thinking with LM Studio", "मेरे मैक पर चलने वाला हिंदी मॉडल"]
+        let models = OnboardingModels(search: .found(local.enumerated().map { index, name in
+            OnboardingChoice(row: ModelRow(id: "local-\(index)", name: name,
+                                           state: index == 0 ? .found : .notRunning), kind: .local)
+        }))
+        #expect(models.companiesToAsk.isEmpty)
+        try picture("2-model-long-names", model(models))
     }
 }
 
