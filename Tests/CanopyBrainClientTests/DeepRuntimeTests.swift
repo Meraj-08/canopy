@@ -5,7 +5,7 @@ import Testing
 
 @Suite("DeepRuntimeTests")
 struct DeepRuntimeTests {
-    @Test("Only an explicit Assistive preference enables bounded drift detection")
+    @Test("Only an explicit Assistive preference increases drift tolerance")
     func pointerToleranceDefaultsToStandard() {
         for invalid in [nil, "standard", "Assistive", "100", 100, Double.nan, true] as [Any?] {
             #expect(PointerTolerance(storedValue: invalid) == .standard)
@@ -14,10 +14,10 @@ struct DeepRuntimeTests {
 
         let detector = HumanTakeoverDetector { _ in }
         detector.arm(initialCursor: .zero)
-        for x in [8, 16, 24, 32] {
+        for x in [4, 8] {
             #expect(detector.observeMouseMove(to: CGPoint(x: x, y: 0), nowMs: 1000) == nil)
         }
-        #expect(detector.observeMouseMove(to: CGPoint(x: 56, y: 0), nowMs: 1001)?.kind == .mouseDisplacement)
+        #expect(detector.observeMouseMove(to: CGPoint(x: 12, y: 0), nowMs: 1001)?.kind == .mouseDisplacement)
     }
 
     @Test("Assistive tolerates bounded oscillation and stops gradual drift or a sudden jump")
@@ -44,7 +44,6 @@ struct DeepRuntimeTests {
         detector.arm()
         #expect(detector.observeMouseMove(to: .zero, nowMs: 1000) == nil)
         #expect(detector.observeMouseMove(to: CGPoint(x: 18, y: 0), nowMs: 1010) == nil)
-        detector.recordSyntheticInjection(targetPoint: CGPoint(x: 100, y: 0), nowMs: 1015)
         #expect(detector.observeMouseMove(to: CGPoint(x: 24, y: 0), nowMs: 1016)?.displacementPx == 24)
         detector.arm(initialCursor: .zero)
         #expect(detector.observeMouseMove(to: CGPoint(x: 100, y: 0),
@@ -83,7 +82,7 @@ struct DeepRuntimeTests {
 
         detector.arm(initialCursor: .zero)
         detector.setReviewWindow(43)
-        #expect(detector.observeMouseMove(to: CGPoint(x: 24, y: 0), nowMs: 2000)?.kind == .mouseDisplacement)
+        #expect(detector.observeMouseMove(to: CGPoint(x: 240, y: 0), nowMs: 2000) == nil)
     }
 
     @Test("HumanTakeoverDetector ignores Canopy synthetic events and triggers on physical drag")
@@ -112,21 +111,8 @@ struct DeepRuntimeTests {
         #expect(synthetic == nil)
         #expect(detector.isArmed == true)
 
-        // 2. Move within 100ms grace window after synthetic injection is ignored.
-        let withinGrace = detector.observeMouseMove(
-            to: CGPoint(x: 560, y: 560),
-            userDataTag: 0,
-            nowMs: 1050
-        )
-        #expect(withinGrace == nil)
-        #expect(detector.isArmed == true)
-
-        // 3. Physical human drag > 20px after grace window immediately disarms and yields.
-        let physical = detector.observeMouseMove(
-            to: CGPoint(x: 620, y: 620),
-            userDataTag: 0,
-            nowMs: 1300
-        )
+        // A physical move immediately after a tagged event still counts.
+        let physical = detector.observeMouseMove(to: CGPoint(x: 560, y: 560), nowMs: 1050)
         #expect(physical?.kind == .mouseDisplacement)
         #expect(detector.isArmed == false)
         #expect(detector.takeoverCount == 1)
