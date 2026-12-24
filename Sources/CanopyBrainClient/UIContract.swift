@@ -33,6 +33,7 @@ public struct TaskStepItem: Identifiable, Equatable, Sendable {
 
 /// How a task ended. Section 3.3.
 public enum TaskEnd: Equatable, Sendable {
+    case reply(String)
     case checked(String), sentNotChecked, partly, mayHaveChanged, notPossible(String)
     case question(String), stopped, takenOver, paused(until: Date)
     /// A correction could not be applied, so the paused task has ended. The panel

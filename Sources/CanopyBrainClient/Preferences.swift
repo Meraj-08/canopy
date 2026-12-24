@@ -14,6 +14,9 @@ public final class Preferences: ObservableObject {
         public var localOnly: Bool
         public var maxSpendUSD: Double
         public var inputs: InputModalityPreferences
+        public var page: SetupPage?
+        public var mode: BrainIntegrationMode?
+        public var routes: [RouteRole: RoleRouteConfiguration]?
 
         public init(model: String?, localOnly: Bool, maxSpendUSD: Double, inputs: InputModalityPreferences) {
             self.model = model
@@ -43,6 +46,7 @@ public final class Preferences: ObservableObject {
         public var providerChain = ""
         public var preferredPlannerModel: String?
         public var retiredModel: String?
+        public var needsRouteSelection: Bool?
         public var plannerFallback: String?
         public var providerManagedPlannerModel: String?
         public var savedRouteDigest: String?
@@ -62,19 +66,24 @@ public final class Preferences: ObservableObject {
         if defaults.object(forKey: Self.key) != nil {
             guard let data = defaults.data(forKey: Self.key),
                   var record = try? JSONDecoder().decode(Record.self, from: data),
-                  Self.valid(record) else { unreadable = true; return }
+                  Self.valid(record), Self.legacyTypesAreValid(defaults) else { unreadable = true; return }
             saved = data
             value = record
-            normalizeModels(&record)
             respectRevocations(&record)
+            normalizeModels(&record)
             if defaults.bool(forKey: Self.completedKey), record.step != .finished {
                 record.step = .finished
                 record.draft = nil
             }
-            if record != value {
-                if !save(record) { unreadable = true }
-            } else if defaults.object(forKey: Self.draftKey) != nil {
-                defaults.removeObject(forKey: Self.draftKey)
+            let hasDraft = defaults.object(forKey: Self.draftKey) != nil
+            if hasDraft && record.step != .finished && !importDraft(into: &record) {
+                unreadable = true
+                return
+            }
+            if record != value || (hasDraft && record.step != .finished) {
+                if !save(record, consumingDraft: record.step != .finished) { unreadable = true }
+            } else {
+                repairRestrictions(record)
             }
             return
         }
@@ -83,29 +92,7 @@ public final class Preferences: ObservableObject {
         if defaults.bool(forKey: Self.completedKey) {
             record.step = .finished
         } else if defaults.object(forKey: Self.draftKey) != nil {
-            struct Draft: Decodable {
-                let autoResume: Bool
-                let page: SetupPage
-                let routes: [RouteRole: RoleRouteConfiguration]
-                let localOnly: Bool?
-                let cap: Double
-                let inputs: InputModalityPreferences
-            }
-            guard let data = defaults.data(forKey: Self.draftKey),
-                  let old = try? JSONDecoder().decode(Draft.self, from: data) else {
-                unreadable = true
-                return
-            }
-            if old.autoResume {
-                let selection = old.routes[.planning]?.providerSpec
-                record.draft = Proposal(model: selection, localOnly: old.localOnly ?? true,
-                                        maxSpendUSD: old.cap, inputs: old.inputs)
-                switch old.page {
-                case .agent, .share: record.step = .model
-                case .permissions, .voice: record.step = .permissions
-                case .practice: record.step = .firstTask
-                }
-            } else { record.step = .finished }
+            guard importDraft(into: &record) else { unreadable = true; return }
         } else if hasPriorData || defaults.dictionaryRepresentation().keys.contains(where: { $0.hasPrefix("canopy.") }) {
             record.step = .finished
         }
@@ -125,7 +112,40 @@ public final class Preferences: ObservableObject {
         record.plannerFallback = defaults.string(forKey: "canopy.plannerFallback")
         record.providerManagedPlannerModel = defaults.string(forKey: "canopy.providerManagedPlannerModel")
         record.savedRouteDigest = defaults.string(forKey: "canopy.savedRouteDigest")
-        if !save(record) { unreadable = true }
+        if !save(record, consumingDraft: true) { unreadable = true }
+    }
+
+    private func importDraft(into record: inout Record) -> Bool {
+        struct Draft: Decodable {
+            let autoResume: Bool
+            let page: SetupPage
+            let mode: BrainIntegrationMode?
+            let routes: [RouteRole: RoleRouteConfiguration]
+            let localOnly: Bool?
+            let cap: Double
+            let inputs: InputModalityPreferences
+        }
+        guard let data = defaults.data(forKey: Self.draftKey),
+              let old = try? JSONDecoder().decode(Draft.self, from: data),
+              old.cap.isFinite, old.cap > 0,
+              old.routes.allSatisfy({ $0.key == $0.value.role }) else { return false }
+        record.setupProgress = nil
+        guard old.autoResume else { record.step = .finished; record.draft = nil; return true }
+        let routes = old.routes.mapValues { route in
+            route.ownership == .builtInOffline ? RouteCatalog.noModel(for: route.role) : route
+        }
+        var proposal = Proposal(model: routes[.planning]?.providerSpec, localOnly: old.localOnly ?? true,
+                                maxSpendUSD: old.cap, inputs: old.inputs)
+        proposal.page = old.page
+        proposal.mode = old.mode
+        proposal.routes = routes
+        record.draft = proposal
+        switch old.page {
+        case .agent, .share: record.step = .model
+        case .permissions, .voice: record.step = .permissions
+        case .practice: record.step = .firstTask
+        }
+        return true
     }
 
     private static func legacyTypesAreValid(_ defaults: UserDefaults) -> Bool {
@@ -197,10 +217,61 @@ public final class Preferences: ObservableObject {
             BrainIntegrationMode(rawValue: record.integration) != nil
     }
 
+    /// Read both copies even between a v2 commit and its last compatibility write.
+    public var effective: Record {
+        guard !unreadable, defaults.data(forKey: Self.key) == saved, Self.legacyTypesAreValid(defaults) else {
+            var denied = Record()
+            denied.confirmations = false
+            return denied
+        }
+        var current = value
+        respectRevocations(&current)
+        return current
+    }
+
+    private func repairRestrictions(_ record: Record) {
+        if record.localOnly { defaults.set(true, forKey: "canopy.localOnly") }
+        if !record.driveConsent { defaults.set(false, forKey: "canopy.driveConsent") }
+        if !record.confirmations { defaults.set(false, forKey: "canopy.confirmations") }
+        if !record.subscriptionAllowCloud { defaults.set(false, forKey: "canopy.subscriptionAllowCloud") }
+        if record.providerManagedPlannerModel == nil { defaults.removeObject(forKey: "canopy.providerManagedPlannerModel") }
+        if defaults.double(forKey: "canopy.maxSpendUSD") > record.maxSpendUSD {
+            defaults.set(record.maxSpendUSD, forKey: "canopy.maxSpendUSD")
+        }
+    }
+
     private func respectRevocations(_ next: inout Record) {
+        let cap = defaults.double(forKey: "canopy.maxSpendUSD")
+        if cap > 0 && cap < next.maxSpendUSD {
+            next.maxSpendUSD = cap
+            next.savedRouteDigest = nil
+        }
+        let legacyRoutes = defaults.data(forKey: FirstRunSetupModel.roleRoutesDefaultsKey)
+        let routesChanged = legacyRoutes != next.savedRoutes
+        func planner(_ data: Data?) -> RoleRouteConfiguration? {
+            guard let data else { return RouteCatalog.noModel(for: .planning) }
+            guard let routes = try? JSONDecoder().decode([RouteRole: RoleRouteConfiguration].self, from: data) else { return nil }
+            return routes[.planning] ?? RouteCatalog.noModel(for: .planning)
+        }
+        let plannerChanged = routesChanged && planner(legacyRoutes) != planner(next.savedRoutes)
+        if routesChanged { next.savedRoutes = nil }
+        if (defaults.string(forKey: "canopy.providerChain") ?? "") != next.providerChain ||
+            defaults.string(forKey: "canopy.preferredPlannerModel") != next.preferredPlannerModel ||
+            defaults.string(forKey: "canopy.plannerFallback") != next.plannerFallback ||
+            plannerChanged ||
+            (defaults.string(forKey: "canopy.integrationMode") ?? BrainIntegrationMode.canopyUsesPlanner.rawValue) != next.integration {
+            // Neither route is confirmed. Require a new selection before sending anything.
+            next.needsRouteSelection = true
+            next.providerChain = ""
+            next.preferredPlannerModel = nil
+            next.plannerFallback = nil
+            next.savedRoutes = nil
+            next.savedRouteDigest = nil
+            next.localOnly = true
+        }
         // Older settings surfaces may still revoke access between saves.
         // Never let an unrelated preference update restore an old grant.
-        if Self.localOnly(defaults) { next.localOnly = true }
+        if !next.localOnly && Self.localOnly(defaults) { next.localOnly = true; next.savedRouteDigest = nil }
         if !defaults.bool(forKey: "canopy.driveConsent") { next.driveConsent = false }
         if next.localOnly || !defaults.bool(forKey: "canopy.subscriptionAllowCloud") {
             next.subscriptionAllowCloud = false
@@ -214,12 +285,13 @@ public final class Preferences: ObservableObject {
 
     @discardableResult
     public func update(_ change: (inout Record) -> Void) -> Bool {
-        guard !unreadable, defaults.data(forKey: Self.key) == saved else { return false }
+        guard !unreadable, defaults.data(forKey: Self.key) == saved, Self.legacyTypesAreValid(defaults) else { return false }
         var next = value
         respectRevocations(&next)
         change(&next)
         if value.step == .finished || defaults.bool(forKey: Self.completedKey) { next.step = .finished }
         if next.step == .finished { next.draft = nil }
+        if !next.providerChain.isEmpty || next.preferredPlannerModel != nil { next.needsRouteSelection = nil }
         if next.providerChain != value.providerChain || next.preferredPlannerModel != value.preferredPlannerModel ||
             next.localOnly != value.localOnly || next.maxSpendUSD != value.maxSpendUSD ||
             next.integration != value.integration || next.subscriptionAllowCloud != value.subscriptionAllowCloud {
@@ -237,7 +309,7 @@ public final class Preferences: ObservableObject {
         return save(record)
     }
 
-    private func save(_ incoming: Record) -> Bool {
+    private func save(_ incoming: Record, consumingDraft: Bool = false) -> Bool {
         var record = incoming
         if record.localOnly { record.subscriptionAllowCloud = false }
         normalizeModels(&record)
@@ -250,7 +322,7 @@ public final class Preferences: ObservableObject {
               (try? JSONDecoder().decode(Record.self, from: read)) == record else { return false }
         saved = data
         if record.step == .finished { defaults.set(true, forKey: Self.completedKey) }
-        defaults.removeObject(forKey: Self.draftKey)
+        if consumingDraft { defaults.removeObject(forKey: Self.draftKey) }
         // Compatibility mirrors until the onboarding and Settings screens switch.
         defaults.set(record.autoStartBrain, forKey: "canopy.autoStartBrain")
         defaults.set(record.cursorSpeed, forKey: "canopy.cursorSpeed")
