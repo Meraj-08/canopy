@@ -36,6 +36,7 @@ extension SettingsScreen {
                     Button("Get Ollama") { send(.getOllama) }
                 }
             } else {
+                if content.taskRunning { NextTaskNote() }
                 CardSection("Available connections") {
                     ForEach(content.rows) { row in
                         if row.id != content.rows.first?.id { RowDivider() }
@@ -77,6 +78,9 @@ extension SettingsScreen {
                 SettingRow("If this model is unavailable") {
                     Picker("If this model is unavailable", selection: alternative) {
                         Text("Stop and tell me").tag(String?.none)
+                        if let saved = content.alternative, !content.alternatives.contains(where: { $0.id == saved.id }) {
+                            Text(content.backupLabel).tag(Optional(saved.id))
+                        }
                         ForEach(content.alternatives) { Text($0.name).tag(Optional($0.id)) }
                     }.labelsHidden().frame(maxWidth: 205)
                 }
@@ -88,12 +92,14 @@ extension SettingsScreen {
                             .labelsHidden().accessibilityValue(content.limit.formatted(.currency(code: "USD")))
                     }
                 }
+                if content.taskRunning { NextTaskNote() }
             }
         }
     }
 
     private var alternative: Binding<String?> {
-        Binding(get: { content.alternatives.first { $0.id == content.alternative }?.id }, set: { id in
+        Binding(get: { content.alternative?.id }, set: { id in
+            if id == content.alternative?.id { return }
             send(.alternative(content.alternatives.first { $0.id == id }))
         })
     }
@@ -125,8 +131,8 @@ extension SettingsScreen {
                         Button("Use") {
                             if row.company != nil { decision = row }
                             else {
-                                if let backup = content.rows.first(where: { $0.id == content.alternative }), backup.company != nil {
-                                    droppedBackup = backup.company
+                                if let backup = content.alternative, backup.recipient != .onThisMac {
+                                    droppedBackup = backup.name
                                     content.alternative = nil
                                     send(.alternative(nil))
                                 } else { droppedBackup = nil }
@@ -251,5 +257,11 @@ struct SettingsKeyEntry: View {
                     .buttonStyle(.canopyPrimary)
             }
         }.padding(24).frame(width: 400).onDisappear { secret = "" }
+    }
+}
+
+struct NextTaskNote: View {
+    var body: some View {
+        Text("Applies to your next task").foregroundStyle(.canopyTextSecondary)
     }
 }

@@ -2,6 +2,14 @@ import CanopyBrainClient
 import SwiftUI
 
 /// Inputs from the host. No settings store, permissions or network access in these views.
+/// A model the user saved, kept whether or not the latest check found it.
+struct SavedModel: Equatable {
+    enum Recipient: Equatable { case onThisMac, company(String), unknown }
+    var id: String
+    var name: String
+    var recipient: Recipient
+}
+
 struct SettingsContent {
     /// What takes control back from Pip. Keep in step with `HumanTakeoverDetector`.
     /// When pointer movement takes over again: "Move the mouse or press a key to take over."
@@ -48,7 +56,8 @@ struct SettingsContent {
     /// Exact models independently checked by the host, including upstream recipient checks.
     var eligible: Set<String> = []
     var connected: Set<String> = []
-    var alternative: String?
+    /// The saved online or on-device backup. Filled from saved settings, never from discovery.
+    var alternative: SavedModel?
     var limit = 2.0
     var localOnly = true
     var shareText: Set<String> = []
@@ -62,22 +71,23 @@ struct SettingsContent {
         return short.flatMap { $0.isEmpty ? nil : "Version \($0)" } ?? "Version unknown"
     }
 
-    /// Companies that may receive tasks: the chosen model's and, if set, its online backup's.
+    /// Companies that may receive tasks: the chosen model's and its backup's, from saved facts only.
     var recipients: [String] {
-        guard !localOnly, let active else { return [] }
-        let backup = alternative.flatMap { id in rows.first { $0.id == id } }
+        guard !localOnly else { return [] }
         var companies: [String] = []
-        for company in [active.company, backup?.company] {
-            if let company, !companies.contains(company) { companies.append(company) }
-        }
+        if let company = active?.company { companies.append(company) }
+        if case .company(let company)? = alternative?.recipient, !companies.contains(company) { companies.append(company) }
         return companies
     }
 
-    /// Only choices that are not already in force: the model and the sharing and safety choices.
-    /// Removing a plan, and history, voice, general and advanced changes, apply at once or stay on this Mac.
-    func showsNextTaskNote(on page: SettingsScreen.Page) -> Bool {
-        taskRunning && [.model, .privacy, .safety].contains(page)
+    /// What the backup picker shows as selected.
+    var backupLabel: String {
+        guard let saved = alternative else { return "Stop and tell me" }
+        return alternatives.contains { $0.id == saved.id } ? saved.name : "\(saved.name) – can’t be checked right now"
     }
+
+    /// A saved backup whose company is not known: it may receive tasks.
+    var backupRecipientUnknown: Bool { !localOnly && alternative?.recipient == .unknown }
 
     var rows: [ModelRow] {
         guard case .results(let rows) = discovery else { return [] }
@@ -187,9 +197,6 @@ struct SettingsScreen: View {
                                 Button("Check now") { send(.refresh) }
                             }
                             if page == .voice { Tag("Early", tone: .accent) }
-                        }
-                        if content.showsNextTaskNote(on: page ?? .general) {
-                            Text("Applies to your next task").foregroundStyle(.canopyTextSecondary)
                         }
                         if let name = droppedBackup, page == .model {
                             MessageCard("Online backup turned off",

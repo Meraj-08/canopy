@@ -93,38 +93,66 @@ struct SettingsViewTests {
         }
     }
 
-    @Test func planCannotMoveToPaidKey() {
+    @Test func localMainModelsOfferOnlyLocalBackups() {
         var data = settings
-        data.discovery = .results([local, plan, key])
-        data.active = plan
-        data.eligible.insert(key.id)
+        let second = ModelRow(id: "key2", name: "GPT", company: "OpenAI", state: .keySaved)
+        data.discovery = .results([local, key, second])
+        data.eligible = ["local", "key", "key2"]
         data.connected = data.eligible
         data.localOnly = false
-        #expect(data.alternatives == [local])
+        data.active = key
+        #expect(data.alternatives == [local, second])
         data.active = local
         #expect(data.alternatives.isEmpty)
-        #expect(data.recipients.isEmpty)
-        data.localOnly = true
-        #expect(data.alternatives.isEmpty)
+        data.active = plan
+        data.plans = ["plan"]
+        #expect(data.alternatives == [local])
     }
 
-    @Test func everyCompanyThatMayReceiveTasksIsListed() {
-        var data = settings
-        data.discovery = .results([local, plan, key])
-        data.eligible.insert(key.id)
-        data.connected = data.eligible
-        data.localOnly = false
-        data.active = plan
-        data.alternative = key.id
-        #expect(data.recipients == [plan.company, key.company].compactMap { $0 }.reduce(into: []) { if !$0.contains($1) { $0.append($1) } })
-        // Old saved settings: an on-device main model with an online backup still names the backup's company.
-        data.active = local
-        #expect(data.recipients == [key.company].compactMap { $0 })
-        data.alternative = nil
-        #expect(data.recipients.isEmpty)
-        data.localOnly = true
-        data.active = plan
-        #expect(data.recipients.isEmpty)
+    @Test func backupIdentityDoesNotDependOnDiscovery() {
+        let second = ModelRow(id: "key2", name: "GPT", company: "OpenAI", state: .keySaved)
+        let backups: [(String, SavedModel?)] = [
+            ("none", nil),
+            ("onThisMac", SavedModel(id: "local", name: local.name, recipient: .onThisMac)),
+            ("company", SavedModel(id: "key2", name: second.name, recipient: .company("OpenAI"))),
+            ("unknown", SavedModel(id: "key2", name: second.name, recipient: .unknown))]
+        for (kind, backup) in backups {
+            for mainOnline in [false, true] {
+                if kind == "onThisMac" && !mainOnline { continue }
+                for localOnly in [true, false] {
+                    for discovery in ["looking", "failed", "with", "without"] {
+                        var data = settings
+                        data.plans = []
+                        data.eligible = ["local", "key", "key2"]
+                        data.connected = data.eligible
+                        data.localOnly = localOnly
+                        data.active = mainOnline ? key : local
+                        data.alternative = backup
+                        switch discovery {
+                        case "looking": data.discovery = .looking
+                        case "failed": data.discovery = .failed
+                        case "with": data.discovery = .results([local, key, second])
+                        default: data.discovery = .results([local, key])
+                        }
+                        let cell = "\(kind) main online \(mainOnline) local only \(localOnly) \(discovery)"
+                        var expected: [String] = []
+                        if !localOnly {
+                            if mainOnline { expected.append("Google") }
+                            if kind == "company" { expected.append("OpenAI") }
+                        }
+                        #expect(data.recipients == expected, Comment(rawValue: cell))
+                        #expect(data.backupRecipientUnknown == (kind == "unknown" && !localOnly), Comment(rawValue: cell))
+                        var label = "Stop and tell me"
+                        if let backup {
+                            let found = discovery == "with" || (discovery == "without" && kind == "onThisMac")
+                            let listed = found && (kind == "onThisMac" || (!localOnly && mainOnline))
+                            label = listed ? backup.name : "\(backup.name) – can’t be checked right now"
+                        }
+                        #expect(data.backupLabel == label, Comment(rawValue: cell))
+                    }
+                }
+            }
+        }
     }
 
     @Test func connectionFailureMakesNoDeliveryClaim() {
@@ -136,17 +164,6 @@ struct SettingsViewTests {
             row.state = state
             #expect(!settings.status(row).lowercased().contains("sent"))
         }
-    }
-
-    @Test func nextTaskNoteOnlyForChoicesNotAlreadyInForce() {
-        var data = settings
-        data.taskRunning = true
-        for page in SettingsScreen.Page.allCases {
-            #expect(data.showsNextTaskNote(on: page) == [.model, .privacy, .safety].contains(page))
-        }
-        #expect(!data.showsNextTaskNote(on: .history) && !data.showsNextTaskNote(on: .general))
-        data.taskRunning = false
-        #expect(!data.showsNextTaskNote(on: .model))
     }
 
     @Test func sharingIsSeparateAndOffByDefault() {
@@ -270,12 +287,19 @@ struct SettingsViewTests {
         hindi.discovery = .results([local, plan, key])
         hindi.eligible.insert(key.id)
         hindi.connected = hindi.eligible
-        hindi.alternative = key.id
+        hindi.alternative = SavedModel(id: key.id, name: key.name, recipient: .company("Google"))
         hindi.notes = ["टेक्स्ट एडिटर", "मेल"]
         hindi.taskRunning = true
         for look in RenderSupport.Look.both {
             try render(hindi, .privacy, "privacy-two-companies-hindi-notes", look, tall: true)
             try render(hindi, .model, "model-backup-next-task", look)
+            var checking = hindi
+            checking.discovery = .looking
+            try render(checking, .model, "model-backup-while-checking", look)
+            try render(checking, .privacy, "privacy-while-checking", look)
+            var unknown = hindi
+            unknown.alternative = SavedModel(id: "old", name: "पुराना मॉडल", recipient: .unknown)
+            try render(unknown, .privacy, "privacy-backup-unknown", look)
         }
         data.permissions[.accessibility] = .waiting("सिस्टम सेटिंग्स खोलें और कैनोपी को इस कंप्यूटर के ऐप्स इस्तेमाल करने की अनुमति दें।")
         try render(data, .general, "waiting", .init(dark: true, highContrast: true, reduceTransparency: true))

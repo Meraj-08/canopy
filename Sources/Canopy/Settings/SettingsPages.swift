@@ -127,10 +127,16 @@ extension SettingsScreen {
             ToggleRow("Keep everything on this Mac", detail: "Only models on this Mac can be used.",
                       isOn: Binding(get: { content.localOnly }, set: { send(.localOnly($0)) }))
         }
-        if !content.recipients.isEmpty {
+        if !content.recipients.isEmpty || content.backupRecipientUnknown {
             ForEach(content.recipients, id: \.self) { company in
                 OnlineSharing(company: company, text: sharing(company, \.shareText),
-                              pictures: sharing(company, \.sharePictures))
+                              pictures: sharing(company, \.sharePictures), nextTask: content.taskRunning)
+            }
+            if content.backupRecipientUnknown {
+                MessageCard("Backup model", message: "Canopy can’t tell which company your backup model uses.", tone: .caution,
+                            symbol: "questionmark.circle") {
+                    Button("Remove backup") { content.alternative = nil; send(.alternative(nil)) }
+                }
             }
         } else {
             MessageCard("On this Mac", message: "No online model is receiving your tasks.", tone: .success, symbol: "desktopcomputer")
@@ -210,6 +216,7 @@ struct OnlineSharing: View {
     let company: String
     @Binding var text: Bool
     @Binding var pictures: Bool
+    var nextTask = false
 
     static func defaultDisclosure(_ company: String) -> String {
         "When you run a task, your request and the names of the buttons and fields in the app go to \(company). "
@@ -239,5 +246,6 @@ struct OnlineSharing: View {
             RowDivider()
             ToggleRow("Send pictures of the window to \(company)", detail: "Only the window Pip is using.", isOn: $pictures)
         }
+        if nextTask { NextTaskNote() }
     }
 }
