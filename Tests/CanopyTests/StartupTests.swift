@@ -250,6 +250,17 @@ struct StartupTests {
         }
     }
 
+    @Test(arguments: [false, true])
+    func hostedRoutesAwaitingLaunchApprovalHaveNoSetupRow(keyStored: Bool) {
+        let code = keyStored ? "key_unverified" : "key_missing"
+        let hosted = ["deepseek-api", "compatible-api"].map { route in
+            ScriptedChecks.connection(#"{"route_id":"\#(route)","name":"Hosted","recipient":"DeepSeek","local":false,"key_stored":\#(keyStored),"usable":false,"code":"\#(code)","detail":"Check key","models":["chat"]}"#)
+        }
+        let findings = ModelFindings(connections: hosted + [ScriptedChecks.claude])
+        let entries = ModelConnections.entries(from: findings)
+        #expect(entries.map(\.id) == ["anthropic-api"])
+    }
+
     @Test func onlineModelIsSavedOnlyAfterUseAndARealAnswer() async throws {
         try await mac { mac in
             let run = mac.launch()

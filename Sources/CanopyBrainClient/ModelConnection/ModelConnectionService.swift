@@ -37,29 +37,31 @@ public actor ModelConnectionService {
         creditsApprovedFor: ModelAccountCheck? = nil,
         verifiedLocal: [String: [String]] = [:],
         savedAPIModel: PlannerModelSelection? = nil,
-        answered: ModelReplyProof? = nil
+        answered: ModelReplyProof? = nil,
+        compatible: CompatibleServer? = nil
     ) async throws -> ModelConnectionReport {
         cancel()
         let generation = revision
         let task = Task.detached(priority: .userInitiated) { [root, presence, sessionID, keyRevision] in
             try Task.checkCancellation()
             _ = try Self.runtimePlan(root: root)
-            let accounts = ["openai-api": "OPENAI_API_KEY", "anthropic-api": "ANTHROPIC_API_KEY",
+            var accounts = ["openai-api": "OPENAI_API_KEY", "anthropic-api": "ANTHROPIC_API_KEY",
                             "gemini-api": "GEMINI_API_KEY", "openrouter-api": "OPENROUTER_API_KEY",
                             "deepseek-api": "DEEPSEEK_API_KEY"]
+            accounts["compatible-api"] = compatible?.keychainAccount
             let request = ConnectionRequest(
                 check_online: checkOnline?.rawValue,
                 managed_billing: checkOnline != nil && creditsApprovedFor == checkOnline,
                 stored_keys: accounts.compactMapValues(presence),
                 verified_local: verifiedLocal,
-                saved_api_model: savedAPIModel?.providerSpec
+                saved_api_model: savedAPIModel?.providerSpec, compatible: compatible
             )
             let data = try await Self.run(request, root: root, module: "canopy_brain.connections")
             try Task.checkCancellation()
             do {
                 let account = answered.flatMap { ModelReplyAccount(provider: $0.model.routeID) }
                 return try ModelConnectionReport(data: data, request: request, answered: answered,
-                                                 sessionID: sessionID, keyRevision: account.flatMap { keyRevision($0.rawValue) })
+                                                 sessionID: sessionID, keyRevision: account.flatMap { keyRevision(answered?.compatible?.keychainAccount ?? $0.rawValue) })
             } catch {
                 throw ModelConnectionError.invalidReport
             }

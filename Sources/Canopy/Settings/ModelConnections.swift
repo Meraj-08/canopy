@@ -156,7 +156,12 @@ final class ModelConnections: ObservableObject {
             }
             if let plan = ModelAccountCheck(rawValue: connection.id) { return [Self.entry(connection, plan, reason(connection, connection.models.first))] }
             guard let route = connection.id.hasSuffix("-api") ? String(connection.id.dropLast(4)) : nil,
-                  ModelReplyAccount(provider: route) != nil else { return [] }
+                  let account = ModelReplyAccount(provider: route) else { return [] }
+            // These routes need address/key setup and hosted launch approval before Use can work.
+            switch account {
+            case .deepseek, .compatible: return []
+            case .openai, .anthropic, .gemini: break
+            }
             let company = ModelIdentity(PlannerModelSelection(routeID: route, modelID: "x")).company ?? connection.recipient
             guard connection.keyStored == true, !connection.models.isEmpty else {
                 let name = ["OpenAI": "GPT", "Anthropic": "Claude", "Google": "Gemini"][company] ?? company
