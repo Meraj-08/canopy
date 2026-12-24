@@ -47,7 +47,12 @@ extension LiveSessionController {
     var taskSharing: SharingChoices { sharingGate.duringTask(saved: savedSharing) }
 
     func beginSharingForTask() {
-        if !taskStarted { sharingGate.beginTask(saved: savedSharing) }
+        guard !taskStarted else { return }
+        // The brain starts each task on the configured primary, even on a reused connection.
+        if let imageProvider, connectedProviders.first != imageProvider {
+            recordActiveProvider(imageProvider)
+        }
+        sharingGate.beginTask(saved: savedSharing)
     }
 
     /// False means the choice was not saved. Turning off still applies until Canopy quits.

@@ -56,6 +56,31 @@ struct SharingSessionTests {
         #expect(session.picturesAllowed)
     }
 
+    @Test func freshTaskRestoresPrimaryPicturesAfterTextFallback() async throws {
+        defer { clean() }
+        let session = session()
+        let routes = ["codex-app-server:first", "claude-code:second"]
+        session.recordConnectedProviders(routes)
+        session.screenCaptureEnabled = true
+        session.setSharing(.text, company: "Anthropic", enabled: true)
+        session.setSharing(.pictures, company: "Anthropic", enabled: true)
+        session.beginSharingForTask()
+        session.taskStarted = true
+        session.isRunning = true
+        let backup = try #require(PlannerModelSelection(providerSpec: routes[1]))
+        await session.handleServerEvent(.plannerModelActive(backup))
+        session.beginSharingForTask()
+        #expect(session.connectedProviders.first == routes[1])
+        #expect(session.textAllowed && !session.picturesAllowed)
+
+        await session.handleServerEvent(.taskUpdated(status: "completed", summary: "Done"))
+        try #require(!session.taskStarted && !session.isRunning)
+        session.setSharing(.pictures, company: "OpenAI", enabled: true)
+        session.beginSharingForTask()
+        #expect(session.connectedProviders == routes)
+        #expect(session.screenCaptureEnabled && session.picturesAllowed)
+    }
+
     @Test func turningOnWaitsForTheNextTask() {
         defer { clean() }
         let session = session()

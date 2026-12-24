@@ -15,7 +15,8 @@ from canopy_brain.commands import parse_command
 from canopy_brain.decider import DecisionConfig, DecisionKind
 from canopy_brain.dispatch import DesktopDispatch
 from canopy_brain.protocol import AXElement, Envelope, ExecutionMode, SameLabel
-from canopy_brain.providers import ModelRouter, SharingOffError, parse_provider_spec
+from canopy_brain.provider_routes import Capability, ModelOffer
+from canopy_brain.providers import ImageRouteError, ModelRouter, SharingOffError, parse_provider_spec
 from canopy_brain.safety import SafetyDecision
 from canopy_brain.server import BrainSession
 from canopy_brain.sharing import COMPANIES, COMPANY_NAMES, ScreenPrompt, SharingChoices
@@ -483,6 +484,27 @@ class SubscriptionRequests(SharingFixture):
                 await s.run_task("Describe this layout")
             first.complete.assert_not_awaited()
             self.assertEqual(self.sent(second), [expected] * 2)
+
+    async def test_only_fresh_task_can_send_picture_after_text_fallback(self):
+        models = (ModelOffer("model", frozenset({Capability.TEXT, Capability.IMAGE_INPUT}), exact_model=True),)
+        primary = adapter("codex-acp", models=models, quota_available=False)
+        backup = adapter("antigravity-acp", models=models)
+        s = self.plan("codex-acp", "antigravity-acp", sharing=choices(google="text pictures"))
+        with patch("canopy_brain.subscription.make_adapter",
+                   side_effect={"codex-acp": primary, "antigravity-acp": backup}.__getitem__):
+            with s.router.task_scope():
+                await s.router.stream_plan(prompt="Describe this layout")
+                with self.assertRaises(ImageRouteError):
+                    await s.router.stream_plan(prompt="Check the picture", frame_jpeg=JPEG)
+            primary.complete.assert_not_awaited()
+            primary.discover.return_value = adapter("codex-acp", models=models).discover.return_value
+            s.sharing = choices(openai="pictures", google="text pictures")
+            with s.router.task_scope():
+                await s.router.stream_plan(prompt="Describe this picture", frame_jpeg=JPEG)
+        backup.complete.assert_awaited_once()
+        self.assertEqual(backup.complete.await_args.kwargs["images"], [])
+        primary.complete.assert_awaited_once()
+        self.assertEqual(primary.complete.await_args.kwargs["images"], [JPEG])
 
     async def test_turned_off_while_the_plan_is_being_checked(self):
         mock = adapter("codex-acp")
