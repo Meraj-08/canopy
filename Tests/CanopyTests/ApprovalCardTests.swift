@@ -247,13 +247,62 @@ struct ApprovalWordsTests {
             .contains("The old and new text look alike but are not the same. They differ in spaces or line breaks."))
     }
 
+    /// The same name without anything that can't be seen.
+    private static func bare(_ text: String) -> String {
+        String(String.UnicodeScalarView(text.unicodeScalars.filter { ![0x200C, 0x200D, 0xFE0E, 0xFE0F].contains($0.value) }))
+    }
+
     @Test func joinersStayOnlyWhereTheyBelong() {
-        for text in ["क्\u{200D}ष", "क्\u{200C}ष", "👩\u{200D}💻", "❤\u{FE0F}", "🏳\u{FE0F}\u{200D}🌈", "1\u{FE0F}\u{20E3}"] {
+        for text in ["क्\u{200D}ष", "क्\u{200C}ष", "उन्\u{200D}हें", "ज़्\u{200D}य", "ক্\u{200C}ষ", "ක්\u{200D}ෂ", "👩\u{200D}💻", "❤\u{FE0F}",
+                     "🏳\u{FE0F}\u{200D}🌈", "👨\u{200D}👩\u{200D}👧\u{200D}👦", "👩🏻\u{200D}❤\u{FE0F}\u{200D}💋\u{200D}👨🏼", "👩🏽\u{200D}🚀",
+                     "Hi 👩\u{200D}💻, क्\u{200D}ष", "1\u{FE0F}\u{20E3}"] {
             #expect(Array(ApprovalText.exact(text).unicodeScalars) == Array(text.unicodeScalars))
+            #expect(!ApprovalCard(situation: .save(file: text)).title.contains(ApprovalText.hidden))
+            // Kept, but still pointed out when it is the only difference.
+            for (old, new) in [(text, Self.bare(text)), (Self.bare(text), text)] {
+                #expect(ApprovalCard(situation: .rename(from: old, to: new)).warnings.first
+                    == "The names look alike but are not the same. They differ in hidden characters.")
+            }
         }
-        for text in ["a\u{200D}", "a\u{200D}b", "क\u{200D}ष", "क्\u{200D}", "👩\u{200D}", "👩\u{200D}a", "a\u{FE0F}", "1\u{FE0F}",
+        for text in ["क्\u{200C}A.txt", "क्\u{200D}A.txt", "क्\u{200C}अ", "क्\u{200C}ষ", "क्\u{200C}1", "A्\u{200C}क", "्\u{200C}क",
+                     "क्\u{200C}\u{200C}ष", "👩\u{200D}🔥", "😀\u{200D}😀", "👩\u{200D}💻\u{200D}🔥", "👩\u{200D}\u{200D}💻",
+                     "👩\u{FE0F}\u{200D}💻", "a\u{200D}", "a\u{200D}b", "क\u{200D}ष", "क्\u{200D}", "👩\u{200D}", "👩\u{200D}a", "a\u{FE0F}", "1\u{FE0F}",
                      "😀\u{FE0F}", "❤\u{FE0E}", "❤\u{FE0F}\u{FE0F}", "\u{FE0F}"] {
-            #expect(ApprovalText.exact(text).contains(ApprovalText.hidden), "\(text.unicodeScalars.map(\.value))")
+            let shown = ApprovalText.exact(text)
+            #expect(shown.contains(ApprovalText.hidden), "\(text.unicodeScalars.map(\.value))")
+            #expect(!shown.unicodeScalars.contains { $0.value == 0x200C || $0.value == 0x200D })
+            // A single name, a recipient and either side of a rename.
+            #expect(ApprovalCard(situation: .save(file: text)).title.contains(ApprovalText.hidden))
+            if case .facts(let facts)? = ApprovalCard(situation: .send(.init(to: text))).details.first {
+                #expect(facts.first == .init(name: "To", value: shown))
+            } else {
+                Issue.record("The card has no recipient row")
+            }
+            for (old, new) in [(text, Self.bare(text)), (Self.bare(text), text)] where !Self.bare(text).isEmpty {
+                let card = ApprovalCard(situation: .rename(from: old, to: new))
+                #expect(card.title.contains(ApprovalText.hidden))
+                #expect(card.warnings.first == "The names look alike but are not the same. They differ in hidden characters.")
+            }
+        }
+    }
+
+    @Test func aSingleNameShowsAJoinerThatJoinsNothing() {
+        let card = ApprovalCard(situation: .save(file: "क्\u{200C}A.txt"), app: "TextEdit", window: "Notes")
+        #expect(card.title == "Save changes to “क्[hidden character]A.txt”?")
+    }
+
+    @Test func aMovedSpaceOrHiddenCharacterIsNamed() {
+        for (one, other, way) in [
+            ("a aa", "aa a", "spaces or line breaks"),
+            ("é aa", "e\u{0301}a a", "spaces or line breaks"),
+            ("aa\u{200B}a", "a\u{200B}aa", "hidden characters"),
+            ("a\u{200B} b", "a \u{200B}b", "hidden characters"),
+            ("a b\u{200B}", "a  b\u{200B}", "spaces or line breaks"),
+            ("é b", "e\u{0301} b", "how the same letters are stored"),
+            ("a aa", "aa \u{0430}", "spaces or line breaks and letters that look the same")
+        ] {
+            #expect(ApprovalText.hiddenDifference(one, other) == way)
+            #expect(ApprovalText.hiddenDifference(other, one) == way)
         }
     }
 
