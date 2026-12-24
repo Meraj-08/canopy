@@ -8,9 +8,10 @@ struct AdaptiveLessonTests {
     private let scope = UUID()
     private let finder = "com.apple.finder"
 
-    private func button(_ step: LessonStep, ref: Int, x: Double, enabled: Bool = true) -> AXElementSnapshot {
+    private func button(_ step: LessonStep, ref: Int, x: Double, enabled: Bool = true,
+                        focused: Bool = false) -> AXElementSnapshot {
         AXElementSnapshot(ref: ref, role: "AXButton", label: step.label,
-                          frame: [x, 30, 40, 25], enabled: enabled)
+                          frame: [x, 30, 40, 25], enabled: enabled, focused: focused)
     }
 
     private func sample(_ controls: [AXElementSnapshot], generation: UInt64 = 1,
@@ -107,11 +108,31 @@ struct AdaptiveLessonTests {
         #expect(sample([toolbar, sidebar], bundle: "com.apple.TextEdit") == nil)
     }
 
+    @Test func manualWorkspaceRetainsCueAcrossKeyboardFocusChangesOnly() throws {
+        let toolbar = button(.showToolbar, ref: 1, x: 20)
+        let sidebar = button(.showSidebar, ref: 2, x: 100)
+        let first = try #require(sample([toolbar, sidebar]))
+        var lesson = PhotoshopLesson(id: id, workflow: .showWorkspace)
+        try #require(lesson.observe(first) == true)
+        try #require(try lesson.accept(update("waiting_user", ref: 1)) == true)
+        let focused = try #require(sample([button(.showToolbar, ref: 1, x: 20, focused: true), sidebar], generation: 2))
+        try #require(lesson.refresh(focused) == true)
+        let switched = try #require(sample([toolbar, button(.showSidebar, ref: 2, x: 100, focused: true)], generation: 3))
+        try #require(lesson.refresh(switched) == true)
+        #expect(lesson.handoff() == false)
+        for changed in [button(.showSidebar, ref: 2, x: 101), button(.showSidebar, ref: 3, x: 100),
+                        button(.hideSidebar, ref: 2, x: 100)] {
+            let fresh = try #require(sample([toolbar, changed], generation: 4))
+            #expect(lesson.refresh(fresh) == false)
+        }
+        #expect(sample([toolbar], generation: 4) == nil)
+    }
+
     @Test func movedControlRequiresBrainRecheckBeforeHandoff() throws {
-        func sidebar(_ ref: Int, x: Double, generation: UInt64) throws -> LessonSample {
+        func sidebar(_ ref: Int, x: Double, generation: UInt64, focused: Bool = false) throws -> LessonSample {
             try #require(LessonSample(scope: scope, document: "opaque",
                 binding: .init(captureGeneration: generation, windowID: 8),
-                elements: [button(.showSidebar, ref: ref, x: x)], statusVerified: false,
+                elements: [button(.showSidebar, ref: ref, x: x, focused: focused)], statusVerified: false,
                 workflow: .showSidebar, bundle: finder))
         }
         for (ref, x) in [(7, 120.0), (9, 100.0)] {
@@ -122,6 +143,8 @@ struct AdaptiveLessonTests {
             let checked = try sidebar(ref, x: x, generation: 4)
             try #require(lesson.observe(first) == true)
             try #require(try lesson.accept(update("waiting_user", ref: 7, workflow: .showSidebar)) == true)
+            let focused = try sidebar(7, x: 100, generation: 2, focused: true)
+            #expect(lesson.refresh(focused) == false)
             #expect(lesson.recheck(same) == false)
             try #require(lesson.refresh(same) == true)
             #expect(lesson.refresh(moved) == false)

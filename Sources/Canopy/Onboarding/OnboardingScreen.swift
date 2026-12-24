@@ -43,7 +43,7 @@ struct OnboardingChoice: Identifiable, Equatable {
             case .keySaved, .checking, .working: return "Uses your API key from \(company)"
             default: return "Needs an API key from \(company)"
             }
-        case (.key, nil): return "OpenAI, Anthropic, Google or OpenRouter. You pay them per use."
+        case (.key, nil): return "OpenAI, Anthropic or Google. You pay them per use."
         }
     }
 }

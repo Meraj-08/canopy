@@ -1,5 +1,10 @@
 # Canopy, Skydive and Freefall
 
+For the separate supervised release, interruption and matched trials, see
+the [run sheet](../docs/results/README.md) and
+[observer instructions](../benchmarks/acceptance/README.md).
+The Skydive walkthrough stays outside the 180 matched attempts.
+
 ## What the comparison establishes
 
 The primary benchmark is the [Skydive walkthrough](https://youtu.be/nZ7w6HxRoNU). The original target ends at 12 minutes. The supplied summary extends through 12:55, so lighting and gradient mapping are tracked as additional work. Hindi replaces Kannada for Canopy. The [competitor video](https://youtu.be/NjYIQEp_hS8) covers **several products**. Its published chapters explicitly attribute YouTube-to-Sheets and iPhone control to Skydive. Those examples do not establish Freefall support. Only public chapter information was available for that video.

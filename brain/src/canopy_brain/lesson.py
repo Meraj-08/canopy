@@ -197,6 +197,12 @@ class Lesson:
             return self.state("I can’t verify the current step. Check the same window before continuing.")
 
     async def press(self, session, fresh, observe, emit):
+        def authorized():
+            return (session.mode == ExecutionMode.DRIVE and session.safety.drive_consent
+                    and session.review_enabled and not session.stopped)
+
+        if not authorized():
+            raise Unverified
         if self.goal:
             if len(self.goal.pairs) != 1 or fresh.control.label != self.goal.pairs[0][0]:
                 raise Unverified
@@ -226,7 +232,7 @@ class Lesson:
             return False
         if (session.observation_id != review.revision or session.observation_invalidated.is_set()
                 or not await observe(True) or session.capture_generation <= generation
-                or Observation.read(session, self.goal) != fresh or time.monotonic() >= review.deadline):
+                or not authorized() or Observation.read(session, self.goal) != fresh or time.monotonic() >= review.deadline):
             raise Unverified
         # Reserve before awaiting dispatch. Cancellation and lost receipts never retry.
         self.attempted.add(fresh.step)

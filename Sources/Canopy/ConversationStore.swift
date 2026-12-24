@@ -1,4 +1,6 @@
+import CanopyEngine
 import Combine
+import CryptoKit
 import Foundation
 
 struct Conversation: Codable, Equatable, Identifiable {
@@ -63,7 +65,26 @@ final class ConversationStore: ObservableObject {
     @Published private var saved = History()
     @Published private var transient = History()
     @Published private(set) var isPrivate = false
-    @Published private(set) var storageError: String?
+    enum LoadState { case loading, empty, readable, unreadable }
+    enum StorageFailure: String {
+        case inUse = "Another copy of Canopy is using your history. Tasks here won’t be saved."
+        case changed = "History changed. Reload it before making changes."
+        case open = "Saved history couldn’t be opened. Clear history to start again."
+        case save = "Couldn’t save conversation history."
+        case delete = "Couldn’t delete this task."
+        case clear = "Couldn’t clear saved history."
+        case recovery = "Canopy couldn’t finish clearing history. Check the saved files and try again."
+    }
+    @Published private(set) var failure: StorageFailure?
+    var storageError: String? { failure?.rawValue }
+    var loadState: LoadState {
+        if loading { return .loading }
+        if unreadable { return .unreadable }
+        return saved.conversations.isEmpty ? .empty : .readable
+    }
+    let didFinishTask = PassthroughSubject<Void, Never>()
+    private var loading = true
+    private let recoveryArchive: ReceiptArchive?
 
     /// Explicit navigation and privacy changes invalidate the controller's draft context.
     var onSelectionChange: (() -> Void)?
@@ -80,24 +101,140 @@ final class ConversationStore: ObservableObject {
     var selectedID: UUID? { history.selectedID }
     var selectedConversation: Conversation? { conversations.first { $0.id == selectedID } }
 
-    init(fileURL: URL? = nil, inMemory: Bool = false, now: @escaping () -> Date = { Date() }) {
+    private var ownership: ReceiptArchive.Ownership?
+    private var loadedRevision: Data?
+    private var pendingResults = Set<UUID>()
+    var unsavedFinish: Bool { !pendingResults.isEmpty }
+    var ownsHistory: Bool { file == nil || ownership != nil }
+    var recoveryFolder: URL? { recoveryArchive?.directoryURL }
+
+    init(fileURL: URL? = nil, inMemory: Bool = false, archive: ReceiptArchive? = nil,
+         now: @escaping () -> Date = { Date() }) {
         self.now = now
         file = inMemory ? nil : ConversationHistoryFile(url: fileURL ?? ConversationHistoryFile.defaultURL)
+        if inMemory { recoveryArchive = nil }
+        else if let archive { recoveryArchive = archive }
+        else if let fileURL {
+            let folder = fileURL.deletingLastPathComponent()
+            let run = folder.deletingLastPathComponent().appendingPathComponent("RunHistory")
+            recoveryArchive = ReceiptArchive(directory: folder.lastPathComponent == "Conversations" ? run : folder)
+        } else { recoveryArchive = ReceiptArchive() }
+        reload()
+    }
+
+    /// Release at shutdown. Any later use requires a full reload under a new lease.
+    func close() {
+        ownership = nil
+        loadedRevision = nil
+        active.removeAll()
+        saved = History()
+        pendingResults.removeAll()
+        unreadable = true
+        failure = .inUse
+    }
+
+    private static func revision(_ data: Data?) -> Data {
+        Data(SHA256.hash(data: data ?? Data()))
+    }
+
+    func taskRevision() throws -> Data {
+        guard ownsHistory else { throw ReceiptArchive.Failure.busy }
+        let actual = Self.revision(try file?.read())
+        guard file == nil || actual == loadedRevision else {
+            failure = .changed
+            throw ReceiptArchive.Failure.busy
+        }
+        return actual
+    }
+
+    func startFresh() throws {
+        guard ownsHistory, failure == .recovery, !isPrivate, active.isEmpty, canChangeSelection(),
+              let file, let recoveryArchive else { throw ReceiptArchive.Failure.busy }
+        let pending = unsavedFinish ? try JSONEncoder().encode(saved) : nil
+        try recoveryArchive.startFresh(tasks: file.read(), unsaved: pending) {
+            try file.write(JSONEncoder().encode(History()))
+        }
+        pendingResults.removeAll()
+        reload()
+        onSelectionChange?()
+    }
+
+    func requireClearRecovery() {
+        unreadable = true
+        failure = .recovery
+    }
+
+    enum ResultDestination { case currentHistory, previousHistory }
+
+    /// Reports where pending results were written, independently of the subsequent read.
+    @discardableResult
+    func reload() -> ResultDestination? {
+        var destination: ResultDestination?
+        guard !isPrivate, active.isEmpty, canChangeSelection() else { return destination }
+        loading = true
+        defer { loading = false }
+        if let archive = recoveryArchive, ownership == nil {
+            do { ownership = try archive.claimOwnership() }
+            catch {
+                unreadable = true
+                failure = error as? ReceiptArchive.Failure == .busy ? .inUse : .open
+                return destination
+            }
+        }
         do {
-            guard let data = try file?.read() else { return }
+            if let file {
+                try recoveryArchive?.recoverHistory(taskRevision: {
+                    try file.read().map { Self.revision($0) }
+                }, removingTasks: { try file.remove() })
+            }
+        } catch {
+            requireClearRecovery()
+            return destination
+        }
+        do {
+            unreadable = false
+            if unsavedFinish {
+                if let file, let recoveryArchive, Self.revision(try file.read()) != loadedRevision {
+                    // Only retain pending outcomes. The stale snapshot may include
+                    // tasks that were deliberately removed by the newer writer.
+                    let results = saved.conversations.flatMap(\.entries).filter { pendingResults.contains($0.id) }
+                    do {
+                        try recoveryArchive.preserveUnsavedResults(JSONEncoder().encode(results))
+                    } catch {
+                        failure = .changed
+                        return destination
+                    }
+                    pendingResults.removeAll()
+                    destination = .previousHistory
+                } else {
+                    guard save(saved) else { return destination }
+                    destination = .currentHistory
+                }
+            }
+            failure = nil
+            let bytes = try file?.read()
+            loadedRevision = Self.revision(bytes)
+            guard let data = bytes else {
+                saved = History()
+                return destination
+            }
             let loaded = try JSONDecoder().decode(History.self, from: data)
             guard loaded.version == 1 else { throw ConversationHistoryFile.Failure.invalidFile }
             saved = loaded
             var recovered = loaded
             if interruptRunning(in: &recovered) {
-                _ = save(recovered)
-                // Recovery in this window is final even if disk is temporarily unavailable.
+                if !save(recovered) {
+                    for entry in loaded.conversations.flatMap(\.entries) where entry.status == .running {
+                        pendingResults.insert(entry.id)
+                    }
+                }
                 saved = recovered
             }
         } catch {
             unreadable = true
-            storageError = "Saved history couldn’t be opened. Clear history to start again."
+            failure = .open
         }
+        return destination
     }
 
     @discardableResult
@@ -148,29 +285,51 @@ final class ConversationStore: ObservableObject {
         let removed = next.conversations.remove(at: index)
         let removedSelection = next.selectedID == id
         if removedSelection { next.selectedID = next.conversations.first?.id }
-        if commit(next) {
+        if commit(next, failure: .delete) {
             active.subtract(removed.entries.map(\.id))
             if removedSelection { onSelectionChange?() }
         }
     }
 
-    func clear() {
-        guard canChangeSelection() else { return }
+    @discardableResult
+    func clear() -> Bool {
+        guard canChangeSelection(), active.isEmpty, isPrivate || (ownsHistory && failure != .recovery) else { return false }
         if isPrivate {
             transient = History()
         } else {
             do {
+                _ = try taskRevision()
                 try file?.remove()
+                loadedRevision = Self.revision(nil)
+                pendingResults.removeAll()
                 saved = History()
                 unreadable = false
-                storageError = nil
+                failure = nil
             } catch {
-                storageError = "Couldn’t clear saved history."
-                return
+                if failure != .changed { failure = .clear }
+                return false
             }
         }
         active.removeAll()
         onSelectionChange?()
+        return true
+    }
+
+    /// Settings removed the saved file. Leave the private session and its draft alone.
+    func savedHistoryWasDeleted() {
+        guard ownsHistory, isPrivate || (active.isEmpty && canChangeSelection()) else { return }
+        do {
+            guard try file?.read() == nil else { return }
+            loadedRevision = Self.revision(nil)
+            pendingResults.removeAll()
+            saved = History()
+            unreadable = false
+            failure = nil
+            if !isPrivate { onSelectionChange?() }
+        } catch {
+            unreadable = true
+            failure = .open
+        }
     }
 
     func setPrivate(_ enabled: Bool) {
@@ -263,13 +422,14 @@ final class ConversationStore: ObservableObject {
 
     func finish(_ id: UUID, status: ConversationEntry.Status, receiptID: String? = nil) {
         guard status != .running else { return }
-        if update(id, change: { entry in
+        if update(id, terminal: true, change: { entry in
             entry.status = status
             entry.receiptID = receiptID.map { Self.text($0, limit: 160) }
             Self.resolvePendingSteps(in: &entry)
             return true
         }) {
             active.remove(id)
+            didFinishTask.send()
         }
     }
 
@@ -278,7 +438,7 @@ final class ConversationStore: ObservableObject {
         return Conversation(id: UUID(), title: "New conversation", createdAt: time, updatedAt: time, entries: [])
     }
 
-    private func update(_ id: UUID, change: (inout ConversationEntry) -> Bool) -> Bool {
+    private func update(_ id: UUID, terminal: Bool = false, change: (inout ConversationEntry) -> Bool) -> Bool {
         guard active.contains(id) else { return false }
         var next = history
         for index in next.conversations.indices {
@@ -291,7 +451,12 @@ final class ConversationStore: ObservableObject {
             conversation.entries[entryIndex].updatedAt = time
             next.conversations.remove(at: index)
             next.conversations.insert(conversation, at: 0)
-            return commit(next)
+            if commit(next) { return true }
+            guard terminal, !isPrivate else { return false }
+            // The live session has ended even if the last disk write failed.
+            saved = next
+            pendingResults.insert(id)
+            return true
         }
         return false
     }
@@ -312,7 +477,7 @@ final class ConversationStore: ObservableObject {
         return changed
     }
 
-    private func commit(_ proposed: History) -> Bool {
+    private func commit(_ proposed: History, failure: StorageFailure = .save) -> Bool {
         var next = proposed
         // One extra slot allows an empty draft even when saved history is full.
         while next.conversations.count > Self.conversationLimit ||
@@ -344,18 +509,28 @@ final class ConversationStore: ObservableObject {
             transient = next
             return true
         }
-        return save(next)
+        return save(next, failure: failure)
     }
 
-    private func save(_ next: History) -> Bool {
-        guard !unreadable else { return false }
+    private func save(_ next: History, failure operation: StorageFailure = .save) -> Bool {
+        guard ownsHistory, !unreadable else { return false }
         do {
-            if let file { try file.write(JSONEncoder().encode(next)) }
+            if try recoveryArchive?.hasPendingClear() == true {
+                requireClearRecovery()
+                return false
+            }
+            if let file {
+                _ = try taskRevision()
+                let data = try JSONEncoder().encode(next)
+                try file.write(data)
+                loadedRevision = Self.revision(data)
+            }
+            pendingResults.removeAll()
             saved = next
-            storageError = nil
+            failure = nil
             return true
         } catch {
-            storageError = "Couldn’t save conversation history."
+            if failure != .changed { failure = operation }
             return false
         }
     }
