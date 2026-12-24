@@ -227,6 +227,7 @@ extension LiveSessionController {
         func stop() { emergencyStop(reason: "I couldn’t verify this lesson step. Check the same window before continuing.") }
         switch event {
         case .started(let start):
+            taskView.state = .working
             let workflow = start.workflow ?? .photoshop
             guard !taskStarted, start.mode == activeMode, start.target_app == target.bundle, workflow.supports(target.bundle),
                   lesson == nil || lesson?.workflow == workflow,
@@ -324,6 +325,7 @@ extension LiveSessionController {
                 overlayController.clearGuidance()
                 // Keep the existing no-write fence until the same lesson resumes or stops.
                 limitLessonTurn(seconds: 90)
+                taskView.state = .ended(.paused(until: Date().addingTimeInterval(90)))
                 statusLine = "Lesson paused. Resume when you’re ready."
                 companion.transition(to: .guiding, text: statusLine)
                 return
@@ -369,6 +371,7 @@ extension LiveSessionController {
             if done {
                 clearLesson()
                 finishTurn(.completed, summary: statusLine)
+                taskView.state = .ended(.checked(statusLine))
                 release(stopped: false)
                 isRunning = false
                 companion.finishTask(status: "completed", text: statusLine, listening: isLiveStreaming)

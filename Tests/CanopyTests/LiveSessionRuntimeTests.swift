@@ -161,17 +161,17 @@ struct LiveSessionRuntimeTests {
         #expect(!session.isLiveStreaming && session.draft.text.isEmpty)
     }
 
-    @Test func demoReflectsSelectedPlannerWithoutPromotingTheMode() {
+    @Test func noModelReflectsSelectionWithoutPromotingTheMode() {
         let defaults = settings
         defer { defaults.removePersistentDomain(forName: domain) }
         defaults.set("fake:demo", forKey: "canopy.providerChain")
         let session = LiveSessionController(defaults: defaults, foreground: { nil })
-        #expect(session.usesDemoPlanner)
+        #expect(!session.hasPlannerModel)
         session.selectPlannerModel(PlannerModelSelection(providerSpec: "ollama:local"))
-        #expect(!session.usesDemoPlanner)
+        #expect(session.hasPlannerModel)
         #expect(session.activeMode == .dryRun)
         session.selectPlannerModel(nil)
-        #expect(session.usesDemoPlanner)
+        #expect(!session.hasPlannerModel)
         #expect(!session.liveEnabled && !session.isRunning)
     }
 
@@ -237,24 +237,76 @@ struct LiveSessionRuntimeTests {
         #expect(submitted != DesktopTarget(pid: 101, bundle: "other.app", window: a))
     }
 
+    @Test func typedRefusalKeepsSecretsOutOfTaskAndHistory() {
+        let defaults = settings
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        let text = "my password is blue horse 42"
+        session.draft.text = text
+        #expect(!session.submitDraft())
+        #expect(session.blocker == .secretInRequest)
+        #expect(session.taskView.request.isEmpty && session.draft.text == text)
+        #expect(session.activeEntryID == nil && session.connectionState == .disconnected)
+    }
+
+    @Test func typedStateUsesReceiptsInsteadOfDisplayText() async throws {
+        let defaults = settings
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        #expect(session.taskState == .idle)
+        session.pendingApproval = "Review"
+        #expect(session.taskState == .asking)
+        session.pendingApproval = nil
+        #expect(session.taskState == .working)
+        session.isRunning = true
+        await session.handleServerEvent(.taskUpdated(status: "completed", summary: "Done"))
+        #expect(session.taskState == .ended(.sentNotChecked))
+        session.isRunning = true
+        let event = try #require(BrainServerEvent.parse(jsonString:
+            #"{"type":"task.updated","data":{"route":"planner","provider_error":"no_model","task":{"status":"blocked"}}}"#))
+        await session.handleServerEvent(event)
+        #expect(session.blocker == .noModel && !session.taskView.usedModel)
+        session.endTask(.completed, summary: "Done", unresolved: true)
+        #expect(session.taskState == .ended(.mayHaveChanged))
+    }
+
+    @Test func progressDoesNotShowFutureStepsAsWork() throws {
+        let raw = #"{"type":"task.progress","data":{"id":"\#(UUID())","steps":[{"request":"First","condition":"","state":"sent","done":false},{"request":"Second","condition":"","state":"pending","done":false},{"request":"Third","condition":"","state":"pending","done":false}]}}"#
+        guard case .taskProgress(_, let steps) = BrainServerEvent.parse(jsonString: raw) else {
+            Issue.record("Missing progress")
+            return
+        }
+        #expect(LiveSessionController.visibleSteps(steps, running: true).map(\.mark) == [.sent, .working])
+        #expect(LiveSessionController.visibleSteps(steps, running: false).map(\.mark) == [.sent])
+    }
+
     @Test func fakePlannerReceiptCannotMasqueradeAsVerifiedWork() {
         let fake = #"{"type":"task.updated","data":{"route":"planner","provider":"fake:demo","task":{"status":"completed","summary":"Sent!"}}}"#
         guard case .taskUpdated(let status, let summary) = BrainServerEvent.parse(jsonString: fake) else {
-            Issue.record("Missing demo preview")
+            Issue.record("Missing no-model refusal")
             return
         }
-        #expect(status == "preview" && summary.contains("Demo planner") && !summary.contains("Sent!"))
+        #expect(status == "no_model" && summary.contains("needs a model") && !summary.contains("Sent!"))
         let live = fake.replacingOccurrences(of: "fake:demo", with: "ollama:local")
-        #expect(BrainServerEvent.parse(jsonString: live) == .taskUpdated(status: "completed", summary: "Sent!"))
+        #expect(BrainServerEvent.parse(jsonString: live)?.lifecycleEvent == .taskUpdated(status: "completed", summary: "Sent!"))
     }
 
     // Opt in with an explicit Python 3.11+ venv containing the brain dependencies.
     // The real local server runs the worktree's sources. No AX, media or writer grant.
     @Test(.enabled(if: ProcessInfo.processInfo.environment["CANOPY_TEST_BRAIN_PYTHON"] != nil))
     func authenticatedOfflineHUDRoundTrip() async throws {
+        try await exerciseHUD(directOnly: false)
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["CANOPY_TEST_BRAIN_PYTHON"] != nil))
+    func authenticatedDirectOnlyRoundTrip() async throws {
+        try await exerciseHUD(directOnly: true)
+    }
+
+    private func exerciseHUD(directOnly: Bool) async throws {
         let defaults = settings
         defer { defaults.removePersistentDomain(forName: domain) }
-        defaults.set("fake:demo", forKey: "canopy.providerChain")
+        defaults.set(directOnly ? "fake:demo" : "ollama:hud-fixture", forKey: "canopy.providerChain")
         defaults.set(true, forKey: "canopy.localOnly")
         defaults.set(true, forKey: "canopy.autoStartBrain")
         let manager = BrainProcessManager()
@@ -286,18 +338,26 @@ struct LiveSessionRuntimeTests {
             #expect(samples >= 2)
             #expect(session.statusLine.contains("Target changed"))
             #expect(HUDActivity.resolve(companion: session.companion) == .blocked)
-            try await submit("Explain the structure of this example project")
-            #expect(session.statusLine.contains("Demo planner"))
-            #expect(HUDActivity.resolve(companion: session.companion) == .idle)
-            #expect(session.usesDemoPlanner)
+            if directOnly {
+                try #require(session.connectedProviders.isEmpty && !session.hasPlannerModel)
+                try await submit("Explain the structure of this example project")
+                #expect(session.blocker == .noModel)
+                #expect(!session.taskView.usedModel)
+            } else {
+                #expect(session.connectedProviders == ["ollama:hud-fixture"])
+            }
             try await submit("Open Calculator")
             #expect(session.statusLine.contains("Preview only"))
             #expect(HUDActivity.resolve(companion: session.companion) == .idle)
-            #expect(!session.statusLine.contains("Demo planner"))
+            #expect(session.blocker == nil)
             #expect(!session.liveEnabled)
             let entries = try #require(session.conversations.selectedConversation?.entries)
-            #expect(entries.map(\.status) == [.failed, .preview, .preview])
-            #expect(entries[1].reply?.contains("Demo planner") == true)
+            if directOnly {
+                #expect(entries.map(\.status) == [.failed, .blocked, .preview])
+                #expect(entries[1].reply?.contains("needs a model") == true)
+            } else {
+                #expect(entries.map(\.status) == [.failed, .preview])
+            }
             #expect(entries.last?.reply == session.statusLine)
             #expect(session.activeRequest == nil)
         } catch {

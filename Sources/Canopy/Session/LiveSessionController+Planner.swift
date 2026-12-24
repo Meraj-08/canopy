@@ -10,12 +10,13 @@ import SwiftUI
 
 extension LiveSessionController {
     var plannerModelTitle: String {
+        guard hasPlannerModel else { return preferences.value.retiredModel ?? "No model" }
         if plannerSwitch.pending != nil {
             return plannerSwitch.active?.providerSpec ?? preferredPlannerModel?.providerSpec ?? "Configured route"
         }
         if let chosen = preferredPlannerModel ?? plannerSwitch.active { return chosen.providerSpec }
         // Surface a catalog selection without displaying arbitrary custom endpoint text.
-        let first = defaults.string(forKey: "canopy.providerChain")?.split(separator: ",").first
+        let first = preferences.value.providerChain.split(separator: ",").first
         return RouteCatalog.options(for: .planning).first { !$0.providerSpec.isEmpty && $0.providerSpec == first.map(String.init) }?.providerSpec
             ?? "Configured route"
     }
@@ -34,7 +35,7 @@ extension LiveSessionController {
     }
 
     var canSelectPlannerModel: Bool {
-        guard plannerSwitch.pending == nil, !external else { return false }
+        guard !preferences.unreadable, plannerSwitch.pending == nil, !external else { return false }
         return Self.plannerSelectionAllowed(idle: !isRunning && !liveEnabled,
                                             switchAvailable: taskStarted && plannerSwitchSupported,
                                             lesson: lesson, resuming: lessonResume)
@@ -47,6 +48,7 @@ extension LiveSessionController {
     }
 
     func canSelectPlannerModel(_ model: PlannerModelSelection) -> Bool {
+        guard model.routeID.lowercased() != "fake" else { return false }
         if let provider = PlannerModelCatalog.subscriptionProviders.first(where: { $0.id == model.routeID }) {
             return canSelectPlannerModel && provider.canSignIn
         }
@@ -57,7 +59,7 @@ extension LiveSessionController {
         (plannerSwitch.pending?.model ?? preferredPlannerModel) == model
     }
 
-    var plannerLocalOnly: Bool { defaults.bool(forKey: "canopy.localOnly") }
+    var plannerLocalOnly: Bool { preferences.unreadable || Preferences.localOnly(defaults) }
     var plannerCloudConsent: Bool { defaults.bool(forKey: "canopy.subscriptionAllowCloud") }
 
     func refreshPlannerModels() async {
@@ -90,11 +92,9 @@ extension LiveSessionController {
     }
 
     func applySetup(_ model: FirstRunSetupModel) -> Bool {
-        guard canApplySetup, model.finishSetup() else { return false }
+        guard canApplySetup, !preferences.unreadable, model.finishSetup(), preferences.acceptCompletedSetup() else { return false }
         if connection != nil { detachSession() }
         requiresFreshSetupPlan = true
-        persistPlannerModel(nil)
-        selectPlannerFallback(nil)
         plannerSwitch = PlannerSwitchState()
         plannerSelectionError = nil
         maxUSD = model.maxSpendUSD
@@ -103,9 +103,10 @@ extension LiveSessionController {
 
     func selectPlannerFallback(_ model: PlannerModelSelection?) {
         guard !isRunning, !liveEnabled, model.map(isSupportedSubscriptionModel(_:)) ?? true else { return }
-        plannerFallback = model
-        defaults.set(model?.providerSpec, forKey: "canopy.plannerFallback")
-        defaults.removeObject(forKey: "canopy.savedRouteDigest")
+        guard preferences.update({
+            $0.plannerFallback = model?.providerSpec
+            $0.savedRouteDigest = nil
+        }) else { return }
         if connection != nil { detachSession() }
     }
 
@@ -142,11 +143,15 @@ extension LiveSessionController {
     }
 
     func persistPlannerModel(_ model: PlannerModelSelection?, allowProviderManagedBilling: Bool = false) {
-        preferredPlannerModel = model
-        defaults.set(model?.providerSpec, forKey: "canopy.preferredPlannerModel")
-        defaults.set(allowProviderManagedBilling ? model?.providerSpec : nil,
-                                  forKey: "canopy.providerManagedPlannerModel")
-        defaults.removeObject(forKey: "canopy.savedRouteDigest")
+        guard preferences.update({
+            $0.preferredPlannerModel = model?.providerSpec
+            $0.providerManagedPlannerModel = allowProviderManagedBilling ? model?.providerSpec : nil
+            $0.retiredModel = nil
+            $0.savedRouteDigest = nil
+        }) else {
+            plannerSelectionError = "Pip couldn’t save your model choice."
+            return
+        }
     }
 
     func isSubscriptionModel(_ model: PlannerModelSelection) -> Bool {

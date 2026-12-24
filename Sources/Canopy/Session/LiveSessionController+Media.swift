@@ -86,10 +86,12 @@ extension LiveSessionController {
         let target = foreground()
         guard canStart(activeMode, target: target) else { return }
         guard let target, target.window != nil else {
+            taskView.blocker = .noWindow
             statusLine = "Focus an accessible window outside Canopy to share it"
             return
         }
         guard PermissionManager.currentSnapshot().screenRecording else {
+            taskView.blocker = .noScreenRecording
             statusLine = "Grant Screen Recording permission in Setup to share a window"
             return
         }

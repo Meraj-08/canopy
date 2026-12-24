@@ -81,7 +81,7 @@ extension LiveSessionController {
             plannerSwitch.confirmActive(model)
             connectedProviders = [model.providerSpec]
 
-        case .instantReply: return // Normalized by lifecycleEvent above.
+        case .instantReply, .plannerResult, .taskBlocked: return // Normalized by lifecycleEvent above.
         case .assistantText(let text):
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
             currentTurn?.receiveReply(text)
@@ -171,6 +171,7 @@ extension LiveSessionController {
                 return
             }
             taskStarted = true
+            taskView.state = .working
             watchObservation()
             if companion.state != .thinking {
                 companion.transition(to: .thinking, text: "Working…")
@@ -184,9 +185,11 @@ extension LiveSessionController {
             drivePause.resumed()
             progressID = id
             taskSteps = steps
+            taskView.steps = Self.visibleSteps(steps, running: true)
         case .taskUpdated(let status, let summary):
             drivePause.resumed()
             progressID = nil
+            let finalSteps = taskSteps
             taskSteps = []
             guard isRunning else {
                 if status == "stopped" { authority?.finishInterruption() }
@@ -215,12 +218,14 @@ extension LiveSessionController {
             }
             let unresolved = currentTurn?.uncertain == true || authority?.hasUnresolvedWrite == true
             let outcome: ConversationEntry.Status = status == "stopped" && summary == "Interrupted"
-                ? .interrupted : ConversationTurn.status(status)
+                ? .interrupted : status == "no_model" ? .blocked : ConversationTurn.status(status)
             if !["completed", "preview", "response"].contains(status) {
                 noteTextEditFailure("brain.task_outcome")
             }
             let message = summary.isEmpty ? status : summary
             finishTurn(outcome, summary: message, unresolved: unresolved)
+            applyResult(event, status: status, summary: message, unresolved: unresolved,
+                        hasPendingSteps: finalSteps.contains { !$0.done && $0.state != "verified" })
             release(stopped: status == "stopped")
             // A completed Guide preview is the marker's display interval.
             // Keep the original expiry and revision. Late draws still require taskStarted.
@@ -228,6 +233,7 @@ extension LiveSessionController {
             if !guided { overlayController.clearGuidance() }
             statusLine = unresolved ? "A desktop change may have occurred. Check the target before trying again." : message
             isRunning = false
+            taskView.canUndo = canRequestUndo
             if unresolved {
                 companion.finishTask(status: "unverified", text: statusLine, listening: isLiveStreaming)
             } else if case .instantReply = event {
@@ -243,7 +249,8 @@ extension LiveSessionController {
             spentUSD = report.spentUSD
             maxUSD = report.maxUSD
             if report.remainingUSD <= 0 {
-                emergencyStop(reason: "BudgetGuard cap reached")
+                emergencyStop(reason: "You reached your spending limit.")
+                taskView.blocker = .spendingLimit(Decimal(report.maxUSD))
             }
 
         case .privacyRedacted(let count):

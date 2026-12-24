@@ -82,6 +82,7 @@ extension LiveSessionController {
         discardPausedTask()
         grant = pending
         isRunning = true
+        taskView = TaskView(started: Date(), state: .asking)
         statusLine = "Review paired client request"
         pendingApproval = statusLine
         activeEntryID = nil
@@ -106,15 +107,16 @@ extension LiveSessionController {
         reviewPanel.dismiss()
         release(stopped: true)
         isRunning = false
+        taskView.state = .ended(.stopped)
         statusLine = "Paired client request stopped"
         companion.finishTask(status: "stopped", text: statusLine, listening: isLiveStreaming)
     }
 
     func reserve(_ body: String, mode: BrainExecutionMode) -> Bool {
-        guard !isRunning, !nativeActionPending, grant == nil else { statusLine = "Busy"; return false }
+        guard !isRunning, !nativeActionPending, grant == nil else { taskView.blocker = .busy; statusLine = "Busy"; return false }
         if mode == .drive || mode == .background {
             do { grant = try ExecutionBroker.local(body) }
-            catch ExecutionBroker.Failure.busy { statusLine = "Busy"; return false }
+            catch ExecutionBroker.Failure.busy { taskView.blocker = .busy; statusLine = "Busy"; return false }
             catch { statusLine = "Read-only • writer unavailable"; return false }
         }
         return true
@@ -125,6 +127,4 @@ extension LiveSessionController {
         grant = nil
         if external { external = false; detachSession() }
     }
-
-    @discardableResult
 }

@@ -10,7 +10,7 @@ import SwiftUI
 
 extension LiveSessionController {
     var voiceDraftPrivacyAllowed: Bool {
-        activeMode != .drive && defaults.bool(forKey: "canopy.localOnly") &&
+        activeMode != .drive && Preferences.localOnly(defaults) &&
             !conversations.isPrivate && !external && hudVisible != false
     }
 

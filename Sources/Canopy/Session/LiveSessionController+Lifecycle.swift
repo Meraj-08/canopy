@@ -45,7 +45,7 @@ extension LiveSessionController {
         if takeover, !unresolved, taskStarted, let progressID {
             drivePause.hold(progressID)
             pauseExpiry = Task { [weak self] in
-                do { try await Task.sleep(for: .seconds(1800)) } catch { return }
+                do { try await Task.sleep(for: DrivePause.lifetime) } catch { return }
                 guard let self, self.pausedTask == progressID else { return }
                 self.discardPausedTask()
                 self.statusLine = "The paused task expired."
@@ -58,6 +58,8 @@ extension LiveSessionController {
         let reason = unresolved
             ? reason + ". A desktop change may have occurred. Check the target." : reason
         finishTurn(interrupted ? .interrupted : .stopped, summary: reason, unresolved: unresolved)
+        taskView.canUndo = false
+        if takeover && !unresolved { taskView.state = .ended(.takenOver) }
         if reviewedVoice.isActive { reviewedVoice.stop() }
         inputMonitor.stop()
         authority = nil

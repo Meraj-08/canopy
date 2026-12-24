@@ -9,9 +9,10 @@ import os
 import SwiftUI
 
 extension LiveSessionController {
+    @discardableResult
     func sendCommand(_ text: String, mode: BrainExecutionMode) -> Bool {
         if mode == activeMode, PhotoshopLesson.acceptsTypedHandoff(text, waitingForClick: canHandoffLesson) {
-            guard allowRequest(text) else { return false }
+            guard admitRequest(text) else { return false }
             requestLessonHandoff()
             return lessonHandoffRequested
         }
@@ -21,10 +22,10 @@ extension LiveSessionController {
     func submitCommand(_ text: String, mode: BrainExecutionMode,
                              notes: (AppNotes.Review, Set<UUID>)?, resuming: LessonSample? = nil,
                              requiredReviewTarget: DesktopTarget? = nil, confirmedResume: Bool = false) -> Bool {
-        guard allowRequest(text) else { return false }
+        guard admitRequest(text) else { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let continuation = trimmed.lowercased() == "resume"
-        if continuation, let pendingCorrection, !allowRequest(pendingCorrection) { return false }
+        if continuation, let pendingCorrection, !admitRequest(pendingCorrection) { return false }
         if notes == nil, resuming == nil, requiredReviewTarget == nil,
            let watch = WatchSubmission.classify(trimmed, mode: mode) {
             switch watch {
@@ -63,7 +64,7 @@ extension LiveSessionController {
                 draft.notice = "App notes were not sent. Review them again in the intended window."
                 return false
             }
-            guard allowRequest(assembled) else { return false }
+            guard admitRequest(assembled) else { return false }
         }
         let correcting = trimmed.lowercased().hasPrefix("actually,") || trimmed.lowercased().hasPrefix("actually use ")
         let resumeID = showsTaskSteps ? pausedTask : nil
@@ -114,11 +115,17 @@ extension LiveSessionController {
             }
         }
         guard canStart(mode, target: target) else {
-            if beginTurn(goal: trimmed, target: target, mode: mode) { finishTurn(.blocked, summary: statusLine) }
+            if beginTurn(goal: trimmed, target: target, mode: mode) {
+                finishTurn(.blocked, summary: statusLine)
+                if target == nil && (mode != .drive || defaults.bool(forKey: "canopy.driveConsent")) {
+                    taskView.blocker = .noWindow
+                }
+            }
             return false
         }
         selectMode(mode)
         guard beginTurn(goal: trimmed, target: target, mode: mode, transientReply: notes != nil) else { return false }
+        if continuation { taskView.steps = Self.visibleSteps(taskSteps, running: false) }
         tracingTextEdit = textEditEntry
         guard reserve(trimmed, mode: mode) else {
             noteTextEditFailure("entry.writer")
@@ -166,7 +173,8 @@ extension LiveSessionController {
                        notes: (AppNotes.Review, Set<UUID>)?, localReview: Bool = false, resumeID: UUID? = nil,
                        correction: String? = nil, confirmedResume: Bool = false) {
         isRunning = true
-        statusLine = "Connecting to Canopy Brain…"
+        taskView.state = .looking
+        statusLine = "Looking at your request…"
         companion.transition(to: .thinking, text: statusLine)
 
         let requestedGeneration = generation
@@ -232,7 +240,13 @@ extension LiveSessionController {
                 noteTextEditFailure(predicate)
                 if lessonResume != nil { return emergencyStop(reason: "Couldn’t resume the lesson in Drive") }
                 overlayController.clearGuidance()
-                statusLine = "Brain error: \(error.localizedDescription)"
+                if error is BrainRouteError {
+                    statusLine = "Pip stopped because the connected model didn’t match your choice."
+                } else if blocker == .noWindow {
+                    statusLine = "Target changed or unavailable. Focus the intended window and try again."
+                } else {
+                    statusLine = "Pip couldn’t connect. Try again."
+                }
                 companion.finishTask(status: "failed", text: statusLine, listening: isLiveStreaming)
                 overlayController.update(annotations: annotationStore.items, companion: companion)
                 isRunning = taskStarted

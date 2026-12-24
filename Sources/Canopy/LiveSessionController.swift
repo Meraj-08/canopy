@@ -18,13 +18,13 @@ final class LiveSessionController: ObservableObject {
 
     var writtenHintsAllowed: Bool {
         let cap = defaults.double(forKey: "canopy.maxSpendUSD")
-        return canRecord && lesson == nil && lessonResume == nil && !external &&
+        return !preferences.unreadable && hasPlannerModel && canRecord && lesson == nil && lessonResume == nil && !external &&
             !conversations.isPrivate && !plannerLocalOnly &&
             !requiresFreshSetupPlan && cap.isFinite && cap > 0
     }
 
     func requestWrittenHint(_ question: String, request: UUID) async throws -> String {
-        guard allowRequest(question), writtenHintsAllowed, await processManager.isRunning,
+        guard admitRequest(question), writtenHintsAllowed, await processManager.isRunning,
               let plan = await processManager.activePlan, !plan.localOnly, plan.isLoopbackHost,
               let token = await processManager.ownerToken, plan.maxSpendUSD.isFinite, plan.maxSpendUSD > 0
         else { throw CancellationError() }
@@ -66,7 +66,15 @@ final class LiveSessionController: ObservableObject {
     var tracingTextEdit = false
     static let textEditLog = Logger(subsystem: "dev.canopy.Canopy", category: "TextEditEntry")
     @Published var activeEntryID: UUID?
-    @Published var pendingApproval: String?
+    @Published var taskView = TaskView()
+    var taskState: TaskState { taskView.state }
+    var blocker: Blocker? { taskView.blocker }
+    @Published var pendingApproval: String? {
+        didSet {
+            if pendingApproval != nil { taskView.state = .asking }
+            else if taskState == .asking { taskView.state = .working }
+        }
+    }
     @Published var targetBundle: String?
     @Published private(set) var contextRevision = 0
     var activeRequest: String? {
@@ -130,7 +138,7 @@ final class LiveSessionController: ObservableObject {
 
     @discardableResult
     func submitDraft() -> Bool {
-        guard canSubmitDraft, allowRequest(draft.text) else { return false }
+        guard canSubmitDraft, admitRequest(draft.text) else { return false }
         if reviewedWatchSubmission == nil, activeMode == .drive, reviewUnresolvedDriveIntent() { return false }
         if voiceDraftReview.stage == .editing {
             guard let command = VoiceDraftCommand(draft: draft.text),
@@ -185,14 +193,14 @@ final class LiveSessionController: ObservableObject {
     }
 
     func reviewAppNotes() -> AppNotes.Review? {
-        guard activeMode == .dryRun, !isRunning, canSubmitDraft, allowRequest(draft.text), !liveEnabled,
+        guard activeMode == .dryRun, !isRunning, canSubmitDraft, admitRequest(draft.text), !liveEnabled,
               reviewedWatchSubmission == nil, !conversations.isPrivate else { return nil }
         return appNotes.review(target: foreground(), goal: draft.text, isPrivate: conversations.isPrivate)
     }
 
     @discardableResult
     func submitDraftWithAppNotes(_ review: AppNotes.Review, selected: Set<UUID>) -> Bool {
-        guard canSubmitDraft, allowRequest(draft.text) else { return false }
+        guard canSubmitDraft, admitRequest(draft.text) else { return false }
         if reviewedWatchSubmission != nil { return submitDraft() }
         guard submitCommand(draft.text, mode: activeMode, notes: (review, selected)) else { return false }
         clearSubmittedDraft()
@@ -227,18 +235,21 @@ final class LiveSessionController: ObservableObject {
         beginHandoffProgress(goal: "", mode: activeMode)
         targetBundle = nil
         activeEntryID = nil
+        taskView = TaskView()
         statusLine = "Ready"
         companion.transition(to: .idle, text: statusLine)
     }
 
     func beginTurn(goal: String, target: DesktopTarget?, mode: BrainExecutionMode,
                            liveVoice: Bool = false, transientReply: Bool = false) -> Bool {
-        guard allowRequest(goal) else { return false }
+        guard admitRequest(goal) else { return false }
+        taskView = TaskView(request: liveVoice ? "" : goal, app: target?.bundle, started: Date(), state: .looking)
         targetBundle = target?.bundle
         currentTurn = ConversationTurn(store: conversations, requestID: UUID(), goal: goal,
                                        target: targetBundle, mode: mode, liveVoice: liveVoice, transientReply: transientReply)
         activeEntryID = currentTurn?.entryID
         guard currentTurn != nil else {
+            taskView.state = .ended(.notPossible("Pip couldn’t start this request."))
             statusLine = conversations.storageError ?? "Couldn’t start this request. Check chat storage or try private mode."
             companion.finishTask(status: "blocked", text: statusLine, listening: isLiveStreaming)
             return false
@@ -249,6 +260,7 @@ final class LiveSessionController: ObservableObject {
     func finishTurn(_ status: ConversationEntry.Status, summary: String, unresolved: Bool = false) {
         editReviews.invalidate()
         pendingApproval = nil
+        endTask(status, summary: summary, unresolved: unresolved || currentTurn?.uncertain == true)
         currentTurn?.finish(status, summary: summary, unresolved: unresolved)
         tracingTextEdit = false
         currentTurn = nil
@@ -268,6 +280,7 @@ final class LiveSessionController: ObservableObject {
 
     func discardPausedTask() {
         pauseExpiry?.cancel()
+        if pausedTask != nil { taskView.state = .ended(.stopped) }
         drivePause.stop()
         pendingCorrection = nil
         taskSteps = []
@@ -298,23 +311,35 @@ final class LiveSessionController: ObservableObject {
     @Published var lastGoalText: String = ""
     @Published var verifiedActions: [ClaudeHandoffActionRecord] = []
     @Published var unresolvedActions: [ClaudeHandoffActionRecord] = []
-    @Published var preferredPlannerModel: PlannerModelSelection?
-    @Published var plannerFallback: PlannerModelSelection?
+    private var preferenceObserver: AnyCancellable?
+    var preferredPlannerModel: PlannerModelSelection? {
+        preferences.value.preferredPlannerModel.flatMap(PlannerModelSelection.init(providerSpec:))
+    }
+    var plannerFallback: PlannerModelSelection? {
+        preferences.value.plannerFallback.flatMap(PlannerModelSelection.init(providerSpec:))
+    }
     @Published var connectedProviders: [String] = []
 
-    var usesDemoPlanner: Bool {
-        if let first = connectedProviders.first { return first.hasPrefix("fake:") }
-        if !external, defaults.string(forKey: "canopy.integrationMode") != BrainIntegrationMode.externalAgentUsesCanopy.rawValue,
-           let preferredPlannerModel { return preferredPlannerModel.routeID == "fake" }
-        let chain = defaults.string(forKey: "canopy.providerChain") ?? "fake:demo"
-        return chain.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("fake:")
+    let preferences: Preferences
+    var hasPlannerModel: Bool {
+        preferredPlannerModel != nil || !preferences.value.providerChain.isEmpty
     }
+
+    // Kept for the old setup window until its no-model UI lands.
+    var usesDemoPlanner: Bool { !hasPlannerModel }
+
     @Published var plannerSwitch = PlannerSwitchState()
     @Published var plannerSelectionError: String?
     @Published var plannerCatalogStatus: String?
     var plannerSwitchSupported = false
 
     let reviewPanel = EditReviewPanel()
+    private final class TemporarySettings {
+        let name = "Canopy.SessionTests." + UUID().uuidString
+        deinit { UserDefaults(suiteName: name)?.removePersistentDomain(forName: name) }
+    }
+
+    private let temporarySettings: TemporarySettings?
     let defaults: UserDefaults
     let processManager: BrainProcessManager
     let foreground: @MainActor () -> DesktopTarget?
@@ -439,9 +464,16 @@ final class LiveSessionController: ObservableObject {
          foreground: @escaping @MainActor () -> DesktopTarget? = DesktopTarget.foreground,
          processManager: BrainProcessManager = BrainProcessManager(),
          brainRoot: URL? = nil, pythonExecutable: String? = nil, port: Int = 8765,
-         conversations: ConversationStore? = nil) {
+         conversations: ConversationStore? = nil, modelExists: @escaping (String) -> Bool = { _ in true }) {
         // SwiftPM tests and synthetic sessions never open or recover the real archive.
         let production = defaults === UserDefaults.standard && Bundle.main.executableURL?.lastPathComponent == "Canopy"
+        let temporary = !production && defaults === UserDefaults.standard ? TemporarySettings() : nil
+        self.temporarySettings = temporary
+        let defaults = temporary.map { UserDefaults(suiteName: $0.name)! } ?? defaults
+        let prior = production && FileManager.default.fileExists(
+            atPath: URL.applicationSupportDirectory.appending(path: "Canopy").path)
+        let store = Preferences(defaults: defaults, hasPriorData: prior, modelExists: modelExists)
+        self.preferences = store
         self.conversations = conversations ?? ConversationStore(inMemory: !production)
         self.appNotes = AppNotes(storage: production
             ? KeychainStore(service: "com.canopy.app-notes")
@@ -453,16 +485,21 @@ final class LiveSessionController: ObservableObject {
         self.brainRoot = brainRoot
         self.pythonExecutable = pythonExecutable
         self.port = port
-        self.keychain = defaults === UserDefaults.standard ? KeychainStore() : InMemorySecretStore()
-        preferredPlannerModel = defaults.string(forKey: "canopy.preferredPlannerModel")
-            .flatMap(PlannerModelSelection.init(providerSpec:))
-        plannerFallback = defaults.string(forKey: "canopy.plannerFallback")
-            .flatMap(PlannerModelSelection.init(providerSpec:))
-        let savedCap = defaults.double(forKey: "canopy.maxSpendUSD")
-        if savedCap > 0 { self.maxUSD = savedCap }
-        let configuredPairs = defaults === UserDefaults.standard ? ProcessInfo.processInfo.environment["CANOPY_MCP_PAIRS"]
+        self.keychain = production ? KeychainStore() : InMemorySecretStore()
+        self.maxUSD = store.value.maxSpendUSD
+        let configuredPairs = production ? ProcessInfo.processInfo.environment["CANOPY_MCP_PAIRS"]
             .map { Set($0.split(separator: ",").map(String.init)) } ?? [] : []
         self.staticMCPPairs = configuredPairs
+        // Published delivers the new value before replacing the old one.
+        preferenceObserver = store.$value.dropFirst().sink { [weak self] next in
+            guard let self else { return }
+            let old = self.preferences.value
+            if (!old.localOnly && next.localOnly) || (old.driveConsent && !next.driveConsent) ||
+                (old.subscriptionAllowCloud && !next.subscriptionAllowCloud) {
+                self.plannerPrivacyChanged()
+            }
+            self.objectWillChange.send()
+        }
         voiceChoice.beforeChange = { [weak self] in
             guard let self else { return }
             if self.micEnabled { self.emergencyStop(reason: "Voice selection changed") }

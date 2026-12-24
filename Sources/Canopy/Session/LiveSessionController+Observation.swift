@@ -67,6 +67,7 @@ extension LiveSessionController {
             }
             try await conn.sendAXElements([], after: actionID)
             if actionID == nil && (activeMode != .dryRun || target != nil || screenCaptureEnabled) {
+                taskView.blocker = .noWindow
                 throw BrainProtocolError.invalidEnvelope("Target changed or unavailable. Focus the intended window and try again.")
             }
             return

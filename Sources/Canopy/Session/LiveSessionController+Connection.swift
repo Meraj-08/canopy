@@ -64,10 +64,13 @@ extension LiveSessionController {
     private func connect(mode: BrainExecutionMode) async throws {
         try Task.checkCancellation()
         let autoStart = defaults.object(forKey: "canopy.autoStartBrain") as? Bool ?? true
-        let legacyChain = defaults.string(forKey: "canopy.providerChain") ?? "fake:demo"
+        guard !preferences.unreadable else {
+            throw BrainProtocolError.invalidEnvelope("Pip couldn’t read your saved settings. Your choices were not changed.")
+        }
+        let legacyChain = preferences.value.providerChain
         let savedCap = defaults.double(forKey: "canopy.maxSpendUSD")
         let maxSpendUSD = savedCap > 0 ? savedCap : self.maxUSD
-        let localOnly = defaults.bool(forKey: "canopy.localOnly")
+        let localOnly = plannerLocalOnly
         let integrationRaw = defaults.string(forKey: "canopy.integrationMode") ?? ""
         let integrationMode = BrainIntegrationMode(rawValue: integrationRaw) ?? .canopyUsesPlanner
         let savedRouteDigest = defaults.string(forKey: "canopy.savedRouteDigest")
@@ -165,7 +168,8 @@ extension LiveSessionController {
                     micAuthorized: micEnabled,
                     screenAuthorized: screenCaptureEnabled, maxSpendUSD: maxSpendUSD,
                     localOnly: localOnly, integrationMode: integrationMode,
-                    expectedRouteDigest: expectedDigest, expectedProviders: selectedProviders, revokedTasks: revoked
+                    expectedRouteDigest: expectedDigest, expectedProviders: providerChain.split(separator: ",").map(String.init),
+                    revokedTasks: revoked
                 )
                 drivePause.acknowledge(revoked)
                 guard drivePause.revoked.isEmpty else {
@@ -195,7 +199,7 @@ extension LiveSessionController {
                 self.maxUSD = echoedCap
             }
             if expectedDigest == nil, let digest = handshake.routeDigest, !digest.isEmpty {
-                defaults.set(digest, forKey: "canopy.savedRouteDigest")
+                if !providerChain.isEmpty { preferences.update { $0.savedRouteDigest = digest } }
             }
         }
         executor = DesktopActionExecutor(ownerToken: ownerToken, authority: gate)
