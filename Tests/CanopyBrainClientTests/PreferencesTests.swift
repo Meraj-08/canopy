@@ -219,7 +219,14 @@ struct PreferencesTests {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent().appending(path: "Sources")
         for path in try FileManager.default.subpathsOfDirectory(atPath: root.path) where path.hasSuffix(".swift") {
-            let source = try String(contentsOf: root.appending(path: path), encoding: .utf8)
+            var source = try String(contentsOf: root.appending(path: path), encoding: .utf8)
+            // The footprint lists legacy keys for users. Ignore only its inventory entry.
+            if path == "Canopy/AppBasics/CanopyFootprint.swift",
+               let start = source.range(of: "static let settingsKeys: [String] = [")?.upperBound,
+               let end = source[start...].firstIndex(of: "]"),
+               let entry = source.range(of: #""canopy.localOnly","#, range: start..<end) {
+                source.removeSubrange(entry)
+            }
             #expect(!source.contains("fake:demo"), "Removed model in \(path)")
             if path != "CanopyBrainClient/Preferences.swift" {
                 #expect(!source.contains("canopy.localOnly"), "Direct privacy read in \(path)")
