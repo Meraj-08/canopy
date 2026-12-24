@@ -80,9 +80,9 @@ public final class LocalGoalPort {
     public func revokeScopedToken(_ token: String) {
         let caller = Self.tokenHash(token)
         guard scopedPairs.remove(caller) != nil else { return }
-        agentReads.unpaired(caller)
         observationConsent.remove(caller: caller)
         cancelReplies { $0.caller == caller }
+        agentReads.unpaired(caller)
         if let id = owner.activeTaskID(caller: caller) { cancel(id) }
     }
 
@@ -120,8 +120,8 @@ public final class LocalGoalPort {
                 switch try owner.admit(caller: caller, request: id, body: text, available: available()) {
                 case .existing(let previous): receipt = previous
                 case .accepted(let grant):
-                    agentReads.submitted(grant.id, by: caller)
                     observationTask = peer.map { (grant.id, $0, caller) }
+                    agentReads.submitted(grant.id, by: caller)
                     submit(grant, text)
                     guard let created = owner.status(caller: caller, id: grant.id) else { return ["error": "Read-only"] }
                     receipt = created
@@ -190,6 +190,7 @@ public final class LocalGoalPort {
             guard bytes.count <= 2_048, prepared.record(permit.agentLabel),
                   observationConsent.isCurrent(permit), owner.activeTaskID(caller: caller) == id,
                   prepared.isCurrent() else { throw PairedObservationRefusal.notAllowed }
+            if view == .window { agentReads.shown(to: caller) }
             send(bytes, Delivery(task: id, caller: caller, agent: permit.agentID, view: view))
         } catch {
             let refusal = error as? PairedObservationRefusal ?? .notAllowed
