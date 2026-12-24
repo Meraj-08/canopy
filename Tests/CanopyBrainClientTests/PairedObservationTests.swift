@@ -80,6 +80,21 @@ struct PairedObservationTests {
         #expect(consent.begin(caller: "paired", peer: peer, now: now + .seconds(1)) != nil)
     }
 
+    @Test func nativeWindowPolicyDistinguishesPrivateWindowsAndSecureFields() {
+        #expect(WindowCaptureScope.pairedWindowRestriction(
+            role: "AXWindow", subrole: "", title: "Private Browsing", description: ""
+        ) == .privateWindow)
+        #expect(WindowCaptureScope.pairedWindowRestriction(
+            role: "AXWindow", subrole: "", title: "Ｐｒｉｖａｔｅ Browsing", description: ""
+        ) == .privateWindow)
+        #expect(WindowCaptureScope.pairedWindowRestriction(
+            role: "AXTextField", subrole: "AXSecureTextField", title: "", description: ""
+        ) == .secretOnScreen)
+        #expect(WindowCaptureScope.pairedWindowRestriction(
+            role: "AXButton", subrole: "", title: "Save", description: ""
+        ) == nil)
+    }
+
     @Test func unknownTaskIsRefusedBeforeReadingAnything() async throws {
         let fixture = try Fixture()
         defer { try? FileManager.default.removeItem(at: fixture.directory) }

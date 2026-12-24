@@ -15,9 +15,8 @@ extension LiveSessionController {
         let observationRevision = observationGeneration
         let target = boundTarget
         if let target, target.window != nil {
-            guard targetIsCurrent, WindowCaptureScope.pairedTaskWindowIsSafe(target) else {
-                throw PairedObservationRefusal.privateWindow
-            }
+            guard targetIsCurrent else { throw PairedObservationRefusal.taskUnavailable }
+            if let refusal = WindowCaptureScope.pairedTaskWindowRefusal(target) { throw refusal }
         }
         let payload = PairedObservationPayload(taskID: rawID, steps: pairedObservationSteps)
         // Queued Stop, takeover or privacy changes can run before the final check.
@@ -28,7 +27,7 @@ extension LiveSessionController {
                   self.boundTarget == target, !self.conversations.isPrivate, !self.progressPrivate,
                   !self.preferences.unreadable, !self.plannerLocalOnly else { return false }
             guard let target else { return true }
-            return self.targetIsCurrent && (target.window == nil || WindowCaptureScope.pairedTaskWindowIsSafe(target))
+            return self.targetIsCurrent && (target.window == nil || WindowCaptureScope.pairedTaskWindowRefusal(target) == nil)
         }, record: { [weak self] agent in
             self?.conversations.recordPairedObservation(task: id, agentNumber: agent, view: view) == true
         })
@@ -54,7 +53,7 @@ extension LiveSessionController {
         guard pairedWindowAfterReadGateAvailable, let id = grant?.id,
               let agent = pairedObservationAgent, let target = boundTarget,
               let consent = pairedObservationConsent.revision(for: agent.id),
-              let snapshot = WindowCaptureScope.pairedSnapshot(target) else { return nil }
+              let snapshot = try? WindowCaptureScope.pairedSnapshot(target) else { return nil }
         return PairedObservationWindowOffer(task: id, agent: agent, target: target,
                                             scope: snapshot.scope, name: snapshot.name, consent: consent)
     }
@@ -64,7 +63,7 @@ extension LiveSessionController {
     func sharePairedObservationWindow(_ offer: PairedObservationWindowOffer) -> Bool {
         guard grant?.id == offer.task, pairedObservationAgent == offer.agent, boundTarget == offer.target,
               pairedObservationConsent.revision(for: offer.agent.id) == offer.consent,
-              let snapshot = WindowCaptureScope.pairedSnapshot(offer.target),
+              let snapshot = try? WindowCaptureScope.pairedSnapshot(offer.target),
               snapshot.scope == offer.scope, snapshot.name == offer.name else { return false }
         stopPairedObservationWindow()
         guard let share = PairedObservationWindow(offer: offer, revoke: { [weak self] in
@@ -87,16 +86,22 @@ extension LiveSessionController {
         guard pairedWindowAfterReadGateAvailable else { throw PairedObservationRefusal.notAllowed }
         guard let share = pairedObservationWindow, share.offer.task == id,
               pairedWindowIsCurrent(share) else { throw PairedObservationRefusal.windowNotShared }
-        guard let snapshot = WindowCaptureScope.pairedSnapshot(share.offer.target),
-              snapshot.scope == share.offer.scope, snapshot.name == share.offer.name else {
+        let snapshot: WindowCaptureScope.PairedSnapshot
+        do {
+            snapshot = try WindowCaptureScope.pairedSnapshot(share.offer.target)
+        } catch {
             stopPairedObservationWindow()
-            throw PairedObservationRefusal.privateWindow
+            throw error
+        }
+        guard snapshot.scope == share.offer.scope, snapshot.name == share.offer.name else {
+            stopPairedObservationWindow()
+            throw PairedObservationRefusal.windowNotShared
         }
         await Task.yield()
         return PreparedPairedObservation(payload: .init(taskID: rawID, description: snapshot.description),
                                          isCurrent: { [weak self] in
             guard let self, self.pairedWindowIsCurrent(share),
-                  WindowCaptureScope.pairedSnapshot(share.offer.target) == snapshot else { return false }
+                  (try? WindowCaptureScope.pairedSnapshot(share.offer.target)) == snapshot else { return false }
             return true
         }, record: { [weak self] agent in
             self?.conversations.recordPairedObservation(task: id, agentNumber: agent, view: .window) == true

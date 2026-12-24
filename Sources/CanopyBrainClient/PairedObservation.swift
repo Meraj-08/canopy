@@ -19,7 +19,8 @@ package enum PairedObservationRefusal: String, Error {
 extension WindowCaptureScope {
     static func allowsObservationText(_ fragments: [String]) -> Bool {
         let text = fragments.joined(separator: "\n")
-        return text.utf8.count <= 8_192 && ScreenSecrets.area(text, online: true) != nil
+        return text.utf8.count <= 8_192 && !RequestSecrets.blocks(text) &&
+            ScreenSecrets.area(text, online: true) != nil
     }
 }
 

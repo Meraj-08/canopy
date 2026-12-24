@@ -236,24 +236,31 @@ public struct WindowCaptureScope: Sendable, Equatable {
         package let description: String
     }
 
-    @MainActor package static func pairedTaskWindowIsSafe(_ target: DesktopTarget) -> Bool {
-        guard let window = target.window else { return false }
-        return focused(pid: target.pid, bundle: target.bundle, observedWindow: window, inspect: { root in
+    @MainActor package static func pairedTaskWindowRefusal(_ target: DesktopTarget) -> PairedObservationRefusal? {
+        guard let window = target.window else { return .privateWindow }
+        var refusal = PairedObservationRefusal.privateWindow
+        let scope = focused(pid: target.pid, bundle: target.bundle, observedWindow: window, inspect: { root in
             var fragments = [String]()
-            let complete = safeTree(root) { _, _, fields in
+            let complete = safeTree(root, withheld: { refusal = $0 }) { _, _, fields in
                 fragments.append(contentsOf: fields.compactMap { $0 })
             }
-            return complete && allowsObservationText(fragments)
-        }) != nil
+            guard complete else { return false }
+            if !allowsObservationText(fragments) { refusal = .secretOnScreen; return false }
+            return true
+        })
+        return scope == nil ? refusal : nil
     }
 
-    @MainActor package static func pairedSnapshot(_ target: DesktopTarget) -> PairedSnapshot? {
-        guard CGPreflightScreenCaptureAccess(), let window = target.window else { return nil }
+    @MainActor package static func pairedSnapshot(_ target: DesktopTarget) throws -> PairedSnapshot {
+        guard CGPreflightScreenCaptureAccess(), let window = target.window else {
+            throw PairedObservationRefusal.windowNotShared
+        }
         var fragments = [String]()
         var controls = [(AXUIElement, String, String)]()
         var title = ""
+        var refusal = PairedObservationRefusal.privateWindow
         guard let scope = focused(pid: target.pid, bundle: target.bundle, observedWindow: window, inspect: { root in
-            safeTree(root) { element, role, fields in
+            safeTree(root, withheld: { refusal = $0 }) { element, role, fields in
                 fragments.append(contentsOf: fields.compactMap { $0 })
                 if CFEqual(element, root) { title = fields[0] ?? "" }
                 if AXTreeCrawler.interactiveRoles.contains(role), controls.count < 12,
@@ -262,8 +269,11 @@ public struct WindowCaptureScope: Sendable, Equatable {
                     controls.append((element, role, label))
                 }
             }
-        }), let resolved = VerifiedTarget.resolve(scope), !title.isEmpty, title.utf8.count <= 160,
-            allowsObservationText(fragments) else { return nil }
+        }) else { throw refusal }
+        guard allowsObservationText(fragments) else { throw PairedObservationRefusal.secretOnScreen }
+        guard let resolved = VerifiedTarget.resolve(scope), !title.isEmpty, title.utf8.count <= 160 else {
+            throw PairedObservationRefusal.windowNotShared
+        }
         let lines = controls.compactMap { element, role, label -> String? in
             guard let frame = AXTreeCrawler.frameAttribute(element), !frame.isEmpty, resolved.bounds.contains(frame)
             else { return nil }
@@ -276,7 +286,7 @@ public struct WindowCaptureScope: Sendable, Equatable {
             }
         }
         let description = lines.isEmpty ? "No named controls are visible." : lines.joined(separator: "\n")
-        guard allowsObservationText([description]) else { return nil }
+        guard allowsObservationText([description]) else { throw PairedObservationRefusal.secretOnScreen }
         return PairedSnapshot(scope: resolved, name: title, description: description)
     }
 
@@ -290,7 +300,7 @@ public struct WindowCaptureScope: Sendable, Equatable {
 
     /// A partial, unresponsive or oversized tree cannot establish that the
     /// target window is safe to share. Proceed with text/AX only in that case.
-    private static func safeTree(_ window: AXUIElement,
+    private static func safeTree(_ window: AXUIElement, withheld: ((PairedObservationRefusal) -> Void)? = nil,
                                  observe: ((AXUIElement, String, [String?]) -> Void)? = nil) -> Bool {
         var remaining = [window]
         var visited = 0
@@ -307,11 +317,25 @@ public struct WindowCaptureScope: Sendable, Equatable {
                 }
             }
             do {
-                guard let role = try read(kAXRoleAttribute) as? String, !role.isEmpty,
-                      role != kAXSheetRole, role != kAXSecureTextFieldSubrole,
-                      try read(kAXSubroleAttribute) as? String != kAXSecureTextFieldSubrole else { return false }
+                guard let role = try read(kAXRoleAttribute) as? String, !role.isEmpty, role != kAXSheetRole else {
+                    return false
+                }
+                let subrole = try read(kAXSubroleAttribute) as? String ?? ""
+                guard role != kAXSecureTextFieldSubrole, subrole != kAXSecureTextFieldSubrole else {
+                    withheld?(.secretOnScreen)
+                    return false
+                }
                 let fields = try [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute].map { try read($0) as? String }
-                guard fields.compactMap({ $0 }).allSatisfy({ allowsText($0) }) else { return false }
+                if withheld != nil, let refusal = pairedWindowRestriction(
+                    role: role, subrole: subrole, title: fields[0] ?? "", description: fields[1] ?? ""
+                ) {
+                    withheld?(refusal)
+                    return false
+                }
+                guard fields.compactMap({ $0 }).allSatisfy({ allowsText($0) }) else {
+                    withheld?(.secretOnScreen)
+                    return false
+                }
                 observe?(element, role, fields)
                 let children = try read(kAXChildrenAttribute)
                 if let children {
@@ -325,5 +349,17 @@ public struct WindowCaptureScope: Sendable, Equatable {
             } catch { return false }
         }
         return ContinuousClock.now < deadline
+    }
+
+    static func pairedWindowRestriction(role: String, subrole: String, title: String,
+                                        description: String) -> PairedObservationRefusal? {
+        let filter = PromptInjectionFilter()
+        let name = filter.normalize(title)
+        let detail = filter.normalize(description)
+        guard AXTreeCrawler.isSecureField(role: role, subrole: subrole, title: title, descriptionText: description) ||
+              AXTreeCrawler.isSecureField(role: role, subrole: subrole, title: name, descriptionText: detail)
+        else { return nil }
+        let words = (name + " " + detail).lowercased()
+        return words.contains("private") || words.contains("incognito") ? .privateWindow : .secretOnScreen
     }
 }
