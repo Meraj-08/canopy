@@ -170,6 +170,7 @@ struct TelemetryDashboardTests {
         _ = try receipt(in: directory)
         let archive = ReceiptArchive(directory: directory)
         let local = "http://127.0.0.1:11434"
+        var minutesAgo = 0.0
         for (phase, actions, ms, model, endpoint, micro) in [
             (Phase.stopped, 2, 61_000, "claude-sonnet-4-20250514", "https://api.example.com/v1", 3_400),
             (.blocked, 0, 4, nil, nil, nil),
@@ -178,11 +179,13 @@ struct TelemetryDashboardTests {
         ] as [(Phase, Int, Int, String?, String?, Int?)] {
             let timeline = [RunReceipt.Mark(index: 0, phase: .started, milliseconds: 0),
                             RunReceipt.Mark(index: 0, phase: phase, milliseconds: ms)]
+            minutesAgo += 700
             try archive.append(RunReceipt(
                 id: UUID(), phase: phase, actions: actions, observations: 9, timeline: timeline,
                 dispatchCertainty: RunReceipt.deriveCertainty(actions: actions, phase: phase, timeline: timeline),
                 route: model.map { RouteMetadata(id: "r", role: .planning, model: $0, endpoint: endpoint) },
-                cost: micro.map { CostMetadata(microUSD: $0, estimated: false, basis: model == "local-model" ? .onThisMac : nil) }))
+                cost: micro.map { CostMetadata(microUSD: $0, estimated: false, basis: model == "local-model" ? .onThisMac : nil) },
+                recordedAt: minutesAgo == 700 ? nil : Date().addingTimeInterval(-minutesAgo * 60)))
         }
         let filled = TelemetryDashboardModel(archive: ReceiptArchive(directory: directory))
         filled.refresh()
