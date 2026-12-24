@@ -183,7 +183,8 @@ struct FirstRunSetupTests {
         // 2. degraded (no planning route)
         let defaultPlanning = try #require(model.roleRoutes[.planning])
         #expect(defaultPlanning.readiness.status == .degraded)
-        #expect(defaultPlanning.endpoint == "in-process://canopy-dry-run")
+        #expect(defaultPlanning.endpoint.isEmpty && defaultPlanning.providerSpec.isEmpty)
+        #expect(!defaultPlanning.supportsText && !defaultPlanning.supportsVision)
         #expect(defaultPlanning.ownership == .builtInOffline)
 
         // 3. blocked (selecting remote Gemini while noRemoteSharing == true)

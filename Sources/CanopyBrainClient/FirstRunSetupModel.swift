@@ -980,7 +980,7 @@ public final class FirstRunSetupModel: ObservableObject {
                 }
             case .degraded:
                 itemStatus = .warning
-                fix = "Simulation or fallback active; select a verified local or API model for live tasks."
+                fix = "Connect a model in Settings for requests beyond direct commands."
             case .unconfigured:
                 itemStatus = role == .vision && !inputPreferences.screenImagesOptIn ? .warning : .blocked
                 fix = "Choose a route for \(role.title.lowercased()) in Step 2."

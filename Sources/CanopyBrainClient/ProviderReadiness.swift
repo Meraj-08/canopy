@@ -602,6 +602,13 @@ public enum RouteReadinessEvaluator {
             return updated
         }
 
+        if route.ownership == .builtInOffline && route.providerSpec.isEmpty {
+            return stamp(
+                .degraded,
+                "No model. Connect one in Settings for other requests."
+            )
+        }
+
         if route.providerSpec.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || route.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return stamp(.unconfigured, "No route configured for \(route.role.title.lowercased()).")
@@ -641,13 +648,6 @@ public enum RouteReadinessEvaluator {
             return stamp(
                 .blocked,
                 "Microphone permission denied in macOS System Settings; typed input remains usable."
-            )
-        }
-
-        if route.ownership == .builtInOffline {
-            return stamp(
-                .degraded,
-                "No model. Connect one in Settings for other requests."
             )
         }
 

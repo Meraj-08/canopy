@@ -158,7 +158,7 @@ struct SetupWindowTests {
         #expect(SetupModelChoice.selected(for: customPlanningRoute()) == nil)
         #expect(SetupModelChoice.selected(for: RouteCatalog.unconfigured(for: .planning)) == nil)
         let options = SetupModelChoice.allCases.flatMap { $0.options }
-        #expect(Set(options.map(\.providerSpec)) == Set(RouteCatalog.options(for: .planning).map(\.providerSpec).filter { !$0.isEmpty }))
+        #expect(Set(options.map(\.providerSpec)) == Set(RouteCatalog.options(for: .planning).map(\.providerSpec)))
         for choice in SetupModelChoice.allCases {
             for option in choice.options {
                 #expect(SetupModelChoice.selected(for: option) == choice)
