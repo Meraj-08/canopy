@@ -191,16 +191,27 @@ enum GuideWrittenHintPhase: Equatable, Sendable {
 }
 
 /// State for the optional online written hint inside Guide.
-/// Hidden when `isAvailable` is false ("Keep everything on this Mac" is on, or no key).
+/// Hidden when `isAvailable` is false ("Keep everything on this Mac" is on,
+/// never set, or no key is connected).
 struct GuideWrittenHintState: Equatable, Sendable {
     var isAvailable: Bool
     var company: String
     var modelName: String
     var phase: GuideWrittenHintPhase
 
-    init(isAvailable: Bool = true, company: String = "Google",
+    init(isAvailable: Bool = false, company: String = "Google",
          modelName: String = "Gemini 3.5 Flash-Lite", phase: GuideWrittenHintPhase = .collapsed) {
         self.isAvailable = isAvailable
+        self.company = company
+        self.modelName = modelName
+        self.phase = phase
+    }
+
+    /// Computes availability from the local-only preference and key presence.
+    /// When `localOnly` was never set (`nil`), keeping everything on this Mac is treated as on.
+    init(localOnly: Bool?, hasKey: Bool, company: String = "Google",
+         modelName: String = "Gemini 3.5 Flash-Lite", phase: GuideWrittenHintPhase = .collapsed) {
+        self.isAvailable = !(localOnly ?? true) && hasKey
         self.company = company
         self.modelName = modelName
         self.phase = phase

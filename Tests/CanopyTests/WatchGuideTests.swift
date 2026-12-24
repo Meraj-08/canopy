@@ -75,6 +75,15 @@ struct WatchGuideStateTests {
         #expect(state.pipExpression == .blocked)
     }
 
+    @Test func writtenHintIsHiddenWhenLocalOnlyOrUnset() {
+        #expect(!GuideWrittenHintState().isAvailable)
+        #expect(!GuideWrittenHintState(localOnly: nil, hasKey: true).isAvailable)
+        #expect(!GuideWrittenHintState(localOnly: true, hasKey: true).isAvailable)
+        #expect(!GuideWrittenHintState(localOnly: false, hasKey: false).isAvailable)
+        #expect(GuideWrittenHintState(localOnly: false, hasKey: true).isAvailable)
+        #expect(GuideStepState(appName: "Finder", instruction: "Click File").writtenHint == nil)
+    }
+
     @Test func writtenHintValidatesQuestionsAndBlocksSecrets() {
         let hint = GuideWrittenHintState()
         #expect(hint.disclosureText ==
