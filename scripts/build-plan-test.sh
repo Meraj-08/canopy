@@ -28,9 +28,10 @@ for path in Path('Sources').rglob('*.swift'):
     for original, separate in pairs.items():
         s = s.replace(original, separate)
     path.write_text(s)
-for name in ("mcp_server", "doctor_readiness"):
+for name in ("mcp_server", "doctor_readiness", "whisper_model"):
     path = Path("brain/src/canopy_brain") / (name + ".py")
-    path.write_text(path.read_text().replace("Application Support/Canopy/", "Application Support/Canopy Plan Test/")
+    path.write_text(path.read_text().replace("Application Support/Canopy", "Application Support/Canopy Plan Test")
+                    .replace("dev.canopy.Canopy", "dev.canopy.planTest.Canopy")
                     .replace('"Application Support" / "Canopy"', '"Application Support" / "Canopy Plan Test"'))
 PY
 export CANOPY_BUNDLE_ID_PREFIX=dev.canopy.planTest
