@@ -1,3 +1,4 @@
+import CryptoKit
 import AppKit
 import Testing
 @testable import CanopyPoster
@@ -117,5 +118,83 @@ extension PosterTests {
         let isolated = try Subject.cutout(original)
         #expect(isolated.width > 0 && isolated.height > 0)
         #expect(isolated.width < original.width && isolated.height < original.height)
+    }
+}
+
+extension PosterTests {
+    nonisolated private static let python = ProcessInfo.processInfo.environment["CANOPY_TEST_BRAIN_PYTHON"]
+
+    @Test(.enabled(if: python != nil, "Set CANOPY_TEST_BRAIN_PYTHON to Python 3.11 or newer"))
+    func reopenGeneratedPosterAgainstSavedPlan() throws {
+        let python = try #require(Self.python)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var poster = Poster("HI")
+        poster.subtitle = "UP"
+        poster.tracking = 60
+        poster.lighting = true
+        let subject = NSImage(size: CGSize(width: 20, height: 20))
+        subject.lockFocus()
+        NSColor.orange.setFill()
+        NSRect(x: 0, y: 0, width: 20, height: 20).fill()
+        subject.unlockFocus()
+        poster.subject = subject
+
+        // Save the intended composition before export, independently of the JSX.
+        let rasters = try [Poster.Pass.background, .subject, .light].map { pass in
+            let image = try poster.render(includeType: false, pass: pass)
+            let png = try #require(image.representation(using: .png, properties: [:]))
+            return ["name": pass.rawValue, "sha256": SHA256.hash(data: png).map { String(format: "%02x", $0) }.joined()]
+        }
+        func row(_ text: String, _ y: Double, _ size: Int, _ tracking: Int) -> [String: Any] {
+            ["text": text, "baseline": y, "size": size, "font": "HelveticaNeue-Bold", "tracking": tracking]
+        }
+        let captions = [
+            row("C A N O P Y    /    O R I G I N S", 125, 31, 0),
+            row("HI", 1391.5, 170, 60), row("UP", 1570, 170, 60),
+            row("T H E   C I T Y   N E V E R   S L E E P S", 1690, 31, 0)
+        ]
+        let plan = root.appendingPathComponent("plan.json")
+        let manifest: [String: Any] = ["rasters": rasters, "captions": captions]
+        try JSONSerialization.data(withJSONObject: manifest).write(to: plan)
+        let script = try poster.exportProject(in: root)
+        let project = script.deletingLastPathComponent()
+        let checker = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("scripts/check-poster.py")
+        func check() throws -> Bool {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            process.arguments = [python, checker.path, project.path, plan.path]
+            try process.run()
+            process.waitUntilExit()
+            return process.terminationStatus == 0
+        }
+        try #require(try check())
+        let source = try String(contentsOf: script, encoding: .utf8)
+        for ending in ["\n", "\r\n", "\r"] {
+            let normalized = source.replacingOccurrences(of: "\n", with: ending)
+            try normalized.write(to: script, atomically: true, encoding: .utf8)
+            #expect(try check())
+        }
+        for (old, new) in [
+            ("var files = [];\n", "var files = [];\u{0085}"),
+            ("var files = [];", "\u{0085}var files = [];"),
+            (", 60);", ", 060);"), ("170.0", "0170"), ("1570.0", "01570"),
+            ("1200", "1199"), ("1391.5", "1392.5"), ("170.0", "160.0"), (", 60);", ", 61);"),
+            (#"\u0048\u0049"#, #"\u0048\u004A"#), ("LayerKind.TEXT", "LayerKind.NORMAL"),
+            (#""Subject", "Lighting""#, #""Lighting", "Subject""#)
+        ] {
+            let changed = source.replacingOccurrences(of: old, with: new)
+            try #require(changed != source)
+            try changed.write(to: script, atomically: true, encoding: .utf8)
+            #expect(try !check())
+        }
+        try source.write(to: script, atomically: true, encoding: .utf8)
+        let layer = project.appendingPathComponent("Subject.png")
+        try Data(contentsOf: project.appendingPathComponent("Artwork.png")).write(to: layer)
+        #expect(try !check())
+        try FileManager.default.removeItem(at: layer)
+        #expect(try !check())
     }
 }
