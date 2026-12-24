@@ -15,12 +15,12 @@ extension LiveSessionController {
         overlayController.clearGuidance()
         companion.transition(to: .acting, text: action.kind)
         overlayController.update(annotations: annotationStore.items, companion: companion)
-        if activeMode == .drive && !defaults.bool(forKey: "canopy.driveConsent") {
+        if activeMode == .drive && !preferences.effective.driveConsent {
             emergencyStop(reason: "Drive consent withdrawn")
             return
         }
         if action.id.hasPrefix("review-"), ["type", "ax_set"].contains(action.kind),
-           defaults.object(forKey: "canopy.confirmations") as? Bool == false {
+           !preferences.effective.confirmations {
             noteTextEditFailure("review.confirmations_revoked")
             emergencyStop(reason: "Edit confirmations withdrawn")
             return
@@ -62,7 +62,7 @@ extension LiveSessionController {
                 guard let self else { return false }
                 return self.connection === conn && self.authority === gate && gate.isActive &&
                     self.screenCaptureEnabled && self.activeMode == .drive &&
-                    self.defaults.bool(forKey: "canopy.driveConsent") && detector.isArmed && detector.isMonitoring
+                    self.preferences.effective.driveConsent && detector.isArmed && detector.isMonitoring
             }
             executor.reviewGesture = { [weak self, weak executor] preview in
                 guard let self, let executor else { return false }

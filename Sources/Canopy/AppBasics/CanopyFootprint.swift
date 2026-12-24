@@ -104,6 +104,7 @@ struct CanopyFootprint: Equatable, Sendable {
         "canopy.showPip",
         "canopy.saveHistory",
         "canopy.onboarding.v1",
+        "canopy.preferences.v2",
         "canopy.setup.completed",
         "canopy.setup.draft.v1",
         "canopy.roleRoutesJSON",
