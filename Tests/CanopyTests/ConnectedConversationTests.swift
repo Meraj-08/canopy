@@ -38,6 +38,7 @@ struct ConnectedConversationTests {
         // Stop on this same main-actor turn before any transport startup.
         live.emergencyStop(reason: "Stopped")
         #expect(live.activeRequest == nil && live.draft.text == "Another draft")
+        store.close()
         let reopened = session(ConversationStore(fileURL: url))
         #expect(!reopened.isRunning && reopened.activeRequest == nil && reopened.draft.text.isEmpty)
         let entry = try #require(reopened.conversations.selectedConversation?.entries.first)

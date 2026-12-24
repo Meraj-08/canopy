@@ -23,6 +23,7 @@ struct GuidePanelView: View {
 /// The Guide card without the floating Pip above it.
 struct GuidePanelCard: View {
     let state: GuideStepState
+    var previewOnly = false
     let send: (GuideAction) -> Void
 
     var body: some View {
@@ -167,12 +168,14 @@ struct GuidePanelCard: View {
                     .buttonStyle(.canopyQuiet)
                     .controlSize(.small)
                 Spacer()
-                Button("Show again") { send(.showAgain) }
-                    .buttonStyle(.canopySecondary)
-                    .controlSize(.small)
-                Button("Next") { send(.nextStep) }
-                    .buttonStyle(.canopyPrimary)
-                    .controlSize(.small)
+                if !previewOnly {
+                    Button("Show again") { send(.showAgain) }
+                        .buttonStyle(.canopySecondary)
+                        .controlSize(.small)
+                    Button("Next") { send(.nextStep) }
+                        .buttonStyle(.canopyPrimary)
+                        .controlSize(.small)
+                }
 
             case .controlNotVisible:
                 Button("Done") { send(.done) }

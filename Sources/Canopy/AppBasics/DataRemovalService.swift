@@ -29,7 +29,7 @@ enum RemovalCategory: String, CaseIterable, Identifiable, Sendable {
     var confirmationMessage: String {
         switch self {
         case .history:
-            "This deletes your saved tasks and run records on this Mac. Notes, API keys, and settings are not touched. This can’t be undone."
+            "This deletes your saved tasks, run records and Previous History copies on this Mac. Notes, API keys, and settings are not touched. This can’t be undone."
         case .notes:
             "This deletes your saved notes about apps from Keychain. Task history and API keys are not touched. This can’t be undone."
         case .keys:
@@ -357,6 +357,30 @@ final class DataRemovalService: ObservableObject {
         let runHistoryFD = try openVerifiedHistoryDirectory(store.runHistoryDirectory)
         if let runHistoryFD { Darwin.close(runHistoryFD) }
 
+        let archive = makeRunHistoryArchive()
+        do {
+            return try archive.withOwnership {
+                if try archive.hasPendingClear() {
+                    let message = "Canopy couldn’t finish clearing history. Open History to try again or start fresh."
+                    lastError = message
+                    throw RemovalError.deleteFailed(message)
+                }
+                return try deleteOwnedHistory(conversationsFD: conversationsFD, archive: archive)
+            }
+        } catch let error as RemovalError {
+            throw error
+        } catch ReceiptArchive.Failure.busy {
+            let message = "Another copy of Canopy is using your history. Quit that copy and try again."
+            lastError = message
+            throw RemovalError.deleteFailed(message)
+        } catch {
+            let message = "Canopy can’t open your history. Check folder permissions and try again."
+            lastError = message
+            throw RemovalError.deleteFailed(message)
+        }
+    }
+
+    private func deleteOwnedHistory(conversationsFD: Int32?, archive: ReceiptArchive) throws -> RemovalResult {
         let scan: ConversationScanResult
         if let conversationsFD {
             scan = try listConversationFiles(in: conversationsFD)
@@ -379,7 +403,6 @@ final class DataRemovalService: ObservableObject {
             }
         }
 
-        let archive = makeRunHistoryArchive()
         let report: ReceiptArchive.HistoryClearReport
         do {
             report = try archive.clear(acknowledgeUnresolved: false)
@@ -401,7 +424,16 @@ final class DataRemovalService: ObservableObject {
             pendingUnresolvedHistoryConfirmation = token
         }
 
-        let totalRemoved = conversationRemoved + report.removedReceipts
+        let copiesRemoved: Int
+        do {
+            copiesRemoved = try archive.removePreviousHistory()
+        } catch {
+            onDeleted(.history)
+            let message = "Cleared current run records, but couldn’t remove all recovery copies. Check Previous History and try again."
+            lastError = message
+            throw RemovalError.deleteFailed(message)
+        }
+        let totalRemoved = conversationRemoved + report.removedReceipts + copiesRemoved
         let quarantined = hasQuarantinedRunHistory()
         return RemovalResult(
             category: .history,
@@ -412,6 +444,7 @@ final class DataRemovalService: ObservableObject {
             message: Self.historyCompletionMessage(
                 conversationFilesRemoved: conversationRemoved,
                 receiptsRemoved: report.removedReceipts,
+                copiesRemoved: copiesRemoved,
                 skippedUnsafeFiles: scan.skippedUnsafeFiles,
                 keptUnresolved: keptEffects.count,
                 hasQuarantinedRecords: quarantined
@@ -585,15 +618,19 @@ final class DataRemovalService: ObservableObject {
     private static func historyCompletionMessage(
         conversationFilesRemoved: Int,
         receiptsRemoved: Int,
+        copiesRemoved: Int,
         skippedUnsafeFiles: Int,
         keptUnresolved: Int,
         hasQuarantinedRecords: Bool
     ) -> String {
-        let totalRemoved = conversationFilesRemoved + receiptsRemoved
+        let totalRemoved = conversationFilesRemoved + receiptsRemoved + copiesRemoved
         let convWord = conversationFilesRemoved == 1 ? "file" : "files"
         let receiptWord = receiptsRemoved == 1 ? "record" : "records"
-        let countsSummary = "\(conversationFilesRemoved) conversation \(convWord), \(receiptsRemoved) run \(receiptWord)"
+        var countsSummary = "\(conversationFilesRemoved) conversation \(convWord), \(receiptsRemoved) run \(receiptWord)"
 
+        if copiesRemoved > 0 {
+            countsSummary += ", \(copiesRemoved) recovery \(copiesRemoved == 1 ? "copy" : "copies")"
+        }
         var parts: [String] = []
         if skippedUnsafeFiles > 0 {
             let itemWord = skippedUnsafeFiles == 1 ? "item was" : "items were"

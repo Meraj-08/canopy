@@ -394,9 +394,14 @@ public final class FirstRunSetupModel: ObservableObject {
     private var baseline: Data?
     private var finished = false
     private var autoResume = false
+    private var setupStore: Preferences?
 
     public static func shouldPresentSetup(defaults: UserDefaults, hasPriorData: Bool) -> Bool {
         if defaults.bool(forKey: completedKey) { return false }
+        if defaults.object(forKey: Preferences.key) != nil {
+            let store = Preferences(defaults: defaults)
+            return !store.unreadable && store.value.step != .finished
+        }
         if let data = defaults.data(forKey: resumeKey),
            let draft = try? JSONDecoder().decode(SetupDraft.self, from: data) { return draft.autoResume }
         return !hasPriorData && !defaults.dictionaryRepresentation().keys.contains { $0.hasPrefix("canopy.") }
@@ -405,20 +410,45 @@ public final class FirstRunSetupModel: ObservableObject {
     // Keep an interrupted draft separate from the runtime. Changes made in Settings
     // or the HUD take precedence over a stale draft, including a revoked Drive grant.
     private func runtimeSnapshot() -> Data {
-        let keys = [Self.roleRoutesDefaultsKey, Self.inputPrefsDefaultsKey, "canopy.localOnly",
+        let keys = [Self.roleRoutesDefaultsKey, Self.inputPrefsDefaultsKey,
                     "canopy.maxSpendUSD", "canopy.driveConsent", "canopy.integrationMode",
                     "canopy.providerChain", "canopy.preferredPlannerModel", "canopy.plannerFallback"]
-        let values: [Any] = keys.map { defaults.object(forKey: $0) ?? [] }
+        let values: [Any] = keys.map { defaults.object(forKey: $0) ?? [] } + [Preferences.localOnly(defaults)]
         let data = try? PropertyListSerialization.data(fromPropertyList: values, format: .binary, options: 0)
         return Data(SHA256.hash(data: data ?? Data()))
     }
 
-    public func beginSetup(autoResume: Bool = false) {
+    public func beginSetup(autoResume: Bool = false, preferences: Preferences? = nil) {
         guard baseline == nil else { return }
+        let store = preferences ?? Preferences(defaults: defaults)
+        guard !store.unreadable else { return }
+        setupStore = store
         self.autoResume = autoResume
         baseline = runtimeSnapshot()
         inputPreferences.inputAuthorityOptIn = defaults.bool(forKey: "canopy.driveConsent")
-        guard let data = defaults.data(forKey: Self.resumeKey),
+        if store.value.setupProgress == nil, let proposal = store.value.draft {
+            if let mode = proposal.mode { integrationMode = mode }
+            if let routes = proposal.routes {
+                roleRoutes.merge(routes) { _, proposed in proposed }
+            } else if let spec = proposal.model, let route = RouteCatalog.options(for: .planning).first(where: { $0.providerSpec == spec }) {
+                selectRoute(route, for: .planning)
+            }
+            noRemoteSharing = proposal.localOnly
+            maxSpendUSD = proposal.maxSpendUSD
+            inputPreferences = proposal.inputs
+            inputPreferences.inputAuthorityOptIn = store.value.driveConsent
+            if let exact = proposal.page {
+                page = exact
+                return
+            }
+            switch store.value.step {
+            case .permissions: page = .permissions
+            case .firstTask: page = .practice
+            default: page = .agent
+            }
+            return
+        }
+        guard let data = store.value.setupProgress,
               let draft = try? JSONDecoder().decode(SetupDraft.self, from: data),
               draft.baseline == baseline,
               RouteRole.allCases.allSatisfy({ draft.routes[$0]?.role == $0 }) else { return }
@@ -438,7 +468,18 @@ public final class FirstRunSetupModel: ObservableObject {
         let draft = SetupDraft(autoResume: autoResume, page: page, routes: roleRoutes, mode: integrationMode.rawValue,
                                localOnly: noRemoteSharing, cap: maxSpendUSD, inputs: inputPreferences,
                                accepted: accepted, baseline: baseline)
-        if let data = try? JSONEncoder().encode(draft) { defaults.set(data, forKey: Self.resumeKey) }
+        guard let data = try? JSONEncoder().encode(draft), runtimeUnchanged else { return }
+        setupStore?.update { record in
+            record.setupProgress = data
+            guard autoResume, record.step != .finished else { return }
+            record.draft = .init(model: roleRoutes[.planning]?.providerSpec, localOnly: noRemoteSharing,
+                                 maxSpendUSD: maxSpendUSD, inputs: inputPreferences)
+            switch page {
+            case .agent, .share: record.step = .model
+            case .permissions, .voice: record.step = .permissions
+            case .practice: record.step = .firstTask
+            }
+        }
     }
 
     // Include every recipient and fallback, excluding transient probe timestamps.
@@ -476,17 +517,17 @@ public final class FirstRunSetupModel: ObservableObject {
             page = .permissions
         case .permissions: page = disclosureCovered ? .voice : .share
         case .voice: page = disclosureCovered ? .practice : .share
-        case .practice: return
+        case .practice:
+            guard !disclosureCovered else { return }
+            page = .share
         }
         rememberSetup()
     }
 
-    public func finishSetup() -> Bool {
+    public func finishSetup(using preferences: Preferences? = nil) -> Bool {
         guard !finished, page == .practice, disclosureCovered, runtimeUnchanged else { return false }
-        persist()
+        guard let store = preferences ?? setupStore, persist(in: store, completing: true) else { return false }
         finished = true
-        defaults.set(true, forKey: Self.completedKey)
-        defaults.removeObject(forKey: Self.resumeKey)
         return true
     }
 
@@ -559,11 +600,7 @@ public final class FirstRunSetupModel: ObservableObject {
         }
 
         // Default to no remote sharing when no preference has been saved yet.
-        if defaults.object(forKey: "canopy.localOnly") != nil {
-            self.noRemoteSharing = defaults.bool(forKey: "canopy.localOnly")
-        } else {
-            self.noRemoteSharing = true
-        }
+        self.noRemoteSharing = Preferences.localOnly(defaults)
 
         let savedCap = defaults.double(forKey: "canopy.maxSpendUSD")
         self.maxSpendUSD = savedCap > 0 ? savedCap : 2.0
@@ -571,7 +608,9 @@ public final class FirstRunSetupModel: ObservableObject {
         if let rawRoutes = defaults.data(forKey: Self.roleRoutesDefaultsKey),
            let decodedRoutes = try? JSONDecoder().decode([RouteRole: RoleRouteConfiguration].self, from: rawRoutes),
            decodedRoutes.count == RouteRole.allCases.count {
-            self.roleRoutes = decodedRoutes
+            self.roleRoutes = decodedRoutes.mapValues { route in
+                route.ownership == .builtInOffline ? RouteCatalog.noModel(for: route.role) : route
+            }
         } else {
             self.roleRoutes = RouteCatalog.defaultRoutes()
         }
@@ -703,6 +742,7 @@ public final class FirstRunSetupModel: ObservableObject {
         let planning = roleRoutes[.planning]?.providerSpec ?? ""
         let vision = roleRoutes[.vision]?.providerSpec ?? ""
         let verification = roleRoutes[.verification]?.providerSpec ?? ""
+        guard !planning.isEmpty else { return "" }
         var specs: [String] = []
         for spec in [planning, vision, verification] where !spec.isEmpty && !specs.contains(spec) {
             if let route = roleRoutes.values.first(where: { $0.providerSpec == spec }) {
@@ -710,7 +750,7 @@ public final class FirstRunSetupModel: ObservableObject {
             }
             specs.append(spec)
         }
-        return specs.isEmpty ? "fake:demo" : specs.joined(separator: ",")
+        return specs.joined(separator: ",")
     }
 
     /// Validates that the running brain echoed the exact configuration, spend cap, and digest.
@@ -735,7 +775,7 @@ public final class FirstRunSetupModel: ObservableObject {
             }
             let state = RouteHandshakeState.verified(handshake)
             handshakeState = state
-            defaults.set(expectedDigest, forKey: "canopy.savedRouteDigest")
+            if baseline == nil { Preferences(defaults: defaults).update { $0.savedRouteDigest = expectedDigest } }
             return state
         } catch {
             let state = RouteHandshakeState.pendingNewHandshake(reason: error.localizedDescription)
@@ -752,7 +792,9 @@ public final class FirstRunSetupModel: ObservableObject {
         accepted = nil
         preflightReport = nil
         consentedToTestPayloadNetworkCost = false
-        if baseline == nil { defaults.removeObject(forKey: "canopy.savedRouteDigest") }
+        if baseline == nil, defaults.object(forKey: "canopy.savedRouteDigest") != nil {
+            Preferences(defaults: defaults).update { $0.savedRouteDigest = nil }
+        }
         if page != .agent {
             page = .share
             rememberSetup()
@@ -945,7 +987,7 @@ public final class FirstRunSetupModel: ObservableObject {
                 }
             case .degraded:
                 itemStatus = .warning
-                fix = "Simulation or fallback active; select a verified local or API model for live tasks."
+                fix = "Connect a model in Settings for requests beyond direct commands."
             case .unconfigured:
                 itemStatus = role == .vision && !inputPreferences.screenImagesOptIn ? .warning : .blocked
                 fix = "Choose a route for \(role.title.lowercased()) in Step 2."
@@ -1099,22 +1141,31 @@ public final class FirstRunSetupModel: ObservableObject {
     // MARK: - Persistence (compatible with LiveSessionController & CanopySettingsView)
 
     public func persist(to defaults: UserDefaults? = nil) {
-        let targetDefaults = defaults ?? self.defaults
-        targetDefaults.set(integrationMode.rawValue, forKey: "canopy.integrationMode")
-        targetDefaults.set(legacyProviderChainString, forKey: "canopy.providerChain")
-        targetDefaults.set(noRemoteSharing, forKey: "canopy.localOnly")
-        targetDefaults.set(maxSpendUSD, forKey: "canopy.maxSpendUSD")
-        targetDefaults.set(inputPreferences.inputAuthorityOptIn, forKey: "canopy.driveConsent")
-        if let encodedPrefs = try? JSONEncoder().encode(inputPreferences) {
-            targetDefaults.set(encodedPrefs, forKey: Self.inputPrefsDefaultsKey)
-        }
-        if let encodedRoutes = try? JSONEncoder().encode(roleRoutes) {
-            targetDefaults.set(encodedRoutes, forKey: Self.roleRoutesDefaultsKey)
-        }
-        if case .verified(let hs) = handshakeState, let digest = hs.routeDigest {
-            targetDefaults.set(digest, forKey: "canopy.savedRouteDigest")
-        } else {
-            targetDefaults.removeObject(forKey: "canopy.savedRouteDigest")
+        let store = defaults.map { Preferences(defaults: $0) } ?? setupStore ?? Preferences(defaults: self.defaults)
+        _ = persist(in: store, completing: false)
+    }
+
+    private func persist(in store: Preferences, completing: Bool) -> Bool {
+        guard let inputs = try? JSONEncoder().encode(inputPreferences),
+              let routes = try? JSONEncoder().encode(roleRoutes) else { return false }
+        return store.update { record in
+            record.integration = integrationMode.rawValue
+            record.providerChain = legacyProviderChainString
+            record.localOnly = noRemoteSharing
+            record.maxSpendUSD = maxSpendUSD
+            record.driveConsent = inputPreferences.inputAuthorityOptIn
+            record.savedInputs = inputs
+            record.savedRoutes = routes
+            record.savedRouteDigest = nil
+            if case .verified(let hs) = handshakeState { record.savedRouteDigest = hs.routeDigest }
+            if completing {
+                record.step = .finished
+                record.setupProgress = nil
+                record.preferredPlannerModel = nil
+                record.plannerFallback = nil
+                record.providerManagedPlannerModel = nil
+                record.retiredModel = nil
+            }
         }
     }
 }

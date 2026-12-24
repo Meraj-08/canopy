@@ -143,6 +143,11 @@ struct PanelViewTests {
             }).padding(36).background(.canopyCanvas))
     }
 
+    @Test func neutralReply() throws {
+        let reply = Sample.task(.ended(.reply("Preview only. No changes were made.")), [])
+        try shoot("end-reply", reply)
+    }
+
     @Test func ends() throws {
         for (name, state) in Sample.ends {
             let kept = name == "needs-whole-request" ? "Actually, call it Bills" : ""

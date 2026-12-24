@@ -59,7 +59,7 @@ struct CanopyHUDTests {
         #expect(delegate.settingsWindowForPresentation() === settings)
         #expect(!settings.isVisible && !settings.isRestorable)
         #expect(settings.collectionBehavior.contains(.moveToActiveSpace))
-        #expect(settings.contentView?.frame.size == NSSize(width: 500, height: 520))
+        #expect(settings.contentView?.frame.size == Theme.Size.settings)
     }
 
     @Test func cloudIsTranslucentBehindOpaqueExpressions() throws {

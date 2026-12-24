@@ -77,6 +77,7 @@ The authoritative schema is [protocol/freefall-protocol.v1.json](https://github.
 | `computer.safety.started`, `computer.safety.finished` | Associate a review with a command, target and frame. The result can include risk, reason, outcome or withdrawal. |
 | `confirm.request` | Supplies a confirmation ID, command ID, summary and countdown to the client. |
 | `ink.draw` | Carries shape, parameters, color and lifetime for a visual annotation. |
+| `budget.update` | May arrive at any time and never ends a task. With `budget.reserve.v1`, record the total committed amount from `budget.reserve` before replying on the same session with `budget.recorded` and its `request_id`, or decline with `budget.refused`. |
 | `task.updated` | Reports task ID, state, title, notes and origin. A successful eligible task may offer a routine for review. Its presence is optional. |
 | `clock.report`, `error` | Supply optional per-command timing measurements or an error code and message. Unmeasured clocks may be null. |
 | `live.state`, `live.transcript`, `live.activity` | Report live availability, provider, rates and errors, streaming words and their finality, and speaker activity or interruption. |

@@ -105,7 +105,7 @@ private enum WorkspaceNavigation {
 }
 
 private enum WorkspaceSheet: String, Identifiable {
-    case prompts, claude, history, receipts, browser, diagnostics, settings, model
+    case prompts, claude, history, receipts, browser, diagnostics, model
     var id: Self { self }
 }
 
@@ -398,7 +398,7 @@ private struct ConversationWorkspace: View {
     }
 
     private func showSettings() {
-        if let openSettings { openSettings() } else { presentation.sheet = .settings }
+        openSettings?()
     }
 
     @ViewBuilder private func sheet(_ item: WorkspaceSheet) -> some View {
@@ -424,8 +424,6 @@ private struct ConversationWorkspace: View {
                 PlannerModelPicker(session: session)
                     .padding(20).frame(minWidth: 340, alignment: .leading)
             }
-        case .settings:
-            WorkspaceSheetFrame(title: "Settings") { CanopySettingsView(liveSession: session, shortcut: shortcut) }
         }
     }
 }

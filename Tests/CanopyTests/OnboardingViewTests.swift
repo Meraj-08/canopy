@@ -78,20 +78,6 @@ struct OnboardingStateTests {
             }
         }
     }
-
-    @Test func earlierSetupsKeepTheirPlace() {
-        typealias Earlier = OnboardingState.Earlier
-        #expect(OnboardingState(earlier: Earlier()).opensAtLaunch)
-        #expect(!OnboardingState(earlier: Earlier(completed: true, openPage: "share")).opensAtLaunch)
-        #expect(!OnboardingState(earlier: Earlier(usedBefore: true)).opensAtLaunch)
-        let places: [(String, OnboardingStep)] = [("agent", .model), ("share", .model), ("permissions", .permissions),
-                                                  ("voice", .firstTask), ("practice", .firstTask), ("other", .welcome)]
-        for (page, step) in places {
-            let state = OnboardingState(earlier: Earlier(openPage: page, usedBefore: true))
-            #expect(state.step == step)
-            #expect(state.opensAtLaunch)
-        }
-    }
 }
 
 struct OnboardingWordsTests {

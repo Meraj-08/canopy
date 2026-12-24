@@ -37,7 +37,7 @@ struct PlannerModelTests {
     }
 
     @Test func switchesStayPendingUntilCorrelatedAndFailuresPreserveActiveModel() throws {
-        let previous = try #require(PlannerModelSelection(providerSpec: "fake:demo"))
+        let previous = try #require(PlannerModelSelection(providerSpec: "ollama:previous"))
         let next = try #require(PlannerModelSelection(providerSpec: "codex-acp:next"))
         var state = PlannerSwitchState()
         state.confirmActive(previous)
