@@ -17,7 +17,7 @@ final class LiveSessionController: ObservableObject {
     let writtenHints = WrittenHintController()
 
     var writtenHintsAllowed: Bool {
-        let cap = defaults.double(forKey: "canopy.maxSpendUSD")
+        let cap = preferences.effective.maxSpendUSD
         return !preferences.unreadable && hasPlannerModel && canRecord && lesson == nil && lessonResume == nil && !external &&
             !conversations.isPrivate && !plannerLocalOnly &&
             !requiresFreshSetupPlan && cap.isFinite && cap > 0
@@ -28,12 +28,13 @@ final class LiveSessionController: ObservableObject {
               let plan = await processManager.activePlan, !plan.localOnly, plan.isLoopbackHost,
               let token = await processManager.ownerToken, plan.maxSpendUSD.isFinite, plan.maxSpendUSD > 0
         else { throw CancellationError() }
-        let cap = min(0.25, plan.maxSpendUSD, defaults.double(forKey: "canopy.maxSpendUSD"))
+        let cap = min(0.25, plan.maxSpendUSD, remainingAllowance)
+        guard cap > 0 else { throw CancellationError() }
         let client = BrainConnection(url: plan.websocketURL, ownerToken: token)
         return try await client.googleWrittenHint(question: question, cap: cap) { [weak self] in
             guard let self else { return false }
             return self.writtenHints.request == request && self.writtenHintsAllowed &&
-                self.defaults.double(forKey: "canopy.maxSpendUSD") >= cap
+                self.remainingAllowance >= cap
         }
     }
 
@@ -164,7 +165,7 @@ final class LiveSessionController: ObservableObject {
             return true
         }
         guard !isRunning, !nativeActionPending, grant == nil, !external,
-              defaults.bool(forKey: "canopy.driveConsent"), let broker = ExecutionBroker.shared,
+              preferences.effective.driveConsent, let broker = ExecutionBroker.shared,
               let review = broker.beginUnresolvedIntentReview() else { return false }
 
         emergencyStop(reason: "Drive paused for interrupted request review")
@@ -177,7 +178,7 @@ final class LiveSessionController: ObservableObject {
             }
             guard let self, self.generation == reviewedGeneration, self.hudVisible != false,
                   self.activeMode == .drive, !self.liveEnabled, !self.isRunning, !self.nativeActionPending,
-                  self.grant == nil, !self.external, self.defaults.bool(forKey: "canopy.driveConsent") else {
+                  self.grant == nil, !self.external, self.preferences.effective.driveConsent else {
                 broker.cancelUnresolvedIntentReview(review)
                 return
             }
@@ -260,7 +261,9 @@ final class LiveSessionController: ObservableObject {
     func finishTurn(_ status: ConversationEntry.Status, summary: String, unresolved: Bool = false) {
         editReviews.invalidate()
         pendingApproval = nil
-        endTask(status, summary: summary, unresolved: unresolved || currentTurn?.uncertain == true)
+        if currentTurn != nil || taskState != .idle || isRunning || unresolved {
+            endTask(status, summary: summary, unresolved: unresolved || currentTurn?.uncertain == true)
+        }
         currentTurn?.finish(status, summary: summary, unresolved: unresolved)
         tracingTextEdit = false
         currentTurn = nil
@@ -292,6 +295,19 @@ final class LiveSessionController: ObservableObject {
     }
 
     @Published var pendingCorrection: String?
+    var awaitingCorrection = false
+
+    func settleCorrection(accepted: Bool) {
+        guard awaitingCorrection, let pendingCorrection else { return }
+        awaitingCorrection = false
+        self.pendingCorrection = nil
+        guard !accepted else { return }
+        drivePause.stop()
+        if draft.text.isEmpty || draft.text.lowercased() == "resume" { draft.load(pendingCorrection) }
+        if taskState != .ended(.mayHaveChanged) {
+            taskView.state = .ended(.needsWholeRequest(pending: pendingCorrection))
+        }
+    }
     var progressID: UUID?
     var progressConversation: UUID?
     var progressPrivate = false
@@ -302,6 +318,25 @@ final class LiveSessionController: ObservableObject {
 
     @Published var statusLine: String = "Ready"
     @Published var spentUSD: Double = 0.0
+    // A reconnect after a cap reduction must not reset already charged usage.
+    var previousSpendUSD = 0.0
+    var committedUSD = 0.0
+    var remainingAllowance: Double {
+        max(0, min(maxUSD, preferences.effective.maxSpendUSD) - max(spentUSD, committedUSD))
+    }
+
+    func lowerLimit(to limit: Double) {
+        writtenHints.cancel()
+        // Normal resumes restore usage in the brain. Only a cap reduction carries
+        // usage across a fresh session, since its new route cannot resume the old one.
+        previousSpendUSD = max(previousSpendUSD, spentUSD, committedUSD)
+        maxUSD = min(maxUSD, limit)
+        if isRunning || liveEnabled || connectionAttempt != nil || connectionState == .connecting {
+            emergencyStop(reason: "The spending limit changed. Start a new request to continue.", interrupted: true)
+        } else if connection != nil || authority != nil {
+            detachSession()
+        }
+    }
     @Published var maxUSD: Double = 2.0
     @Published var redactionCount: Int = 0
     @Published var connectionState: BrainConnectionState = .disconnected
@@ -313,10 +348,10 @@ final class LiveSessionController: ObservableObject {
     @Published var unresolvedActions: [ClaudeHandoffActionRecord] = []
     private var preferenceObserver: AnyCancellable?
     var preferredPlannerModel: PlannerModelSelection? {
-        preferences.value.preferredPlannerModel.flatMap(PlannerModelSelection.init(providerSpec:))
+        preferences.effective.preferredPlannerModel.flatMap(PlannerModelSelection.init(providerSpec:))
     }
     var plannerFallback: PlannerModelSelection? {
-        preferences.value.plannerFallback.flatMap(PlannerModelSelection.init(providerSpec:))
+        preferences.effective.plannerFallback.flatMap(PlannerModelSelection.init(providerSpec:))
     }
     @Published private(set) var connectedProviders: [String] = []
 
@@ -326,7 +361,7 @@ final class LiveSessionController: ObservableObject {
 
     let preferences: Preferences
     var hasPlannerModel: Bool {
-        preferredPlannerModel != nil || !preferences.value.providerChain.isEmpty
+        preferredPlannerModel != nil || !preferences.effective.providerChain.isEmpty
     }
 
 
@@ -397,7 +432,7 @@ final class LiveSessionController: ObservableObject {
 
     func canStart(_ mode: BrainExecutionMode, target: DesktopTarget?) -> Bool {
         guard hudVisible != false else { return false }
-        if mode == .drive && !defaults.bool(forKey: "canopy.driveConsent") {
+        if mode == .drive && !preferences.effective.driveConsent {
             statusLine = "Drive consent is required in Settings"
         } else if mode != .dryRun && target == nil {
             statusLine = "Focus a supported app outside Canopy and try again"
@@ -497,7 +532,9 @@ final class LiveSessionController: ObservableObject {
         preferenceObserver = store.$value.dropFirst().sink { [weak self] next in
             guard let self else { return }
             let old = self.preferences.value
-            if (!old.localOnly && next.localOnly) || (old.driveConsent && !next.driveConsent) ||
+            if next.maxSpendUSD < old.maxSpendUSD {
+                self.lowerLimit(to: next.maxSpendUSD)
+            } else if (old.confirmations && !next.confirmations) || (!old.localOnly && next.localOnly) || (old.driveConsent && !next.driveConsent) ||
                 (old.subscriptionAllowCloud && !next.subscriptionAllowCloud) {
                 self.plannerPrivacyChanged()
             }

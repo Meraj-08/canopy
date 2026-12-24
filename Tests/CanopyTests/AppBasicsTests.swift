@@ -666,6 +666,7 @@ struct DataRemovalServiceTests {
         let res1 = try service1.delete(.history, confirmation: confirm1)
         #expect(res1.removedItems == 0)
         try await Task.sleep(for: .milliseconds(120))
+        withExtendedLifetime(recorder1) {}
         #expect(try archive1.list().isEmpty)
 
         // 2. A receipt waiting during the second confirmation is NOT dropped and still gets saved.
@@ -717,12 +718,18 @@ struct DataRemovalServiceTests {
             timeline: [RunReceipt.Mark(index: 1, phase: .complete, milliseconds: 80)],
             dispatchCertainty: .observedEffect
         )
+        var finishedRetry = false
+        recorder2.onChange = { finishedRetry = true }
         #expect(recorder2.submit(postClearReceipt) == .pending)
         Darwin.close(lockFD2)
 
         let res2 = try service2.confirmPendingUnresolvedHistoryDeletion()
         #expect(res2.removedItems == 1)
-        try await Task.sleep(for: .milliseconds(120))
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !finishedRetry && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(finishedRetry && recorder2.saveProblem == nil)
         let saved = try archive2.list()
         #expect(saved.map(\.id) == [postClearReceipt.id])
         #expect(try archive2.unresolvedEffects().isEmpty)
