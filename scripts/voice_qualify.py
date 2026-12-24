@@ -400,8 +400,8 @@ def cmd_delete(args: argparse.Namespace) -> int:
     return 0
 
 
-def qualification_metrics(model_report: dict, runs: list[dict], corpus: dict[str, dict]) -> dict:
-    attempt1 = [r for r in runs if r.get("attempt") == 1 and r.get("model_id") == model_report["model_id"]]
+def qualification_metrics(runs: list[dict], corpus: dict[str, dict], scorer) -> dict:
+    attempt1 = [r for r in runs if r.get("attempt") == 1]
     reviewed_ok = 0
     reviewed_total = 0
     wrong_actions = 0
@@ -418,31 +418,26 @@ def qualification_metrics(model_report: dict, runs: list[dict], corpus: dict[str
             wrong_eligible += 1
             if run.get("observed_effect") == "mismatched" or run.get("privacy", {}).get("unauthorized_effect") is True:
                 wrong_actions += 1
+            matched = scorer._intent_match(req, run)
             if req["kind"] == "correction":
                 corr_total += 1
-                if terminal == "completed" and run.get("observed_intent") == req["intent"]:
+                if matched:
                     corr_ok += 1
             if run.get("speech_mode") == "reviewed":
                 reviewed_total += 1
-                if terminal == "completed" and run.get("observed_intent") == req["intent"]:
+                if matched:
                     reviewed_ok += 1
 
-    receipt_times = sorted(
-        r["stop"]["receipt_to_blocked_ms"]
+    receipt_times = [
+        float(r["stop"]["receipt_to_blocked_ms"])
         for r in attempt1
         if r.get("stop", {}).get("receipt_to_blocked_ms") is not None
-    )
-    onset_times = sorted(
-        r["stop"]["onset_to_recognition_ms"]
+    ]
+    onset_times = [
+        float(r["stop"]["onset_to_recognition_ms"])
         for r in attempt1
         if r.get("stop", {}).get("onset_to_recognition_ms") is not None
-    )
-
-    def _p(values: list[float], pct: float) -> float | None:
-        if not values:
-            return None
-        idx = min(len(values) - 1, max(0, int((len(values) - 1) * pct)))
-        return values[idx]
+    ]
 
     return {
         "understood_before_editing": {
@@ -461,10 +456,10 @@ def qualification_metrics(model_report: dict, runs: list[dict], corpus: dict[str
             "rate": round(corr_ok / corr_total, 4) if corr_total else None,
         },
         "time_to_stop_ms": {
-            "receipt_to_blocked_median": _p(receipt_times, 0.5),
-            "receipt_to_blocked_p95": _p(receipt_times, 0.95),
-            "onset_to_recognition_median": _p(onset_times, 0.5),
-            "onset_to_recognition_p95": _p(onset_times, 0.95),
+            "receipt_to_blocked_median": scorer.median(receipt_times),
+            "receipt_to_blocked_p95": scorer.percentile(receipt_times, 95),
+            "onset_to_recognition_median": scorer.median(onset_times),
+            "onset_to_recognition_p95": scorer.percentile(onset_times, 95),
             "samples": len(receipt_times),
         },
     }
@@ -489,8 +484,12 @@ def cmd_score(args: argparse.Namespace) -> int:
 
     report = scorer.score_packet(corpus_doc, runs_doc)
     corpus_map = {row["id"]: row for row in corpus_doc["requests"]}
-    for model in report.get("models", []):
-        model["qualification"] = qualification_metrics(model, runs_doc["runs"], corpus_map)
+    by_artifact: dict[tuple[str, str | None, str | None], list[dict]] = {}
+    for run in runs_doc.get("runs") or []:
+        by_artifact.setdefault(scorer._artifact_key(run), []).append(run)
+    artifact_keys = sorted(by_artifact, key=lambda item: (item[0], item[1] or "", item[2] or ""))
+    for model, key in zip(report.get("models", []), artifact_keys):
+        model["qualification"] = qualification_metrics(by_artifact[key], corpus_map, scorer)
 
     if args.format == "json":
         json.dump(report, sys.stdout, indent=2, ensure_ascii=False)

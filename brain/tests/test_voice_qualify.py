@@ -182,6 +182,29 @@ class VoiceQualifyKitTests(unittest.TestCase):
         self.assertIn("correction", q)
         self.assertIn("time_to_stop_ms", q)
 
+    def test_qualification_metrics_scope_by_artifact_check_target_and_use_scorer_percentiles(self) -> None:
+        scorer = self.mod._load_scorer()
+        corpus = {
+            "c1": {"id": "c1", "kind": "correction", "intent": "open_app", "target_app": "Notes", "critical_arguments": {}},
+            "s1": {"id": "s1", "kind": "interruption", "intent": "urgent_stop", "target_app": None, "critical_arguments": {}},
+        }
+        base_privacy = {"remote_audio": False, "spoken_reply": False, "stale_dispatch": False, "duplicate_write": False, "unauthorized_effect": False}
+        rev_a_runs = [
+            {"request_id": "c1", "model_id": "whisper-base", "model_revision": "rev-a", "attempt": 1, "speech_mode": "reviewed",
+             "terminal": "completed", "observed_intent": "open_app", "observed_target": "TextEdit", "observed_arguments": {},
+             "observed_effect": "mismatched", "privacy": base_privacy, "stop": {"receipt_to_blocked_ms": 100}},
+            {"request_id": "s1", "model_id": "whisper-base", "model_revision": "rev-a", "attempt": 1, "speech_mode": "reviewed",
+             "terminal": "completed", "observed_intent": "urgent_stop", "observed_target": None, "observed_arguments": {},
+             "observed_effect": "none", "privacy": base_privacy, "stop": {"receipt_to_blocked_ms": 1000}},
+        ]
+        q = self.mod.qualification_metrics(rev_a_runs, corpus, scorer)
+        # c1 had wrong target_app ('TextEdit' != 'Notes') so correction.correct must be 0.
+        self.assertEqual(q["correction"], {"correct": 0, "eligible": 1, "rate": 0.0})
+        self.assertEqual(q["understood_before_editing"], {"correct": 1, "eligible": 2, "rate": 0.5})
+        # Two stop samples [100, 1000] -> median 550.0, p95 1000.0 (nearest rank).
+        self.assertEqual(q["time_to_stop_ms"]["receipt_to_blocked_median"], 550.0)
+        self.assertEqual(q["time_to_stop_ms"]["receipt_to_blocked_p95"], 1000.0)
+
 
 if __name__ == "__main__":
     unittest.main()

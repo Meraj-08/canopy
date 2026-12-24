@@ -192,9 +192,16 @@ struct VoiceTests {
         #expect(ReviewedTranscript.interpret("कैनोपी, सफ़ारी खोलो।", requiresWake: true) == .draft("सफ़ारी खोलो।"))
         #expect(ReviewedTranscript.interpret("  Safari kholo. ", requiresWake: false) == .draft("Safari kholo."))
         #expect(ReviewedTranscript.interpret("Canopy, dictate stop.", requiresWake: true) == .draft("dictate stop."))
-        for phrase in ["Stop!", "कैनोपी, रुको।", "Canopy, ruko abhi."] {
+        for phrase in [
+            "Stop!", "कैनोपी, रुको।", "Canopy, ruko abhi.",
+            "Canopy, sunna band karo.", "Canopy, stop stop.",
+            "Canopy, rukiye.", "Canopy, मैं संभालता हूं।",
+            "Canopy, no stop.", "band karo, Safari kholo.",
+        ] {
             #expect(ReviewedTranscript.interpret(phrase, requiresWake: true) == .stop)
         }
+        #expect(ReviewedTranscript.interpret("Canopy, stop by the store.", requiresWake: true) == .draft("stop by the store."))
+        #expect(ReviewedTranscript.interpret("Canopy, band karo aur Safari kholo.", requiresWake: true) == .draft("band karo aur Safari kholo."))
     }
 
     @Test @MainActor func deviceMonitorRejectsMissingAndReplacementInput() {

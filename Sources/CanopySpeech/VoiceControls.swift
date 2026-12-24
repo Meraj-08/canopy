@@ -113,11 +113,16 @@ private final class StreamingMicrophone: Sendable {
 
 enum SpokenInterrupt {
     private static let phrases: Set<String> = [
-        "stop", "stop listening", "stop recording", "stop the task", "stop the current task",
+        "stop", "stop stop", "stop listening", "stop recording", "stop the task", "stop the current task",
         "cancel", "cancel it", "cancel that", "cancel recording", "cancel the task", "cancel the current task",
         "abort", "halt", "take over", "takeover", "i'll take over", "i will take over", "let me take over",
-        "ruko", "ruk jao", "rok do", "band karo", "cancel karo", "main sambhal lunga", "main sambhal lungi",
-        "रोको", "रुको", "रुक जाओ", "रोक दो", "बंद करो", "रद्द करो", "मैं संभाल लूँगा", "मैं संभाल लूँगी"
+        "ruko", "ruko ruko", "roko", "ruk jao", "rok do", "rukiye", "band karo", "band kar do", "cancel karo",
+        "chhod do", "chhodo", "bas karo", "sunna band karo", "sunna band kar do",
+        "main sambhal lunga", "main sambhal lungi", "main sambhalta hoon", "main sambhalta hun", "main sambhalti hoon",
+        "nahi ruko",
+        "रोको", "रुको", "रुको रुको", "रुक जाओ", "रोक दो", "रुकिए", "बंद करो", "बंद कर दो", "रद्द करो",
+        "छोड़ दो", "बस करो", "सुनना बंद करो", "सुनना बंद कर दो",
+        "मैं संभाल लूँगा", "मैं संभाल लूंगा", "मैं संभाल लूँगी", "मैं संभालता हूँ", "मैं संभालता हूं", "मैं संभालती हूँ"
     ]
 
     private static let finalPhrases: Set<String> = [
@@ -132,14 +137,22 @@ enum SpokenInterrupt {
         return request.isEmpty ? nil : String(request)
     }
 
+    private static func matchesNormalized(_ candidate: String, isFinal: Bool) -> Bool {
+        let phrase = candidate.trimmingCharacters(in: CharacterSet(charactersIn: " .,!?:।"))
+            .replacing(/^(?:please|कृपया|no|nahi|nahin|नहीं)[ ,]+/, with: "")
+            .replacing(/[ ,]+(?:now|please|अभी|abhi)$/, with: "")
+        return phrases.contains(phrase) || (isFinal && finalPhrases.contains(phrase))
+    }
+
     static func matches(_ transcript: String, isFinal: Bool = true) -> Bool {
         let command = addressedText(transcript) ?? transcript
         let words = command.lowercased().replacingOccurrences(of: "’", with: "'")
             .split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        let phrase = words.trimmingCharacters(in: CharacterSet(charactersIn: " .,!?:।"))
-            .replacing(/^(?:please|कृपया)[ ,]+/, with: "")
-            .replacing(/[ ,]+(?:now|please|अभी|abhi)$/, with: "")
-        return phrases.contains(phrase) || (isFinal && finalPhrases.contains(phrase))
+        if matchesNormalized(words, isFinal: isFinal) { return true }
+        if let comma = words.firstIndex(of: ",") {
+            return matchesNormalized(String(words[..<comma]), isFinal: isFinal)
+        }
+        return false
     }
 }
 
