@@ -8,7 +8,98 @@ import Foundation
 import os
 import SwiftUI
 
+/// One negotiation per connection attempt. A retry must only request the
+/// basic action set, even if the missing native condition recovers.
+struct GeneralActionNegotiation {
+    let mediaFirst: Bool
+    private(set) var limited: Bool
+
+    init(mediaFirst: Bool = false) {
+        self.mediaFirst = mediaFirst
+        limited = mediaFirst
+    }
+
+    mutating func retryLimited(requested: Bool, admitted: Bool) -> Bool {
+        guard requested, !admitted, !limited else { return false }
+        limited = true
+        return true
+    }
+}
+
+struct GeneralActionAccess {
+    var drive, consent, localOwner, localTurn, localPlanner, unpaired: Bool
+    var monitor, risk, approvals, outsideLesson, outsideWatch: Bool
+
+    /// Match the helper's adaptive.clean and lesson.request entry prefixes.
+    /// Only narrows the connection. The helper still validates the actual goal.
+    static func startsLesson(_ text: String) -> Bool {
+        let clean = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let prefix = #"^(?:(?:pip|canopy)[,.:! ]+)?(?:actually,? )?(?:please )?(?:teach me|show me how to|walk me through|guide me through)\b"#
+        return clean.range(of: prefix, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    /// Speech goes straight to the helper. Negotiate lessons before either
+    /// media control starts so adding the microphone never drops a shared window.
+    enum Media { case microphone, screen }
+
+    static func needsTeachingConnection(idle: Bool, general: Bool, startingMedia: Media?, goal: String) -> Bool {
+        idle && general && (startingMedia != nil || startsLesson(goal))
+    }
+
+    enum Reuse: Equatable { case idle, ready, limited, stop }
+
+    func reuse(general: Bool) -> Reuse {
+        // Sharing and the microphone can be opened with no task at all.
+        // They have no authority to execute a command.
+        guard drive, localTurn else { return .idle }
+        guard general else { return .limited }
+        return allowed ? .ready : .stop
+    }
+
+    var allowed: Bool {
+        drive && consent && localOwner && localTurn && localPlanner && unpaired &&
+            monitor && risk && approvals && outsideLesson && outsideWatch
+    }
+}
+
 extension LiveSessionController {
+    /// Retire the previous socket before the caller captures its generation.
+    func prepareForTeaching(startingMedia: GeneralActionAccess.Media? = nil, goal: String = "") {
+        guard activeMode == .drive, GeneralActionAccess.needsTeachingConnection(
+            idle: !isRunning && !nativeActionPending && currentTurn == nil && grant == nil,
+            general: executor?.generalActions == true, startingMedia: startingMedia, goal: goal) else { return }
+        detachSession()
+    }
+
+    func generalAccess(localOwner: Bool? = nil, reviewing: Bool = false) -> GeneralActionAccess {
+        let effective = preferences.effective
+        return GeneralActionAccess(
+            drive: activeMode == .drive, consent: !preferences.unreadable && grantsStillCurrent && effective.driveConsent,
+            // On reuse only an executor enabled after the authenticated reply qualifies.
+            localOwner: localOwner ?? (connection != nil && executor?.generalActions == true),
+            localTurn: !external && currentTurn != nil && grant != nil,
+            localPlanner: effective.integration == BrainIntegrationMode.canopyUsesPlanner.rawValue,
+            unpaired: staticMCPPairs.isEmpty && goalPort?.hasActivePairs != true,
+            monitor: authority?.isActive == true && takeoverDetector?.isMonitoring == true && takeoverDetector?.isArmed == true,
+            risk: DesktopActionExecutor.generalRiskReady,
+            approvals: effective.confirmations &&
+                (reviewing ? !NSScreen.screens.isEmpty : reviewPanel.canPresentAction),
+            outsideLesson: lesson == nil && lessonResume == nil && !GeneralActionAccess.startsLesson(lastGoalText),
+            outsideWatch: pipWatch.phase == .closed)
+    }
+
+    private func explainLimitedDrive(mediaFirst: Bool = false) {
+        let line = mediaFirst
+            ? "This session started without a Drive task. Pip can only use basic steps. Stop sharing and the microphone, then start a new Drive session to enable typing and clicking."
+            : "Drive is limited. Pip can’t type or click outside the basic supported steps in this session."
+        statusLine = line
+        companion.transition(to: .thinking, text: line)
+        if let currentTurn {
+            conversations.recordStep(ConversationStep(id: "limited-drive", summary: line, verification: .refused),
+                                     for: currentTurn.entryID)
+        }
+    }
+
     // Do not share conversation state, reviews or undo history between clients.
     func detachSession() {
         stopPairedObservationWindow()
@@ -49,6 +140,12 @@ extension LiveSessionController {
             saved.providerChain == effective.providerChain && saved.preferredPlannerModel == effective.preferredPlannerModel
     }
 
+    /// Media is enabled synchronously, before its startup task is scheduled.
+    /// A typed turn can arrive before that task runs or while the helper starts.
+    func initialNegotiation() -> GeneralActionNegotiation {
+        GeneralActionNegotiation(mediaFirst: !external && (liveEnabled || currentTurn == nil))
+    }
+
     func ensureConnected(mode: BrainExecutionMode) async throws {
         if let routeRefusal { throw BrainProtocolError.invalidEnvelope(routeRefusal) }
         if !grantsStillCurrent {
@@ -66,12 +163,21 @@ extension LiveSessionController {
                 if connection === conn { emergencyStop(reason: "Session no longer active", interrupted: true) }
                 throw CancellationError()
             }
+            let access = generalAccess()
+            switch access.reuse(general: executor?.generalActions == true) {
+            case .idle, .ready: break
+            case .limited: explainLimitedDrive(mediaFirst: executor?.startedWithoutTask == true)
+            case .stop:
+                emergencyStop(reason: "Drive approval changed. Pip can’t type or click in this session.")
+                throw CancellationError()
+            }
             return
         }
         if let pending = connectionAttempt { return try await pending.value }
         connectionState = .connecting
         let current = generation
-        let pending = Task { try await self.connect(mode: mode) }
+        let initial = initialNegotiation()
+        let pending = Task { try await self.connect(mode: mode, initial: initial) }
         connectionAttempt = pending
         defer {
             if generation == current {
@@ -86,7 +192,7 @@ extension LiveSessionController {
         authority === gate && gate.isActive && !Task.isCancelled && grantsStillCurrent
     }
 
-    private func connect(mode: BrainExecutionMode) async throws {
+    private func connect(mode: BrainExecutionMode, initial: GeneralActionNegotiation) async throws {
         try Task.checkCancellation()
         let autoStart = defaults.object(forKey: "canopy.autoStartBrain") as? Bool ?? true
         guard !preferences.unreadable else {
@@ -191,68 +297,94 @@ extension LiveSessionController {
             throw BrainProtocolError.invalidEnvelope("Start Canopy's authenticated local brain")
         }
         guard gate.isActive else { throw CancellationError() }
-        let conn = BrainConnection(url: plan.websocketURL, ownerToken: ownerToken, authority: gate)
+        let conn: BrainConnection
+        var negotiation = initial
         let deadline = ContinuousClock.now + .seconds(6)
         while true {
-            try Task.checkCancellation()
-            guard gate.isActive, await processManager.isRunning else {
-                throw BrainProtocolError.invalidEnvelope("Local brain stopped before it was ready")
-            }
-            do {
-                let revoked = drivePause.revoked
-                try await conn.connect(
-                    mode: mode, driveConsent: driveConsent, confirmations: confirmations,
-                    reportTaskStarts: true, refreshVoice: true, lessons: !external, visualReview: !external,
-                    micAuthorized: micEnabled,
-                    screenAuthorized: screenCaptureEnabled, maxSpendUSD: maxSpendUSD,
-                    localOnly: localOnly, integrationMode: integrationMode,
-                    expectedRouteDigest: expectedDigest, expectedProviders: providerChain.split(separator: ",").map(String.init),
-                    trackReservations: !localOnly, revokedTasks: revoked
-                )
-                drivePause.acknowledge(revoked)
-                guard drivePause.revoked.isEmpty else {
-                    await conn.stopAndDisconnect()
-                    throw CancellationError()
+            let candidate = BrainConnection(url: plan.websocketURL, ownerToken: ownerToken, authority: gate)
+            let localOwner = plan.isLoopbackHost && BrainProcessManager.isValidOwnerToken(ownerToken)
+            var general = false
+            while true {
+                try Task.checkCancellation()
+                guard gate.isActive, await processManager.isRunning else {
+                    throw BrainProtocolError.invalidEnvelope("Local brain stopped before it was ready")
                 }
-                break
-            } catch {
-                let failure = error as NSError
-                let warmingUp = (failure.domain == NSURLErrorDomain &&
-                    [NSURLErrorCannotConnectToHost, NSURLErrorNetworkConnectionLost].contains(failure.code)) ||
-                    (failure.domain == NSPOSIXErrorDomain &&
-                     [Int(ECONNREFUSED), Int(ENOTCONN)].contains(failure.code))
-                guard warmingUp, ContinuousClock.now < deadline else { throw error }
-                try await Task.sleep(for: .milliseconds(120))
+                do {
+                    general = !negotiation.limited && mode == .drive && driveConsent && confirmations &&
+                        integrationMode == .canopyUsesPlanner &&
+                        generalAccess(localOwner: localOwner).allowed
+                    let revoked = drivePause.revoked
+                    try await candidate.connect(
+                        mode: mode, driveConsent: driveConsent, confirmations: confirmations,
+                        reportTaskStarts: true, refreshVoice: true, lessons: !external && !general, visualReview: !external,
+                        generalActions: general,
+                        micAuthorized: micEnabled,
+                        screenAuthorized: screenCaptureEnabled, maxSpendUSD: maxSpendUSD,
+                        localOnly: localOnly, integrationMode: integrationMode,
+                        expectedRouteDigest: expectedDigest, expectedProviders: providerChain.split(separator: ",").map(String.init),
+                        trackReservations: !localOnly, revokedTasks: revoked
+                    )
+                    drivePause.acknowledge(revoked)
+                    guard drivePause.revoked.isEmpty else {
+                        await candidate.stopAndDisconnect()
+                        throw CancellationError()
+                    }
+                    break
+                } catch {
+                    let failure = error as NSError
+                    let warmingUp = (failure.domain == NSURLErrorDomain &&
+                        [NSURLErrorCannotConnectToHost, NSURLErrorNetworkConnectionLost].contains(failure.code)) ||
+                        (failure.domain == NSPOSIXErrorDomain &&
+                         [Int(ECONNREFUSED), Int(ENOTCONN)].contains(failure.code))
+                    guard warmingUp, ContinuousClock.now < deadline else { throw error }
+                    try await Task.sleep(for: .milliseconds(120))
+                }
             }
-        }
-        let handshake = await conn.routeHandshake
-        let supportsSwitch = await conn.supportsPlannerSwitch
-        guard gate.isActive, !Task.isCancelled else {
-            await conn.stopAndDisconnect()
-            throw CancellationError()
-        }
-        if maxSpendUSD == savedCap, expectedDigest == nil, !providerChain.isEmpty, providerChain == requested,
-           let digest = handshake?.routeDigest, !digest.isEmpty {
-            preferences.update {
-                if separatePair { $0.pairedRouteDigest = digest }
-                else { $0.savedRouteDigest = digest }
+            let handshake = await candidate.routeHandshake
+            let supportsSwitch = await candidate.supportsPlannerSwitch
+            let granted = await candidate.supportsGeneralActions
+            guard gate.isActive, !Task.isCancelled else {
+                await candidate.stopAndDisconnect()
+                throw CancellationError()
             }
+            if maxSpendUSD == savedCap, expectedDigest == nil, !providerChain.isEmpty, providerChain == requested,
+               let digest = handshake?.routeDigest, !digest.isEmpty {
+                preferences.update {
+                    if separatePair { $0.pairedRouteDigest = digest }
+                    else { $0.savedRouteDigest = digest }
+                }
+            }
+            // A synchronous preferences observer can stop this connection during digest persistence.
+            guard canInstallConnection(gate), routeRefusal == nil, plannerRoutes.providers == routes.providers,
+                  preferences.effective.maxSpendUSD >= savedCap else {
+                await candidate.stopAndDisconnect()
+                throw CancellationError()
+            }
+            let native = DesktopActionExecutor(ownerToken: ownerToken, authority: gate)
+            native.startedWithoutTask = negotiation.mediaFirst
+            native.generalActions = DesktopActionExecutor.allowsGeneralActions(
+                requested: general && generalAccess(localOwner: localOwner).allowed, granted: granted,
+                paired: external || goalPort?.hasActivePairs == true, integration: integrationMode)
+            // A partial echo may already have enabled the general planner.
+            // Never install a narrow executor on that session.
+            if negotiation.retryLimited(requested: general, admitted: native.generalActions) {
+                try await candidate.discardGeneralHandshake()
+                guard canInstallConnection(gate) else { throw CancellationError() }
+                continue
+            }
+            recordConnectedProviders(handshake?.providers ?? [])
+            checkerCompany = handshake?.checkerCompany
+            connectionOffsetUSD = offset
+            self.maxUSD = min(savedCap, previousSpendUSD + offset + (handshake?.maxSpendUSD ?? maxSpendUSD))
+            if mode == .drive && !native.generalActions { explainLimitedDrive(mediaFirst: negotiation.mediaFirst) }
+            executor = native
+            connectedMode = mode
+            conn = candidate
+            self.connection = conn
+            plannerSwitchSupported = supportsSwitch && !native.generalActions && !external && integrationMode == .canopyUsesPlanner
+            self.connectionState = .connected
+            break
         }
-        // A synchronous preferences observer can stop this connection during digest persistence.
-        guard canInstallConnection(gate), routeRefusal == nil, plannerRoutes.providers == routes.providers,
-              preferences.effective.maxSpendUSD >= savedCap else {
-            await conn.stopAndDisconnect()
-            throw CancellationError()
-        }
-        recordConnectedProviders(handshake?.providers ?? [])
-        checkerCompany = handshake?.checkerCompany
-        connectionOffsetUSD = offset
-        self.maxUSD = min(savedCap, previousSpendUSD + offset + (handshake?.maxSpendUSD ?? maxSpendUSD))
-        executor = DesktopActionExecutor(ownerToken: ownerToken, authority: gate)
-        connectedMode = mode
-        self.connection = conn
-        plannerSwitchSupported = supportsSwitch && !external && integrationMode == .canopyUsesPlanner
-        self.connectionState = .connected
 
         if mode != .drive && defaults === UserDefaults.standard {
             inputDriver.installDoubleEscapeMonitor { [weak self] in

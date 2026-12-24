@@ -85,6 +85,13 @@ extension LiveSessionController {
         }
         guard gate.activeRevision == turn else { throw CancellationError() }
         boundTarget = observed
+        // A voice query can be the initial observation for dictation. Its
+        // entry is created before the helper announces that the task started.
+        if !external, activeMode == .drive, actionID == nil,
+           !taskStarted, let entry = currentTurn?.entryID {
+            editReviews.document.begin(entry: entry, resuming: drivePause.isResuming, voiceQuery: voiceQuery,
+                                       observed: executor.editDestination)
+        }
         let revision: UUID?
         if isRunning || voiceQuery != nil {
             revision = overlayController.beginGuidance()
@@ -306,7 +313,6 @@ extension LiveSessionController {
                 self.frameProbe = nil
                 self.overlayController.clearGuidance()
                 self.pendingApproval = nil
-                self.takeoverDetector?.setReviewWindow(nil)
                 self.editReviews.invalidate()
                 self.reviewPanel.dismiss()
                 self.noteTextEditFailure("observation.invalidated")

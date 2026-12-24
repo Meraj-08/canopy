@@ -124,6 +124,9 @@ extension LiveSessionController {
             return false
         }
         selectMode(mode)
+        // A general connection never negotiated lesson.v1. Retire it while
+        // idle, before reserving this request or capturing its generation.
+        prepareForTeaching(goal: trimmed)
         guard beginTurn(goal: trimmed, target: target, mode: mode, transientReply: notes != nil) else { return false }
         if continuation { taskView.steps = Self.visibleSteps(taskSteps, running: false) }
         tracingTextEdit = textEditEntry

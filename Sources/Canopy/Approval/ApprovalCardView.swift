@@ -114,7 +114,7 @@ struct ApprovalCardView: View {
     }
 }
 
-private struct ApprovalReach: Equatable {
+struct ApprovalReach: Equatable {
     let length, seenTo, visible: CGFloat
 }
 

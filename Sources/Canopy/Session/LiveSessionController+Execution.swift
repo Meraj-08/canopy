@@ -9,6 +9,16 @@ import os
 import SwiftUI
 
 extension LiveSessionController {
+    func checkEditDestination(_ executor: DesktopActionExecutor) -> Bool {
+        guard activeMode == .drive, !external else { return true }
+        guard editReviews.document.matches(entry: currentTurn?.entryID, current: executor.editDestination),
+              let target = executor.observedTarget, foreground() == target else {
+            emergencyStop(reason: "Pip stopped because the original document changed or closed. Focus the document you want and start a new request.")
+            return false
+        }
+        return true
+    }
+
     func executeServerAction(_ action: DesktopAction) async {
         guard let executor, let conn = connection, let sid = await conn.sessionID,
               connection === conn, !Task.isCancelled else { return }
@@ -24,6 +34,9 @@ extension LiveSessionController {
             noteTextEditFailure("review.confirmations_revoked")
             emergencyStop(reason: "Edit confirmations withdrawn")
             return
+        }
+        if executor.requiresEditDestination(action) {
+            guard checkEditDestination(executor) else { return }
         }
         let runID = handoffRunID
         let conversation = currentTurn
@@ -47,6 +60,13 @@ extension LiveSessionController {
         }
         nativeActionPending = true
         defer {
+            executor.generalConsent = nil
+            executor.confirmAction = nil
+            executor.reviewGesture = nil
+            executor.passiveOverlayID = nil
+            executor.gestureConsent = nil
+        }
+        defer {
             nativeActionPending = false
             executor.interruptedEdit = nil
         }
@@ -58,8 +78,10 @@ extension LiveSessionController {
                 return emergencyStop(reason: "Visual review requires local Drive and screen sharing")
             }
             executor.passiveOverlayID = { [weak self] in self?.overlayController.passiveWindowID }
-            executor.gestureConsent = { [weak self] in
-                guard let self else { return false }
+            executor.gestureConsent = { [weak self, weak executor] in
+                guard let self, let executor, !executor.generalActions || executor.generalConsent?() == true else {
+                    return false
+                }
                 return self.connection === conn && self.authority === gate && gate.isActive &&
                     self.screenCaptureEnabled && self.activeMode == .drive &&
                     self.preferences.effective.driveConsent && detector.isArmed && detector.isMonitoring
@@ -76,10 +98,33 @@ extension LiveSessionController {
                 }
             }
         }
-        defer {
-            executor.reviewGesture = nil
-            executor.passiveOverlayID = nil
-            executor.gestureConsent = nil
+        if executor.generalActions {
+            guard let gate, let detector = takeoverDetector, let grant, let conversation,
+                  taskStarted, generalAccess().allowed else {
+                return emergencyStop(reason: "Local Drive approval expired. Pip can’t type or click.")
+            }
+            executor.generalConsent = { [weak self] in
+                guard let self else { return false }
+                return self.connection === conn && self.authority === gate && self.takeoverDetector === detector &&
+                    self.grant == grant && self.currentTurn === conversation && self.generation == actionGeneration &&
+                    self.taskStarted && gate.activeRevision == revision && revision != nil &&
+                    self.windowStream?.consentIsCurrent != false &&
+                    self.generalAccess(reviewing: true).allowed
+            }
+            executor.confirmAction = { [weak self, weak executor] request, valid in
+                guard let self, let executor, executor.generalConsent?() == true, valid() else { return false }
+                if executor.requiresEditDestination(action), !self.checkEditDestination(executor) { return false }
+                let line = "Review this step. To allow it, click with a mouse or trackpad."
+                self.pendingApproval = line
+                self.statusLine = line
+                self.companion.transition(to: .confirming, text: line)
+                defer { if self.connection === conn { self.pendingApproval = nil } }
+                return await self.reviewPanel.confirmAction(request, pointer: {
+                    self.approvalPointer(detector, window: $0)
+                }) {
+                    executor.generalConsent?() == true && valid()
+                }
+            }
         }
         let previousWrite = authority?.lastWriteTimestamp
         pipWatch.beforeCommand(action.kind, destination: executor.observedTarget)
@@ -141,6 +186,9 @@ extension LiveSessionController {
             if action.kind == "new_document", result.verified, boundTarget == nil {
                 noteTextEditFailure("new_document.post_action_binding")
                 return emergencyStop(reason: "New TextEdit document lost its original binding", interrupted: true)
+            }
+            if action.kind == "new_document", result.verified, let entry = conversation?.entryID {
+                editReviews.document.created(entry: entry, verified: executor.editDestination)
             }
             try await conn.sendActionResult(id: action.id, result: result)
             if ["reviewed_click", "reviewed_drag"].contains(action.kind),

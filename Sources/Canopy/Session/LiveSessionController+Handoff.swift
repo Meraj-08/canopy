@@ -122,7 +122,6 @@ extension LiveSessionController {
 
     private func declineExternal(reason: String? = nil) {
         pendingApproval = nil
-        takeoverDetector?.setReviewWindow(nil)
         reviewPanel.dismiss()
         release(stopped: true)
         isRunning = false

@@ -20,6 +20,7 @@ extension LiveSessionController {
         let target = foreground()
         guard canStart(activeMode, target: target) else { return }
         discardPausedTask()
+        prepareForTeaching(startingMedia: .microphone)
         // The brain announces each voice turn, so a turn must not clear the gate.
         // Everything said until the microphone stops counts as one task here.
         readGate.beginTask()
@@ -100,6 +101,7 @@ extension LiveSessionController {
         }
         revokeVoiceDraftRecovery()
         discardPausedTask()
+        prepareForTeaching(startingMedia: .screen)
         windowStream = WindowFrameStream(target: target, authorized: { [weak self] in
             guard let self, self.screenCaptureEnabled, self.hudVisible != false,
                   self.authority?.isActive == true else { return false }

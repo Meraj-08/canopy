@@ -178,7 +178,11 @@ extension ApprovalCard {
         case .password, .paste, .unclear, .checkFirst: break
         }
         if let control {
-            if ApprovalText.line(control.name) != nil || situation == .unclear || press != nil { add("Button", control.name) }
+            switch situation {
+            case .type, .replace: add("Field", control.name)
+            default:
+                if ApprovalText.line(control.name) != nil || situation == .unclear || press != nil { add("Button", control.name) }
+            }
             if control.row != nil { add("Row", control.row) }
         } else if situation == .unclear || press != nil {
             add("Button", nil)

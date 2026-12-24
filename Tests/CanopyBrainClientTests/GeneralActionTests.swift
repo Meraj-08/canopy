@@ -52,6 +52,172 @@ struct GeneralActionTests {
         return gate.endCommand(result)
     }
 
+    @Test func editsThroughMenusAndShortcutsRequireTheOriginalDocument() throws {
+        func bound(_ kind: String, _ args: [String: String], role: String? = nil) throws -> Bool {
+            let wire: [String: Any] = ["cmd_id": "edit", "kind": kind, "args": args]
+            let data = try JSONSerialization.data(withJSONObject: wire)
+            let command = try JSONDecoder().decode(DesktopAction.self, from: data)
+            return DesktopActionExecutor.requiresEditDestination(command, focusedRole: role)
+        }
+        for keys in ["return", "enter", "shift+return", "option+return", "space", "ctrl+k", "ctrl+d", "ctrl+y", "delete", "backspace", "forwarddelete", "option+delete",
+                     "cmd+v", "command+shift+v", "cmd+x", "cmd+z", "shift+cmd+z", "cmd+y",
+                     "cmd+b", "cmd+i", "cmd+u", "command+shift+b"] {
+            #expect(try bound("press", ["keys": keys]))
+        }
+        for item in ["Paste", "Paste and Match Style", "Undo Typing", "Delete", "Coller"] {
+            #expect(try bound("menu", ["target": "Edit", "value": item]))
+        }
+        #expect(try bound("type", ["text": "hello"]))
+        #expect(try bound("ax_set", ["value": "hello"]))
+        #expect(try !bound("menu", ["target": "View", "value": "Show Toolbar"]))
+        #expect(try !bound("press", ["keys": "ctrl+tab"], role: "AXTextArea"))
+        for keys in ["tab", "shift+tab"] {
+            #expect(try !bound("press", ["keys": keys], role: "AXButton"))
+            for role in ["AXTextArea", "AXTextField", "AXComboBox", ""] {
+                #expect(try bound("press", ["keys": keys], role: role))
+            }
+        }
+    }
+
+    @Test(arguments: ["com.apple.TextEdit", "com.apple.Notes"])
+    func editorKeysAskBeforeReplacingSelectedText(bundle: String) async throws {
+        let field = RiskControl(role: "AXTextArea", bundle: bundle)
+        let text = "Draft"
+        let caret = NSRange(location: 0, length: 0)
+        let all = NSRange(location: 0, length: text.utf16.count)
+        let selections: [(String, NSRange?)] = [
+            ("Cmd+A", try #require(AXPresentationPolicy.selection(keys: "cmd+a", value: text, current: caret))),
+            ("Edit > Select All", all), ("Select All button", all),
+            ("Shift+Right", try #require(AXPresentationPolicy.selection(keys: "shift+right", value: text, current: caret))),
+            ("manual", NSRange(location: 1, length: 2)), ("unreadable", nil)
+        ]
+        for keys in ["return", "enter", "tab", "shift+tab"] {
+            let insertion = ActionRisk.shortcut(keys, bundle: bundle, field: field, selection: caret)
+            #expect(insertion.asks)
+            for (source, selection) in selections {
+                let app = App()
+                app.answer = false
+                app.risk = .shortcut(keys, bundle: bundle, field: field, selection: selection)
+                _ = try await run(app)
+                #expect(app.asked.count == 1)
+                #expect(app.asked.first?.contains("replace the selected text") == true, "\(source) then \(keys)")
+                #expect(app.writes == 0)
+                #expect(insertion != app.risk)
+            }
+        }
+    }
+
+    @Test func shortcutBindsSelectionAndTextThroughFinalCheck() async throws {
+        for key in ["return", "tab", "shift+tab"] {
+            for change in ["selection", "text", "late selection", "late text", "silent focus"] {
+                let silent = change == "silent focus"
+                if silent && key == "return" { continue }
+                let gate = try gate()
+                let revision = try #require(gate.activeRevision)
+                try #require(gate.beginCommand(revision: revision, expiresAt: Date().timeIntervalSince1970 + 60))
+                let scope = UUID(), bundle = "com.apple.TextEdit"
+                var selection: NSRange? = silent ? nil : NSRange(location: 0, length: 2)
+                var text = "Draft", writes = 0
+                func identity() -> AXEditorIdentity<Int> {
+                    AXEditorIdentity(pid: 1, scope: scope, window: 1, field: 2, focus: 2, selection: selection, text: text)
+                }
+                let original = identity()
+                let field = silent ? nil : RiskControl(role: "AXTextArea", bundle: bundle)
+                let risk = ActionRisk.shortcut(key, bundle: bundle, field: field, selection: selection,
+                                               nativeFocusRole: silent ? "AXButton" : "AXTextArea")
+                #expect(risk.asks == !silent)
+                func changeEditor() {
+                    if change.contains("text") { text = "Other" }
+                    else { selection = NSRange(location: 1, length: 2) }
+                }
+                let result = await GeneralAction.perform(try action(kind: "press"), authority: gate, risk: risk,
+                    confirm: { _ in if !change.hasPrefix("late") { changeEditor() }; return true },
+                    current: { identity() == original }, recheck: { risk },
+                    ready: { changeEditor(); return true },
+                    write: { writes += 1; return .delivered }, effect: { .none }, evidence: "")
+                #expect(gate.endCommand(result).dispatchCertainty == .notSent)
+                #expect(writes == 0)
+            }
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func undoHistoryCannotBeProvenFromAPriorWrite(pipWrote: Bool) async throws {
+        let gate = try gate()
+        if pipWrote {
+            let prior = App()
+            prior.effect = .verified("Pip edited the document")
+            #expect(try await run(prior, gate: gate).verified)
+        }
+        #expect((gate.lastWriteTimestamp != nil) == pipWrote)
+        let bundle = "com.apple.TextEdit"
+        let editor = RiskControl(role: "AXTextArea", bundle: bundle)
+        for (key, title) in [("cmd+z", "Undo"), ("shift+cmd+z", "Redo"), ("cmd+y", "Redo")] {
+            let item = RiskControl(role: "AXMenuItem", label: title, bundle: bundle, surface: .menu, menuBar: "Edit")
+            let button = RiskControl(role: "AXButton", label: title, bundle: bundle)
+            for risk in [ActionRisk.shortcut(key, bundle: bundle, field: editor, menuItem: item),
+                         .drivePress(item), .drivePress(button)] {
+                let app = App()
+                app.answer = false
+                app.risk = risk
+                _ = try await run(app, gate: gate)
+                #expect(app.asked.count == 1 && app.writes == 0)
+            }
+        }
+    }
+
+    @Test func incompleteHelperEchoNeverEnablesGeneralActions() {
+        let features = ["act.general.v1", "act.repeat.v1", "task.progress", "task.started", "permits.hmac", "action.execute"]
+        func accepts(_ list: [String], requested: Bool = true, synchronized: Bool = true) -> Bool {
+            BrainConnection.negotiatedGeneralActions(requested: requested, capabilities: list, synchronized: synchronized)
+        }
+        #expect(accepts(features))
+        #expect(!accepts(features, requested: false))
+        #expect(!accepts(features, synchronized: false))
+        for missing in features { #expect(!accepts(features.filter { $0 != missing })) }
+    }
+
+    @Test func executionScopeDetectsInPlaceFrameNavigation() {
+        let before = BrowserPage.Frame(area: 3, url: "https://example.org/form")
+        #expect(before == BrowserPage.Frame(area: 3, url: "https://example.org/form"))
+        #expect(before != BrowserPage.Frame(area: 3, url: "https://example.org/submit"))
+        #expect(before != BrowserPage.Frame(area: 4, url: "https://example.org/form"))
+        #expect(before != BrowserPage.Frame<Int>(area: nil, url: ""))
+    }
+
+    @Test func browserPageIsIndependentOfAddressBarFocusAndRejectsAmbiguity() {
+        // The toolbar (1) and outer page (2) share a window. The nested frame
+        // (3) must never become the document, even when its field is focused.
+        func page(_ visible: [Int], budget: Bool = true) -> Int? {
+            BrowserPage.resolve(window: 0, withinBudget: { budget },
+                role: { $0 >= 2 ? "AXWebArea" : "AXGroup" },
+                hidden: { !visible.contains($0) },
+                children: { node, _ in (node == 0 ? [1, 2, 4] : node == 2 ? [3] : [], .complete) })
+        }
+        #expect(page([0, 1, 2, 3]) == 2)
+        #expect(page([0, 2, 3]) == 2)
+        #expect(page([0, 1, 2, 4]) == nil)
+        #expect(page([0, 1]) == nil)
+        #expect(page([0, 1, 2], budget: false) == nil)
+    }
+
+    @Test func expiredScanMakesNoFurtherAccessibilityReads() {
+        var calls = 0
+        let source = AXNodeReader<Int>(text: { _, _ in calls += 1; return "name" },
+            frame: { _ in calls += 1; return .zero }, parent: { _ in calls += 1; return 1 },
+            children: { _, _ in calls += 1; return ([], .complete) },
+            acceptsText: { _ in calls += 1; return false })
+        let budget = AXReadBudget(deadline: .now - .seconds(1))
+        let reader = budget.limiting(source)
+        #expect(!budget.available)
+        #expect(reader.role(1).isEmpty)
+        #expect(reader.frame(1) == nil)
+        #expect(reader.parent(1) == nil)
+        #expect(reader.children(1, 2).status == .unavailable)
+        #expect(reader.acceptsText(1))
+        #expect(calls == 0)
+    }
+
     @Test func targetChangesDuringLayerScan() async throws {
         let app = App()
         app.onReady = { [weak app] in app?.current = false }
@@ -223,6 +389,57 @@ struct GeneralActionTests {
         app.onWrite = { gate.revoke() }
         let stopped = try await run(app, gate: gate)
         #expect(app.writes == 1 && !stopped.ok && stopped.dispatchCertainty == .possiblySent)
+    }
+
+    @Test func stopBeforeDispatchAndLateSuccessAfterStopCannotWriteAgain() async throws {
+        for before in [true, false] {
+            let app = App(), gate = try gate()
+            let revision = try #require(gate.activeRevision)
+            app.risk = .ask("Review the text.")
+            app.effect = .verified("Late readback")
+            if before { app.onAsk = { gate.revoke() } }
+            else { app.onWrite = { gate.revoke() } }
+            let result = try await run(app, gate: gate)
+            #expect(!result.verified && !result.retryable)
+            #expect(result.dispatchCertainty == (before ? .notSent : .possiblySent))
+            #expect(!gate.beginCommand(revision: revision, expiresAt: Date().timeIntervalSince1970 + 60))
+            let late = await GeneralAction.perform(try action(kind: "type"), authority: gate, risk: .run,
+                confirm: nil, current: { true }, recheck: { .run },
+                write: { app.writes += 1; return .delivered }, effect: { app.effect }, evidence: "")
+            #expect(late.dispatchCertainty == .notSent)
+            #expect(app.writes == (before ? 0 : 1))
+        }
+    }
+
+    @Test(arguments: ["write it there", "put that in the document", "इसे वहाँ लिख दो", "isko wahan likh do"])
+    func looseWordingCannotSkipDocumentReview(_ text: String) {
+        let editor = RiskControl(role: "AXTextArea", label: "Draft", bundle: "com.apple.TextEdit")
+        #expect(GeneralAction.reviewedText(text, into: editor, replaces: false).asks)
+    }
+
+    @Test func openingAMenuOnlyAsksAgainForANewRisk() {
+        let reviewed = ActionRisk.ask("Check this page")
+        #expect(!GeneralAction.needsChoiceReview(reviewed, expected: .run, approved: reviewed))
+        #expect(GeneralAction.needsChoiceReview(.ask("May send"), expected: .run, approved: reviewed))
+        #expect(GeneralAction.needsChoiceReview(.refuse("Blocked"), expected: .run, approved: reviewed))
+    }
+
+    @Test func changedSelectionOrWindowCancelsApprovedTyping() async throws {
+        for changeWindow in [false, true] {
+            let gate = try gate()
+            let revision = try #require(gate.activeRevision)
+            try #require(gate.beginCommand(revision: revision, expiresAt: Date().timeIntervalSince1970 + 60))
+            var window = 1, selection = NSRange(location: 1, length: 2), writes = 0
+            let original = selection
+            let result = await GeneralAction.perform(try action(kind: "type"), authority: gate,
+                risk: .ask("Review the text."), confirm: { _ in
+                    if changeWindow { window += 1 } else { selection.location += 1 }
+                    return true
+                }, current: { window == 1 && selection == original }, recheck: { .ask("Review the text.") },
+                write: { writes += 1; return .delivered }, effect: { .none }, evidence: "")
+            #expect(gate.endCommand(result).dispatchCertainty == .notSent)
+            #expect(writes == 0 && !result.retryable)
+        }
     }
 
     @Test func samePressAgainNeedsAnObservedChange() throws {

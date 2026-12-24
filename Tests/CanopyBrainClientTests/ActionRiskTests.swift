@@ -21,7 +21,7 @@ struct ActionRiskTests {
     }
 
     @Test(arguments: [
-        "Back", "Zoom In", "Show Sidebar", "Hide Toolbar", "Bold", "Undo", "More…", "New Tab", "  search ", "Next",
+        "Back", "Zoom In", "Show Sidebar", "Hide Toolbar", "Bold", "Increase Indent", "Align Left", "More…", "New Tab", "  search ", "Next",
         "वापस", "और देखें", "ज़ूम इन", "साइडबार दिखाएं", "कॉपी करें", "अगला",
         "wapas", "sidebar dikhao", "copy karo", "naya tab"
     ])
@@ -161,6 +161,20 @@ struct ActionRiskTests {
         for label in ["Helvetica", "Owner", "Delete", "Anyone with the link"] { #expect(choose(label, in: "Zoom") == .ask) }
     }
 
+    @Test func driveAsksForPageControlsEvenAfterSharingStops() {
+        let link = RiskControl(role: "AXLink", label: "Read more", bundle: "com.apple.Safari", web: true,
+                               url: "https://example.com/docs/intro", page: "https://example.com/")
+        let search = RiskControl(role: "AXButton", label: "Search", bundle: "com.apple.Safari",
+                                 web: true, form: .search)
+        for control in [link, search] {
+            #expect(ActionRisk.press(control) == .run)
+            #expect(ActionRisk.drivePress(control).asks)
+            var secure = control
+            secure.secure = true
+            #expect(ActionRisk.drivePress(secure) == ActionRisk.press(secure))
+        }
+    }
+
     @Test func onlyPlainLinksWithinOneSiteRun() {
         func link(_ url: String?, _ label: String = "Read more", from page: String? = "https://example.com/start") -> Outcome {
             press(label, role: "AXLink") { $0.url = url; $0.page = page; $0.web = true }
@@ -216,6 +230,22 @@ struct ActionRiskTests {
         #expect(ActionRisk.ask("a").raised(to: .run) == .ask("a"))
         #expect(ActionRisk.refuse("r").raised(to: .ask("a")) == .refuse("r"))
         #expect(ActionRisk.ask("a").raised(to: .refuse("r")) == .refuse("r"))
+    }
+
+    @MainActor @Test func onlyGeneralTypingAddsTheQuestion() {
+        let ordinary = RiskControl(role: "AXTextArea", label: "Draft", bundle: "com.example.editor")
+        #expect(ActionRisk.text("hello", into: ordinary, replaces: false) == .run)
+        for host in ["mail.google.com", "chat.google.com", "keep.google.com", "icloud.com", "linkedin.com",
+                     "instagram.com", "facebook.com", "x.com", "mail.yahoo.com", "github.com", "trello.com", "unknown.test"] {
+            let field = RiskControl(role: "AXTextArea", label: "Body", bundle: "com.apple.Safari",
+                                    web: true, page: "https://" + host)
+            #expect(GeneralAction.reviewedText("hi", into: field, replaces: false).asks)
+        }
+        for app in ["com.microsoft.Outlook", "com.readdle.smartemail-Mac", "us.zoom.xos", "org.telegram.desktop",
+                    "jp.naver.line.mac", "com.skype.skype", "com.apple.freeform", "com.example.editor"] {
+            let field = RiskControl(role: "AXTextArea", label: "Draft", bundle: app)
+            #expect(GeneralAction.reviewedText("hi", into: field, replaces: false).asks)
+        }
     }
 
     @Test func textRunsOnlyWhenItStaysEditable() {
@@ -311,6 +341,37 @@ struct ActionRiskTests {
         }
     }
 
+    @Test func editingKeysAndUnknownFocusNeverRunSilently() {
+        let app = "com.apple.TextEdit"
+        let note = RiskControl(role: "AXTextArea", bundle: app)
+        for key in ["return", "enter", "tab", "shift+tab", "delete", "forwarddelete", "space"] {
+            for prefix in ["", "shift+", "option+", "shift+option+"] where !key.hasPrefix("shift+") || prefix.isEmpty {
+                let chord = prefix + key
+                #expect(ActionRisk.shortcut(chord, bundle: app, field: note).asks)
+            }
+            #expect(outcome(.shortcut(key + " x2", bundle: app, field: note)) == .refuse)
+        }
+        for key in ["ctrl+k", "ctrl+d", "ctrl+y", "cmd+x", "cmd+v", "cmd+return", "a", "option+a"] {
+            #expect(ActionRisk.shortcut(key, bundle: app, field: note).asks)
+        }
+        for key in ["pageup", "pagedown", "home", "end"] {
+            #expect(ActionRisk.shortcut(key, bundle: app, field: note) == .run)
+        }
+        for key in ["return", "tab", "shift+tab"] {
+            #expect(ActionRisk.shortcut(key, bundle: app, field: nil).asks)
+            for role in ["AXTextField", "AXTextArea", "AXComboBox"] {
+                for web in [true, false] {
+                    let editor = RiskControl(role: role, bundle: app, web: web)
+                    #expect(ActionRisk.shortcut(key, bundle: app, field: editor, selection: NSRange(location: 0, length: 0)).asks)
+                }
+            }
+        }
+        for key in ["tab", "shift+tab"] {
+            #expect(ActionRisk.shortcut(key, bundle: app, field: nil, nativeFocusRole: "AXButton") == .run)
+            #expect(ActionRisk.shortcut(key, bundle: "com.apple.Safari", field: nil, nativeFocusRole: "AXButton").asks)
+        }
+    }
+
     @Test func shortcutsSeparateSubmitFromEditing() {
         let note = RiskControl(role: "AXTextArea", label: "Body", bundle: "com.apple.TextEdit")
         func keys(_ keys: String, _ bundle: String = "com.example.app", _ field: RiskControl? = nil,
@@ -321,7 +382,7 @@ struct ActionRiskTests {
             let item = title.map { RiskControl(role: "AXMenuItem", label: $0, bundle: bundle, surface: .menu, menuBar: "File") }
             return outcome(.shortcut(keys, bundle: bundle, field: field, inMenu: menu, inDialog: dialog, menuItem: item))
         }
-        for chord in ["cmd+a", "command+C", "cmd+f", "tab", "shift+tab", "cmd+n", "cmd+t", "pagedown", "cmd+="] {
+        for chord in ["cmd+a", "command+C", "cmd+f", "cmd+n", "cmd+t", "pagedown", "cmd+="] {
             #expect(keys(chord) == .run, "\(chord)")
         }
         for chord in ["return", "enter", "space", "delete", "cmd+backspace", "cmd+v", "cmd+x", "cmd+s", "cmd+w", "cmd+q",
@@ -338,12 +399,12 @@ struct ActionRiskTests {
         #expect(keys("cmd+l", "com.apple.Safari") == .run)
         #expect(keys("escape", menu: true) == .run)
         #expect(keys("tab", "com.apple.Terminal") == .ask)
-        // Return sends in chat boxes and forms, but not in a plain document.
-        #expect(keys("return", "com.apple.TextEdit", note) == .run)
+        // Return can edit a document or send a message.
+        #expect(keys("return", "com.apple.TextEdit", note) == .ask)
         #expect(keys("return", "com.apple.TextEdit", note, dialog: true) == .ask)
         #expect(keys("return", "com.example.chat", note) == .ask)
         var search = RiskControl(role: "AXTextField", subrole: "AXSearchField", bundle: "com.apple.finder")
-        #expect(keys("return", "com.apple.finder", search) == .run)
+        #expect(keys("return", "com.apple.finder", search) == .ask)
         search.web = true
         #expect(keys("return", "com.apple.Safari", search) == .ask)
         search.secure = true

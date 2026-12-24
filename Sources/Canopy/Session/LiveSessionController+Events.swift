@@ -227,7 +227,6 @@ extension LiveSessionController {
                 !annotationStore.items.isEmpty && guidanceObservationIsCurrent()
             taskStarted = false
             if !retainsGuide { frameProbe = nil }
-            takeoverDetector?.setReviewWindow(nil)
             observationWatch?.cancel()
             observationWatch = nil
             reviewPanel.dismiss()

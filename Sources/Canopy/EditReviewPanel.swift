@@ -16,16 +16,31 @@ protocol ApprovalWait: AnyObject {
 @MainActor
 final class EditReviewPanel {
     private var panel: NSPanel?
+    #if canImport(CanopyBrainClient)
+    private var cardPanel: ApprovalPanel?
+    private(set) var outlineID: UInt32?
+    var canPresentAction: Bool { panel == nil && cardPanel == nil && !NSScreen.screens.isEmpty }
+    #endif
     var windowNumber: Int? { panel?.windowNumber }
     private var pointer: (any ApprovalWait)?
     private var expiry: Task<Void, Never>?
 
     func reveal() {
         // Redisplay the same review without renewing its deadline or moving focus.
-        if pointer?.waiting != true { panel?.orderFrontRegardless() }
+        if pointer?.waiting != true {
+            panel?.orderFrontRegardless()
+            #if canImport(CanopyBrainClient)
+            cardPanel?.reveal()
+            #endif
+        }
     }
 
     func dismiss() {
+        #if canImport(CanopyBrainClient)
+        let old = cardPanel
+        cardPanel = nil
+        old?.withdraw()
+        #endif
         pointer?.cancel()
         pointer = nil
         expiry?.cancel()
@@ -34,13 +49,91 @@ final class EditReviewPanel {
         panel = nil
     }
 
-    func present(_ request: EditReview, deadline: ContinuousClock.Instant,
+    func present(_ request: EditReview, document: String? = nil, deadline: ContinuousClock.Instant,
                  pointer: @MainActor (Int?) -> (any ApprovalWait)? = { _ in nil },
                  reply: @escaping @MainActor (Bool) -> Void) {
+        #if canImport(CanopyBrainClient)
+        let replacement = request.command.kind == "ax_set"
+        let card = ApprovalCard(situation: replacement ? .replace(before: nil, after: request.text)
+                                : .type(request.text, isPrivate: false),
+            app: NSRunningApplication.runningApplications(withBundleIdentifier: request.targetApp).first?.localizedName,
+            window: document, control: .init(name: request.editorLabel, row: nil, isOutlined: false),
+            reasons: [replacement ? "This replaces the entire field." : "This inserts text at the selection.",
+                      ApprovalCard.othersMaySee])
+        show(card, deadline: deadline, pointer: pointer, requiresRest: request.mode == .drive, reply: reply)
+        #else
+        // The standalone smoke harness compiles without the app's UI module.
         present(title: "Canopy · Review an edit", deadline: deadline, pointer: pointer, reply: reply) { finish in
             EditReviewView(request: request, finish: finish)
         }
+        #endif
     }
+
+    #if canImport(CanopyBrainClient)
+    private func show(_ card: ApprovalCard, near mark: CGRect? = nil, deadline: ContinuousClock.Instant,
+                      pointer makePointer: @MainActor (Int?) -> (any ApprovalWait)?, requiresRest: Bool,
+                      reply: @escaping @MainActor (Bool) -> Void) {
+        guard canPresentAction, .now < deadline else { return reply(false) }
+        let host = ApprovalPanel()
+        cardPanel = host
+        let complete: @MainActor (Bool) -> Void = { [weak self, weak host] allowed in
+            guard let self, let host, self.cardPanel === host else { return }
+            self.dismiss()
+            reply(allowed && .now < deadline)
+        }
+        host.present(card, near: mark, deadline: deadline, beforeShowing: { number in
+            self.pointer = makePointer(number)
+            return !requiresRest || self.pointer != nil
+        }) { [weak self, weak host] answer in
+            guard let self, let host, self.cardPanel === host else { return }
+            Self.resolve(answer, pointer: self.pointer, requiresRest: requiresRest, deadline: deadline, reply: complete)
+        }
+    }
+
+    static func resolve(_ answer: ApprovalAnswer, pointer: (any ApprovalWait)?, requiresRest: Bool,
+                        deadline: ContinuousClock.Instant, reply: @escaping @MainActor (Bool) -> Void) {
+        guard answer == .allowed, .now < deadline else { return reply(false) }
+        guard let pointer else { return reply(!requiresRest) }
+        pointer.allow(deadline: deadline) { ready in reply(ready && .now < deadline) }
+    }
+
+    func confirmAction(_ request: ActionConfirmation, pointer: @MainActor (Int?) -> any ApprovalWait,
+                       current: @MainActor () -> Bool) async -> Bool {
+        guard canPresentAction, current(), let card = ApprovalCard.native(request) else { return false }
+        // Outline the actual AX target while the one-use question is visible.
+        let outline: NSPanel?
+        if let mark = request.mark {
+            guard let screen = NSScreen.screens.first, !mark.isEmpty else { return false }
+            let rect = CGRect(x: mark.minX, y: screen.frame.maxY - mark.maxY,
+                              width: mark.width, height: mark.height).insetBy(dx: -3, dy: -3)
+            guard NSScreen.screens.contains(where: { $0.frame.contains(CGPoint(x: rect.midX, y: rect.midY)) }) else { return false }
+            let ring = NSPanel(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel],
+                               backing: .buffered, defer: false)
+            ring.backgroundColor = .clear
+            ring.isOpaque = false
+            ring.hasShadow = false
+            ring.ignoresMouseEvents = true
+            ring.sharingType = .none
+            ring.level = .floating
+            ring.hidesOnDeactivate = false
+            ring.contentView = NSHostingView(rootView: RoundedRectangle(cornerRadius: 4).strokeBorder(.orange, lineWidth: 3))
+            ring.orderFrontRegardless()
+            outlineID = UInt32(exactly: ring.windowNumber)
+            outline = ring
+        } else { outline = nil }
+        defer { outline?.orderOut(nil); outlineID = nil }
+        var answer: Bool?
+        let deadline = ContinuousClock.now + .seconds(30)
+        show(card, near: request.mark, deadline: deadline, pointer: pointer, requiresRest: true) { answer = $0 }
+        let original = cardPanel
+        defer { if let original, cardPanel === original { dismiss() } }
+        while let original, cardPanel === original, answer == nil, !Task.isCancelled, current(), .now < deadline {
+            try? await Task.sleep(for: .milliseconds(40))
+        }
+        return answer == true && current() && !Task.isCancelled && .now < deadline
+    }
+
+    #endif
 
     func confirmGesture(_ preview: GesturePreview, pointer makePointer: @MainActor (Int?) -> any ApprovalWait,
                         current: @MainActor () -> Bool) async -> Bool {
@@ -75,6 +168,10 @@ final class EditReviewPanel {
                     GestureDetail(image: image, preview: preview, point: preview.start)
                     if let end = preview.end { GestureDetail(image: image, preview: preview, point: end) }
                 }
+                #if canImport(CanopyBrainClient)
+                GestureDecision(text: (preview.end == nil ? "Click “" : preview.target == "selection" ? "Select “" : "Adjust “")
+                    + preview.target + "”\nExpected result “" + preview.effect + "”", finish: finish)
+                #else
                 ScrollView {
                     Text(verbatim: (preview.end == nil ? "Click “" : preview.target == "selection" ? "Select “" : "Adjust “") + preview.target +
                          "”\nExpected result “" + preview.effect + "”").font(.body.monospaced())
@@ -85,6 +182,7 @@ final class EditReviewPanel {
                     Button("Decline") { finish(false) }
                     Button("Allow once") { finish(true) }.buttonStyle(.borderedProminent)
                 }
+                #endif
             }.padding(14).frame(width: 540, height: 510)
         }
         let original = panel
@@ -95,6 +193,19 @@ final class EditReviewPanel {
             try? await Task.sleep(for: .milliseconds(40))
         }
         return answer == true && current() && !Task.isCancelled
+    }
+
+    @ViewBuilder
+    private func allowButton(_ title: String, finish: @escaping @MainActor (Bool) -> Void) -> some View {
+        #if canImport(CanopyBrainClient)
+        Button(title) {}.buttonStyle(.borderedProminent)
+            .accessibilityHint("Needs a mouse or trackpad click.")
+            .overlay {
+                ApprovalClickSurface(isEnabled: true, pressing: { _ in }) { finish(true) }
+            }
+        #else
+        Button(title) {}.disabled(true)
+        #endif
     }
 
     func presentLesson(document: String, step: String, effect: String, switchMode: Bool,
@@ -113,8 +224,7 @@ final class EditReviewPanel {
                     Text("Expires in 30 seconds").font(.caption)
                     Spacer()
                     Button("Decline") { finish(false) }
-                    Button(switchMode ? "Switch to Drive" : "Allow once") { finish(true) }
-                        .buttonStyle(.borderedProminent)
+                    allowButton(switchMode ? "Switch to Drive" : "Allow once", finish: finish)
                 }
             }.padding(20).frame(width: 460, height: 335)
         }
@@ -138,7 +248,7 @@ final class EditReviewPanel {
                     Text("Expires in 30 seconds").font(.caption)
                     Spacer()
                     Button("Decline") { finish(false) }
-                    Button("Run once") { finish(true) }.buttonStyle(.borderedProminent)
+                    allowButton("Run once", finish: finish)
                 }
             }.padding(20).frame(width: 460, height: 335)
         }
@@ -184,6 +294,39 @@ final class EditReviewPanel {
     }
 }
 
+#if canImport(CanopyBrainClient)
+struct GestureDecision: View {
+    let text: String
+    let finish: @MainActor (Bool) -> Void
+    @KitState private var gate = ApprovalReadGate()
+
+    var body: some View {
+        ScrollView {
+            Text(verbatim: ApprovalText.exact(text)).font(.body.monospaced())
+                .onGeometryChange(for: ApprovalReach.self) { proxy in
+                    let shown = proxy.bounds(of: .scrollView) ?? .zero
+                    return ApprovalReach(length: proxy.size.height, seenTo: shown.maxY, visible: shown.height)
+                } action: { reach in
+                    gate.update(length: reach.length, seenTo: reach.seenTo, visible: reach.visible)
+                }
+        }.frame(height: 55)
+        HStack {
+            Text(gate.reachedEnd ? "Expires in 30 seconds" : "Scroll to see everything").font(.caption)
+            Spacer()
+            Button("Decline") { finish(false) }
+            Button("Allow once") {}.buttonStyle(.borderedProminent)
+                .disabled(!gate.reachedEnd)
+                .accessibilityHint("Needs a mouse or trackpad click.")
+                .overlay {
+                    ApprovalClickSurface(isEnabled: gate.reachedEnd, pressing: { _ in }) {
+                        if gate.reachedEnd { finish(true) }
+                    }
+                }
+        }
+    }
+}
+#endif
+
 /// Local full-resolution crop centered at the approved JPEG pixel.
 private struct GestureDetail: View {
     let image: NSImage
@@ -202,6 +345,7 @@ private struct GestureDetail: View {
     }
 }
 
+#if !canImport(CanopyBrainClient)
 private struct EditReviewView: View {
     let request: EditReview
     let finish: @MainActor (Bool) -> Void
@@ -233,3 +377,4 @@ private struct EditReviewView: View {
         .frame(width: 460, height: 335)
     }
 }
+#endif

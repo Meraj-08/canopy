@@ -7,6 +7,31 @@ import Testing
 struct ExecutionBrokerTests {
     private var directory: URL { URL.temporaryDirectory.appending(path: UUID().uuidString) }
 
+    @Test func lateResultAfterStopCannotSettleTheNextWrite() throws {
+        let path = directory
+        defer { try? FileManager.default.removeItem(at: path) }
+        let broker = try ExecutionBroker(directory: path)
+        guard case .accepted(let old) = try broker.admit(caller: "local", request: "1", body: "first") else {
+            Issue.record("Expected a grant")
+            return
+        }
+        try broker.consume(old, command: "a", body: Data())
+        broker.finish(old, stopped: true)
+        broker.returned(old, result: .success("Late result"))
+        #expect(broker.status(caller: "local", id: old.id)?.state == .stopped)
+        #expect(throws: ExecutionBroker.Failure.revoked) { try broker.consume(old, command: "b", body: Data()) }
+        guard case .accepted(let next) = try broker.admit(caller: "local", request: "2", body: "next") else {
+            Issue.record("Expected a new grant")
+            return
+        }
+        let text = try JSONDecoder().decode(DesktopAction.self, from:
+            Data(#"{"cmd_id":"new","kind":"type","args":{"text":"once"}}"#.utf8))
+        try broker.consumeDesktopAction(next, action: text, sessionID: "s", sourceBundle: "editor")
+        broker.returned(old, result: .refused("Stale"))
+        broker.returned(next, result: .success("Matched"))
+        #expect(broker.mayHaveRun(text, sourceBundle: "editor", target: nil))
+    }
+
     @Test func competingOwnersAndWriters() throws {
         let path = directory
         let owner = try ExecutionBroker(directory: path)
