@@ -192,9 +192,21 @@ struct VoiceTests {
         #expect(ReviewedTranscript.interpret("कैनोपी, सफ़ारी खोलो।", requiresWake: true) == .draft("सफ़ारी खोलो।"))
         #expect(ReviewedTranscript.interpret("  Safari kholo. ", requiresWake: false) == .draft("Safari kholo."))
         #expect(ReviewedTranscript.interpret("Canopy, dictate stop.", requiresWake: true) == .draft("dictate stop."))
-        for phrase in ["Stop!", "कैनोपी, रुको।", "Canopy, ruko abhi."] {
+        for phrase in [
+            "Stop!", "कैनोपी, रुको।", "Canopy, ruko abhi.",
+            "Canopy, sunna band karo.", "Canopy, stop stop.",
+            "Canopy, rukiye.", "Canopy, मैं संभालता हूं।",
+            "Canopy, no stop.", "Canopy, band karo, Safari kholo.",
+        ] {
             #expect(ReviewedTranscript.interpret(phrase, requiresWake: true) == .stop)
         }
+        #expect(ReviewedTranscript.interpret("Canopy, stop by the store.", requiresWake: true) == .draft("stop by the store."))
+        #expect(ReviewedTranscript.interpret("Canopy, band karo aur Safari kholo.", requiresWake: true) == .draft("band karo aur Safari kholo."))
+        #expect(ReviewedTranscript.interpret("Stop, I said, is the word to type.", requiresWake: false) == .draft("Stop, I said, is the word to type."))
+        #expect(ReviewedTranscript.interpret("Stop, unlike save, is a short word.", requiresWake: false) == .draft("Stop, unlike save, is a short word."))
+        #expect(ReviewedTranscript.interpret("Stop, open and close are the three labels.", requiresWake: false) == .draft("Stop, open and close are the three labels."))
+        #expect(ReviewedTranscript.interpret("Stop, open wide.", requiresWake: false) == .draft("Stop, open wide."))
+        #expect(ReviewedTranscript.interpret("band karo, Safari kholo.", requiresWake: false) == .draft("band karo, Safari kholo."))
     }
 
     @Test @MainActor func deviceMonitorRejectsMissingAndReplacementInput() {
@@ -219,12 +231,19 @@ struct VoiceTests {
         var current: UInt32? = 4
         let monitor = VoiceInputDeviceMonitor(currentInput: { current })
         await confirmation("One interruption") { interrupted in
-            let started = monitor.start { interrupted() }
+            var count = 0
+            let started = monitor.start {
+                count += 1
+                interrupted()
+            }
             #expect(started)
             current = nil
-            try? await Task.sleep(for: .milliseconds(250))
+            for _ in 0..<40 where count == 0 {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
             current = 5
             #expect(!monitor.isCurrent)
+            #expect(count == 1)
         }
         monitor.stop()
     }
