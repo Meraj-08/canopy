@@ -180,6 +180,9 @@ struct RecipientLine: Equatable {
                 return "A task may go to \(named), and to a backup model whose company Canopy can't tell."
             }
             if mainLocal {
+                if let named {
+                    return "A task may stay on this Mac, or go to \(named). Canopy can't tell every company."
+                }
                 return "A task may stay on this Mac, or go to a backup model whose company Canopy can't tell."
             }
             return "A task may go to a backup model whose company Canopy can't tell."

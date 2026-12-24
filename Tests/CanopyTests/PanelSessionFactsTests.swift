@@ -1,4 +1,5 @@
 import CanopyBrainClient
+import CanopySpeech
 import Foundation
 import Testing
 @testable import Canopy
@@ -101,6 +102,10 @@ struct PanelSessionFactsTests {
         #expect(saved.main == .company("Anthropic"))
         #expect(saved.backup == .company("OpenAI"))
         #expect(saved.line.text == "A task may go to Anthropic or OpenAI.")
+        #expect(PanelSessionFacts.place(providerSpec: "vllm:local") == .onThisMac)
+        let mixed = PanelSessionFacts.recipients(
+            specs: ["ollama:llama", "openai:gpt", "custom:model"], localOnly: false)
+        #expect(mixed.line.text == "A task may stay on this Mac, or go to OpenAI. Canopy can't tell every company.")
         #expect(PanelSessionFacts.savedRoute(preferred: "openai:gpt", providerChain: "anthropic:claude") == "openai:gpt")
     }
 
@@ -112,6 +117,16 @@ struct PanelSessionFactsTests {
         #expect(closed.selection == .act)
         #expect(PanelPresentation(state: PanelState(), mode: closed.selection).showsComposer)
         #expect(closed.executionMode(for: .act) == .drive)
+    }
+
+    @Test @MainActor func aClosedPanelCannotKeepAClickToTalkTake() {
+        let talk = PanelTalk()
+        let voice = VoiceSession()
+        talk.cancel(voice)
+        #expect(!talk.listening)
+        #expect(!talk.begin(voice) { _ in })
+        talk.finish(voice)
+        #expect(!voice.isActive)
     }
 
     @Test func clickToTalkStaysOffWhileHoldToTalkIsOn() {

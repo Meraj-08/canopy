@@ -122,6 +122,49 @@ enum PanelVoiceClick {
     }
 }
 
+/// The click-to-talk take owned by one panel. Closing that panel cancels it.
+@MainActor
+final class PanelTalk: ObservableObject {
+    private(set) var token: UUID?
+    private let attached = PanelTalkAttachment()
+
+    var listening: Bool { token != nil }
+
+    func begin(_ voice: VoiceSession, deliver: @escaping @MainActor (String) -> Void) -> Bool {
+        guard attached.value else { return false }
+        let attached = attached
+        token = voice.beginShortcut(stillHeld: { attached.value }, deliver)
+        return token != nil
+    }
+
+    /// Drops a token the session has already ended or replaced.
+    func sync(_ voice: VoiceSession) {
+        guard let token else { return }
+        if !voice.isActive || !voice.ownsShortcut(token) { self.token = nil }
+    }
+
+    /// Reviews the take this panel started. Any other active take is cancelled.
+    func finish(_ voice: VoiceSession) {
+        if let token, voice.ownsShortcut(token) {
+            voice.endShortcut(token, review: true)
+        } else if voice.isActive {
+            voice.stop()
+        }
+        token = nil
+    }
+
+    /// Leaves no capture running after this panel is gone.
+    func cancel(_ voice: VoiceSession) {
+        attached.value = false
+        if let token { voice.endShortcut(token, review: false) }
+        token = nil
+    }
+}
+
+private final class PanelTalkAttachment: @unchecked Sendable {
+    var value = true
+}
+
 /// Remaining steps and a staged correction, shown before an older pause can be confirmed.
 struct PauseReview: View {
     @ObservedObject var session: LiveSessionController
@@ -129,10 +172,16 @@ struct PauseReview: View {
     var body: some View {
         if session.drivePause.reviewing, session.pausedTask != nil {
             VStack(alignment: .leading, spacing: 4) {
-                ForEach(session.taskSteps.indices.filter { !session.taskSteps[$0].done }, id: \.self) { index in
-                    Text(verbatim: session.taskSteps[index].request)
-                        .font(.caption)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(session.taskSteps.indices.filter { !session.taskSteps[$0].done }, id: \.self) { index in
+                            Text(verbatim: session.taskSteps[index].request)
+                                .font(.caption)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
                 }
+                .frame(maxHeight: 140)
                 if let correction = session.pendingCorrection {
                     Text(verbatim: correction).font(.caption.bold())
                 }
@@ -171,7 +220,7 @@ struct ConnectedCommandPanel: View {
     @KitState private var stopPending = false
     @KitState private var returnMode = BrainExecutionMode.dryRun
     @KitState private var watchOpen = false
-    @KitState private var voiceToken: UUID?
+    @StateObject private var talk = PanelTalk()
     @AppStorage("canopy.holdToTalk") private var holdToTalk = false
 
     var body: some View {
@@ -198,6 +247,8 @@ struct ConnectedCommandPanel: View {
             if session.activeMode != .guide { returnMode = session.activeMode }
             watchOpen = session.pipWatch.phase != .closed
         }
+        .onReceive(session.reviewedVoice.objectWillChange) { _ in talk.sync(session.reviewedVoice) }
+        .onDisappear { talk.cancel(session.reviewedVoice) }
     }
 
     private var choice: PanelModeChoice {
@@ -233,7 +284,7 @@ struct ConnectedCommandPanel: View {
     private var connection: PanelConnection {
         PanelConnection(session: session, stopPending: stopPending, mode: panelMode.wrappedValue, openPip: openPip,
                         openHistory: openHistory, openSettings: openSettings, hidePip: hidePip, closePanel: closePanel,
-                        holdToTalk: holdToTalk, listening: voiceToken != nil || session.reviewedVoice.isActive)
+                        holdToTalk: holdToTalk, listening: talk.listening || session.reviewedVoice.isActive)
     }
 
     private func apply(_ action: PanelAction) {
@@ -249,13 +300,10 @@ struct ConnectedCommandPanel: View {
             guard PanelVoiceClick.offers(holdToTalk: holdToTalk, canRecord: session.canRecord,
                                          running: session.isRunning, listening: false) else { return true }
             session.workspaceRecording = false
-            voiceToken = session.reviewedVoice.beginShortcut(stillHeld: { true }) { text in
-                session.draft.reviewShortcut(text)
-            }
+            _ = talk.begin(session.reviewedVoice) { text in session.draft.reviewShortcut(text) }
             return true
         case .stopSpeaking:
-            if let voiceToken { session.reviewedVoice.endShortcut(voiceToken, review: true) }
-            voiceToken = nil
+            talk.finish(session.reviewedVoice)
             return true
         default:
             return false
@@ -275,13 +323,13 @@ struct ConnectedMenuBar: View {
     @KitState private var stopPending = false
     @KitState private var returnMode = BrainExecutionMode.dryRun
     @KitState private var watchOpen = false
-    @KitState private var voiceToken: UUID?
+    @StateObject private var talk = PanelTalk()
     @AppStorage("canopy.holdToTalk") private var holdToTalk = false
 
     var body: some View {
         let link = PanelConnection(session: session, stopPending: stopPending, mode: panelMode.wrappedValue, openPip: openPip,
                                    openHistory: openHistory, openSettings: openSettings, hidePip: {}, closePanel: {},
-                                   holdToTalk: holdToTalk, listening: voiceToken != nil || session.reviewedVoice.isActive)
+                                   holdToTalk: holdToTalk, listening: talk.listening || session.reviewedVoice.isActive)
         MenuBarPanel(state: link.state, mode: panelMode, text: link.draftText, perform: { action in
             if handleVoice(action) { return }
             let next = link.perform(action)
@@ -300,6 +348,8 @@ struct ConnectedMenuBar: View {
             if session.activeMode != .guide { returnMode = session.activeMode }
             watchOpen = session.pipWatch.phase != .closed
         }
+        .onReceive(session.reviewedVoice.objectWillChange) { _ in talk.sync(session.reviewedVoice) }
+        .onDisappear { talk.cancel(session.reviewedVoice) }
         .onChange(of: session.taskView.state) { _, _ in
             if !session.isRunning, !session.taskView.isRunning { stopPending = false }
         }
@@ -339,13 +389,10 @@ struct ConnectedMenuBar: View {
             guard PanelVoiceClick.offers(holdToTalk: holdToTalk, canRecord: session.canRecord,
                                          running: session.isRunning, listening: false) else { return true }
             session.workspaceRecording = false
-            voiceToken = session.reviewedVoice.beginShortcut(stillHeld: { true }) { text in
-                session.draft.reviewShortcut(text)
-            }
+            _ = talk.begin(session.reviewedVoice) { text in session.draft.reviewShortcut(text) }
             return true
         case .stopSpeaking:
-            if let voiceToken { session.reviewedVoice.endShortcut(voiceToken, review: true) }
-            voiceToken = nil
+            talk.finish(session.reviewedVoice)
             return true
         default:
             return false

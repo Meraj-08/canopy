@@ -86,9 +86,10 @@ enum PanelSessionFacts {
             return .none
         }
         guard let selection = PlannerModelSelection(providerSpec: spec) else { return .unknown }
-        switch selection.routeID {
-        case "local", "ollama", "lmstudio":
+        if Preferences.PlannerRoutes.local(spec) || selection.routeID == "local" {
             return .onThisMac
+        }
+        switch selection.routeID {
         case "openai", "codex-acp":
             return .company("OpenAI")
         case "anthropic":
