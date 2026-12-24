@@ -252,9 +252,12 @@ final class AppNotes: ObservableObject {
         }
         appActivationObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
-        ) { [weak self] _ in
+        ) { [weak self, targetPID = context.target.pid] notification in
+            let activatedPID = (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?
+                .processIdentifier
             MainActor.assumeIsolated {
-                guard let self, self.activeTaskID == id, !isCurrent() else { return }
+                guard let self, self.activeTaskID == id,
+                      activatedPID != targetPID || !isCurrent() else { return }
                 self.activeTaskRevocation?()
             }
         }
