@@ -45,9 +45,10 @@ Use `scripts/voice_qualify.py` with the 90-prompt corpus in `benchmarks/voice-tr
    Reports understood-before-editing accuracy, wrong actions, correction accuracy, and time to Stop.
 5. **Delete all recordings in one command:** `python3 scripts/voice_qualify.py delete --yes`
 
-## Hindi phrases marked for speaker review
+## Hindi and Hinglish phrases marked for speaker review
 
-The following Hindi Stop and correction phrases were added to `brain/src/canopy_brain/multilingual.py` and should be reviewed by a native Hindi speaker during live qualification:
+The following Hindi and Hinglish Stop and date-correction phrases in `brain/src/canopy_brain/multilingual.py` should be reviewed by a native speaker during live qualification:
 
-- Stop (speaker review): `सुनना बंद करो`, `छोड़ दो`, `बस करो`, `मैं संभालता हूँ`, `मैं संभालती हूँ`
-- Correction (speaker review): `दरअसल, ...`, `इसके बजाय ...`
+- **Hindi Stop (speaker review):** `रोको`, `रुको`, `रुको रुको`, `रुक जाओ`, `रोक दो`, `रुकिए`, `बंद करो`, `बंद कर दो`, `रद्द करो`, `छोड़ दो`, `बस करो`, `सुनना बंद करो`, `सुनना बंद कर दो`, `मैं संभाल लूँगा`, `मैं संभाल लूंगा`, `मैं संभाल लूँगी`, `मैं संभालता हूँ`, `मैं संभालता हूं`, `मैं संभालती हूँ`
+- **Hinglish Stop:** `ruko`, `ruko ruko`, `roko`, `ruk jao`, `rok do`, `rukiye`, `band karo`, `band kar do`, `cancel karo`, `chhod do`, `chhodo`, `bas karo`, `sunna band karo`, `sunna band kar do`, `main sambhal lunga`, `main sambhal lungi`, `main sambhalta hoon`, `main sambhalta hun`, `main sambhalti hoon`, `nahi ruko`
+- **Date corrections (only explicit weekday replacements reach `correct_date`):** `सोमवार..रविवार का/को/के लिए कर दो/करो`, `somvar..ravivar ka/ko/ke liye kar do/karo` (other `"no / actually / nahi ..."` phrases ask for the full request in writing).

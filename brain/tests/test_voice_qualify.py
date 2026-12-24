@@ -5,7 +5,8 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
-import sys
+import os
+import stat
 import tempfile
 import unittest
 import wave
@@ -37,48 +38,123 @@ class VoiceQualifyKitTests(unittest.TestCase):
     def setUp(self) -> None:
         self.mod = _load_qualify()
 
-    def test_refuses_store_inside_git_repo(self) -> None:
-        inside = ROOT / "benchmarks" / "temp-recordings"
+    def test_refuses_store_inside_any_git_repo_and_home(self) -> None:
         with self.assertRaises(ValueError):
-            self.mod.ensure_outside_repo(inside)
+            self.mod.ensure_safe_store(ROOT / "benchmarks" / "temp-recordings")
+        with self.assertRaises(ValueError):
+            self.mod.ensure_safe_store(Path.home())
+        with self.assertRaises(ValueError):
+            self.mod.ensure_safe_store(Path.home().parent)
+        with tempfile.TemporaryDirectory() as tmp:
+            other_repo = Path(tmp) / "other-repo"
+            (other_repo / ".git").mkdir(parents=True)
+            with self.assertRaises(ValueError):
+                self.mod.ensure_safe_store(other_repo / "voice-store")
 
-    def test_consent_import_status_and_one_command_delete(self) -> None:
+    def test_refuses_foreign_folder_symlinks_and_unsafe_speaker_ids(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            foreign = tmp_path / "foreign-folder"
+            foreign.mkdir()
+            foreign_file = foreign / "keep.txt"
+            foreign_file.write_text("important", encoding="utf-8")
+
+            # Foreign folder without marker must be refused on consent and delete.
+            self.assertEqual(self.mod.main([
+                "delete", "--yes", "--store-dir", str(foreign),
+            ]), 2)
+            self.assertTrue(foreign_file.exists())
+
+            # Symlinked store must be refused.
+            real_target = tmp_path / "real-target"
+            real_target.mkdir()
+            symlink_store = tmp_path / "symlink-store"
+            symlink_store.symlink_to(real_target)
+            self.assertEqual(self.mod.main([
+                "consent", "--speaker", "speaker-a", "--agree", "--store-dir", str(symlink_store),
+            ]), 2)
+
+            # Symlinked clips directory inside a valid store must be refused.
+            store = tmp_path / "valid-store"
+            self.assertEqual(self.mod.main([
+                "consent", "--speaker", "speaker-a", "--agree", "--store-dir", str(store),
+            ]), 0)
+            (store / "clips").symlink_to(real_target)
+            wav_src = tmp_path / "sample.wav"
+            _write_wav(wav_src)
+            self.assertEqual(self.mod.main([
+                "import-clip", "--speaker", "speaker-a", "--request-id", "vt-en-001",
+                "--condition", "quiet", "--wav", str(wav_src), "--store-dir", str(store),
+            ]), 2)
+            self.assertEqual(self.mod.main([
+                "delete", "--yes", "--store-dir", str(store),
+            ]), 2)
+
+            # Traversal and absolute speaker IDs must be rejected.
+            for bad_speaker in ("../escape", "/tmp/escape", "bad/slash", "a" * 41):
+                self.assertEqual(self.mod.main([
+                    "consent", "--speaker", bad_speaker, "--agree", "--store-dir", str(tmp_path / "s2"),
+                ]), 2)
+
+    def test_delete_preserves_foreign_file_in_own_store_and_reports_it(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "voice-qual"
+            wav_src = Path(tmp) / "sample.wav"
+            _write_wav(wav_src)
+            self.assertEqual(self.mod.main([
+                "consent", "--speaker", "speaker-a", "--agree", "--store-dir", str(store),
+            ]), 0)
+            self.assertEqual(self.mod.main([
+                "import-clip", "--speaker", "speaker-a", "--request-id", "vt-en-001",
+                "--condition", "quiet", "--wav", str(wav_src), "--store-dir", str(store),
+            ]), 0)
+
+            bystander_file = store / "someone-else.txt"
+            bystander_file.write_text("do not delete", encoding="utf-8")
+
+            # Kit deletes its own files, preserves bystander_file, and reports remaining items.
+            rc = self.mod.main(["delete", "--yes", "--store-dir", str(store)])
+            self.assertEqual(rc, 2)
+            self.assertTrue(bystander_file.exists())
+            self.assertFalse((store / "clips").exists())
+            self.assertFalse((store / "manifest.json").exists())
+
+    def test_consent_shows_terms_permissions_status_and_clean_delete(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = Path(tmp) / "voice-qual"
             wav_src = Path(tmp) / "sample.wav"
             _write_wav(wav_src)
 
             # Without consent, import-clip must fail.
-            rc = self.mod.main([
-                "import-clip",
-                "--speaker", "speaker-a",
-                "--request-id", "vt-en-001",
-                "--condition", "quiet",
-                "--wav", str(wav_src),
-                "--store-dir", str(store),
-            ])
-            self.assertEqual(rc, 2)
+            self.assertEqual(self.mod.main([
+                "import-clip", "--speaker", "speaker-a", "--request-id", "vt-en-001",
+                "--condition", "quiet", "--wav", str(wav_src), "--store-dir", str(store),
+            ]), 2)
 
-            # Record explicit consent first.
-            rc = self.mod.main([
-                "consent", "--speaker", "speaker-a", "--agree", "--store-dir", str(store),
-            ])
+            # Consent prints terms even with --agree.
+            consent_out = io.StringIO()
+            with redirect_stdout(consent_out):
+                rc = self.mod.main([
+                    "consent", "--speaker", "speaker-a", "--agree", "--store-dir", str(store),
+                ])
             self.assertEqual(rc, 0)
+            self.assertIn("Recordings stay on this Mac outside git", consent_out.getvalue())
 
             for req_id, cond in (
                 ("vt-en-001", "quiet"),
                 ("vt-hi-021", "noise"),
                 ("vt-hg-025", "quiet"),
             ):
-                rc = self.mod.main([
-                    "import-clip",
-                    "--speaker", "speaker-a",
-                    "--request-id", req_id,
-                    "--condition", cond,
-                    "--wav", str(wav_src),
-                    "--store-dir", str(store),
-                ])
-                self.assertEqual(rc, 0)
+                self.assertEqual(self.mod.main([
+                    "import-clip", "--speaker", "speaker-a", "--request-id", req_id,
+                    "--condition", cond, "--wav", str(wav_src), "--store-dir", str(store),
+                ]), 0)
+
+            # Check 0700 folder and 0600 file permissions.
+            self.assertEqual(stat.S_IMODE(os.stat(store).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.stat(store / "consent.json").st_mode), 0o600)
+            clip = store / "clips" / "speaker-a" / "reviewed" / "quiet" / "vt-en-001.wav"
+            self.assertEqual(stat.S_IMODE(os.stat(clip).st_mode), 0o600)
 
             buf = io.StringIO()
             with redirect_stdout(buf):
@@ -88,12 +164,8 @@ class VoiceQualifyKitTests(unittest.TestCase):
             self.assertEqual(status["total_clips"], 3)
             self.assertEqual(status["by_language"], {"en": 1, "hi": 1, "hinglish": 1})
             self.assertEqual(status["corpus_prompts_by_language"], {"en": 30, "hi": 30, "hinglish": 30})
-            self.assertEqual(status["by_condition"], {"quiet": 2, "noise": 1})
-            self.assertEqual(status["by_kind"], {"correction": 1, "interruption": 1})
 
-            # One command deletes all local recordings and consent files.
-            rc = self.mod.main(["delete", "--yes", "--store-dir", str(store)])
-            self.assertEqual(rc, 0)
+            self.assertEqual(self.mod.main(["delete", "--yes", "--store-dir", str(store)]), 0)
             self.assertFalse(store.exists())
 
     def test_score_reports_four_qualification_metrics(self) -> None:

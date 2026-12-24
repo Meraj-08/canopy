@@ -2,9 +2,10 @@
 """Real-microphone voice qualification kit for Canopy.
 
 Records or imports local English, Hindi, and Hinglish clips only after explicit
-speaker consent, keeps all recordings on this Mac and outside the git repo,
-deletes everything in one command, and scores the four qualification metrics:
-understood before editing, wrong actions, correction, and time to Stop.
+speaker consent, keeps all recordings on this Mac outside any git repository,
+deletes only the kit's own files in one command, and scores the four
+qualification metrics: understood before editing, wrong actions, correction,
+and time to Stop.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ import argparse
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -24,6 +26,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CORPUS = REPO_ROOT / "benchmarks" / "voice-trials-v13" / "corpus.json"
 DEFAULT_STORE = Path.home() / "Library" / "Application Support" / "Canopy" / "VoiceQualification"
 SCORER_PATH = Path(__file__).resolve().parent / "score-voice-trials.py"
+MARKER_NAME = ".canopy-voice-qualify.json"
+MARKER_ID = "canopy.voice-qualify.v1"
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 CONSENT_STATEMENT = (
     "I agree to record short voice commands on this Mac for Canopy voice qualification. "
     "Recordings stay on this Mac outside git and can be deleted at any time with one command."
@@ -38,15 +43,77 @@ def _load_scorer():
     return mod
 
 
-def ensure_outside_repo(store_dir: Path) -> Path:
-    resolved = store_dir.expanduser().resolve()
-    repo_resolved = REPO_ROOT.resolve()
-    if resolved == repo_resolved or repo_resolved in resolved.parents:
+def _check_no_symlinks_on_path(path: Path) -> None:
+    expanded = path.expanduser()
+    if expanded.is_symlink():
+        raise ValueError(f"Refusing symlink in store path: {expanded}")
+    cur = Path("/") if expanded.is_absolute() else Path.cwd()
+    for part in expanded.parts:
+        if part in ("/", ""):
+            continue
+        cur = cur / part
+        if cur.is_symlink() and str(cur) not in ("/var", "/tmp", "/etc"):
+            raise ValueError(f"Refusing symlink in store path: {cur}")
+
+
+def _check_no_symlinks_inside(root: Path) -> None:
+    if not root.exists():
+        return
+    if root.is_symlink():
+        raise ValueError(f"Refusing symlink store directory: {root}")
+    for current, dirs, files in os.walk(root, followlinks=False):
+        cur_path = Path(current)
+        for name in list(dirs) + list(files):
+            candidate = cur_path / name
+            if candidate.is_symlink():
+                raise ValueError(f"Refusing symlink inside store: {candidate}")
+
+
+def validate_identifier(value: str, label: str) -> str:
+    if not SAFE_ID_RE.fullmatch(value):
         raise ValueError(
-            f"Refusing to store recordings inside the git repository ({repo_resolved}). "
-            "Use a local directory outside git."
+            f"Invalid {label} '{value}': must match [A-Za-z0-9_-]{{1,40}}."
         )
+    return value
+
+
+def ensure_safe_store(store_dir: Path, *, require_existing_marker: bool = False) -> Path:
+    _check_no_symlinks_on_path(store_dir)
+    resolved = store_dir.expanduser().resolve()
+    home = Path.home().resolve()
+    if resolved == home or resolved in home.parents:
+        raise ValueError(f"Refusing home directory or its parent as store: {resolved}")
+    for candidate in (resolved, *resolved.parents):
+        if (candidate / ".git").exists():
+            raise ValueError(
+                f"Refusing to store recordings inside a git repository ({candidate}). "
+                "Use a local directory outside git."
+            )
+    if resolved.exists():
+        _check_no_symlinks_inside(resolved)
+        marker = resolved / MARKER_NAME
+        if not marker.is_file() or marker.is_symlink():
+            raise ValueError(
+                f"Refusing directory without qualification kit marker ({MARKER_NAME}): {resolved}"
+            )
+        try:
+            data = json.loads(marker.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ValueError(f"Invalid qualification kit marker in {resolved}: {exc}") from exc
+        if not isinstance(data, dict) or data.get("kit") != MARKER_ID:
+            raise ValueError(f"Unrecognized qualification kit marker in {resolved}")
+    elif require_existing_marker:
+        return resolved
     return resolved
+
+
+def _ensure_store_initialized(store_dir: Path) -> None:
+    if not store_dir.exists():
+        store_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(store_dir, 0o700)
+    marker = store_dir / MARKER_NAME
+    if not marker.exists():
+        _write_json(marker, {"kit": MARKER_ID, "created_at_utc": datetime.now(timezone.utc).isoformat()})
 
 
 def _load_json_dict(path: Path, default: dict) -> dict:
@@ -60,11 +127,14 @@ def _load_json_dict(path: Path, default: dict) -> dict:
 
 
 def _write_json(path: Path, payload: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
     tmp = path.with_suffix(".tmp")
-    with tmp.open("w", encoding="utf-8") as handle:
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
         json.dump(payload, handle, indent=2, ensure_ascii=False)
         handle.write("\n")
+    os.chmod(tmp, 0o600)
     os.replace(tmp, path)
 
 
@@ -90,23 +160,25 @@ def has_consent(store_dir: Path, speaker_id: str) -> bool:
 
 
 def cmd_consent(args: argparse.Namespace) -> int:
-    store_dir = ensure_outside_repo(args.store_dir)
+    speaker = validate_identifier(args.speaker, "speaker")
+    store_dir = ensure_safe_store(args.store_dir)
+    print(f"Speaker: {speaker}")
+    print(f"Store:   {store_dir}")
+    print(f"Terms:   {CONSENT_STATEMENT}")
     if not args.agree:
-        print(f"Speaker: {args.speaker}")
-        print(f"Store:   {store_dir}")
-        print(f"Terms:   {CONSENT_STATEMENT}")
         reply = input("Type 'yes' to agree: ").strip().lower()
         if reply != "yes":
             print("Consent not granted. Nothing was stored.", file=sys.stderr)
             return 1
+    _ensure_store_initialized(store_dir)
     consent = _load_json_dict(_consent_path(store_dir), {"speakers": {}})
-    consent.setdefault("speakers", {})[args.speaker] = {
+    consent.setdefault("speakers", {})[speaker] = {
         "agreed": True,
         "agreed_at_utc": datetime.now(timezone.utc).isoformat(),
         "statement": CONSENT_STATEMENT,
     }
     _write_json(_consent_path(store_dir), consent)
-    print(f"Consent recorded for {args.speaker} at {_consent_path(store_dir)}")
+    print(f"Consent recorded for {speaker} at {_consent_path(store_dir)}")
     return 0
 
 
@@ -119,7 +191,13 @@ def _require_consent(store_dir: Path, speaker_id: str) -> None:
 
 
 def _clip_destination(store_dir: Path, speaker_id: str, mode: str, condition: str, request_id: str) -> Path:
-    return store_dir / "clips" / speaker_id / mode / condition / f"{request_id}.wav"
+    speaker_id = validate_identifier(speaker_id, "speaker")
+    request_id = validate_identifier(request_id, "request-id")
+    dest = (store_dir / "clips" / speaker_id / mode / condition / f"{request_id}.wav").resolve()
+    store_resolved = store_dir.resolve()
+    if store_resolved not in dest.parents:
+        raise ValueError(f"Clip destination escapes store directory: {dest}")
+    return dest
 
 
 def _validate_wav(path: Path) -> float:
@@ -132,7 +210,8 @@ def _validate_wav(path: Path) -> float:
 
 
 def _record_audio(dest: Path, duration_s: int) -> None:
-    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(dest.parent, 0o700)
     if sox := shutil.which("sox"):
         cmd = [sox, "-q", "-d", "-r", "16000", "-c", "1", "-b", "16", str(dest), "trim", "0", str(duration_s)]
     elif ffmpeg := shutil.which("ffmpeg"):
@@ -143,6 +222,7 @@ def _record_audio(dest: Path, duration_s: int) -> None:
     else:
         raise RuntimeError("No local audio recorder found (sox, ffmpeg, or afrecord).")
     subprocess.run(cmd, check=True)
+    os.chmod(dest, 0o600)
 
 
 def _register_clip(store_dir: Path, row: dict, args: argparse.Namespace, dest: Path, duration_s: float) -> None:
@@ -172,14 +252,16 @@ def _register_clip(store_dir: Path, row: dict, args: argparse.Namespace, dest: P
 
 
 def cmd_record(args: argparse.Namespace) -> int:
-    store_dir = ensure_outside_repo(args.store_dir)
-    _require_consent(store_dir, args.speaker)
+    speaker = validate_identifier(args.speaker, "speaker")
+    request_id = validate_identifier(args.request_id, "request-id")
+    store_dir = ensure_safe_store(args.store_dir)
+    _require_consent(store_dir, speaker)
     corpus = _load_corpus(args.corpus)
-    if args.request_id not in corpus:
-        raise ValueError(f"Unknown request_id '{args.request_id}'")
-    row = corpus[args.request_id]
+    if request_id not in corpus:
+        raise ValueError(f"Unknown request_id '{request_id}'")
+    row = corpus[request_id]
     print(f"Prompt [{row['language']} / {row['kind']} / {args.condition}]: {row['utterance']}")
-    dest = _clip_destination(store_dir, args.speaker, args.mode, args.condition, args.request_id)
+    dest = _clip_destination(store_dir, speaker, args.mode, args.condition, request_id)
     _record_audio(dest, args.duration)
     duration_s = _validate_wav(dest)
     _register_clip(store_dir, row, args, dest, duration_s)
@@ -188,23 +270,29 @@ def cmd_record(args: argparse.Namespace) -> int:
 
 
 def cmd_import_clip(args: argparse.Namespace) -> int:
-    store_dir = ensure_outside_repo(args.store_dir)
-    _require_consent(store_dir, args.speaker)
+    speaker = validate_identifier(args.speaker, "speaker")
+    request_id = validate_identifier(args.request_id, "request-id")
+    store_dir = ensure_safe_store(args.store_dir)
+    _require_consent(store_dir, speaker)
     corpus = _load_corpus(args.corpus)
-    if args.request_id not in corpus:
-        raise ValueError(f"Unknown request_id '{args.request_id}'")
+    if request_id not in corpus:
+        raise ValueError(f"Unknown request_id '{request_id}'")
     src = args.wav.expanduser().resolve()
     duration_s = _validate_wav(src)
-    dest = _clip_destination(store_dir, args.speaker, args.mode, args.condition, args.request_id)
-    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest = _clip_destination(store_dir, speaker, args.mode, args.condition, request_id)
+    dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for rel_parent in (dest.parent, dest.parent.parent, dest.parent.parent.parent, store_dir / "clips"):
+        if rel_parent.exists():
+            os.chmod(rel_parent, 0o700)
     shutil.copy2(src, dest)
-    _register_clip(store_dir, corpus[args.request_id], args, dest, duration_s)
+    os.chmod(dest, 0o600)
+    _register_clip(store_dir, corpus[request_id], args, dest, duration_s)
     print(f"Imported {dest} ({duration_s}s)")
     return 0
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    store_dir = ensure_outside_repo(args.store_dir)
+    store_dir = ensure_safe_store(args.store_dir)
     corpus = _load_corpus(args.corpus)
     consent = _load_json_dict(_consent_path(store_dir), {"speakers": {}})
     manifest = _load_json_dict(_manifest_path(store_dir), {"clips": []})
@@ -251,7 +339,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def cmd_delete(args: argparse.Namespace) -> int:
-    store_dir = ensure_outside_repo(args.store_dir)
+    store_dir = ensure_safe_store(args.store_dir, require_existing_marker=True)
     if not store_dir.exists():
         print(f"Nothing to delete at {store_dir}")
         return 0
@@ -260,7 +348,54 @@ def cmd_delete(args: argparse.Namespace) -> int:
         if reply != "yes":
             print("Cancelled.", file=sys.stderr)
             return 1
-    shutil.rmtree(store_dir)
+
+    manifest = _load_json_dict(_manifest_path(store_dir), {"clips": []})
+    unremoved_clips: list[str] = []
+    for clip in manifest.get("clips", []):
+        raw_path = clip.get("path")
+        if not isinstance(raw_path, str):
+            continue
+        clip_path = Path(raw_path)
+        if clip_path.is_symlink():
+            raise ValueError(f"Refusing symlink clip path: {clip_path}")
+        resolved_clip = clip_path.resolve()
+        if store_dir not in resolved_clip.parents:
+            unremoved_clips.append(raw_path)
+            continue
+        if resolved_clip.is_file():
+            resolved_clip.unlink()
+
+    for meta_file in (_consent_path(store_dir), _manifest_path(store_dir), store_dir / MARKER_NAME):
+        if meta_file.is_file() and not meta_file.is_symlink():
+            meta_file.unlink()
+
+    for current, dirs, files in os.walk(store_dir, topdown=False, followlinks=False):
+        cur_path = Path(current)
+        if not dirs and not files:
+            try:
+                cur_path.rmdir()
+            except OSError:
+                pass
+        elif cur_path != store_dir and not any(cur_path.iterdir()):
+            try:
+                cur_path.rmdir()
+            except OSError:
+                pass
+
+    remaining: list[str] = list(unremoved_clips)
+    if store_dir.exists():
+        try:
+            store_dir.rmdir()
+        except OSError:
+            for current, dirs, files in os.walk(store_dir, followlinks=False):
+                for name in files:
+                    remaining.append(str(Path(current) / name))
+    if remaining:
+        print(
+            f"Deleted kit files, but non-kit or external items remain: {', '.join(remaining)}",
+            file=sys.stderr,
+        )
+        return 2
     print(f"Deleted {store_dir}")
     return 0
 
@@ -416,7 +551,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_score.add_argument("--format", choices=("text", "json"), default="text")
     p_score.set_defaults(func=cmd_score)
 
-    p_delete = sub.add_parser("delete", help="Delete all local recordings and consent files in one command.")
+    p_delete = sub.add_parser("delete", help="Delete only kit-recorded files in one command.")
     p_delete.add_argument("--yes", action="store_true")
     p_delete.add_argument("--store-dir", type=Path, default=DEFAULT_STORE)
     p_delete.set_defaults(func=cmd_delete)

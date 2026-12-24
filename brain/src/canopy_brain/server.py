@@ -2268,9 +2268,10 @@ class CanopyBrainServer:
                                 if preparation and damaged:
                                     await shutdown("live.stop", written_reply="Audio interrupted. Please repeat the request.")
                                 else:
-                                    if damaged and not voice.is_discarding:
-                                        await voice_feedback("Audio interrupted briefly. Please repeat if needed.")
+                                    was_discarding = voice.is_discarding
                                     voice.feed(frame.seq, frame.payload)
+                                    if damaged and not was_discarding:
+                                        await voice_feedback("Audio interrupted briefly. Please repeat if needed.")
                             elif hints and hints.config.allow_audio_input and session.mic_authorized:
                                 try:
                                     hints.push_audio(frame.payload, mic_authorized=True)

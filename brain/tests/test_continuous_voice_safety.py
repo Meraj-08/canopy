@@ -242,15 +242,58 @@ class TestContinuousVoiceSafety(VoiceSessionFixture):
         await self.assert_no_action()
 
     async def test_active_date_correction_routes_to_existing_live_goal_only(self):
-        self.recognition("Canopy, nahi Friday kar do")
         await self.listen()
-        goal = self.session.live.begin_goal([Subgoal("note", "find", "Notes", "Meeting {date}")], date="Monday")
-        self.feed(1)
+        goal = self.session.live.begin_goal([Subgoal("note", "find", "Notes", "Meeting on {date}")], date="Monday")
+        self.assertEqual(goal.revision, 1)
+        for seq, phrase in enumerate((
+            "Canopy, no one is here",
+            "Canopy, no, switch to Notes",
+            "Canopy, no, just send it to Bob",
+            "Canopy, no, now delete the file",
+            "Canopy, nahi, file delete karo",
+            "कैनोपी, नहीं, भेज दो",
+            "Canopy, no, click Pay now",
+            "Canopy, nahi, Notes mein likho",
+        ), 1):
+            with self.subTest(phrase=phrase):
+                self.recognition(phrase)
+                self.feed(seq)
+                self.assertEqual((await self.read("error")).data["code"], "voice_feedback")
+                self.assertEqual(goal.date, "Monday")
+                self.assertEqual(goal.revision, 1)
+                await self.assert_no_action()
+
+        self.recognition("Canopy, nahi Friday kar do")
+        self.feed(9)
         async with asyncio.timeout(1):
             while goal.date != "Friday":
                 await asyncio.sleep(0)
         self.assertEqual(goal.revision, 2)
         self.assertEqual((await self.read("error")).data["code"], "voice_feedback")
+        await self.assert_no_action()
+
+    async def test_no_stop_and_nahi_ruko_stop_real_voice_input_on_active_goal(self):
+        for phrase in ("no, cancel the task", "no stop", "nahi ruko", "band karo, Safari kholo"):
+            with self.subTest(phrase=phrase):
+                await self.listen()
+                goal = self.session.live.begin_goal([Subgoal("note", "find", "Notes", "Meeting on {date}")], date="Monday")
+                self.recognition(phrase)
+                self.feed(1)
+                stopped = (await self.read("live.state")).data
+                self.assertEqual(stopped["state"], "stopped")
+                self.assertFalse(self.session.mic_authorized)
+                self.assertEqual(goal.date, "Monday")
+                self.assertEqual(goal.revision, 1)
+                await self.assert_no_action()
+
+    async def test_repeated_empty_packet_emits_single_gap_notice(self):
+        await self.listen()
+        self.feed(1, CLIP[:960 * 5])
+        self.feed(2, b"")
+        self.feed(2, b"")
+        self.feed(3, b"")
+        notice = (await self.read("error")).data
+        self.assertEqual(notice, {"code": "voice_feedback", "message": "Audio interrupted briefly. Please repeat if needed."})
         await self.assert_no_action()
 
     async def test_packet_gap_discards_pending_result_even_if_transcriber_returns_on_cancel(self):

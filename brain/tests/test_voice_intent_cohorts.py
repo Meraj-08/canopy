@@ -195,13 +195,26 @@ class VoiceIntentSafetyTests(unittest.TestCase):
     def test_trilingual_stop_correction_and_near_misses(self):
         for text, lang in (
             ("Stop!", "en"),
+            ("Stop stop", "en"),
             ("Please stop recording now", "en"),
+            ("no, cancel the task", "en"),
+            ("no stop", "en"),
             ("रुको!", "hi"),
+            ("रुको रुको", "hi"),
+            ("रुकिए", "hi"),
             ("सुनना बंद करो", "hi"),
             ("मैं संभालती हूँ", "hi"),
+            ("मैं संभालता हूं", "hi"),
+            ("मैं संभाल लूंगा", "hi"),
             ("Roko!", "hinglish"),
-            ("Sunna band karo", "hinglish"),
-            ("Chhod do abhi", "hinglish"),
+            ("Ruko ruko", "hinglish"),
+            ("Rukiye", "hinglish"),
+            ("Band kar do", "hinglish"),
+            ("Sunna band kar do", "hinglish"),
+            ("Chhodo", "hinglish"),
+            ("Main sambhalta hun", "hinglish"),
+            ("Nahi ruko", "hinglish"),
+            ("Band karo, Safari kholo", "hinglish"),
         ):
             with self.subTest(stop=text):
                 res = classify_utterance(text, UNKNOWN)
@@ -216,33 +229,31 @@ class VoiceIntentSafetyTests(unittest.TestCase):
             "कैनोपी, रुको शब्द लिखो",
             "Roko mat",
             "Bus stop pe milna",
+            "Band karo aur Safari kholo",
         ):
             with self.subTest(stop_near_miss=near_miss):
                 self.assertNotEqual(classify_utterance(near_miss, PUSH).kind, Intent.URGENT_STOP)
 
-        for text, expected_payload in (
-            ("Actually, open Notes instead.", "Notes"),
-            ("No, switch to Notes.", "Notes"),
-            ("नहीं, नोट्स खोलो", "नोट्स"),
-            ("दरअसल, नोट्स में लिखो", "नोट्स"),
-            ("Nahi, Notes kholo", "Notes"),
-            ("Actually, Notes use karo", "Notes"),
-        ):
-            with self.subTest(correction=text):
-                res = classify_utterance(text, ACTIVE)
-                self.assertEqual(res.kind, Intent.GOAL_CORRECTION)
-                self.assertEqual(res.payload, expected_payload)
-                self.assertEqual(classify_utterance(text, PUSH).reason, "no_active_goal")
-
-        for near_miss in (
+        # Only explicit weekday replacements reach GOAL_CORRECTION; any other
+        # "no / actually / nahi ..." phrase asks for the full request in writing.
+        for text in (
+            "Canopy, no one is here.",
+            "Canopy, no, switch to Notes.",
+            "Canopy, no, just send it to Bob.",
+            "Canopy, no, now delete the file.",
+            "Canopy, nahi, file delete karo.",
+            "कैनोपी, नहीं, भेज दो।",
+            "Canopy, no, click Pay now.",
+            "Canopy, nahi, Notes mein likho.",
             "No, thanks.",
             "Actually I'm fine.",
             "नहीं, ठीक है।",
             "Nahi, theek hai.",
-            "No, send it to Bob.",
         ):
-            with self.subTest(correction_near_miss=near_miss):
-                self.assertEqual(classify_utterance(near_miss, ACTIVE).kind, Intent.WRITTEN_CONFIRMATION)
+            with self.subTest(non_date_correction=text):
+                res = classify_utterance(text, ACTIVE)
+                self.assertEqual(res.kind, Intent.WRITTEN_CONFIRMATION)
+                self.assertIsNone(res.payload)
 
 
 if __name__ == "__main__":

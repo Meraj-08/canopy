@@ -219,12 +219,19 @@ struct VoiceTests {
         var current: UInt32? = 4
         let monitor = VoiceInputDeviceMonitor(currentInput: { current })
         await confirmation("One interruption") { interrupted in
-            let started = monitor.start { interrupted() }
+            var count = 0
+            let started = monitor.start {
+                count += 1
+                interrupted()
+            }
             #expect(started)
             current = nil
-            try? await Task.sleep(for: .milliseconds(250))
+            for _ in 0..<40 where count == 0 {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
             current = 5
             #expect(!monitor.isCurrent)
+            #expect(count == 1)
         }
         monitor.stop()
     }
