@@ -113,9 +113,19 @@ Grant permissions to **Canopy.app** itself in **System Settings > Privacy & Secu
 
 Voice input converts speech to text on this Mac (`Apple Speech` or downloadable `Whisper` models: Base 148 MB, Small 488 MB, Large v3 Turbo 1.6 GB) and always shows the text before sending. Replies are written. Voice remains tagged **Early**: on 120 older synthetic English clips, 12 matched, 10 were safely blocked, 79 went wrong, and 19 were unverified ([English subset](docs/voice-english-subset.md)); real-microphone English, Hindi, and Hinglish speaker trials remain **unverified**. [Voice qualification](docs/voice-qualification.md) · [Whisper setup](docs/whisper-model.md).
 
-### Connect another tool
+### Connect another agent
 
-**Local stdio MCP** lets paired local coding tools submit desktop requests through native approval without direct desktop control ([MCP setup](docs/setup.md#pair-an-agent-over-mcp)). **Claude Code** is also available as an optional developer bridge under **Advanced**.
+**Local stdio MCP** lets Claude Code, Codex or Cursor submit supported desktop requests without giving the host direct control of the desktop. Start the stdio server from the active environment:
+
+```sh
+PYTHONPATH=brain/src python -m canopy_brain.cli mcp
+```
+
+Pair the host before using the tools. A paired host supplies `text` and a stable `request_id` to `canopy_run_task`. Canopy asks you to review the request in the app. The host can check or cancel its own task with `canopy_task_status` or `canopy_stop` using the returned ID. A retry with the same text and ID recovers the same task in the current session. After a restart, inspect unresolved effects before submitting again. [Pairing, revocation and standalone Claude Code setup](docs/setup.md#pair-an-agent-over-mcp).
+
+`canopy_observe` takes a `task_id` and a `view`. Use `task` for the current task’s steps and results, or `window` for a text description of the one window you shared. Observation requires separate permission for that agent. Until Canopy adds that permission control in the app, both views return `not_allowed` for paired agents. Only you can approve an action or answer Pip’s questions.
+
+**Claude Code…** also opens an optional Agent Client Protocol (ACP) session from the workspace. Canopy launches your installed CLI and adapter after you opt in. Choose a trusted workspace and review the handoff before sharing a goal, target and action evidence. **Cancel Turn** stops a response. **Stop Session** ends the bridge and its scoped pairing. [External-agent setup and permissions](docs/setup.md#run-claude-code-as-an-external-agent).
 
 ## Evidence and limits
 
