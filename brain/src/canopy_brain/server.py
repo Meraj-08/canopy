@@ -1474,6 +1474,7 @@ class CanopyBrainServer:
     """Async WebSocket server serving Protocol v2 at ws://127.0.0.1:8765/v1/session."""
 
     VOICE_OBSERVATION_TIMEOUT = 5.0
+    SPEND_RECORD_TIMEOUT = 5.0
 
     @staticmethod
     def _valid_voice_controls(controls: Any) -> bool:
@@ -1741,14 +1742,16 @@ class CanopyBrainServer:
 
         # No paid submission until the authenticated owner has recorded its
         # upper bound. A disconnected or stopped client cannot release a later call.
-        pending_spend: dict[str, asyncio.Event] = {}
+        pending_spend: dict[str, asyncio.Future[bool]] = {}
 
         async def record_spend(committed: float) -> None:
             key = str(uuid.uuid4())
-            recorded = pending_spend[key] = asyncio.Event()
+            recorded = pending_spend[key] = asyncio.get_running_loop().create_future()
             try:
                 await emit("budget.reserve", {"request_id": key, "committed_usd": committed})
-                await asyncio.wait_for(recorded.wait(), timeout=5)
+                async with asyncio.timeout(self.SPEND_RECORD_TIMEOUT):
+                    if not await recorded:
+                        raise BudgetExceededError("The app declined the reservation")
             finally:
                 pending_spend.pop(key, None)
 
@@ -2366,8 +2369,7 @@ class CanopyBrainServer:
                     hints_enabled = HINTS_CAPABILITY in reply["capabilities"]
                     text_only_hints = TEXT_HINT_CAPABILITY in reply["capabilities"]
                     if "budget.reserve.v1" in reply["capabilities"]:
-                        session.budget.require_recorded_spend = True
-                        session.router.record_spend = record_spend
+                        session.budget.record_spend = record_spend
                     if switch_enabled:
                         session.router.before_planner_turn = apply_model_switch
                         session.router.on_planner_success = planner_active
@@ -2411,10 +2413,11 @@ class CanopyBrainServer:
                     voice.supersede()
                     if preparation and env.type in ("planner.model.switch", "ax.invalidated"):
                         await interrupt()
-                if env.type == "budget.recorded":
+                if env.type in ("budget.recorded", "budget.refused"):
                     key = env.data.get("request_id")
-                    if env.session == session.session_id and isinstance(key, str) and key in pending_spend:
-                        pending_spend[key].set()
+                    pending = pending_spend.get(key) if isinstance(key, str) else None
+                    if env.session == session.session_id and pending and not pending.done():
+                        pending.set_result(env.type == "budget.recorded" and set(env.data) == {"request_id"})
                 elif env.type == "planner.model.switch":
                     await request_model_switch(env)
                 elif env.type == "confirm.reply":
