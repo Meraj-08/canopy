@@ -19,7 +19,20 @@ public final class ReceiptArchive {
     public struct HistoryClearReport: Equatable, Sendable {
         public let removedReceipts: Int
         public let preservedUnresolved: Int
+        public let preservedEffects: [UnresolvedEffectRecord]
         public let warning: String?
+
+        public init(
+            removedReceipts: Int,
+            preservedUnresolved: Int,
+            preservedEffects: [UnresolvedEffectRecord] = [],
+            warning: String?
+        ) {
+            self.removedReceipts = removedReceipts
+            self.preservedUnresolved = preservedUnresolved
+            self.preservedEffects = preservedEffects
+            self.warning = warning
+        }
 
         public static func warning(for count: Int) -> String {
             let noun = count == 1 ? "effect" : "effects"
@@ -203,6 +216,7 @@ public final class ReceiptArchive {
                 try Self.commit(kept, in: dir, force: true)
                 return HistoryClearReport(
                     removedReceipts: loaded.receipts.count, preservedUnresolved: open.count,
+                    preservedEffects: open,
                     warning: HistoryClearReport.warning(for: open.count)
                 )
             }
@@ -210,8 +224,33 @@ public final class ReceiptArchive {
             deleting.receipts = []
             deleting.effects = []
             try Self.commit(deleting, in: dir, force: true)
-            return HistoryClearReport(removedReceipts: loaded.receipts.count, preservedUnresolved: 0, warning: nil)
+            return HistoryClearReport(
+                removedReceipts: loaded.receipts.count, preservedUnresolved: 0,
+                preservedEffects: [], warning: nil
+            )
         }
+    }
+
+    /// Removes only open unresolved effects matching `expected` under the archive lock.
+    /// Receipts, settled effects, and any other open effects (including those sharing `id`) remain untouched.
+    @discardableResult
+    public func removeUnresolved(matching expected: [UnresolvedEffectRecord]) throws -> Int {
+        guard !expected.isEmpty else { return 0 }
+        var removed = 0
+        try mutate { loaded in
+            var remaining = expected
+            var count = 0
+            loaded.effects.removeAll { effect in
+                guard !effect.reconciled, let index = remaining.firstIndex(of: effect) else {
+                    return false
+                }
+                remaining.remove(at: index)
+                count += 1
+                return true
+            }
+            removed = count
+        }
+        return removed
     }
 
     private static func validate(_ receipt: RunReceipt) throws {
