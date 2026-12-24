@@ -68,7 +68,7 @@ extension SettingsScreen {
                     .frame(width: 216)
             }
             RowDivider()
-            SettingRow("Taking over", detail: "Click, scroll or press a key to take over.") {
+            SettingRow("Taking over", detail: SettingsContent.takeoverText) {
                 Picker("Taking over", selection: $content.steady) {
                     Text("Normal: a big pointer move takes over").tag(false)
                     Text("Steady hand: ignore small pointer shakes").tag(true)

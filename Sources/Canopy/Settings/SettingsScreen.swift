@@ -3,6 +3,9 @@ import SwiftUI
 
 /// Inputs from the host. No settings store, permissions or network access in these views.
 struct SettingsContent {
+    /// What takes control back from Pip. Keep in step with `HumanTakeoverDetector`.
+    /// When pointer movement takes over again: "Move the mouse or press a key to take over."
+    static let takeoverText = "Click, scroll or press a key to take over."
     enum Access: Equatable { case missing, waiting(String), allowed, limited, reopen, lost }
     enum Discovery { case looking, failed, results([ModelRow]) }
     enum Speed: String, CaseIterable { case slow = "Slow", normal = "Normal", fast = "Fast" }
