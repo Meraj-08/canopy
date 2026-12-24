@@ -45,6 +45,7 @@ cp -R brain/src "$res/brain/"
 uv pip install --offline --link-mode copy --python "$res/python/bin/python3" httpx websockets
 plutil -replace CFBundleName -string 'Canopy Plan Test' "$app/Contents/Info.plist"
 codesign --force --deep --sign - "$app"
+chmod -R a-w "$res/python" "$res/brain"
 codesign --verify --deep --strict "$app"
 PYTHONPATH="$res/brain/src" PYTHONDONTWRITEBYTECODE=1 "$res/python/bin/python3" -c 'import canopy_brain.cli, canopy_brain.codex_device, httpx, websockets'
 printf '%s\n' "$app"

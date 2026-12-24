@@ -241,7 +241,10 @@ esac""")
         **kwargs, process_factory=fixture_process, command_runner=fixture_usage))
     async def test_grok_status_without_config(self):
         binary = self.directory / "grok"
-        binary.write_text("#!" + sys.executable + """
+        # macOS splits shebangs on spaces in an app bundle's interpreter path.
+        interpreter = self.directory / "fixture-python"
+        interpreter.symlink_to(sys.executable)
+        binary.write_text("#!" + str(interpreter) + """
 import json, sys
 if sys.argv[1:] == ["usage", "--json"]:
     print(json.dumps({"weeklyPool": {"remainingPercent": 70}}))
