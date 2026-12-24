@@ -22,7 +22,7 @@ extension LiveSessionController {
     func generalAccess(localOwner: Bool? = nil, reviewing: Bool = false) -> GeneralActionAccess {
         let effective = preferences.effective
         return GeneralActionAccess(
-            drive: activeMode == .drive, consent: !preferences.unreadable && effective.driveConsent,
+            drive: activeMode == .drive, consent: !preferences.unreadable && grantsStillCurrent && effective.driveConsent,
             // On reuse only an executor enabled after the authenticated reply qualifies.
             localOwner: localOwner ?? (connection != nil && executor?.generalActions == true),
             localTurn: !external && currentTurn != nil && grant != nil,
