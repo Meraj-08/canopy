@@ -4,9 +4,44 @@ on:
   push:
     branches: [ main ]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push to a pull request cancels that pull request's older run. Every push
+# to main and every manual run gets its own group, so those are never cancelled.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Rules live in .github/scripts/ci_scope.py. The jobs below run unless this one
+  # says "false", so a failure or a missing answer here runs everything.
+  changes:
+    name: Choose checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      python: ${{ steps.scope.outputs.python }}
+      rust: ${{ steps.scope.outputs.rust }}
+      macos: ${{ steps.scope.outputs.macos }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2 # The pull request merge commit and both its parents.
+          persist-credentials: false
+      - name: Test the rules
+        run: python3 -m unittest discover -s .github/scripts -v
+      - name: Choose checks from the changed files
+        id: scope
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 .github/scripts/ci_scope.py
+
   python-brain:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.python != 'false' }}
     name: Python Brain & E2E Benchmarks (Ubuntu)
     runs-on: ubuntu-latest
     steps:
@@ -28,6 +63,8 @@ jobs:
           PYTHONPATH=brain/src python3 -m canopy_brain.benchmark_suite
 
   rust-clients:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
     name: Rust 8-Crate Workspace (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -45,6 +82,8 @@ jobs:
         run: cargo check --workspace --all-targets
 
   macos-swift6:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.macos != 'false' }}
     name: macOS Swift 6 App & Runtime Tests
     runs-on: macos-15
     steps:

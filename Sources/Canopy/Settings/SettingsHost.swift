@@ -118,6 +118,7 @@ final class SettingsHost: ObservableObject {
         next.checkingUpdate = updates.state == .checking
         if case .updateAvailable = updates.state { next.updateReady = true } else { next.updateReady = false }
         readModels(into: &next, saved: saved)
+        next.readSharing(session.sharingChoices)
         content = next
     }
 
@@ -192,6 +193,7 @@ final class SettingsHost: ObservableObject {
     func apply(_ next: SettingsContent) {
         let old = content
         notice = nil
+        if let failure = next.saveSharing(changedFrom: old, session: session) { notice = failure }
         if next.login != old.login { login.setEnabled(next.login) }
         if next.showPip != old.showPip {
             choices.setShowPip(next.showPip)
@@ -480,5 +482,31 @@ struct AboutSheet: View {
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 14).padding(.vertical, 10)
+    }
+}
+
+extension SettingsContent {
+    mutating func readSharing(_ choices: SharingChoices) {
+        sharingSwitches = true
+        shareText = Set(SharingCompany.allCases.filter { choices.allows(.text, $0) }.map(\.name))
+        sharePictures = Set(SharingCompany.allCases.filter { choices.allows(.pictures, $0) }.map(\.name))
+    }
+
+    @MainActor
+    func saveSharing(changedFrom old: Self, session: LiveSessionController) -> String? {
+        var failure: String?
+        for company in old.recipients where SharingCompany(name: company) != nil {
+            for (kind, before, after) in [(SharingKind.text, old.shareText, shareText),
+                                          (SharingKind.pictures, old.sharePictures, sharePictures)] {
+                let enabled = after.contains(company)
+                guard enabled != before.contains(company) else { continue }
+                if !session.setSharing(kind, company: company, enabled: enabled) {
+                    failure = enabled
+                        ? "Canopy couldn’t save this choice for \(company). It stays off."
+                        : "Canopy couldn’t save this choice for \(company). It’s off until you quit. Try again before restarting."
+                }
+            }
+        }
+        return failure
     }
 }

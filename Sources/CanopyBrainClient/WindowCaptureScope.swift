@@ -65,6 +65,8 @@ public struct WindowCaptureScope: Sendable, Equatable {
                   WindowPlacement.matches(item.bounds, bounds) else {
                 return false
             }
+            // Missing evidence cannot rule out a second candidate. Require
+            // the bound facts only after establishing uniqueness.
             if windowID != 0, item.windowID != 0, item.windowID != windowID {
                 return false
             }
@@ -74,7 +76,10 @@ public struct WindowCaptureScope: Sendable, Equatable {
             }
             return true
         }
-        guard indices.count == 1, let index = indices.first, !candidates[index].hasSecureContent,
+        guard indices.count == 1, let index = indices.first,
+              windowID == 0 || candidates[index].windowID != 0,
+              display == nil || candidates[index].display != nil,
+              !candidates[index].hasSecureContent,
               Self.allowsText(candidates[index].title) else { return nil }
         return index
     }
@@ -163,7 +168,7 @@ public struct WindowCaptureScope: Sendable, Equatable {
         }
         let ownerCandidates = candidates.filter { item in
             item.layer == 0 && item.pid == pid && item.bundle == bundle &&
-                (windowID == 0 || item.windowID == 0 || item.windowID == windowID)
+                (windowID == 0 || item.windowID == windowID)
         }
         guard !ownerCandidates.isEmpty else {
             return .windowAmbiguousOrMissing
@@ -178,7 +183,7 @@ public struct WindowCaptureScope: Sendable, Equatable {
                 return .displayScaleChanged
             }
             if ownerCandidates.contains(where: { cand in
-                cand.display.map { boundDisplay.hasMixedScaleOrDisplayChange(comparedTo: $0) } ?? false
+                cand.display.map { boundDisplay.hasMixedScaleOrDisplayChange(comparedTo: $0) } ?? true
             }) {
                 return .displayScaleChanged
             }

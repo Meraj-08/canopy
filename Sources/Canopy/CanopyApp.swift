@@ -19,6 +19,7 @@ struct CanopyApp: App {
             MenuBarHost(draft: delegate.liveSession.draft, liveSession: delegate.liveSession,
                         choice: delegate.liveSession.voiceChoice, reviewed: delegate.liveSession.reviewedVoice, assistant: delegate.assistant,
                         shortcut: delegate.shortcut, openWorkspace: delegate.openWorkspace,
+                        openHistory: delegate.openHistory,
                         openSetup: delegate.openSetup, openSettings: delegate.openSettings)
         }
         .menuBarExtraStyle(.window)
@@ -31,8 +32,8 @@ struct CanopyApp: App {
                 Button("Show Assistant", action: delegate.showAssistant)
                 Button("Open Command Panel", action: delegate.openCommandPanel)
                 Button("Open Workspace", action: delegate.openWorkspace)
-                Button("Open Setup", action: delegate.openSetup)
-                Button("Open Telemetry & Safety", action: delegate.openTelemetry)
+                Button("Show Introduction", action: delegate.openSetup)
+                Button("Activity Details", action: delegate.openTelemetry)
             }
         }
     }
@@ -52,47 +53,29 @@ private struct MenuBarHost: View {
     @ObservedObject var assistant: AssistantPanelController
     @ObservedObject var shortcut: AssistantShortcutController
     var openWorkspace: () -> Void
+    var openHistory: () -> Void
     var openSetup: () -> Void
     var openSettings: () -> Void
     @StateObject private var presentation = MenuBarPresentation()
 
     var body: some View {
         VStack(spacing: 0) {
-            MenuBarPopoverView(
-                commandText: $draft.text,
-                executionMode: Binding(
-                    get: { liveSession.activeMode },
-                    set: { liveSession.selectMode($0) }
-                ),
-                micEnabled: Binding(
-                    get: { liveSession.micEnabled },
-                    set: { enabled in
-                        presentation.choosingVoice = enabled && liveSession.voiceChoice.liveRoute() == nil
-                        liveSession.setMicrophoneEnabled(enabled)
-                    }
-                ),
-                screenCaptureEnabled: Binding(
-                    get: { liveSession.screenCaptureEnabled },
-                    set: { liveSession.setScreenCaptureEnabled($0) }
-                ),
-                isRunning: liveSession.isRunning,
-                canSubmit: liveSession.canSubmitDraft,
-                canUndo: liveSession.canRequestUndo,
-                recipientDisclosure: MenuBarRecipientDisclosure.from(liveSession: liveSession),
-                onOpenDiagnostics: { presentation.showingDiagnostics = true },
-                spentUSD: liveSession.spentUSD,
-                maxUSD: liveSession.maxUSD,
-                redactionCount: liveSession.redactionCount,
-                onRun: {
-                    guard liveSession.canSubmitDraft,
-                          draft.readyToSubmit(isPrivate: liveSession.conversations.isPrivate) else { return }
-                    liveSession.submitDraft()
-                },
-                onUndo: { liveSession.requestUndo() },
-                onStop: { liveSession.emergencyStop() },
-                onOpenMain: openWorkspace,
-                onOpenOnboarding: openSetup
+            ConnectedMenuBar(
+                session: liveSession,
+                openPip: { assistant.showExpanded() },
+                openHistory: openHistory,
+                openSettings: openSettings
             )
+            Toggle("Live microphone", isOn: Binding(
+                get: { liveSession.micEnabled },
+                set: { liveSession.setMicrophoneEnabled($0) }
+            ))
+            .padding(.horizontal, 14)
+            Toggle("Share window", isOn: Binding(
+                get: { liveSession.screenCaptureEnabled },
+                set: { liveSession.setScreenCaptureEnabled($0) }
+            ))
+            .padding(.horizontal, 14)
             if presentation.choosingVoice {
                 VoiceOptions(choice: liveSession.voiceChoice, compact: true, continuous: true) {
                     presentation.choosingVoice = false

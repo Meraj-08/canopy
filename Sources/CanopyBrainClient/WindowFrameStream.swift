@@ -516,7 +516,7 @@ private actor WindowJPEGEncoder {
 /// Recovers from same-window layout changes without ever broadening capture scope.
 @MainActor
 package final class WindowFrameStream {
-    private enum ScopeCheck {
+    enum ScopeCheck {
         case unchanged(WindowCaptureScope)
         case layoutChanged(WindowCaptureScope)
         case invalid(CaptureInvalidationReason)
@@ -530,9 +530,9 @@ package final class WindowFrameStream {
     private var consumer: Task<Void, Never>?
     private var watchdog: Task<Void, Never>?
     private var restart: Task<Void, Never>?
-    private var generation: UInt64 = 0
+    private(set) var generation: UInt64 = 0
     private var layoutRevision: UInt64 = 0
-    private var consentRevision: UInt64 = 0
+    private(set) var consentRevision: UInt64 = 0
     private var sequence: UInt32 = 0
     private var closed = false
     private var pinned: WindowCaptureScope?
@@ -548,6 +548,7 @@ package final class WindowFrameStream {
     package var currentLayoutRevision: UInt64 { layoutRevision }
     private let authorized: @MainActor () -> Bool
     private let lostConsent: @MainActor () -> Void
+    let windows: WindowFacts
 
     package var metrics: FreshObservationMetrics {
         let cacheMetrics = output?.cache.metrics
@@ -569,8 +570,10 @@ package final class WindowFrameStream {
         target: DesktopTarget,
         config: CaptureEncodingConfig = CaptureEncodingConfig(minIntervalSeconds: 0.18),
         authorized: @escaping @MainActor () -> Bool,
-        lostConsent: @escaping @MainActor () -> Void
+        lostConsent: @escaping @MainActor () -> Void,
+        windows: WindowFacts = .live
     ) {
+        self.windows = windows
         self.target = target
         self.config = config
         self.authorized = authorized
@@ -636,19 +639,30 @@ package final class WindowFrameStream {
         stream = nil
     }
 
-    private func evaluateScope() -> ScopeCheck {
-        guard !closed, !Task.isCancelled, authorized(), CGPreflightScreenCaptureAccess(),
+    /// Bind to one concrete window. Never replaces a window that is already bound.
+    func pin(_ resolved: WindowCaptureScope) -> WindowCaptureScope? {
+        guard resolved.windowID != 0, resolved.display != nil,
+              windowID == nil || windowID == resolved.windowID,
+              pinned == nil || pinned?.canRecoverLayout(to: resolved) == true else { return nil }
+        windowID = resolved.windowID
+        pinned = resolved
+        guard case .unchanged = evaluateScope() else { return nil }
+        return resolved
+    }
+
+    func evaluateScope() -> ScopeCheck {
+        guard !closed, !Task.isCancelled, authorized(), windows.permitted(),
               let window = target.window else {
             return .invalid(.scopeRevoked)
         }
-        guard let ax = WindowCaptureScope.focused(pid: target.pid, bundle: target.bundle, observedWindow: window),
+        guard let ax = windows.focused(target, window),
               ax.display != nil else {
             return .invalid(.windowAmbiguousOrMissing)
         }
         guard let pinned else {
             return .unchanged(ax)
         }
-        guard let list = CGWindowListCopyWindowInfo(.optionIncludingWindow, pinned.windowID) as? [[String: Any]],
+        guard let list = windows.listed(pinned.windowID),
               list.count == 1, let item = list.first,
               item[kCGWindowIsOnscreen as String] as? Bool == true,
               item[kCGWindowOwnerPID as String] as? Int32 == target.pid,

@@ -85,13 +85,19 @@ struct SettingsContent {
     var updateNote = ""
     var checkingUpdate = false
     var updateReady = false
-    /// True once the two sharing switches really control what is sent. Hidden until then.
+    /// Only show switches when the host has loaded the effective choices.
     var sharingSwitches = false
 
     /// The version people see: the app bundle's short version, from the Info.plist.
     static func bundleVersion(_ bundle: Bundle = .main) -> String {
         let short = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
         return short.flatMap { $0.isEmpty ? nil : "Version \($0)" } ?? "Version unknown"
+    }
+
+    @MainActor
+    func sharingDisclosure(_ company: String) -> String {
+        OnlineSharing.disclosure(company: company, text: shareText.contains(company),
+                                 pictures: sharePictures.contains(company))
     }
 
     /// Companies that may receive tasks: the chosen model's and its backup's, from saved facts only.
@@ -260,16 +266,16 @@ struct SettingsScreen: View {
             if content.droppedBackup != nil { content.droppedBackup = nil }
         }
         .sheet(item: $backupDecision) { row in
-            ModelAgreement(row: row, notice: content.creditNotices[row.id], asBackup: true) { _, _ in
+            ModelAgreement(row: row, notice: content.creditNotices[row.id], asBackup: true, sharing: content) { _, _ in
                 guard content.alternatives.contains(row) else { send(.refresh); return }
                 send(.alternative(row))
             }
         }
         .sheet(isPresented: Binding(get: { onlineDecision != nil }, set: { if !$0 { onlineDecision = nil } })) {
-            if let shown = onlineDecision { OnlineAgreement(companies: shown.companies ?? []) { send(.goOnline(shown)) } }
+            if let shown = onlineDecision { OnlineAgreement(companies: shown.companies ?? [], sharing: content) { send(.goOnline(shown)) } }
         }
         .sheet(item: $decision) { row in
-            ModelAgreement(row: row, notice: content.creditNotices[row.id], endsLocalOnly: content.localOnly) { text, notice in
+            ModelAgreement(row: row, notice: content.creditNotices[row.id], endsLocalOnly: content.localOnly, sharing: content) { text, notice in
                 guard content.canChoose(row),
                       notice == content.creditNotices[row.id] else { send(.refresh); return }
                 send(.use(row, shareText: text, creditNotice: notice))

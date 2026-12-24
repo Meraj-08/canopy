@@ -34,7 +34,7 @@ from .instant import direct_request, match_instant_command, only_refuses_open
 from .instant_shortcuts import ScrollFollowupContext, ScrollFollowupMemory
 from .multilingual import is_urgent_stop
 from .live import LiveConfig, LiveSession, LiveState
-from .realtime.hints import WRITTEN_PROVIDER, TEXT_HINT_CAPABILITY
+from .realtime.hints import DEFAULT_HINTS_PROVIDER, WRITTEN_PROVIDER, TEXT_HINT_CAPABILITY
 from .realtime import (
     HINTS_CAPABILITY,
     HintsConsentError,
@@ -56,7 +56,8 @@ from .protocol import (
 )
 from .providers import (BudgetExceededError, BudgetGuard, ImageRouteError, ModelRouter, ProviderSpec, compute_route_digest,
                         parse_provider_spec, SubscriptionPlannerAdapter, validate_subscription_chain)
-from .recovery import SHARING_NEEDED, PRIVATE_WINDOW, private_window, _LiveTurn, run_live_plan, challenge_visible, describe, sent_summary, user_handoff
+from .recovery import SHARING_NEEDED, PRIVATE_WINDOW, private_window, prompt_chars, _LiveTurn, run_live_plan, challenge_visible, describe, sent_summary, user_handoff
+from .sharing import BASIC_ROLES, COMPANIES, THIS_MAC, SharingChoices, is_local, text_needed, vendor_of
 from .streaming_risk import escalate
 from .routines import PLACEHOLDER, RoutineEngine
 from .review import PendingReview, editor_for, review_edit, reviewable_editor
@@ -90,6 +91,8 @@ class TaskRecord:
     checkpoint_target: tuple = ()
     active_seconds: float = 0
     created_at: float = field(default_factory=time.time)
+    # Shared with the router while the task runs. None means it is not known who used the app notes.
+    notes_tie: list[str | None] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -222,6 +225,9 @@ class BrainSession:
         self.latest_frame_jpeg: bytes | None = None
         self.mic_authorized: bool = False
         self.screen_authorized: bool = False
+        self.window_shared = False  # For guidance only. Never grants access to an observation.
+        # Per-company choices that arrived with the current observation.
+        self.sharing = SharingChoices()
         self.capture_generation: int = 0
         self.capture_held: bool = False
         self.capture_hold_reason: str | None = None
@@ -258,10 +264,12 @@ class BrainSession:
             subscription_provider_billing=subscription_provider_billing,
             subscription_snapshot=self._subscription_snapshot,
             subscription_audit=self._subscription_audit,
+            sharing=self.allowed_to_receive,
         )
+        self.router.notes_allowed = lambda vendor: self.local_only or self.sharing.allows_notes(vendor)
         self.privacy = PrivacyShield()
         self.decider = DecisionEngine(backend=decider_backend, budget=self.budget, egress=self.egress,
-                                      privacy=self.privacy)
+                                      privacy=self.privacy, sharing=self._decider_allowed)
         if self.local_only and self.decider.config.allow_paid:
             raise ValueError("Local-only mode blocks cloud decisions")
         self.stream_guard = CommandStreamGuard()
@@ -308,14 +316,51 @@ class BrainSession:
             return ""
         return repr((self.active_app, self.target_app, self.bound_window_id, self.bound_display_id))
 
-    def shares_control_context(self) -> bool:
+    def shares_window(self) -> bool:
+        """The window-sharing switch for this session. Every company choice also needs it."""
         return self.local_only or (self.screen_authorized and not self.capture_held
                                    and not self.scope_revoked and not self.observation_invalidated.is_set())
 
-    def hides_control_name(self, ref: int | None) -> bool:
+    def allowed_to_receive(self, vendor: str) -> tuple[bool, bool]:
+        """Whether this recipient may get names and text on screen, and pictures, right now."""
+        text = self.local_only or (self.shares_window() and self.sharing.allows_text(vendor))
+        pictures = self.local_only or is_local(vendor) or (
+            self.shares_window() and self.sharing.allows_pictures(vendor))
+        return text, pictures
+
+    def _recipient(self, provider: str | None) -> str:
+        if provider is None:
+            provider = self.router.specs[0].full_name if self.router.specs else ""
+        return vendor_of(provider)
+
+    def shares_control_context(self, provider: str | None = None) -> bool:
+        return self.allowed_to_receive(self._recipient(provider))[0]
+
+    def hides_control_name(self, ref: int | None, provider: str | None = None) -> bool:
         element = self.elements.get(ref)
-        return bool(element and element.label and not element.secure and not self.shares_control_context()
-                    and element.role not in {"AXButton", "AXTextField", "AXTextArea", "AXSearchField"})
+        return bool(element and element.label and not element.secure and element.role not in BASIC_ROLES
+                    and not self.shares_control_context(provider))
+
+    def hides_from_decider(self, ref: int | None) -> bool:
+        backend = getattr(self.decider, "backend", "unknown")
+        if self.decider_on_this_mac:
+            return self.hides_control_name(ref, "vllm:")
+        return self.hides_control_name(ref, backend) or self.router.tied_elsewhere(vendor_of(backend))
+
+    @property
+    def decider_on_this_mac(self) -> bool:
+        backend = getattr(self.decider, "backend", "unknown")
+        return backend == "local" or backend.startswith("structured:")
+
+    def _decider_allowed(self) -> bool:
+        vendor = vendor_of(self.decider.backend)
+        return self.allowed_to_receive(vendor)[0] and not self.router.tied_elsewhere(vendor)
+
+    def sharing_needed(self, provider: str | None = None) -> str:
+        vendor = self._recipient(provider)
+        if self.shares_window() or (self.window_shared and not self.sharing.allows_text(vendor)):
+            return text_needed(vendor)
+        return SHARING_NEEDED
 
     def needs_shared_name(self, goal: str) -> bool:
         if self.shares_control_context() or self.general_act:
@@ -352,6 +397,7 @@ class BrainSession:
             producer.cancel()
         self.mic_authorized = False
         self.screen_authorized = False
+        self.window_shared = False
         self.revoke_capture_scope("session_stopped")
         self.permits.revoke_session(self.session_id)
         if self.review:
@@ -827,7 +873,7 @@ class BrainSession:
         # Tier-2 fast decision check for mutating actions
         if live_turn is None and not cmd.is_read_only and assessment.decision == SafetyDecision.ALLOW:
             el_label = self.elements[cmd.element_ref].label if cmd.element_ref in self.elements else ""
-            token = direct_only.set(direct_only.get() or private_window(self) or self.hides_control_name(cmd.element_ref))
+            token = direct_only.set(direct_only.get() or private_window(self) or self.hides_from_decider(cmd.element_ref))
             try:
                 tier2 = await self.decider.decide(
                     DecisionKind.IS_RISKY, {"line": cmd.raw, "element_label": el_label})
@@ -1152,7 +1198,8 @@ class BrainSession:
                             price_unknown=b.price_unknown, provider_managed_attempts=b.provider_managed_attempts,
                             input_tokens=b.input_tokens, reserved_tokens=b.reserved_tokens, output_tokens=b.output_tokens,
                             cache_read_tokens=b.cache_read_tokens, cache_creation_tokens=b.cache_creation_tokens)
-        return task, self.route_digest(), usage, self.session_id, *task.checkpoint_target
+        notes = task.notes_tie[0] if task.notes_tie else THIS_MAC
+        return task, self.route_digest(), usage, self.session_id, *task.checkpoint_target, notes
 
     def _no_model(self, task: TaskRecord) -> dict:
         task.status = "blocked"
@@ -1168,7 +1215,9 @@ class BrainSession:
             return self.private_request_stop()
         if not saved or self.stopped or self.mode != ExecutionMode.DRIVE or not self.safety.drive_consent:
             return blocked()
-        task, route, usage, old_session, app, window = saved
+        task, route, usage, old_session, app, window, *notes = saved
+        # Without a record of who used the app notes, the task may only continue on this Mac.
+        notes_company = notes[0] if notes else THIS_MAC
         if self.privacy.scrub_request(task.text)[1] or any(
                 self.privacy.scrub_request(step["request"])[1] for step in task.steps):
             return self.private_request_stop()
@@ -1218,7 +1267,7 @@ class BrainSession:
         except BudgetExceededError:
             task.status, task.summary = "blocked", "User spend or token limit reached"
             return dict(task=task.to_dict())
-        with self.router.task_scope():
+        with self.router.task_scope(notes_company) as task.notes_tie:
             return await run_live_plan(self, task, task.text, redactions,
                                        max_turns=128 - task.attempts, deadline=1200 - task.active_seconds, resuming=True)
 
@@ -1258,7 +1307,8 @@ class BrainSession:
                     return self.private_request_stop()
         self.stream_guard.begin_turn()
         task_id = f"task_{uuid.uuid4().hex[:8]}"
-        task = TaskRecord(task_id=task_id, text=scrubbed_text, mode=self.mode.value)
+        task = TaskRecord(task_id=task_id, text=scrubbed_text, mode=self.mode.value,
+                          notes_tie=self.router.notes_tie)
         if len(self.tasks) >= 128:
             self.tasks.pop(next(iter(self.tasks)))
         self.tasks[task_id] = task
@@ -1353,7 +1403,7 @@ class BrainSession:
             task.status, task.summary = "blocked", PRIVATE_WINDOW
             return dict(task=task.to_dict(), route="planner", results=[], budget=self.budget.report())
         if self.needs_shared_name(scrubbed_text):
-            task.status, task.summary = "blocked", SHARING_NEEDED
+            task.status, task.summary = "blocked", self.sharing_needed()
             return dict(task=task.to_dict(), route="planner", results=[], budget=self.budget.report())
         frame = self.latest_frame_jpeg if self.frame_observation == self.observation_id else None
         snapshot_ready_ns = now_monotonic_ns()
@@ -1421,7 +1471,7 @@ class BrainSession:
         if provider_used.partition(":")[0] not in SUBSCRIPTION_ROUTES:
             self.privacy.record_egress(
                 provider=provider_used, redactions=redactions, frame_included=frame is not None,
-                target_app=self.target_app, char_count=len(full_prompt),
+                target_app=self.target_app, char_count=prompt_chars(self.router, full_prompt),
             )
 
         plan_ctx = {
@@ -1459,8 +1509,8 @@ class BrainSession:
             )
             results = []
         else:
-            if any(self.hides_control_name(cmd.element_ref) for cmd in commands):
-                task.status, task.summary = "blocked", SHARING_NEEDED
+            if any(self.hides_control_name(cmd.element_ref, provider_used) for cmd in commands):
+                task.status, task.summary = "blocked", self.sharing_needed(provider_used)
                 results = []
             else:
                 results = await self._execute_plan(task, commands, provider_used, trace_context=plan_ctx)
@@ -1648,6 +1698,8 @@ class CanopyBrainServer:
             "route_digest": digest,
             "capabilities": ["ax.elements", "ax.verify", "routines", "privacy.shield", "budget.guard"],
         }
+        if not session.decider_on_this_mac:
+            reply["checker_company"] = COMPANIES.get(vendor_of(session.decider.backend))
         requested = data.get("capabilities")
         if isinstance(requested, list) and "capture.invalidation" in requested:
             reply["capabilities"].append("capture.invalidation")
@@ -1724,6 +1776,7 @@ class CanopyBrainServer:
         preparation: asyncio.Task | None = None
         voice_query: str | None = None
         voice_ready: asyncio.Future[bool] | None = None
+        pending_text: Envelope | None = None
         voice_frame: int | None = None
         voice_frame_gen: int | None = None
         voice_requires_editor = False
@@ -1828,6 +1881,10 @@ class CanopyBrainServer:
                 or screen_binding != (session.active_app, session.scope_id, session.observed_window_id, session.bound_display_id)
             ):
                 await emit_hints_error("capture_blocked", "A current complete window observation is required.")
+                return
+            if data.get("allow_screen_frames") is True and not session.allowed_to_receive(
+                    vendor_of(str(data.get("provider") or DEFAULT_HINTS_PROVIDER)))[1]:
+                await emit_hints_error("capture_blocked", "Pictures of the window are not shared with this company.")
                 return
             if challenge_visible(session.elements) or session.has_secure_control():
                 await emit_hints_error("capture_blocked", "Cannot start realtime hints during secure input or challenge.")
@@ -1935,6 +1992,9 @@ class CanopyBrainServer:
             await emit("task.progress", dict(id=task.resume_id, steps=task.steps))
 
         async def run(text: str | None, *, resuming=False, saved=None) -> None:
+            nonlocal last_active_model
+            # Each new task starts at the primary on both ends of this connection.
+            last_active_model = None
             if task_events:
                 await emit("task.started", {"mode": session.mode.value, "target_app": session.active_app})
             try:
@@ -2018,7 +2078,7 @@ class CanopyBrainServer:
             # Reserve the worker during capture without blocking the socket reader.
             # Replacing speech, stopping or disconnecting cancels this same worker.
             nonlocal voice_query, voice_ready, voice_frame, voice_frame_gen, accept_screen, accept_screen_gen
-            nonlocal voice_requires_editor
+            nonlocal voice_requires_editor, pending_text
             voice_query = uuid.uuid4().hex
             voice_ready = asyncio.get_running_loop().create_future()
             voice_requires_editor = editor
@@ -2031,7 +2091,7 @@ class CanopyBrainServer:
             except TimeoutError:
                 valid = False
             finally:
-                voice_query = voice_ready = voice_frame = voice_frame_gen = None
+                voice_query = voice_ready = voice_frame = voice_frame_gen = pending_text = None
                 voice_requires_editor = False
                 accept_screen = False
                 accept_screen_gen = None
@@ -2306,10 +2366,14 @@ class CanopyBrainServer:
                             continue
                         if frame.kind == MediaKind.AUDIO_IN:
                             if voice and session.mic_authorized:
-                                if preparation and voice.damaged(frame.seq, frame.payload):
+                                damaged = voice.damaged(frame.seq, frame.payload)
+                                if preparation and damaged:
                                     await shutdown("live.stop", written_reply="Audio interrupted. Please repeat the request.")
                                 else:
+                                    was_discarding = voice.is_discarding
                                     voice.feed(frame.seq, frame.payload)
+                                    if damaged and not was_discarding:
+                                        await voice_feedback("Audio interrupted briefly. Please repeat if needed.")
                             elif hints and hints.config.allow_audio_input and session.mic_authorized:
                                 try:
                                     hints.push_audio(frame.payload, mic_authorized=True)
@@ -2323,6 +2387,7 @@ class CanopyBrainServer:
                         elif frame.kind == MediaKind.SCREEN_FRAME and accept_screen:
                             ingested = session.ingest_binary_frame(message, expected_generation=accept_screen_gen)
                             if (hints and hints.config.allow_screen_frames and session.screen_authorized
+                                    and session.allowed_to_receive(vendor_of(hints.config.provider))[1]
                                     and ingested.get("kind") == "screen_frame"):
                                 try:
                                     hints.push_frame(
@@ -2418,6 +2483,35 @@ class CanopyBrainServer:
                     voice.supersede()
                     if preparation and env.type in ("planner.model.switch", "ax.invalidated"):
                         await interrupt()
+                # A shared AX-only voice reply is not yet an observation. Keep it
+                # out of session state until the Mac has rechecked the window.
+                if env.type in ("ax.text.pending", "ax.text.confirm"):
+                    if (voice_ready is None or voice_ready.done() or voice_frame is not None
+                            or env.data.get("request_id") != voice_query):
+                        await emit("error", {"code": "unexpected_observation", "message": "No matching voice request"})
+                        continue
+                    if env.type == "ax.text.pending":
+                        if (pending_text is not None or env.data.get("screen_authorized") is not True
+                                or "frame_seq" in env.data or "cmd_id" in env.data):
+                            voice_ready.set_result(False)
+                        else:
+                            pending_text = env
+                        continue
+                    if pending_text is None or set(env.data) != {"request_id"}:
+                        voice_ready.set_result(False)
+                        continue
+                    env = replace(pending_text, type="ax.result")
+                    pending_text = None
+                elif (env.type == "ax.result" and voice_ready is not None and not voice_ready.done()
+                      and env.data.get("request_id") == voice_query):
+                    # A second reply cannot bypass the hold. Legacy clients may
+                    # still send unshared controls or pair a reply with a frame.
+                    shared_text = (env.data.get("frame_seq") is None
+                                   and env.data.get("screen_authorized", session.screen_authorized) is True
+                                   and SharingChoices.from_wire(env.data.get("sharing")).text)
+                    if pending_text is not None or shared_text:
+                        voice_ready.set_result(False)
+                        continue
                 if env.type in ("budget.recorded", "budget.refused"):
                     key = env.data.get("request_id")
                     pending = pending_spend.get(key) if isinstance(key, str) else None
@@ -2491,7 +2585,7 @@ class CanopyBrainServer:
                         accept_screen = False
                         session.invalidate_observation()
                         screen_binding = None
-                        if current_lesson and voice_ready and not voice_ready.done():
+                        if (current_lesson or pending_text is not None) and voice_ready and not voice_ready.done():
                             voice_ready.set_result(False)
                         if hints is not None:
                             await stop_hints("ax_invalidated")
@@ -2593,6 +2687,9 @@ class CanopyBrainServer:
                             await stop_hints("microphone_revoked")
                     if "screen_authorized" in env.data:
                         session.screen_authorized = env.data.get("screen_authorized") is True
+                    session.window_shared = env.data.get("window_shared") is True
+                    # Each observation carries the choices it was read under. Missing means off.
+                    session.sharing = SharingChoices.from_wire(env.data.get("sharing"))
                     bounds_raw = env.data.get("window_bounds")
                     bounds_tuple = (
                         tuple(float(v) for v in bounds_raw)
@@ -2645,6 +2742,9 @@ class CanopyBrainServer:
                     if hints is not None:
                         if held_flag or revoked_flag or session.has_secure_control() or challenge_visible(session.elements):
                             await stop_hints("capture_blocked")
+                        elif (hints.config.allow_screen_frames and screen_binding is not None
+                              and not session.allowed_to_receive(vendor_of(hints.config.provider))[1]):
+                            await stop_hints("sharing_off")
                         elif ((hints.config.allow_screen_frames and screen_binding is None)
                               or not hints.on_scope_change(observed, session.scope_id, win_id, disp_id)):
                             await stop_hints("scope_invalidated")

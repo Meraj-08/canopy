@@ -153,4 +153,50 @@ struct VoiceChoiceTests {
         #expect(!session.micEnabled)
         #expect(session.draft.text == "keep")
     }
+
+    @Test func microphoneSelectionPersistsAndReportsMissingDevice() throws {
+        let name = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+
+        var devices = [
+            VoiceInputDevice(id: "built-in-uid", name: "MacBook Pro Microphone"),
+            VoiceInputDevice(id: "usb-uid", name: "USB Desk Mic"),
+        ]
+        let choice = VoiceChoice(defaults: defaults, helper: nil, listMicrophones: { devices })
+        #expect(choice.availableMicrophones == devices)
+        #expect(choice.selectedMicrophoneUID == nil)
+        #expect(choice.activeMicrophoneTitle == "System default")
+        #expect(!choice.selectedMicrophoneMissing)
+        #expect(choice.microphoneStatusMessage.isEmpty)
+
+        choice.selectMicrophone("usb-uid")
+        #expect(choice.selectedMicrophoneUID == "usb-uid")
+        #expect(choice.activeMicrophoneTitle == "USB Desk Mic")
+        #expect(!choice.selectedMicrophoneMissing)
+        #expect(choice.microphoneStatusMessage.isEmpty)
+
+        // Simulate unplugged saved microphone and restart.
+        devices = [VoiceInputDevice(id: "built-in-uid", name: "MacBook Pro Microphone")]
+        let restored = VoiceChoice(defaults: defaults, helper: nil, listMicrophones: { devices })
+        #expect(restored.selectedMicrophoneUID == "usb-uid")
+        #expect(restored.selectedMicrophoneMissing)
+        #expect(restored.activeMicrophoneTitle == "USB Desk Mic (Unavailable)")
+        #expect(restored.microphoneStatusMessage.contains("USB Desk Mic"))
+        #expect(restored.microphoneStatusMessage.contains("unavailable"))
+
+        // Reconnecting clears the warning.
+        devices = [
+            VoiceInputDevice(id: "built-in-uid", name: "MacBook Pro Microphone"),
+            VoiceInputDevice(id: "usb-uid", name: "USB Desk Mic"),
+        ]
+        restored.refreshMicrophones()
+        #expect(!restored.selectedMicrophoneMissing)
+        #expect(restored.microphoneStatusMessage.isEmpty)
+
+        // Resetting to system default clears saved UID.
+        restored.selectMicrophone(nil)
+        #expect(restored.selectedMicrophoneUID == nil)
+        #expect(restored.activeMicrophoneTitle == "System default")
+    }
 }

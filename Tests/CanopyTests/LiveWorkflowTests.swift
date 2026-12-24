@@ -127,7 +127,13 @@ struct LiveWorkflowTests {
         #expect(all.components(separatedBy: "LiveSessionController(").count == 2)
         #expect(all.contains("LiveSessionController(preferences: preferences, modelExists: RetiredModels.exists)"))
         #expect(!all.contains(".sendCommand("))
-        let submitters = ["CanopyApp.swift", "WorkspaceView.swift", "CanopyHUD.swift", "Onboarding/OnboardingHost.swift"]
+        // The menu bar and command panel submit through ConnectedPanel. Onboarding keeps its own preview submit.
+        let submitters = ["WorkspaceView.swift", "CanopyHUD.swift", "Onboarding/OnboardingHost.swift",
+                          "Panel/ConnectedPanel.swift"]
+        #expect(sources["CanopyApp.swift"]?.contains(".submitDraft(") == false)
+        #expect(sources["CanopyApp.swift"]?.contains("openHistory: openHistory") == true)
+        #expect(sources["CanopyApp.swift"]?.contains("openHistory: openWorkspace") == false)
+        #expect(sources["CanopyAppDelegate.swift"]?.contains("self?.openHistory()") == true)
         #expect(all.components(separatedBy: ".submitDraft(").count == submitters.count + 1)
         for file in submitters {
             #expect(sources[file]?.components(separatedBy: ".submitDraft(").count == 2)
@@ -138,6 +144,7 @@ struct LiveWorkflowTests {
         let appNotesReview = try #require(sources["AppNotesReviewView.swift"])
         #expect(all.components(separatedBy: ".submitDraftWithAppNotes(").count == 2)
         #expect(appNotesReview.contains("Button(\"Send preview with selected notes\")"))
+        #expect(appNotesReview.contains("Your planner, including any allowed cloud fallback, can receive them."))
         #expect(appNotesReview.contains("session.submitDraftWithAppNotes(review, selected: editor.selected)"))
         let workspace = try #require(sources["WorkspaceView.swift"])
         #expect(workspace.contains("action: submitGoal"))

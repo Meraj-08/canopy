@@ -166,6 +166,43 @@ struct SettingsViewTests {
         }
     }
 
+    @Test func privacySwitchesSaveOnlyTheChangedChoiceAndReportFailedWrites() throws {
+        let domain = "SettingsSharing." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        var page = settings
+        page.localOnly = false
+        page.active = plan
+        page.alternative = SavedModel(id: key.id, name: key.name, recipient: .company("Google"))
+        page.readSharing(session.sharingChoices)
+        #expect(page.sharingSwitches && page.shareText.isEmpty && page.sharePictures.isEmpty)
+        var edited = page
+        edited.shareText.insert("OpenAI")
+        edited.sharePictures.insert("Google")
+        #expect(edited.saveSharing(changedFrom: page, session: session) == nil)
+        let restarted = LiveSessionController(defaults: defaults, foreground: { nil })
+        page.readSharing(restarted.sharingChoices)
+        #expect(page.shareText == ["OpenAI"] && page.sharePictures == ["Google"])
+        #expect(page.sharingDisclosure("OpenAI").contains("Screenshots stay on this Mac"))
+        #expect(page.sharingDisclosure("Google").contains("plus screenshots"))
+        edited.shareText.remove("OpenAI")
+        #expect(edited.saveSharing(changedFrom: page, session: session) == nil)
+        page.readSharing(session.sharingChoices)
+        #expect(page.shareText.isEmpty && page.sharePictures == ["Google"])
+        // A second writer makes the original session's settings stale.
+        let writer = LiveSessionController(defaults: defaults, foreground: { nil })
+        #expect(writer.setSharing(.notes, company: "Google", enabled: true))
+        edited.sharePictures.remove("Google")
+        let notice = edited.saveSharing(changedFrom: page, session: session)
+        #expect(notice?.contains("off until you quit") == true)
+        page.readSharing(session.sharingChoices)
+        #expect(page.sharePictures.isEmpty)
+        edited.shareText.insert("OpenAI")
+        #expect(edited.saveSharing(changedFrom: page, session: session) != nil)
+        #expect(!session.sharingChoices.allows(.text, company: "OpenAI"))
+    }
+
     @Test func sharingIsSeparateAndOffByDefault() {
         var data = settings
         #expect(data.localOnly && data.shareText.isEmpty && data.sharePictures.isEmpty)

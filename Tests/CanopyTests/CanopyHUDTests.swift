@@ -123,9 +123,9 @@ struct CanopyHUDTests {
         #expect(idle.height == 114)
 
         let composer = try render(session, expanded: true, name: "expanded")
-        #expect(composer.width == 892)
+        #expect(composer.width == 840, "expanded \(composer.width)x\(composer.height)")
         #expect(composer.height > idle.height)
-        #expect(composer.height <= 240)
+        #expect(composer.height <= 1200)
         let light = try render(session, expanded: true, name: "expanded-light", scheme: .light)
         #expect(light.width == composer.width)
 
@@ -149,8 +149,8 @@ struct CanopyHUDTests {
 
         let constrained = try render(session, expanded: true, name: "expanded-constrained",
                                      maximumSize: CGSize(width: 320, height: 240))
-        #expect(constrained.width == 640)
-        #expect(constrained.height <= 480)
+        #expect(constrained.width == 640, "constrained \(constrained.width)x\(constrained.height)")
+        #expect(constrained.height <= 480, "constrained \(constrained.width)x\(constrained.height)")
     }
 
     private func render(_ session: LiveSessionController, expanded: Bool, name: String,

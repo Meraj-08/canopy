@@ -1,0 +1,167 @@
+import CanopyBrainClient
+import Foundation
+
+/// Turning a choice on waits for the next task. Turning one off always applies at once,
+/// even when it could not be saved.
+struct SharingGate {
+    private var atTaskStart = SharingChoices()
+    private var withdrawn = SharingChoices()
+    private var reported = SharingChoices()
+    private var given = SharingChoices()
+
+    mutating func beginTask(saved: SharingChoices) {
+        atTaskStart = choices(saved: saved)
+        reported = SharingChoices()
+        given = SharingChoices()
+    }
+
+    /// The brain uses these choices until it gets another observation.
+    mutating func give(saved: SharingChoices) -> SharingChoices {
+        given = duringTask(saved: saved)
+        return given
+    }
+    func withdrawnSinceGiven(saved: SharingChoices) -> SharingChoices { given.subtracting(duringTask(saved: saved)) }
+
+    mutating func turn(_ kind: SharingKind, _ company: SharingCompany, on: Bool) {
+        withdrawn.set(kind, company, !on)
+    }
+
+    func choices(saved: SharingChoices) -> SharingChoices { saved.subtracting(withdrawn) }
+    func duringTask(saved: SharingChoices) -> SharingChoices { choices(saved: saved).intersection(atTaskStart) }
+    /// What this task could share when it started and no longer may. Each loss is returned once.
+    mutating func newlyLost(saved: SharingChoices) -> SharingChoices {
+        let lost = atTaskStart.subtracting(duringTask(saved: saved)).subtracting(reported)
+        reported = atTaskStart.subtracting(duringTask(saved: saved))
+        return lost
+    }
+}
+
+extension LiveSessionController {
+    /// Read again each time. Settings that are damaged, or changed by something else, count as off.
+    private var savedSharing: SharingChoices { preferences.effective.sharing ?? SharingChoices() }
+
+    /// The user's current choices, for Settings.
+    var sharingChoices: SharingChoices { sharingGate.choices(saved: savedSharing) }
+
+    /// What the current task may share. Never more than when it started.
+    var taskSharing: SharingChoices { sharingGate.duringTask(saved: savedSharing) }
+
+    func beginSharingForTask() {
+        guard !taskStarted else { return }
+        // The brain starts each task on the configured primary, even on a reused connection.
+        if let imageProvider, connectedProviders.first != imageProvider {
+            recordActiveProvider(imageProvider)
+        }
+        sharingGate.beginTask(saved: savedSharing)
+    }
+
+    /// False means the choice was not saved. Turning off still applies until Canopy quits.
+    @discardableResult
+    func setSharing(_ kind: SharingKind, company name: String, enabled: Bool) -> Bool {
+        guard let company = SharingCompany(name: name) else { return false }
+        if !enabled {
+            let wasOn = sharingChoices.allows(kind, company)
+            sharingGate.turn(kind, company, on: false)
+            if wasOn { sharingTurnedOff([company]) }
+        }
+        let saved = preferences.update {
+            var choices = $0.sharing ?? SharingChoices()
+            choices.set(kind, company, enabled)
+            $0.sharing = choices
+        }
+        if enabled && saved { sharingGate.turn(kind, company, on: true) }
+        objectWillChange.send()
+        return saved
+    }
+
+    /// Covers changes that did not come from setSharing, such as starting with fresh settings.
+    func savedSharingWillChange(from old: SharingChoices?, to next: SharingChoices?) {
+        let removed = (old ?? SharingChoices()).subtracting(next ?? SharingChoices())
+        sharingTurnedOff(removed.companies)
+    }
+
+    /// Catches a choice that something else turned off in the saved settings.
+    /// An observation that is about to be sent carries the current choices, so it needs no refresh.
+    func stopIfSharingWithdrawn(refresh: Bool = false) -> Bool {
+        sharingTurnedOff(sharingGate.newlyLost(saved: savedSharing).companies, refresh: refresh)
+    }
+
+    func sharingForBrain() -> SharingChoices { sharingGate.give(saved: savedSharing) }
+
+    /// Keep this observation's exact permissions across the socket suspension.
+    /// Another eligible recipient cannot authorize a withdrawn company's text.
+    func sendSharedVoiceText(on conn: BrainConnection, query: String,
+                             stage: @MainActor (SharingChoices) async throws -> Void,
+                             stillCurrent: @MainActor () -> Bool) async throws -> Bool {
+        let staged = sharingForBrain()
+        let generation = observationGeneration
+        return try await WindowFrameStream.sendVoiceText(
+            stage: { try await stage(staged) },
+            stillCurrent: {
+                guard connection === conn, generation == observationGeneration else { return false }
+                let validWindow = stillCurrent()
+                let withdrawn = staged.subtracting(taskSharing).companies
+                if let company = SharingCompany.allCases.first(where: withdrawn.contains) {
+                    emergencyStop(reason: "Pip stopped because sharing with \(company.name) was turned off", interrupted: true)
+                    return false
+                }
+                return validWindow
+            },
+            confirm: { try await conn.confirmVoiceText(query) }
+        )
+    }
+
+    /// A paid request may be waiting for this Mac's confirmation. The brain prepared it with the choices
+    /// it was last given, for any company, including one that only checks steps. All must still be on.
+    func stopIfBrainHasWithdrawnSharing() -> Bool {
+        let companies = sharingGate.withdrawnSinceGiven(saved: savedSharing).companies
+        guard let company = SharingCompany.allCases.first(where: companies.contains) else { return false }
+        emergencyStop(reason: "Pip stopped because sharing with \(company.name) was turned off", interrupted: true)
+        return true
+    }
+
+    /// True when the task or connection was ended.
+    @discardableResult
+    private func sharingTurnedOff(_ companies: Set<SharingCompany>, refresh: Bool = true) -> Bool {
+        guard !companies.isEmpty else { return false }
+        let routes = connectedProviders + preferences.value.providerChain.split(separator: ",").map(String.init)
+            + [preferredPlannerModel, plannerFallback, plannerSwitch.pending?.model].compactMap { $0?.providerSpec }
+        let recipients = routes.compactMap(SharingCompany.init(providerSpec:)) + [checkerCompany].compactMap { $0 }
+        guard let company = recipients.first(where: companies.contains)
+        else {
+            // The brain may use another company to check a step. Its last observation still carries the old choice.
+            if refresh { retireObservation() }
+            return false
+        }
+        if pausedTask != nil || isRunning || liveEnabled || connectionAttempt != nil {
+            emergencyStop(reason: "Pip stopped because you turned off sharing with \(company.name)")
+        } else if connection != nil {
+            detachSession()
+        } else {
+            return false
+        }
+        return true
+    }
+
+    private func retireObservation() {
+        guard taskStarted, let connection else { return }
+        Task {
+            do { try await connection.invalidateAXObservation() } catch {
+                guard self.connection === connection else { return }
+                emergencyStop(reason: "Pip stopped because it could not turn off sharing")
+            }
+        }
+    }
+
+    /// Only the selected model may receive a picture. With no model, nothing leaves this Mac.
+    var picturesAllowed: Bool {
+        guard let active = connectedProviders.first else { return true }
+        return active == imageProvider && taskSharing.allows(.pictures, providerSpec: active)
+    }
+
+    var textAllowed: Bool {
+        let choices = taskSharing
+        return connectedProviders.contains { choices.allows(.text, providerSpec: $0) }
+            || checkerCompany.map { choices.allows(.text, $0) } == true
+    }
+}
