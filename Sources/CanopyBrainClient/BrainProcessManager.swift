@@ -271,7 +271,12 @@ public actor BrainProcessManager {
         guard (1024...65535).contains(port) else {
             throw BrainProcessError.invalidPort(port)
         }
+        let hosted = selectsHostedAccount(providerChain)
+        if hosted && (!maxSpendUSD.isFinite || maxSpendUSD <= 0) {
+            throw HostedModelError.invalidSpendingLimit
+        }
         let effectiveCap = maxSpendUSD.isFinite && maxSpendUSD > 0 ? maxSpendUSD : 2.0
+        let capArgument = hosted ? String(effectiveCap) : String(format: "%.6f", effectiveCap)
         let executable: String
         if let pythonExecutable {
             let trimmed = pythonExecutable.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -295,7 +300,7 @@ public actor BrainProcessManager {
         var args = executable == "/usr/bin/env" ? ["python3"] : []
         args += ["-m", "canopy_brain.cli", "serve", "--host", host, "--port", "\(port)"]
         if !providerChain.isEmpty { args += ["--provider", providerChain] }
-        args += ["--max-cost", String(format: "%.6f", effectiveCap)]
+        args += ["--max-cost", capArgument]
         if localOnly {
             args.append("--local-only")
         }

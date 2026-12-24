@@ -128,19 +128,23 @@ public enum ModelReplyAccount: String, Sendable {
 }
 
 public enum HostedModelError: Error, Equatable {
-    case consentRequired, priceUnknown, keyRequired
+    case consentRequired, priceUnknown, keyRequired, invalidSpendingLimit
 }
 
 extension BrainProcessManager {
+    static func selectsHostedAccount(_ providerChain: String) -> Bool {
+        providerChain.split(separator: ",").contains { spec in
+            guard let model = PlannerModelSelection(providerSpec: String(spec)) else { return false }
+            return ["deepseek", "compatible"].contains(model.routeID)
+        }
+    }
+
     static func configureHostedAccount(in environment: inout [String: String], plan: BrainLaunchPlan,
                                        approved: HostedModel?, secrets: any SecretStoring) throws {
         let custom = ModelReplyAccount.compatible.rawValue
         let deepseek = ModelReplyAccount.deepseek.rawValue
         for key in [deepseek, custom, "CANOPY_COMPATIBLE_SERVER"] { environment[key] = nil }
-        let selected = plan.providerChain.split(separator: ",").contains { spec in
-            guard let model = PlannerModelSelection(providerSpec: String(spec)) else { return false }
-            return ["deepseek", "compatible"].contains(model.routeID)
-        }
+        let selected = selectsHostedAccount(plan.providerChain)
         guard selected || approved != nil else { return }
         for name in knownKeyEnvVars { environment[name] = nil }
         guard let approved, plan.providerChain == approved.selection.providerSpec,

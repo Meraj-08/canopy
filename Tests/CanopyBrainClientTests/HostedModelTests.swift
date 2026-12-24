@@ -3,6 +3,20 @@ import Testing
 @testable import CanopyBrainClient
 
 struct HostedModelTests {
+    @Test(arguments: ["deepseek:deepseek-flash", "compatible:chat"])
+    func hostedLaunchPreservesSpendingLimit(_ provider: String) throws {
+        for cap in [0.0, -1, .nan, .infinity, -.infinity] {
+            #expect(throws: HostedModelError.invalidSpendingLimit) {
+                _ = try BrainProcessManager.makeLaunchPlan(repoRoot: .temporaryDirectory,
+                    providerChain: provider, maxSpendUSD: cap, pythonExecutable: "/usr/bin/true")
+            }
+        }
+        let plan = try BrainProcessManager.makeLaunchPlan(repoRoot: .temporaryDirectory,
+            providerChain: provider, maxSpendUSD: 0.0000007, pythonExecutable: "/usr/bin/true")
+        let index = try #require(plan.arguments.firstIndex(of: "--max-cost"))
+        #expect(Double(plan.arguments[index + 1]) == plan.maxSpendUSD)
+    }
+
     @Test func rejectAmbiguousOrInsecureAddresses() {
         for address in ["http://example.org", "http://127.0.0.2", "https://user@example.org",
                         "https://example.org?key=bad", "https://example.org/#fragment", "https://example.org/../v1",
@@ -27,7 +41,7 @@ struct HostedModelTests {
         let store = InMemorySecretStore()
         try store.setSecret("fixture", for: a.keychainAccount)
         let plan = try BrainProcessManager.makeLaunchPlan(repoRoot: .temporaryDirectory,
-            providerChain: a.selection.providerSpec, pythonExecutable: "/usr/bin/true")
+            providerChain: a.selection.providerSpec, localOnly: false, pythonExecutable: "/usr/bin/true")
         var env = ["DEEPSEEK_API_KEY": "ignored", "CANOPY_COMPATIBLE_API_KEY": "ignored"]
         func prepare(_ approved: HostedModel?) throws {
             try BrainProcessManager.configureHostedAccount(in: &env, plan: plan, approved: approved, secrets: store)
