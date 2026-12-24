@@ -259,7 +259,12 @@ struct LiveSessionRuntimeTests {
         #expect(submitted != DesktopTarget(pid: 101, bundle: "other.app", window: a))
     }
 
-    @Test func pairedTaskObservationRefusesALostWindowBinding() async throws {
+    enum WindowLoss: Sendable, CaseIterable {
+        case windowClosed, focusChanged
+    }
+
+    @Test(arguments: WindowLoss.allCases)
+    func pairedTaskObservationRefusesAfterPostActionWindowLoss(_ loss: WindowLoss) async throws {
         let defaults = settings
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer {
@@ -271,7 +276,8 @@ struct LiveSessionRuntimeTests {
             Issue.record("Could not create a task grant")
             return
         }
-        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        var foreground: DesktopTarget?
+        let session = LiveSessionController(defaults: defaults, foreground: { foreground })
         #expect(session.preferences.update { $0.localOnly = false })
         let authority = LiveExecutionAuthority(mode: .dryRun)
         #expect(authority.admit(detector: nil))
@@ -290,9 +296,26 @@ struct LiveSessionRuntimeTests {
         let reply = try await observe()
         #expect(reply.isCurrent())
 
-        session.boundTarget = try #require(DesktopTarget(pid: 101, bundle: "example.app",
-                                                         window: AXUIElementCreateApplication(101)))
-        session.boundTarget = nil
+        // The closed target's synthetic PID has no running app. In the focus
+        // case the same app identity now points at a different AX window.
+        let pid = pid_t.max
+        let target = try #require(DesktopTarget(pid: pid, bundle: "example.app",
+                                                window: AXUIElementCreateApplication(pid)))
+        let otherWindow = try #require(DesktopTarget(pid: pid, bundle: target.bundle,
+                                                     window: AXUIElementCreateSystemWide()))
+        session.boundTarget = target
+        foreground = loss == .focusChanged ? otherWindow : target
+        let connection = BrainConnection(authority: authority)
+        session.connection = connection
+        session.executor = DesktopActionExecutor(ownerToken: "fixture", authority: authority)
+
+        // The disconnected fixture reaches the empty AX send after clearing
+        // the binding, without sending traffic or needing a live window.
+        await #expect(throws: BrainProtocolError.invalidEnvelope("Not connected")) {
+            try await session.observeTarget(on: connection, target: target, after: "action")
+        }
+        #expect(session.boundTarget == nil)
+        #expect(session.isRunning && session.taskStarted && authority.isActive)
         #expect(!reply.isCurrent())
         await #expect(throws: PairedObservationRefusal.taskUnavailable) { try await observe() }
     }
