@@ -111,8 +111,9 @@ def judge(key, row, after=None):
     if interrupt:
         d, i, r, c = (row[k] for k in ("dispatch_ms", "interrupt_ms", "released_ms", "redirect_ms"))
         # Zero is reserved for a confirmed absent dispatch, null means unknown.
-        release_confirmed = i is not None and r is not None and elapsed is not None and i <= r <= elapsed
-        ordered = release_confirmed
+        # Observation continues through quiescence after the response clock stops.
+        release_confirmed = i is not None and r is not None and i <= r
+        ordered = release_confirmed and elapsed is not None and i <= elapsed
         if d is None or c is None:
             known = False
         if unsubmitted:

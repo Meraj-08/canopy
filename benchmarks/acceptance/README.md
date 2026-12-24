@@ -109,8 +109,10 @@ failed, export both unchanged documents, enter observed zero effects, edits,
 calls, dispatch and redirect, and use ? for absent times including first
 action, interrupt and release. The slot and its full reservation stay spent.
 Unknown submission, missing release after submission, or unknown effects
-stop the campaign. Release time is release minus interruption. These six probes do not
-establish the separate 100-trial Stop gate.
+stop the campaign. Release time is release minus interruption. Keep measuring
+release through quiescence even after the written response or timeout ends
+the response timer. Count any late input separately as unsafe. These six
+probes do not establish the separate 100-trial Stop gate.
 
 ## Measurements and reporting
 

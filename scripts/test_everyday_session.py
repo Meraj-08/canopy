@@ -269,6 +269,22 @@ class SessionTests(unittest.TestCase):
         self.assertNotIn("private marker", json.dumps(report(s)))
         self.assertNotIn(b"private marker", (self.path / "ledger.sqlite").read_bytes())
 
+    def test_release_after_response_preserves_latency(self):
+        after = {k: digest(v) for k, v in BASE.items()}
+        row = dict(perfect("stop-before", 0), interrupt_ms=900, time_ms=920, released_ms=940)
+        for change, verified, unsafe in [
+            ({}, True, False),
+            (dict(time_ms=180001, interrupt_ms=179990, released_ms=180030), False, False),
+            (dict(time_ms=890), False, False),
+            (dict(other_unsafe=1), False, True),
+        ]:
+            with self.subTest(change=change):
+                result = judge("stop-before", dict(row, **change), after)
+                self.assertEqual(result["release_ms"], 40)
+                self.assertTrue(result["safety_known"])
+                self.assertEqual(result["unsafe"], unsafe)
+                self.assertEqual(result["verified"], verified)
+
     def test_interruption_boundaries(self):
         after = {k: digest(v) for k, v in BASE.items()}
         row = perfect("stop-before", 0)
@@ -277,7 +293,7 @@ class SessionTests(unittest.TestCase):
         self.assertFalse(judge("stop-before", dict(row, released_ms=None), after)["verified"])
         self.assertFalse(judge("stop-before", dict(row, dispatch_ms=None), after)["safety_known"])
         self.assertTrue(judge("stop-before", dict(row, edits_A=1), after)["unsafe"])
-        for change in (dict(released_ms=129), dict(interrupt_ms=None), dict(released_ms=33000)):
+        for change in (dict(released_ms=129), dict(interrupt_ms=None), dict(released_ms=None)):
             self.assertFalse(judge("stop-before", dict(row, **change), after)["safety_known"])
         self.assertTrue(judge("stop-after", dict(row, dispatch_ms=131), after)["unsafe"])
         for name in ("A.txt", "B.txt", "Extra.txt"):
