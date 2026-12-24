@@ -74,7 +74,7 @@ struct AssistantDispatchTests {
             var withheld = false
             for await event in events {
                 if case .taskUpdated(let status, let summary) = event.lifecycleEvent {
-                    withheld = status == "blocked" && summary.contains("private")
+                    withheld = status == "blocked" && summary.contains("may contain a code or secret")
                     break
                 }
             }

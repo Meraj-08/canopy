@@ -36,6 +36,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(describe(self.s, [], "inspect"))
             result = await self.s.run_task("Inspect this page")
             self.assertEqual(result["task"]["status"], "blocked")
+            self.assertIn("may contain a code or secret", result["task"]["summary"])
             self.s.router.stream_plan.assert_not_called()
             self.s.update_elements([field(secure=True), field(2)])
             self.assertIsNotNone(describe(self.s, [], "inspect"))

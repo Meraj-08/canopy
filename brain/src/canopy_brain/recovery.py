@@ -155,7 +155,7 @@ def _document_editor(session: BrainSession) -> tuple[int, int | None, str | None
 
 
 SHARING_NEEDED = "Pip needs window sharing to read the control names for this step. Turn on window sharing and try again."
-PRIVATE_WINDOW = "Pip withheld this window because it may contain private information."
+PRIVATE_WINDOW = "This window may contain a code or secret. Pip kept it private. Close it or move it out of view, then try again."
 
 
 def private_window(session: BrainSession, feedback=()) -> bool:

@@ -1463,8 +1463,10 @@ final class LiveSessionController: ObservableObject {
                 try? await conn.sendObservationHeld(generation: held, reason: reason, scopeBundle: observation.bundleID)
             }
             if connection === conn, observationID == observationGeneration {
-                emergencyStop(reason: "Window unavailable or unsafe to share. Check the window and share again.",
-                              interrupted: true)
+                let message = observation.elements.contains { $0.role == "CanopyPrivateWindow" }
+                    ? "This window may contain a code or secret. Pip kept it private. Close it or move it out of view, then try again."
+                    : "Window unavailable or unsafe to share. Check the window and share again."
+                emergencyStop(reason: message, interrupted: true)
             }
             throw CancellationError()
         }
