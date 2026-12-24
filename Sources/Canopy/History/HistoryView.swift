@@ -20,8 +20,8 @@ struct HistoryView: View {
         .frame(width: Theme.Size.history.width, height: Theme.Size.history.height)
         .background(Color.canopyCanvas)
         .task { await model.open() }
-        .confirmationDialog(HistoryModel.clearQuestion, isPresented: $model.confirmClear, titleVisibility: .visible) {
-            Button("Delete all", role: .destructive) { model.clearAll() }
+        .confirmationDialog(model.clearPrompt, isPresented: $model.confirmClear, titleVisibility: .visible) {
+            Button(model.isPrivate ? "Forget them" : "Delete all", role: .destructive) { model.clearAll() }
             Button("Cancel", role: .cancel) {}
         }
         .confirmationDialog("Delete this task? This can’t be undone.",
@@ -36,8 +36,8 @@ struct HistoryView: View {
             Button("Fill it in") { model.confirmReuse() }
             Button("Cancel", role: .cancel) {}
         }
-        .confirmationDialog("Delete the record of what Pip couldn’t confirm? You won’t be able to check it afterwards.", isPresented: $model.confirmRemoveKept, titleVisibility: .visible) {
-            Button("Delete the record", role: .destructive) { model.removeKeptRecords() }
+        .confirmationDialog(model.removalQuestion, isPresented: $model.confirmRemoveKept, titleVisibility: .visible) {
+            Button("Delete", role: .destructive) { model.removeKeptRecords() }
             Button("Keep them", role: .cancel) {}
         }
     }
@@ -76,11 +76,17 @@ struct HistoryView: View {
                 .padding(.horizontal, Theme.Space.s)
             }
 
-            Button("Clear history…") { model.confirmClear = true }
-                .buttonStyle(.canopyQuiet)
-                .disabled(model.isEmpty && model.unresolvedCount == 0)
-                .padding(.horizontal, Theme.Space.m)
-                .padding(.bottom, Theme.Space.m)
+            VStack(alignment: .leading, spacing: 2) {
+                Button(model.clearLabel) { model.beginClear() }
+                    .buttonStyle(.canopyQuiet)
+                    .disabled(!model.canClear)
+                if !model.canChange {
+                    Text("Stop the task first").font(.canopyCallout).foregroundStyle(Color.canopyTextSecondary)
+                        .padding(.leading, Theme.Space.s)
+                }
+            }
+            .padding(.horizontal, Theme.Space.m)
+            .padding(.bottom, Theme.Space.m)
         }
     }
 
@@ -96,7 +102,11 @@ struct HistoryView: View {
                 HStack(spacing: Theme.Space.s) {
                     Text(rowDetail(task)).font(.canopyCallout).foregroundStyle(Color.canopyTextSecondary).lineLimit(1)
                     Spacer(minLength: 0)
-                    if let entry = task.entries.last { HistoryStatus.tag(for: entry.status) }
+                    if let entry = task.entries.last { HistoryStatus.tag(for: entry) }
+                }
+                if let snippet = model.matchSnippet(for: task) {
+                    Text(snippet).font(.canopyCallout).foregroundStyle(Color.canopyTextSecondary)
+                        .lineLimit(2).multilineTextAlignment(.leading)
                 }
                 if model.isPrivate {
                     Label("Private task · Not saved", systemImage: "lock")
@@ -116,7 +126,6 @@ struct HistoryView: View {
 
     private func rowDetail(_ task: Conversation) -> String {
         task.entries.last?.target ?? ""
-
     }
 
     // MARK: Right
@@ -128,15 +137,19 @@ struct HistoryView: View {
                 .font(.canopyBody)
                 .foregroundStyle(Color.canopyTextSecondary)
         case .unreadable:
-            EmptyState("Canopy couldn’t read your history", message: "Nothing was deleted. You can try again, look at the file, or clear history to start fresh.") {
-                Image(systemName: "exclamationmark.triangle").font(.system(size: 34)).foregroundStyle(Color.canopyCaution)
-            } actions: {
-                HStack(spacing: Theme.Space.s) {
-                    if model.canRetry { Button("Try again") { model.retry() }.buttonStyle(.canopyPrimary) }
-                    Button("Show in Finder") { model.showInFinder() }.buttonStyle(.canopySecondary)
-                    Button("Clear history…") { model.confirmClear = true }.buttonStyle(.canopyDanger)
+            VStack {
+                banners
+                EmptyState("Canopy couldn’t read your history", message: "Nothing was deleted. You can try again, look at the file, or clear history to start fresh.") {
+                    Image(systemName: "exclamationmark.triangle").font(.system(size: 34)).foregroundStyle(Color.canopyCaution)
+                } actions: {
+                    HStack(spacing: Theme.Space.s) {
+                        if model.canRetry { Button("Try again") { model.retry() }.buttonStyle(.canopyPrimary) }
+                        Button("Show in Finder") { model.showInFinder() }.buttonStyle(.canopySecondary)
+                        Button("Clear history…") { model.beginClear() }.buttonStyle(.canopyDanger).disabled(!model.canClear)
+                    }
                 }
             }
+            .padding(Theme.Space.l)
         case .ready:
             VStack(alignment: .leading, spacing: Theme.Space.m) {
                 banners
@@ -146,9 +159,11 @@ struct HistoryView: View {
                     EmptyState("No tasks found", message: "Nothing matches “\(model.query)”.") {
                         Image(systemName: "magnifyingglass").font(.system(size: 34)).foregroundStyle(Color.canopyTextTertiary)
                     } actions: { EmptyView() }
+                } else if model.recordsProblem != nil {
+                    Button("Try again") { model.refresh() }.buttonStyle(.canopySecondary)
                 } else {
                     EmptyState("Nothing here yet", message: model.isPrivate
-                               ? "Private tasks aren’t saved, so they won’t show up here."
+                               ? "Private tasks appear here until you leave private mode."
                                : "Tasks you run will show up here.") {
                         Image(systemName: "clock.arrow.circlepath").font(.system(size: 34)).foregroundStyle(Color.canopyTextTertiary)
                     } actions: { EmptyView() }
@@ -167,39 +182,44 @@ struct HistoryView: View {
         }
         if let warning = model.unresolvedWarning {
             MessageCard(message: warning, tone: .caution)
-            if model.hasKeptRecords {
-                Button("Delete the record…") { model.confirmRemoveKept = true }.buttonStyle(.canopyQuiet)
+            if !model.bannerRecords.isEmpty {
+                Button(model.removeRecordsLabel) { model.beginRemovingRecords() }.buttonStyle(.canopyQuiet).disabled(!model.canClear)
             }
-        } else if let notice = model.notice {
-            MessageCard(message: notice, tone: .caution)
+        }
+        if let problem = model.problem {
+            MessageCard(message: problem, tone: .danger)
+        }
+        if let note = model.recordsProblem {
+            MessageCard(message: note, tone: .caution)
+        }
+        if let notice = model.notice {
+            MessageCard(message: notice, tone: .accent)
         }
     }
 
     private func taskDetail(_ task: Conversation) -> some View {
-        VStack(alignment: .leading, spacing: Theme.Space.l) {
-            VStack(alignment: .leading, spacing: Theme.Space.s) {
-                HStack(spacing: Theme.Space.s) {
-                    if let entry = task.entries.last { HistoryStatus.tag(for: entry.status) }
-                    if model.isPrivate {
-                        Tag("Private task", tone: .neutral, symbol: "lock")
-                        Tag("Not saved", tone: .neutral)
-                    }
-                    Text(headerLine(task)).font(.canopyCallout).foregroundStyle(Color.canopyTextSecondary)
+        let heading = model.heading(for: task)
+        return VStack(alignment: .leading, spacing: Theme.Space.l) {
+            HStack(spacing: Theme.Space.s) {
+                if let entry = task.entries.last { HistoryStatus.tag(for: entry) }
+                if model.isPrivate {
+                    Tag("Private task", tone: .neutral, symbol: "lock")
+                    Tag("Not saved", tone: .neutral)
                 }
-                Text(task.title)
-                    .font(.canopyTitle)
-                    .foregroundStyle(Color.canopyText)
-                    .lineLimit(3)
-                    .fixedSize(horizontal: false, vertical: true)
+                Text(headerLine(task)).font(.canopyCallout).foregroundStyle(Color.canopyTextSecondary)
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: Theme.Space.l) {
-                    ForEach(task.entries) { entry in entryCards(entry, showRequest: task.entries.count > 1) }
+                    Text(heading)
+                        .font(.canopyTitle)
+                        .foregroundStyle(Color.canopyText)
+                        .fixedSize(horizontal: false, vertical: true)
+                    ForEach(task.entries) { entry in entryCards(entry, showRequest: task.entries.count > 1 || entry.goal != heading) }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             HStack(spacing: Theme.Space.s) {
-                Button("Delete") { model.delete(task) }.buttonStyle(.canopyDanger)
+                Button("Delete") { model.delete(task) }.buttonStyle(.canopyDanger).disabled(!model.canChange)
                 Spacer()
                 Button(model.copied ? "Copied" : "Copy") {
                     NSPasteboard.general.clearContents()
@@ -207,7 +227,9 @@ struct HistoryView: View {
                     model.copied = true
                 }
                 .buttonStyle(.canopySecondary)
-                Button("Do this again") { model.doAgain(task) }.buttonStyle(.canopyPrimary)
+                if model.canReuse(task) {
+                    Button("Do this again") { model.doAgain(task) }.buttonStyle(.canopyPrimary)
+                }
             }
         }
         .onChange(of: task.id) { model.copied = false }
@@ -272,8 +294,16 @@ enum HistoryStatus {
         }
     }
 
-    static func tag(for status: ConversationEntry.Status) -> Tag {
-        Tag(label(for: status), tone: tone(for: status))
+    /// The one place that decides how a task ended: completed only when no step is unsure or unchecked.
+    static func effective(_ entry: ConversationEntry) -> ConversationEntry.Status {
+        guard entry.status == .completed else { return entry.status }
+        let unsure = entry.steps.contains { $0.verification != .verified }
+        return unsure ? .uncertain : .completed
+    }
+
+    @MainActor static func tag(for entry: ConversationEntry) -> Tag {
+        let status = effective(entry)
+        return Tag(label(for: status), tone: tone(for: status))
     }
 
     static func mark(for verification: ConversationStep.Verification) -> StepMark {

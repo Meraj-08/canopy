@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import CanopyEngine
 import Foundation
 import SwiftUI
@@ -30,13 +31,14 @@ struct HistoryTests {
 
     private func kit(clock: Date? = nil) -> Kit {
         let folder = folder()
+        try! FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let file = folder.appendingPathComponent("Conversations/history.json")
         let archiveFolder = folder.appendingPathComponent("Receipts")
         let time = clock ?? noon
         let store = ConversationStore(fileURL: file, now: { time })
         let archive = ReceiptArchive(directory: archiveFolder)
         let center = NotificationCenter()
-        let model = HistoryModel(store: store, archive: archive, now: { time }, calendar: calendar, center: center)
+        let model = HistoryModel(store: store, archive: archive, now: { time }, calendar: calendar, center: center, historyFileURL: file)
         return Kit(folder: folder, file: file, archiveFolder: archiveFolder, store: store, archive: archive,
                    model: model, center: center)
     }
@@ -44,12 +46,12 @@ struct HistoryTests {
     @discardableResult
     private func addTask(_ store: ConversationStore, _ goal: String, status: ConversationEntry.Status = .completed,
                          reply: String? = "Done.", target: String? = "Notes",
-                         steps: [ConversationStep] = []) -> UUID {
+                         steps: [ConversationStep] = [], receiptID: UUID? = nil) -> UUID {
         store.newConversation()
         let id = store.begin(goal: goal, target: target, mode: "Act")!
         if let reply { store.recordReply(reply, for: id) }
         for step in steps { store.recordStep(step, for: id) }
-        store.finish(id, status: status)
+        store.finish(id, status: status, receiptID: receiptID?.uuidString)
         return id
     }
 
@@ -141,15 +143,16 @@ struct HistoryTests {
         addTask(kit.store, "Saved task")
         try kit.archive.append(receipt())
         var heard = 0
-        let token = kit.center.addObserver(forName: .runHistoryCleared, object: nil, queue: nil) { _ in heard += 1 }
-        defer { kit.center.removeObserver(token) }
+        let token = kit.center.publisher(for: .runHistoryCleared).sink { _ in heard += 1 }
+        defer { token.cancel() }
         kit.model.refresh()
 
+        kit.model.beginClear()
         kit.model.clearAll()
         #expect(!FileManager.default.fileExists(atPath: kit.file.path))
         #expect(try kit.archive.list().isEmpty)
         #expect(!FileManager.default.fileExists(atPath: kit.archiveFolder.appendingPathComponent("receipts.json").path))
-        #expect(kit.model.isEmpty && kit.model.notice == nil && heard == 1)
+        #expect(kit.model.isEmpty && kit.model.notice == "Everything was deleted." && kit.model.problem == nil && heard == 1)
         #expect(ConversationStore(fileURL: kit.file).conversations.isEmpty)
     }
 
@@ -160,11 +163,12 @@ struct HistoryTests {
         try kit.archive.recordUnresolved(UnresolvedEffectRecord(
             id: "e1", effectID: "effect-1", attemptID: "attempt-1", certainty: .possiblySent, reason: "timeout"))
         kit.model.refresh()
-        #expect(kit.model.unresolvedCount == 1 && kit.model.unresolvedWarning != nil)
+        #expect(kit.model.records?.count == 1)
+        kit.model.beginClear()
         kit.model.clearAll()
         #expect(kit.model.isEmpty)
-        #expect(kit.model.unresolvedCount == 1)
-        #expect(kit.model.unresolvedWarning == "Pip couldn’t confirm 1 step. It may have changed something. Check it before deleting this record.")
+        #expect(kit.model.records?.count == 1)
+        #expect(kit.model.unresolvedWarning == "Pip couldn’t confirm 1 step from earlier tasks. It may have changed something. Check it before deleting this record.")
         #expect(try kit.archive.unresolvedEffects().count == 1)
     }
 
@@ -175,12 +179,15 @@ struct HistoryTests {
         try kit.archive.recordUnresolved(UnresolvedEffectRecord(
             id: "e1", effectID: "effect-1", attemptID: "attempt-1", certainty: .possiblySent, reason: "timeout"))
         kit.model.refresh()
+        kit.model.beginClear()
         kit.model.clearAll()
-        #expect(kit.model.hasKeptRecords)
+        kit.model.beginRemovingRecords()
+        #expect(kit.model.confirmRemoveKept && kit.model.pendingRemoval.count == 1)
         try kit.archive.recordUnresolved(UnresolvedEffectRecord(
             id: "e2", effectID: "effect-2", attemptID: "attempt-2", certainty: .possiblySent, reason: "later"))
         kit.model.removeKeptRecords()
         #expect(try kit.archive.unresolvedEffects().map(\.effectID) == ["effect-2"])
+        #expect(kit.model.notice == "Deleted the record.")
     }
 
     @Test func deletingOneTaskLeavesTheRest() {
@@ -203,7 +210,7 @@ struct HistoryTests {
         addTask(kit.store, "Make a list", reply: "Here it is.")
         kit.model.refresh()
         var filled = [String]()
-        kit.model.onReuse = { filled.append($0) }
+        kit.model.onReuse = { text, _ in filled.append(text) }
         let task = kit.model.visibleTasks[0]
         kit.model.doAgain(task)
         #expect(filled == ["Make a list"])
@@ -217,7 +224,7 @@ struct HistoryTests {
         addTask(kit.store, "Stopped one", status: .stopped)
         kit.model.refresh()
         var filled = [String]()
-        kit.model.onReuse = { filled.append($0) }
+        kit.model.onReuse = { text, _ in filled.append(text) }
         for task in kit.model.visibleTasks {
             kit.model.doAgain(task)
             #expect(kit.model.reuseCandidate?.id == task.id && filled.isEmpty)
@@ -226,6 +233,202 @@ struct HistoryTests {
         kit.model.doAgain(kit.model.visibleTasks[0])
         kit.model.confirmReuse()
         #expect(filled.count == 1)
+    }
+
+    private func step(_ id: String, _ verification: ConversationStep.Verification) -> ConversationStep {
+        ConversationStep(id: id, summary: "Step \(id)", verification: verification)
+    }
+
+    private func record(_ id: String, receipt: UUID? = nil) -> UnresolvedEffectRecord {
+        UnresolvedEffectRecord(id: id, effectID: "effect-\(id)", attemptID: "attempt-\(id)", receiptID: receipt,
+                               certainty: .possiblySent, reason: "timeout")
+    }
+
+    @Test func statusFollowsStepEvidenceEverywhere() {
+        let kit = kit()
+        defer { try? FileManager.default.removeItem(at: kit.folder) }
+        let table: [(ConversationEntry.Status, [ConversationStep.Verification], ConversationEntry.Status)] = [
+            (.completed, [], .completed),
+            (.completed, [.verified, .verified], .completed),
+            (.completed, [.verified, .uncertain], .uncertain),
+            (.completed, [.refused], .uncertain),
+            (.completed, [.pending], .uncertain),
+            (.stopped, [.verified], .stopped),
+            (.uncertain, [.verified], .uncertain),
+        ]
+        for (index, row) in table.enumerated() {
+            addTask(kit.store, "Task \(index)", status: row.0,
+                    steps: row.1.enumerated().map { step("\(index)-\($0.offset)", $0.element) })
+        }
+        kit.model.query = "Completed"
+        #expect(Set(kit.model.visibleTasks.map(\.title)) == ["Task 0", "Task 1"])
+        for task in kit.store.conversations {
+            let index = Int(task.title.dropFirst(5))!
+            let entry = task.entries[0]
+            #expect(HistoryStatus.effective(entry) == table[index].2, "row \(index)")
+        }
+    }
+
+    @Test func browsingNeverTouchesTheSession() {
+        let kit = kit()
+        defer { try? FileManager.default.removeItem(at: kit.folder) }
+        addTask(kit.store, "First")
+        addTask(kit.store, "Second")
+        var changes = 0
+        kit.store.onSelectionChange = { changes += 1 }
+        let before = kit.store.selectedID
+        kit.model.refresh()
+        kit.model.select(kit.model.visibleTasks.last!.id)
+        kit.model.query = "First"
+        #expect(kit.model.selected?.title == "First")
+        kit.model.query = ""
+        #expect(changes == 0 && kit.store.selectedID == before)
+        #expect(ConversationStore(fileURL: kit.file).selectedID == before)
+    }
+
+    @Test func clearIsAllOrNothingWhileATaskRunsAndRechecksAtConfirm() throws {
+        let kit = kit()
+        defer { try? FileManager.default.removeItem(at: kit.folder) }
+        addTask(kit.store, "Saved task")
+        try kit.archive.append(receipt())
+        var heard = 0
+        let token = kit.center.publisher(for: .runHistoryCleared).sink { _ in heard += 1 }
+        defer { token.cancel() }
+        kit.model.refresh()
+        #expect(kit.model.canChange)
+        kit.model.beginClear()
+        kit.store.canChangeSelection = { false }
+        #expect(!kit.model.canChange)
+        kit.model.clearAll()
+        #expect(kit.model.problem == HistoryModel.runningText)
+        #expect(!kit.model.isEmpty && heard == 0)
+        #expect(try kit.archive.list().count == 1)
+        #expect(FileManager.default.fileExists(atPath: kit.file.path))
+        kit.store.canChangeSelection = { true }
+        kit.model.beginClear()
+        kit.model.clearAll()
+        #expect(kit.model.isEmpty && heard == 1 && kit.model.problem == nil)
+    }
+
+    @Test func privateWindowOnlyTouchesWhatItShows() throws {
+        let kit = kit()
+        defer { try? FileManager.default.removeItem(at: kit.folder) }
+        addTask(kit.store, "Saved task")
+        try kit.archive.recordUnresolved(record("e1"))
+        kit.store.setPrivate(true)
+        addTask(kit.store, "Secret errand")
+        var heard = 0
+        let token = kit.center.publisher(for: .runHistoryCleared).sink { _ in heard += 1 }
+        defer { token.cancel() }
+        kit.model.refresh()
+        #expect(kit.model.bannerRecords.isEmpty && kit.model.unresolvedWarning == nil)
+        #expect(kit.model.clearLabel == "Forget these private tasks…")
+        #expect(kit.model.clearPrompt.contains("Saved history isn’t touched"))
+        kit.model.beginClear()
+        kit.model.clearAll()
+        #expect(kit.model.isEmpty && heard == 0)
+        #expect(try kit.archive.unresolvedEffects().count == 1)
+        kit.store.setPrivate(false)
+        #expect(ConversationStore(fileURL: kit.file).conversations.map(\.title) == ["Saved task"])
+    }
+
+    @Test func recordsTiedToTheShownTaskAreTheOnlyOnesOffered() throws {
+        let kit = kit()
+        defer { try? FileManager.default.removeItem(at: kit.folder) }
+        let receiptID = UUID()
+        addTask(kit.store, "Rename it", status: .uncertain, receiptID: receiptID)
+        try kit.archive.recordUnresolved(record("mine", receipt: receiptID))
+        try kit.archive.recordUnresolved(record("other"))
+        kit.model.refresh()
+        #expect(kit.model.bannerRecords.map(\.id) == ["mine"])
+        #expect(kit.model.unresolvedWarning?.contains("in this task") == true)
+        kit.model.beginRemovingRecords()
+        #expect(kit.model.removalQuestion.hasPrefix("Delete the record of steps"))
+        kit.model.removeKeptRecords()
+        #expect(try kit.archive.unresolvedEffects().map(\.id) == ["other"])
+    }
+
+    @Test func removalSaysWhenFewerWereRemovedThanShown() throws {
+        let kit = kit()
+        defer { try? FileManager.default.removeItem(at: kit.folder) }
+        try kit.archive.recordUnresolved(record("a"))
+        kit.model.refresh()
+        kit.model.beginRemovingRecords()
+        try kit.archive.reconcile(effectID: "effect-a", certainty: .notSent, reason: "checked")
+        kit.model.removeKeptRecords()
+        #expect(kit.model.notice == "Deleted 0 of 1 records. The rest had already changed.")
+    }
+
+    @Test func openingHistoryNeverRewritesTheRecords() throws {
+        let kit = kit()
+        defer { try? FileManager.default.removeItem(at: kit.folder) }
+        try kit.archive.append(receipt())
+        let path = kit.archiveFolder.appendingPathComponent("receipts.json")
+        let handle = try FileHandle(forWritingTo: path)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data("not a record\n".utf8))
+        try handle.close()
+        let files = try FileManager.default.contentsOfDirectory(atPath: kit.archiveFolder.path).sorted()
+        let before = try Data(contentsOf: path)
+        kit.model.refresh()
+        #expect(kit.model.recordsProblem?.contains("damaged") == true)
+        #expect(try Data(contentsOf: path) == before)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: kit.archiveFolder.path).sorted() == files)
+    }
+
+    @Test func reuseNeedsAHostAndPassesPrivacyAlong() {
+        let kit = kit()
+        defer { try? FileManager.default.removeItem(at: kit.folder) }
+        kit.store.setPrivate(true)
+        addTask(kit.store, "Secret errand")
+        kit.model.refresh()
+        let task = kit.model.visibleTasks[0]
+        #expect(!kit.model.canReuse(task))
+        var heard = [(String, Bool)]()
+        kit.model.onReuse = { heard.append(($0, $1)) }
+        #expect(kit.model.canReuse(task))
+        kit.model.doAgain(task)
+        #expect(heard.count == 1 && heard[0].0 == "Secret errand" && heard[0].1)
+        kit.store.canChangeSelection = { false }
+        #expect(!kit.model.canReuse(task))
+    }
+
+    @Test func searchHitsShowTheMatchedPart() {
+        let kit = kit()
+        defer { try? FileManager.default.removeItem(at: kit.folder) }
+        addTask(kit.store, "Tidy up", reply: "I moved the invoice into the Finance folder.")
+        kit.model.refresh()
+        kit.model.query = "invoice"
+        #expect(kit.model.matchSnippet(for: kit.model.visibleTasks[0])?.contains("invoice") == true)
+        kit.model.query = "tidy"
+        #expect(kit.model.matchSnippet(for: kit.model.visibleTasks[0]) == nil)
+    }
+
+    @Test func failedClearOfADamagedFileKeepsSayingItCantBeRead() throws {
+        let folder = folder()
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.appendingPathComponent("Conversations").path)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let directory = folder.appendingPathComponent("Conversations")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let file = directory.appendingPathComponent("history.json")
+        try "x".write(to: file, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        let model = HistoryModel(store: ConversationStore(fileURL: file),
+                                 archive: ReceiptArchive(directory: folder.appendingPathComponent("R")),
+                                 historyFileURL: file)
+        model.refresh()
+        #expect(model.load == .unreadable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+        model.beginClear()
+        model.clearAll()
+        #expect(model.load == .unreadable && model.problem != nil && model.canChange)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        model.beginClear()
+        model.clearAll()
+        #expect(model.load == .ready && model.problem == nil)
     }
 
     @Test func savedHistoryFromEarlierVersionsOpensWithoutLoss() throws {
@@ -246,7 +449,7 @@ struct HistoryTests {
         try json.write(to: file, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
         let store = ConversationStore(fileURL: file)
-        let model = HistoryModel(store: store, archive: ReceiptArchive(directory: folder.appendingPathComponent("R")))
+        let model = HistoryModel(store: store, archive: ReceiptArchive(directory: folder.appendingPathComponent("R")), historyFileURL: file)
         model.refresh()
         #expect(model.load == .ready)
         let task = try #require(model.visibleTasks.first)
@@ -265,12 +468,90 @@ struct HistoryTests {
         try "not json".write(to: file, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
         let store = ConversationStore(fileURL: file)
-        let model = HistoryModel(store: store, archive: ReceiptArchive(directory: folder.appendingPathComponent("R")))
+        let model = HistoryModel(store: store, archive: ReceiptArchive(directory: folder.appendingPathComponent("R")), historyFileURL: file)
         model.refresh()
         #expect(model.load == .unreadable)
+        model.beginClear()
         model.clearAll()
         #expect(model.load == .ready && model.isEmpty)
         #expect(!FileManager.default.fileExists(atPath: file.path))
+    }
+
+    @Test func privateConfirmationCannotReachHiddenOrSavedTasks() throws {
+        let kit = kit()
+        defer { try? FileManager.default.removeItem(at: kit.folder) }
+        addTask(kit.store, "Saved")
+        let before = try Data(contentsOf: kit.file)
+        kit.store.setPrivate(true)
+        addTask(kit.store, "Hidden")
+        addTask(kit.store, "Shown")
+        kit.model.query = "Shown"
+        kit.model.beginClear()
+        kit.model.query = ""
+        kit.model.clearAll()
+        #expect(kit.model.visibleTasks.map(\.title) == ["Hidden"])
+        kit.model.beginClear()
+        kit.store.setPrivate(false)
+        kit.model.clearAll()
+        #expect(try Data(contentsOf: kit.file) == before)
+    }
+
+    @Test func failedArchiveReadIsNotZeroAndCannotClearTasks() throws {
+        let kit = kit()
+        defer { try? FileManager.default.removeItem(at: kit.folder) }
+        addTask(kit.store, "Keep")
+        kit.model.refresh()
+        kit.model.beginClear()
+        try Data("not a directory".utf8).write(to: kit.archiveFolder)
+        kit.model.clearAll()
+        #expect(kit.model.records == nil && kit.model.recordsProblem != nil)
+        #expect(!kit.model.canClear && kit.model.problem != nil)
+        #expect(ConversationStore(fileURL: kit.file).conversations.count == 1)
+    }
+
+    @Test func failedTaskRemovalRestoresOriginalArchive() throws {
+        let kit = kit()
+        defer { try? FileManager.default.removeItem(at: kit.folder) }
+        addTask(kit.store, "Keep")
+        try kit.archive.append(receipt())
+        try kit.archive.recordUnresolved(record("keep"))
+        let file = kit.archiveFolder.appendingPathComponent("receipts.json")
+        let before = try Data(contentsOf: file)
+        let directory = kit.file.deletingLastPathComponent()
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path) }
+        kit.model.refresh()
+        kit.model.beginClear()
+        kit.model.clearAll()
+        #expect(kit.model.problem != nil && !kit.model.isEmpty)
+        #expect(try Data(contentsOf: file) == before)
+    }
+
+    @Test func reuseRechecksRunningAtConfirmation() {
+        let kit = kit()
+        defer { try? FileManager.default.removeItem(at: kit.folder) }
+        addTask(kit.store, "Unsure", steps: [step("one", .uncertain)])
+        var reused = false
+        kit.model.onReuse = { _, _ in reused = true }
+        kit.model.doAgain(kit.model.visibleTasks[0])
+        #expect(kit.model.reuseCandidate != nil)
+        kit.store.canChangeSelection = { false }
+        kit.model.confirmReuse()
+        #expect(!reused)
+    }
+
+    @Test func detailExpandsShortenedTitlesAndKeepsRenames() throws {
+        let kit = kit()
+        defer { try? FileManager.default.removeItem(at: kit.folder) }
+        for request in ["नोट्स में खरीदारी की सूची बनाओ और हर चीज़ के आगे तारीख़ लिखो",
+                        String(repeating: "Everyone’s notes ", count: 8) + "and next steps"] {
+            addTask(kit.store, request)
+            var task = try #require(kit.store.selectedConversation)
+            #expect(task.title != request)
+            #expect(kit.model.heading(for: task) == request)
+            task.title = "Custom"
+            #expect(kit.model.heading(for: task) == "Custom")
+        }
     }
 
     // MARK: Pictures
@@ -281,9 +562,6 @@ struct HistoryTests {
         view.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         let size = Theme.Size.history
         view.frame = CGRect(origin: .zero, size: size)
-        let window = NSWindow(contentRect: view.frame, styleMask: [.borderless], backing: .buffered, defer: true)
-        window.appearance = view.appearance
-        window.contentView = view
         view.layoutSubtreeIfNeeded()
         RunLoop.current.run(until: Date().addingTimeInterval(0.3))
         view.layoutSubtreeIfNeeded()
@@ -309,6 +587,8 @@ struct HistoryTests {
                     reply: "सूची तैयार है। पाँच चीज़ें जोड़ीं और हर पंक्ति जाँच ली।", target: "नोट्स",
                     steps: [ConversationStep(id: "1", summary: "खुला हुआ नोट पढ़ा", verification: .verified)])
             full.model.refresh()
+            full.model.onReuse = { _, _ in }
+            full.model.select(full.model.visibleTasks.first { $0.title.hasPrefix("Turn") }!.id)
             try render(full.model, name: "full", dark: dark)
             let hindi = full.model.visibleTasks.first { $0.title.hasPrefix("नोट्स") }!
             full.model.select(hindi.id)
@@ -324,13 +604,27 @@ struct HistoryTests {
             empty.model.refresh()
             try render(empty.model, name: "empty", dark: dark)
 
+            try Data("not a directory".utf8).write(to: empty.archiveFolder)
+            empty.model.refresh()
+            try render(empty.model, name: "activity-error", dark: dark)
+
             let unresolved = kit()
             defer { try? FileManager.default.removeItem(at: unresolved.folder) }
-            addTask(unresolved.store, "Rename the report", status: .uncertain, reply: "I could not confirm it saved.")
-            try unresolved.archive.recordUnresolved(UnresolvedEffectRecord(
-                id: "e1", effectID: "effect-1", attemptID: "attempt-1", certainty: .possiblySent, reason: "timeout"))
+            let tiedReceipt = UUID()
+            addTask(unresolved.store, "Rename the report", status: .uncertain, reply: "I could not confirm it saved.", receiptID: tiedReceipt)
+            try unresolved.archive.recordUnresolved(record("e1", receipt: tiedReceipt))
             unresolved.model.refresh()
             try render(unresolved.model, name: "unresolved", dark: dark)
+
+            unresolved.model.beginClear()
+            unresolved.model.clearAll()
+            try render(unresolved.model, name: "kept", dark: dark)
+            unresolved.model.beginRemovingRecords()
+            unresolved.model.removeKeptRecords()
+            try render(unresolved.model, name: "removed", dark: dark)
+            full.model.query = ""
+            full.store.canChangeSelection = { false }
+            try render(full.model, name: "busy", dark: dark)
 
             let isolated = kit()
             defer { try? FileManager.default.removeItem(at: isolated.folder) }
@@ -338,6 +632,9 @@ struct HistoryTests {
             addTask(isolated.store, "A private errand")
             isolated.model.refresh()
             try render(isolated.model, name: "private", dark: dark)
+
+            addTask(isolated.store, "Summarize the meeting notes and include everyone’s decisions, any remaining questions, and the next steps. Group each step by owner and include the agreed due dates.")
+            try render(isolated.model, name: "long", dark: dark)
 
             let broken = folder()
             defer { try? FileManager.default.removeItem(at: broken) }
@@ -348,7 +645,7 @@ struct HistoryTests {
             try "x".write(to: file, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
             let model = HistoryModel(store: ConversationStore(fileURL: file),
-                                     archive: ReceiptArchive(directory: broken.appendingPathComponent("R")))
+                                     archive: ReceiptArchive(directory: broken.appendingPathComponent("R")), historyFileURL: file)
             model.onRetry = {}
             model.refresh()
             #expect(model.load == .unreadable)
