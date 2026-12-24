@@ -118,20 +118,20 @@ struct AboutAndHelpContent: Equatable, Sendable {
             unconfirmed.append(
                 UnconfirmedBundleItem(
                     id: "whisper-cpp-build",
-                    name: "whisper.cpp binary version and notice text",
-                    reason: "whisper-cli is staged from an external build directory at bundle time rather than checked into the repository, so its exact version, commit, and whisper-license.txt text depend on the packaged app."
+                    name: "whisper.cpp helper version and notice text",
+                    reason: "The optional voice transcription helper is added when the app is packaged, so its exact version and license notice depend on the packaged app."
                 )
             )
         }
 
-        // 3. Python runtime and packages (brain/pyproject.toml + staged runtime)
+        // 3. Python runtime and packages (declared in brain/pyproject.toml)
         notices.append(
             ThirdPartyNotice(
                 id: "python-packages",
-                name: "Python runtime and packages (httpx, websockets)",
-                role: "Local helper runtime declared in brain/pyproject.toml (httpx >= 0.27.0, websockets >= 12.0)",
-                licenseName: "Depends on staged build",
-                noticeText: "Exact package versions, transitive dependencies, and license files come from the relocatable Python runtime and site-packages staged when building Canopy.app.",
+                name: "Python and packages (httpx, websockets)",
+                role: "Local helper runtime",
+                licenseName: "Depends on packaged app",
+                noticeText: "Exact package versions, supporting packages, and license notices depend on the Python files included in the packaged app.",
                 sourceURL: nil,
                 status: .unconfirmed,
                 bundledInCurrentApp: hasStagedPython || hasStagedBrain
@@ -140,8 +140,8 @@ struct AboutAndHelpContent: Equatable, Sendable {
         unconfirmed.append(
             UnconfirmedBundleItem(
                 id: "python-runtime-licenses",
-                name: "Bundled Python, httpx, websockets, and transitive package versions and licences",
-                reason: "brain/pyproject.toml declares httpx>=0.27.0 and websockets>=12.0, but the Python interpreter and wheel files are supplied externally when packaging Canopy.app, so exact versions, transitive packages, and license texts cannot be confirmed from the repository alone."
+                name: "Python, httpx, websockets, and supporting package versions and licences",
+                reason: "Canopy uses Python with httpx and websockets, but exact versions, supporting packages, and license notices are not fixed in the source files and depend on the packaged app."
             )
         )
 
@@ -149,8 +149,8 @@ struct AboutAndHelpContent: Equatable, Sendable {
         unconfirmed.append(
             UnconfirmedBundleItem(
                 id: "hindi-gbnf",
-                name: "Resources/hindi.gbnf",
-                reason: "Bundled in Canopy.app/Contents/Resources/hindi.gbnf with no author or license header inside the file."
+                name: "Hindi voice word list",
+                reason: "Included in the packaged app with no author or license notice inside the file."
             )
         )
 

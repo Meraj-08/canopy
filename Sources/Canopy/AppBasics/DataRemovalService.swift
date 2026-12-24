@@ -1,4 +1,5 @@
 import CanopyBrainClient
+import Darwin
 import Foundation
 
 enum RemovalCategory: String, CaseIterable, Identifiable, Sendable {
@@ -82,6 +83,7 @@ enum RemovalError: LocalizedError, Equatable, Sendable {
 /// Points to the stores `DataRemovalService` operates on.
 /// Production uses `DataRemovalStore.live()`; tests pass isolated temporary directories and `InMemorySecretStore`.
 struct DataRemovalStore: Sendable {
+    let anchorDirectory: URL?
     let conversationsDirectory: URL
     let runHistoryDirectory: URL
     let notesStore: any SecretStoring
@@ -90,6 +92,7 @@ struct DataRemovalStore: Sendable {
     let apiKeyAccounts: [String]
 
     init(
+        anchorDirectory: URL? = nil,
         conversationsDirectory: URL,
         runHistoryDirectory: URL,
         notesStore: any SecretStoring,
@@ -97,6 +100,7 @@ struct DataRemovalStore: Sendable {
         apiKeysStore: any SecretStoring,
         apiKeyAccounts: [String] = BrainProcessManager.knownKeyEnvVars
     ) {
+        self.anchorDirectory = anchorDirectory
         self.conversationsDirectory = conversationsDirectory
         self.runHistoryDirectory = runHistoryDirectory
         self.notesStore = notesStore
@@ -106,9 +110,10 @@ struct DataRemovalStore: Sendable {
     }
 
     static func live() -> DataRemovalStore {
-        let appSupport = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/Canopy", isDirectory: true)
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let appSupport = home.appendingPathComponent("Library/Application Support/Canopy", isDirectory: true)
         return DataRemovalStore(
+            anchorDirectory: home,
             conversationsDirectory: appSupport.appendingPathComponent("Conversations", isDirectory: true),
             runHistoryDirectory: appSupport.appendingPathComponent("RunHistory", isDirectory: true),
             notesStore: KeychainStore(service: "com.canopy.app-notes"),
@@ -125,34 +130,30 @@ final class DataRemovalService: ObservableObject {
     @Published private(set) var lastError: String?
 
     private let store: DataRemovalStore
-    private let fileManager: FileManager
     private let onDeleted: @MainActor (RemovalCategory) -> Void
-    private var issuedConfirmations: [UUID: RemovalCategory] = [:]
+    private var activeConfirmation: RemovalConfirmation?
 
     init(
         store: DataRemovalStore = .live(),
-        fileManager: FileManager = .default,
         onDeleted: @escaping @MainActor (RemovalCategory) -> Void = { _ in }
     ) {
         self.store = store
-        self.fileManager = fileManager
         self.onDeleted = onDeleted
     }
 
     /// Starts the confirmation flow for one category (for SwiftUI `.confirmationDialog` binding).
+    /// Issuing a new confirmation invalidates any earlier pending confirmation.
     @discardableResult
     func requestDeletion(of category: RemovalCategory) -> RemovalConfirmation {
         lastError = nil
         let token = RemovalConfirmation(id: UUID(), category: category)
-        issuedConfirmations[token.id] = category
+        activeConfirmation = token
         pendingConfirmation = token
         return token
     }
 
     func cancelPendingDeletion() {
-        if let pending = pendingConfirmation {
-            issuedConfirmations.removeValue(forKey: pending.id)
-        }
+        activeConfirmation = nil
         pendingConfirmation = nil
     }
 
@@ -164,24 +165,19 @@ final class DataRemovalService: ObservableObject {
         return try delete(pending.category, confirmation: pending)
     }
 
-    /// Executes deletion for `category` only when presented with a matching, unused `RemovalConfirmation`.
+    /// Executes deletion for `category` only when presented with the active, unused `RemovalConfirmation`.
     @discardableResult
     func delete(_ category: RemovalCategory, confirmation: RemovalConfirmation) throws -> RemovalResult {
-        guard confirmation.category == category else {
-            lastError = RemovalError.confirmationMismatch.errorDescription
-            throw RemovalError.confirmationMismatch
-        }
-        guard let expectedCategory = issuedConfirmations.removeValue(forKey: confirmation.id) else {
+        guard let active = activeConfirmation, active.id == confirmation.id else {
             lastError = RemovalError.confirmationExpired.errorDescription
             throw RemovalError.confirmationExpired
         }
-        guard expectedCategory == category else {
+        guard confirmation.category == category, active.category == category else {
             lastError = RemovalError.confirmationMismatch.errorDescription
             throw RemovalError.confirmationMismatch
         }
-        if pendingConfirmation?.id == confirmation.id {
-            pendingConfirmation = nil
-        }
+        activeConfirmation = nil
+        pendingConfirmation = nil
 
         lastError = nil
         let removedCount: Int
@@ -204,38 +200,148 @@ final class DataRemovalService: ObservableObject {
         return result
     }
 
+    private struct PinnedHistoryFolder {
+        let fd: Int32
+        let filesToUnlink: [String]
+    }
+
     private func deleteHistoryFiles() throws -> Int {
-        var removed = 0
-        for dir in [store.conversationsDirectory, store.runHistoryDirectory] {
-            var isDir: ObjCBool = false
-            guard fileManager.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else {
+        // Preflight-open and validate all history folders before unlinking any file so
+        // an invalid, symlinked, or unreadable second folder fails before anything changes.
+        var pinnedFolders: [PinnedHistoryFolder] = []
+        defer {
+            for folder in pinnedFolders {
+                Darwin.close(folder.fd)
+            }
+        }
+
+        let targets: [(url: URL, allow: (String) -> Bool)] = [
+            (store.conversationsDirectory, Self.isAllowedConversationFile),
+            (store.runHistoryDirectory, Self.isAllowedRunHistoryFile),
+        ]
+
+        for (dirURL, allowFile) in targets {
+            guard let dirFD = try openVerifiedHistoryDirectory(dirURL) else {
                 continue
             }
-            let entries: [URL]
+            let files: [String]
             do {
-                entries = try fileManager.contentsOfDirectory(
-                    at: dir,
-                    includingPropertiesForKeys: nil,
-                    options: []
-                )
+                files = try listRegularFiles(in: dirFD, matching: allowFile)
             } catch {
-                let message = "Couldn’t read history folder. Nothing else was changed."
-                lastError = message
-                throw RemovalError.deleteFailed(message)
+                Darwin.close(dirFD)
+                throw error
             }
+            pinnedFolders.append(PinnedHistoryFolder(fd: dirFD, filesToUnlink: files))
+        }
 
-            for entry in entries {
-                do {
-                    try fileManager.removeItem(at: entry)
-                    removed += 1
-                } catch {
-                    let message = "Couldn’t delete all history files. Check folder permissions and try again."
+        var removed = 0
+        for folder in pinnedFolders {
+            for name in folder.filesToUnlink {
+                if Darwin.unlinkat(folder.fd, name, 0) != 0 {
+                    if errno == ENOENT { continue }
+                    let message = removed == 0
+                        ? "Couldn’t delete history files. Check folder permissions and try again. Nothing was changed."
+                        : "Deleted \(removed) history \(removed == 1 ? "file" : "files"), but couldn’t finish removing all of them. Check folder permissions and try again."
                     lastError = message
                     throw RemovalError.deleteFailed(message)
                 }
+                removed += 1
             }
         }
         return removed
+    }
+
+    /// Walks from the anchor directory with `O_NOFOLLOW` so symlinks, non-directories,
+    /// wrong owners, or permission failures are never silently skipped or followed outside Canopy.
+    private func openVerifiedHistoryDirectory(_ targetURL: URL) throws -> Int32? {
+        let target = targetURL.standardizedFileURL
+        let anchor = (store.anchorDirectory ?? target.deletingLastPathComponent().deletingLastPathComponent()).standardizedFileURL
+        let anchorComponents = anchor.pathComponents
+        let targetComponents = target.pathComponents
+        guard targetComponents.count > anchorComponents.count,
+              Array(targetComponents.prefix(anchorComponents.count)) == anchorComponents else {
+            let message = "History folder path is outside Canopy’s storage directory. Nothing was changed."
+            lastError = message
+            throw RemovalError.deleteFailed(message)
+        }
+
+        let relativeComponents = Array(targetComponents.dropFirst(anchorComponents.count))
+        var fd = Darwin.open(anchor.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if fd < 0 {
+            if errno == ENOENT { return nil }
+            let message = "Couldn’t open Canopy’s storage folder safely. Nothing was changed."
+            lastError = message
+            throw RemovalError.deleteFailed(message)
+        }
+
+        for component in relativeComponents {
+            guard !component.isEmpty, component != ".", component != "..", !component.utf8.contains(0) else {
+                Darwin.close(fd)
+                let message = "History folder path is invalid. Nothing was changed."
+                lastError = message
+                throw RemovalError.deleteFailed(message)
+            }
+            let next = Darwin.openat(fd, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            Darwin.close(fd)
+            if next < 0 {
+                if errno == ENOENT { return nil }
+                let message = "Couldn’t access Canopy’s history folder safely. Nothing was changed."
+                lastError = message
+                throw RemovalError.deleteFailed(message)
+            }
+            var info = stat()
+            guard Darwin.fstat(next, &info) == 0,
+                  (info.st_mode & S_IFMT) == S_IFDIR,
+                  info.st_uid == Darwin.geteuid() else {
+                Darwin.close(next)
+                let message = "History folder ownership or type could not be verified. Nothing was changed."
+                lastError = message
+                throw RemovalError.deleteFailed(message)
+            }
+            fd = next
+        }
+        return fd
+    }
+
+    private func listRegularFiles(in dirFD: Int32, matching allow: (String) -> Bool) throws -> [String] {
+        let scanFD = Darwin.dup(dirFD)
+        guard scanFD >= 0, let stream = Darwin.fdopendir(scanFD) else {
+            if scanFD >= 0 { Darwin.close(scanFD) }
+            let message = "Couldn’t read Canopy’s history folder. Nothing was changed."
+            lastError = message
+            throw RemovalError.deleteFailed(message)
+        }
+        defer { Darwin.closedir(stream) }
+
+        var names: [String] = []
+        while let entry = Darwin.readdir(stream) {
+            let name = withUnsafeBytes(of: entry.pointee.d_name) { raw -> String in
+                guard let base = raw.baseAddress?.assumingMemoryBound(to: CChar.self) else { return "" }
+                return String(cString: base)
+            }
+            if name.isEmpty || name == "." || name == ".." { continue }
+            guard allow(name) else { continue }
+            var info = stat()
+            guard Darwin.fstatat(dirFD, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+                if errno == ENOENT { continue }
+                let message = "Couldn’t inspect history files safely. Nothing was changed."
+                lastError = message
+                throw RemovalError.deleteFailed(message)
+            }
+            guard (info.st_mode & S_IFMT) == S_IFREG, info.st_uid == Darwin.geteuid() else {
+                continue
+            }
+            names.append(name)
+        }
+        return names
+    }
+
+    private static func isAllowedConversationFile(_ name: String) -> Bool {
+        name == "history.json" || (name.hasPrefix(".history.") && name.utf8.count == 15)
+    }
+
+    private static func isAllowedRunHistoryFile(_ name: String) -> Bool {
+        name == "receipts.json" || name == "receipts.quarantine" || name == ".lock" || name.hasPrefix(".pending-")
     }
 
     private func deleteNotesItem() throws -> Int {

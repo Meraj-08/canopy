@@ -261,11 +261,24 @@ final class UpdateCheckService: ObservableObject {
 
     nonisolated static func validatedReleaseURL(_ raw: String) -> URL? {
         guard let url = URL(string: raw),
-              url.scheme?.lowercased() == "https",
-              url.host?.lowercased() == "github.com",
-              url.user == nil,
-              url.password == nil,
-              url.path.hasPrefix("/Meraj-08/canopy/releases") else {
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.scheme?.lowercased() == "https",
+              components.host?.lowercased() == "github.com",
+              components.user == nil,
+              components.password == nil,
+              components.port == nil || components.port == 443,
+              components.query == nil,
+              components.fragment == nil else {
+            return nil
+        }
+        let path = components.path
+        if path == "/Meraj-08/canopy/releases" || path == "/Meraj-08/canopy/releases/latest" {
+            return url
+        }
+        let tagPrefix = "/Meraj-08/canopy/releases/tag/"
+        guard path.hasPrefix(tagPrefix) else { return nil }
+        let tag = String(path.dropFirst(tagPrefix.count))
+        guard !tag.isEmpty, tag != ".", tag != "..", !tag.contains("/") else {
             return nil
         }
         return url

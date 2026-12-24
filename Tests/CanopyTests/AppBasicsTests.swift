@@ -208,28 +208,35 @@ struct UpdateCheckServiceTests {
         #expect(current.displayString == "0.1.0")
     }
 
-    @Test func rejectsUntrustedReleasePageURL() async {
-        let json = """
-        {
-          "tag_name": "v9.9.9",
-          "html_url": "https://evil.example/download.dmg",
-          "draft": false
-        }
-        """
-        let transport = FakeUpdateTransport(result: .success(UpdateHTTPResponse(statusCode: 200, body: Data(json.utf8))))
-        var opened: [URL] = []
-        let service = UpdateCheckService(
-            currentVersionString: "0.1",
-            transport: transport,
-            openURL: { opened.append($0); return true }
-        )
+    @Test func rejectsUntrustedAndDirectDownloadReleaseURLs() async {
+        for badURL in [
+            "https://evil.example/download.dmg",
+            "https://github.com/Meraj-08/canopy/releases/download/v0.2.0/Canopy.dmg",
+            "https://github.com/Meraj-08/canopy/releases/latest/download/Canopy.dmg",
+            "https://github.com/Meraj-08/canopy/releases/tag/v0.2.0/extra",
+        ] {
+            let json = """
+            {
+              "tag_name": "v9.9.9",
+              "html_url": "\(badURL)",
+              "draft": false
+            }
+            """
+            let transport = FakeUpdateTransport(result: .success(UpdateHTTPResponse(statusCode: 200, body: Data(json.utf8))))
+            var opened: [URL] = []
+            let service = UpdateCheckService(
+                currentVersionString: "0.1",
+                transport: transport,
+                openURL: { opened.append($0); return true }
+            )
 
-        await service.checkForUpdates()
-        guard case .failed = service.state else {
-            Issue.record("Expected failed state for untrusted URL")
-            return
+            await service.checkForUpdates()
+            guard case .failed = service.state else {
+                Issue.record("Expected failed state for URL \(badURL)")
+                return
+            }
+            #expect(opened.isEmpty)
         }
-        #expect(opened.isEmpty)
     }
 
     @Test func handlesNoPublishedReleases404() async {
@@ -330,12 +337,14 @@ struct AboutAndHelpContentTests {
 @MainActor
 struct DataRemovalServiceTests {
     private func withTempStores(
-        _ body: (DataRemovalService, URL, URL, InMemorySecretStore, InMemorySecretStore) throws -> Void
+        _ body: (DataRemovalService, URL, URL, URL, InMemorySecretStore, InMemorySecretStore) throws -> Void
     ) throws {
         let root = FileManager.default.temporaryDirectory
+            .resolvingSymlinksInPath()
             .appendingPathComponent("canopy-removal-test-\(UUID().uuidString)", isDirectory: true)
-        let conversations = root.appendingPathComponent("Conversations", isDirectory: true)
-        let runHistory = root.appendingPathComponent("RunHistory", isDirectory: true)
+        let canopy = root.appendingPathComponent("Canopy", isDirectory: true)
+        let conversations = canopy.appendingPathComponent("Conversations", isDirectory: true)
+        let runHistory = canopy.appendingPathComponent("RunHistory", isDirectory: true)
         try FileManager.default.createDirectory(at: conversations, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: runHistory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -351,13 +360,14 @@ struct DataRemovalServiceTests {
         try keysStore.setSecret("AIza-test-gemini", for: "GEMINI_API_KEY")
 
         let store = DataRemovalStore(
+            anchorDirectory: root,
             conversationsDirectory: conversations,
             runHistoryDirectory: runHistory,
             notesStore: notesStore,
             apiKeysStore: keysStore
         )
         let service = DataRemovalService(store: store)
-        try body(service, conversations, runHistory, notesStore, keysStore)
+        try body(service, root, conversations, runHistory, notesStore, keysStore)
     }
 
     @Test func footprintListsExpectedPathsKeysAndPermissions() {
@@ -372,14 +382,21 @@ struct DataRemovalServiceTests {
     }
 
     @Test func deletesHistoryNotesAndKeysSeparatelyBehindOwnConfirmations() throws {
-        try withTempStores { service, conversations, runHistory, notesStore, keysStore in
+        try withTempStores { service, _, conversations, runHistory, notesStore, keysStore in
+            // Unrelated folders/files inside history directories must never be removed.
+            let unrelatedDir = conversations.appendingPathComponent("KeepMe", isDirectory: true)
+            let unrelatedFile = unrelatedDir.appendingPathComponent("note.txt")
+            try FileManager.default.createDirectory(at: unrelatedDir, withIntermediateDirectories: true)
+            try Data("keep".utf8).write(to: unrelatedFile)
+
             // 1. Delete history only
             let historyConfirm = service.requestDeletion(of: .history)
             #expect(historyConfirm.category == .history)
             let historyResult = try service.delete(.history, confirmation: historyConfirm)
             #expect(historyResult.removedItems == 2)
-            #expect(try FileManager.default.contentsOfDirectory(atPath: conversations.path).isEmpty)
-            #expect(try FileManager.default.contentsOfDirectory(atPath: runHistory.path).isEmpty)
+            #expect(!FileManager.default.fileExists(atPath: conversations.appendingPathComponent("history.json").path))
+            #expect(!FileManager.default.fileExists(atPath: runHistory.appendingPathComponent("receipts.json").path))
+            #expect(FileManager.default.fileExists(atPath: unrelatedFile.path))
             #expect(try notesStore.getSecret(for: "app-notes-v1") != nil)
             #expect(try keysStore.getSecret(for: "OPENAI_API_KEY") != nil)
 
@@ -399,8 +416,8 @@ struct DataRemovalServiceTests {
         }
     }
 
-    @Test func mismatchedCancelledOrReusedConfirmationDeletesNothing() throws {
-        try withTempStores { service, conversations, _, notesStore, keysStore in
+    @Test func mismatchedCancelledReplacedOrReusedConfirmationDeletesNothing() throws {
+        try withTempStores { service, _, conversations, _, notesStore, keysStore in
             let historyConfirm = service.requestDeletion(of: .history)
 
             #expect(throws: RemovalError.confirmationMismatch) {
@@ -409,13 +426,18 @@ struct DataRemovalServiceTests {
             #expect(try notesStore.getSecret(for: "app-notes-v1") != nil)
             #expect(FileManager.default.fileExists(atPath: conversations.appendingPathComponent("history.json").path))
 
-            // Cancel invalidates pending confirmation
+            // Replacing a pending confirmation invalidates the previous token even after cancelling the replacement.
+            let notesConfirm = service.requestDeletion(of: .notes)
             service.cancelPendingDeletion()
             #expect(service.pendingConfirmation == nil)
             #expect(throws: RemovalError.confirmationExpired) {
                 try service.delete(.history, confirmation: historyConfirm)
             }
+            #expect(throws: RemovalError.confirmationExpired) {
+                try service.delete(.notes, confirmation: notesConfirm)
+            }
             #expect(FileManager.default.fileExists(atPath: conversations.appendingPathComponent("history.json").path))
+            #expect(try notesStore.getSecret(for: "app-notes-v1") != nil)
 
             // Single-use confirmation cannot be replayed
             let keysConfirm = service.requestDeletion(of: .keys)
@@ -424,6 +446,53 @@ struct DataRemovalServiceTests {
             #expect(throws: RemovalError.confirmationExpired) {
                 try service.delete(.keys, confirmation: keysConfirm)
             }
+        }
+    }
+
+    @Test func symlinkedOrWrongTypeHistoryDirectoryFailsWithoutDeletingFirstFolder() throws {
+        // 1. Symlinked ancestor redirects nothing and leaves external files untouched.
+        let root = FileManager.default.temporaryDirectory
+            .resolvingSymlinksInPath()
+            .appendingPathComponent("canopy-symlink-test-\(UUID().uuidString)", isDirectory: true)
+        let outside = root.appendingPathComponent("Outside", isDirectory: true)
+        let outsideFile = outside.appendingPathComponent("history.json")
+        let canopyLink = root.appendingPathComponent("Canopy", isDirectory: false)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        try Data("keep".utf8).write(to: outsideFile)
+        try FileManager.default.createSymbolicLink(at: canopyLink, withDestinationURL: outside)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let symlinkStore = DataRemovalStore(
+            anchorDirectory: root,
+            conversationsDirectory: canopyLink.appendingPathComponent("Conversations", isDirectory: true),
+            runHistoryDirectory: canopyLink.appendingPathComponent("RunHistory", isDirectory: true),
+            notesStore: InMemorySecretStore(),
+            apiKeysStore: InMemorySecretStore()
+        )
+        let symlinkService = DataRemovalService(store: symlinkStore)
+        let symlinkConfirm = symlinkService.requestDeletion(of: .history)
+        #expect(throws: RemovalError.self) {
+            try symlinkService.delete(.history, confirmation: symlinkConfirm)
+        }
+        #expect(FileManager.default.fileExists(atPath: outsideFile.path))
+
+        // 2. Wrong-type second folder (regular file instead of directory) fails preflight before deleting first folder.
+        try withTempStores { _, tempRoot, conversations, runHistory, notesStore, keysStore in
+            try FileManager.default.removeItem(at: runHistory)
+            try Data("not a directory".utf8).write(to: runHistory)
+            let store = DataRemovalStore(
+                anchorDirectory: tempRoot,
+                conversationsDirectory: conversations,
+                runHistoryDirectory: runHistory,
+                notesStore: notesStore,
+                apiKeysStore: keysStore
+            )
+            let badService = DataRemovalService(store: store)
+            let confirm = badService.requestDeletion(of: .history)
+            #expect(throws: RemovalError.self) {
+                try badService.delete(.history, confirmation: confirm)
+            }
+            #expect(FileManager.default.fileExists(atPath: conversations.appendingPathComponent("history.json").path))
         }
     }
 }
