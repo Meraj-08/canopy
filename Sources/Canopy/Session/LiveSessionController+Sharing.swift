@@ -98,7 +98,8 @@ extension LiveSessionController {
         guard !companies.isEmpty else { return false }
         let routes = connectedProviders + preferences.value.providerChain.split(separator: ",").map(String.init)
             + [preferredPlannerModel, plannerFallback, plannerSwitch.pending?.model].compactMap { $0?.providerSpec }
-        guard let company = routes.compactMap(SharingCompany.init(providerSpec:)).first(where: companies.contains)
+        let recipients = routes.compactMap(SharingCompany.init(providerSpec:)) + [checkerCompany].compactMap { $0 }
+        guard let company = recipients.first(where: companies.contains)
         else {
             // The brain may use another company to check a step. Its last observation still carries the old choice.
             if refresh { retireObservation() }
@@ -126,10 +127,13 @@ extension LiveSessionController {
 
     /// Only the selected model may receive a picture. With no model, nothing leaves this Mac.
     var picturesAllowed: Bool {
-        connectedProviders.first.map { taskSharing.allows(.pictures, providerSpec: $0) } ?? true
+        guard let active = connectedProviders.first else { return true }
+        return active == imageProvider && taskSharing.allows(.pictures, providerSpec: active)
     }
 
     var textAllowed: Bool {
-        connectedProviders.contains { taskSharing.allows(.text, providerSpec: $0) }
+        let choices = taskSharing
+        return connectedProviders.contains { choices.allows(.text, providerSpec: $0) }
+            || checkerCompany.map { choices.allows(.text, $0) } == true
     }
 }

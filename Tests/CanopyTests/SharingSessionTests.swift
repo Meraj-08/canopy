@@ -29,6 +29,33 @@ struct SharingSessionTests {
         #expect(!restarted.textAllowed && !restarted.picturesAllowed) // Google was never turned on.
     }
 
+    @Test func newVoiceTurnRefreshesChoicesOnAnExistingConnection() throws {
+        defer { clean() }
+        let session = session()
+        session.beginSharingForTask()
+        session.setSharing(.text, company: "OpenAI", enabled: true)
+        session.setSharing(.pictures, company: "OpenAI", enabled: true)
+        #expect(!session.textAllowed && !session.picturesAllowed)
+        try #require(session.beginTurn(goal: "", target: nil, mode: .dryRun, liveVoice: true))
+        #expect(session.textAllowed && session.picturesAllowed)
+    }
+
+    @Test func automaticFallbackCannotAddPictures() async throws {
+        defer { clean() }
+        let session = session()
+        let routes = ["codex-app-server:first", "claude-code:second"]
+        session.recordConnectedProviders(routes)
+        session.setSharing(.pictures, company: "Anthropic", enabled: true)
+        session.beginSharingForTask()
+        #expect(!session.picturesAllowed)
+        let backup = try #require(PlannerModelSelection(providerSpec: routes[1]))
+        await session.handleServerEvent(.plannerModelActive(backup))
+        #expect(session.connectedProviders.first == routes[1])
+        #expect(!session.picturesAllowed)
+        session.recordConnectedProviders([routes[1]])
+        #expect(session.picturesAllowed)
+    }
+
     @Test func turningOnWaitsForTheNextTask() {
         defer { clean() }
         let session = session()
@@ -160,6 +187,11 @@ struct SharingSessionTests {
             let connection = BrainConnection(url: url, ownerToken: token, authority: gate)
             try await connection.connect(reportTaskStarts: true, localOnly: false,
                                          expectedProviders: ["gemini:gemini-3.5-flash-lite"], trackReservations: true)
+            let handshake = await connection.routeHandshake
+            #expect(handshake?.checkerCompany == .openai)
+            #expect(session.textAllowed == (withdrawn != "OpenAI"))
+            session.checkerCompany = handshake?.checkerCompany
+            #expect(session.textAllowed && !session.picturesAllowed)
             session.connection = connection
             session.authority = gate
             session.taskStarted = true
@@ -167,7 +199,7 @@ struct SharingSessionTests {
             let events = await connection.eventStream()
             try await connection.sendAXElements(
                 [AXElementSnapshot(ref: 1, role: "AXLink", label: "WithheldName", frame: [0, 0, 10, 10])],
-                activeApp: "com.example.app", screenAuthorized: true, sharing: session.sharingForBrain())
+                activeApp: "com.example.app", screenAuthorized: session.textAllowed, sharing: session.sharingForBrain())
             try await connection.sendTextRequest("Describe the current layout")
             var asked = false
             for await event in events {

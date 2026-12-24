@@ -99,7 +99,7 @@ extension LiveSessionController {
 
         case .plannerModelActive(let model):
             plannerSwitch.confirmActive(model)
-            recordConnectedProviders([model.providerSpec] + connectedProviders.filter { $0 != model.providerSpec })
+            recordActiveProvider(model.providerSpec)
 
         case .instantReply, .plannerResult, .taskBlocked: return // Normalized by lifecycleEvent above.
         case .assistantText(let text):

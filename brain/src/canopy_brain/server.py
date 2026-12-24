@@ -57,7 +57,7 @@ from .protocol import (
 from .providers import (BudgetExceededError, BudgetGuard, ImageRouteError, ModelRouter, ProviderSpec, compute_route_digest,
                         parse_provider_spec, SubscriptionPlannerAdapter, validate_subscription_chain)
 from .recovery import SHARING_NEEDED, PRIVATE_WINDOW, private_window, prompt_chars, _LiveTurn, run_live_plan, challenge_visible, describe, sent_summary
-from .sharing import BASIC_ROLES, THIS_MAC, SharingChoices, is_local, text_needed, vendor_of
+from .sharing import BASIC_ROLES, COMPANIES, THIS_MAC, SharingChoices, is_local, text_needed, vendor_of
 from .streaming_risk import escalate
 from .routines import PLACEHOLDER, RoutineEngine
 from .review import PendingReview, editor_for, review_edit, reviewable_editor
@@ -1688,6 +1688,8 @@ class CanopyBrainServer:
             "route_digest": digest,
             "capabilities": ["ax.elements", "ax.verify", "routines", "privacy.shield", "budget.guard"],
         }
+        if not session.decider_on_this_mac:
+            reply["checker_company"] = COMPANIES.get(vendor_of(session.decider.backend))
         requested = data.get("capabilities")
         if isinstance(requested, list) and "capture.invalidation" in requested:
             reply["capabilities"].append("capture.invalidation")

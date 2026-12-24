@@ -243,6 +243,7 @@ extension LiveSessionController {
             throw CancellationError()
         }
         recordConnectedProviders(handshake?.providers ?? [])
+        checkerCompany = handshake?.checkerCompany
         self.maxUSD = min(savedCap, previousSpendUSD + (handshake?.maxSpendUSD ?? maxSpendUSD))
         executor = DesktopActionExecutor(ownerToken: ownerToken, authority: gate)
         connectedMode = mode

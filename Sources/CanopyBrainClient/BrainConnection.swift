@@ -29,6 +29,7 @@ public struct BrainRouteHandshake: Sendable, Equatable {
     public let integrationMode: String?
     public let routeDigest: String?
     public let providers: [String]
+    public let checkerCompany: SharingCompany?
 }
 
 public enum BrainConnectionState: String, Sendable, Equatable {
@@ -364,7 +365,8 @@ public actor BrainConnection {
             localOnly: echoedLocalOnly,
             integrationMode: echoedIntegration,
             routeDigest: echoedDigest,
-            providers: echoedProviders
+            providers: echoedProviders,
+            checkerCompany: (data["checker_company"] as? String).flatMap(SharingCompany.init(rawValue:))
         )
     }
 
