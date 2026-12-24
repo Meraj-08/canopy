@@ -38,6 +38,10 @@ final class AppNotes: ObservableObject {
 
     @Published private(set) var library: Library?
     @Published private(set) var storageUnavailable = false
+    /// Set by the notes task while a normal task is using notes. Nil otherwise.
+    @Published private(set) var activeTaskAppName: String?
+    /// Set when a task starts with the notes opt-in on but notes are left out. Cleared on the next task.
+    @Published private(set) var taskNotice: String?
     private(set) var revision = UUID()
     private let storage: any SecretStoring
     private let account = "app-notes-v1"

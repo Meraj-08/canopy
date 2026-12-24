@@ -121,6 +121,8 @@ extension LiveSessionController {
         guard connection === conn, generation == actionGeneration, currentTurn === conversation,
               authority === gate, revision != nil, gate?.activeRevision == revision,
               !Task.isCancelled else { return await reconcile() }
+        recordPairedObservationStep(kind: action.kind, verified: result.verified,
+                                    certainty: result.dispatchCertainty)
         if action.kind == "lesson_press", !result.verified {
             return emergencyStop(reason: "I couldn’t confirm the effect in the original window. Check it before continuing.")
         }

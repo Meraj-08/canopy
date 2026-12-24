@@ -113,11 +113,16 @@ private final class StreamingMicrophone: Sendable {
 
 enum SpokenInterrupt {
     private static let phrases: Set<String> = [
-        "stop", "stop listening", "stop recording", "stop the task", "stop the current task",
+        "stop", "stop stop", "stop listening", "stop recording", "stop the task", "stop the current task",
         "cancel", "cancel it", "cancel that", "cancel recording", "cancel the task", "cancel the current task",
         "abort", "halt", "take over", "takeover", "i'll take over", "i will take over", "let me take over",
-        "ruko", "ruk jao", "rok do", "band karo", "cancel karo", "main sambhal lunga", "main sambhal lungi",
-        "रोको", "रुको", "रुक जाओ", "रोक दो", "बंद करो", "रद्द करो", "मैं संभाल लूँगा", "मैं संभाल लूँगी"
+        "ruko", "ruko ruko", "roko", "ruk jao", "rok do", "rukiye", "band karo", "band kar do", "cancel karo",
+        "chhod do", "chhodo", "bas karo", "sunna band karo", "sunna band kar do",
+        "main sambhal lunga", "main sambhal lungi", "main sambhalta hoon", "main sambhalta hun", "main sambhalti hoon",
+        "nahi ruko",
+        "रोको", "रुको", "रुको रुको", "रुक जाओ", "रोक दो", "रुकिए", "बंद करो", "बंद कर दो", "रद्द करो",
+        "छोड़ दो", "बस करो", "सुनना बंद करो", "सुनना बंद कर दो",
+        "मैं संभाल लूँगा", "मैं संभाल लूंगा", "मैं संभाल लूँगी", "मैं संभालता हूँ", "मैं संभालता हूं", "मैं संभालती हूँ"
     ]
 
     private static let finalPhrases: Set<String> = [
@@ -132,14 +137,43 @@ enum SpokenInterrupt {
         return request.isEmpty ? nil : String(request)
     }
 
-    static func matches(_ transcript: String, isFinal: Bool = true) -> Bool {
-        let command = addressedText(transcript) ?? transcript
-        let words = command.lowercased().replacingOccurrences(of: "’", with: "'")
-            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        let phrase = words.trimmingCharacters(in: CharacterSet(charactersIn: " .,!?:।"))
-            .replacing(/^(?:please|कृपया)[ ,]+/, with: "")
+    private static func matchesNormalized(_ candidate: String, isFinal: Bool) -> Bool {
+        let phrase = candidate.trimmingCharacters(in: CharacterSet(charactersIn: " .,!?:।"))
+            .replacing(/^(?:please|कृपया|no|nahi|nahin|नहीं)[ ,]+/, with: "")
             .replacing(/[ ,]+(?:now|please|अभी|abhi)$/, with: "")
         return phrases.contains(phrase) || (isFinal && finalPhrases.contains(phrase))
+    }
+
+    private static func isExplicitCommandSuffix(_ tail: String) -> Bool {
+        let cleaned = tail.trimmingCharacters(in: CharacterSet(charactersIn: " .,!?:।"))
+        guard !cleaned.isEmpty else { return false }
+        let target: String?
+        if let m = cleaned.wholeMatch(of: /^(?:open|launch|start)\s+([A-Za-z0-9.\-\p{Devanagari}]+(?:\s+[A-Za-z0-9.\-\p{Devanagari}]+)?)$/) {
+            target = String(m.1)
+        } else if let m = cleaned.wholeMatch(of: /^([A-Za-z0-9.\-\p{Devanagari}]+(?:\s+[A-Za-z0-9.\-\p{Devanagari}]+)?)\s+(?:kholo|khol do|chalu karo|खोलो)$/) {
+            target = String(m.1)
+        } else {
+            return false
+        }
+        guard let target else { return false }
+        let blocked: Set<String> = ["and", "or", "then", "is", "are", "was", "were", "the", "aur", "phir", "ya", "और", "या", "फिर"]
+        return target.split(whereSeparator: \.isWhitespace).allSatisfy { !blocked.contains($0.lowercased()) }
+    }
+
+    static func matches(_ transcript: String, isFinal: Bool = true) -> Bool {
+        let addressed = addressedText(transcript)
+        let command = addressed ?? transcript
+        let words = command.lowercased().replacingOccurrences(of: "’", with: "'")
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        if matchesNormalized(words, isFinal: isFinal) { return true }
+        if addressed != nil, let comma = words.firstIndex(of: ",") {
+            let head = String(words[..<comma])
+            let tail = String(words[words.index(after: comma)...])
+            if isExplicitCommandSuffix(tail) {
+                return matchesNormalized(head, isFinal: isFinal)
+            }
+        }
+        return false
     }
 }
 
@@ -263,6 +297,11 @@ package final class VoiceSession: ObservableObject {
         guard let token = start(requiresWake: false, stillHeld: stillHeld, deliver) else { return nil }
         pressToken = token
         return token
+    }
+
+    /// An explicit click. A nil hold check asks for microphone and speech permission.
+    package func beginClick(_ deliver: @escaping @MainActor (String) -> Void) -> UUID? {
+        start(requiresWake: false, stillHeld: nil, deliver)
     }
 
     package func ownsShortcut(_ token: UUID) -> Bool { state.id == token }

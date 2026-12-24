@@ -18,6 +18,23 @@ public final class LocalGoalPort {
     private let submit: (ExecutionBroker.Grant, String) -> Void
     private let cancel: (UUID) -> Void
     let agentReads = AgentReads()
+    package var observationConsent = PairedObservationConsent()
+    package var prepareObservation: ((UUID, String, PairedObservationView) async throws -> PreparedPairedObservation)?
+    private var observationTask: (id: UUID, peer: PairedObservationPeer, caller: String)?
+    private var observationReplies: [UUID: (Delivery, LocalGoalReply)] = [:]
+
+    struct Delivery {
+        let task: UUID
+        let caller: String
+        let agent: UUID
+        let view: PairedObservationView
+    }
+
+    package func observationAgent(for task: UUID) -> PairedObservationConsent.Agent? {
+        guard let binding = observationTask, binding.id == task,
+              owner.activeTaskID(caller: binding.caller) == task else { return nil }
+        return observationConsent.agent(caller: binding.caller, peer: binding.peer)
+    }
 
     public init(owner: ExecutionBroker, pairs: Set<String> = [],
                 available: @escaping () -> Bool = { true },
@@ -63,15 +80,33 @@ public final class LocalGoalPort {
     public func revokeScopedToken(_ token: String) {
         let caller = Self.tokenHash(token)
         guard scopedPairs.remove(caller) != nil else { return }
+        observationConsent.remove(caller: caller)
+        cancelReplies { $0.caller == caller }
         agentReads.unpaired(caller)
         if let id = owner.activeTaskID(caller: caller) { cancel(id) }
     }
 
-    func handle(_ data: Data) -> [String: String] {
+    package func cancelObservationReplies(task: UUID, view: PairedObservationView? = nil) {
+        cancelReplies { $0.task == task && (view == nil || view == $0.view) }
+    }
+
+    package func cancelObservationReplies(agent: UUID) {
+        cancelReplies { $0.agent == agent }
+    }
+
+    private func cancelReplies(where matches: (Delivery) -> Bool) {
+        for (metadata, reply) in observationReplies.values where matches(metadata) { reply.cancel() }
+    }
+
+    private func isPaired(_ caller: String) -> Bool {
+        pairs.contains(caller) || scopedPairs.contains(caller)
+    }
+
+    func handle(_ data: Data, peer: PairedObservationPeer? = nil) -> [String: String] {
         guard let request = try? JSONDecoder().decode(Request.self, from: data),
               request.token.utf8.count >= 32 else { return ["error": "Unpaired"] }
         let caller = Self.tokenHash(request.token)
-        guard pairs.contains(caller) || scopedPairs.contains(caller) else { return ["error": "Unpaired"] }
+        guard isPaired(caller) else { return ["error": "Unpaired"] }
         let receipt: ExecutionBroker.Receipt
         switch request.operation {
         case "availability":
@@ -85,6 +120,7 @@ public final class LocalGoalPort {
                 switch try owner.admit(caller: caller, request: id, body: text, available: available()) {
                 case .existing(let previous): receipt = previous
                 case .accepted(let grant):
+                    observationTask = peer.map { (grant.id, $0, caller) }
                     agentReads.submitted(grant.id, by: caller)
                     submit(grant, text)
                     guard let created = owner.status(caller: caller, id: grant.id) else { return ["error": "Read-only"] }
@@ -103,6 +139,83 @@ public final class LocalGoalPort {
         default: return ["error": "Unsupported"]
         }
         return ["task_id": receipt.id.uuidString, "status": receipt.state.rawValue]
+    }
+
+    func respond(to data: Data, peer: PairedObservationPeer?, send: (Data, Delivery?) -> Void) async {
+        guard let request = try? JSONDecoder().decode(Request.self, from: data) else {
+            if let bytes = try? JSONEncoder().encode(["error": "Unpaired"]) { send(bytes + Data([10]), nil) }
+            return
+        }
+        let caller = Self.tokenHash(request.token)
+        let paired = request.token.utf8.count >= 32 && isPaired(caller)
+        if let peer, paired, ["submit", "observe_task", "describe_window"].contains(request.operation) {
+            observationConsent.registerPeer(peer, caller: caller)
+        }
+        let view: PairedObservationView
+        switch request.operation {
+        case "observe_task": view = .task
+        case "describe_window": view = .window
+        default:
+            if let bytes = try? JSONEncoder().encode(handle(data, peer: peer)) { send(bytes + Data([10]), nil) }
+            return
+        }
+        do {
+            guard paired, let peer, let prepareObservation,
+                  let permit = observationConsent.begin(caller: caller, peer: peer, now: .now) else {
+                throw PairedObservationRefusal.notAllowed
+            }
+            guard let rawID = request.taskID, let id = UUID(uuidString: rawID),
+                  owner.activeTaskID(caller: caller) == id,
+                  observationTask?.id == id, observationTask?.peer == peer else {
+                throw PairedObservationRefusal.taskUnavailable
+            }
+            let preparation: Result<PreparedPairedObservation, Error>
+            do { preparation = .success(try await prepareObservation(id, rawID, view)) }
+            catch { preparation = .failure(error) }
+            guard observationConsent.isCurrent(permit), isPaired(caller) else {
+                throw PairedObservationRefusal.notAllowed
+            }
+            guard owner.activeTaskID(caller: caller) == id else { throw PairedObservationRefusal.taskUnavailable }
+            let prepared = try preparation.get()
+            guard prepared.isCurrent() else {
+                throw PairedObservationRefusal.taskUnavailable
+            }
+            guard prepared.payload.view == view, prepared.payload.taskID == rawID else {
+                throw PairedObservationRefusal.notAllowed
+            }
+            guard prepared.payload.textIsSafe else {
+                throw view == .task ? PairedObservationRefusal.sensitiveTask : .secretOnScreen
+            }
+            let bytes = try JSONEncoder().encode(prepared.payload) + Data([10])
+            guard bytes.count <= 2_048, prepared.record(permit.agentLabel),
+                  observationConsent.isCurrent(permit), owner.activeTaskID(caller: caller) == id,
+                  prepared.isCurrent() else { throw PairedObservationRefusal.notAllowed }
+            if view == .window { agentReads.shown(to: caller) }
+            send(bytes, Delivery(task: id, caller: caller, agent: permit.agentID, view: view))
+        } catch {
+            let refusal = error as? PairedObservationRefusal ?? .notAllowed
+            let reply = ObservationError(errorCode: refusal.rawValue)
+            if let bytes = try? JSONEncoder().encode(reply) { send(bytes + Data([10]), nil) }
+        }
+    }
+
+    private struct ObservationError: Encodable {
+        let observationVersion = 1
+        let errorCode: String
+
+        enum CodingKeys: String, CodingKey {
+            case observationVersion = "observation_version"
+            case errorCode = "error_code"
+        }
+    }
+
+    private func deliver(_ bytes: Data, metadata: Delivery?, to reply: LocalGoalReply) {
+        guard let metadata else { reply.send(bytes); return }
+        let deliveryID = UUID()
+        observationReplies[deliveryID] = (metadata, reply)
+        reply.send(bytes) { [weak self] in
+            Task { @MainActor in self?.observationReplies[deliveryID] = nil }
+        }
     }
 
     public func listen() throws {
@@ -137,8 +250,6 @@ public final class LocalGoalPort {
                 if fd < 0 { if errno == EINTR { continue }; return }
                 _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
                 var timeout = timeval(tv_sec: 1, tv_usec: 0)
-                var one: Int32 = 1
-                setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout.size(ofValue: one)))
                 setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout)))
                 let client = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
                 var buffer = Data()
@@ -148,10 +259,12 @@ public final class LocalGoalPort {
                     buffer.append(chunk)
                 }
                 guard buffer.last == 10 else { try? client.close(); continue }
+                let peer = PairedObservationPeer(socket: fd)
+                let reply = LocalGoalReply(client)
                 Task { @MainActor [data = buffer] in
-                    let reply = handle(data)
-                    if let bytes = try? JSONEncoder().encode(reply) { try? client.write(contentsOf: bytes + Data([10])) }
-                    try? client.close()
+                    await respond(to: data, peer: peer) { bytes, metadata in
+                        deliver(bytes, metadata: metadata, to: reply)
+                    }
                 }
             }
         }

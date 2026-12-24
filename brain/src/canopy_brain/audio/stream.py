@@ -229,6 +229,10 @@ class VoiceInput:
         job.add_done_callback(self._jobs.discard)
         return job
 
+    @property
+    def is_discarding(self) -> bool:
+        return self._discard
+
     def damaged(self, seq: int, pcm: bytes) -> bool:
         distance = 1 if self._last_seq is None else (seq - self._last_seq) & 0xFFFFFFFF
         return 1 < distance < 0x80000000 or not pcm or len(pcm) % 2 != 0 or len(pcm) > _RATE * 2
